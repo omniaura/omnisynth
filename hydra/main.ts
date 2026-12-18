@@ -31,6 +31,8 @@ const _ObjectHasOwn = Object.hasOwn;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectIsExtensible = Object.isExtensible;
+const _ObjectPreventExtensions = Object.preventExtensions;
 const _Error = Error;
 const _String = String;
 const _StringTrim = String.prototype.trim;
@@ -575,6 +577,40 @@ lockWebAudioPrototypes();
 // these guards non-configurably.
 const globalDefineGuard = installGlobalDefineGuard({ label: "Hydra sketches" });
 lockSandboxBuiltins();
+// Seal the persistent `#hydra` canvas and baseline `<style>` element so untrusted sketches
+// cannot attach cross-epoch expandos or shadow inherited DOM/canvas methods on them.
+for (const persistentEl of [canvas, hostStyleNode] as Array<object | null | undefined>) {
+  if (!persistentEl) continue;
+  const elKeys = _ReflectOwnKeys(persistentEl);
+  for (let i = 0; i < elKeys.length; i++) {
+    const desc = _ObjectGetOwnPropertyDescriptor(persistentEl, elKeys[i]);
+    if (!desc || desc.configurable === false) continue;
+    try {
+      if ("value" in desc) {
+        _ObjectDefineProperty(persistentEl, elKeys[i], {
+          value: desc.value,
+          writable: false,
+          configurable: false,
+          enumerable: desc.enumerable ?? false,
+        });
+      } else {
+        _ObjectDefineProperty(persistentEl, elKeys[i], {
+          get: desc.get,
+          set: desc.set,
+          configurable: false,
+          enumerable: desc.enumerable ?? false,
+        });
+      }
+    } catch {
+      /* ignore non-redefinable host property */
+    }
+  }
+  try {
+    if (_ObjectIsExtensible(persistentEl)) _ObjectPreventExtensions(persistentEl);
+  } catch {
+    /* ignore */
+  }
+}
 globalDefineGuard.enable();
 // Sketches run inside `with (scope)`: Hydra sources/outputs are bound to the
 // synth, while `time`, `bpm`, `a` and `level` resolve live on every frame so

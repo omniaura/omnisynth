@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { prepareSource } from "./prepare-source.mjs";
+import { collectCliNotices, copyVendorTreeSafe } from "./build-cli.mjs";
 
 test("source bundle includes transitive production source and notices, excludes local state", () => {
   const root = mkdtempSync(join(tmpdir(), "omnisynth-source-"));
@@ -110,5 +111,69 @@ test("Pass 57: prepareSource excludes uppercase and mixed-case secret/config fil
     assert.equal(existsSync(join(out, "source/src/.Env.local")), false);
     assert.equal(existsSync(join(out, "source/src/.NETRC")), false);
     assert.equal(existsSync(join(out, "source/dependencies/synth@1/.NPMRC")), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Pass 60: prepareSource notices, copyVendorTreeSafe, and collectCliNotices block symlink escapes and excluded ancestor segments", () => {
+  const root = mkdtempSync(join(tmpdir(), "omnisynth-source-p60-"));
+  const outside = join(root, "outside-secret.txt");
+  const write = (path, value) => { mkdirSync(join(root, path, ".."), { recursive: true }); writeFileSync(join(root, path), value); };
+  try {
+    writeFileSync(outside, "OUTSIDE_SECRET_DO_NOT_SHIP");
+    write("LICENSE", "Application AGPL fixture");
+    write("third-party/midi-gen-MIT.txt", "Original MIT fixture");
+    write("package.json", JSON.stringify({ dependencies: { synth: "1" } }));
+    write("src/main.ts", "ok");
+    write("node_modules/synth/package.json", JSON.stringify({ name: "synth", version: "1", license: "MIT" }));
+    write("node_modules/synth/LICENSE", "Synth MIT notice");
+    write("node_modules/synth/.git/config", "GIT_CREDENTIAL_SECRET");
+    write("node_modules/synth/.env/secrets.txt", "ENV_DIR_SECRET");
+    symlinkSync(join(root, "node_modules/synth/.git/config"), join(root, "node_modules/synth/LICENSE_GIT"));
+    symlinkSync(join(root, "node_modules/synth/.env/secrets.txt"), join(root, "node_modules/synth/NOTICE_ENV"));
+
+    // 1. prepareSource() THIRD_PARTY_NOTICES.txt must exclude symlinks into .git/ and .env/ subdirectories.
+    const out = join(root, ".tmp", "bundle");
+    prepareSource(out, root);
+    const noticesTxt = readFileSync(join(out, "THIRD_PARTY_NOTICES.txt"), "utf8");
+    assert.match(noticesTxt, /Synth MIT notice/);
+    assert.doesNotMatch(noticesTxt, /GIT_CREDENTIAL_SECRET/);
+    assert.doesNotMatch(noticesTxt, /ENV_DIR_SECRET/);
+
+    // 2. copyVendorTreeSafe() must exclude outside symlinks, dotfiles, .git, and key files when staging playwright-core.
+    const vendorSrc = join(root, "vendor-pkg");
+    mkdirSync(join(vendorSrc, ".git"), { recursive: true });
+    writeFileSync(join(vendorSrc, "package.json"), JSON.stringify({ name: "playwright-core", version: "1.0.0", license: "Apache-2.0" }));
+    writeFileSync(join(vendorSrc, "index.js"), "export const ok = true;");
+    writeFileSync(join(vendorSrc, ".env"), "VENDOR_ENV_SECRET=1");
+    writeFileSync(join(vendorSrc, "cert.pem"), "PRIVATE_KEY_DATA");
+    writeFileSync(join(vendorSrc, ".git", "config"), "VENDOR_GIT_SECRET");
+    symlinkSync(outside, join(vendorSrc, "leak.txt"));
+    const vendorDest = join(root, "vendor-staged");
+    copyVendorTreeSafe(vendorSrc, vendorDest);
+    assert.equal(existsSync(join(vendorDest, "index.js")), true);
+    assert.equal(existsSync(join(vendorDest, "leak.txt")), false, "outside symlink must be excluded from staged vendor tree");
+    assert.equal(existsSync(join(vendorDest, ".env")), false, ".env must be excluded from staged vendor tree");
+    assert.equal(existsSync(join(vendorDest, "cert.pem")), false, "*.pem must be excluded from staged vendor tree");
+    assert.equal(existsSync(join(vendorDest, ".git")), false, ".git must be excluded from staged vendor tree");
+
+    // 3. collectCliNotices() must reject symlinks to .env or .git/config.
+    const badNoticeDir = join(root, "bad-notice-pkg");
+    mkdirSync(join(badNoticeDir, ".git"), { recursive: true });
+    writeFileSync(join(badNoticeDir, "package.json"), JSON.stringify({ name: "bad-pkg", version: "1.0.0", license: "MIT" }));
+    writeFileSync(join(badNoticeDir, ".env"), "CLI_ENV_SECRET=1");
+    symlinkSync(join(badNoticeDir, ".env"), join(badNoticeDir, "NOTICE_ENV"));
+    assert.throws(
+      () => collectCliNotices(new Map([["bad-pkg", badNoticeDir]])),
+      /Cannot include notice entry/,
+      "collectCliNotices must reject symlink to .env",
+    );
+    rmSync(join(badNoticeDir, "NOTICE_ENV"));
+    writeFileSync(join(badNoticeDir, ".git", "config"), "CLI_GIT_SECRET");
+    symlinkSync(join(badNoticeDir, ".git", "config"), join(badNoticeDir, "LICENSE_GIT"));
+    assert.throws(
+      () => collectCliNotices(new Map([["bad-pkg", badNoticeDir]])),
+      /Cannot include notice entry/,
+      "collectCliNotices must reject symlink into .git/",
+    );
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

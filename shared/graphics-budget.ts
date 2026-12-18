@@ -1754,6 +1754,8 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
   let rootSvgMaxW: number | null = null;
   let rootSvgMaxH: number | null = null;
   let rootSvgVbScale = 1;
+  let rootMaxDrawVbScale = 1;
+  let maxCumScale = 1;
   let globalMinElementScale = 1;
   const openStack: Array<{ tag: string; ids: string[]; cumScale: number; minScale: number; strokeWidth: number }> = [];
   const edges = new _Map<
@@ -3015,6 +3017,9 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
               const vbMagScale = _MathMax(1, effW / vbW, effH / vbH);
               if (openStack.length === 0) {
                 rootSvgVbScale = _MathMax(rootSvgVbScale, vbMagScale);
+                const drawEffW = maxWPx ?? MAX_SURFACE_DIM;
+                const drawEffH = maxHPx ?? MAX_SURFACE_DIM;
+                rootMaxDrawVbScale = _MathMax(rootMaxDrawVbScale, _MathMax(1, drawEffW / vbW, drawEffH / vbH));
               }
               nextCumScale *= vbMagScale;
               if (!_isFinite(nextCumScale) || nextCumScale > MAX_SVG_TRANSFORM_SCALE) {
@@ -3261,6 +3266,10 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       }
     }
 
+    if (nextCumScale > maxCumScale) {
+      maxCumScale = nextCumScale;
+    }
+
     if (!selfClosing) {
       if (openStack.length >= 512) {
         return { ok: false, reason: "SVG payload nesting depth exceeds inspection limit (512)" };
@@ -3277,6 +3286,27 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
 
   if (hasOversizedGeom && (filterCount > 0 || hasFilterRef || patternCount > 0 || markerCount > 0 || maskCount > 0)) {
     return { ok: false, reason: "SVG filtered, patterned, masked, or marker element geometry exceeds safety limit" };
+  }
+
+  // When a viewport-less root `<svg viewBox="...">` (omitting `width` and/or `height`) is rendered
+  // into a large destination rect (e.g. `drawImage(img, 0, 0, 4096, 4096)` or `<img width="4096">`),
+  // Blink scales its viewBox to `MAX_SURFACE_DIM`. Keep pure vector icons like `viewBox="0 0 24 24"`
+  // allowed, but enforce `MAX_SVG_TRANSFORM_SCALE` at `MAX_SURFACE_DIM` whenever filters, patterns,
+  // masks, or markers are present so filter radii cannot be amplified by up to 27x in device space.
+  const hasScaleSensitiveEffects =
+    filterCount > 0 || hasFilterRef || patternCount > 0 || markerCount > 0 || maskCount > 0;
+  const rootDrawScaleRatio =
+    hasScaleSensitiveEffects && rootMaxDrawVbScale > rootSvgVbScale
+      ? rootMaxDrawVbScale / _MathMax(1, rootSvgVbScale)
+      : 1;
+  if (rootDrawScaleRatio > 1) {
+    const worstDrawScale = maxCumScale * rootDrawScaleRatio;
+    if (!_isFinite(worstDrawScale) || worstDrawScale > MAX_SVG_TRANSFORM_SCALE) {
+      return {
+        ok: false,
+        reason: `SVG viewBox magnification scale exceeds safety limit (${MAX_SVG_TRANSFORM_SCALE})`,
+      };
+    }
   }
 
   // Fold `<use>` -> `<symbol viewBox>` / `<svg viewBox>` viewport-to-viewBox magnification and
@@ -3633,7 +3663,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       }
       const sc = evalTransitiveScale(step.value);
       if (sc < 0) return { ok: false, reason: "SVG payload contains cyclic reference" };
-      if (sc > MAX_SVG_TRANSFORM_SCALE) {
+      if (sc * rootDrawScaleRatio > MAX_SVG_TRANSFORM_SCALE) {
         return { ok: false, reason: `SVG payload exceeds maximum transitive transform scale (${MAX_SVG_TRANSFORM_SCALE})` };
       }
     }
@@ -3650,7 +3680,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       const mScale = (_ReflectApply(_MapGet, markerStrokeUnits, [entry.targetId]) as boolean | undefined)
         ? entry.markerStrokeScale
         : 1;
-      const totalSc = sc < 0 ? -1 : entry.callerScale * mScale * sc;
+      const totalSc = sc < 0 ? -1 : entry.callerScale * mScale * sc * rootDrawScaleRatio;
       if (totalSc < 0 || !_isFinite(totalSc) || totalSc > MAX_SVG_TRANSFORM_SCALE) {
         return { ok: false, reason: `SVG payload exceeds maximum transitive transform scale (${MAX_SVG_TRANSFORM_SCALE})` };
       }
@@ -3814,8 +3844,56 @@ export function inspectSvgPayload(bytes: Uint8Array, mimeType?: string): { ok: t
 }
 
 export type EncodedImageInspectionResult =
-  | { ok: true; width: number; height: number; format: "png" | "gif" | "jpeg" | "webp" | "bmp" | "ico" | "avif" }
+  | {
+      ok: true;
+      width: number;
+      height: number;
+      format: "png" | "gif" | "jpeg" | "webp" | "bmp" | "ico" | "avif";
+      /** True when EXIF Orientation (5..8) or AVIF `irot` (90/270 deg) swaps display width & height. */
+      swappedOrientation?: boolean;
+      /** True when orientation metadata is ambiguous/conflicting so both [w,h] and [h,w] must be bounded. */
+      maybeRotated?: boolean;
+    }
   | { ok: false; isSvg?: boolean; reason: string };
+
+/**
+ * Inspect a TIFF/EXIF header starting at `bytes[start..end)` for IFD0 tag 0x0112 (Orientation).
+ * Returns `"swapped"` for 90°/270° orientations (5..8), `"normal"` for 1..4 or absent tag,
+ * and `"ambiguous"` for malformed/unparseable EXIF payloads so callers fail safe.
+ */
+function inspectTiffOrientation(bytes: Uint8Array, start: number, end: number): "swapped" | "normal" | "ambiguous" {
+  if (end - start < 8) return "ambiguous";
+  let le = false;
+  if (bytes[start] === 0x49 && bytes[start + 1] === 0x49) {
+    le = true;
+  } else if (bytes[start] === 0x4d && bytes[start + 1] === 0x4d) {
+    le = false;
+  } else {
+    return "ambiguous";
+  }
+  const read16 = (off: number): number => (le ? imgU16le(bytes, off) : imgU16be(bytes, off));
+  const read32 = (off: number): number => (le ? imgU32le(bytes, off) : imgU32be(bytes, off));
+  if (read16(start + 2) !== 42) return "ambiguous";
+  const ifdOff = read32(start + 4);
+  if (ifdOff < 8 || start + ifdOff + 2 > end) return "ambiguous";
+  const ifdPos = start + ifdOff;
+  const entryCount = read16(ifdPos);
+  if (entryCount > 256 || ifdPos + 2 + entryCount * 12 > end) return "ambiguous";
+  for (let i = 0; i < entryCount; i++) {
+    const ePos = ifdPos + 2 + i * 12;
+    const tag = read16(ePos);
+    if (tag === 0x0112) {
+      const type = read16(ePos + 2);
+      const count = read32(ePos + 4);
+      if (type !== 3 || count < 1) return "ambiguous";
+      const val = read16(ePos + 8);
+      if (val >= 5 && val <= 8) return "swapped";
+      if (val >= 1 && val <= 4) return "normal";
+      return "ambiguous";
+    }
+  }
+  return "normal";
+}
 
 /**
  * Inspect an encoded image byte buffer BEFORE invoking Chromium's native image decoder
@@ -3839,7 +3917,39 @@ export function inspectEncodedImageDimensions(
     const width = imgU32be(bytes, 16);
     const height = imgU32be(bytes, 20);
     if (width < 1 || height < 1) return { ok: false, reason: "invalid PNG dimensions" };
-    return { ok: true, width, height, format: "png" };
+    // Bounded walk for PNG `eXIf` chunks so EXIF 90°/270° orientation swaps are accounted for.
+    let swappedOrientation = false;
+    let sawNormalOrientation = false;
+    let maybeRotated = false;
+    let pos = 8;
+    let chunks = 0;
+    while (pos + 12 <= bytes.length && chunks < 4096) {
+      chunks++;
+      const chunkLen = imgU32be(bytes, pos);
+      const bodyStart = pos + 8;
+      const bodyEnd = bodyStart + chunkLen;
+      if (bodyEnd + 4 > bytes.length) break;
+      if (imgMatch4(bytes, pos + 4, 0x65, 0x58, 0x49, 0x66)) {
+        // `eXIf` chunk
+        const exifRes = inspectTiffOrientation(bytes, bodyStart, bodyEnd);
+        if (exifRes === "swapped") swappedOrientation = true;
+        else if (exifRes === "normal") sawNormalOrientation = true;
+        else maybeRotated = true;
+      } else if (imgMatch4(bytes, pos + 4, 0x49, 0x45, 0x4e, 0x44)) {
+        break; // IEND
+      }
+      pos = bodyEnd + 4;
+    }
+    if (chunks >= 4096 && pos + 12 <= bytes.length) maybeRotated = true;
+    if (swappedOrientation && sawNormalOrientation) maybeRotated = true;
+    return {
+      ok: true,
+      width,
+      height,
+      format: "png",
+      ...(swappedOrientation ? { swappedOrientation: true } : {}),
+      ...(maybeRotated ? { maybeRotated: true } : {}),
+    };
   }
 
   // GIF87a / GIF89a
@@ -3905,6 +4015,9 @@ export function inspectEncodedImageDimensions(
     let markers = 0;
     let maxW = 0;
     let maxH = 0;
+    let swappedOrientation = false;
+    let sawNormalOrientation = false;
+    let maybeRotated = false;
     while (pos + 1 < bytes.length && markers < 4096) {
       while (pos < bytes.length && bytes[pos] !== 0xff) pos++;
       while (pos < bytes.length && bytes[pos] === 0xff) pos++;
@@ -3916,6 +4029,17 @@ export function inspectEncodedImageDimensions(
       if (pos + 2 > bytes.length) return { ok: false, reason: "truncated JPEG marker" };
       const segLen = imgU16be(bytes, pos);
       if (segLen < 2 || pos + segLen > bytes.length) return { ok: false, reason: "invalid JPEG segment length" };
+      if (marker === 0xe1 && segLen >= 6 && imgMatch4(bytes, pos + 2, 0x45, 0x78, 0x69, 0x66)) {
+        // APP1 Exif segment (`Exif\0\0` + TIFF header)
+        if (segLen >= 8 && bytes[pos + 6] === 0x00 && bytes[pos + 7] === 0x00) {
+          const exifRes = inspectTiffOrientation(bytes, pos + 8, pos + segLen);
+          if (exifRes === "swapped") swappedOrientation = true;
+          else if (exifRes === "normal") sawNormalOrientation = true;
+          else maybeRotated = true;
+        } else {
+          maybeRotated = true;
+        }
+      }
       const isSof =
         (marker >= 0xc0 && marker <= 0xc3) ||
         (marker >= 0xc5 && marker <= 0xc7) ||
@@ -3935,7 +4059,15 @@ export function inspectEncodedImageDimensions(
       return { ok: false, reason: "JPEG exceeds maximum marker count" };
     }
     if (maxW < 1 || maxH < 1) return { ok: false, reason: "missing JPEG SOF dimensions" };
-    return { ok: true, width: maxW, height: maxH, format: "jpeg" };
+    if (swappedOrientation && sawNormalOrientation) maybeRotated = true;
+    return {
+      ok: true,
+      width: maxW,
+      height: maxH,
+      format: "jpeg",
+      ...(swappedOrientation ? { swappedOrientation: true } : {}),
+      ...(maybeRotated ? { maybeRotated: true } : {}),
+    };
   }
 
   // WebP (RIFF .... WEBP)
@@ -3944,6 +4076,9 @@ export function inspectEncodedImageDimensions(
     let chunks = 0;
     let maxW = 0;
     let maxH = 0;
+    let swappedOrientation = false;
+    let sawNormalOrientation = false;
+    let maybeRotated = false;
     while (pos + 8 <= bytes.length && chunks < 512) {
       chunks++;
       const size = imgU32le(bytes, pos + 4);
@@ -3974,6 +4109,16 @@ export function inspectEncodedImageDimensions(
         const fh = imgU24le(bytes, body + 9) + 1;
         maxW = _MathMax(maxW, fx + fw);
         maxH = _MathMax(maxH, fy + fh);
+      } else if (imgMatch4(bytes, pos, 0x45, 0x58, 0x49, 0x46)) {
+        // WebP EXIF chunk (raw TIFF header or optional `Exif\0\0` prefix)
+        const tiffStart =
+          size >= 6 && imgMatch4(bytes, body, 0x45, 0x78, 0x69, 0x66) && bytes[body + 4] === 0 && bytes[body + 5] === 0
+            ? body + 6
+            : body;
+        const exifRes = inspectTiffOrientation(bytes, tiffStart, body + size);
+        if (exifRes === "swapped") swappedOrientation = true;
+        else if (exifRes === "normal") sawNormalOrientation = true;
+        else maybeRotated = true;
       }
       const next = body + size + (size & 1);
       if (next <= pos) break;
@@ -3983,7 +4128,15 @@ export function inspectEncodedImageDimensions(
       return { ok: false, reason: "WebP exceeds maximum chunk count" };
     }
     if (maxW < 1 || maxH < 1) return { ok: false, reason: "invalid WebP dimensions" };
-    return { ok: true, width: maxW, height: maxH, format: "webp" };
+    if (swappedOrientation && sawNormalOrientation) maybeRotated = true;
+    return {
+      ok: true,
+      width: maxW,
+      height: maxH,
+      format: "webp",
+      ...(swappedOrientation ? { swappedOrientation: true } : {}),
+      ...(maybeRotated ? { maybeRotated: true } : {}),
+    };
   }
 
   // BMP ("BM")
@@ -4106,12 +4259,17 @@ export function inspectEncodedImageDimensions(
               const equalPic = readBits(1);
               if (equalPic < 0) return null;
               if (equalPic) {
+                // AV1 Bitstream Spec §4.10.3: uvlc() consumes 1-bit flags until it reads
+                // a terminating `1` bit, even when `leadingZeros >= 32` (returning 0xFFFFFFFF).
+                // Failing to consume the terminating `1` bit at `leadingZeros === 32` desyncs
+                // `decoder_model_info_present_flag` and lets a 65535x65535 frame spoof as 1x1.
                 let leadingZeros = 0;
-                while (leadingZeros < 32) {
+                for (;;) {
                   const b = readBits(1);
                   if (b < 0) return null;
                   if (b === 1) break;
                   leadingZeros++;
+                  if (leadingZeros > 64) return null;
                 }
                 if (leadingZeros < 32 && readBits(leadingZeros) < 0) return null;
               }
@@ -4156,6 +4314,8 @@ export function inspectEncodedImageDimensions(
 
         let maxW = 0;
         let maxH = 0;
+        let avifSwappedOrientation = false;
+        let avifMaybeRotated = false;
         let av1ConfigSeqCount = 0;
         let av1ItemSeqCount = 0;
         let hasAv1CodecBox = false;
@@ -4302,6 +4462,14 @@ export function inspectEncodedImageDimensions(
             } else if (imgMatch4(bytes, p + 4, 0x69, 0x73, 0x70, 0x65) && bodyStart + 12 <= bodyEnd) {
               maxW = _MathMax(maxW, imgU32be(bytes, bodyStart + 4));
               maxH = _MathMax(maxH, imgU32be(bytes, bodyStart + 8));
+            } else if (imgMatch4(bytes, p + 4, 0x69, 0x72, 0x6f, 0x74)) {
+              // ImageRotation (`irot`, ISO/IEC 23008-12 §6.5.10): 1-byte angle (0=0°, 1=90°, 2=180°, 3=270°).
+              if (bodyStart < bodyEnd) {
+                const angle = bytes[bodyStart] & 0x03;
+                if (angle === 1 || angle === 3) avifSwappedOrientation = true;
+              } else {
+                avifMaybeRotated = true;
+              }
             } else if (imgMatch4(bytes, p + 4, 0x61, 0x76, 0x31, 0x43) && bodyStart + 4 <= bodyEnd) {
               hasAv1CodecBox = true;
               if (curTrack) curTrack.isAv1 = true;
@@ -4344,6 +4512,7 @@ export function inspectEncodedImageDimensions(
                   _StringFromCharCode(bytes[typeOff], bytes[typeOff + 1], bytes[typeOff + 2], bytes[typeOff + 3]);
                 itemTypes[itemId] = tStr;
                 if (tStr === "hvc1" || tStr === "hev1") hasUnsupportedCodec = true;
+                if (tStr === "Exif") avifMaybeRotated = true;
               }
             } else if (imgMatch4(bytes, p + 4, 0x69, 0x6c, 0x6f, 0x63) && bodyStart + 8 <= bodyEnd) {
               // ItemLocationBox (`iloc`, ISO/IEC 14496-12 §8.11.3)
@@ -4744,7 +4913,14 @@ export function inspectEncodedImageDimensions(
         if ((hasMediaData || hasAv1CodecBox) && av1ConfigSeqCount + av1ItemSeqCount === 0) {
           return { ok: false, reason: "AVIF media payload missing parseable AV1 sequence header" };
         }
-        return { ok: true, width: maxW, height: maxH, format: "avif" };
+        return {
+          ok: true,
+          width: maxW,
+          height: maxH,
+          format: "avif",
+          ...(avifSwappedOrientation ? { swappedOrientation: true } : {}),
+          ...(avifMaybeRotated ? { maybeRotated: true } : {}),
+        };
       }
     }
   }
@@ -7011,7 +7187,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
   const origCreateImageBitmap = typeof createImageBitmap === "function" ? createImageBitmap : undefined;
   if (origCreateImageBitmap) {
-    const sanitizeBitmapOptions = (rawOpts: unknown, srcDims: [number, number] | null): ImageBitmapOptions | undefined => {
+    const sanitizeBitmapOptions = (
+      rawOpts: unknown,
+      srcDims: [number, number] | null,
+      allowSwapOrientation = false,
+    ): ImageBitmapOptions | undefined => {
       if (!isWebIdlObject(rawOpts)) return rawOpts as undefined;
       const optsObj = rawOpts as Record<string, unknown>;
       const clean = _ObjectCreate(null) as Record<string, unknown>;
@@ -7028,16 +7208,24 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       if (srcDims && hasW !== hasH) {
         const [srcW, srcH] = srcDims;
         if (resizeW !== undefined) {
-          const estH = (resizeW * srcH) / srcW;
-          if (estH > maxDim) {
+          const estHNormal = (resizeW * srcH) / srcW;
+          const estHSwapped = allowSwapOrientation ? (resizeW * srcW) / srcH : 0;
+          if (estHNormal > maxDim || estHSwapped > maxDim) {
+            const useSwapped = allowSwapOrientation && estHSwapped > estHNormal;
+            const effSrcW = useSwapped ? srcH : srcW;
+            const effSrcH = useSwapped ? srcW : srcH;
             resizeH = maxDim;
-            resizeW = capDim((maxDim * srcW) / srcH, 1);
+            resizeW = capDim((maxDim * effSrcW) / effSrcH, 1);
           }
         } else if (resizeH !== undefined) {
-          const estW = (resizeH * srcW) / srcH;
-          if (estW > maxDim) {
+          const estWNormal = (resizeH * srcW) / srcH;
+          const estWSwapped = allowSwapOrientation ? (resizeH * srcH) / srcW : 0;
+          if (estWNormal > maxDim || estWSwapped > maxDim) {
+            const useSwapped = allowSwapOrientation && estWSwapped > estWNormal;
+            const effSrcW = useSwapped ? srcH : srcW;
+            const effSrcH = useSwapped ? srcW : srcH;
             resizeW = maxDim;
-            resizeH = capDim((maxDim * srcH) / srcW, 1);
+            resizeH = capDim((maxDim * effSrcH) / effSrcW, 1);
           }
         }
       } else if (!srcDims && hasW !== hasH) {
@@ -7050,15 +7238,27 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       return clean as ImageBitmapOptions;
     };
 
-    const estimateOutputBytes = (srcDims: [number, number] | null, bitmapOptions?: ImageBitmapOptions): number => {
+    const estimateOutputBytes = (
+      srcDims: [number, number] | null,
+      bitmapOptions?: ImageBitmapOptions,
+      allowSwapOrientation = false,
+    ): number => {
       const rw = bitmapOptions?.resizeWidth;
       const rh = bitmapOptions?.resizeHeight;
       let w = rw ?? srcDims?.[0] ?? 0;
       let h = rh ?? srcDims?.[1] ?? 0;
       if (rw !== undefined && rh === undefined && srcDims) {
-        h = _MathMin(maxDim, _MathMax(1, _MathFloor((rw * srcDims[1]) / srcDims[0])));
+        const hNormal = _MathMin(maxDim, _MathMax(1, _MathFloor((rw * srcDims[1]) / srcDims[0])));
+        const hSwapped = allowSwapOrientation
+          ? _MathMin(maxDim, _MathMax(1, _MathFloor((rw * srcDims[0]) / srcDims[1])))
+          : 0;
+        h = _MathMax(hNormal, hSwapped);
       } else if (rh !== undefined && rw === undefined && srcDims) {
-        w = _MathMin(maxDim, _MathMax(1, _MathFloor((rh * srcDims[0]) / srcDims[1])));
+        const wNormal = _MathMin(maxDim, _MathMax(1, _MathFloor((rh * srcDims[0]) / srcDims[1])));
+        const wSwapped = allowSwapOrientation
+          ? _MathMin(maxDim, _MathMax(1, _MathFloor((rh * srcDims[1]) / srcDims[0])))
+          : 0;
+        w = _MathMax(wNormal, wSwapped);
       }
       return w > 0 && h > 0 ? _MathMin(w, maxDim) * _MathMin(h, maxDim) * 4 : 0;
     };
@@ -7084,6 +7284,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             return undefined as unknown as ImageBitmap;
           }
           const actualDims = readDimPair(bm, origImageBitmapWidthGet, origImageBitmapHeightGet);
+          if (actualDims && (actualDims[0] > maxDim || actualDims[1] > maxDim)) {
+            closeBitmapSafe(bm);
+            throw new _RangeError(
+              `createImageBitmap output dimensions (${actualDims[0]}x${actualDims[1]}) exceed maximum ${maxDim}.`,
+            );
+          }
           const actualBytes = actualDims ? actualDims[0] * actualDims[1] * 4 : estBytes;
           try {
             const actualRollback = graphicsBudget.reserve(actualBytes, "createImageBitmap");
@@ -7212,20 +7418,30 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             : [immutableBlob, sx, sy, sw, sh];
           return runBudgetedBitmap(callArgs, estimateOutputBytes(cropDims, cropCleanOpts), ownerEpoch);
         }
-        const cleanOpts = hasOpts ? sanitizeBitmapOptions(rawOptsSnap, srcDims) : undefined;
+        const snapOrientation =
+          rawOptsSnap && typeof rawOptsSnap === "object"
+            ? (rawOptsSnap as Record<string, unknown>).imageOrientation
+            : undefined;
+        const appliesOrientation = snapOrientation !== "none";
+        const effectiveSrcDims: [number, number] =
+          appliesOrientation && inspected.swappedOrientation && !inspected.maybeRotated
+            ? [inspected.height, inspected.width]
+            : srcDims;
+        const allowSwapOrientation = appliesOrientation && Boolean(inspected.maybeRotated || inspected.swappedOrientation);
+        const cleanOpts = hasOpts ? sanitizeBitmapOptions(rawOptsSnap, effectiveSrcDims, allowSwapOrientation) : undefined;
         const hasResize = cleanOpts?.resizeWidth !== undefined || cleanOpts?.resizeHeight !== undefined;
         if ((srcDims[0] > maxDim || srcDims[1] > maxDim) && !hasResize) {
           throw new _RangeError(`createImageBitmap source must not exceed ${maxDim}.`);
         }
         const callArgs = hasOpts ? [immutableBlob, cleanOpts] : [immutableBlob];
-        return runBudgetedBitmap(callArgs, estimateOutputBytes(srcDims, cleanOpts), ownerEpoch);
+        return runBudgetedBitmap(
+          callArgs,
+          estimateOutputBytes(effectiveSrcDims, cleanOpts, allowSwapOrientation),
+          ownerEpoch,
+        );
       }) as Promise<ImageBitmap>;
       return gateEpochPromise(chained, ownerEpoch, (bm) => {
-        try {
-          bm.close();
-        } catch {
-          /* ignore */
-        }
+        closeBitmapSafe(bm);
       });
     };
 
@@ -10519,6 +10735,31 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const cssStr = _String(ruleOrText);
           try {
             assertSafeCssDataImages(cssStr, `CSSStyleSheet.${method}`, maxDim);
+            if (method === "replace" && asyncEpoch) {
+              // Disallow `@import` in reused frames so `CSSStyleSheet.prototype.replace()` cannot
+              // trigger asynchronous same-origin stylesheet fetches across evaluation epochs.
+              const strippedCss = stripCssComments(cssStr);
+              if (_ReflectApply(_RegExpExec, /@import\b/i, [strippedCss]) !== null || _ReflectApply(_StringIndexOf, cssStr, ["\\"]) >= 0) {
+                throw new _RangeError("CSSStyleSheet.replace @import rules and CSS escapes are disabled in reused frames.");
+              }
+              // Neutralize any own `.then` getter on the `CSSStyleSheet` instance BEFORE invoking
+              // native `replace()` because Blink's `ScriptPromiseResolver::Resolve(this)` invokes
+              // `Get(this, "then")` synchronously before `gateEpochPromise`'s epoch check runs.
+              if (this && typeof this === "object") {
+                const ownThen = _ObjectGetOwnPropertyDescriptor(this, "then");
+                if (ownThen && ownThen.configurable === false && (!("value" in ownThen) || ownThen.value !== undefined)) {
+                  throw new _RangeError("CSSStyleSheet.replace rejected: non-configurable own 'then' property.");
+                }
+                if (!ownThen || ownThen.configurable !== false) {
+                  _ObjectDefineProperty(this, "then", {
+                    value: undefined,
+                    writable: false,
+                    configurable: false,
+                    enumerable: false,
+                  });
+                }
+              }
+            }
           } catch (err) {
             if (method === "replace") return gateEpochPromise(_PromiseReject(err), ownerEpoch);
             throw err;
@@ -10603,6 +10844,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         writable: false,
         enumerable: rpDesc.enumerable ?? true,
         value(this: unknown, def: unknown) {
+          if (asyncEpoch) {
+            // `CSS.registerProperty` permanently mutates the document's CSS property registry
+            // with no unregister API; disable it in reused frames to prevent cross-epoch poisoning/DoS.
+            throw new _Error("CSS.registerProperty is disabled in reused frames.");
+          }
           if (!isWebIdlObject(def)) {
             return _ReflectApply(origRegisterProperty, this, [def]);
           }
@@ -11221,23 +11467,242 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       });
     }
   }
+  const MAX_CANVAS_FILTER_CHARS = 1024;
+  const MAX_CANVAS_FILTER_FUNCTIONS = 8;
+  const MAX_CANVAS_BLUR_PX = 64;
+  const MAX_CANVAS_TOTAL_BLUR_PX = 128;
+  const MAX_CANVAS_SHADOW_OFFSET_PX = 1024;
+  const ALLOWED_CANVAS_FILTERS = new _Set<string>([
+    "blur",
+    "brightness",
+    "contrast",
+    "drop-shadow",
+    "grayscale",
+    "hue-rotate",
+    "invert",
+    "opacity",
+    "saturate",
+    "sepia",
+  ]);
+  const CANVAS_DYNAMIC_CSS_FN_RE = /\b(?:var|calc|min|max|clamp|env|attr|url)\s*\(/i;
+  const CANVAS_ABS_LEN_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|pt|pc|mm|cm|q|in)?$/i;
+  const parseCanvasAbsLengthPx = (token: string): number | null => {
+    const m = _ReflectApply(_RegExpExec, CANVAS_ABS_LEN_RE, [token]) as RegExpExecArray | null;
+    if (!m) return null;
+    const num = _Number(m[1]);
+    if (!_isFinite(num)) return null;
+    const unit = m[2] ? (_ReflectApply(_StringToLowerCase, m[2], []) as string) : "";
+    if (!unit) return num === 0 ? 0 : null;
+    switch (unit) {
+      case "px":
+        return num;
+      case "pt":
+        return num * (96 / 72);
+      case "pc":
+        return num * 16;
+      case "mm":
+        return num * (96 / 25.4);
+      case "cm":
+        return num * (96 / 2.54);
+      case "q":
+        return num * (96 / 101.6);
+      case "in":
+        return num * 96;
+      default:
+        return null;
+    }
+  };
+  const assertSafeCanvas2dFilterValue = (raw: string, label: string): void => {
+    if (raw.length > MAX_CANVAS_FILTER_CHARS) {
+      throw new _RangeError(`${label}.filter exceeds maximum length (${MAX_CANVAS_FILTER_CHARS} chars).`);
+    }
+    if (_ReflectApply(_StringIndexOf, raw, ["\\"]) >= 0) {
+      throw new _RangeError(`${label}.filter must not contain CSS backslash escapes.`);
+    }
+    const stripped = stripCssComments(raw);
+    const trimmed = _ReflectApply(_StringTrim, stripped, []) as string;
+    if (!trimmed) return;
+    const lowerAll = _ReflectApply(_StringToLowerCase, trimmed, []) as string;
+    if (lowerAll === "none") return;
+    let i = 0;
+    const len = trimmed.length;
+    let fnCount = 0;
+    let totalBlurPx = 0;
+    while (i < len) {
+      while (i < len && (_ReflectApply(_StringCharCodeAt, trimmed, [i]) as number) <= 0x20) i++;
+      if (i >= len) break;
+      const nameStart = i;
+      while (i < len) {
+        const ch = _ReflectApply(_StringCharCodeAt, trimmed, [i]) as number;
+        if ((ch >= 0x61 && ch <= 0x7a) || (ch >= 0x41 && ch <= 0x5a) || ch === 0x2d) {
+          i++;
+        } else {
+          break;
+        }
+      }
+      if (i === nameStart || i >= len || (_ReflectApply(_StringCharCodeAt, trimmed, [i]) as number) !== 0x28) {
+        throw new _RangeError(`${label}.filter uses disallowed or malformed CSS filter syntax.`);
+      }
+      const fnName = _ReflectApply(
+        _StringToLowerCase,
+        _ReflectApply(_StringSlice, trimmed, [nameStart, i]),
+        [],
+      ) as string;
+      if (!(_ReflectApply(_SetHas, ALLOWED_CANVAS_FILTERS, [fnName]) as boolean)) {
+        throw new _RangeError(`${label}.filter function '${fnName}' is not allowed.`);
+      }
+      if (++fnCount > MAX_CANVAS_FILTER_FUNCTIONS) {
+        throw new _RangeError(`${label}.filter exceeds maximum function chain length (${MAX_CANVAS_FILTER_FUNCTIONS}).`);
+      }
+      // Scan balanced parentheses for the filter function argument list.
+      i++; // skip '('
+      const argStart = i;
+      let depth = 1;
+      while (i < len && depth > 0) {
+        const ch = _ReflectApply(_StringCharCodeAt, trimmed, [i]) as number;
+        if (ch === 0x28) {
+          depth++;
+          if (depth > 2) throw new _RangeError(`${label}.filter nested parentheses exceed limit.`);
+        } else if (ch === 0x29) {
+          depth--;
+          if (depth === 0) break;
+        }
+        i++;
+      }
+      if (depth !== 0) {
+        throw new _RangeError(`${label}.filter has unbalanced parentheses.`);
+      }
+      const argRaw = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, trimmed, [argStart, i]), []) as string;
+      i++; // skip ')'
+      if (_ReflectApply(_RegExpExec, CANVAS_DYNAMIC_CSS_FN_RE, [argRaw]) !== null) {
+        throw new _RangeError(`${label}.filter must not use dynamic CSS functions inside ${fnName}().`);
+      }
+      if (fnName === "blur") {
+        if (argRaw.length > 0) {
+          const px = parseCanvasAbsLengthPx(argRaw);
+          if (px === null || px < 0 || px > MAX_CANVAS_BLUR_PX) {
+            throw new _RangeError(`${label}.filter blur() radius must be an absolute length <= ${MAX_CANVAS_BLUR_PX}px.`);
+          }
+          totalBlurPx += px;
+          if (totalBlurPx > MAX_CANVAS_TOTAL_BLUR_PX) {
+            throw new _RangeError(`${label}.filter cumulative blur radius exceeds ${MAX_CANVAS_TOTAL_BLUR_PX}px.`);
+          }
+        }
+      } else if (fnName === "drop-shadow") {
+        // Strip at most one nested color function (e.g. `rgba(0, 0, 0, 0.5)`) so length tokens can be validated cleanly.
+        let flat = "";
+        let pDepth = 0;
+        let inColorFn = false;
+        let colorFnCount = 0;
+        for (let k = 0; k < argRaw.length; k++) {
+          const ch = _ReflectApply(_StringCharCodeAt, argRaw, [k]) as number;
+          if (ch === 0x28) {
+            pDepth++;
+            if (pDepth === 1) {
+              // Backtrack over the color function identifier we just appended.
+              let cut = flat.length;
+              while (cut > 0) {
+                const fc = _ReflectApply(_StringCharCodeAt, flat, [cut - 1]) as number;
+                if ((fc >= 0x61 && fc <= 0x7a) || (fc >= 0x41 && fc <= 0x5a) || fc === 0x2d) cut--;
+                else break;
+              }
+              flat = _ReflectApply(_StringSlice, flat, [0, cut]) as string;
+              inColorFn = true;
+              if (++colorFnCount > 1) {
+                throw new _RangeError(`${label}.filter drop-shadow() accepts at most one color function.`);
+              }
+            }
+          } else if (ch === 0x29) {
+            if (pDepth > 0) pDepth--;
+            if (pDepth === 0) {
+              inColorFn = false;
+              flat += " ";
+            }
+          } else if (!inColorFn) {
+            flat += _StringFromCharCode(ch);
+          }
+        }
+        const lengths: number[] = [];
+        let nonLenTokens = 0;
+        let tPos = 0;
+        while (tPos < flat.length) {
+          while (tPos < flat.length && (_ReflectApply(_StringCharCodeAt, flat, [tPos]) as number) <= 0x20) tPos++;
+          if (tPos >= flat.length) break;
+          const tStart = tPos;
+          while (tPos < flat.length && (_ReflectApply(_StringCharCodeAt, flat, [tPos]) as number) > 0x20) tPos++;
+          const tok = _ReflectApply(_StringSlice, flat, [tStart, tPos]) as string;
+          const firstCh = _ReflectApply(_StringCharCodeAt, tok, [0]) as number;
+          const looksNumeric =
+            (firstCh >= 0x30 && firstCh <= 0x39) || firstCh === 0x2b || firstCh === 0x2d || firstCh === 0x2e;
+          if (looksNumeric) {
+            const px = parseCanvasAbsLengthPx(tok);
+            if (px === null) {
+              throw new _RangeError(`${label}.filter drop-shadow() requires absolute length units.`);
+            }
+            lengths[lengths.length] = px;
+          } else {
+            nonLenTokens++;
+          }
+        }
+        if (lengths.length < 2 || lengths.length > 3 || nonLenTokens + colorFnCount > 1) {
+          throw new _RangeError(`${label}.filter drop-shadow() has invalid arguments.`);
+        }
+        if (
+          _MathAbs(lengths[0]) > MAX_CANVAS_SHADOW_OFFSET_PX ||
+          _MathAbs(lengths[1]) > MAX_CANVAS_SHADOW_OFFSET_PX
+        ) {
+          throw new _RangeError(`${label}.filter drop-shadow() offset exceeds ${MAX_CANVAS_SHADOW_OFFSET_PX}px.`);
+        }
+        if (lengths.length === 3) {
+          if (lengths[2] < 0 || lengths[2] > MAX_CANVAS_BLUR_PX) {
+            throw new _RangeError(`${label}.filter drop-shadow() blur radius must be <= ${MAX_CANVAS_BLUR_PX}px.`);
+          }
+          totalBlurPx += lengths[2];
+          if (totalBlurPx > MAX_CANVAS_TOTAL_BLUR_PX) {
+            throw new _RangeError(`${label}.filter cumulative blur radius exceeds ${MAX_CANVAS_TOTAL_BLUR_PX}px.`);
+          }
+        }
+      }
+    }
+  };
   const wrapCanvas2dFilter = (proto: object, label: string): void => {
     const desc = _ObjectGetOwnPropertyDescriptor(proto, "filter");
-    if (!desc || desc.configurable === false || typeof desc.set !== "function") return;
-    const origGet = desc.get;
-    const origSet = desc.set;
-    _ObjectDefineProperty(proto, "filter", {
-      configurable: false,
-      enumerable: desc.enumerable ?? true,
-      get(this: unknown) {
-        return typeof origGet === "function" ? _ReflectApply(origGet, this, []) : undefined;
-      },
-      set(this: unknown, value: unknown) {
-        const valStr = value == null ? "" : _String(value);
-        assertSafeCssDataImages(valStr, `${label}.filter`, maxDim);
-        _ReflectApply(origSet, this, [valStr]);
-      },
-    });
+    if (desc && desc.configurable !== false && typeof desc.set === "function") {
+      const origGet = desc.get;
+      const origSet = desc.set;
+      _ObjectDefineProperty(proto, "filter", {
+        configurable: false,
+        enumerable: desc.enumerable ?? true,
+        get(this: unknown) {
+          return typeof origGet === "function" ? _ReflectApply(origGet, this, []) : undefined;
+        },
+        set(this: unknown, value: unknown) {
+          const valStr = value == null ? "" : _String(value);
+          assertSafeCssDataImages(valStr, `${label}.filter`, maxDim);
+          assertSafeCanvas2dFilterValue(valStr, label);
+          _ReflectApply(origSet, this, [valStr]);
+        },
+      });
+    }
+    const sbDesc = _ObjectGetOwnPropertyDescriptor(proto, "shadowBlur");
+    if (sbDesc && sbDesc.configurable !== false && typeof sbDesc.set === "function") {
+      const origSbGet = sbDesc.get;
+      const origSbSet = sbDesc.set;
+      _ObjectDefineProperty(proto, "shadowBlur", {
+        configurable: false,
+        enumerable: sbDesc.enumerable ?? true,
+        get(this: unknown) {
+          return typeof origSbGet === "function" ? _ReflectApply(origSbGet, this, []) : undefined;
+        },
+        set(this: unknown, value: unknown) {
+          const blurPx = _Number(value);
+          if (_isFinite(blurPx) && blurPx > MAX_CANVAS_BLUR_PX) {
+            throw new _RangeError(`${label}.shadowBlur (${blurPx}) exceeds maximum ${MAX_CANVAS_BLUR_PX}.`);
+          }
+          _ReflectApply(origSbSet, this, [blurPx]);
+        },
+      });
+    }
   };
   if (typeof CanvasRenderingContext2D !== "undefined") {
     wrapPathBuilderMethods(CanvasRenderingContext2D.prototype, "CanvasRenderingContext2D", true);

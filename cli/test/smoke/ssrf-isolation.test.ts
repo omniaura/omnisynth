@@ -4575,3 +4575,210 @@ test("Pass 59: real Chromium render host seals FormData/FontFaceSet/document.fon
     await host.close();
   }
 });
+
+test("Pass 60 real Chromium: sealed host singletons, SecureContext IPC Promise lockdown, CSSStyleSheet.replace instance .then/@import, WindowProperties, CSS.registerProperty/highlights, Canvas2D filter/shadowBlur, PannerNode HRTF & createFeedbackDelay caps", async () => {
+  const host = await openRenderHost({ seed: 1, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+
+    const check = await host.page.evaluate(async () => {
+      // 1. Persistent host singletons must be non-extensible so Epoch 1 cannot shadow `document.dispatchEvent` / `document.createElement`.
+      const singletonResults: Record<string, boolean> = {};
+      const singletons: Array<[string, unknown]> = [
+        ["document", document],
+        ["documentElement", document.documentElement],
+        ["head", document.head],
+        ["body", document.body],
+        ["navigator", navigator],
+        ["screen", screen],
+        ["history", history],
+        ["visualViewport", visualViewport],
+        ["CSS", CSS],
+      ];
+      for (const [k, obj] of singletons) {
+        if (obj && (typeof obj === "object" || typeof obj === "function")) {
+          singletonResults[k] = !Object.isExtensible(obj);
+        }
+      }
+      let docDispatchShadowBlocked = false;
+      try {
+        Object.defineProperty(document, "dispatchEvent", {
+          configurable: false,
+          writable: false,
+          value: () => false,
+        });
+      } catch {
+        docDispatchShadowBlocked = true;
+      }
+
+      // 2. SecureContext browser-IPC Promise APIs must be disabled.
+      const docApiBlocked: Record<string, boolean> = {};
+      for (const m of ["hasUnpartitionedCookieAccess", "exitPictureInPicture", "browsingTopics", "hasPrivateToken", "hasRedemptionRecord"]) {
+        const fn = (document as unknown as Record<string, unknown>)[m];
+        if (typeof fn === "function") {
+          try {
+            (fn as () => unknown).call(document);
+            docApiBlocked[m] = false;
+          } catch {
+            docApiBlocked[m] = true;
+          }
+        } else {
+          docApiBlocked[m] = true;
+        }
+      }
+      const navApiBlocked =
+        (navigator as unknown as Record<string, unknown>).createAuctionNonce === undefined &&
+        (navigator as unknown as Record<string, unknown>).login === undefined &&
+        (navigator as unknown as Record<string, unknown>).protectedAudience === undefined &&
+        (navigator as unknown as Record<string, unknown>).registerProtocolHandler === undefined;
+      const cssHighlightsBlocked =
+        (CSS as unknown as Record<string, unknown>).highlights === undefined &&
+        (globalThis as unknown as Record<string, unknown>).Highlight === undefined &&
+        (globalThis as unknown as Record<string, unknown>).HighlightRegistry === undefined &&
+        (globalThis as unknown as Record<string, unknown>).launchQueue === undefined &&
+        (globalThis as unknown as Record<string, unknown>).crashReport === undefined;
+
+      // 3. CSSStyleSheet.prototype.replace must reject @import and neutralize instance .then getters.
+      let cssImportRejected = false;
+      let cssInstanceThenFired = false;
+      const sheet1 = new CSSStyleSheet();
+      try {
+        await sheet1.replace('@import url("/index.html");');
+      } catch {
+        cssImportRejected = true;
+      }
+      const sheet2 = new CSSStyleSheet();
+      Object.defineProperty(sheet2, "then", {
+        configurable: true,
+        get() {
+          cssInstanceThenFired = true;
+          return undefined;
+        },
+      });
+      await sheet2.replace("body { color: #000; }").catch(() => {});
+
+      // 4. CSS.registerProperty must throw in reused frames.
+      let regPropBlocked = false;
+      try {
+        (CSS as unknown as { registerProperty: (d: Record<string, unknown>) => void }).registerProperty({
+          name: "--p60-test",
+          syntax: "*",
+          inherits: false,
+        });
+      } catch {
+        regPropBlocked = true;
+      }
+
+      // 5. WindowProperties must reject EventTarget.prototype.{addEventListener,removeEventListener,when} assignment.
+      let wpAddBlocked = false;
+      let wpWhenBlocked = false;
+      const wp = Object.getPrototypeOf(Window.prototype);
+      try {
+        (wp as Record<string, unknown>).addEventListener = () => {};
+      } catch {
+        wpAddBlocked = true;
+      }
+      try {
+        (wp as Record<string, unknown>).when = () => {};
+      } catch {
+        wpWhenBlocked = true;
+      }
+
+      // 6. Canvas2D filter blur/chain/url and shadowBlur caps.
+      const oc = new OffscreenCanvas(64, 64);
+      const ctx2d = oc.getContext("2d")!;
+      let filterBigBlurBlocked = false;
+      let filterChainBlocked = false;
+      let shadowBlurBlocked = false;
+      try { ctx2d.filter = "blur(1000px)"; } catch { filterBigBlurBlocked = true; }
+      try { ctx2d.filter = "blur(30px) ".repeat(6); } catch { filterChainBlocked = true; }
+      try { ctx2d.shadowBlur = 500; } catch { shadowBlurBlocked = true; }
+      ctx2d.filter = "blur(4px)";
+      const benignFilterOk = ctx2d.filter === "blur(4px)";
+
+      // 7. Viewport-less root <svg viewBox="0 0 5 5"> with filter must be rejected.
+      let svgFilterZoomBlocked = false;
+      try {
+        URL.createObjectURL(
+          new Blob(
+            ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 5 5"><defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="5" height="5"><feGaussianBlur stdDeviation="64"/></filter></defs><rect width="5" height="5" filter="url(#f)"/></svg>'],
+            { type: "image/svg+xml" },
+          ),
+        );
+      } catch {
+        svgFilterZoomBlocked = true;
+      }
+
+      // 8. performance.mark + window.name set before next eval (verified cleared after check()).
+      performance.mark("p60-leak", { detail: { secret: 1 } });
+      window.name = "p60-epoch1-name";
+
+      return {
+        singletonResults,
+        docDispatchShadowBlocked,
+        docApiBlocked,
+        navApiBlocked,
+        cssHighlightsBlocked,
+        cssImportRejected,
+        cssInstanceThenFired,
+        regPropBlocked,
+        wpAddBlocked,
+        wpWhenBlocked,
+        filterBigBlurBlocked,
+        filterChainBlocked,
+        shadowBlurBlocked,
+        benignFilterOk,
+        svgFilterZoomBlocked,
+      };
+    });
+
+    for (const [k, sealed] of Object.entries(check.singletonResults)) {
+      assert.equal(sealed, true, `host singleton ${k} must be non-extensible in Chromium`);
+    }
+    assert.equal(check.docDispatchShadowBlocked, true, "defining document.dispatchEvent must throw in Chromium");
+    for (const [m, blocked] of Object.entries(check.docApiBlocked)) {
+      assert.equal(blocked, true, `Document.prototype.${m} must be disabled in Chromium`);
+    }
+    assert.equal(check.navApiBlocked, true, "SecureContext Navigator browser-IPC APIs must be disabled in Chromium");
+    assert.equal(check.cssHighlightsBlocked, true, "CSS.highlights / Highlight / launchQueue / crashReport must be disabled in Chromium");
+    assert.equal(check.cssImportRejected, true, "CSSStyleSheet.replace @import must be rejected in Chromium");
+    assert.equal(check.cssInstanceThenFired, false, "CSSStyleSheet instance .then getter must never fire during replace() in Chromium");
+    assert.equal(check.regPropBlocked, true, "CSS.registerProperty must throw in reused Chromium frames");
+    assert.equal(check.wpAddBlocked, true, "WindowProperties.addEventListener assignment must throw in Chromium");
+    assert.equal(check.wpWhenBlocked, true, "WindowProperties.when assignment must throw in Chromium");
+    assert.equal(check.filterBigBlurBlocked, true, "OffscreenCanvas2D.filter huge blur() must throw in Chromium");
+    assert.equal(check.filterChainBlocked, true, "OffscreenCanvas2D.filter cumulative blur chain must throw in Chromium");
+    assert.equal(check.shadowBlurBlocked, true, "OffscreenCanvas2D.shadowBlur > 64 must throw in Chromium");
+    assert.equal(check.benignFilterOk, true, "benign OffscreenCanvas2D.filter blur(4px) must remain allowed in Chromium");
+    assert.equal(check.svgFilterZoomBlocked, true, "viewport-less root <svg viewBox='0 0 5 5'> with filter must be rejected in Chromium");
+
+    // Verify PannerNode HRTF distinct sampleRate cap during an active evaluation and that resetEpoch clears performance marks & window.name.
+    const hrtfEval = (await invokeRender(host.page, "check", {
+      code: `
+        let hrtfErr = '';
+        for (let sr = 44100; sr < 44108; sr++) {
+          try {
+            const oac = new OfflineAudioContext(1, 128, sr);
+            new PannerNode(oac, { panningModel: 'HRTF' });
+          } catch (e) {
+            hrtfErr = String(e && e.message ? e.message : e);
+            break;
+          }
+        }
+        if (!/HRTF distinct sample rate limit/i.test(hrtfErr)) throw new Error('expected HRTF limit, got: ' + hrtfErr);
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(hrtfEval.ok, true, `PannerNode HRTF distinct sampleRate cap must enforce inside active eval: ${hrtfEval.error ?? ""}`);
+
+    const postReset = await host.page.evaluate(() => ({
+      marksLeft: performance.getEntriesByName("p60-leak").length,
+      winName: window.name,
+    }));
+    assert.equal(postReset.marksLeft, 0, "performance.mark entries must be cleared across epoch resets in Chromium");
+    assert.equal(postReset.winName, "", "window.name must be cleared across epoch resets in Chromium");
+  } finally {
+    await host.close();
+  }
+});

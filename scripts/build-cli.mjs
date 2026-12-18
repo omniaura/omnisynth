@@ -10,7 +10,7 @@
 //   cli/omnisynth.mjs  dist-cli/render-page/  docs/CLI.md  package.json
 //   LICENSE  NOTICE.txt  THIRD_PARTY_NOTICES.txt  [node_modules/playwright-core]
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -35,21 +35,68 @@ export function packageOf(file) {
   return { name, dir: parts.slice(0, i + 2 + (name.includes("/") ? 1 : 0)).join(sep) };
 }
 
+const EXCLUDED_PACKAGE_NAMES = new Set([".git", "node_modules", ".tmp", ".env", ".npmrc", ".yarnrc", ".pypirc", ".netrc", ".ds_store"]);
 const SENSITIVE_NOTICE_EXT = /\.(p8|p12|pem|key|mobileprovision|cer|crt|jks|keystore)$/i;
 
-function notices(packages) {
+function isExcludedPackageEntry(entryName) {
+  const lower = entryName.toLowerCase();
+  return EXCLUDED_PACKAGE_NAMES.has(lower) || lower.startsWith(".env.") || SENSITIVE_NOTICE_EXT.test(entryName);
+}
+
+function hasExcludedPackageSegment(relPath) {
+  if (!relPath || relPath === ".") return false;
+  return relPath.split(/[\\/]/).some((seg) => seg !== "" && isExcludedPackageEntry(seg));
+}
+
+/**
+ * Copy a vendored dependency tree with symlink dereferencing strictly contained within
+ * its canonical root and excluding VCS metadata, dotfiles, and key/certificate files.
+ */
+export function copyVendorTreeSafe(from, to) {
+  const limit = realpathSync(from);
+  const prefix = limit.endsWith(sep) ? limit : `${limit}${sep}`;
+  cpSync(limit, to, {
+    recursive: true,
+    dereference: true,
+    filter: (path) => {
+      const base = basename(path);
+      try {
+        const real = realpathSync(path);
+        const target = basename(real);
+        const inBoundary = real === limit || real.startsWith(prefix);
+        if (!inBoundary || (real !== path && path.startsWith(`${real}${sep}`))) return false;
+        if (isExcludedPackageEntry(base) || isExcludedPackageEntry(target)) return false;
+        if (hasExcludedPackageSegment(relative(limit, real))) return false;
+        if (path === limit || path.startsWith(prefix)) {
+          if (hasExcludedPackageSegment(relative(limit, path))) return false;
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  });
+}
+
+export function collectCliNotices(packages) {
   let text = "OmniSynth CLI third-party notices\nPackages compiled into cli/omnisynth.mjs and dist-cli/render-page.\n";
   for (const [name, dir] of [...packages].sort(([a], [b]) => a.localeCompare(b))) {
-    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+    const realDir = realpathSync(dir);
+    const pkg = JSON.parse(readFileSync(join(realDir, "package.json"), "utf8"));
     text += `\n=== ${name} ${pkg.version} (${JSON.stringify(pkg.license ?? "undeclared")}) ===\n`;
-    const dirPrefix = dir.endsWith(sep) ? dir : `${dir}${sep}`;
-    for (const file of readdirSync(dir)) {
-      if (/^(license|licence|copying|notice)([._-]|$)/i.test(file) && !SENSITIVE_NOTICE_EXT.test(file)) {
-        const entryPath = join(dir, file);
+    const dirPrefix = realDir.endsWith(sep) ? realDir : `${realDir}${sep}`;
+    for (const file of readdirSync(realDir)) {
+      if (/^(license|licence|copying|notice)([._-]|$)/i.test(file) && !isExcludedPackageEntry(file)) {
+        const entryPath = join(realDir, file);
         let realEntry;
         try {
           realEntry = realpathSync(entryPath);
-          if (!realEntry.startsWith(dirPrefix) || !statSync(realEntry).isFile() || SENSITIVE_NOTICE_EXT.test(realEntry)) {
+          if (
+            !realEntry.startsWith(dirPrefix) ||
+            !statSync(realEntry).isFile() ||
+            isExcludedPackageEntry(basename(realEntry)) ||
+            hasExcludedPackageSegment(relative(realDir, realEntry))
+          ) {
             throw new Error(`Invalid notice entry: ${entryPath}`);
           }
         } catch (error) {
@@ -138,7 +185,7 @@ export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = 
       `The compiled files in this package are built from that source by scripts/build-cli.mjs.\n` +
       `Third-party components and their licenses: THIRD_PARTY_NOTICES.txt.\n`,
   );
-  writeFileSync(join(out, "THIRD_PARTY_NOTICES.txt"), notices(bundled));
+  writeFileSync(join(out, "THIRD_PARTY_NOTICES.txt"), collectCliNotices(bundled));
   const playwright = JSON.parse(readFileSync(join(ROOT, "node_modules", "playwright-core", "package.json"), "utf8"));
   writeFileSync(
     join(out, "package.json"),
@@ -174,10 +221,10 @@ export async function buildCli({ out = join(ROOT, "dist-cli", "pkg"), tarball = 
   const file = join(ROOT, "release", `${name}.tar.gz`);
   try {
     cpSync(out, stage, { recursive: true });
-    cpSync(realpathSync(join(ROOT, "node_modules", "playwright-core")), join(stage, "node_modules", "playwright-core"), { recursive: true, dereference: true });
+    copyVendorTreeSafe(join(ROOT, "node_modules", "playwright-core"), join(stage, "node_modules", "playwright-core"));
     writeFileSync(
       join(stage, "THIRD_PARTY_NOTICES.txt"),
-      notices(new Map([...bundled, ["playwright-core", realpathSync(join(ROOT, "node_modules", "playwright-core"))]])),
+      collectCliNotices(new Map([...bundled, ["playwright-core", realpathSync(join(ROOT, "node_modules", "playwright-core"))]])),
     );
     // Keep archive order, timestamps, and ownership independent of the checkout.
     const entries = [];

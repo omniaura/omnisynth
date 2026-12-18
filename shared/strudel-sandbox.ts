@@ -4003,6 +4003,11 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "HTMLStyleElement",
   "ScreenOrientation",
   "NetworkInformation",
+  "Navigator",
+  "Screen",
+  "History",
+  "VisualViewport",
+  "Performance",
 ];
 
 const ERROR_BUILTIN_NAMES = new _Set<string>([
@@ -4489,6 +4494,49 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     } catch {
       /* ignore */
     }
+  }
+
+  // Seal persistent host singletons (`document`, `document.documentElement`, `document.head`,
+  // `document.body`, `navigator`, `navigator.connection`, `screen`, `screen.orientation`,
+  // `history`, `visualViewport`, `CSS`, `CSS.highlights`) so untrusted Epoch 1 code cannot
+  // define non-configurable own properties (e.g. `document.dispatchEvent` or `document.createElement`)
+  // or cross-epoch expandos that permanently hijack later epochs or host code.
+  const sealHostSingleton = (obj: unknown): void => {
+    if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
+    if (obj === target || obj === objectProto) return;
+    const keys = _ReflectOwnKeys(obj);
+    for (let i = 0; i < keys.length; i++) {
+      lockBuiltinDescriptor(obj, keys[i]);
+    }
+    try {
+      if (_ObjectIsExtensible(obj)) _ObjectPreventExtensions(obj);
+    } catch {
+      /* ignore non-extensible or exotic host singleton */
+    }
+  };
+  if (docObj && typeof docObj === "object") {
+    const docRec = docObj as Record<string, unknown>;
+    try { sealHostSingleton(docRec.documentElement); } catch { /* ignore */ }
+    try { sealHostSingleton(docRec.head); } catch { /* ignore */ }
+    try { sealHostSingleton(docRec.body); } catch { /* ignore */ }
+    sealHostSingleton(docRec);
+  }
+  const navObj = target.navigator;
+  if (navObj && typeof navObj === "object") {
+    try { sealHostSingleton((navObj as Record<string, unknown>).connection); } catch { /* ignore */ }
+    sealHostSingleton(navObj);
+  }
+  const scrObj = target.screen;
+  if (scrObj && typeof scrObj === "object") {
+    try { sealHostSingleton((scrObj as Record<string, unknown>).orientation); } catch { /* ignore */ }
+    sealHostSingleton(scrObj);
+  }
+  sealHostSingleton(target.history);
+  sealHostSingleton(target.visualViewport);
+  const cssObj = target.CSS;
+  if (cssObj && (typeof cssObj === "object" || typeof cssObj === "function")) {
+    try { sealHostSingleton((cssObj as Record<string, unknown>).highlights); } catch { /* ignore */ }
+    sealHostSingleton(cssObj);
   }
 
   for (const ctor of ctorsToSeal) {

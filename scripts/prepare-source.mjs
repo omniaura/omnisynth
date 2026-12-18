@@ -132,7 +132,14 @@ export function prepareSource(destination, root = process.cwd()) {
         let realEntry;
         try {
           realEntry = realpathSync(entryPath);
-          if (!realEntry.startsWith(dirPrefix) || !statSync(realEntry).isFile() || isExcludedName(basename(realEntry))) continue;
+          if (
+            !realEntry.startsWith(dirPrefix) ||
+            !statSync(realEntry).isFile() ||
+            isExcludedName(basename(realEntry)) ||
+            hasExcludedSegment(relative(directory, realEntry))
+          ) {
+            continue;
+          }
         } catch {
           continue;
         }

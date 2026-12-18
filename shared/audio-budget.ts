@@ -26,6 +26,9 @@ export const AUDIO_WORKLET_NODE_SAMPLES_PER_CHANNEL = 4096;
 export const MAX_AUDIO_WORKLET_NODE_BUSES = 32;
 export const MAX_LIVE_AUDIO_CONTEXTS = 8;
 export const MAX_LIVE_OFFLINE_AUDIO_CONTEXTS = 16;
+export const HRTF_PANNER_NODE_SAMPLES = 16_384;
+export const HRTF_DATABASE_SAMPLES = 1_500_000;
+export const MAX_HRTF_SAMPLE_RATES = 4;
 
 // Capture primordials at module load before any untrusted Strudel code can tamper with globals or prototypes.
 const _Number = Number;
@@ -35,7 +38,11 @@ const _RangeError = RangeError;
 const _TypeError = TypeError;
 const _Error = Error;
 const _Set = Set;
+const _SetAdd = Set.prototype.add;
+const _SetDelete = Set.prototype.delete;
 const _SetHas = Set.prototype.has;
+const _SetSizeGet = Object.getOwnPropertyDescriptor(Set.prototype, "size")?.get;
+const _ObjectToString = Object.prototype.toString;
 const _isFinite = Number.isFinite;
 const _ArrayIsArray = Array.isArray;
 const _ArrayBufferIsView = ArrayBuffer.isView;
@@ -3790,6 +3797,7 @@ export interface InstallAudioGuardOptions {
   maxParamTimelineEvents?: number;
   maxLiveAudioContexts?: number;
   maxLiveOfflineAudioContexts?: number;
+  maxHrtfSampleRates?: number;
   /** Resolve null via success callback when decodeAudioData fails with no error callback (matches @strudel/soundfonts). */
   soundfontNullOnError?: boolean;
   /** Pass pre-captured native OfflineAudioContext when caller needs to retain an internal bypass reference. */
@@ -3845,6 +3853,12 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const maxParamTimelineEvents = opts.maxParamTimelineEvents ?? MAX_AUDIOPARAM_TIMELINE_EVENTS;
   const maxLiveAudioContexts = opts.maxLiveAudioContexts ?? MAX_LIVE_AUDIO_CONTEXTS;
   const maxLiveOfflineAudioContexts = opts.maxLiveOfflineAudioContexts ?? MAX_LIVE_OFFLINE_AUDIO_CONTEXTS;
+  const maxHrtfSampleRates = opts.maxHrtfSampleRates ?? MAX_HRTF_SAMPLE_RATES;
+  const hrtfSampleRates = new _Set<number>();
+  const pannerState = new _WeakMap<object, { isHrtf: boolean; sampleRate: number }>();
+  const audioNodeContextGet =
+    typeof AudioNode !== "undefined" ? _ObjectGetOwnPropertyDescriptor(AudioNode.prototype, "context")?.get : undefined;
+  let guardedParamSetValAtTime: ((this: AudioParam, value: number, startTime: number) => AudioParam) | undefined;
   const onConvolverBufferSet = opts.onConvolverBufferSet;
   const onConvolverBufferError = opts.onConvolverBufferError;
   const onAudioContextCreated = opts.onAudioContextCreated;
@@ -4755,11 +4769,14 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               value: (t: unknown) => {
                 const startT = _Number(t) + getParamVal(delayTimeParam);
                 const val = getParamVal(delayGainParam);
-                if (origParamSetValAtTime) {
+                const setAtTimeFn = guardedParamSetValAtTime ?? origParamSetValAtTime;
+                if (setAtTimeFn) {
                   try {
-                    _ReflectApply(origParamSetValAtTime, delayGainParam, [val, startT]);
+                    _ReflectApply(setAtTimeFn, delayGainParam, [val, startT]);
                     return;
-                  } catch {
+                  } catch (err) {
+                    // Propagate RangeError from AudioParam timeline budget enforcement instead of falling back.
+                    if (err instanceof _RangeError) throw err;
                     /* fall back for mock AudioParam */
                   }
                 }
@@ -5047,6 +5064,174 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             throw err;
           }
         },
+      });
+    }
+
+    const cpDesc = _ObjectGetOwnPropertyDescriptor(proto, "createPanner");
+    if (cpDesc && typeof cpDesc.value === "function" && cpDesc.configurable !== false) {
+      const origCreatePanner = cpDesc.value as (...args: unknown[]) => PannerNode;
+      _ObjectDefineProperty(proto, "createPanner", {
+        configurable: false,
+        writable: false,
+        enumerable: cpDesc.enumerable ?? true,
+        value(this: BaseAudioContext) {
+          const sr = readContextSampleRate(this);
+          const node = _ReflectApply(origCreatePanner, this, arguments) as PannerNode;
+          if (node && typeof node === "object") {
+            _ReflectApply(_WeakMapSet, pannerState, [node, { isHrtf: false, sampleRate: sr }]);
+          }
+          return node;
+        },
+      });
+    }
+  }
+
+  // --- PannerNode & PannerNode.prototype.panningModel (HRTF FFTConvolver & per-sampleRate HRTFDatabase caps) ---
+  const reserveHrtfDatabase = (sampleRate: number, label: string): (() => void) => {
+    const srKey = _isFinite(sampleRate) && sampleRate > 0 ? _MathFloor(sampleRate) : 48_000;
+    if (_ReflectApply(_SetHas, hrtfSampleRates, [srKey]) as boolean) {
+      return () => {};
+    }
+    const currentRates = _SetSizeGet ? (_ReflectApply(_SetSizeGet, hrtfSampleRates, []) as number) : hrtfSampleRates.size;
+    if (currentRates >= maxHrtfSampleRates) {
+      throw new _RangeError(`${label} HRTF distinct sample rate limit (${maxHrtfSampleRates}) exceeded.`);
+    }
+    const dbRollback = budget.reserve(HRTF_DATABASE_SAMPLES, `${label} HRTFDatabase`);
+    _ReflectApply(_SetAdd, hrtfSampleRates, [srKey]);
+    return () => {
+      _ReflectApply(_SetDelete, hrtfSampleRates, [srKey]);
+      dbRollback();
+    };
+  };
+
+  const NativePannerNode = typeof PannerNode !== "undefined" ? PannerNode : undefined;
+  if (NativePannerNode) {
+    const pmDesc = _ObjectGetOwnPropertyDescriptor(NativePannerNode.prototype, "panningModel");
+    if (pmDesc?.get && pmDesc.set && pmDesc.configurable !== false) {
+      const origPmGet = pmDesc.get;
+      const origPmSet = pmDesc.set;
+      _ObjectDefineProperty(NativePannerNode.prototype, "panningModel", {
+        configurable: false,
+        enumerable: pmDesc.enumerable ?? true,
+        get(this: PannerNode) {
+          return _ReflectApply(origPmGet, this, []);
+        },
+        set(this: PannerNode, value: unknown) {
+          const nextModel = _String(value);
+          const st = _ReflectApply(_WeakMapGet, pannerState, [this]) as
+            | { isHrtf: boolean; sampleRate: number }
+            | undefined;
+          const wasHrtf = st ? st.isHrtf : _ReflectApply(origPmGet, this, []) === "HRTF";
+          if (nextModel === "HRTF" && !wasHrtf) {
+            let sr = st?.sampleRate ?? 48_000;
+            if (!st && audioNodeContextGet) {
+              try {
+                sr = readContextSampleRate(_ReflectApply(audioNodeContextGet, this, []));
+              } catch {
+                /* keep default */
+              }
+            }
+            const dbRollback = reserveHrtfDatabase(sr, "PannerNode.panningModel");
+            const update = budget.prepareObjectUpdate(this, HRTF_PANNER_NODE_SAMPLES, "PannerNode.panningModel");
+            try {
+              _ReflectApply(origPmSet, this, [nextModel]);
+              update.commit();
+              if (st) {
+                st.isHrtf = true;
+              } else {
+                _ReflectApply(_WeakMapSet, pannerState, [this, { isHrtf: true, sampleRate: sr }]);
+              }
+            } catch (err) {
+              update.rollback();
+              dbRollback();
+              throw err;
+            }
+            return;
+          }
+          _ReflectApply(origPmSet, this, [nextModel]);
+          if (nextModel !== "HRTF" && wasHrtf) {
+            budget.releaseObject(this);
+            if (st) st.isHrtf = false;
+          }
+        },
+      });
+    }
+
+    const CappedPannerNode: typeof PannerNode = new _Proxy(NativePannerNode, {
+      construct(target, argArray, newTarget): PannerNode {
+        const nt = newTarget === CappedPannerNode ? target : newTarget;
+        if (argArray.length < 1) return _ReflectConstruct(target, argArray, nt) as PannerNode;
+        const ctx = argArray[0];
+        const sr = readContextSampleRate(ctx);
+        let isHrtf = false;
+        let fwd: unknown[] = [ctx];
+        const rawOpts = argArray[1];
+        if (argArray.length >= 2 && rawOpts !== undefined && rawOpts !== null) {
+          if (!isWebIdlObject(rawOpts)) {
+            throw new _TypeError("Failed to construct 'PannerNode': The provided value is not of type 'PannerOptions'.");
+          }
+          const rec = rawOpts as Record<string, unknown>;
+          const clean = _ObjectCreate(null) as Record<string, unknown>;
+          if (rec.panningModel !== undefined) {
+            const pm = _String(rec.panningModel);
+            clean.panningModel = pm;
+            isHrtf = pm === "HRTF";
+          }
+          if (rec.distanceModel !== undefined) clean.distanceModel = _String(rec.distanceModel);
+          for (const numKey of [
+            "positionX",
+            "positionY",
+            "positionZ",
+            "orientationX",
+            "orientationY",
+            "orientationZ",
+            "refDistance",
+            "maxDistance",
+            "rolloffFactor",
+            "coneInnerAngle",
+            "coneOuterAngle",
+            "coneOuterGain",
+          ] as const) {
+            if (rec[numKey] !== undefined) clean[numKey] = _Number(rec[numKey]);
+          }
+          sanitizeAudioNodeOptions(rec, clean);
+          fwd = [ctx, clean];
+        }
+        if (!isHrtf) {
+          const node = _ReflectConstruct(target, fwd, nt) as PannerNode;
+          _ReflectApply(_WeakMapSet, pannerState, [node, { isHrtf: false, sampleRate: sr }]);
+          return node;
+        }
+        const dbRollback = reserveHrtfDatabase(sr, "PannerNode");
+        const nodeRollback = budget.reserve(HRTF_PANNER_NODE_SAMPLES, "PannerNode");
+        try {
+          const node = _ReflectConstruct(target, fwd, nt) as PannerNode;
+          budget.commitObject(node, HRTF_PANNER_NODE_SAMPLES, nodeRollback);
+          _ReflectApply(_WeakMapSet, pannerState, [node, { isHrtf: true, sampleRate: sr }]);
+          return node;
+        } catch (err) {
+          nodeRollback();
+          dbRollback();
+          throw err;
+        }
+      },
+    });
+    const pCtorDesc = _ObjectGetOwnPropertyDescriptor(NativePannerNode.prototype, "constructor");
+    if (!pCtorDesc || pCtorDesc.configurable !== false) {
+      _ObjectDefineProperty(NativePannerNode.prototype, "constructor", {
+        value: CappedPannerNode,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+    const pGDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "PannerNode");
+    if (!pGDesc || pGDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "PannerNode", {
+        value: CappedPannerNode,
+        writable: false,
+        configurable: false,
+        enumerable: false,
       });
     }
   }
@@ -5473,52 +5658,56 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       const desc = _ObjectGetOwnPropertyDescriptor(AudioParam.prototype, method);
       if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
       const orig = desc.value as (...args: unknown[]) => AudioParam;
+      const wrapped = function (this: AudioParam, a0: unknown, a1: unknown, a2?: unknown) {
+        if (arguments.length < arity || !this || typeof this !== "object") {
+          return _ReflectApply(orig, this, arguments);
+        }
+        const v = _Number(a0);
+        const t = _Number(a1);
+        const fwd = arity === 3 ? [v, t, _Number(a2)] : [v, t];
+        const st = _ReflectApply(_WeakMapGet, paramSchedules, [this]) as ParamScheduleState | undefined;
+        const prevScalar = st ? st.scalarTimes.length : 0;
+        if (prevScalar >= maxParamTimelineEvents) {
+          throw new _RangeError(
+            `AudioParam.${method} exceeds maximum scheduled timeline events (${maxParamTimelineEvents}).`,
+          );
+        }
+        const nextScalar = prevScalar + 1;
+        const prevScalarBudget = scalarBudgetSamples(prevScalar);
+        const nextScalarBudget = scalarBudgetSamples(nextScalar);
+        const update =
+          nextScalarBudget !== prevScalarBudget
+            ? budget.prepareObjectUpdate(this, (st ? st.curveSamples : 0) + nextScalarBudget, `AudioParam.${method}`)
+            : null;
+        try {
+          const ret = _ReflectApply(orig, this, fwd);
+          update?.commit();
+          if (st) {
+            st.scalarTimes[st.scalarTimes.length] = t;
+          } else {
+            _ReflectApply(_WeakMapSet, paramSchedules, [
+              this,
+              {
+                curves: [],
+                curveSamples: 0,
+                scalarTimes: [t],
+              },
+            ]);
+          }
+          return ret;
+        } catch (err) {
+          update?.rollback();
+          throw err;
+        }
+      };
+      if (method === "setValueAtTime") {
+        guardedParamSetValAtTime = wrapped as (this: AudioParam, value: number, startTime: number) => AudioParam;
+      }
       _ObjectDefineProperty(AudioParam.prototype, method, {
         configurable: false,
         writable: false,
         enumerable: desc.enumerable ?? true,
-        value(this: AudioParam, a0: unknown, a1: unknown, a2?: unknown) {
-          if (arguments.length < arity || !this || typeof this !== "object") {
-            return _ReflectApply(orig, this, arguments);
-          }
-          const v = _Number(a0);
-          const t = _Number(a1);
-          const fwd = arity === 3 ? [v, t, _Number(a2)] : [v, t];
-          const st = _ReflectApply(_WeakMapGet, paramSchedules, [this]) as ParamScheduleState | undefined;
-          const prevScalar = st ? st.scalarTimes.length : 0;
-          if (prevScalar >= maxParamTimelineEvents) {
-            throw new _RangeError(
-              `AudioParam.${method} exceeds maximum scheduled timeline events (${maxParamTimelineEvents}).`,
-            );
-          }
-          const nextScalar = prevScalar + 1;
-          const prevScalarBudget = scalarBudgetSamples(prevScalar);
-          const nextScalarBudget = scalarBudgetSamples(nextScalar);
-          const update =
-            nextScalarBudget !== prevScalarBudget
-              ? budget.prepareObjectUpdate(this, (st ? st.curveSamples : 0) + nextScalarBudget, `AudioParam.${method}`)
-              : null;
-          try {
-            const ret = _ReflectApply(orig, this, fwd);
-            update?.commit();
-            if (st) {
-              st.scalarTimes[st.scalarTimes.length] = t;
-            } else {
-              _ReflectApply(_WeakMapSet, paramSchedules, [
-                this,
-                {
-                  curves: [],
-                  curveSamples: 0,
-                  scalarTimes: [t],
-                },
-              ]);
-            }
-            return ret;
-          } catch (err) {
-            update?.rollback();
-            throw err;
-          }
-        },
+        value: wrapped,
       });
     };
     wrapScalarSchedule("setValueAtTime", 2);
@@ -6097,6 +6286,35 @@ export function lockWebAudioPrototypes(opts: LockWebAudioPrototypesOptions = {})
   const target = opts.target ?? (globalThis as Record<string, unknown>);
 
   const lockedProtos = new _Set<object>();
+  const blockedEventTargetReceivers = new _Set<object>();
+  const addProtoChainToBlocked = (obj: unknown): void => {
+    let cur: unknown = obj;
+    let depth = 0;
+    while (cur && typeof cur === "object" && depth++ < 16) {
+      if (cur === Object.prototype) break;
+      _ReflectApply(_SetAdd, blockedEventTargetReceivers, [cur]);
+      try {
+        cur = _ObjectGetPrototypeOf(cur);
+      } catch {
+        break;
+      }
+    }
+  };
+  // Track the global object's entire prototype chain (`Window.prototype`, `WindowProperties`,
+  // `EventTarget.prototype`) and core DOM prototypes separately from Web Audio `lockedProtos`
+  // so `WindowProperties` (which has no own `constructor` and rejects `Object.preventExtensions`)
+  // cannot pass `isConcreteEventTargetInstance` without triggering `preventExtensions` on it.
+  try {
+    addProtoChainToBlocked(_ObjectGetPrototypeOf(target));
+  } catch {
+    /* ignore */
+  }
+  for (const domName of ["Window", "Document", "HTMLDocument", "Node", "Element", "HTMLElement", "SVGElement"] as const) {
+    const domCtor = target[domName];
+    if (typeof domCtor === "function") {
+      addProtoChainToBlocked((domCtor as { prototype?: unknown }).prototype);
+    }
+  }
   const ctorsToSeal: object[] = [];
   for (let i = 0; i < WEB_AUDIO_LOCKED_INTERFACES.length; i++) {
     const name = WEB_AUDIO_LOCKED_INTERFACES[i];
@@ -6106,7 +6324,7 @@ export function lockWebAudioPrototypes(opts: LockWebAudioPrototypesOptions = {})
     ctorsToSeal[ctorsToSeal.length] = ctor;
     const proto = (ctor as { prototype?: unknown }).prototype;
     if (proto && typeof proto === "object") {
-      lockedProtos.add(proto);
+      _ReflectApply(_SetAdd, lockedProtos, [proto]);
     }
   }
 
@@ -6158,17 +6376,39 @@ export function lockWebAudioPrototypes(opts: LockWebAudioPrototypesOptions = {})
     if (etProto && typeof etProto === "object") {
       lockOwnDescriptor(etProto, "constructor");
       lockOwnDescriptor(etProto, "dispatchEvent");
-      const isConcreteEventTargetInstance = (receiver: object): boolean => {
-        if (receiver === etProto || _ReflectApply(_SetHas, lockedProtos, [receiver])) return false;
+      const isBlockedReceiver = (receiver: object): boolean => {
+        if (
+          receiver === etProto ||
+          _ReflectApply(_SetHas, lockedProtos, [receiver]) ||
+          _ReflectApply(_SetHas, blockedEventTargetReceivers, [receiver])
+        ) {
+          return true;
+        }
         const ownCtor = _ObjectGetOwnPropertyDescriptor(receiver, "constructor")?.value;
-        if (typeof ownCtor === "function" && (ownCtor as { prototype?: unknown }).prototype === receiver) return false;
+        if (typeof ownCtor === "function" && (ownCtor as { prototype?: unknown }).prototype === receiver) return true;
+        try {
+          if (_ReflectApply(_ObjectToString, receiver, []) === "[object WindowProperties]") return true;
+        } catch {
+          return true;
+        }
+        return false;
+      };
+      const isConcreteEventTargetInstance = (receiver: object): boolean => {
+        if (isBlockedReceiver(receiver)) return false;
+        // Never allow shadowing `addEventListener`/`removeEventListener` on `globalThis` or `document`.
+        if (receiver === target || (target.document && receiver === target.document)) return false;
+        return true;
+      };
+      const isConcreteWhenInstance = (receiver: object): boolean => {
+        if (isBlockedReceiver(receiver)) return false;
+        if (target.document && receiver === target.document) return false;
         return true;
       };
       lockPrototypeMethodAllowingInstanceOverride(etProto, "addEventListener", isConcreteEventTargetInstance);
       lockPrototypeMethodAllowingInstanceOverride(etProto, "removeEventListener", isConcreteEventTargetInstance);
       // Chromium exposes EventTarget.prototype.when (Observable API), which collides with
       // Strudel's `evalScope()` assigning `globalThis.when = ...` on Window (an EventTarget).
-      lockPrototypeMethodAllowingInstanceOverride(etProto, "when", isConcreteEventTargetInstance);
+      lockPrototypeMethodAllowingInstanceOverride(etProto, "when", isConcreteWhenInstance);
       const etKeys = _ReflectOwnKeys(etProto);
       for (let i = 0; i < etKeys.length; i++) {
         lockOwnDescriptor(etProto, etKeys[i]);

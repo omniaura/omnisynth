@@ -291,8 +291,15 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "getScreenDetails",
   "PressureObserver",
   "FileSystemObserver",
-  // Deferred background fetch transport that outlives evaluation epochs
+  // Deferred background fetch transport and browser-IPC / highlight / profiling surfaces unused by Strudel/Hydra/Tone
   "fetchLater",
+  "launchQueue",
+  "LaunchQueue",
+  "crashReport",
+  "CrashReportContext",
+  "Profiler",
+  "Highlight",
+  "HighlightRegistry",
 ];
 
 /**
@@ -363,6 +370,23 @@ export const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
   "ink",
   "virtualKeyboard",
   "devicePosture",
+  // SecureContext FedCM / Protected Audience / protocol-handler browser-IPC Promise APIs
+  "login",
+  "protectedAudience",
+  "createAuctionNonce",
+  "clearOriginJoinedAdInterestGroups",
+  "joinAdInterestGroup",
+  "leaveAdInterestGroup",
+  "runAdAuction",
+  "getInterestGroupAdAuctionData",
+  "adAuctionComponents",
+  "deprecatedURNToURL",
+  "deprecatedReplaceInURN",
+  "canLoadAdAuctionFencedFrame",
+  "deprecatedRunAdAuctionEnforcesKAnonymity",
+  "updateAdInterestGroups",
+  "registerProtocolHandler",
+  "unregisterProtocolHandler",
 ];
 
 export function isBlockedSandboxTag(name: string): boolean {
@@ -699,11 +723,16 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     }
     for (const docMethod of [
       "hasStorageAccess",
+      "hasUnpartitionedCookieAccess",
       "requestStorageAccess",
       "requestStorageAccessFor",
       "exitFullscreen",
       "webkitExitFullscreen",
       "exitPointerLock",
+      "exitPictureInPicture",
+      "browsingTopics",
+      "hasPrivateToken",
+      "hasRedemptionRecord",
     ] as const) {
       const mDesc = _ObjectGetOwnPropertyDescriptor(Document.prototype, docMethod);
       if (mDesc && mDesc.configurable !== false) {
@@ -751,7 +780,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   // Also disable CSS Worklets (`CSS.paintWorklet`, `CSS.layoutWorklet`, `CSS.animationWorklet`) so
   // frames that keep `AudioWorklet` cannot spawn unguarded `PaintWorkletGlobalScope` contexts.
   if (typeof CSS !== "undefined" && CSS && (typeof CSS === "object" || typeof CSS === "function")) {
-    for (const key of ["paintWorklet", "layoutWorklet", "animationWorklet"] as const) {
+    for (const key of ["paintWorklet", "layoutWorklet", "animationWorklet", "highlights"] as const) {
       const desc = _ObjectGetOwnPropertyDescriptor(CSS, key);
       if (desc && desc.configurable === false) continue;
       try {
@@ -2464,6 +2493,59 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       capturedNavConnection = nav.connection as Record<string, unknown>;
     }
   } catch { /* ignore */ }
+  const capturedPerformance =
+    target.performance && typeof target.performance === "object" ? (target.performance as Record<string, unknown>) : null;
+  const perfProto =
+    typeof target.Performance === "function"
+      ? ((target.Performance as { prototype?: Record<string, unknown> }).prototype ?? null)
+      : capturedPerformance
+        ? (_ObjectGetPrototypeOf(capturedPerformance) as Record<string, unknown> | null)
+        : null;
+  const origPerfClearMarks =
+    (perfProto && typeof _ObjectGetOwnPropertyDescriptor(perfProto, "clearMarks")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(perfProto, "clearMarks")!.value as (this: unknown) => void)
+      : capturedPerformance && typeof _ObjectGetOwnPropertyDescriptor(capturedPerformance, "clearMarks")?.value === "function"
+        ? (_ObjectGetOwnPropertyDescriptor(capturedPerformance, "clearMarks")!.value as (this: unknown) => void)
+        : undefined);
+  const origPerfClearMeasures =
+    (perfProto && typeof _ObjectGetOwnPropertyDescriptor(perfProto, "clearMeasures")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(perfProto, "clearMeasures")!.value as (this: unknown) => void)
+      : capturedPerformance && typeof _ObjectGetOwnPropertyDescriptor(capturedPerformance, "clearMeasures")?.value === "function"
+        ? (_ObjectGetOwnPropertyDescriptor(capturedPerformance, "clearMeasures")!.value as (this: unknown) => void)
+        : undefined);
+  const origPerfClearResourceTimings =
+    (perfProto && typeof _ObjectGetOwnPropertyDescriptor(perfProto, "clearResourceTimings")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(perfProto, "clearResourceTimings")!.value as (this: unknown) => void)
+      : capturedPerformance &&
+          typeof _ObjectGetOwnPropertyDescriptor(capturedPerformance, "clearResourceTimings")?.value === "function"
+        ? (_ObjectGetOwnPropertyDescriptor(capturedPerformance, "clearResourceTimings")!.value as (this: unknown) => void)
+        : undefined);
+  const winProtoForName =
+    typeof target.Window === "function"
+      ? ((target.Window as { prototype?: Record<string, unknown> }).prototype ?? null)
+      : null;
+  const origWindowNameDesc =
+    _ObjectGetOwnPropertyDescriptor(target, "name") ??
+    (winProtoForName ? _ObjectGetOwnPropertyDescriptor(winProtoForName, "name") : undefined);
+  const origWindowNameSet = origWindowNameDesc?.set;
+  let capturedCssHighlights: object | null = null;
+  let origCssHighlightsClear: ((this: unknown) => void) | undefined;
+  try {
+    const cssObj = target.CSS as Record<string, unknown> | undefined;
+    if (cssObj && (typeof cssObj === "object" || typeof cssObj === "function")) {
+      const hl = cssObj.highlights;
+      if (hl && typeof hl === "object") {
+        capturedCssHighlights = hl;
+        const hlProto = _ObjectGetPrototypeOf(hl) as Record<string, unknown> | null;
+        const clearDesc =
+          (hlProto ? _ObjectGetOwnPropertyDescriptor(hlProto, "clear") : undefined) ??
+          _ObjectGetOwnPropertyDescriptor(hl, "clear");
+        if (clearDesc && typeof clearDesc.value === "function") {
+          origCssHighlightsClear = clearDesc.value as (this: unknown) => void;
+        }
+      }
+    }
+  } catch { /* ignore */ }
   const origDocGetAnimations =
     docProtoForAnim && typeof _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getAnimations")?.value === "function"
       ? (_ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getAnimations")!.value as (this: unknown) => unknown[])
@@ -3534,6 +3616,38 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         } catch {
           /* ignore */
         }
+      }
+    }
+    // Clear persistent browser timeline/state stores (`performance` marks/measures/resource timings,
+    // `CSS.highlights`, and `window.name`) so closures, objects, and strings from Epoch 1 cannot
+    // survive into Epoch 2 or accumulate unboundedly across reused-frame resets.
+    if (capturedPerformance) {
+      if (origPerfClearMarks) {
+        try { _ReflectApply(origPerfClearMarks, capturedPerformance, []); } catch { /* ignore */ }
+      }
+      if (origPerfClearMeasures) {
+        try { _ReflectApply(origPerfClearMeasures, capturedPerformance, []); } catch { /* ignore */ }
+      }
+      if (origPerfClearResourceTimings) {
+        try { _ReflectApply(origPerfClearResourceTimings, capturedPerformance, []); } catch { /* ignore */ }
+      }
+    }
+    if (capturedCssHighlights && origCssHighlightsClear) {
+      try { _ReflectApply(origCssHighlightsClear, capturedCssHighlights, []); } catch { /* ignore */ }
+    }
+    if (origWindowNameSet) {
+      try { _ReflectApply(origWindowNameSet, target, [""]); } catch { /* ignore */ }
+    } else {
+      const ownNameDesc = _ObjectGetOwnPropertyDescriptor(target, "name");
+      if (ownNameDesc && "value" in ownNameDesc && ownNameDesc.writable !== false && ownNameDesc.value !== "") {
+        try {
+          _ObjectDefineProperty(target, "name", {
+            value: "",
+            writable: ownNameDesc.writable,
+            enumerable: ownNameDesc.enumerable,
+            configurable: ownNameDesc.configurable,
+          });
+        } catch { /* ignore */ }
       }
     }
   };

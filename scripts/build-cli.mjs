@@ -71,8 +71,8 @@ export function copyVendorTreeSafe(from, to) {
           if (hasExcludedPackageSegment(relative(limit, path))) return false;
         }
         return true;
-      } catch {
-        return false;
+      } catch (error) {
+        throw new Error(`copyVendorTreeSafe: cannot inspect ${path}: ${error?.message}`, { cause: error });
       }
     },
   });

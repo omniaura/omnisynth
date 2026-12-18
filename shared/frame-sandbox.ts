@@ -3635,20 +3635,22 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     if (capturedCssHighlights && origCssHighlightsClear) {
       try { _ReflectApply(origCssHighlightsClear, capturedCssHighlights, []); } catch { /* ignore */ }
     }
+    const ownNameDesc = _ObjectGetOwnPropertyDescriptor(target, "name");
+    if (
+      ownNameDesc &&
+      (ownNameDesc.configurable !== false || ("value" in ownNameDesc && ownNameDesc.writable !== false))
+    ) {
+      try {
+        _ObjectDefineProperty(target, "name", {
+          value: "",
+          writable: "value" in ownNameDesc ? ownNameDesc.writable : true,
+          enumerable: ownNameDesc.enumerable,
+          configurable: ownNameDesc.configurable,
+        });
+      } catch { /* ignore */ }
+    }
     if (origWindowNameSet) {
       try { _ReflectApply(origWindowNameSet, target, [""]); } catch { /* ignore */ }
-    } else {
-      const ownNameDesc = _ObjectGetOwnPropertyDescriptor(target, "name");
-      if (ownNameDesc && "value" in ownNameDesc && ownNameDesc.writable !== false && ownNameDesc.value !== "") {
-        try {
-          _ObjectDefineProperty(target, "name", {
-            value: "",
-            writable: ownNameDesc.writable,
-            enumerable: ownNameDesc.enumerable,
-            configurable: ownNameDesc.configurable,
-          });
-        } catch { /* ignore */ }
-      }
     }
   };
 

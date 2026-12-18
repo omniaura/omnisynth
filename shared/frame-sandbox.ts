@@ -5336,7 +5336,7 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
           const keys = _ReflectOwnKeys(coll);
           for (let i = 0; i < keys.length; i++) {
             const k = keys[i];
-            if (k === "length" || isCanonicalArrayIndex(k)) continue;
+            if (isCanonicalArrayIndex(k)) continue;
             if (baseline && (_ReflectApply(_SetHas, baseline, [k]) as boolean)) continue;
             try {
               _ReflectDeleteProperty(coll, k);

@@ -202,8 +202,66 @@ export function initScript(seed: number): string {
   const _reTest = RegExp.prototype.test;
   const _setHas = Set.prototype.has;
   const HTML_INJECTION_RE = /^(?:parse|set|append|prepend|before|after|replaceWith|insertAdjacent|stream).*HTML(?:Unsafe)?$/;
-  // Disable RemotePlayback, DataTransferItem, and TrustedTypePolicyFactory methods BEFORE
-  // deleting their globals so instances cannot expose untracked async queues or irrevocable policies.
+  const _reflectOwnKeys = Reflect.ownKeys;
+  const _isExtensible = Object.isExtensible;
+  const _preventExtensions = Object.preventExtensions;
+  const _sealBlockedProto = (proto) => {
+    if (!proto || typeof proto !== "object") return;
+    const ctorDesc = _getOwnProp(proto, "constructor");
+    if (!ctorDesc || ctorDesc.configurable !== false) {
+      try {
+        _defineProperty(proto, "constructor", {
+          value: undefined,
+          writable: false,
+          configurable: false,
+          enumerable: false,
+        });
+      } catch {}
+    }
+    const keys = _reflectOwnKeys(proto);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const d = _getOwnProp(proto, k);
+      if (!d || d.configurable === false) continue;
+      try {
+        if ("get" in d || "set" in d) {
+          _defineProperty(proto, k, { configurable: false, enumerable: d.enumerable !== undefined ? d.enumerable : false, get: d.get, set: d.set });
+        } else {
+          _defineProperty(proto, k, { configurable: false, writable: false, enumerable: d.enumerable !== undefined ? d.enumerable : false, value: d.value });
+        }
+      } catch {}
+    }
+    try {
+      if (_isExtensible(proto)) _preventExtensions(proto);
+    } catch {}
+  };
+  // Disable and seal FontFace, RemotePlayback, DataTransferItem, TrustedTypePolicyFactory,
+  // SharedStorage, IdleDetector, and Generic Sensor prototypes BEFORE deleting their globals so
+  // CSS @font-face / existing instances cannot resurrect constructors, run ungated Promises, or leak state.
+  if (typeof FontFace !== "undefined" && FontFace.prototype) {
+    const ffLoadDesc = _getOwnProp(FontFace.prototype, "load");
+    if (ffLoadDesc && ffLoadDesc.configurable !== false) {
+      try {
+        _defineProperty(FontFace.prototype, "load", {
+          configurable: false,
+          writable: false,
+          enumerable: ffLoadDesc.enumerable !== undefined ? ffLoadDesc.enumerable : true,
+          value() { throw new Error("FontFace.load is disabled in the render host."); },
+        });
+      } catch {}
+    }
+    const ffLoadedDesc = _getOwnProp(FontFace.prototype, "loaded");
+    if (ffLoadedDesc && ffLoadedDesc.configurable !== false) {
+      try {
+        _defineProperty(FontFace.prototype, "loaded", {
+          configurable: false,
+          enumerable: ffLoadedDesc.enumerable !== undefined ? ffLoadedDesc.enumerable : true,
+          get() { throw new Error("FontFace.loaded is disabled in the render host."); },
+        });
+      } catch {}
+    }
+    _sealBlockedProto(FontFace.prototype);
+  }
   if (typeof DataTransferItem !== "undefined" && DataTransferItem.prototype) {
     const gasDesc = _getOwnProp(DataTransferItem.prototype, "getAsString");
     if (gasDesc && gasDesc.configurable !== false) {
@@ -216,6 +274,7 @@ export function initScript(seed: number): string {
         });
       } catch {}
     }
+    _sealBlockedProto(DataTransferItem.prototype);
   }
   if (typeof TrustedTypePolicyFactory !== "undefined" && TrustedTypePolicyFactory.prototype) {
     const cpDesc = _getOwnProp(TrustedTypePolicyFactory.prototype, "createPolicy");
@@ -229,6 +288,7 @@ export function initScript(seed: number): string {
         });
       } catch {}
     }
+    _sealBlockedProto(TrustedTypePolicyFactory.prototype);
   }
   if (typeof RemotePlayback !== "undefined" && RemotePlayback.prototype) {
     for (const rpMethod of ["watchAvailability", "cancelWatchAvailability", "prompt"]) {
@@ -243,6 +303,29 @@ export function initScript(seed: number): string {
           });
         } catch {}
       }
+    }
+    _sealBlockedProto(RemotePlayback.prototype);
+  }
+  for (const blockedCtorName of ["SharedStorage", "SharedStorageWorklet", "IdleDetector", "Sensor"]) {
+    const blockedCtor = globalThis[blockedCtorName];
+    const blockedProto = typeof blockedCtor === "function" ? blockedCtor.prototype : null;
+    if (blockedProto && typeof blockedProto === "object") {
+      const pKeys = _reflectOwnKeys(blockedProto);
+      for (let pi = 0; pi < pKeys.length; pi++) {
+        const pk = pKeys[pi];
+        if (typeof pk !== "string" || pk === "constructor") continue;
+        const pd = _getOwnProp(blockedProto, pk);
+        if (!pd || pd.configurable === false || typeof pd.value !== "function") continue;
+        try {
+          _defineProperty(blockedProto, pk, {
+            configurable: false,
+            writable: false,
+            enumerable: pd.enumerable !== undefined ? pd.enumerable : true,
+            value() { throw new Error(blockedCtorName + "." + pk + " is disabled in the render host."); },
+          });
+        } catch {}
+      }
+      _sealBlockedProto(blockedProto);
     }
   }
   // Disable WebRTC, Worker, WebAssembly, WebCodecs, network transports, persistent storage, and picker constructors

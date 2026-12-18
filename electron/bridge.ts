@@ -16,6 +16,7 @@ import {
   ensurePrivateDirNoFollow,
   type FileIdentity,
   isAllowedBridgeHost,
+  isSameConsentedAttachmentPath,
   MAX_BRIDGE_ATTACHMENT_ID_CHARS,
   MAX_BRIDGE_INLINE_ATTACHMENT_BYTES,
   MAX_BRIDGE_PROMPT_CHARS,
@@ -24,6 +25,7 @@ import {
   readRegularFileBounded,
   resolveAllowedBridgeAttachmentPath,
   resolveTrustedUserHome,
+  validateBridgeAttachmentPathLexical,
 } from "./ipc-guard";
 import { serveFrame } from "./strudel-assets";
 import { errorMessage } from "../shared/errors";
@@ -106,7 +108,7 @@ export class Bridge {
   private server: Server | null = null;
   private info: BridgeInfo | null = null;
   private pending = new Map<string, { resolve: (r: RendererReply) => void; timer: ReturnType<typeof setTimeout> }>();
-  private attachmentGrants = new Map<string, { entries: FileIdentity[]; expiresAt: number }>();
+  private attachmentGrants = new Map<string, { lexicalPaths: string[]; expiresAt: number }>();
   private bodyBudget = createBridgeBodyBudget(MAX_CONCURRENT_BODY_READS, MAX_INFLIGHT_BODY_BYTES);
   private windowProvider: () => BrowserWindow | null;
   private readAttachments: (entries: FileIdentity[], reverify?: (entry: FileIdentity) => void) => Attachment[];
@@ -163,10 +165,24 @@ export class Bridge {
     const grant = this.attachmentGrants.get(grantId);
     if (!grant) return [];
     this.attachmentGrants.delete(grantId);
-    // Re-verify each canonical path individually RIGHT BEFORE opening it (not in an upfront batch)
-    // and bind open-descriptor (dev, ino) to the consented file identity to defeat parent-directory
-    // symlink swap TOCTOU races even when earlier attachments take hundreds of milliseconds to read.
+    // Resolve, validate, and pin `(dev, ino)` ONLY AFTER user consent so pre-consent bridge/MCP
+    // requests never touch the filesystem or trigger macOS TCC prompts on unconsented paths.
+    // Refuse user-controlled symlink redirection away from the consented lexical path, then
+    // re-verify each `(dev, ino)` right before opening it to close post-consent TOCTOU windows.
     const policyOpts = this.attachmentPolicyOpts();
+    const entries: FileIdentity[] = [];
+    for (const lexicalPath of grant.lexicalPaths) {
+      const check = resolveAllowedBridgeAttachmentPath(lexicalPath, policyOpts);
+      if (
+        !check.ok ||
+        check.dev === undefined ||
+        check.ino === undefined ||
+        !isSameConsentedAttachmentPath(lexicalPath, check.realPath)
+      ) {
+        throw new Error("An attachment changed or became unavailable after consent; please retry.");
+      }
+      entries.push({ realPath: check.realPath, dev: check.dev, ino: check.ino });
+    }
     const reverifyEntry = (entry: FileIdentity) => {
       const check = resolveAllowedBridgeAttachmentPath(entry.realPath, policyOpts);
       if (
@@ -180,7 +196,7 @@ export class Bridge {
         throw new Error("An attachment changed or became unavailable after consent; please retry.");
       }
     };
-    return grant.entries.length ? this.readAttachments(grant.entries, reverifyEntry) : [];
+    return entries.length ? this.readAttachments(entries, reverifyEntry) : [];
   }
 
   async start(): Promise<BridgeInfo> {
@@ -524,7 +540,6 @@ export class Bridge {
       });
     }
     const paths: string[] = [];
-    const entries: FileIdentity[] = [];
     const seenPaths = new Set<string>();
     const policyOpts = this.attachmentPolicyOpts();
     if (rawPaths.length > 64) throw new BridgeAttachmentBlockedError("too many file-path attachments (maximum 64)");
@@ -532,16 +547,18 @@ export class Bridge {
       throw new BridgeAttachmentBlockedError("file-path attachments are disabled in packaged QA sessions");
     }
     for (const p of rawPaths) {
-      const check = resolveAllowedBridgeAttachmentPath(p, policyOpts);
-      if (!check.ok || check.dev === undefined || check.ino === undefined) {
+      // Pure lexical pre-consent validation (zero filesystem I/O on user paths) so pre-consent
+      // requests cannot probe macOS TCC-protected directories or act as an existence oracle while
+      // the app is idle, busy, or window-closed.
+      const check = validateBridgeAttachmentPathLexical(p, policyOpts);
+      if (!check.ok) {
         // Return a uniform error without path names or missing/type/sensitive distinctions so
         // pre-consent requests cannot be used as a local filesystem existence or TCC oracle.
         throw new BridgeAttachmentBlockedError("attachment path is blocked or unavailable");
       }
-      if (!seenPaths.has(check.realPath)) {
-        seenPaths.add(check.realPath);
-        paths.push(check.realPath);
-        entries.push({ realPath: check.realPath, dev: check.dev, ino: check.ino });
+      if (!seenPaths.has(check.lexicalPath)) {
+        seenPaths.add(check.lexicalPath);
+        paths.push(check.lexicalPath);
       }
     }
     if (!paths.length) return { inline, paths: [] };
@@ -553,7 +570,7 @@ export class Bridge {
       throw new BridgeAttachmentBlockedError("too many pending attachment grants; complete or cancel existing requests first");
     }
     const grantId = randomBytes(16).toString("hex");
-    this.attachmentGrants.set(grantId, { entries, expiresAt: now + ATTACHMENT_GRANT_TTL_MS });
+    this.attachmentGrants.set(grantId, { lexicalPaths: paths, expiresAt: now + ATTACHMENT_GRANT_TTL_MS });
     return { inline, paths, grantId };
   }
 
@@ -607,6 +624,10 @@ export class Bridge {
           }
           if (args.mode !== undefined && args.mode !== "new" && args.mode !== "iterate") {
             return reply({ content: [{ type: "text", text: 'Error: mode must be "new" or "iterate"' }], isError: true });
+          }
+          const win = this.windowProvider();
+          if (!win || win.isDestroyed() || win.webContents.isLoading()) {
+            return reply({ content: [{ type: "text", text: "Error: OmniSynth window is not ready" }], isError: true });
           }
           let prepared: ReturnType<Bridge["prepareAttachments"]>;
           try {

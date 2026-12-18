@@ -168,6 +168,12 @@ if (cliMode) {
   }
   app.dock?.hide();
   app.commandLine.appendSwitch("log-level", "3");
+  // Match standalone Playwright Chromium CLI flags: keep bundled CLI Chromium's Network Service
+  // from issuing background network requests or direct external DNS lookups (all sample fetches
+  // route through Node's pinned protocol handler on `127.0.0.1`).
+  app.commandLine.appendSwitch("dns-prefetch-disable");
+  app.commandLine.appendSwitch("disable-background-networking");
+  app.commandLine.appendSwitch("host-resolver-rules", "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1");
   // A separate profile so the CLI never contends with the running app's.
   if (!qaUserData) app.setPath("userData", join(defaultUserData, "cli-profile"));
   const args = extractBundledCliArgs(process.argv, process.env, CLI_FLAG);

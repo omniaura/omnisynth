@@ -5,13 +5,13 @@ mod engine;
 use bevy::{
     app::AppExit,
     prelude::*,
-    render::view::screenshot::{Screenshot, save_to_disk},
+    render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
 };
 use engine::{Change, Controller, Edit, Engine, visual_energy};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -27,6 +27,69 @@ struct Capture {
     path: Option<PathBuf>,
     exit_after: Option<f32>,
     captured: bool,
+    failed: bool,
+    pending_stage: Arc<Mutex<Option<PathBuf>>>,
+    committed: Arc<AtomicBool>,
+}
+
+fn finalize_pending_screenshot(
+    requested: bool,
+    pending_stage: &Mutex<Option<PathBuf>>,
+    committed: &AtomicBool,
+) -> Result<(), String> {
+    if let Some(dir) = pending_stage
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    if requested && !committed.load(Ordering::Relaxed) {
+        return Err("Screenshot capture did not complete before exit".into());
+    }
+    Ok(())
+}
+
+fn prepare_atomic_screenshot_dir(dest: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+    bridge::reject_symlink_output_path(dest)?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut nonce = [0_u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let stage_dir = parent.join(format!(
+        ".omnisynth-shot.{}.{hex}.tmp.d",
+        std::process::id()
+    ));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&stage_dir)?;
+    let ext = dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("png");
+    let tmp_file = stage_dir.join(format!("capture.{ext}"));
+    Ok((stage_dir, tmp_file))
+}
+
+fn commit_atomic_screenshot(stage_dir: &Path, tmp_file: &Path, dest: &Path) -> Result<(), String> {
+    let result = (|| -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(tmp_file).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err("Staged screenshot file is missing or invalid".into());
+        }
+        bridge::reject_symlink_output_path(dest).map_err(|e| e.to_string())?;
+        std::fs::rename(tmp_file, dest).map_err(|e| e.to_string())
+    })();
+    let _ = std::fs::remove_dir_all(stage_dir);
+    result
 }
 struct OfflineAudio {
     engine: Engine,
@@ -233,14 +296,44 @@ fn update(
         .exit_after
         .map_or(3.0, |limit| (limit - 0.5).clamp(0.5, 3.0));
     if !capture.captured && time.elapsed_secs() > capture_at {
-        if let Some(path) = &capture.path
-            && bridge::reject_symlink_output_path(path).is_ok()
-        {
-            commands
-                .spawn(Screenshot::primary_window())
-                .observe(save_to_disk(path.clone()));
-        }
         capture.captured = true;
+        if let Some(path) = capture.path.clone() {
+            match prepare_atomic_screenshot_dir(&path) {
+                Ok((stage_dir, tmp_file)) => {
+                    *capture
+                        .pending_stage
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(stage_dir.clone());
+                    let pending_stage = capture.pending_stage.clone();
+                    let committed = capture.committed.clone();
+                    let mut write_staged = save_to_disk(tmp_file.clone());
+                    commands.spawn(Screenshot::primary_window()).observe(
+                        move |captured: On<ScreenshotCaptured>,
+                              mut exit: MessageWriter<AppExit>| {
+                            write_staged(captured);
+                            let res = commit_atomic_screenshot(&stage_dir, &tmp_file, &path);
+                            *pending_stage.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            match res {
+                                Ok(()) => committed.store(true, Ordering::Relaxed),
+                                Err(err) => {
+                                    eprintln!("Screenshot failed: {err}");
+                                    exit.write(AppExit::error());
+                                }
+                            }
+                        },
+                    );
+                }
+                Err(err) => {
+                    eprintln!("Screenshot failed: {err}");
+                    capture.failed = true;
+                    exit.write(AppExit::error());
+                    return;
+                }
+            }
+        }
+    }
+    if capture.failed {
+        return;
     }
     if studio.stopping.load(Ordering::Relaxed)
         || capture
@@ -338,36 +431,126 @@ fn run() -> Result<(), String> {
     let stopping = Arc::new(AtomicBool::new(false));
     let stop = stopping.clone();
     ctrlc::set_handler(move || stop.store(true, Ordering::Relaxed)).map_err(|e| e.to_string())?;
-    app.insert_resource(Studio {
-        control,
-        audio_label: label,
-        stopping,
-    })
-    .insert_resource(Capture {
-        path: screenshot,
-        exit_after,
-        captured: false,
-    })
-    .insert_resource(ClearColor(Color::srgb(0.008, 0.012, 0.025)))
-    .add_plugins(DefaultPlugins.set(WindowPlugin {
-        primary_window: Some(Window {
-            title: "OmniSynth Bevy Slice".into(),
-            resolution: (1100, 700).into(),
-            resizable: false,
+    let screenshot_requested = screenshot.is_some();
+    let pending_stage = Arc::new(Mutex::new(None));
+    let screenshot_committed = Arc::new(AtomicBool::new(false));
+    let exit_status = app
+        .insert_resource(Studio {
+            control,
+            audio_label: label,
+            stopping,
+        })
+        .insert_resource(Capture {
+            path: screenshot,
+            exit_after,
+            captured: false,
+            failed: false,
+            pending_stage: pending_stage.clone(),
+            committed: screenshot_committed.clone(),
+        })
+        .insert_resource(ClearColor(Color::srgb(0.008, 0.012, 0.025)))
+        .add_plugins(DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "OmniSynth Bevy Slice".into(),
+                resolution: (1100, 700).into(),
+                resizable: false,
+                ..default()
+            }),
             ..default()
-        }),
-        ..default()
-    }))
-    .add_systems(Startup, setup)
-    .add_systems(Update, update)
-    .run();
+        }))
+        .add_systems(Startup, setup)
+        .add_systems(Update, update)
+        .run();
     drop(bridge);
     drop(live);
-    Ok(())
+    let pending_result =
+        finalize_pending_screenshot(screenshot_requested, &pending_stage, &screenshot_committed);
+    if exit_status.is_error() {
+        return Err("Application exited with an error".into());
+    }
+    pending_result
 }
 fn main() {
     if let Err(error) = run() {
         eprintln!("OmniSynth Bevy Slice: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_screenshot_stages_renames_and_cleans_up() {
+        let dir =
+            std::env::temp_dir().join(format!("omnisynth-bevy-shot-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("shot.png");
+
+        let (stage_dir, tmp_file) = prepare_atomic_screenshot_dir(&dest).unwrap();
+        assert!(stage_dir.is_dir());
+        std::fs::write(&tmp_file, b"fake-png-bytes").unwrap();
+        commit_atomic_screenshot(&stage_dir, &tmp_file, &dest).unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"fake-png-bytes");
+        assert!(
+            !stage_dir.exists(),
+            "staging directory must be removed after commit"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_screenshot_refuses_symlink_planted_before_commit() {
+        use std::os::unix::fs::symlink;
+
+        let dir =
+            std::env::temp_dir().join(format!("omnisynth-bevy-shot-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let dest = dir.join("shot.png");
+
+        let (stage_dir, tmp_file) = prepare_atomic_screenshot_dir(&dest).unwrap();
+        std::fs::write(&tmp_file, b"new-png").unwrap();
+        symlink(&victim, &dest).unwrap();
+
+        let err = commit_atomic_screenshot(&stage_dir, &tmp_file, &dest).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert!(
+            !stage_dir.exists(),
+            "staging directory must be removed on failure"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_screenshot_cleans_up_and_errors_on_early_exit() {
+        let dir = std::env::temp_dir().join(format!(
+            "omnisynth-bevy-shot-pending-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("shot.png");
+
+        let (stage_dir, tmp_file) = prepare_atomic_screenshot_dir(&dest).unwrap();
+        std::fs::write(&tmp_file, b"pending-png").unwrap();
+        let pending = Mutex::new(Some(stage_dir.clone()));
+        let committed = AtomicBool::new(false);
+
+        let err = finalize_pending_screenshot(true, &pending, &committed).unwrap_err();
+        assert!(err.contains("did not complete"), "unexpected error: {err}");
+        assert!(
+            !stage_dir.exists(),
+            "pending staging directory must be removed on early exit"
+        );
+        assert!(pending.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

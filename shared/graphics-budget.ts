@@ -6637,7 +6637,15 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               throw new _RangeError(`ImageData height must not exceed ${maxDim}.`);
             }
             estH = _isFinite(coercedSh) && coercedSh > 0 ? coercedSh : 0;
-          } else if (_isFinite(sw) && sw >= 1 && _typedArrayLenGet) {
+          }
+          // Sanitize settings BEFORE measuring `data.length` / `byteLength` so a hostile
+          // `settings.colorSpace` / `pixelFormat` getter cannot resize a resizable ArrayBuffer
+          // after the `estH > maxDim` and byte-budget checks (TOCTOU).
+          const hasSettings = argArray.length >= 4 && argArray[3] !== undefined;
+          const { settings: cleanSettings, bpp } = hasSettings
+            ? sanitizeImageDataSettings(argArray[3])
+            : { settings: undefined, bpp: 4 };
+          if (!hasSh && _isFinite(sw) && sw >= 1 && _typedArrayLenGet) {
             let len = 0;
             try {
               len = _Number(_ReflectApply(_typedArrayLenGet, data, []));
@@ -6649,10 +6657,6 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               throw new _RangeError(`ImageData height must not exceed ${maxDim}.`);
             }
           }
-          const hasSettings = argArray.length >= 4 && argArray[3] !== undefined;
-          const { settings: cleanSettings, bpp } = hasSettings
-            ? sanitizeImageDataSettings(argArray[3])
-            : { settings: undefined, bpp: 4 };
           const calcBytes = _isFinite(sw) && sw > 0 && estH > 0 ? _MathFloor(sw * estH) * bpp : 0;
           const bytes = _MathMax(calcBytes, bufferSourceByteLength(data));
           const rollback = graphicsBudget.reserve(bytes, "ImageData");
@@ -12350,14 +12354,21 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     // Sync container slot state against the actual WebGL framebuffer attachment without
     // calling getError() (so any pre-existing WebGL error remains observable to the caller,
     // and failed attachment calls never leave phantom retainers).
-    const syncFramebufferAttachment = (ctx: unknown, target: number, attachment: number): void => {
+    const syncFramebufferAttachment = (ctx: unknown, target: number, attachment: number, clearMsaaSlot = true): void => {
       const fb = getBound(ctx, fboBindingForTarget(target, isWebGL2));
       if (!fb || !origGetFbAttachParam || !isQueryValidFbAttachment(ctx, attachment)) return;
       if (attachment === 0x821a /* DEPTH_STENCIL_ATTACHMENT */) {
         setContainerSlot(fb, `fbo:${0x8d00}`, readActualFbAttachment(ctx, target, 0x8d00));
         setContainerSlot(fb, `fbo:${0x8d20}`, readActualFbAttachment(ctx, target, 0x8d20));
+        if (clearMsaaSlot) {
+          setContainerSlot(fb, `fbo:msaa:${0x8d00}`, null);
+          setContainerSlot(fb, `fbo:msaa:${0x8d20}`, null);
+        }
       } else {
         setContainerSlot(fb, `fbo:${attachment}`, readActualFbAttachment(ctx, target, attachment));
+        if (clearMsaaSlot) {
+          setContainerSlot(fb, `fbo:msaa:${attachment}`, null);
+        }
       }
     };
 
@@ -12783,11 +12794,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         let bytes = 0;
         let fwd: unknown[];
         if (_ArrayBufferIsView(args[6])) {
-          bytes = bufferSourceByteLength(args[6]);
+          // Coerce srcOffset/srcLen BEFORE reading byteLength so a valueOf() callback cannot
+          // resize an ES2024 resizable ArrayBuffer after budget measurement (TOCTOU).
           const hasSrcOffset = args.length >= 8 && args[7] !== undefined;
           const hasSrcLen = args.length >= 9 && args[8] !== undefined;
           const srcOffset = hasSrcOffset ? toGLenum(args[7]) : 0;
           const srcLen = hasSrcLen ? toGLenum(args[8]) : 0;
+          bytes = bufferSourceByteLength(args[6]);
           fwd = hasSrcLen
             ? [target, level, internalformat, w, h, border, args[6], srcOffset, srcLen]
             : hasSrcOffset
@@ -12843,11 +12856,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         let bytes = 0;
         let fwd: unknown[];
         if (_ArrayBufferIsView(args[7])) {
-          bytes = bufferSourceByteLength(args[7]);
+          // Coerce srcOffset/srcLen BEFORE reading byteLength so a valueOf() callback cannot
+          // resize an ES2024 resizable ArrayBuffer after budget measurement (TOCTOU).
           const hasSrcOffset = args.length >= 9 && args[8] !== undefined;
           const hasSrcLen = args.length >= 10 && args[9] !== undefined;
           const srcOffset = hasSrcOffset ? toGLenum(args[8]) : 0;
           const srcLen = hasSrcLen ? toGLenum(args[9]) : 0;
+          bytes = bufferSourceByteLength(args[7]);
           fwd = hasSrcLen
             ? [target, level, internalformat, w, h, d, border, args[7], srcOffset, srcLen]
             : hasSrcOffset
@@ -13158,15 +13173,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           bytes = 0;
           fwd = [target, sizeOrData, usage];
         } else if (isNativeBufferSource(sizeOrData)) {
-          bytes = bufferSourceByteLength(sizeOrData);
           // Per WebGL2 §3.7.4, the 4/5-arg `(target, srcData, usage, srcOffset, length)` overload
           // ONLY applies to WebGL2 with an `ArrayBufferView`. WebGL 1.0 (and WebGL 2.0 with a raw
           // `ArrayBuffer`) match the 3-arg overload and silently ignore args 4 and 5.
+          // Coerce srcOffset/length BEFORE reading byteLength so a valueOf() callback cannot
+          // resize an ES2024 resizable ArrayBuffer after budget measurement (TOCTOU).
           const supportsSliceArgs = isWebGL2 && _ArrayBufferIsView(sizeOrData);
           const hasSrcOffset = supportsSliceArgs && args.length >= 4 && args[3] !== undefined;
           const hasLen = supportsSliceArgs && args.length >= 5 && args[4] !== undefined;
           const srcOffset = hasSrcOffset ? toGLenum(args[3]) : undefined;
           const len = hasLen ? toGLenum(args[4]) : undefined;
+          bytes = bufferSourceByteLength(sizeOrData);
           if (len !== undefined && len > 0) {
             let bpe = 1;
             if (_typedArrayLenGet && bytes > 0) {
@@ -13507,8 +13524,72 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                     for (let ai = 2; ai < mvArgs.length; ai++) {
                       fwdArgs[ai] = ai === 2 ? mvArgs[ai] : toGLint(mvArgs[ai]);
                     }
-                    const res = _ReflectApply(origMv, this, fwdArgs);
-                    syncFramebufferAttachment(ownerCtx, fbTarget, attachment);
+                    let msaaRetainer: object | null = null;
+                    let msaaUpdate: { commit(): void; rollback(): void } = { commit() {}, rollback() {} };
+                    if (mvMethod === "framebufferTextureMultisampleMultiviewOVR") {
+                      const samples = fwdArgs.length >= 5 ? (fwdArgs[4] as number) : 0;
+                      const numViews = fwdArgs.length >= 7 ? (fwdArgs[6] as number) : 0;
+                      if (
+                        !_isFinite(samples) ||
+                        samples < 0 ||
+                        samples > MAX_WEBGL_MSAA_SAMPLES ||
+                        !_isFinite(numViews) ||
+                        numViews < 0 ||
+                        numViews > MAX_WEBGL_3D_DEPTH
+                      ) {
+                        throw new _RangeError(
+                          `WebGL framebufferTextureMultisampleMultiviewOVR (${samples}x, ${numViews} views) exceeds safety limits.`,
+                        );
+                      }
+                      const tex = fwdArgs[2];
+                      const texBytes = tex && typeof tex === "object" ? webglBudget.objectBytes(tex as object) : 0;
+                      const implicitMsaaBytes = tex && samples > 1 && texBytes > 0 ? texBytes * samples : 0;
+                      if (!_isFinite(implicitMsaaBytes) || implicitMsaaBytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
+                        throw new _RangeError(
+                          `WebGL framebufferTextureMultisampleMultiviewOVR implicit MSAA allocation (${implicitMsaaBytes} bytes) exceeds per-buffer limit.`,
+                        );
+                      }
+                      const fb = ownerCtx ? getBound(ownerCtx, fboBindingForTarget(fbTarget, isWebGL2)) : null;
+                      if (fb && implicitMsaaBytes > 0) {
+                        msaaRetainer = _ObjectCreate(null) as object;
+                        msaaUpdate = webglBudget.prepareObjectUpdate(
+                          msaaRetainer,
+                          implicitMsaaBytes,
+                          "WebGL framebufferTextureMultisampleMultiviewOVR",
+                        );
+                      }
+                    }
+                    let res: unknown;
+                    try {
+                      res = _ReflectApply(origMv, this, fwdArgs);
+                      msaaUpdate.commit();
+                    } catch (err) {
+                      msaaUpdate.rollback();
+                      throw err;
+                    }
+                    if (mvMethod === "framebufferTextureMultisampleMultiviewOVR" && ownerCtx) {
+                      syncFramebufferAttachment(ownerCtx, fbTarget, attachment, false);
+                      const fb = getBound(ownerCtx, fboBindingForTarget(fbTarget, isWebGL2));
+                      const queryAtt = attachment === 0x821a /* DEPTH_STENCIL_ATTACHMENT */ ? 0x8d00 : attachment;
+                      if (fb && isQueryValidFbAttachment(ownerCtx, attachment)) {
+                        const attached = readActualFbAttachment(ownerCtx, fbTarget, queryAtt);
+                        if (attached && msaaRetainer) {
+                          setContainerSlot(fb, `fbo:msaa:${queryAtt}`, msaaRetainer);
+                          if (attachment === 0x821a) setContainerSlot(fb, `fbo:msaa:${0x8d20}`, null);
+                          // Mark synthetic MSAA retainer deleted AFTER attaching to the FBO slot so
+                          // replacing the attachment or deleting the FBO immediately releases its VRAM.
+                          _ReflectApply(_WeakSetAdd, deletedResources, [msaaRetainer]);
+                        } else {
+                          if (msaaRetainer) webglBudget.releaseObject(msaaRetainer);
+                          setContainerSlot(fb, `fbo:msaa:${queryAtt}`, null);
+                          if (attachment === 0x821a) setContainerSlot(fb, `fbo:msaa:${0x8d20}`, null);
+                        }
+                      } else if (msaaRetainer) {
+                        webglBudget.releaseObject(msaaRetainer);
+                      }
+                    } else {
+                      syncFramebufferAttachment(ownerCtx, fbTarget, attachment);
+                    }
                     return res;
                   },
                 });

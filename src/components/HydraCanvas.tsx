@@ -24,6 +24,7 @@ export function createHydraMessageReceiver(opts: {
   getLatestId: () => number;
   onReady: () => void;
   onError: (msg: string | null) => void;
+  onResetRequired?: (failed: boolean) => void;
 }): (event: MessageEvent) => void {
   let frameToken: string | null = null;
   return (event: MessageEvent) => {
@@ -32,7 +33,14 @@ export function createHydraMessageReceiver(opts: {
     if (!frameRef || event.source !== frameRef.contentWindow || event.origin !== "null" || event.data?.channel !== CHANNEL) {
       return;
     }
-    const data = event.data as { type?: unknown; token?: unknown; id?: unknown; ok?: unknown; error?: unknown };
+    const data = event.data as {
+      type?: unknown;
+      token?: unknown;
+      id?: unknown;
+      ok?: unknown;
+      error?: unknown;
+      resetRequired?: unknown;
+    };
     if (data.type === "ready") {
       // One-time handshake: ignore duplicate `ready` messages so untrusted sketches cannot trigger re-evaluation storms.
       if (frameToken !== null) return;
@@ -46,6 +54,9 @@ export function createHydraMessageReceiver(opts: {
     // Only the newest evaluation's result is shown.
     if (data.type === "result" && data.id === opts.getLatestId()) {
       opts.onError(data.ok === true ? null : typeof data.error === "string" ? data.error.slice(0, 2000) : "Hydra evaluation failed");
+      if (data.resetRequired === true) {
+        opts.onResetRequired?.(data.ok !== true);
+      }
     }
   };
 }
@@ -155,6 +166,13 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
         clearEvalTimer();
         activeVisualsOnFrame = pendingVisuals;
         props.onError(msg);
+      },
+      onResetRequired: (failed) => {
+        if (frameRef !== el) return;
+        clearEvalTimer();
+        ready = false;
+        if (failed) blockedVisuals = pendingVisuals;
+        setFrameMount((prev) => (prev ? { gen: prev.gen + 1, url: prev.url } : prev));
       },
     });
     const onUnexpectedLoad = createUnexpectedLoadHandler(() => {

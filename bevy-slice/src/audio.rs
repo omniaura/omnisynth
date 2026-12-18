@@ -24,6 +24,9 @@ pub fn start(engine: Engine) -> Result<(cpal::Stream, String), String> {
     }
     // Engine must use the device's actual sample rate; callers create it using rate().
     let channels = config.channels as usize;
+    if channels == 0 {
+        return Err("Audio output device reported 0 channels".into());
+    }
     let label = format!("CPAL / {} Hz / {} channels", config.sample_rate, channels);
     let meter = engine.meter();
     let error = move |error| {
@@ -74,12 +77,16 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
 }
 
 pub fn rate() -> Result<u32, String> {
-    cpal::default_host()
+    let sample_rate = cpal::default_host()
         .default_output_device()
         .ok_or("No output device")?
         .default_output_config()
         .map(|c| c.sample_rate())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if sample_rate == 0 {
+        return Err("Audio output device reported 0 Hz sample rate".into());
+    }
+    Ok(sample_rate)
 }
 
 pub fn render_wav(

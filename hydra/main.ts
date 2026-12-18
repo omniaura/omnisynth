@@ -20,7 +20,7 @@ import {
   installUntrustedFrameSandbox,
 } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards, MAX_SURFACE_DIM, sealWebglPrototypes } from "../shared/graphics-budget.ts";
-import { lockSandboxBuiltins } from "../shared/strudel-sandbox.ts";
+import { createGlobalBaselineScrubber, lockSandboxBuiltins } from "../shared/strudel-sandbox.ts";
 import { BLOCKED_SYNTH_KEYS, hardenHydraRuntime } from "./hardening.ts";
 
 const CHANNEL = "omnisynth-hydra";
@@ -49,7 +49,6 @@ const _MathMin = Math.min;
 const _MathFloor = Math.floor;
 const _Function = Function;
 const _ReflectApply = Reflect.apply;
-const _ReflectDeleteProperty = Reflect.deleteProperty;
 const _requestAnimationFrame = requestAnimationFrame.bind(globalThis);
 const _performanceNow = performance.now.bind(performance);
 // Capture the native brand-checked Event `isTrusted` getter at module load (checking Event.prototype
@@ -372,6 +371,7 @@ for (let i = 0; i < 4; i++) {
   });
 }
 _ObjectFreeze(fftView);
+const audioNoop = _ObjectPreventExtensions((_v?: number) => {});
 const audio = _ObjectFreeze({
   get fft() {
     return fftView;
@@ -379,12 +379,12 @@ const audio = _ObjectFreeze({
   get level() {
     return audioLevel;
   },
-  setBins: (_n: number) => {},
-  setSmooth: (_s: number) => {},
-  setCutoff: (_c: number) => {},
-  setScale: (_s: number) => {},
-  show: () => {},
-  hide: () => {},
+  setBins: audioNoop,
+  setSmooth: audioNoop,
+  setCutoff: audioNoop,
+  setScale: audioNoop,
+  show: audioNoop,
+  hide: audioNoop,
 });
 
 const synth = hydra.synth as unknown as HydraSynth;
@@ -441,7 +441,7 @@ for (let i = 0; i < 4; i++) {
   capResize(synth[`o${i}`] as object | undefined, true);
   capResize(synth[`s${i}`] as object | undefined, false);
 }
-const { resetSketch, tickFrame } = hardenHydraRuntime(hydraRec, synth as unknown as Record<string, unknown>);
+const { resetSketch, tickFrame, needsFrameReset } = hardenHydraRuntime(hydraRec, synth as unknown as Record<string, unknown>);
 hostSetResolution =
   typeof hydra.setResolution === "function"
     ? (_ReflectApply(_FunctionBind, hydra.setResolution, [hydra]) as (w: number, h: number) => unknown)
@@ -544,11 +544,34 @@ const restoreHydraSurface = (): void => {
 // Drive Hydra's render loop via the host-only `tickFrame` capability so `o0..o3.getCurrent()`,
 // `o0..o3.getTexture()`, and `o0..o3.{fbos,positionBuffer,attributes}` stay hidden from sketches.
 let lastFrameTime = _performanceNow();
+let activeEvalId: number | null = null;
 const runFrameLoop = (now: number) => {
   const dt = _isFinite(now) ? _MathMax(0, _MathMin(1000, now - lastFrameTime)) : 16;
   lastFrameTime = _isFinite(now) ? now : lastFrameTime;
   _requestAnimationFrame(runFrameLoop);
-  tickFrame(dt);
+  try {
+    tickFrame(dt);
+  } catch (err) {
+    // Stop and reset the offending sketch after a per-frame sandbox violation (e.g. `.out()` or
+    // `output.render()` called from a uniform/update callback) so it cannot throw uncaught on
+    // every 60 Hz animation frame, and report the failure once to the parent.
+    clearSketchTimers();
+    resetSketch();
+    restoreHydraSurface();
+    scrubUntrustedGlobals();
+    graphicsGuards.revokeTrackedBlobUrls();
+    if (activeEvalId !== null) {
+      const failedId = activeEvalId;
+      activeEvalId = null;
+      post({
+        type: "result",
+        id: failedId,
+        ok: false,
+        error: err instanceof _Error ? err.message : _String(err),
+        resetRequired: needsFrameReset() || undefined,
+      });
+    }
+  }
 };
 _requestAnimationFrame(runFrameLoop);
 // Track and revoke sketch-scheduled timers, animation frames, and event listeners on every
@@ -671,30 +694,15 @@ const scope = new Proxy(_ObjectFreeze(_ObjectCreate(null)) as Record<string, unk
   ownKeys: () => [],
 });
 
-const initialOwnGlobalKeys = new _Set<PropertyKey>();
-{
-  const ownKeys = _ReflectOwnKeys(globalThis);
-  for (let i = 0; i < ownKeys.length; i++) {
-    _ReflectApply(_SetAdd, initialOwnGlobalKeys, [ownKeys[i]]);
-  }
-}
+const globalBaselineScrubber = createGlobalBaselineScrubber({
+  onUndeletable: (k) => {
+    _ReflectApply(_SetAdd, staleGlobalKeys, [k]);
+  },
+});
 
 function scrubUntrustedGlobals(): void {
   globalDefineGuard.scrubBlockedProtos();
-  const keys = _ReflectOwnKeys(globalThis);
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i];
-    if (_ReflectApply(_SetHas, initialOwnGlobalKeys, [k]) as boolean) continue;
-    let deleted = false;
-    try {
-      deleted = _ReflectDeleteProperty(globalThis, k);
-    } catch {
-      /* ignore non-configurable host/browser properties */
-    }
-    if (!deleted) {
-      _ReflectApply(_SetAdd, staleGlobalKeys, [k]);
-    }
-  }
+  globalBaselineScrubber.scrub();
 }
 
 function clearSketchTimers(): void {
@@ -753,11 +761,19 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       post({ type: "result", id: data.id, ok: false, error: "Use up to 32,000 characters of Hydra code." });
       return;
     }
+    activeEvalId = data.id as number;
     try {
       evaluate(data.code);
-      post({ type: "result", id: data.id, ok: true });
+      post({ type: "result", id: data.id, ok: true, resetRequired: needsFrameReset() || undefined });
     } catch (error) {
-      post({ type: "result", id: data.id, ok: false, error: error instanceof _Error ? error.message : _String(error) });
+      activeEvalId = null;
+      post({
+        type: "result",
+        id: data.id,
+        ok: false,
+        error: error instanceof _Error ? error.message : _String(error),
+        resetRequired: needsFrameReset() || undefined,
+      });
     }
   }
 });

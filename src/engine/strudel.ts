@@ -181,8 +181,17 @@ async function initialize(): Promise<void> {
           clearTimeout(call.timer);
           pending.delete(data.id as number);
           if (data.state && typeof data.state === "object" && !Array.isArray(data.state) && call.operation === revision) update(data.state as Record<string, unknown>);
-          if (data.ok === true) call.resolve(data.state);
-          else call.reject(new Error(typeof data.error === "string" ? data.error.slice(0, 2000) : "Strudel evaluation failed."));
+          if (data.ok === true) {
+            call.resolve(data.state);
+          } else {
+            const errMsg = typeof data.error === "string" ? data.error.slice(0, 2000) : "Strudel evaluation failed.";
+            const err = new Error(errMsg) as Error & { resetRequired?: boolean };
+            if (data.resetRequired === true && call.operation === revision) {
+              err.resetRequired = true;
+              resetFrame(iframe, call.operation, err);
+            }
+            call.reject(err);
+          }
         },
       });
       const onFrameLoad = createUnexpectedLoadHandler(() => {
@@ -391,7 +400,25 @@ async function runCode(): Promise<string> {
   try {
     await initialize();
     if (ticket !== revision) throw new Error("Strudel evaluation was cancelled.");
-    const reply = await request("evaluate", value, ticket, tempo ? tempo.bpm / (60 * tempo.beats) : undefined) as { sourceCps?: number };
+    let reply: { sourceCps?: number };
+    try {
+      reply = await request("evaluate", value, ticket, tempo ? tempo.bpm / (60 * tempo.beats) : undefined) as { sourceCps?: number };
+    } catch (firstErr) {
+      const flagged = firstErr as (Error & { resetRequired?: boolean }) | null;
+      // If a *previous* timed-out evaluation wedged the old iframe (`evalInFlight > 0`), `onReply`
+      // has already torn down that iframe; transparently retry this new evaluation once on a clean frame.
+      if (
+        ticket === revision &&
+        flagged?.resetRequired === true &&
+        flagged.message.includes("Previous pattern evaluation timed out")
+      ) {
+        await initialize();
+        if (ticket !== revision) throw new Error("Strudel evaluation was cancelled.");
+        reply = await request("evaluate", value, ticket, tempo ? tempo.bpm / (60 * tempo.beats) : undefined) as { sourceCps?: number };
+      } else {
+        throw firstErr;
+      }
+    }
     if (ticket !== revision) throw new Error("Strudel evaluation was cancelled.");
     const cps = reply?.sourceCps;
     if (typeof cps === "number" && cps >= 1 / 60 && cps <= 32) {

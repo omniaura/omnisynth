@@ -13,10 +13,12 @@ import {
   MAX_STRUDEL_VOICE_DURATION_SECONDS,
   MIN_STRUDEL_CPS,
   type GuardedStrudelHap,
+  type GlobalBaselineScrubber,
   type StrudelVoiceTriggerMeta,
   type SuperdoughSoundMapLike,
   captureStrudelSoundMapBaseline,
   countStrudelPeriodicWaveHarmonics,
+  createGlobalBaselineScrubber,
   hardenSuperdoughSoundMap,
   lockSandboxBuiltins,
   lockdownStrudelScope,
@@ -61,8 +63,6 @@ const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ReflectApply = Reflect.apply;
-const _ReflectOwnKeys = Reflect.ownKeys;
-const _ReflectDeleteProperty = Reflect.deleteProperty;
 const _Promise = Promise;
 const _PromiseResolve = Promise.resolve.bind(Promise);
 const _PromiseRace = Promise.race.bind(Promise);
@@ -197,7 +197,7 @@ const hostAudioContextReleases = new _Map<AudioContext, () => void>();
 let trackUntrustedAudioContexts = false;
 const untrustedAudioContexts = new _Map<AudioContext, (() => void) | undefined>();
 const untrustedOfflineDrains = new _Map<OfflineAudioContext, () => void>();
-let initialGlobalKeys: Set<PropertyKey> | null = null;
+let globalBaselineScrubber: GlobalBaselineScrubber | null = null;
 let globalDefineGuard: { enable(): void; scrubBlockedProtos(): void } | null = null;
 let pendingGlobalScrub = false;
 const activeDjfNodes = new _Set<AudioWorkletNode>();
@@ -1017,17 +1017,7 @@ function closeUntrustedAudioContexts(): void {
 
 function scrubUntrustedGlobals(): void {
   globalDefineGuard?.scrubBlockedProtos();
-  if (!initialGlobalKeys) return;
-  const keys = _ReflectOwnKeys(globalThis);
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i];
-    if (_ReflectApply(_SetHas, initialGlobalKeys, [k]) as boolean) continue;
-    try {
-      _ReflectDeleteProperty(globalThis, k);
-    } catch {
-      /* ignore non-configurable host/browser properties */
-    }
-  }
+  globalBaselineScrubber?.scrub();
 }
 
 let evalLoaderAbortCtrl: AbortController | null = null;
@@ -1485,12 +1475,7 @@ const initialization = initializationRaw.then(async (repl) => {
       },
     });
   }
-  const baselineKeys = new _Set<PropertyKey>();
-  const currentOwn = _ReflectOwnKeys(globalThis);
-  for (let i = 0; i < currentOwn.length; i++) {
-    _ReflectApply(_SetAdd, baselineKeys, [currentOwn[i]]);
-  }
-  initialGlobalKeys = baselineKeys;
+  globalBaselineScrubber = createGlobalBaselineScrubber();
   globalDefineGuard.enable();
   ready = true;
   message({ type: "ready" });
@@ -1803,7 +1788,18 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
   } catch (value) {
     const failure = value instanceof _Error ? value.message : _String(value);
     if (ticket === generation) error = failure;
-    message({ type: "reply", id, ok: false, error: failure, state: ready ? state() : undefined });
+    // Only request an iframe reset when a timed-out untrusted evaluation is still settling
+    // (`evalInFlight > 0` with `PatternSafetyError`), so normal superseded/stopped evaluations
+    // keep the existing frame intact while never-settling Promises cannot permanently brick the engine.
+    const resetRequired = value instanceof PatternSafetyError && evalInFlight > 0 ? true : undefined;
+    message({
+      type: "reply",
+      id,
+      ok: false,
+      error: failure,
+      resetRequired,
+      state: ready ? state() : undefined,
+    });
   }
   };
   if (action === "stop") void run();

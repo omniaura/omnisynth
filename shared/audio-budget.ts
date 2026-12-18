@@ -4321,10 +4321,21 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         if (argArray.length === 1 && isWebIdlObject(argArray[0])) {
           const rec = argArray[0] as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
-          const hasCh = rec.numberOfChannels !== undefined;
-          const ch = hasCh ? _Number(rec.numberOfChannels) : 1;
+          // Read each WebIDL dictionary member ONCE before coercion so getters cannot mutate values
+          // between checks, and re-verify liveOfflineContexts AFTER coercions against re-entrant spawns.
+          const rawCh = rec.numberOfChannels;
+          const hasCh = rawCh !== undefined;
+          const ch = hasCh ? _Number(rawCh) : 1;
           const len = _Number(rec.length);
           const sr = _Number(rec.sampleRate);
+          if (allowUntrustedContext && !allowUntrustedContext()) {
+            throw new _Error("OfflineAudioContext creation is disabled while no evaluation is active.");
+          }
+          if (liveOfflineContexts >= maxLiveOfflineAudioContexts) {
+            throw new _RangeError(
+              `Active OfflineAudioContext limit exceeded (maximum ${maxLiveOfflineAudioContexts} open contexts).`,
+            );
+          }
           const samples = computeAudioSampleCount(ch, len);
           const rollback = budget.reserve(samples, "OfflineAudioContext");
           if (hasCh) clean.numberOfChannels = ch;
@@ -4344,6 +4355,14 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           const ch = _Number(argArray[0]);
           const len = _Number(argArray[1]);
           const sr = _Number(argArray[2]);
+          if (allowUntrustedContext && !allowUntrustedContext()) {
+            throw new _Error("OfflineAudioContext creation is disabled while no evaluation is active.");
+          }
+          if (liveOfflineContexts >= maxLiveOfflineAudioContexts) {
+            throw new _RangeError(
+              `Active OfflineAudioContext limit exceeded (maximum ${maxLiveOfflineAudioContexts} open contexts).`,
+            );
+          }
           const samples = computeAudioSampleCount(ch, len);
           const rollback = budget.reserve(samples, "OfflineAudioContext");
           liveOfflineContexts++;
@@ -6190,13 +6209,25 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         if (argArray.length >= 1 && isWebIdlObject(argArray[0])) {
           const rec = argArray[0] as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
-          if (rec.latencyHint !== undefined) {
-            clean.latencyHint = typeof rec.latencyHint === "string" ? rec.latencyHint : _Number(rec.latencyHint);
+          // Read each WebIDL dictionary member ONCE before coercion, and re-verify
+          // liveContexts AFTER coercions so re-entrant getters cannot bypass the cap.
+          const rawLatencyHint = rec.latencyHint;
+          if (rawLatencyHint !== undefined) {
+            clean.latencyHint = typeof rawLatencyHint === "string" ? rawLatencyHint : _Number(rawLatencyHint);
           }
-          if (rec.sampleRate !== undefined) clean.sampleRate = _Number(rec.sampleRate);
+          const rawSampleRate = rec.sampleRate;
+          if (rawSampleRate !== undefined) {
+            clean.sampleRate = _Number(rawSampleRate);
+          }
           fwd = [clean];
         } else if (argArray.length >= 1) {
           fwd = [argArray[0]];
+        }
+        if (allowUntrustedContext && !allowUntrustedContext()) {
+          throw new _Error("AudioContext creation is disabled while no evaluation is active.");
+        }
+        if (liveContexts >= maxLiveAudioContexts) {
+          throw new _RangeError(`Active AudioContext limit exceeded (maximum ${maxLiveAudioContexts} open contexts).`);
         }
         liveContexts++;
         try {

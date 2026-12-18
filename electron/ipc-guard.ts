@@ -1201,21 +1201,13 @@ export function ensurePrivateDirNoFollow(dir: string): void {
       if (!fdStat.isDirectory() || fdStat.dev !== lstat.dev || fdStat.ino !== lstat.ino) {
         throw new Error(`Refusing swapped private directory: ${dir}`);
       }
-      try {
-        fchmodSync(fd, 0o700);
-      } catch {
-        /* ignore filesystems that reject chmod */
-      }
+      fchmodSync(fd, 0o700);
     } finally {
       closeSync(fd);
     }
     return;
   }
-  try {
-    chmodSync(dir, 0o700);
-  } catch {
-    /* ignore platforms/filesystems that reject chmod */
-  }
+  chmodSync(dir, 0o700);
 }
 
 /**

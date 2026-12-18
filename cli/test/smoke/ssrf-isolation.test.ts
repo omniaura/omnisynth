@@ -452,10 +452,16 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         c.setAttribute({ toString() { return ++calls === 1 ? "x" : "width"; } }, "65535");
         if (c.width > 4096) throw new Error("STATEFUL_ATTR_UNCAPPED:" + c.width);
         let hiOk = false;
-        try { Object.defineProperty(HTMLCanvasElement, Symbol.hasInstance, { value: () => false, configurable: true }); hiOk = true; } catch {}
-        c.setAttribute("WIDTH", "65535");
-        if (c.width > 4096) throw new Error("TAMPERED_ATTR_UNCAPPED:" + c.width);
-        if (hiOk) delete HTMLCanvasElement[Symbol.hasInstance];
+        const origToLower = String.prototype.toLowerCase;
+        try {
+          try { Object.defineProperty(HTMLCanvasElement, Symbol.hasInstance, { value: () => false, configurable: true }); hiOk = true; } catch {}
+          String.prototype.toLowerCase = () => "nope";
+          c.setAttribute("WIDTH", "65535");
+          if (c.width > 4096) throw new Error("TAMPERED_ATTR_UNCAPPED:" + c.width);
+        } finally {
+          String.prototype.toLowerCase = origToLower;
+          if (hiOk) delete HTMLCanvasElement[Symbol.hasInstance];
+        }
         const attr = document.createAttribute("width");
         attr.value = "65535";
         c.setAttributeNode(attr);
@@ -4481,12 +4487,11 @@ test("Pass 58: real Chromium render host seals ImageBitmap/CSSStyleSheet/DOM pro
     });
     assert.equal(postCheck.wpScrubbed, true, "WindowProperties Symbol key must be scrubbed on reset");
     assert.equal(postCheck.timerFired, false, "post-reset microtask must not schedule a firing setTimeout");
-    if (postCheck.probe && typeof postCheck.probe === "object") {
-      const p = postCheck.probe as { timer?: string; listener?: string; ctx?: string };
-      assert.equal(p.timer, "blocked", "post-reset microtask setTimeout must be blocked");
-      assert.equal(p.listener, "blocked", "post-reset microtask addEventListener must be blocked");
-      assert.equal(p.ctx, "blocked", "post-reset microtask new AudioContext() must be blocked");
-    }
+    assert.ok(postCheck.probe && typeof postCheck.probe === "object", "escape-probe microtask must have run during check()");
+    const p = postCheck.probe as { timer?: string; listener?: string; ctx?: string };
+    assert.equal(p.timer, "blocked", "post-reset microtask setTimeout must be blocked");
+    assert.equal(p.listener, "blocked", "post-reset microtask addEventListener must be blocked");
+    assert.equal(p.ctx, "blocked", "post-reset microtask new AudioContext() must be blocked");
   } finally {
     await host.close();
   }

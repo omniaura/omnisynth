@@ -21,6 +21,7 @@ import {
 } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards, MAX_SURFACE_DIM, sealWebglPrototypes } from "../shared/graphics-budget.ts";
 import { createGlobalBaselineScrubber, lockSandboxBuiltins } from "../shared/strudel-sandbox.ts";
+import { assertNoDynamicImport, installDynamicImportGuard } from "../shared/worklet-guard.ts";
 import { BLOCKED_SYNTH_KEYS, hardenHydraRuntime } from "./hardening.ts";
 
 const CHANNEL = "omnisynth-hydra";
@@ -599,6 +600,7 @@ lockWebAudioPrototypes();
 // `WindowProperties`). Wrapped right before `lockSandboxBuiltins()` so `Object`/`Reflect` seal
 // these guards non-configurably.
 const globalDefineGuard = installGlobalDefineGuard({ label: "Hydra sketches" });
+installDynamicImportGuard({ label: "Hydra sketches" });
 lockSandboxBuiltins();
 // Seal the persistent `#hydra` canvas, baseline `<style>` element, and their sub-singletons
 // (`style`, `classList`, `dataset`, `attributes`) so untrusted sketches cannot attach cross-epoch
@@ -694,6 +696,8 @@ const scope = new Proxy(_ObjectFreeze(_ObjectCreate(null)) as Record<string, unk
   ownKeys: () => [],
 });
 
+let globalScrubCorrupted = false;
+
 const globalBaselineScrubber = createGlobalBaselineScrubber({
   onUndeletable: (k) => {
     _ReflectApply(_SetAdd, staleGlobalKeys, [k]);
@@ -702,7 +706,9 @@ const globalBaselineScrubber = createGlobalBaselineScrubber({
 
 function scrubUntrustedGlobals(): void {
   globalDefineGuard.scrubBlockedProtos();
-  globalBaselineScrubber.scrub();
+  if (!globalBaselineScrubber.scrub()) {
+    globalScrubCorrupted = true;
+  }
 }
 
 function clearSketchTimers(): void {
@@ -718,7 +724,11 @@ function evaluate(code: string): void {
   restoreHydraSurface();
   scrubUntrustedGlobals();
   graphicsGuards.revokeTrackedBlobUrls();
+  if (globalScrubCorrupted) {
+    throw new _Error("Hydra sandbox globals could not be restored; frame reset required.");
+  }
   if (!(_ReflectApply(_StringTrim, code, []) as string)) return;
+  assertNoDynamicImport(code, "Hydra sketches");
   new _Function("__omnisynthHydraScope", `with (__omnisynthHydraScope) {\n${code}\n}`)(scope);
 }
 
@@ -764,7 +774,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
     activeEvalId = data.id as number;
     try {
       evaluate(data.code);
-      post({ type: "result", id: data.id, ok: true, resetRequired: needsFrameReset() || undefined });
+      post({ type: "result", id: data.id, ok: true, resetRequired: needsFrameReset() || globalScrubCorrupted || undefined });
     } catch (error) {
       activeEvalId = null;
       post({
@@ -772,7 +782,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
         id: data.id,
         ok: false,
         error: error instanceof _Error ? error.message : _String(error),
-        resetRequired: needsFrameReset() || undefined,
+        resetRequired: needsFrameReset() || globalScrubCorrupted || undefined,
       });
     }
   }

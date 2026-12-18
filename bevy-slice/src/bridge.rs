@@ -318,13 +318,21 @@ fn same_secret(given: &str, expected: &str) -> bool {
     }
     std::hint::black_box(diff) == 0
 }
+/// Normalize away trailing `/` and non-leading `.` segments so POSIX `lstat(2)` and
+/// `open(2)` with `O_NOFOLLOW` inspect the final symlink component itself instead of
+/// following it through a trailing slash or `/.`.
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
 /// Reject symlinked ancestor components along `path` (permitting macOS top-level OS links
 /// `/tmp`, `/var`, and `/etc` so `std::env::temp_dir()` works on macOS).
 pub(crate) fn reject_symlink_ancestors(path: &Path) -> std::io::Result<()> {
+    let normalized = normalize_lexical_path(path);
     let mut cur = PathBuf::new();
-    for component in path.components() {
+    for component in normalized.components() {
         cur.push(component.as_os_str());
-        if cur == path {
+        if cur == normalized {
             break;
         }
         if cfg!(target_os = "macos") && matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc")) {
@@ -344,8 +352,9 @@ pub(crate) fn reject_symlink_ancestors(path: &Path) -> std::io::Result<()> {
 
 /// Reject an output file path whose target or any ancestor is a symlink or non-regular file.
 pub(crate) fn reject_symlink_output_path(path: &Path) -> std::io::Result<()> {
-    reject_symlink_ancestors(path)?;
-    if let Ok(meta) = fs::symlink_metadata(path)
+    let normalized = normalize_lexical_path(path);
+    reject_symlink_ancestors(&normalized)?;
+    if let Ok(meta) = fs::symlink_metadata(&normalized)
         && !meta.file_type().is_file()
     {
         return Err(std::io::Error::new(
@@ -357,8 +366,9 @@ pub(crate) fn reject_symlink_output_path(path: &Path) -> std::io::Result<()> {
 }
 
 fn create_private_dir(directory: &Path) -> std::io::Result<()> {
-    reject_symlink_ancestors(directory)?;
-    if let Ok(meta) = fs::symlink_metadata(directory)
+    let normalized = normalize_lexical_path(directory);
+    reject_symlink_ancestors(&normalized)?;
+    if let Ok(meta) = fs::symlink_metadata(&normalized)
         && !meta.file_type().is_dir()
     {
         return Err(std::io::Error::new(
@@ -373,9 +383,9 @@ fn create_private_dir(directory: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(directory)?;
-    reject_symlink_ancestors(directory)?;
-    let meta = fs::symlink_metadata(directory)?;
+    builder.create(&normalized)?;
+    reject_symlink_ancestors(&normalized)?;
+    let meta = fs::symlink_metadata(&normalized)?;
     if !meta.file_type().is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -393,11 +403,22 @@ fn create_private_dir(directory: &Path) -> std::io::Result<()> {
         opts.custom_flags(0x20000 | 0x10000); // O_NOFOLLOW | O_DIRECTORY
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         opts.custom_flags(0x8000 | 0x4000); // O_NOFOLLOW | O_DIRECTORY
-        let dir_file = opts.open(directory)?;
+        let dir_file = opts.open(&normalized)?;
         let fd_meta = dir_file.metadata()?;
         if !fd_meta.file_type().is_dir()
             || fd_meta.dev() != meta.dev()
             || fd_meta.ino() != meta.ino()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing symlink or swapped bridge data directory",
+            ));
+        }
+        reject_symlink_ancestors(&normalized)?;
+        let post_meta = fs::symlink_metadata(&normalized)?;
+        if !post_meta.file_type().is_dir()
+            || post_meta.dev() != fd_meta.dev()
+            || post_meta.ino() != fd_meta.ino()
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -580,12 +601,13 @@ impl Bridge {
         let mut bytes = [0_u8; 32];
         getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        create_private_dir(directory).map_err(|e| e.to_string())?;
-        let path = directory.join("bridge.json");
+        let dir = normalize_lexical_path(directory);
+        create_private_dir(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join("bridge.json");
         let mut tmp_nonce = [0_u8; 8];
         getrandom::fill(&mut tmp_nonce).map_err(|e| e.to_string())?;
         let nonce_hex: String = tmp_nonce.iter().map(|b| format!("{b:02x}")).collect();
-        let tmp_path = directory.join(format!(".bridge.{}.{nonce_hex}.tmp", std::process::id()));
+        let tmp_path = dir.join(format!(".bridge.{}.{nonce_hex}.tmp", std::process::id()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1028,6 +1050,13 @@ mod tests {
 
         let err = create_private_dir(&link_dir).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        // Trailing `/` and `/.` must not bypass lstat/O_NOFOLLOW on symlinked directories.
+        let link_with_slash = PathBuf::from(format!("{}/", link_dir.display()));
+        let err_slash = create_private_dir(&link_with_slash).unwrap_err();
+        assert_eq!(err_slash.kind(), std::io::ErrorKind::InvalidInput);
+        let link_with_dot = PathBuf::from(format!("{}/.", link_dir.display()));
+        let err_dot = create_private_dir(&link_with_dot).unwrap_err();
+        assert_eq!(err_dot.kind(), std::io::ErrorKind::InvalidInput);
         // Target directory permissions must remain untouched (0755, not chmod'd to 0700).
         assert_eq!(
             fs::metadata(&real_target).unwrap().permissions().mode() & 0o777,

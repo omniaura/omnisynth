@@ -8,6 +8,7 @@ import {
   installUntrustedFrameSandbox,
 } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../shared/graphics-budget.ts";
+import { assertNoDynamicImport, installDynamicImportGuard } from "../shared/worklet-guard.ts";
 import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   MAX_STRUDEL_VOICE_DURATION_SECONDS,
@@ -1015,9 +1016,13 @@ function closeUntrustedAudioContexts(): void {
   _ReflectApply(_MapClear, untrustedOfflineDrains, []);
 }
 
+let globalScrubCorrupted = false;
+
 function scrubUntrustedGlobals(): void {
   globalDefineGuard?.scrubBlockedProtos();
-  globalBaselineScrubber?.scrub();
+  if (globalBaselineScrubber && !globalBaselineScrubber.scrub()) {
+    globalScrubCorrupted = true;
+  }
 }
 
 let evalLoaderAbortCtrl: AbortController | null = null;
@@ -1444,6 +1449,7 @@ const initialization = initializationRaw.then(async (repl) => {
   // and iterator prototypes before ready is signaled or any untrusted Strudel code executes.
   // Wrap Object/Reflect global define/seal guards right before lockSandboxBuiltins() seals them.
   globalDefineGuard = installGlobalDefineGuard({ label: "Strudel" });
+  installDynamicImportGuard({ label: "Strudel" });
   lockSandboxBuiltins();
   // Guard scheduler.cps against runaway or near-zero tempo from both setcps() and per-hap .cps() values,
   // and reject untrusted cps writes outside an active current evaluation (preventing deferred tempo hijack
@@ -1660,6 +1666,9 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       if (evalInFlight > 0) {
         throw new PatternSafetyError("Previous pattern evaluation timed out and is still settling.");
       }
+      if (globalScrubCorrupted) {
+        throw new PatternSafetyError("Strudel sandbox globals could not be restored; frame reset required.");
+      }
       error = null;
       frameStopped = false;
       // Stop any running scheduler, clear timers/listeners from earlier evaluations, reset global
@@ -1699,9 +1708,13 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       if (evalInFlight > 0) {
         throw new PatternSafetyError("Previous pattern evaluation timed out and is still settling.");
       }
+      if (globalScrubCorrupted) {
+        throw new PatternSafetyError("Strudel sandbox globals could not be restored; frame reset required.");
+      }
       lastEditedPattern = null;
       loaderCallsInEval = 0;
       resetStrudelSoundMapToBaseline(capturedSoundMap);
+      assertNoDynamicImport(code, "Strudel");
       activeEvalTicket = ticket;
       evalInFlight++;
       const evalPromise = evaluate(code, false);
@@ -1789,9 +1802,10 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
     const failure = value instanceof _Error ? value.message : _String(value);
     if (ticket === generation) error = failure;
     // Only request an iframe reset when a timed-out untrusted evaluation is still settling
-    // (`evalInFlight > 0` with `PatternSafetyError`), so normal superseded/stopped evaluations
-    // keep the existing frame intact while never-settling Promises cannot permanently brick the engine.
-    const resetRequired = value instanceof PatternSafetyError && evalInFlight > 0 ? true : undefined;
+    // (`evalInFlight > 0` with `PatternSafetyError`) or baseline globals could not be restored,
+    // so normal superseded/stopped evaluations keep the existing frame intact while poisoned or
+    // never-settling realms are never reused.
+    const resetRequired = (value instanceof PatternSafetyError && evalInFlight > 0) || globalScrubCorrupted ? true : undefined;
     message({
       type: "reply",
       id,

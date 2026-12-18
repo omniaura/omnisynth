@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { bridgeDir, discoveryPath } from "../shared/bridge-discovery";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { app, BrowserWindow } from "electron";
 import type { Attachment, RendererBridgeInfo } from "../shared/ipc";
@@ -13,7 +13,6 @@ import {
   BridgeBodyTooLargeError,
   computeInlineAttachmentBytes,
   createBridgeBodyBudget,
-  ensurePrivateDirNoFollow,
   type FileIdentity,
   isAllowedBridgeHost,
   isSameConsentedAttachmentPath,
@@ -26,6 +25,7 @@ import {
   resolveAllowedBridgeAttachmentPath,
   resolveTrustedUserHome,
   validateBridgeAttachmentPathLexical,
+  writePrivateFileAtomicNoFollow,
 } from "./ipc-guard";
 import { serveFrame } from "./strudel-assets";
 import { errorMessage } from "../shared/errors";
@@ -226,22 +226,8 @@ export class Bridge {
     this.server = server;
     this.info = { port, token, pid: process.pid, version: app.getVersion(), appPath: app.getPath("exe"), startedAt: new Date().toISOString(), protocol: 1 };
     try {
-      const dir = bridgeDir(this.dataDir);
-      ensurePrivateDirNoFollow(dir);
       const path = discoveryPath(this.dataDir);
-      const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-      try {
-        writeFileSync(tmp, JSON.stringify(this.info, null, 2), { mode: 0o600, flag: "wx" });
-        chmodSync(tmp, 0o600);
-        renameSync(tmp, path);
-      } catch (writeErr) {
-        try {
-          rmSync(tmp, { force: true });
-        } catch {
-          /* ignore */
-        }
-        throw writeErr;
-      }
+      writePrivateFileAtomicNoFollow(path, JSON.stringify(this.info, null, 2));
     } catch (err) {
       this.stop();
       throw err;

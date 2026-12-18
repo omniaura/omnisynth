@@ -33,7 +33,11 @@ import {
   installUntrustedFrameSandbox,
 } from "../../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts";
-import type { WorkletGuardController } from "../../shared/worklet-guard.ts";
+import {
+  type WorkletGuardController,
+  assertNoDynamicImport,
+  installDynamicImportGuard,
+} from "../../shared/worklet-guard.ts";
 import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   MAX_STRUDEL_CRACKLE_TRIGGERS,
@@ -327,9 +331,13 @@ function closeUntrustedCliContexts(): void {
   _ReflectApply(_MapClear, untrustedOfflineDrains, []);
 }
 
+let globalScrubCorrupted = false;
+
 function scrubUntrustedCliGlobals(): void {
   globalDefineGuard?.scrubBlockedProtos();
-  globalBaselineScrubber?.scrub();
+  if (globalBaselineScrubber && !globalBaselineScrubber.scrub()) {
+    globalScrubCorrupted = true;
+  }
 }
 
 function drainCliEvalTimers(): void {
@@ -805,6 +813,7 @@ function init(): Promise<void> {
     installCliEvalTimers();
     scopedListeners.activate();
     globalDefineGuard = installGlobalDefineGuard({ label: "the render host" });
+    installDynamicImportGuard({ label: "the render host" });
     lockSandboxBuiltins();
     globalBaselineScrubber = createGlobalBaselineScrubber();
     globalDefineGuard.enable();
@@ -819,6 +828,9 @@ function init(): Promise<void> {
 async function evaluateCode(code: string, cpsOverride?: number): Promise<{ pattern: StrudelPattern | null; error: string | null; cps: number }> {
   await init();
   resetCliEvalIsolation();
+  if (globalScrubCorrupted) {
+    return { pattern: null, error: "Render host sandbox globals could not be restored; reload required.", cps: 0.5 };
+  }
   resetCoreTimelines();
   renderZzfxSecondsUsed = 0;
   renderSbdTriggersUsed = 0;
@@ -844,6 +856,7 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
     recording = true;
     let pattern: StrudelPattern;
     try {
+      assertNoDynamicImport(code, "the render host");
       ({ pattern } = (await core.evaluate(code, transpilerModule.transpiler)) as { pattern: StrudelPattern });
     } finally {
       recording = false;

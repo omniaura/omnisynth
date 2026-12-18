@@ -5010,3 +5010,78 @@ test("Pass 63: real Chromium FontFace.prototype seal, smuggled hap.value callbac
     await host.close();
   }
 });
+
+test("Pass 64: real Chromium render host blocks dynamic import() (direct/eval/Function/AsyncFunction), blocks & prunes <meta>/<base>, restores [Replaceable] window accessors and clears RegExp statics across epochs, and seals XHR/Range/OffscreenCanvas prototypes", async () => {
+  const host = await openRenderHost({ seed: 42, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    // 1. Direct dynamic import() in Strudel code must be rejected before evaluation.
+    const dynImportRes = (await invokeRender(host.page, "check", {
+      code: `import("./nonexistent?epoch1").catch(() => {}); s("sine")`,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(dynImportRes.ok, false, "direct dynamic import() must be rejected");
+    assert.match(dynImportRes.error ?? "", /Dynamic import\(\) is disabled/i);
+
+    // 2. Indirect dynamic import(), <meta>/<base> creation & pruning, sealed prototypes,
+    //    and [Replaceable] / RegExp.$1 mutation + cross-epoch reset.
+    const checkRes = (await invokeRender(host.page, "check", {
+      code: `
+        // 2a. Indirect dynamic import() via eval / Function / AsyncFunction / GeneratorFunction must throw.
+        const dynAttempts = [
+          () => eval('import("./x")'),
+          () => (0, eval)('import("./x")'),
+          () => Function('return import("./x")'),
+          () => (async () => {}).constructor('return import("./x")'),
+          () => (function* () {}).constructor('return import("./x")'),
+          () => (async function* () {}).constructor('return import("./x")'),
+        ];
+        for (const attempt of dynAttempts) {
+          let blocked = false;
+          try { attempt(); } catch (e) { blocked = /Dynamic import\\(\\) is disabled/i.test(String(e)); }
+          if (!blocked) throw new Error('dynamic import escape succeeded');
+        }
+
+        // 2b. <meta> and <base> creation must throw, and static <meta> must already be pruned.
+        if (document.querySelector('meta,base')) throw new Error('static <meta> or <base> remained in DOM');
+        for (const tag of ['meta', 'base']) {
+          let blocked = false;
+          try { document.createElement(tag); } catch (e) { blocked = /disabled/i.test(String(e)); }
+          if (!blocked) throw new Error('createElement(' + tag + ') was not blocked');
+        }
+
+        // 2c. Previously unsealed prototypes and navigator global descriptor must be sealed/locked.
+        if (Object.isExtensible(XMLHttpRequest.prototype)) throw new Error('XMLHttpRequest.prototype is extensible');
+        if (Object.isExtensible(Range.prototype)) throw new Error('Range.prototype is extensible');
+        if (typeof OffscreenCanvas !== 'undefined' && Object.isExtensible(OffscreenCanvas.prototype)) {
+          throw new Error('OffscreenCanvas.prototype is extensible');
+        }
+        if (Object.getOwnPropertyDescriptor(window, 'navigator')?.configurable !== false) {
+          throw new Error('window.navigator descriptor is still configurable');
+        }
+
+        // 2d. Mutate [Replaceable] window.devicePixelRatio, window.self, and RegExp.$1 to verify reset.
+        window.devicePixelRatio = 99999;
+        Object.defineProperty(window, 'self', { configurable: true, get: () => 'POISONED_SELF' });
+        /(P64_EPOCH1_LEAK)/.exec('P64_EPOCH1_LEAK');
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(checkRes.ok, true, `Pass 64 real Chromium check failed: ${checkRes.error ?? ""}`);
+
+    const postReset = await host.page.evaluate(() => ({
+      dpr: window.devicePixelRatio,
+      selfIsWindow: window.self === window,
+      regExp1: RegExp.$1,
+      regExpInput: RegExp.input,
+    }));
+    assert.notEqual(postReset.dpr, 99999, "replaced window.devicePixelRatio must be restored after eval");
+    assert.equal(postReset.selfIsWindow, true, "redefined window.self accessor must be restored after eval");
+    assert.equal(postReset.regExp1, "", "RegExp.$1 must be cleared after eval");
+    assert.equal(postReset.regExpInput, "", "RegExp.input must be cleared after eval");
+  } finally {
+    await host.close();
+  }
+});

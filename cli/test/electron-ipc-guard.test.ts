@@ -18925,6 +18925,13 @@ test("Pass 62: createImageBitmap/createPattern TOCTOU, multi-frame aspectUncerta
         assert.equal(syncRes.done, true);
         assert.deepEqual(syncHits, [], "stale function syncIterator.next must not execute in Epoch 3");
 
+        // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+        // installUntrustedFrameSandbox() deletes globalThis.WebAssembly.
+        if (typeof fetch === "function") {
+          try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+        }
+        await new Promise((r) => setTimeout(r, 50));
+
         // 3b. DataTransferItem.prototype.getAsString & TrustedTypePolicyFactory.prototype.createPolicy disabled before deletion.
         class FakeDataTransferItem { getAsString(cb) { cb("leak"); } }
         class FakeTrustedTypePolicyFactory { createPolicy(name) { return { name }; } }

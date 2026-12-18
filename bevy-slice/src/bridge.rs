@@ -657,14 +657,14 @@ impl Bridge {
                             {
                                 continue;
                             }
-                            if pending.len() >= MAX_PENDING_UNAUTH_CONNECTIONS {
-                                if let Some(oldest) = pending.pop_front() {
-                                    respond(
-                                        oldest.stream,
-                                        503,
-                                        json!({"error":"Bridge busy: too many pending connections"}),
-                                    );
-                                }
+                            if pending.len() >= MAX_PENDING_UNAUTH_CONNECTIONS
+                                && let Some(oldest) = pending.pop_front()
+                            {
+                                respond(
+                                    oldest.stream,
+                                    503,
+                                    json!({"error":"Bridge busy: too many pending connections"}),
+                                );
                             }
                             pending.push_back(PendingConn {
                                 stream,

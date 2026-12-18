@@ -5014,21 +5014,26 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     }
     sealedDomCount++;
     const rec = root as Record<string, unknown>;
-    let children: unknown[] = [];
+    let cn: { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
     try {
-      const cn = rec.childNodes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
-      if (cn && typeof cn === "object" && typeof cn.length === "number" && cn.length > 0) {
-        const n = cn.length;
-        if (n > MAX_BASELINE_DOM_NODES - sealedDomCount) {
-          throw new _Error("Baseline DOM exceeds sandbox sealing bounds.");
-        }
+      cn = rec.childNodes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+    } catch {
+      cn = undefined;
+    }
+    let children: unknown[] = [];
+    if (cn && typeof cn === "object" && typeof cn.length === "number" && cn.length > 0) {
+      const n = cn.length;
+      if (n > MAX_BASELINE_DOM_NODES - sealedDomCount) {
+        throw new _Error("Baseline DOM exceeds sandbox sealing bounds.");
+      }
+      try {
         for (let ci = 0; ci < n; ci++) {
           const c = typeof cn.item === "function" ? cn.item(ci) : cn[ci];
           if (c && typeof c === "object") children[children.length] = c;
         }
+      } catch {
+        children = [];
       }
-    } catch {
-      children = [];
     }
     if (rec.nodeType === 1) {
       sealPersistentElement(root);
@@ -5068,6 +5073,9 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       }
       if (!cn || typeof cn !== "object" || typeof cn.length !== "number") continue;
       const n = cn.length;
+      if (n > MAX_BASELINE_DOM_NODES - sealedDomCount) {
+        throw new _Error("Baseline DOM exceeds sandbox sealing bounds.");
+      }
       for (let ci = 0; ci < n; ci++) {
         let c: unknown;
         try {

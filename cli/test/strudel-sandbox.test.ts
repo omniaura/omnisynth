@@ -4002,7 +4002,7 @@ test("Pass 65: reparents derived Function constructors, blocks await/sloppy-let 
   assert.equal(Object.prototype.hasOwnProperty.call(fakeChildren, "length"), false, "configurable own length expando must be deleted");
   assert.equal(fakeChildren.length, 1, "prototype length getter must remain intact after scrub");
 
-  // Fail closed when baseline DOM depth exceeds MAX_BASELINE_DOM_DEPTH (64).
+  // Fail closed when baseline DOM depth exceeds MAX_BASELINE_DOM_DEPTH (64) or flat child count exceeds MAX_BASELINE_DOM_NODES (4096).
   const deepRealm = vm.createContext({});
   const deepGlobal = vm.runInContext("globalThis", deepRealm) as Record<string, unknown>;
   let deepNode: Record<string, unknown> = { nodeType: 1, childNodes: [], attributes: [] };
@@ -4015,4 +4015,27 @@ test("Pass 65: reparents derived Function constructors, blocks await/sloppy-let 
     /Baseline DOM exceeds sandbox sealing bounds/i,
     "lockSandboxBuiltins must fail closed when baseline DOM exceeds traversal depth bound",
   );
+
+  const wideRealm = vm.createContext({});
+  const wideGlobal = vm.runInContext("globalThis", wideRealm) as Record<string, unknown>;
+  let wideReads = 0;
+  const wideChildNodes = {
+    length: 5000,
+    item() {
+      wideReads++;
+      return { nodeType: 1, childNodes: [], attributes: [] };
+    },
+  };
+  const wideContainer = { nodeType: 1, childNodes: wideChildNodes, attributes: [] };
+  wideGlobal.document = {
+    documentElement: { nodeType: 1, childNodes: [wideContainer], attributes: [] },
+    head: null,
+    body: null,
+  };
+  assert.throws(
+    () => lockSandboxBuiltins({ target: wideGlobal }),
+    /Baseline DOM exceeds sandbox sealing bounds/i,
+    "lockSandboxBuiltins must fail closed on oversized flat childNodes without swallowing the error",
+  );
+  assert.equal(wideReads, 0, "oversized flat childNodes must fail before iterating child items");
 });

@@ -331,9 +331,13 @@ function closeUntrustedCliContexts(): void {
   _ReflectApply(_MapClear, untrustedOfflineDrains, []);
 }
 
+let globalScrubCorrupted = false;
+
 function scrubUntrustedCliGlobals(): void {
   globalDefineGuard?.scrubBlockedProtos();
-  globalBaselineScrubber?.scrub();
+  if (globalBaselineScrubber && !globalBaselineScrubber.scrub()) {
+    globalScrubCorrupted = true;
+  }
 }
 
 function drainCliEvalTimers(): void {
@@ -824,6 +828,9 @@ function init(): Promise<void> {
 async function evaluateCode(code: string, cpsOverride?: number): Promise<{ pattern: StrudelPattern | null; error: string | null; cps: number }> {
   await init();
   resetCliEvalIsolation();
+  if (globalScrubCorrupted) {
+    return { pattern: null, error: "Render host sandbox globals could not be restored; reload required.", cps: 0.5 };
+  }
   resetCoreTimelines();
   renderZzfxSecondsUsed = 0;
   renderSbdTriggersUsed = 0;

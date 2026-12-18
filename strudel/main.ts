@@ -1016,9 +1016,13 @@ function closeUntrustedAudioContexts(): void {
   _ReflectApply(_MapClear, untrustedOfflineDrains, []);
 }
 
+let globalScrubCorrupted = false;
+
 function scrubUntrustedGlobals(): void {
   globalDefineGuard?.scrubBlockedProtos();
-  globalBaselineScrubber?.scrub();
+  if (globalBaselineScrubber && !globalBaselineScrubber.scrub()) {
+    globalScrubCorrupted = true;
+  }
 }
 
 let evalLoaderAbortCtrl: AbortController | null = null;
@@ -1662,6 +1666,9 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       if (evalInFlight > 0) {
         throw new PatternSafetyError("Previous pattern evaluation timed out and is still settling.");
       }
+      if (globalScrubCorrupted) {
+        throw new PatternSafetyError("Strudel sandbox globals could not be restored; frame reset required.");
+      }
       error = null;
       frameStopped = false;
       // Stop any running scheduler, clear timers/listeners from earlier evaluations, reset global
@@ -1700,6 +1707,9 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
       if (evalInFlight > 0) {
         throw new PatternSafetyError("Previous pattern evaluation timed out and is still settling.");
+      }
+      if (globalScrubCorrupted) {
+        throw new PatternSafetyError("Strudel sandbox globals could not be restored; frame reset required.");
       }
       lastEditedPattern = null;
       loaderCallsInEval = 0;
@@ -1792,9 +1802,10 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
     const failure = value instanceof _Error ? value.message : _String(value);
     if (ticket === generation) error = failure;
     // Only request an iframe reset when a timed-out untrusted evaluation is still settling
-    // (`evalInFlight > 0` with `PatternSafetyError`), so normal superseded/stopped evaluations
-    // keep the existing frame intact while never-settling Promises cannot permanently brick the engine.
-    const resetRequired = value instanceof PatternSafetyError && evalInFlight > 0 ? true : undefined;
+    // (`evalInFlight > 0` with `PatternSafetyError`) or baseline globals could not be restored,
+    // so normal superseded/stopped evaluations keep the existing frame intact while poisoned or
+    // never-settling realms are never reused.
+    const resetRequired = (value instanceof PatternSafetyError && evalInFlight > 0) || globalScrubCorrupted ? true : undefined;
     message({
       type: "reply",
       id,

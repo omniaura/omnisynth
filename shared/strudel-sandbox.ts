@@ -5171,7 +5171,8 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
 }
 
 export interface GlobalBaselineScrubber {
-  scrub(): void;
+  /** Scrub added globals and restore baseline descriptors. Returns `false` if any property could not be deleted or restored. */
+  scrub(): boolean;
 }
 
 /**
@@ -5226,7 +5227,12 @@ export function createGlobalBaselineScrubber(opts?: {
     }
   }
   return {
-    scrub(): void {
+    scrub(): boolean {
+      let clean = true;
+      const reportUnrestorable = (key: PropertyKey): void => {
+        clean = false;
+        if (onUndeletable) onUndeletable(key);
+      };
       const keys = _ReflectOwnKeys(target);
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
@@ -5237,8 +5243,8 @@ export function createGlobalBaselineScrubber(opts?: {
         } catch {
           /* ignore non-configurable host/browser properties */
         }
-        if (!deleted && onUndeletable) {
-          onUndeletable(k);
+        if (!deleted) {
+          reportUnrestorable(k);
         }
       }
       for (let i = 0; i < dataBaseline.length; i++) {
@@ -5254,6 +5260,7 @@ export function createGlobalBaselineScrubber(opts?: {
         ) {
           continue;
         }
+        let restored = false;
         try {
           if (!cur || cur.configurable !== false) {
             _ObjectDefineProperty(target, entry.key, {
@@ -5262,11 +5269,17 @@ export function createGlobalBaselineScrubber(opts?: {
               enumerable: entry.enumerable,
               configurable: entry.configurable,
             });
+            restored = true;
           } else if ("value" in cur && cur.writable === true) {
             target[entry.key as string] = entry.value;
+            const after = _ObjectGetOwnPropertyDescriptor(target, entry.key);
+            restored = Boolean(after && "value" in after && _ObjectIs(after.value, entry.value));
           }
         } catch {
           /* ignore exotic host property */
+        }
+        if (!restored) {
+          reportUnrestorable(entry.key);
         }
       }
       for (let i = 0; i < accessorBaseline.length; i++) {
@@ -5282,6 +5295,7 @@ export function createGlobalBaselineScrubber(opts?: {
         ) {
           continue;
         }
+        let restored = false;
         try {
           if (!cur || cur.configurable !== false) {
             _ObjectDefineProperty(target, entry.key, {
@@ -5290,9 +5304,13 @@ export function createGlobalBaselineScrubber(opts?: {
               enumerable: entry.enumerable,
               configurable: true,
             });
+            restored = true;
           }
         } catch {
           /* ignore exotic host property */
+        }
+        if (!restored) {
+          reportUnrestorable(entry.key);
         }
       }
       // Clear V8's legacy `RegExp` static accessors (`$1`–`$9`, `input`, `lastMatch`, etc.)
@@ -5302,6 +5320,7 @@ export function createGlobalBaselineScrubber(opts?: {
       } catch {
         /* ignore */
       }
+      return clean;
     },
   };
 }

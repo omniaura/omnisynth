@@ -19585,6 +19585,7 @@ test("Pass 64: OCULUS_multiview MSAA error/resize/samples=1 bypasses, CappedImag
       let boundFbo = null;
       const fboAttachments = new Map();
       const fboSamples = new Map();
+      let forceReportedSamples = 0;
 
       class FakeWebGL2 {
         bindTexture(target, tex) { boundTexs.set(target, tex); }
@@ -19598,7 +19599,7 @@ test("Pass 64: OCULUS_multiview MSAA error/resize/samples=1 bypasses, CappedImag
           const att = fboAttachments.get(boundFbo)?.get(attachment) ?? null;
           if (pname === 0x8cd0) return att ? 0x1702 : 0;
           if (pname === 0x8cd1) return att;
-          if (pname === 0x8d6c) return fboSamples.get(boundFbo)?.get(attachment) ?? 0;
+          if (pname === 0x8d6c) return (att && forceReportedSamples > 0) ? forceReportedSamples : (fboSamples.get(boundFbo)?.get(attachment) ?? 0);
           return null;
         }
         texStorage3D() {}
@@ -19705,6 +19706,20 @@ test("Pass 64: OCULUS_multiview MSAA error/resize/samples=1 bypasses, CappedImag
       assert.equal(webglBudget.liveBytes() - before1c, 32 * 1024 * 1024, "samples=1 must bill minimum 4x implicit MSAA");
       gl.deleteFramebuffer(fb3);
       assert.equal(webglBudget.liveBytes(), before1c);
+
+      // 1c-2. Post-attach driver sample round-up exceeding MAX_WEBGL_SINGLE_ALLOC_BYTES detaches
+      //       (or retains FBO tracking if detach fails) instead of leaking unaccounted MSAA VRAM.
+      const fbOver = { id: "fbOver" };
+      gl.bindFramebuffer(0x8d40, fbOver);
+      forceReportedSamples = 16;
+      const beforeOver = webglBudget.liveBytes();
+      assert.throws(() => {
+        mvExt.framebufferTextureMultisampleMultiviewOVR(0x8d40, 0x8ce0, t3, 0, 4, 0, 2);
+      }, /actual MSAA allocation.*exceeds per-buffer limit/i);
+      assert.equal(fboAttachments.get(fbOver)?.get(0x8ce0), undefined, "over-limit driver round-up must be detached");
+      assert.equal(webglBudget.liveBytes(), beforeOver, "detached over-limit attachment must leave budget clean");
+      forceReportedSamples = 0;
+      gl.deleteFramebuffer(fbOver);
 
       // 1d. CappedImageData Reflect.construct newTarget.prototype getter RAB TOCTOU must be blocked.
       const rab = new ArrayBuffer(4, { maxByteLength: 4 * 65536 });

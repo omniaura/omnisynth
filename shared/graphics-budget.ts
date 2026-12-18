@@ -13785,20 +13785,53 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                             if (resolvedSamples > effectiveMsaaSamples) {
                               const curTexBytes = webglBudget.objectBytes(attached);
                               const actualMsaaBytes = curTexBytes * resolvedSamples;
+                              const rollbackOverLimitMsaa = (limitErr: unknown): never => {
+                                // Native attach already succeeded; try detaching the over-limit
+                                // attachment before releasing the retainer. If detaching fails
+                                // and the attachment stays live, keep `msaaRetainer` tracked on
+                                // the FBO so resize/detach/FBO-delete accounting stays intact.
+                                try {
+                                  _ReflectApply(origMv, this, [fbTarget, attachment, null, 0, 0, 0, 1]);
+                                } catch {
+                                  /* ignore detach failure */
+                                }
+                                const afterDetach = readActualFbAttachment(ownerCtx, fbTarget, queryAtt);
+                                if (afterDetach === null) {
+                                  webglBudget.releaseObject(msaaRetainer!);
+                                  setContainerSlot(fb, `fbo:${queryAtt}`, null);
+                                  clearFboMsaaSlot(fb, `fbo:msaa:${queryAtt}`);
+                                  if (attachment === 0x821a) {
+                                    setContainerSlot(fb, `fbo:${0x8d20}`, readActualFbAttachment(ownerCtx, fbTarget, 0x8d20));
+                                    clearFboMsaaSlot(fb, `fbo:msaa:${0x8d20}`);
+                                  }
+                                } else {
+                                  setFboMsaaSlot(fb, `fbo:msaa:${queryAtt}`, {
+                                    tex: afterDetach,
+                                    samples: resolvedSamples,
+                                    retainer: msaaRetainer!,
+                                  });
+                                }
+                                throw limitErr;
+                              };
                               if (!_isFinite(actualMsaaBytes) || actualMsaaBytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
-                                webglBudget.releaseObject(msaaRetainer);
-                                throw new _RangeError(
-                                  `WebGL framebufferTextureMultisampleMultiviewOVR actual MSAA allocation (${resolvedSamples}x, ${actualMsaaBytes} bytes) exceeds per-buffer limit.`,
+                                rollbackOverLimitMsaa(
+                                  new _RangeError(
+                                    `WebGL framebufferTextureMultisampleMultiviewOVR actual MSAA allocation (${resolvedSamples}x, ${actualMsaaBytes} bytes) exceeds per-buffer limit.`,
+                                  ),
                                 );
                               }
                               if (actualMsaaBytes > 0) {
-                                webglBudget
-                                  .prepareObjectUpdate(
-                                    msaaRetainer,
-                                    actualMsaaBytes,
-                                    "WebGL framebufferTextureMultisampleMultiviewOVR",
-                                  )
-                                  .commit();
+                                try {
+                                  webglBudget
+                                    .prepareObjectUpdate(
+                                      msaaRetainer,
+                                      actualMsaaBytes,
+                                      "WebGL framebufferTextureMultisampleMultiviewOVR",
+                                    )
+                                    .commit();
+                                } catch (budgetErr) {
+                                  rollbackOverLimitMsaa(budgetErr);
+                                }
                               }
                             }
                             setFboMsaaSlot(fb, `fbo:msaa:${queryAtt}`, {

@@ -696,6 +696,8 @@ const scope = new Proxy(_ObjectFreeze(_ObjectCreate(null)) as Record<string, unk
   ownKeys: () => [],
 });
 
+let globalScrubCorrupted = false;
+
 const globalBaselineScrubber = createGlobalBaselineScrubber({
   onUndeletable: (k) => {
     _ReflectApply(_SetAdd, staleGlobalKeys, [k]);
@@ -704,7 +706,9 @@ const globalBaselineScrubber = createGlobalBaselineScrubber({
 
 function scrubUntrustedGlobals(): void {
   globalDefineGuard.scrubBlockedProtos();
-  globalBaselineScrubber.scrub();
+  if (!globalBaselineScrubber.scrub()) {
+    globalScrubCorrupted = true;
+  }
 }
 
 function clearSketchTimers(): void {
@@ -720,6 +724,9 @@ function evaluate(code: string): void {
   restoreHydraSurface();
   scrubUntrustedGlobals();
   graphicsGuards.revokeTrackedBlobUrls();
+  if (globalScrubCorrupted) {
+    throw new _Error("Hydra sandbox globals could not be restored; frame reset required.");
+  }
   if (!(_ReflectApply(_StringTrim, code, []) as string)) return;
   assertNoDynamicImport(code, "Hydra sketches");
   new _Function("__omnisynthHydraScope", `with (__omnisynthHydraScope) {\n${code}\n}`)(scope);
@@ -767,7 +774,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
     activeEvalId = data.id as number;
     try {
       evaluate(data.code);
-      post({ type: "result", id: data.id, ok: true, resetRequired: needsFrameReset() || undefined });
+      post({ type: "result", id: data.id, ok: true, resetRequired: needsFrameReset() || globalScrubCorrupted || undefined });
     } catch (error) {
       activeEvalId = null;
       post({
@@ -775,7 +782,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
         id: data.id,
         ok: false,
         error: error instanceof _Error ? error.message : _String(error),
-        resetRequired: needsFrameReset() || undefined,
+        resetRequired: needsFrameReset() || globalScrubCorrupted || undefined,
       });
     }
   }

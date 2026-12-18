@@ -3802,17 +3802,33 @@ test("Pass 64: dynamic import() guard across direct/eval/Function/AsyncFunction/
   assert.equal(accGlobal.navigator, fakeNav);
   assert.equal(Object.isExtensible(FakeXhr.prototype), false, "XMLHttpRequest.prototype must be sealed");
 
-  const scrubber = createGlobalBaselineScrubber({ target: accGlobal });
+  const undeletable: PropertyKey[] = [];
+  const scrubber = createGlobalBaselineScrubber({
+    target: accGlobal,
+    onUndeletable: (k) => undeletable.push(k),
+  });
   accGlobal.devicePixelRatio = "POISONED";
   Object.defineProperty(accGlobal, "self", { configurable: true, get: () => "HIJACKED_GETTER" });
   /(EPOCH1_SECRET)/.exec("EPOCH1_SECRET");
   assert.equal(RegExp.$1, "EPOCH1_SECRET");
-  scrubber.scrub();
+  assert.equal(scrubber.scrub(), true, "clean scrub must return true");
+  assert.equal(undeletable.length, 0);
   assert.equal(accGlobal.devicePixelRatio, 2, "replaced [Replaceable] accessor must be restored on scrub");
   nativeDpr = 3;
   assert.equal(accGlobal.devicePixelRatio, 3, "restored native getter must remain live");
   assert.equal(accGlobal.self, accGlobal, "redefined configurable accessor must be restored on scrub");
   assert.equal(RegExp.$1, "", "RegExp.$1 must be cleared on scrub");
+
+  // If a configurable baseline global is somehow locked non-configurable with a poisoned value,
+  // scrub() must report it via onUndeletable and return false so callers refuse to reuse the realm.
+  Object.defineProperty(accGlobal, "devicePixelRatio", {
+    value: "LOCKED_POISON",
+    writable: false,
+    configurable: false,
+    enumerable: true,
+  });
+  assert.equal(scrubber.scrub(), false, "unrestorable baseline global must cause scrub() to return false");
+  assert.ok(undeletable.includes("devicePixelRatio"), "unrestorable key must be reported to onUndeletable");
 
   // 4. Verify Hydra, Strudel, and CLI render-page wire installDynamicImportGuard & assertNoDynamicImport.
   for (const rel of ["hydra/main.ts", "strudel/main.ts", "cli/render-page/main.ts"]) {

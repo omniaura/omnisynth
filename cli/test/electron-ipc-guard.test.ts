@@ -16952,11 +16952,17 @@ test("Pass 58: WebGL double-delete & generateMipmap base-level, ImageBitmap/CSSS
       class FakeScreenOrientation {
         lock() { return Promise.resolve(); }
       }
+      // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+      // installUntrustedFrameSandbox() deletes globalThis.WebAssembly.
+      if (typeof fetch === "function") {
+        try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+      }
+      await new Promise((r) => setTimeout(r, 50));
       globalThis.Document = FakeDocument;
       globalThis.Element = FakeElement;
       globalThis.ScreenOrientation = FakeScreenOrientation;
       globalThis.fetchLater = () => {};
-      installUntrustedFrameSandbox({ label: "Pass58Frame", blockedGlobals: ["fetchLater"] });
+      installUntrustedFrameSandbox({ label: "Pass58Frame" });
       assert.equal(globalThis.fetchLater, undefined);
       const fd = new FakeDocument();
       const fe = new FakeElement();

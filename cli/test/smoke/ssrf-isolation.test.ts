@@ -4496,3 +4496,82 @@ test("Pass 58: real Chromium render host seals ImageBitmap/CSSStyleSheet/DOM pro
     await host.close();
   }
 });
+
+test("Pass 59: real Chromium render host seals FormData/FontFaceSet/document.fonts, blocks SVG fragment/symbol/skewX bypasses, and truncates/sanitizes recordFailure", async () => {
+  const host = await openRenderHost({ seed: 1, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+
+    const surfaceCheck = await host.page.evaluate(() => {
+      let formDataThenBlocked = false;
+      try { Object.defineProperty(FormData.prototype, "then", { get() { return undefined; } }); } catch { formDataThenBlocked = true; }
+      let fontFaceSetThenBlocked = false;
+      try { Object.defineProperty(FontFaceSet.prototype, "then", { get() { return undefined; } }); } catch { fontFaceSetThenBlocked = true; }
+      let docFontsThenBlocked = false;
+      try { Object.defineProperty(document.fonts, "then", { get() { return undefined; } }); } catch { docFontsThenBlocked = true; }
+
+      let tabSvgBlocked = false;
+      try {
+        URL.createObjectURL(
+          new Blob(
+            ['<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><g id="g0"><rect width="10" height="10"/></g></defs><use href="#g&#x09;0"/></svg>'],
+            { type: "image/svg+xml" },
+          ),
+        );
+      } catch {
+        tabSvgBlocked = true;
+      }
+
+      let symDownscaleSvgBlocked = false;
+      try {
+        URL.createObjectURL(
+          new Blob(
+            ['<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p1" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8"/></pattern><symbol id="s1" viewBox="0 0 65536 65536"><rect width="8192" height="8192" fill="url(#p1)"/></symbol></defs><use href="#s1" width="4" height="4"/></svg>'],
+            { type: "image/svg+xml" },
+          ),
+        );
+      } catch {
+        symDownscaleSvgBlocked = true;
+      }
+
+      let skewSvgBlocked = false;
+      try {
+        URL.createObjectURL(
+          new Blob(
+            ['<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p1" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8"/></pattern></defs><g transform="skewX(89)"><rect width="4096" height="4096" fill="url(#p1)"/></g></svg>'],
+            { type: "image/svg+xml" },
+          ),
+        );
+      } catch {
+        skewSvgBlocked = true;
+      }
+
+      return {
+        formDataThenBlocked,
+        fontFaceSetThenBlocked,
+        docFontsThenBlocked,
+        tabSvgBlocked,
+        symDownscaleSvgBlocked,
+        skewSvgBlocked,
+      };
+    });
+
+    assert.equal(surfaceCheck.formDataThenBlocked, true, "FormData.prototype.then must be blocked in Chromium");
+    assert.equal(surfaceCheck.fontFaceSetThenBlocked, true, "FontFaceSet.prototype.then must be blocked in Chromium");
+    assert.equal(surfaceCheck.docFontsThenBlocked, true, "document.fonts.then must be blocked in Chromium");
+    assert.equal(surfaceCheck.tabSvgBlocked, true, "SVG Blob with &#x09; in #fragment must be rejected in Chromium");
+    assert.equal(surfaceCheck.symDownscaleSvgBlocked, true, "SVG Blob with <symbol> downscale micro-pattern must be rejected in Chromium");
+    assert.equal(surfaceCheck.skewSvgBlocked, true, "SVG Blob with skewX(89) micro-pattern must be rejected in Chromium");
+
+    // Trigger an overlong blocked sample request and verify stats.failures entry is bounded to <= 512 chars.
+    const longUrl = `https://example.invalid/${"a".repeat(1800)}`;
+    await host.page.evaluate((u) => fetch(u).catch(() => {}), longUrl);
+    assert.ok(host.stats.failures.length >= 1, "blocked fetch must record a failure entry");
+    for (const f of host.stats.failures) {
+      assert.ok(f.length <= 512, `recordFailure entry must be bounded to <= 512 chars (got ${f.length})`);
+      assert.equal(/[\x00-\x1f\x7f-\x9f]/.test(f), false, "recordFailure entry must strip C0/C1 controls");
+    }
+  } finally {
+    await host.close();
+  }
+});

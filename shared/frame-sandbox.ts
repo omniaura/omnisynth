@@ -39,6 +39,7 @@ const _ObjectFreeze = Object.freeze;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectIsExtensible = Object.isExtensible;
 const _ObjectPreventExtensions = Object.preventExtensions;
 const _ObjectProto = Object.prototype;
 const _ObjectSeal = Object.seal;
@@ -3760,6 +3761,53 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
   if (FontFaceSetCtor?.prototype) {
     wrapAsyncMethod(FontFaceSetCtor.prototype, "load");
     wrapAsyncGetter(FontFaceSetCtor.prototype, "ready");
+  }
+  // Seal FormData, FontFaceSet, FontFace, and the persistent `document.fonts` singleton so
+  // untrusted code cannot attach `.then` getters that execute synchronously during native
+  // Promise resolution (`Response/Request.prototype.formData()`, `document.fonts.ready`)
+  // before `wrapAsyncMethod`/`wrapAsyncGetter`'s `isCurrent(ownerEpoch)` check runs.
+  const sealAsyncResultType = (ctor: unknown): void => {
+    if (typeof ctor !== "function") return;
+    const proto = (ctor as { prototype?: unknown }).prototype;
+    if (proto && typeof proto === "object") {
+      try {
+        if (_ObjectIsExtensible(proto)) _ObjectPreventExtensions(proto);
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      if (_ObjectIsExtensible(ctor)) _ObjectPreventExtensions(ctor);
+    } catch {
+      /* ignore */
+    }
+  };
+  sealAsyncResultType(target.FormData);
+  sealAsyncResultType(target.FontFaceSet);
+  sealAsyncResultType(target.FontFace);
+  const docForFonts = target.document as { fonts?: unknown } | undefined;
+  const fontsSingleton = docForFonts && typeof docForFonts === "object" ? docForFonts.fonts : undefined;
+  if (fontsSingleton && typeof fontsSingleton === "object") {
+    try {
+      if (_ObjectIsExtensible(fontsSingleton)) _ObjectPreventExtensions(fontsSingleton);
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (_ObjectIsExtensible(fontsSingleton)) {
+        const td = _ObjectGetOwnPropertyDescriptor(fontsSingleton, "then");
+        if (!td || td.configurable !== false) {
+          _ObjectDefineProperty(fontsSingleton, "then", {
+            value: undefined,
+            writable: false,
+            configurable: false,
+            enumerable: false,
+          });
+        }
+      }
+    } catch {
+      /* ignore */
+    }
   }
   const DefaultReaderCtor = target.ReadableStreamDefaultReader as { prototype?: object } | undefined;
   if (DefaultReaderCtor?.prototype) {

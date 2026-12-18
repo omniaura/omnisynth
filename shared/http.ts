@@ -84,8 +84,10 @@ export function assertMatchingDittoOrigins(issuingApiBase: string, targetRouterB
   }
   const apiOrigin = api.origin;
   const routerOrigin = router.origin;
+  const apiBase = api.href.replace(/\/+$/, "");
+  const routerBase = router.href.replace(/\/+$/, "");
   if (apiOrigin === DEFAULT_DITTO_API_ORIGIN) {
-    if (routerOrigin !== DEFAULT_DITTO_ROUTER_ORIGIN) {
+    if (apiBase !== DEFAULT_DITTO_API_ORIGIN || routerBase !== DEFAULT_DITTO_ROUTER_ORIGIN) {
       throw new Error(
         "Refusing to use or mint a default Ditto API endpoint key for a non-default DITTO_ROUTER_BASE. Set matching DITTO_API_BASE or OMNISYNTH_DITTO_KEY.",
       );

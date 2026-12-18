@@ -426,7 +426,17 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
 function summarizeCheck(c: CheckReport | Record<string, unknown>): Record<string, unknown> {
   if (!("eventsPerCycle" in c)) return c as Record<string, unknown>;
   const r = c as CheckReport;
-  return { ok: r.ok, cps: r.cps, bpmIn44: r.bpm4, secondsPerCycle: r.secondsPerCycle, eventsPerCycle: r.eventsPerCycle, silentCycles: r.silentCycles, sounds: r.sounds, orbits: r.orbits, warnings: r.warnings };
+  return {
+    ok: r.ok,
+    cps: r.cps,
+    bpmIn44: r.bpm4,
+    secondsPerCycle: r.secondsPerCycle,
+    eventsPerCycle: r.eventsPerCycle,
+    silentCycles: r.silentCycles,
+    sounds: r.sounds,
+    orbits: r.orbits,
+    warnings: r.warnings?.slice(0, 64).map((w) => sanitizeCliText(w, 512)),
+  };
 }
 
 /** Upper bound on the engine render that checks a composed Tone song (the song itself may be longer). */

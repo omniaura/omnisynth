@@ -3945,6 +3945,7 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "Uint16Array",
   "Int32Array",
   "Uint32Array",
+  "Float16Array",
   "Float32Array",
   "Float64Array",
   "BigInt64Array",
@@ -3952,10 +3953,13 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "Response",
   "Request",
   "Headers",
+  "FormData",
   "URL",
   "URLSearchParams",
   "Blob",
   "File",
+  "FontFaceSet",
+  "FontFace",
   "TextDecoder",
   "TextEncoder",
   "TextEncoderStream",
@@ -4440,6 +4444,50 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       if (_ObjectIsExtensible(consoleObj)) _ObjectPreventExtensions(consoleObj);
     } catch {
       /* ignore non-extensible exotic host object */
+    }
+  }
+
+  // Seal the persistent `document.fonts` FontFaceSet singleton so untrusted code in one
+  // evaluation cannot define an own `.then` getter (or persistent expando) that intercepts
+  // `document.fonts.ready` Promise resolution across epoch resets.
+  const docObj = target.document as { fonts?: unknown } | undefined;
+  const fontsObj = docObj && typeof docObj === "object" ? docObj.fonts : undefined;
+  if (fontsObj && typeof fontsObj === "object") {
+    const fontsProto = _ObjectGetPrototypeOf(fontsObj) as object | null;
+    if (fontsProto && fontsProto !== objectProto) {
+      const protoKeys = _ReflectOwnKeys(fontsProto);
+      for (let i = 0; i < protoKeys.length; i++) {
+        lockBuiltinDescriptor(fontsProto, protoKeys[i]);
+      }
+      try {
+        if (_ObjectIsExtensible(fontsProto)) _ObjectPreventExtensions(fontsProto);
+      } catch {
+        /* ignore */
+      }
+    }
+    const ownFontsKeys = _ReflectOwnKeys(fontsObj);
+    for (let i = 0; i < ownFontsKeys.length; i++) {
+      lockBuiltinDescriptor(fontsObj, ownFontsKeys[i]);
+    }
+    try {
+      if (_ObjectIsExtensible(fontsObj)) _ObjectPreventExtensions(fontsObj);
+    } catch {
+      /* ignore exotic host object */
+    }
+    try {
+      if (_ObjectIsExtensible(fontsObj)) {
+        const thenDesc = _ObjectGetOwnPropertyDescriptor(fontsObj, "then");
+        if (!thenDesc || thenDesc.configurable !== false) {
+          _ObjectDefineProperty(fontsObj, "then", {
+            value: undefined,
+            writable: false,
+            configurable: false,
+            enumerable: false,
+          });
+        }
+      }
+    } catch {
+      /* ignore */
     }
   }
 

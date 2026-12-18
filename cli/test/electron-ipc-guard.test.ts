@@ -8924,8 +8924,8 @@ test("Pass 35: worklet for-header/await-using lexer, MP4 non-soun hdlr audio pro
   // 4. electron/ditto.ts routerKey() requires an exact origin match with dittoRouterBase() (no cross-origin or port-mismatch token reuse).
   const dittoSrc = readFileSync(resolve(process.cwd(), "electron", "ditto.ts"), "utf8");
   const routerKeyBlock = dittoSrc.slice(dittoSrc.indexOf("export function routerKey"), dittoSrc.indexOf("export async function creditSnapshot"));
-  assert.match(routerKeyBlock, /new URL\(dittoRouterBase\(\)\)/);
-  assert.match(routerKeyBlock, /validated\.origin === router\.origin/);
+  assert.match(routerKeyBlock, /activeRouterBase = dittoRouterBase\(\)/);
+  assert.match(routerKeyBlock, /validatedBase === activeRouterBase \|\| validatedBase === `\$\{activeRouterBase\}\/v1`/);
   // Exercise equivalent origin-matching logic directly via validateCustomBaseUrl + dittoRouterBase.
   const { dittoRouterBase } = await import("../../shared/ditto-cli-login.ts");
   const savedRouterBase = process.env.DITTO_ROUTER_BASE;
@@ -9254,10 +9254,10 @@ test("Pass 36: worklet chained-ambiguous/multiline-init lexer, storageBuckets bl
   const httpSrc = readFileSync(resolve(process.cwd(), "shared", "http.ts"), "utf8");
   assert.match(dittoSrc, /SECRET_ENDPOINT_API_ORIGIN/);
   assert.match(dittoSrc, /SECRET_ENDPOINT_ROUTER_ORIGIN/);
-  assert.match(dittoSrc, /boundRouterOrigin === router\.origin/);
-  assert.match(dittoSrc, /assertMatchingDittoOrigins\(issuingApiOrigin, targetRouterOrigin\)/);
+  assert.match(dittoSrc, /boundRouterBase === activeRouterBase/);
+  assert.match(dittoSrc, /assertMatchingDittoOrigins\(issuingApiBase, targetRouterBase\)/);
   assert.match(httpSrc, /Refusing to mint an endpoint key on a non-default DITTO_API_BASE without a matching DITTO_ROUTER_BASE/);
-  assert.match(dittoSrc, /storedApiOrigin !== activeApiOrigin/);
+  assert.match(dittoSrc, /storedApiBase !== activeApiBase/);
 
   // 9. cli/browser.ts initScript() blocks @import blob: in <style> and checks active ServiceWorker controller,
   //    and cli/render-page/main.ts enables lockScopeGlobals: true.
@@ -10007,9 +10007,9 @@ test("Pass 39: worklet escaped-await lexer, raw-FLAC/ADTS & MP4 zero-delta elst 
   const sharedHttpSrc = readFileSync(resolve(process.cwd(), "shared/http.ts"), "utf8");
   assert.match(dittoSrc, /const SECRET_ACCOUNT_API_ORIGIN = "ditto\.accountApiOrigin"/);
   assert.match(sharedHttpSrc, /export const DEFAULT_DITTO_API_ORIGIN = "https:\/\/api\.heyditto\.ai"/);
-  assert.match(dittoSrc, /setSecret\(SECRET_ACCOUNT_API_ORIGIN, new URL\(dittoApiBase\(\)\)\.origin\)/);
+  assert.match(dittoSrc, /setSecret\(SECRET_ACCOUNT_API_ORIGIN, dittoApiBase\(\)\)/);
   assert.match(dittoSrc, /deleteSecret\(SECRET_ACCOUNT_API_ORIGIN\)/);
-  assert.match(dittoSrc, /assertMatchingDittoOrigins\(issuingApiOrigin, targetRouterOrigin\)/);
+  assert.match(dittoSrc, /assertMatchingDittoOrigins\(issuingApiBase, targetRouterBase\)/);
 
   const mainSrc = readFileSync(resolve(process.cwd(), "electron/main.ts"), "utf8");
   assert.match(mainSrc, /appendSwitch\("host-resolver-rules", "MAP \* ~NOTFOUND, EXCLUDE 127\.0\.0\.1"\)/);
@@ -10303,8 +10303,8 @@ test("Pass 40: QuickTime stsd v1/v2 PCM packet expansion, CSS CDO <!--url(/*) de
   // 6. Electron Ditto legacy revocation defaults missing endpointApiOrigin to DEFAULT_DITTO_API_ORIGIN,
   //    and CLI Ditto only loads ~/.config/heyditto/cli/config.json on DEFAULT_DITTO_API_ORIGIN.
   const dittoSrc = readFileSync(resolve(process.cwd(), "electron/ditto.ts"), "utf8");
-  assert.match(dittoSrc, /const storedApiOrigin = getSecret\(SECRET_ENDPOINT_API_ORIGIN\) \|\| DEFAULT_DITTO_API_ORIGIN;/);
-  assert.match(dittoSrc, /const previousApiOrigin = getSecret\(SECRET_ENDPOINT_API_ORIGIN\) \|\| DEFAULT_DITTO_API_ORIGIN;/);
+  assert.match(dittoSrc, /const storedApiBase = getSecret\(SECRET_ENDPOINT_API_ORIGIN\) \|\| DEFAULT_DITTO_API_ORIGIN;/);
+  assert.match(dittoSrc, /const previousApiBase = getSecret\(SECRET_ENDPOINT_API_ORIGIN\) \|\| DEFAULT_DITTO_API_ORIGIN;/);
   const { resolveRouterCredential } = await import("../ditto.ts");
   const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
@@ -12166,7 +12166,7 @@ test("Pass 46: MP4 container-box recursion, SVG CDATA/viewBox/filter/CSS, frame 
   assert.match(providersSrc, /async function ollamaProvider\(\)[\s\S]*?if \(isQaCredentialsIsolated\(\)\)/);
 
   const dittoSrc = readFileSync(resolve(process.cwd(), "electron", "ditto.ts"), "utf8");
-  assert.match(dittoSrc, /\(session\.endpointApiOrigin \?\? DEFAULT_DITTO_API_ORIGIN\) === issuingApiOrigin \? session\.endpoint : undefined/);
+  assert.match(dittoSrc, /\(session\.endpointApiOrigin \?\? DEFAULT_DITTO_API_ORIGIN\) === issuingApiBase \? session\.endpoint : undefined/);
 
   const convSrc = readFileSync(resolve(process.cwd(), "src", "lib", "conversation.ts"), "utf8");
   assert.match(convSrc, /turn\.id !== active\?\.id && !turn\.external && words\.every/);
@@ -17161,5 +17161,344 @@ test("Pass 58: WebGL double-delete & generateMipmap base-level, ImageBitmap/CSSS
     assert.match(cliMainSrc, /sanitizeCliBlock\(text\(\)\)/);
     const cliListenSrc = readFileSync(join(process.cwd(), "cli", "listen.ts"), "utf8");
     assert.match(cliListenSrc, /sanitizeListenInline\(fallbackReason\)\.slice\(0, 160\)/);
+  }
+});
+
+test("Pass 59: SVG #fragment canonicalization/EOF-url/symbol-downscale/skewX guards, WebGL 1D generateMipmap billing, Hydra TypedArray NDArray guard, FormData/FontFaceSet/document.fonts seals, Ditto base-URL binding, and render-host recordFailure bounds", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { spawnSync } = await import("node:child_process");
+  const { inspectSvgPayload } = await import("../../shared/graphics-budget.ts");
+  const enc = (s: string) => new TextEncoder().encode(s);
+
+  // 1. SVG local #fragment canonicalization differential (&#x09;/&#x0a;/&#x0d; and %XX) and CSS EOF-autoclosed url(.
+  {
+    let defs = '<g id="g0"><rect width="10" height="10"/></g>';
+    for (let k = 1; k <= 12; k++) {
+      defs += `<g id="g${k}">${`<use href="#g&#x09;${k - 1}"/>`.repeat(4)}</g>`;
+    }
+    const tabBillionLaughs = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs>${defs}</defs><use href="#g&#x09;12"/></svg>`;
+    const rTabUse = inspectSvgPayload(enc(tabBillionLaughs));
+    assert.equal(rTabUse.ok, false, "must reject &#x09; tab character inside <use href='#...'> fragment");
+
+    const pctSymbol = `<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><symbol id="s1" viewBox="0 0 0.0001 0.0001"><rect width="0.0001" height="0.0001"/></symbol></defs><use href="#%731" width="4096" height="4096"/></svg>`;
+    const rPctSym = inspectSvgPayload(enc(pctSymbol));
+    assert.equal(rPctSym.ok, false, "must reject percent-encoded <use href='#%731'> fragment");
+
+    const tabPatternHref = `<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p1" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8"/></pattern><pattern id="p2" href="#p&#x09;1" width="0.05" height="0.05"/></defs><rect width="4096" height="4096" fill="url(#p2)"/></svg>`;
+    assert.equal(inspectSvgPayload(enc(tabPatternHref)).ok, false, "must reject &#x09; inside <pattern href>");
+
+    const tabUrlRef = `<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p1" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8"/></pattern></defs><g transform="scale(0.0001)"><rect width="4096" height="4096" fill="url('#p&#x09;1')"/></g></svg>`;
+    assert.equal(inspectSvgPayload(enc(tabUrlRef)).ok, false, "must reject &#x09; inside CSS url('#...')");
+
+    const pctUrlRef = `<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p1" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8"/></pattern></defs><g transform="scale(0.0001)"><rect width="4096" height="4096" fill="url(#%701)"/></g></svg>`;
+    assert.equal(inspectSvgPayload(enc(pctUrlRef)).ok, false, "must reject %XX inside CSS url(#...)");
+
+    const tabFeImage = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><g id="g0"><rect width="10" height="10"/></g><filter id="f1"><feImage href="#g&#x09;0"/></filter></defs><rect width="100" height="100" filter="url(#f1)"/></svg>`;
+    assert.equal(inspectSvgPayload(enc(tabFeImage)).ok, false, "must reject &#x09; inside <feImage href>");
+
+    // CSS Syntax Level 3 EOF auto-closed url(#p1 must still link #p1 into referencing-transform checks.
+    const unclosedUrlRef = `<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p1" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8"/></pattern></defs><g transform="scale(0.0001)"><rect width="4096" height="4096" fill="url(#p1"/></g></svg>`;
+    assert.equal(inspectSvgPayload(enc(unclosedUrlRef)).ok, false, "must enforce referencing-transform bounds on EOF-autoclosed url(#p1");
+
+    const unclosedQuotedUrl = `<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p1" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8"/></pattern></defs><g transform="scale(0.0001)"><rect width="4096" height="4096" fill="url('#p1"/></g></svg>`;
+    assert.equal(inspectSvgPayload(enc(unclosedQuotedUrl)).ok, false, "must enforce referencing-transform bounds on EOF-autoclosed url('#p1");
+
+    // Benign clean local #id reference still succeeds.
+    const benignSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><pattern id="p1" patternUnits="userSpaceOnUse" width="16" height="16"><rect width="16" height="16"/></pattern></defs><rect width="100" height="100" fill="url(#p1)"/></svg>`;
+    assert.equal(inspectSvgPayload(enc(benignSvg)).ok, true, "benign local #id pattern must remain allowed");
+  }
+
+  // 2. <symbol>/<use> viewBox downscaling must fold into propagatedMinScale for <pattern> micro-tile checks.
+  {
+    const symUseDownscale = `<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p1" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8"/></pattern><symbol id="s1" viewBox="0 0 65536 65536"><rect width="8192" height="8192" fill="url(#p1)"/></symbol></defs><use href="#s1" width="4" height="4"/></svg>`;
+    assert.equal(inspectSvgPayload(enc(symUseDownscale)).ok, false, "must reject <use width=4> downscaling <symbol viewBox=65536> onto userSpaceOnUse pattern");
+
+    const symOwnDimsDownscale = `<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p1" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8"/></pattern><symbol id="s1" width="4" height="4" viewBox="0 0 65536 65536"><rect width="8192" height="8192" fill="url(#p1)"/></symbol></defs><use href="#s1"/></svg>`;
+    assert.equal(inspectSvgPayload(enc(symOwnDimsDownscale)).ok, false, "must reject <symbol width=4 viewBox=65536> downscaling onto userSpaceOnUse pattern");
+
+    const nestedSvgUseDownscale = `<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p1" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8"/></pattern><svg id="innerSvg" width="4096" height="4096" viewBox="0 0 65536 65536"><rect width="8192" height="8192" fill="url(#p1)"/></svg></defs><use href="#innerSvg" width="4" height="4"/></svg>`;
+    assert.equal(inspectSvgPayload(enc(nestedSvgUseDownscale)).ok, false, "must reject <use width=4> overriding nested <svg viewBox=65536> onto userSpaceOnUse pattern");
+  }
+
+  // 3. inspectSvgTransformAttr skewX/skewY must update cumMinScale against pattern tile collapse.
+  {
+    const skewPattern = `<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p1" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8"/></pattern></defs><g transform="skewX(89)"><rect width="4096" height="4096" fill="url(#p1)"/></g></svg>`;
+    assert.equal(inspectSvgPayload(enc(skewPattern)).ok, false, "must reject skewX(89) collapsing userSpaceOnUse pattern below minimum tile size");
+
+    const skewPatTransform = `<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p1" patternUnits="userSpaceOnUse" patternTransform="skewY(89)" width="8" height="8"><rect width="8" height="8"/></pattern></defs><rect width="4096" height="4096" fill="url(#p1)"/></svg>`;
+    assert.equal(inspectSvgPayload(enc(skewPatTransform)).ok, false, "must reject patternTransform=skewY(89) collapsing pattern tile below minimum size");
+
+    const mildSkewPattern = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><defs><pattern id="p1" patternUnits="userSpaceOnUse" width="16" height="16"><rect width="16" height="16"/></pattern></defs><g transform="skewX(30)"><rect width="256" height="256" fill="url(#p1)"/></g></svg>`;
+    assert.equal(inspectSvgPayload(enc(mildSkewPattern)).ok, true, "mild skewX(30) with 16x16 pattern must remain allowed");
+  }
+
+  // 4. WebGL generateMipmap must bill exact 1D-aspect-ratio mip chains (4096x1x64 TEXTURE_2D_ARRAY = ~2x baseBytes, not 1.33x).
+  {
+    const webglScript = `
+      import assert from "node:assert/strict";
+      import { installGraphicsAllocationGuards, MAX_WEBGL_SINGLE_ALLOC_BYTES } from "./shared/graphics-budget.ts";
+
+      const TEXTURE_2D_ARRAY = 0x8c1a;
+      const TEXTURE_BINDING_2D_ARRAY = 0x8c1d;
+      const RGBA32F = 0x8814;
+      const RGBA = 0x1908;
+      const FLOAT = 0x1406;
+      const TEXTURE_BASE_LEVEL = 0x813c;
+
+      class FakeWebGL2RenderingContext {
+        constructor() { this._boundArr = null; this._bound2d = null; }
+        createTexture() { return { id: Math.random() }; }
+        bindTexture(t, tex) {
+          if (t === TEXTURE_2D_ARRAY) this._boundArr = tex;
+          if (t === 0x0de1) this._bound2d = tex;
+        }
+        getParameter(p) {
+          if (p === TEXTURE_BINDING_2D_ARRAY) return this._boundArr;
+          if (p === 0x8069) return this._bound2d;
+          return null;
+        }
+        getTexParameter(_t, p) { return p === TEXTURE_BASE_LEVEL ? 0 : 0; }
+        texImage2D() {}
+        texImage3D() {}
+        generateMipmap() {}
+        deleteTexture() {}
+      }
+      globalThis.WebGL2RenderingContext = FakeWebGL2RenderingContext;
+      const guards = installGraphicsAllocationGuards({ maxSurfaceDim: 4096 });
+      const gl = new FakeWebGL2RenderingContext();
+      const tex = gl.createTexture();
+      gl.bindTexture(TEXTURE_2D_ARRAY, tex);
+      // 4096 * 1 * 64 * 16 B = 4,194,304 B base; exact mip chain = 8,387,584 B (~2x, not 1.333x = 5,592,406 B).
+      gl.texImage3D(TEXTURE_2D_ARRAY, 0, RGBA32F, 4096, 1, 64, 0, RGBA, FLOAT, null);
+      assert.equal(guards.webgl.liveBytes(), 4_194_304);
+      gl.generateMipmap(TEXTURE_2D_ARRAY);
+      assert.equal(guards.webgl.liveBytes(), 8_387_584, "generateMipmap must bill exact 1D-aspect mip chain bytes");
+
+      // 2D 1D-aspect texture (4096x1 RGBA32F = 65,536 B base -> 131,056 B exact mip chain vs old 87,382 B).
+      const TEXTURE_2D = 0x0de1;
+      const tex2d = gl.createTexture();
+      gl.bindTexture(TEXTURE_2D, tex2d);
+      gl.texImage2D(TEXTURE_2D, 0, RGBA32F, 4096, 1, 0, RGBA, FLOAT, null);
+      assert.equal(guards.webgl.liveBytes(), 8_387_584 + 65_536);
+      gl.generateMipmap(TEXTURE_2D);
+      assert.equal(guards.webgl.liveBytes(), 8_387_584 + 131_056, "2D 1D-aspect generateMipmap must bill exact mip chain");
+      console.log("PASS59_WEBGL_MIP_OK");
+    `;
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e", webglScript], { encoding: "utf8", timeout: 15_000 });
+    assert.equal(run.status, 0, `Pass 59 WebGL 1D mipmap test failed:\n${run.stderr}`);
+    assert.match(run.stdout, /PASS59_WEBGL_MIP_OK/);
+  }
+
+  // 5. Hydra assertSafeHydraSourceSrc must reject DataView, 64-bit/Float16 views, reparented TypedArrays, and NDArray expandos.
+  {
+    const hydraScript = `
+      import assert from "node:assert/strict";
+      import { hardenHydraRuntime } from "./hydra/hardening.ts";
+
+      function makeHarness() {
+        class FakeSource {
+          constructor() {
+            this.src = null;
+            this.dynamic = false;
+            this.tex = { subimage() {}, destroy() {} };
+            this.regl = { texture() { return { subimage() {}, destroy() {} }; } };
+          }
+          init(opts) { this.src = opts?.src ?? null; }
+          tick() {}
+          clear() {}
+          getTexture() { return this.tex; }
+        }
+        class FakeOutput {
+          constructor() { this.fbo = {}; this.tex = {}; this.regl = {}; }
+          render() {}
+          tick() {}
+          draw() {}
+          getCurrent() { return this.tex; }
+          getTexture() { return this.tex; }
+        }
+        class FakeGlslSource {
+          out() { return this; }
+          glsl() { return []; }
+          compile() { return ""; }
+          addTransform() { return this; }
+        }
+        const s0 = new FakeSource();
+        const o0 = new FakeOutput();
+        const synth = { s0, o0, hush() {}, solid() { return new FakeGlslSource(); }, render() {}, setFunction() {} };
+        const hydra = {
+          synth,
+          s: [s0],
+          o: [o0],
+          generator: { setFunction() {}, _addMethod() {}, init() {}, glslTransforms: {} },
+          regl: {},
+        };
+        hardenHydraRuntime(hydra, synth);
+        return { s0 };
+      }
+
+      const { s0 } = makeHarness();
+
+      // DataView with NDArray expandos
+      const dv = new DataView(new ArrayBuffer(4));
+      dv.data = new Uint8Array(4);
+      dv.shape = [16384, 16384, 4];
+      dv.stride = [0, 0, 0];
+      dv.offset = 0;
+      assert.throws(() => s0.init({ src: dv }), /standard TypedArray/i);
+
+      // BigInt64Array / BigUint64Array
+      const bi = new BigInt64Array(1);
+      bi.data = new Uint8Array(4);
+      bi.shape = [16384, 16384, 4];
+      assert.throws(() => s0.init({ src: bi }), /standard TypedArray/i);
+      assert.throws(() => s0.init({ src: new BigUint64Array(1) }), /standard TypedArray/i);
+
+      // Float16Array (when supported by runtime)
+      if (typeof Float16Array === "function") {
+        assert.throws(() => s0.init({ src: new Float16Array(4) }), /standard TypedArray/i);
+      }
+
+      // Reparented Uint8Array
+      const reparented = new Uint8Array(4);
+      Object.setPrototypeOf(reparented, null);
+      reparented.data = new Uint8Array(4);
+      reparented.shape = [16384, 16384, 4];
+      assert.throws(() => s0.init({ src: reparented }), /standard TypedArray/i);
+
+      // Legacy Uint8Array with NDArray expando properties
+      const expando = new Uint8Array(4);
+      expando.shape = [16384, 16384, 4];
+      assert.throws(() => s0.init({ src: expando }), /NDArray/i);
+
+      // Clean bounded legacy Uint8Array remains allowed
+      assert.doesNotThrow(() => s0.init({ src: new Uint8Array(16) }));
+      console.log("PASS59_HYDRA_TYPEDARRAY_OK");
+    `;
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e", hydraScript], { encoding: "utf8", timeout: 15_000 });
+    assert.equal(run.status, 0, `Pass 59 Hydra TypedArray NDArray test failed:\n${run.stderr}`);
+    assert.match(run.stdout, /PASS59_HYDRA_TYPEDARRAY_OK/);
+  }
+
+  // 6. FormData, FontFaceSet, FontFace, Float16Array, and persistent document.fonts singleton must be sealed against cross-epoch .then hijacking.
+  {
+    const sealScript = `
+      import assert from "node:assert/strict";
+      import { installReusedFrameAsyncGuards } from "./shared/frame-sandbox.ts";
+      import { lockSandboxBuiltins } from "./shared/strudel-sandbox.ts";
+
+      class FakeFontFace {}
+      class FakeFontFaceSet {
+        get ready() { return Promise.resolve(this); }
+        load() { return Promise.resolve([]); }
+      }
+      const fontsSingleton = new FakeFontFaceSet();
+      const target = {
+        Object, Array, Map, Set, WeakMap, WeakSet, WeakRef, Promise, Function, Reflect, Proxy,
+        String, Number, Boolean, Symbol, BigInt, RegExp, Math, JSON, Date,
+        Error, TypeError, RangeError, SyntaxError, ReferenceError, URIError, EvalError, AggregateError,
+        ArrayBuffer, DataView, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
+        Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array,
+        ...(typeof Float16Array === "function" ? { Float16Array } : {}),
+        Response, Request, Headers, FormData, URL, URLSearchParams, Blob, File,
+        FontFaceSet: FakeFontFaceSet,
+        FontFace: FakeFontFace,
+        document: { fonts: fontsSingleton },
+      };
+
+      let epoch = 1;
+      installReusedFrameAsyncGuards({ target, getEpoch: () => epoch });
+      lockSandboxBuiltins(target);
+
+      assert.equal(Object.isExtensible(FormData.prototype), false, "FormData.prototype must be sealed");
+      assert.equal(Object.isExtensible(FakeFontFaceSet.prototype), false, "FontFaceSet.prototype must be sealed");
+      assert.equal(Object.isExtensible(FakeFontFace.prototype), false, "FontFace.prototype must be sealed");
+      assert.equal(Object.isExtensible(fontsSingleton), false, "document.fonts singleton must be sealed");
+      if (typeof Float16Array === "function") {
+        assert.equal(Object.isExtensible(Float16Array.prototype), false, "Float16Array.prototype must be sealed");
+      }
+
+      // Attempting to attach .then on FormData.prototype, FontFaceSet.prototype, or document.fonts must fail.
+      assert.throws(() => Object.defineProperty(FormData.prototype, "then", { get() { return undefined; } }), TypeError);
+      assert.throws(() => Object.defineProperty(FakeFontFaceSet.prototype, "then", { get() { return undefined; } }), TypeError);
+      assert.throws(() => Object.defineProperty(fontsSingleton, "then", { get() { return undefined; } }), TypeError);
+
+      // Verify stale-epoch formData() and document.fonts.ready never invoke Epoch 1 callbacks after epoch bumps.
+      let leaked = false;
+      const pForm = new Response("a=1", { headers: { "content-type": "application/x-www-form-urlencoded" } }).formData();
+      pForm.then(() => { leaked = true; });
+      const pFonts = fontsSingleton.ready;
+      pFonts.then(() => { leaked = true; });
+      epoch = 2;
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(leaked, false, "stale-epoch formData/fonts.ready callbacks must not run in Epoch 2");
+      console.log("PASS59_ASYNC_SEALS_OK");
+    `;
+    const run = spawnSync(process.execPath, ["--input-type=module", "-e", sealScript], { encoding: "utf8", timeout: 15_000 });
+    assert.equal(run.status, 0, `Pass 59 async seal test failed:\n${run.stderr}`);
+    assert.match(run.stdout, /PASS59_ASYNC_SEALS_OK/);
+  }
+
+  // 7. Same-origin path redirection must NOT leak bound Ditto credentials or Claude Code gateway tokens.
+  {
+    const { assertMatchingDittoOrigins } = await import("../../shared/http.ts");
+    assert.throws(
+      () => assertMatchingDittoOrigins("https://api.heyditto.ai/other-path", "https://router.heyditto.ai"),
+      /non-default DITTO_ROUTER_BASE/,
+      "must reject non-root path on default production Ditto API",
+    );
+    assert.throws(
+      () => assertMatchingDittoOrigins("https://api.heyditto.ai", "https://router.heyditto.ai/other-path"),
+      /non-default DITTO_ROUTER_BASE/,
+      "must reject non-root path on default production Ditto Router",
+    );
+
+    const { dittoRouterBase } = await import("../../shared/ditto-cli-login.ts");
+    const savedRouterBase = process.env.DITTO_ROUTER_BASE;
+    try {
+      const fakeTok = ["tok", "teamA", "pass59"].join("_");
+      const checkRouterKey = (anthropicBase: string, authToken: string): string | undefined => {
+        const activeRouterBase = dittoRouterBase();
+        const validatedBase = validateCustomBaseUrl(anthropicBase);
+        const tok = authToken.trim();
+        return (validatedBase === activeRouterBase || validatedBase === `${activeRouterBase}/v1`) && tok ? tok : undefined;
+      };
+      process.env.DITTO_ROUTER_BASE = "https://shared-gateway.example/other-tenant";
+      assert.equal(
+        checkRouterKey("https://shared-gateway.example/team-a", fakeTok),
+        undefined,
+        "must not leak team-a ANTHROPIC_AUTH_TOKEN to same-origin /other-tenant DITTO_ROUTER_BASE",
+      );
+      process.env.DITTO_ROUTER_BASE = "https://shared-gateway.example/team-a";
+      assert.equal(
+        checkRouterKey("https://shared-gateway.example/team-a", fakeTok),
+        fakeTok,
+        "exact base URL match must succeed",
+      );
+      assert.equal(
+        checkRouterKey("https://shared-gateway.example/team-a/v1", fakeTok),
+        fakeTok,
+        "exact base URL + /v1 suffix match must succeed",
+      );
+    } finally {
+      if (savedRouterBase === undefined) delete process.env.DITTO_ROUTER_BASE;
+      else process.env.DITTO_ROUTER_BASE = savedRouterBase;
+    }
+
+    const dittoSrc = readFileSync(join(process.cwd(), "electron", "ditto.ts"), "utf8");
+    assert.match(dittoSrc, /boundAccountBase === activeApiBase/);
+    assert.match(dittoSrc, /cli\?\.apiKey && activeApiBase === DEFAULT_DITTO_API_ORIGIN/);
+    assert.match(dittoSrc, /boundRouterBase === activeRouterBase/);
+    assert.match(dittoSrc, /setSecret\(SECRET_ENDPOINT_ROUTER_ORIGIN, targetRouterBase\)/);
+  }
+
+  // 8. CLI render-host recordFailure and compose summarizeCheck must bound and sanitize entries.
+  {
+    const browserSrc = readFileSync(join(process.cwd(), "cli", "browser.ts"), "utf8");
+    const electronHostSrc = readFileSync(join(process.cwd(), "cli", "electron-host.ts"), "utf8");
+    const composeSrc = readFileSync(join(process.cwd(), "cli", "compose.ts"), "utf8");
+    assert.match(browserSrc, /stats\.failures\.push\(sanitizeCliText\(msg, 512\)\)/);
+    assert.match(electronHostSrc, /stats\.failures\.push\(sanitizeCliText\(msg, 512\)\)/);
+    assert.match(composeSrc, /warnings:\s*r\.warnings\?\.slice\(0,\s*64\)\.map\(\(w\)\s*=>\s*sanitizeCliText\(w,\s*512\)\)/);
   }
 });

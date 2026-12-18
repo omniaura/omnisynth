@@ -544,11 +544,34 @@ const restoreHydraSurface = (): void => {
 // Drive Hydra's render loop via the host-only `tickFrame` capability so `o0..o3.getCurrent()`,
 // `o0..o3.getTexture()`, and `o0..o3.{fbos,positionBuffer,attributes}` stay hidden from sketches.
 let lastFrameTime = _performanceNow();
+let activeEvalId: number | null = null;
 const runFrameLoop = (now: number) => {
   const dt = _isFinite(now) ? _MathMax(0, _MathMin(1000, now - lastFrameTime)) : 16;
   lastFrameTime = _isFinite(now) ? now : lastFrameTime;
   _requestAnimationFrame(runFrameLoop);
-  tickFrame(dt);
+  try {
+    tickFrame(dt);
+  } catch (err) {
+    // Stop and reset the offending sketch after a per-frame sandbox violation (e.g. `.out()` or
+    // `output.render()` called from a uniform/update callback) so it cannot throw uncaught on
+    // every 60 Hz animation frame, and report the failure once to the parent.
+    clearSketchTimers();
+    resetSketch();
+    restoreHydraSurface();
+    scrubUntrustedGlobals();
+    graphicsGuards.revokeTrackedBlobUrls();
+    if (activeEvalId !== null) {
+      const failedId = activeEvalId;
+      activeEvalId = null;
+      post({
+        type: "result",
+        id: failedId,
+        ok: false,
+        error: err instanceof _Error ? err.message : _String(err),
+        resetRequired: needsFrameReset() || undefined,
+      });
+    }
+  }
 };
 _requestAnimationFrame(runFrameLoop);
 // Track and revoke sketch-scheduled timers, animation frames, and event listeners on every
@@ -738,10 +761,12 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       post({ type: "result", id: data.id, ok: false, error: "Use up to 32,000 characters of Hydra code." });
       return;
     }
+    activeEvalId = data.id as number;
     try {
       evaluate(data.code);
       post({ type: "result", id: data.id, ok: true, resetRequired: needsFrameReset() || undefined });
     } catch (error) {
+      activeEvalId = null;
       post({
         type: "result",
         id: data.id,

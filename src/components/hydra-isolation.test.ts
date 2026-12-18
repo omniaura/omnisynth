@@ -1391,7 +1391,8 @@ test("Pass 35: Hydra hides callable o0 regl FBO/buffer handles from sketches and
   //    so a throwing user frame callback never permanently stops rendering.
   const hydraMainSrc = read("hydra/main.ts");
   assert.match(hydraMainSrc, /autoLoop:\s*false/);
-  assert.match(hydraMainSrc, /_requestAnimationFrame\(runFrameLoop\);\s*\n\s*tickFrame\(dt\);/);
+  assert.match(hydraMainSrc, /_requestAnimationFrame\(runFrameLoop\);\s*\n\s*try\s*\{\s*\n\s*tickFrame\(dt\);/);
+  assert.match(hydraMainSrc, /catch\s*\(err\)\s*\{[\s\S]{0,600}resetSketch\(\);[\s\S]{0,400}activeEvalId = null;/);
   // 5. hydra/main.ts snapshots initialHostGlobalKeys so Sketch 1 defining globalThis.osc cannot hijack Sketch 2.
   assert.match(hydraMainSrc, /initialHostGlobalKeys/);
   assert.doesNotMatch(hydraMainSrc, /!\(key in globalThis\)/);

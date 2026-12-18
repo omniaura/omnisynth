@@ -16955,7 +16955,9 @@ test("Pass 58: WebGL double-delete & generateMipmap base-level, ImageBitmap/CSSS
       globalThis.Document = FakeDocument;
       globalThis.Element = FakeElement;
       globalThis.ScreenOrientation = FakeScreenOrientation;
-      installUntrustedFrameSandbox({ label: "Pass58Frame" });
+      globalThis.fetchLater = () => {};
+      installUntrustedFrameSandbox({ label: "Pass58Frame", blockedGlobals: ["fetchLater"] });
+      assert.equal(globalThis.fetchLater, undefined);
       const fd = new FakeDocument();
       const fe = new FakeElement();
       const fso = new FakeScreenOrientation();

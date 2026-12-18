@@ -19762,6 +19762,12 @@ test("Pass 64: OCULUS_multiview MSAA error/resize/samples=1 bypasses, CappedImag
       globalThis.document = {
         querySelectorAll(sel) { return /meta/i.test(sel) ? [existingMeta] : []; },
       };
+      // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+      // installUntrustedFrameSandbox() deletes globalThis.WebAssembly.
+      if (typeof fetch === "function") {
+        try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+      }
+      await new Promise((r) => setTimeout(r, 50));
       installUntrustedFrameSandbox({ label: "test-frame" });
       assert.equal(metaRemoved, true, "existing <meta> must be pruned on sandbox install");
       assert.throws(() => { new FakeMeta().httpEquiv = "Content-Security-Policy"; }, /disabled/i);

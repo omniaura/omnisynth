@@ -190,6 +190,7 @@ let trackUntrustedAudioContexts = false;
 const untrustedAudioContexts = new _Map<AudioContext, (() => void) | undefined>();
 const untrustedOfflineDrains = new _Map<OfflineAudioContext, () => void>();
 let initialGlobalKeys: Set<PropertyKey> | null = null;
+let globalDefineGuard: { enable(): void; scrubBlockedProtos(): void } | null = null;
 let pendingGlobalScrub = false;
 const activeDjfNodes = new _Set<AudioWorkletNode>();
 const isLiveFrameActive = (): boolean => !frameStopped && !(settlingEvalEpoch !== null && activeEvalTicket === null);
@@ -1007,6 +1008,7 @@ function closeUntrustedAudioContexts(): void {
 }
 
 function scrubUntrustedGlobals(): void {
+  globalDefineGuard?.scrubBlockedProtos();
   if (!initialGlobalKeys) return;
   const keys = _ReflectOwnKeys(globalThis);
   for (let i = 0; i < keys.length; i++) {
@@ -1388,7 +1390,7 @@ const initialization = initializationRaw.then(async (repl) => {
   // miniAllStrings(), Object/Array/Map/Set/WeakRef/Promise/Function/Number/RegExp/Math/JSON/Error/TypedArray),
   // and iterator prototypes before ready is signaled or any untrusted Strudel code executes.
   // Wrap Object/Reflect global define/seal guards right before lockSandboxBuiltins() seals them.
-  const globalDefineGuard = installGlobalDefineGuard({ label: "Strudel" });
+  globalDefineGuard = installGlobalDefineGuard({ label: "Strudel" });
   lockSandboxBuiltins();
   // Guard scheduler.cps against runaway or near-zero tempo from both setcps() and per-hap .cps() values,
   // and reject untrusted cps writes outside an active current evaluation (preventing deferred tempo hijack

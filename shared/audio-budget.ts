@@ -4223,6 +4223,9 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             promise,
             (buf: AudioBuffer) => {
               transferRendered(buf);
+              if (!isAsyncEpochCurrent(ownerEpoch)) {
+                return undefined as unknown as AudioBuffer;
+              }
               return buf;
             },
             (err: unknown) => {

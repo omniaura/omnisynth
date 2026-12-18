@@ -9,6 +9,7 @@
 import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { clampFiniteSample, round } from "./dsp.ts";
+import { sanitizeCliText } from "../shared/sanitize.ts";
 import { bandSurvival, phoneLinear, phoneProfile, type BandSurvival } from "./phone.ts";
 import {
   BANDS,
@@ -1410,16 +1411,17 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
 // ---------------------------------------------------------------- text
 
 export function formatMixcheck(r: MixcheckReport, opts: { verbose?: boolean } = {}): string {
+  const safe = (v: unknown, max = 256) => sanitizeCliText(String(v ?? ""), max);
   const L: string[] = [];
   const g = r.grid;
-  L.push(`mixcheck ${basename(r.file)} · ${formatTime(r.durationSec)} · ${r.sampleRate} Hz ${r.channels === 1 ? "mono" : "stereo"} · ${g.kind === "bars" ? `bars of ${round(g.seconds, 3)} s (${round(g.bpm ?? 0, 2)} bpm ${g.meter?.join("/")}${g.offset ? `, bar 1 at ${g.offset}s` : ""}); bar N = Strudel cycle N-1` : `${g.seconds} s windows (pass --bpm/--meter or --cps for bars)`} · target ${r.target}${r.target !== "headphones" ? ` (phone profile ${r.profile})` : ""}`);
-  L.push(`scores (${r.scoringVersion}; heuristic, 100 = nothing flagged; from the mix only, so the same with or without --stems): ${Object.entries(r.scores).map(([k, v]) => `${k} ${v}`).join(" · ")}`);
+  L.push(`mixcheck ${safe(basename(r.file))} · ${formatTime(r.durationSec)} · ${r.sampleRate} Hz ${r.channels === 1 ? "mono" : "stereo"} · ${g.kind === "bars" ? `bars of ${round(g.seconds, 3)} s (${round(g.bpm ?? 0, 2)} bpm ${g.meter?.join("/")}${g.offset ? `, bar 1 at ${g.offset}s` : ""}); bar N = Strudel cycle N-1` : `${g.seconds} s windows (pass --bpm/--meter or --cps for bars)`} · target ${safe(r.target, 64)}${r.target !== "headphones" ? ` (phone profile ${safe(r.profile, 64)})` : ""}`);
+  L.push(`scores (${r.scoringVersion}; heuristic, 100 = nothing flagged; from the mix only, so the same with or without --stems): ${Object.entries(r.scores).map(([k, v]) => `${safe(k, 64)} ${v}`).join(" · ")}`);
   L.push("");
   L.push(r.findings.length ? "FIXES IN PRIORITY ORDER" : "FIXES: nothing flagged");
   if (r.stemsMatch && (r.stemsMatch.correlation < 0.9 || Math.abs(r.stemsMatch.levelDb) > 3)) L.push(`note: the stems do not sum to this mix (correlation ${r.stemsMatch.correlation}, level ${r.stemsMatch.levelDb} dB); were they rendered before the mix was mastered or changed? Findings marked [stems] may not apply; [mix] findings and the scores are authoritative.`);
   r.findings.forEach((f, i) => {
-    L.push(`${String(i + 1).padStart(2)}. [${f.severity}] [${f.source}] ${f.message}`);
-    for (const x of f.fixes) L.push(`      → ${x}`);
+    L.push(`${String(i + 1).padStart(2)}. [${safe(f.severity, 32)}] [${safe(f.source, 64)}] ${safe(f.message, 512)}`);
+    for (const x of f.fixes) L.push(`      → ${safe(x, 512)}`);
   });
   L.push("");
   const ld = r.loudness;
@@ -1434,30 +1436,30 @@ export function formatMixcheck(r: MixcheckReport, opts: { verbose?: boolean } = 
   L.push(`  correlation ${r.stereo.correlation} · mono fold-down ${r.stereo.monoLossDb} dB · per band width (side share) / mono loss: ${r.stereo.bands.map((b) => `${b.band} ${Math.round(b.width * 100)}%/${b.monoLossDb}dB`).join(" · ")}`);
   L.push("");
   L.push("LOW END");
-  L.push(`  kick punch over the sustained low end ${r.lowEnd.kickPunchDb ?? "n/a"} dB (want ≥ 6) · ${Math.round(r.lowEnd.sustainedShare * 100)}% of 35–160 Hz is sustained${r.lowEnd.kickBassOverlap !== undefined ? ` · kick ${r.lowEnd.kickStem} vs bass ${r.lowEnd.bassStem}: bass within 6 dB on ${Math.round(r.lowEnd.kickBassOverlap * 100)}% of kicks` : ""}`);
+  L.push(`  kick punch over the sustained low end ${r.lowEnd.kickPunchDb ?? "n/a"} dB (want ≥ 6) · ${Math.round(r.lowEnd.sustainedShare * 100)}% of 35–160 Hz is sustained${r.lowEnd.kickBassOverlap !== undefined ? ` · kick ${safe(r.lowEnd.kickStem, 128)} vs bass ${safe(r.lowEnd.bassStem, 128)}: bass within 6 dB on ${Math.round(r.lowEnd.kickBassOverlap * 100)}% of kicks` : ""}`);
   if (r.phone) {
     L.push("");
-    L.push(`ON A PHONE (${r.phone.profile}, linear speaker response)`);
+    L.push(`ON A PHONE (${safe(r.phone.profile, 64)}, linear speaker response)`);
     L.push(`  the speaker reproduces ${Math.round(r.phone.energyKept * 100)}% of the energy; per band level change: ${r.phone.bands.map((b) => `${b.band} ${b.kept > 0 ? signed(round(10 * Math.log10(b.kept), 1)) : "-∞"} dB`).join(" · ")}`);
     if (r.phone.kick) L.push(`  kick on phone: at each kick the phone mix rises +${r.phone.kick.highRiseDb} dB in 1–4 kHz (click) and +${r.phone.kick.midRiseDb} dB in 300 Hz–1 kHz (body)${r.phone.kick.kickToMixDb !== undefined ? `; kick transient-to-mix in 1–4 kHz ${r.phone.kick.kickToMixDb} dB` : ""} → ${r.phone.kick.reads === "lost" ? "nearly vanishes" : r.phone.kick.reads}`);
-    if (r.phone.bassHarmonics) L.push(`  bass harmonics in 280 Hz–1.2 kHz vs the fundamental: ${r.phone.bassHarmonics.supportDb <= -60 ? "none" : `${r.phone.bassHarmonics.supportDb} dB`} in the mix (≥ -6 reads)${r.phone.bassHarmonics.stemDb !== undefined ? `; ${r.phone.bassHarmonics.stemDb <= -60 ? "none" : `${r.phone.bassHarmonics.stemDb} dB`} on the ${r.phone.bassHarmonics.stem} stem alone (≥ -12 reads)` : ""}`);
-    for (const s of r.phone.stems ?? []) L.push(`  ${s.name.padEnd(14)} loses ${s.lostPct}% of its energy on phone`);
+    if (r.phone.bassHarmonics) L.push(`  bass harmonics in 280 Hz–1.2 kHz vs the fundamental: ${r.phone.bassHarmonics.supportDb <= -60 ? "none" : `${r.phone.bassHarmonics.supportDb} dB`} in the mix (≥ -6 reads)${r.phone.bassHarmonics.stemDb !== undefined ? `; ${r.phone.bassHarmonics.stemDb <= -60 ? "none" : `${r.phone.bassHarmonics.stemDb} dB`} on the ${safe(r.phone.bassHarmonics.stem, 128)} stem alone (≥ -12 reads)` : ""}`);
+    for (const s of r.phone.stems ?? []) L.push(`  ${safe(s.name, 128).padEnd(14)} loses ${s.lostPct}% of its energy on phone`);
   }
   if (r.stems?.length) {
     L.push("");
     L.push("STEMS");
     L.push("  (role? = guessed from the audio; set it with --role stem=drums|bass|keys/pad|lead/high|texture)");
-    for (const s of r.stems) L.push(`  ${s.name.padEnd(14)} ${(s.role + (s.roleFrom === "auto" ? "?" : "")).padEnd(11)} ${String(s.lufs).padStart(6)} LUFS · centroid ${formatHz(s.centroidHz)} · hits decay in ${Math.round(s.decaySec * 1000)} ms · ${BANDS.map((b) => `${b.id} ${Math.round(s.bandShares[b.id] * 100)}%`).join(" ")}`);
+    for (const s of r.stems) L.push(`  ${safe(s.name, 128).padEnd(14)} ${(safe(s.role, 32) + (s.roleFrom === "auto" ? "?" : "")).padEnd(11)} ${String(s.lufs).padStart(6)} LUFS · centroid ${formatHz(s.centroidHz)} · hits decay in ${Math.round(s.decaySec * 1000)} ms · ${BANDS.map((b) => `${b.id} ${Math.round(s.bandShares[b.id] * 100)}%`).join(" ")}`);
   }
   if (r.masking?.length) {
     L.push("");
     L.push("MASKING (stem pairs sharing the same frequencies at the same time)");
-    for (const m of r.masking.slice(0, opts.verbose ? 20 : 10)) L.push(`  ${m.where}: ${m.a} and ${m.b} overlap ${Math.round(m.overlap * 100)}% in ${formatHz(m.loHz)}–${formatHz(m.hiHz)} (${m.louder} louder)`);
+    for (const m of r.masking.slice(0, opts.verbose ? 20 : 10)) L.push(`  ${safe(m.where, 64)}: ${safe(m.a, 128)} and ${safe(m.b, 128)} overlap ${Math.round(m.overlap * 100)}% in ${formatHz(m.loHz)}–${formatHz(m.hiHz)} (${safe(m.louder, 128)} louder)`);
   }
   if (r.flams.length) {
     L.push("");
     L.push("FLAMS AND DOUBLED TRANSIENTS (attacks 5–40 ms apart)");
-    for (const f of r.flams.slice(0, opts.verbose ? 20 : 8)) L.push(`  ${f.where}: ${f.source}: ${f.count} × ${f.medianMs} ms${f.late ? ` (${f.late} late)` : ""}${f.positions ? ` ${positionsLabel(f.positions, r.grid.meter)}` : ""}`);
+    for (const f of r.flams.slice(0, opts.verbose ? 20 : 8)) L.push(`  ${safe(f.where, 64)}: ${safe(f.source, 128)}: ${f.count} × ${f.medianMs} ms${f.late ? ` (${safe(f.late, 128)} late)` : ""}${f.positions ? ` ${positionsLabel(f.positions, r.grid.meter)}` : ""}`);
   }
   L.push("");
   L.push(`BAND ENERGY PER ${r.grid.kind === "bars" ? "BAR" : `${r.grid.seconds} s`} (dB; sparkline per band)`);

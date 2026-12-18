@@ -32,6 +32,7 @@ const _SymbolAsyncIterator = Symbol.asyncIterator;
 const _SymbolIterator = Symbol.iterator;
 const _PromiseResolve = Promise.resolve;
 const _ObjectCreate = Object.create;
+const _ObjectAssign = Object.assign;
 const _ObjectDefineProperties = Object.defineProperties;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectFreeze = Object.freeze;
@@ -49,7 +50,14 @@ const _ReflectDefineProperty = Reflect.defineProperty;
 const _ReflectDeleteProperty = Reflect.deleteProperty;
 const _ReflectOwnKeys = Reflect.ownKeys;
 const _ReflectPreventExtensions = Reflect.preventExtensions;
+const _ReflectSet = Reflect.set;
 const _ReflectSetPrototypeOf = Reflect.setPrototypeOf;
+const _Map = Map;
+const _MapGet = Map.prototype.get;
+const _MapSet = Map.prototype.set;
+const _WeakMap = WeakMap;
+const _WeakMapGet = WeakMap.prototype.get;
+const _WeakMapSet = WeakMap.prototype.set;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringLastIndexOf = String.prototype.lastIndexOf;
 const _StringSlice = String.prototype.slice;
@@ -282,6 +290,8 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "getScreenDetails",
   "PressureObserver",
   "FileSystemObserver",
+  // Deferred background fetch transport that outlives evaluation epochs
+  "fetchLater",
 ];
 
 /**
@@ -345,6 +355,13 @@ export const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
   "mediaCapabilities",
   "userAgentData",
   "requestMediaKeySystemAccess",
+  // Native Promise-returning / browser-IPC APIs unused by Strudel/Hydra/Tone
+  "getInstalledRelatedApps",
+  "setAppBadge",
+  "clearAppBadge",
+  "ink",
+  "virtualKeyboard",
+  "devicePosture",
 ];
 
 export function isBlockedSandboxTag(name: string): boolean {
@@ -662,7 +679,9 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     lockWindowFn(t, "print", undefined);
   }
 
-  // Disable Document.prototype.cookie so untrusted scripts cannot persist cookies on loopback origins.
+  // Disable Document.prototype.cookie so untrusted scripts cannot persist cookies on loopback origins,
+  // and disable Promise-returning storage-access, fullscreen, pointer-lock, and screen-orientation
+  // lock APIs that settle asynchronously on browser IPC macrotask queues across reused-frame epochs.
   if (typeof Document !== "undefined") {
     const cookieDesc = _ObjectGetOwnPropertyDescriptor(Document.prototype, "cookie");
     if (cookieDesc && cookieDesc.configurable !== false) {
@@ -674,6 +693,54 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         },
         set() {
           throw new _Error(`Cookies are disabled in ${label}.`);
+        },
+      });
+    }
+    for (const docMethod of [
+      "hasStorageAccess",
+      "requestStorageAccess",
+      "requestStorageAccessFor",
+      "exitFullscreen",
+      "webkitExitFullscreen",
+      "exitPointerLock",
+    ] as const) {
+      const mDesc = _ObjectGetOwnPropertyDescriptor(Document.prototype, docMethod);
+      if (mDesc && mDesc.configurable !== false) {
+        _ObjectDefineProperty(Document.prototype, docMethod, {
+          configurable: false,
+          writable: false,
+          enumerable: mDesc.enumerable ?? true,
+          value() {
+            throw new _Error(`Document.prototype.${docMethod} is disabled in ${label}.`);
+          },
+        });
+      }
+    }
+  }
+  if (typeof Element !== "undefined") {
+    for (const elMethod of ["requestFullscreen", "webkitRequestFullscreen", "requestPointerLock"] as const) {
+      const mDesc = _ObjectGetOwnPropertyDescriptor(Element.prototype, elMethod);
+      if (mDesc && mDesc.configurable !== false) {
+        _ObjectDefineProperty(Element.prototype, elMethod, {
+          configurable: false,
+          writable: false,
+          enumerable: mDesc.enumerable ?? true,
+          value() {
+            throw new _Error(`Element.prototype.${elMethod} is disabled in ${label}.`);
+          },
+        });
+      }
+    }
+  }
+  if (typeof ScreenOrientation !== "undefined") {
+    const lockDesc = _ObjectGetOwnPropertyDescriptor(ScreenOrientation.prototype, "lock");
+    if (lockDesc && lockDesc.configurable !== false) {
+      _ObjectDefineProperty(ScreenOrientation.prototype, "lock", {
+        configurable: false,
+        writable: false,
+        enumerable: lockDesc.enumerable ?? true,
+        value() {
+          throw new _Error(`ScreenOrientation.prototype.lock is disabled in ${label}.`);
         },
       });
     }
@@ -2942,16 +3009,35 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   // untouched; once active, assigned functions are bound to the current `epoch` so callbacks from
   // prior evaluations become silent no-ops after `resetEpoch()`, and `allowUntrustedRegistration`
   // blocks late assignments during settlement/stopped states.
+  interface CapturedInlineAccessor {
+    prop: string;
+    get?: (this: unknown) => unknown;
+    set?: (this: unknown, value: unknown) => unknown;
+    resetSlot?: () => void;
+  }
+  const capturedInlineAccessors = new _WeakMap<object, CapturedInlineAccessor[]>();
+  const recordInlineAccessor = (owner: object, entry: CapturedInlineAccessor): void => {
+    let list = _ReflectApply(_WeakMapGet, capturedInlineAccessors, [owner]) as CapturedInlineAccessor[] | undefined;
+    if (!list) {
+      list = [];
+      _ReflectApply(_WeakMapSet, capturedInlineAccessors, [owner, list]);
+    }
+    list[list.length] = entry;
+  };
   const wrapInlineHandlerProps = (host: unknown, props: readonly string[]): void => {
     if (!host || typeof host !== "object") return;
     const isTargetObj = host === target;
     for (let pi = 0; pi < props.length; pi++) {
       const prop = props[pi];
       const desc = _ObjectGetOwnPropertyDescriptor(host, prop);
-      if (!desc || desc.configurable === false) continue;
+      if (!desc) continue;
       if (typeof desc.set === "function") {
         const origGet = desc.get;
         const origSet = desc.set;
+        if (prop !== "onmessage" && prop !== "onmessageerror") {
+          recordInlineAccessor(host, { prop, get: origGet, set: origSet });
+        }
+        if (desc.configurable === false) continue;
         try {
           _ObjectDefineProperty(host, prop, {
             configurable: false,
@@ -2978,8 +3064,16 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         } catch {
           /* ignore non-redefinable host property */
         }
-      } else if (isTargetObj && "value" in desc && desc.writable !== false) {
+      } else if (isTargetObj && "value" in desc && desc.writable !== false && desc.configurable !== false) {
         let slot = desc.value;
+        if (prop !== "onmessage" && prop !== "onmessageerror") {
+          recordInlineAccessor(host, {
+            prop,
+            resetSlot: () => {
+              slot = null;
+            },
+          });
+        }
         try {
           _ObjectDefineProperty(host, prop, {
             configurable: false,
@@ -3253,12 +3347,53 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     const liveHeadElObj = liveHeadEl && typeof liveHeadEl === "object" ? (liveHeadEl as Record<string, unknown>) : null;
     const liveBodyElObj = liveBodyEl && typeof liveBodyEl === "object" ? (liveBodyEl as Record<string, unknown>) : null;
     const clearHostProps = (host: Record<string, unknown>) => {
+      // Invoke only captured native WebIDL getter/setter pairs (and target closure slots)
+      // belonging to prototypes actually in `host`'s chain — never perform raw `host[prop]`
+      // lookups that could invoke untrusted getters installed on extensible host nodes or
+      // unsealed DOM prototypes.
+      const clearedProps = new _Set<string>();
+      let cur: unknown = host;
+      for (let depth = 0; cur && typeof cur === "object" && depth < 16; depth++) {
+        const entries = _ReflectApply(_WeakMapGet, capturedInlineAccessors, [cur as object]) as
+          | CapturedInlineAccessor[]
+          | undefined;
+        if (entries) {
+          for (let ei = 0; ei < entries.length; ei++) {
+            const entry = entries[ei];
+            if (_ReflectApply(_SetHas, clearedProps, [entry.prop]) as boolean) continue;
+            _ReflectApply(_SetAdd, clearedProps, [entry.prop]);
+            try {
+              if (entry.resetSlot) {
+                if (host === target) entry.resetSlot();
+              } else if (entry.set) {
+                const curVal = entry.get ? _ReflectApply(entry.get, host, []) : true;
+                if (curVal != null) {
+                  _ReflectApply(entry.set, host, [null]);
+                }
+              }
+            } catch {
+              /* ignore non-applicable receiver or read-only slot */
+            }
+          }
+        }
+        cur = _ObjectGetPrototypeOf(cur);
+        if (cur === _ObjectProto) break;
+      }
+      // Also clear any plain own data `on*` properties (e.g. synthetic test nodes) without
+      // invoking own accessor getters or prototype setters.
       for (let i = 0; i < allResettableHandlerProps.length; i++) {
         const prop = allResettableHandlerProps[i];
+        const ownDesc = _ObjectGetOwnPropertyDescriptor(host, prop);
+        if (!ownDesc || !("value" in ownDesc) || ownDesc.value == null || ownDesc.writable === false) continue;
         try {
-          if (host[prop] != null) host[prop] = null;
+          _ObjectDefineProperty(host, prop, {
+            value: null,
+            writable: ownDesc.writable,
+            enumerable: ownDesc.enumerable,
+            configurable: ownDesc.configurable,
+          });
         } catch {
-          /* ignore non-writable handler slot */
+          /* ignore non-writable own data slot */
         }
       }
     };
@@ -3978,6 +4113,8 @@ export interface InstallGlobalDefineGuardOptions {
 
 export interface GlobalDefineGuardController {
   enable(): void;
+  /** Delete any own properties (including Symbols) added to global prototypes like WindowProperties since enable(). */
+  scrubBlockedProtos(): void;
 }
 
 /**
@@ -3997,24 +4134,49 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
   const targetObjectProto = targetObject.prototype ?? _ObjectProto;
   const origDefineProperty = targetObject.defineProperty ?? _ObjectDefineProperty;
   const origDefineProperties = targetObject.defineProperties ?? _ObjectDefineProperties;
+  const origAssign = targetObject.assign ?? _ObjectAssign;
   const origSeal = targetObject.seal ?? _ObjectSeal;
   const origFreeze = targetObject.freeze ?? _ObjectFreeze;
   const origPreventExtensions = targetObject.preventExtensions ?? _ObjectPreventExtensions;
   const origSetPrototypeOf = targetObject.setPrototypeOf ?? _ObjectSetPrototypeOf;
   const origReflectDefineProperty = targetReflect.defineProperty ?? _ReflectDefineProperty;
   const origReflectPreventExtensions = targetReflect.preventExtensions ?? _ReflectPreventExtensions;
+  const origReflectSet = targetReflect.set ?? _ReflectSet;
   const origReflectSetPrototypeOf = targetReflect.setPrototypeOf ?? _ReflectSetPrototypeOf;
+  const origDefineGetter = _ObjectGetOwnPropertyDescriptor(targetObjectProto, "__defineGetter__")?.value as
+    | ((this: unknown, prop: PropertyKey, fn: () => unknown) => void)
+    | undefined;
+  const origDefineSetter = _ObjectGetOwnPropertyDescriptor(targetObjectProto, "__defineSetter__")?.value as
+    | ((this: unknown, prop: PropertyKey, fn: (v: unknown) => void) => void)
+    | undefined;
 
   // Track every prototype in `target`'s chain below `Object.prototype` (e.g. `Window.prototype`,
   // `WindowProperties`, `EventTarget.prototype`). In Chromium, `WindowProperties` rejects
   // `Object.preventExtensions` yet still permits defining Symbol properties unless guarded here.
   const blockedGlobalProtos = new _Set<object>();
-  let curProto = _ObjectGetPrototypeOf(target) as object | null;
-  while (curProto && curProto !== targetObjectProto && curProto !== _ObjectProto) {
-    if (_ReflectApply(_SetHas, blockedGlobalProtos, [curProto])) break;
-    _ReflectApply(_SetAdd, blockedGlobalProtos, [curProto]);
-    curProto = _ObjectGetPrototypeOf(curProto) as object | null;
-  }
+  const initialBlockedProtoKeys = new _Map<object, Set<PropertyKey>>();
+  const snapshotBlockedProtos = () => {
+    let curProto = _ObjectGetPrototypeOf(target) as object | null;
+    let depth = 0;
+    while (curProto && curProto !== targetObjectProto && curProto !== _ObjectProto) {
+      if (++depth > 64) break;
+      if (!_ReflectApply(_SetHas, blockedGlobalProtos, [curProto])) {
+        _ReflectApply(_SetAdd, blockedGlobalProtos, [curProto]);
+      }
+      const keySet = new _Set<PropertyKey>();
+      try {
+        const keys = _ReflectOwnKeys(curProto);
+        for (let i = 0; i < keys.length; i++) {
+          _ReflectApply(_SetAdd, keySet, [keys[i]]);
+        }
+      } catch {
+        /* ignore */
+      }
+      _ReflectApply(_MapSet, initialBlockedProtoKeys, [curProto, keySet]);
+      curProto = _ObjectGetPrototypeOf(curProto) as object | null;
+    }
+  };
+  snapshotBlockedProtos();
 
   let enabled = false;
 
@@ -4194,6 +4356,45 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
     return _ReflectApply(origReflectSetPrototypeOf, targetReflect, [obj, proto]);
   });
 
+  // Also block `Reflect.set`, `Object.assign`, and `Object.prototype.__defineGetter__`/`__defineSetter__`
+  // from installing own (including Symbol) properties or getters onto `WindowProperties` / global prototypes.
+  wrapMethod(
+    targetReflect,
+    "set",
+    function set(obj: object, prop: PropertyKey, value: unknown, ...rest: unknown[]) {
+      if (enabled && isBlockedProtoTarget(obj)) return false;
+      if (rest.length > 0) {
+        if (enabled && isBlockedProtoTarget(rest[0])) return false;
+        return _ReflectApply(origReflectSet, targetReflect, [obj, prop, value, rest[0]]);
+      }
+      return _ReflectApply(origReflectSet, targetReflect, [obj, prop, value]);
+    },
+  );
+
+  wrapMethod(targetObject, "assign", function assign(dst: unknown, ...sources: unknown[]) {
+    if (enabled && isBlockedProtoTarget(dst)) {
+      throw new _TypeError(`Mutating global prototypes via Object.assign is disabled in ${label}.`);
+    }
+    return _ReflectApply(origAssign, targetObject, [dst, ...sources]);
+  });
+
+  if (typeof origDefineGetter === "function") {
+    wrapMethod(targetObjectProto, "__defineGetter__", function __defineGetter__(this: unknown, prop: PropertyKey, fn: () => unknown) {
+      if (enabled && isBlockedProtoTarget(this)) {
+        throw new _TypeError(`Defining getters on global prototypes is disabled in ${label}.`);
+      }
+      return _ReflectApply(origDefineGetter, this, [prop, fn]);
+    });
+  }
+  if (typeof origDefineSetter === "function") {
+    wrapMethod(targetObjectProto, "__defineSetter__", function __defineSetter__(this: unknown, prop: PropertyKey, fn: (v: unknown) => void) {
+      if (enabled && isBlockedProtoTarget(this)) {
+        throw new _TypeError(`Defining setters on global prototypes is disabled in ${label}.`);
+      }
+      return _ReflectApply(origDefineSetter, this, [prop, fn]);
+    });
+  }
+
   // Block creating a Proxy (or Proxy.revocable) targeting `globalThis` or any global prototype so
   // untrusted code cannot forward `Object.defineProperty`/`Object.seal`/`Reflect.defineProperty`
   // through a Proxy wrapper to bypass the identity checks above.
@@ -4228,7 +4429,31 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
 
   return {
     enable() {
+      snapshotBlockedProtos();
       enabled = true;
+    },
+    scrubBlockedProtos() {
+      const iter = _ReflectApply(_SetValues, blockedGlobalProtos, []) as IterableIterator<object>;
+      for (;;) {
+        const step = _ReflectApply(_SetIterNext, iter, []) as IteratorResult<object>;
+        if (step.done) break;
+        const proto = step.value;
+        const baseline = _ReflectApply(_MapGet, initialBlockedProtoKeys, [proto]) as Set<PropertyKey> | undefined;
+        try {
+          const keys = _ReflectOwnKeys(proto);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            if (baseline && (_ReflectApply(_SetHas, baseline, [k]) as boolean)) continue;
+            try {
+              _ReflectDeleteProperty(proto, k);
+            } catch {
+              /* ignore non-configurable host properties */
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
     },
   };
 }

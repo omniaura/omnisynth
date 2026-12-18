@@ -92,6 +92,10 @@ const _NodeTextContentSet = _NodeTextContentDesc?.set;
 const _ElementRemoveAttribute = typeof Element !== "undefined" ? Element.prototype.removeAttribute : undefined;
 const _ElementAttributesGet =
   typeof Element !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Element.prototype, "attributes")?.get : undefined;
+const _NamedNodeMapLengthGet =
+  typeof NamedNodeMap !== "undefined" ? _ObjectGetOwnPropertyDescriptor(NamedNodeMap.prototype, "length")?.get : undefined;
+const _NamedNodeMapItem =
+  typeof NamedNodeMap !== "undefined" ? NamedNodeMap.prototype.item : undefined;
 const _AttrNameGet =
   typeof Attr !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Attr.prototype, "name")?.get : undefined;
 const _StyleDisabledSet =
@@ -467,9 +471,12 @@ const restoreHydraSurface = (): void => {
       if (_ElementAttributesGet) {
         try {
           const attrs = _ReflectApply(_ElementAttributesGet, el, []) as NamedNodeMap | null | undefined;
-          if (attrs && typeof attrs.length === "number") {
-            for (let ai = 0; ai < attrs.length; ai++) {
-              const attrNode = attrs[ai];
+          const attrLen = attrs
+            ? (_NamedNodeMapLengthGet ? (_ReflectApply(_NamedNodeMapLengthGet, attrs, []) as number) : attrs.length)
+            : 0;
+          if (attrs && typeof attrLen === "number") {
+            for (let ai = 0; ai < attrLen; ai++) {
+              const attrNode = _NamedNodeMapItem ? (_ReflectApply(_NamedNodeMapItem, attrs, [ai]) as Attr | null) : attrs[ai];
               const rawName = attrNode
                 ? (_AttrNameGet ? (_ReflectApply(_AttrNameGet, attrNode, []) as string) : attrNode.name)
                 : "";
@@ -624,6 +631,7 @@ const initialOwnGlobalKeys = new _Set<PropertyKey>();
 }
 
 function scrubUntrustedGlobals(): void {
+  globalDefineGuard.scrubBlockedProtos();
   const keys = _ReflectOwnKeys(globalThis);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];

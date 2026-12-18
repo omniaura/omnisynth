@@ -22,6 +22,7 @@ import {
   readBoundedIncomingBody,
   type FetchMemoryBudget,
 } from "../shared/net.ts";
+import { sanitizeCliText } from "../shared/sanitize.ts";
 
 export { isInternalHost, isInternalIp };
 export type AssetFetchBudget = FetchMemoryBudget;
@@ -340,6 +341,8 @@ function negativePath(url: string): string {
   return `${file}.missing.json`;
 }
 
+const NEGATIVE_ISO_AT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+
 export function readNegative(url: string): { status: number; at: string } | null {
   try {
     const { dir } = keyFor(url);
@@ -347,7 +350,8 @@ export function readNegative(url: string): { status: number; at: string } | null
     const raw = readRegularNoFollow(negativePath(url), MAX_CACHE_META_BYTES);
     if (!raw) return null;
     const n = JSON.parse(raw.toString("utf8")) as { status?: unknown; at?: unknown };
-    if (!n || typeof n !== "object" || typeof n.status !== "number" || typeof n.at !== "string") return null;
+    if (!n || typeof n !== "object" || typeof n.status !== "number" || !Number.isInteger(n.status) || typeof n.at !== "string") return null;
+    if (!NEGATIVE_ISO_AT_RE.test(n.at)) return null;
     return Date.now() - Date.parse(n.at) < NEGATIVE_TTL_MS ? { status: n.status, at: n.at } : null;
   } catch {
     return null;
@@ -363,7 +367,7 @@ interface HttpFetchResult {
 }
 
 function recordStat(list: string[], msg: string): void {
-  if (list.length < MAX_CACHE_STATS_ENTRIES) list.push(msg);
+  if (list.length < MAX_CACHE_STATS_ENTRIES) list.push(sanitizeCliText(msg, 512));
 }
 
 /**

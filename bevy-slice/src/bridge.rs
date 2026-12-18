@@ -708,7 +708,10 @@ mod tests {
         let err = create_private_dir(&link_dir).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         // Target directory permissions must remain untouched (0755, not chmod'd to 0700).
-        assert_eq!(fs::metadata(&real_target).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            fs::metadata(&real_target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
 
         // read_bridge_discovery_bounded must reject symlinks and oversized files.
         let real_file = real_target.join("real.json");
@@ -719,7 +722,11 @@ mod tests {
         assert!(read_bridge_discovery_bounded(&real_file).is_some());
 
         let big_file = real_target.join("big.json");
-        fs::write(&big_file, vec![b'a'; (MAX_BRIDGE_DISCOVERY_BYTES + 16) as usize]).unwrap();
+        fs::write(
+            &big_file,
+            vec![b'a'; (MAX_BRIDGE_DISCOVERY_BYTES + 16) as usize],
+        )
+        .unwrap();
         assert!(read_bridge_discovery_bounded(&big_file).is_none());
 
         let _ = fs::remove_dir_all(&base);

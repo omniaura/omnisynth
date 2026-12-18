@@ -5132,7 +5132,13 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               }
             }
             const dbRollback = reserveHrtfDatabase(sr, "PannerNode.panningModel");
-            const update = budget.prepareObjectUpdate(this, HRTF_PANNER_NODE_SAMPLES, "PannerNode.panningModel");
+            let update: ReturnType<typeof budget.prepareObjectUpdate>;
+            try {
+              update = budget.prepareObjectUpdate(this, HRTF_PANNER_NODE_SAMPLES, "PannerNode.panningModel");
+            } catch (err) {
+              dbRollback();
+              throw err;
+            }
             try {
               _ReflectApply(origPmSet, this, [nextModel]);
               update.commit();
@@ -5149,9 +5155,20 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             return;
           }
           _ReflectApply(origPmSet, this, [nextModel]);
-          if (nextModel !== "HRTF" && wasHrtf) {
-            budget.releaseObject(this);
-            if (st) st.isHrtf = false;
+          // Per WebIDL §3.2.15, assigning an invalid enum value (anything other than "equalpower" or "HRTF")
+          // is silently ignored by Blink and leaves native HRTFPanner buffers allocated. Only release when
+          // the transition to "equalpower" actually took effect.
+          if (nextModel === "equalpower" && wasHrtf) {
+            let actualModel: unknown = "HRTF";
+            try {
+              actualModel = _ReflectApply(origPmGet, this, []);
+            } catch {
+              actualModel = "HRTF";
+            }
+            if (actualModel !== "HRTF") {
+              budget.releaseObject(this);
+              if (st) st.isHrtf = false;
+            }
           }
         },
       });
@@ -5178,7 +5195,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             isHrtf = pm === "HRTF";
           }
           if (rec.distanceModel !== undefined) clean.distanceModel = _String(rec.distanceModel);
-          for (const numKey of [
+          const pannerNumKeys = [
             "positionX",
             "positionY",
             "positionZ",
@@ -5191,7 +5208,9 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             "coneInnerAngle",
             "coneOuterAngle",
             "coneOuterGain",
-          ] as const) {
+          ] as const;
+          for (let pki = 0; pki < pannerNumKeys.length; pki++) {
+            const numKey = pannerNumKeys[pki];
             if (rec[numKey] !== undefined) clean[numKey] = _Number(rec[numKey]);
           }
           sanitizeAudioNodeOptions(rec, clean);
@@ -5203,7 +5222,13 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           return node;
         }
         const dbRollback = reserveHrtfDatabase(sr, "PannerNode");
-        const nodeRollback = budget.reserve(HRTF_PANNER_NODE_SAMPLES, "PannerNode");
+        let nodeRollback: () => void;
+        try {
+          nodeRollback = budget.reserve(HRTF_PANNER_NODE_SAMPLES, "PannerNode");
+        } catch (err) {
+          dbRollback();
+          throw err;
+        }
         try {
           const node = _ReflectConstruct(target, fwd, nt) as PannerNode;
           budget.commitObject(node, HRTF_PANNER_NODE_SAMPLES, nodeRollback);

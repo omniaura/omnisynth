@@ -262,8 +262,16 @@ class Fail extends Error {
   }
 }
 
+/** Escape DEL and 8-bit C1 controls (`U+007F–U+009F`) so `--json` stdout cannot inject 8-bit CSI/OSC sequences. */
+function safeJsonStringify(value: unknown): string {
+  return JSON.stringify(value, null, 2).replace(
+    /[\u007f-\u009f]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
 function out(json: boolean, value: unknown, text: () => string): void {
-  process.stdout.write(json ? JSON.stringify(value, null, 2) + "\n" : sanitizeCliBlock(text()) + "\n");
+  process.stdout.write(json ? safeJsonStringify(value) + "\n" : sanitizeCliBlock(text()) + "\n");
 }
 
 function needFile(path: string | undefined, what: string): string {
@@ -962,7 +970,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       String(v ?? "")
         .replace(/\r\n?/g, "\n")
         .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
-    if (json) process.stdout.write(JSON.stringify({ ok: false, error: message, ...(error instanceof Fail && error.payload && typeof error.payload === "object" ? { detail: error.payload } : {}) }, null, 2) + "\n");
+    if (json) process.stdout.write(safeJsonStringify({ ok: false, error: message, ...(error instanceof Fail && error.payload && typeof error.payload === "object" ? { detail: error.payload } : {}) }) + "\n");
     process.stderr.write(`omnisynth: ${safeStderr(message)}\n${usage ? "Run `omnisynth --help` or `omnisynth <command> --help`.\n" : ""}`);
     const detail = error instanceof Fail ? (error.payload as { errors?: unknown; logs?: unknown } | undefined) : undefined;
     if (!json && detail) {

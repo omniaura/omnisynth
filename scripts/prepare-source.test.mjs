@@ -186,3 +186,51 @@ test("Pass 60: prepareSource notices, copyVendorTreeSafe, and collectCliNotices 
     );
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("Pass 61: prepareSource stops package resolution at repo root and rejects out-of-tree dependency symlinks", () => {
+  const outer = mkdtempSync(join(tmpdir(), "omnisynth-source-pass61-"));
+  try {
+    // Place an unrelated package in outer/node_modules (above repo root).
+    const ancestorPkg = join(outer, "node_modules", "opt-ancestor-pkg");
+    mkdirSync(ancestorPkg, { recursive: true });
+    writeFileSync(join(ancestorPkg, "package.json"), JSON.stringify({ name: "opt-ancestor-pkg", version: "1.0.0", license: "MIT" }));
+    writeFileSync(join(ancestorPkg, "LICENSE"), "ANCESTOR_SECRET_LEAK\n");
+
+    const repo = join(outer, "repo");
+    const dest = join(outer, "out");
+    mkdirSync(join(repo, "node_modules", "real-dep"), { recursive: true });
+    mkdirSync(join(repo, "third-party"), { recursive: true });
+    writeFileSync(join(repo, "third-party", "midi-gen-MIT.txt"), "MIT\n");
+    writeFileSync(join(repo, "LICENSE"), "AGPL\n");
+    writeFileSync(join(repo, "package.json"), JSON.stringify({
+      name: "fixture",
+      dependencies: { "real-dep": "1.0.0" },
+      optionalDependencies: { "opt-ancestor-pkg": "1.0.0" },
+    }));
+    writeFileSync(join(repo, "node_modules", "real-dep", "package.json"), JSON.stringify({
+      name: "real-dep",
+      version: "1.0.0",
+      license: "MIT",
+    }));
+
+    prepareSource(dest, repo);
+    const notices = readFileSync(join(dest, "THIRD_PARTY_NOTICES.txt"), "utf8");
+    assert.equal(notices.includes("ANCESTOR_SECRET_LEAK"), false, "prepareSource must not resolve packages above repo root");
+    assert.equal(existsSync(join(dest, "source/dependencies/opt-ancestor-pkg@1.0.0")), false);
+
+    // Symlinked dependency in <repo>/node_modules pointing outside <repo>/node_modules must throw.
+    const externalPkg = join(outer, "external-linked-pkg");
+    mkdirSync(externalPkg, { recursive: true });
+    writeFileSync(join(externalPkg, "package.json"), JSON.stringify({ name: "ext-link", version: "1.0.0", license: "MIT" }));
+    symlinkSync(externalPkg, join(repo, "node_modules", "ext-link"));
+    writeFileSync(join(repo, "package.json"), JSON.stringify({
+      name: "fixture",
+      dependencies: { "ext-link": "1.0.0" },
+    }));
+    assert.throws(
+      () => prepareSource(join(outer, "out-link"), repo),
+      /Refusing out-of-tree dependency target/,
+      "prepareSource must reject out-of-tree symlinked dependencies",
+    );
+  } finally { rmSync(outer, { recursive: true, force: true }); }
+});

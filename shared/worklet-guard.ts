@@ -84,7 +84,11 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
   const _Error = Error;
   const _String = String;
   const _ObjectCreate = Object.create;
+  const _ObjectDefineProperty = Object.defineProperty;
   const _ReflectApply = Reflect.apply;
+  const setArrElem = <T>(arr: T[], idx: number, value: T): void => {
+    _ObjectDefineProperty(arr, idx, { value, writable: true, enumerable: true, configurable: true });
+  };
   const _parseInt = Number.parseInt;
   const _isNaN = Number.isNaN;
   const _fromCharCode = String.fromCharCode;
@@ -268,7 +272,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       start: number;
       end: number;
     };
-    const tokens: Tok[] = [];
+    const tokens: Record<number, Tok> = _ObjectCreate(null);
     let tokCount = 0;
 
     // Brace stack entries: "block" | "expr" | "expr-block" | "template"
@@ -581,7 +585,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (c === 47 && allowRegex) {
         const start = i;
         if (regexViaVarDecl && recordAmbiguousDiv !== null) {
-          recordAmbiguousDiv[recordAmbiguousDiv.length] = start;
+          setArrElem(recordAmbiguousDiv, recordAmbiguousDiv.length, start);
         }
         i++;
         let inClass = false;
@@ -621,7 +625,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         continue;
       }
       if (c === 47 && sawLineTerm && recordAmbiguous !== null && canCloseRegexOnSameLine(i)) {
-        recordAmbiguous[recordAmbiguous.length] = i;
+        setArrElem(recordAmbiguous, recordAmbiguous.length, i);
       }
 
       // String literal
@@ -1382,14 +1386,14 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       s.start = tok.start;
       s.end = tok.end;
       s.hasAttributes = hasAttributes;
-      specifiers[specCount++] = s;
+      setArrElem(specifiers, specCount++, s);
     };
 
     const pushMeta = (start: number, end: number) => {
       const m = _ObjectCreate(null) as WorkletSourceSpan;
       m.start = start;
       m.end = end;
-      importMetas[metaCount++] = m;
+      setArrElem(importMetas, metaCount++, m);
     };
 
     const skipBalancedBraces = (idx: number): number => {
@@ -1556,8 +1560,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           }
         }
         if (dup) continue;
-        for (let m = sorted.length; m > pos; m--) sorted[m] = sorted[m - 1];
-        sorted[pos] = val;
+        for (let m = sorted.length; m > pos; m--) setArrElem(sorted, m, sorted[m - 1]);
+        setArrElem(sorted, pos, val);
       }
       return sorted;
     };
@@ -1578,7 +1582,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       }
       if (seenOffsetKeys[key]) return;
       seenOffsetKeys[key] = true;
-      queue[queue.length] = { regex: sortedRegex, div: sortedDiv };
+      setArrElem(queue, queue.length, { regex: sortedRegex, div: sortedDiv });
     };
 
     if (ambiguous.length > 1) enqueue(ambiguous, []);
@@ -1606,30 +1610,30 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       const altImportExport: Record<number, true> = _ObjectCreate(null);
       const appendOne = (base: number[], extra: number): number[] => {
         const out: number[] = [];
-        for (let k = 0; k < base.length; k++) out[out.length] = base[k];
-        out[out.length] = extra;
+        for (let k = 0; k < base.length; k++) setArrElem(out, out.length, base[k]);
+        setArrElem(out, out.length, extra);
         return out;
       };
       const enqueueDiscovered = (): void => {
         if (discovered.length === 0 && discoveredDiv.length === 0) return;
         const nextRegex: number[] = [];
-        for (let k = 0; k < item.regex.length; k++) nextRegex[nextRegex.length] = item.regex[k];
+        for (let k = 0; k < item.regex.length; k++) setArrElem(nextRegex, nextRegex.length, item.regex[k]);
         const nextDiv: number[] = [];
-        for (let k = 0; k < item.div.length; k++) nextDiv[nextDiv.length] = item.div[k];
+        for (let k = 0; k < item.div.length; k++) setArrElem(nextDiv, nextDiv.length, item.div[k]);
         const addedRegex: number[] = [];
         const addedDiv: number[] = [];
         for (let k = 0; k < discovered.length; k++) {
           const off = discovered[k];
           if (!(regexOffsets && regexOffsets[off]) && !(divOffsets && divOffsets[off])) {
-            nextRegex[nextRegex.length] = off;
-            addedRegex[addedRegex.length] = off;
+            setArrElem(nextRegex, nextRegex.length, off);
+            setArrElem(addedRegex, addedRegex.length, off);
           }
         }
         for (let k = 0; k < discoveredDiv.length; k++) {
           const off = discoveredDiv[k];
           if (!(divOffsets && divOffsets[off]) && !(regexOffsets && regexOffsets[off])) {
-            nextDiv[nextDiv.length] = off;
-            addedDiv[addedDiv.length] = off;
+            setArrElem(nextDiv, nextDiv.length, off);
+            setArrElem(addedDiv, addedDiv.length, off);
           }
         }
         if (addedRegex.length > 0 || addedDiv.length > 0) {
@@ -2181,7 +2185,8 @@ export function installWorkletAddModuleGuard(
               const baseIdent = "__omnisynthImportMeta";
               const baseLen = baseIdent.length;
               let baseUsed = false;
-              const rawSuffixes: string[] = [];
+              const rawSuffixes: Record<number, string> = _ObjectCreate(null);
+              let rawSuffixCount = 0;
               let scanPos = 0;
               while (scanPos < src.length) {
                 const found = _ReflectApply(_StringIndexOf, src, [baseIdent, scanPos]) as number;
@@ -2196,14 +2201,14 @@ export function installWorkletAddModuleGuard(
                     else break;
                   }
                   if (endIdx > afterBase + 1) {
-                    rawSuffixes[rawSuffixes.length] = _ReflectApply(_StringSlice, src, [afterBase + 1, endIdx]) as string;
+                    rawSuffixes[rawSuffixCount++] = _ReflectApply(_StringSlice, src, [afterBase + 1, endIdx]) as string;
                   }
                 }
                 scanPos = afterBase;
               }
               let candidate = baseIdent;
               if (baseUsed) {
-                const k = rawSuffixes.length;
+                const k = rawSuffixCount;
                 let digits = 1;
                 let startNum = 1;
                 while (9 * startNum <= k) {

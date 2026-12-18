@@ -196,7 +196,7 @@ installUntrustedFrameSandbox({
   ],
 });
 let allowHostWebglContext = true;
-installGraphicsAllocationGuards({
+const graphicsGuards = installGraphicsAllocationGuards({
   maxDim: MAX_HYDRA_DIM,
   allowWebglContext: () => allowHostWebglContext,
   disableElementAnimate: true,
@@ -577,24 +577,25 @@ lockWebAudioPrototypes();
 // these guards non-configurably.
 const globalDefineGuard = installGlobalDefineGuard({ label: "Hydra sketches" });
 lockSandboxBuiltins();
-// Seal the persistent `#hydra` canvas and baseline `<style>` element so untrusted sketches
-// cannot attach cross-epoch expandos or shadow inherited DOM/canvas methods on them.
-for (const persistentEl of [canvas, hostStyleNode] as Array<object | null | undefined>) {
-  if (!persistentEl) continue;
-  const elKeys = _ReflectOwnKeys(persistentEl);
+// Seal the persistent `#hydra` canvas, baseline `<style>` element, and their sub-singletons
+// (`style`, `classList`, `dataset`, `attributes`) so untrusted sketches cannot attach cross-epoch
+// expandos or shadow inherited DOM/canvas methods on them.
+const sealHydraSingleton = (obj: unknown): void => {
+  if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
+  const elKeys = _ReflectOwnKeys(obj);
   for (let i = 0; i < elKeys.length; i++) {
-    const desc = _ObjectGetOwnPropertyDescriptor(persistentEl, elKeys[i]);
+    const desc = _ObjectGetOwnPropertyDescriptor(obj, elKeys[i]);
     if (!desc || desc.configurable === false) continue;
     try {
       if ("value" in desc) {
-        _ObjectDefineProperty(persistentEl, elKeys[i], {
+        _ObjectDefineProperty(obj, elKeys[i], {
           value: desc.value,
           writable: false,
           configurable: false,
           enumerable: desc.enumerable ?? false,
         });
       } else {
-        _ObjectDefineProperty(persistentEl, elKeys[i], {
+        _ObjectDefineProperty(obj, elKeys[i], {
           get: desc.get,
           set: desc.set,
           configurable: false,
@@ -606,10 +607,18 @@ for (const persistentEl of [canvas, hostStyleNode] as Array<object | null | unde
     }
   }
   try {
-    if (_ObjectIsExtensible(persistentEl)) _ObjectPreventExtensions(persistentEl);
+    if (_ObjectIsExtensible(obj)) _ObjectPreventExtensions(obj);
   } catch {
     /* ignore */
   }
+};
+for (const persistentEl of [canvas, hostStyleNode] as Array<Record<string, unknown> | null | undefined>) {
+  if (!persistentEl) continue;
+  try { sealHydraSingleton(persistentEl.style); } catch { /* ignore */ }
+  try { sealHydraSingleton(persistentEl.classList); } catch { /* ignore */ }
+  try { sealHydraSingleton(persistentEl.dataset); } catch { /* ignore */ }
+  try { sealHydraSingleton(persistentEl.attributes); } catch { /* ignore */ }
+  sealHydraSingleton(persistentEl);
 }
 globalDefineGuard.enable();
 // Sketches run inside `with (scope)`: Hydra sources/outputs are bound to the
@@ -690,12 +699,13 @@ function clearSketchTimers(): void {
 }
 
 function evaluate(code: string): void {
-  // Clear prior sketch timers, listeners, DOM/style/resolution mutations, added globals, and outputs first
+  // Clear prior sketch timers, listeners, Blob URLs, DOM/style/resolution mutations, added globals, and outputs first
   // so a stale chain never keeps rendering under (or instead of) the new sketch.
   clearSketchTimers();
   resetSketch();
   restoreHydraSurface();
   scrubUntrustedGlobals();
+  graphicsGuards.revokeTrackedBlobUrls();
   if (!(_ReflectApply(_StringTrim, code, []) as string)) return;
   new _Function("__omnisynthHydraScope", `with (__omnisynthHydraScope) {\n${code}\n}`)(scope);
 }

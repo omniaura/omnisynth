@@ -50,6 +50,25 @@ const _URLProtocolGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "
 const _PromiseResolve = Promise.resolve.bind(Promise);
 const _PromiseThen = Promise.prototype.then;
 const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : null;
+const _AbortController = typeof AbortController === "function" ? AbortController : null;
+const _AbortControllerAbort = _AbortController
+  ? _ObjectGetOwnPropertyDescriptor(_AbortController.prototype, "abort")?.value
+  : undefined;
+const _AbortControllerSignalGet = _AbortController
+  ? _ObjectGetOwnPropertyDescriptor(_AbortController.prototype, "signal")?.get
+  : undefined;
+const _AbortSignalAbortedGet =
+  typeof AbortSignal !== "undefined" ? _ObjectGetOwnPropertyDescriptor(AbortSignal.prototype, "aborted")?.get : undefined;
+const _EventTargetAddListener =
+  typeof EventTarget !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(EventTarget.prototype, "addEventListener")?.value
+    : undefined;
+const _EventTargetRemoveListener =
+  typeof EventTarget !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(EventTarget.prototype, "removeEventListener")?.value
+    : undefined;
+const _setTimeout = typeof setTimeout === "function" ? setTimeout.bind(globalThis) : null;
+const _clearTimeout = typeof clearTimeout === "function" ? clearTimeout.bind(globalThis) : null;
 const _TextDecoder = typeof TextDecoder === "function" ? TextDecoder : null;
 const _TextDecoderDecode = _TextDecoder ? _ObjectGetOwnPropertyDescriptor(_TextDecoder.prototype, "decode")?.value : undefined;
 const _JSONParse = JSON.parse;
@@ -91,6 +110,7 @@ const _SetHas = Set.prototype.has;
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
 const _WeakMapSet = WeakMap.prototype.set;
+const _WeakMapDelete = WeakMap.prototype.delete;
 const _WeakSet = WeakSet;
 const _WeakSetHas = WeakSet.prototype.has;
 const _WeakSetAdd = WeakSet.prototype.add;
@@ -3046,10 +3066,18 @@ export function captureStrudelSoundMapBaseline(
  * `samples()` / `aliasBank()` registrations cannot leak across evaluations or exhaust
  * the global `MAX_STRUDEL_SOUNDMAP_ENTRIES` quota.
  */
+export function resetStrudelSoundMapLoadQueue(
+  soundMapObj: SuperdoughSoundMapLike | null | undefined,
+): void {
+  if (!soundMapObj || typeof soundMapObj !== "object") return;
+  _ReflectApply(_WeakMapDelete, soundMapLoadQueues, [soundMapObj]);
+}
+
 export function resetStrudelSoundMapToBaseline(
   soundMapObj: SuperdoughSoundMapLike | null | undefined,
 ): void {
   if (!soundMapObj || typeof soundMapObj.get !== "function") return;
+  resetStrudelSoundMapLoadQueue(soundMapObj);
   const state = _ReflectApply(_WeakMapGet, hardenedSoundMaps, [soundMapObj]) as HardenedSoundMapState | undefined;
   if (!state || !state.baselineEntries) return;
   const copy = _ObjectCreate(null) as Record<string, unknown>;
@@ -3067,8 +3095,12 @@ export interface StrudelLoaderWrapperOptions {
   hapOptions?: SanitizeStrudelHapOptions;
   /** Optional call-rate guard executed before forwarding the call (throw to reject; may return a per-call validity predicate checked before committing async loads). */
   beforeCall?: () => (() => boolean) | void;
-  /** Optional promise tracker (e.g. CLI render page `pendingLoads`). */
-  trackPromise?: <T>(promise: Promise<T>) => Promise<T>;
+  /** Optional epoch-scoped AbortSignal accessor for cancelling in-flight remote JSON loads on stop/reset. */
+  getSignal?: () => AbortSignal | undefined;
+  /** Optional timeout (ms) for remote JSON loads (defaults to 15000 ms). */
+  remoteFetchTimeoutMs?: number;
+  /** Optional promise tracker (e.g. CLI render page `pendingLoads` or desktop epoch-gating wrapper). */
+  trackPromise?: <T>(promise: Promise<T>, isStillValid?: () => boolean) => Promise<T>;
   /** Fetch and validate remote `aliasBank(url)` JSON with byte & expansion caps before invoking Superdough. */
   fetchRemoteAliasJson?: boolean;
   /** Fetch and validate remote `samples(url)` JSON with byte & entry caps before invoking Superdough. */
@@ -3076,6 +3108,7 @@ export interface StrudelLoaderWrapperOptions {
 }
 
 const MAX_REMOTE_SAMPLE_MAP_BYTES = 2 * 1024 * 1024;
+const DEFAULT_REMOTE_JSON_TIMEOUT_MS = 15_000;
 
 const MAX_SAMPLE_URL_LENGTH = 2048;
 const MAX_ALIAS_NAME_LENGTH = 64;
@@ -3143,64 +3176,123 @@ function finalizeSoundMapAfterLoad(
   hardenSuperdoughSoundMap(sm, hapOptions);
 }
 
-async function fetchBoundedRemoteJson(url: string, maxBytes: number): Promise<unknown> {
+async function fetchBoundedRemoteJson(
+  url: string,
+  maxBytes: number,
+  fetchOpts?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<unknown> {
   if (!_fetch || !_TextDecoder || !_TextDecoderDecode) {
     throw new _Error("Remote aliasBank() loading is unavailable.");
   }
-  const res = await _fetch(url);
-  const ok = _ResponseOkGet ? _Boolean(_ReflectApply(_ResponseOkGet, res, [])) : res.ok;
-  const status = _ResponseStatusGet ? _Number(_ReflectApply(_ResponseStatusGet, res, [])) : res.status;
-  if (!ok) throw new _Error(`aliasBank() fetch failed (HTTP ${status}).`);
-  const hdrs = _ResponseHeadersGet ? (_ReflectApply(_ResponseHeadersGet, res, []) as Headers) : res.headers;
-  const clRaw = hdrs && _HeadersGet ? _ReflectApply(_HeadersGet, hdrs, ["content-length"]) : null;
-  const declaredLen = clRaw != null ? _Number(clRaw) : NaN;
-  if (_isFinite(declaredLen) && declaredLen > maxBytes) {
-    throw new _RangeError(`aliasBank() response exceeds maximum ${maxBytes} bytes.`);
-  }
-  const decoder = new _TextDecoder("utf-8");
-  let text = "";
-  let totalBytes = 0;
-  const body = _ResponseBodyGet ? (_ReflectApply(_ResponseBodyGet, res, []) as ReadableStream<Uint8Array> | null) : res.body;
-  if (body && _ReadableStreamGetReader && _ReaderRead) {
-    const reader = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
-    const streamOpts = _ObjectCreate(null) as TextDecodeOptions;
-    streamOpts.stream = true;
+  const callerSignal = fetchOpts?.signal;
+  const timeoutMs =
+    fetchOpts?.timeoutMs !== undefined && _isFinite(fetchOpts.timeoutMs) && fetchOpts.timeoutMs > 0
+      ? fetchOpts.timeoutMs
+      : DEFAULT_REMOTE_JSON_TIMEOUT_MS;
+  const ctrl = _AbortController ? new _AbortController() : null;
+  const ctrlSignal =
+    ctrl && _AbortControllerSignalGet
+      ? (_ReflectApply(_AbortControllerSignalGet, ctrl, []) as AbortSignal)
+      : ctrl?.signal;
+  const abortCtrl = () => {
+    if (!ctrl) return;
     try {
-      for (;;) {
-        const step = (await _ReflectApply(_ReaderRead, reader, [])) as { done: boolean; value?: Uint8Array };
-        if (step.done) break;
-        const val = step.value;
-        const len = val && _u8ByteLengthGet ? _Number(_ReflectApply(_u8ByteLengthGet, val, [])) : (val?.byteLength ?? 0);
-        totalBytes += len;
-        if (totalBytes > maxBytes) {
-          try {
-            if (_ReaderCancel) await _ReflectApply(_ReaderCancel, reader, []);
-          } catch {
-            /* ignore */
-          }
-          throw new _RangeError(`aliasBank() response exceeds maximum ${maxBytes} bytes.`);
-        }
-        if (val) text += _String(_ReflectApply(_TextDecoderDecode, decoder, [val, streamOpts]));
-      }
-      text += _String(_ReflectApply(_TextDecoderDecode, decoder, []));
-    } finally {
+      if (_AbortControllerAbort) _ReflectApply(_AbortControllerAbort, ctrl, []);
+      else ctrl.abort();
+    } catch {
+      /* ignore */
+    }
+  };
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const onCallerAbort = () => abortCtrl();
+  if (ctrl && callerSignal) {
+    const alreadyAborted = _AbortSignalAbortedGet
+      ? _Boolean(_ReflectApply(_AbortSignalAbortedGet, callerSignal, []))
+      : Boolean(callerSignal.aborted);
+    if (alreadyAborted) {
+      abortCtrl();
+    } else if (_EventTargetAddListener) {
       try {
-        if (_ReaderReleaseLock) _ReflectApply(_ReaderReleaseLock, reader, []);
+        _ReflectApply(_EventTargetAddListener, callerSignal, ["abort", onCallerAbort, { once: true }]);
       } catch {
         /* ignore */
       }
     }
-  } else if (_ResponseArrayBuffer) {
-    const ab = (await _ReflectApply(_ResponseArrayBuffer, res, [])) as ArrayBuffer;
-    const len = _abByteLengthGet ? _Number(_ReflectApply(_abByteLengthGet, ab, [])) : ab.byteLength;
-    if (len > maxBytes) {
+  }
+  if (ctrl && _setTimeout) {
+    timer = _setTimeout(abortCtrl, timeoutMs);
+  }
+  const cleanupFetchControls = () => {
+    if (timer !== null && _clearTimeout) {
+      _clearTimeout(timer);
+      timer = null;
+    }
+    if (callerSignal && _EventTargetRemoveListener) {
+      try {
+        _ReflectApply(_EventTargetRemoveListener, callerSignal, ["abort", onCallerAbort]);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  try {
+    const res = ctrlSignal ? await _fetch(url, { signal: ctrlSignal }) : await _fetch(url);
+    const ok = _ResponseOkGet ? _Boolean(_ReflectApply(_ResponseOkGet, res, [])) : res.ok;
+    const status = _ResponseStatusGet ? _Number(_ReflectApply(_ResponseStatusGet, res, [])) : res.status;
+    if (!ok) throw new _Error(`aliasBank() fetch failed (HTTP ${status}).`);
+    const hdrs = _ResponseHeadersGet ? (_ReflectApply(_ResponseHeadersGet, res, []) as Headers) : res.headers;
+    const clRaw = hdrs && _HeadersGet ? _ReflectApply(_HeadersGet, hdrs, ["content-length"]) : null;
+    const declaredLen = clRaw != null ? _Number(clRaw) : NaN;
+    if (_isFinite(declaredLen) && declaredLen > maxBytes) {
       throw new _RangeError(`aliasBank() response exceeds maximum ${maxBytes} bytes.`);
     }
-    text = _String(_ReflectApply(_TextDecoderDecode, decoder, [ab]));
-  } else {
-    throw new _Error("aliasBank() response body cannot be read safely.");
+    const decoder = new _TextDecoder("utf-8");
+    let text = "";
+    let totalBytes = 0;
+    const body = _ResponseBodyGet ? (_ReflectApply(_ResponseBodyGet, res, []) as ReadableStream<Uint8Array> | null) : res.body;
+    if (body && _ReadableStreamGetReader && _ReaderRead) {
+      const reader = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
+      const streamOpts = _ObjectCreate(null) as TextDecodeOptions;
+      streamOpts.stream = true;
+      try {
+        for (;;) {
+          const step = (await _ReflectApply(_ReaderRead, reader, [])) as { done: boolean; value?: Uint8Array };
+          if (step.done) break;
+          const val = step.value;
+          const len = val && _u8ByteLengthGet ? _Number(_ReflectApply(_u8ByteLengthGet, val, [])) : (val?.byteLength ?? 0);
+          totalBytes += len;
+          if (totalBytes > maxBytes) {
+            try {
+              if (_ReaderCancel) await _ReflectApply(_ReaderCancel, reader, []);
+            } catch {
+              /* ignore */
+            }
+            throw new _RangeError(`aliasBank() response exceeds maximum ${maxBytes} bytes.`);
+          }
+          if (val) text += _String(_ReflectApply(_TextDecoderDecode, decoder, [val, streamOpts]));
+        }
+        text += _String(_ReflectApply(_TextDecoderDecode, decoder, []));
+      } finally {
+        try {
+          if (_ReaderReleaseLock) _ReflectApply(_ReaderReleaseLock, reader, []);
+        } catch {
+          /* ignore */
+        }
+      }
+    } else if (_ResponseArrayBuffer) {
+      const ab = (await _ReflectApply(_ResponseArrayBuffer, res, [])) as ArrayBuffer;
+      const len = _abByteLengthGet ? _Number(_ReflectApply(_abByteLengthGet, ab, [])) : ab.byteLength;
+      if (len > maxBytes) {
+        throw new _RangeError(`aliasBank() response exceeds maximum ${maxBytes} bytes.`);
+      }
+      text = _String(_ReflectApply(_TextDecoderDecode, decoder, [ab]));
+    } else {
+      throw new _Error("aliasBank() response body cannot be read safely.");
+    }
+    return _JSONParse(text);
+  } finally {
+    cleanupFetchControls();
   }
-  return _JSONParse(text);
 }
 
 function resolveRemoteSampleMapUrl(raw: string): { fetchUrl: string; defaultBase: string } {
@@ -3488,6 +3580,7 @@ export function wrapStrudelSamples(
 ): (...args: unknown[]) => Promise<unknown> {
   return function samples(sampleMap: unknown, baseUrl?: unknown, options?: unknown): Promise<unknown> {
     const isStillValid = opts.beforeCall?.();
+    const callSignal = opts.getSignal?.();
     const existingKeys = snapshotSoundMapKeys(opts.getSoundMap);
     const existingCount = existingKeys.length;
     if (existingCount >= MAX_STRUDEL_SOUNDMAP_ENTRIES) {
@@ -3564,40 +3657,47 @@ export function wrapStrudelSamples(
       let invokePromise: Promise<unknown>;
       if (remoteResolved) {
         const resolved = remoteResolved;
-        invokePromise = _ReflectApply(_PromiseThen, fetchBoundedRemoteJson(resolved.fetchUrl, MAX_REMOTE_SAMPLE_MAP_BYTES), [
-          (parsed: unknown) => {
-            if (typeof isStillValid === "function" && !isStillValid()) {
-              return undefined;
-            }
-            if (!parsed || typeof parsed !== "object" || _ArrayIsArray(parsed)) {
-              throw new _TypeError("samples() remote JSON must be a plain object.");
-            }
-            const currentKeys = snapshotSoundMapKeys(opts.getSoundMap);
-            const currentKeySet = new _Set<string>(currentKeys);
-            const parsedRec = parsed as Record<string, unknown>;
-            const remoteExplicitBase =
-              cleanBase ||
-              (typeof parsedRec._base === "string" && parsedRec._base ? parsedRec._base : resolved.defaultBase);
-            const { cleanMap } = sanitizeSampleMapObject(
-              parsedRec,
-              MAX_STRUDEL_SOUNDMAP_ENTRIES,
-              0,
-              remoteExplicitBase,
-            );
-            let additions = 0;
-            const mapKeys = _ObjectKeys(cleanMap);
-            for (let i = 0; i < mapKeys.length; i++) {
-              const mk = mapKeys[i];
-              if (mk !== "_base" && !_ReflectApply(_SetHas, currentKeySet, [mk])) additions++;
-            }
-            if (currentKeys.length + additions > MAX_STRUDEL_SOUNDMAP_ENTRIES) {
-              throw new _RangeError(`soundMap exceeds maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`);
-            }
-            const effectiveBase =
-              cleanBase || (typeof cleanMap._base === "string" && cleanMap._base ? cleanMap._base : resolved.defaultBase);
-            return _PromiseResolve(_ReflectApply(rawSamples, undefined, buildFwd(cleanMap, effectiveBase)));
-          },
-        ]) as Promise<unknown>;
+        invokePromise = _ReflectApply(
+          _PromiseThen,
+          fetchBoundedRemoteJson(resolved.fetchUrl, MAX_REMOTE_SAMPLE_MAP_BYTES, {
+            signal: callSignal,
+            timeoutMs: opts.remoteFetchTimeoutMs,
+          }),
+          [
+            (parsed: unknown) => {
+              if (typeof isStillValid === "function" && !isStillValid()) {
+                return undefined;
+              }
+              if (!parsed || typeof parsed !== "object" || _ArrayIsArray(parsed)) {
+                throw new _TypeError("samples() remote JSON must be a plain object.");
+              }
+              const currentKeys = snapshotSoundMapKeys(opts.getSoundMap);
+              const currentKeySet = new _Set<string>(currentKeys);
+              const parsedRec = parsed as Record<string, unknown>;
+              const remoteExplicitBase =
+                cleanBase ||
+                (typeof parsedRec._base === "string" && parsedRec._base ? parsedRec._base : resolved.defaultBase);
+              const { cleanMap } = sanitizeSampleMapObject(
+                parsedRec,
+                MAX_STRUDEL_SOUNDMAP_ENTRIES,
+                0,
+                remoteExplicitBase,
+              );
+              let additions = 0;
+              const mapKeys = _ObjectKeys(cleanMap);
+              for (let i = 0; i < mapKeys.length; i++) {
+                const mk = mapKeys[i];
+                if (mk !== "_base" && !_ReflectApply(_SetHas, currentKeySet, [mk])) additions++;
+              }
+              if (currentKeys.length + additions > MAX_STRUDEL_SOUNDMAP_ENTRIES) {
+                throw new _RangeError(`soundMap exceeds maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`);
+              }
+              const effectiveBase =
+                cleanBase || (typeof cleanMap._base === "string" && cleanMap._base ? cleanMap._base : resolved.defaultBase);
+              return _PromiseResolve(_ReflectApply(rawSamples, undefined, buildFwd(cleanMap, effectiveBase)));
+            },
+          ],
+        ) as Promise<unknown>;
       } else {
         invokePromise = _ReflectApply(_PromiseThen, _PromiseResolve(), [
           () => _ReflectApply(rawSamples, undefined, buildFwd(fwdArg0, cleanBase)),
@@ -3605,10 +3705,16 @@ export function wrapStrudelSamples(
       }
       return _ReflectApply(_PromiseThen, invokePromise, [
         (res: unknown) => {
+          if (typeof isStillValid === "function" && !isStillValid()) {
+            return undefined;
+          }
           finalizeSoundMapAfterLoad(opts.getSoundMap, prevKeys, opts.hapOptions);
           return res;
         },
         (err: unknown) => {
+          if (typeof isStillValid === "function" && !isStillValid()) {
+            return undefined;
+          }
           try {
             if (err instanceof _RangeError) {
               rollbackSoundMapKeys(opts.getSoundMap, prevKeys, opts.hapOptions);
@@ -3622,7 +3728,7 @@ export function wrapStrudelSamples(
         },
       ]) as Promise<unknown>;
     });
-    return opts.trackPromise ? opts.trackPromise(pending) : pending;
+    return opts.trackPromise ? opts.trackPromise(pending, typeof isStillValid === "function" ? isStillValid : undefined) : pending;
   };
 }
 
@@ -3707,6 +3813,7 @@ export function wrapStrudelAliasBank(
 ): (...args: unknown[]) => Promise<unknown> {
   return function aliasBank(...args: unknown[]): Promise<unknown> {
     const isStillValid = opts.beforeCall?.();
+    const callSignal = opts.getSignal?.();
     if (args.length !== 1 && args.length !== 2) {
       throw new _Error(`aliasBank expects 1 or 2 arguments, received ${args.length}`);
     }
@@ -3766,19 +3873,26 @@ export function wrapStrudelAliasBank(
       let callPromise: Promise<unknown>;
       if (isRemoteUrl) {
         if (opts.fetchRemoteAliasJson) {
-          callPromise = _ReflectApply(_PromiseThen, fetchBoundedRemoteJson(remoteUrl, MAX_REMOTE_ALIAS_JSON_BYTES), [
-            (parsed: unknown) => {
-              if (typeof isStillValid === "function" && !isStillValid()) {
-                return undefined;
-              }
-              if (!parsed || typeof parsed !== "object" || _ArrayIsArray(parsed)) {
-                throw new _TypeError("aliasBank() remote JSON must be a plain object.");
-              }
-              const currentKeys = snapshotSoundMapKeys(opts.getSoundMap);
-              const cleanMap = sanitizeAliasBankMap(parsed as Record<string, unknown>, currentKeys);
-              return _PromiseResolve(_ReflectApply(rawAliasBank, undefined, [cleanMap]));
-            },
-          ]) as Promise<unknown>;
+          callPromise = _ReflectApply(
+            _PromiseThen,
+            fetchBoundedRemoteJson(remoteUrl, MAX_REMOTE_ALIAS_JSON_BYTES, {
+              signal: callSignal,
+              timeoutMs: opts.remoteFetchTimeoutMs,
+            }),
+            [
+              (parsed: unknown) => {
+                if (typeof isStillValid === "function" && !isStillValid()) {
+                  return undefined;
+                }
+                if (!parsed || typeof parsed !== "object" || _ArrayIsArray(parsed)) {
+                  throw new _TypeError("aliasBank() remote JSON must be a plain object.");
+                }
+                const currentKeys = snapshotSoundMapKeys(opts.getSoundMap);
+                const cleanMap = sanitizeAliasBankMap(parsed as Record<string, unknown>, currentKeys);
+                return _PromiseResolve(_ReflectApply(rawAliasBank, undefined, [cleanMap]));
+              },
+            ],
+          ) as Promise<unknown>;
         } else {
           callPromise = _ReflectApply(_PromiseThen, _PromiseResolve(), [
             () => _ReflectApply(rawAliasBank, undefined, [remoteUrl]),
@@ -3793,10 +3907,16 @@ export function wrapStrudelAliasBank(
       }
       return _ReflectApply(_PromiseThen, callPromise, [
         (res: unknown) => {
+          if (typeof isStillValid === "function" && !isStillValid()) {
+            return undefined;
+          }
           finalizeSoundMapAfterLoad(opts.getSoundMap, prevKeys, opts.hapOptions);
           return res;
         },
         (err: unknown) => {
+          if (typeof isStillValid === "function" && !isStillValid()) {
+            return undefined;
+          }
           try {
             if (err instanceof _RangeError) {
               rollbackSoundMapKeys(opts.getSoundMap, prevKeys, opts.hapOptions);
@@ -3810,7 +3930,7 @@ export function wrapStrudelAliasBank(
         },
       ]) as Promise<unknown>;
     });
-    return opts.trackPromise ? opts.trackPromise(pending) : pending;
+    return opts.trackPromise ? opts.trackPromise(pending, typeof isStillValid === "function" ? isStillValid : undefined) : pending;
   };
 }
 
@@ -3986,6 +4106,13 @@ const SANDBOX_LOCKED_BUILTINS: readonly string[] = [
   "ImageData",
   "ImageBitmap",
   "CSSStyleSheet",
+  "CSSStyleDeclaration",
+  "StyleSheetList",
+  "DOMImplementation",
+  "DOMStringMap",
+  "AnimationTimeline",
+  "DocumentTimeline",
+  "Crypto",
   "NamedNodeMap",
   "Attr",
   "NodeList",
@@ -4475,11 +4602,6 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       lockBuiltinDescriptor(fontsObj, ownFontsKeys[i]);
     }
     try {
-      if (_ObjectIsExtensible(fontsObj)) _ObjectPreventExtensions(fontsObj);
-    } catch {
-      /* ignore exotic host object */
-    }
-    try {
       if (_ObjectIsExtensible(fontsObj)) {
         const thenDesc = _ObjectGetOwnPropertyDescriptor(fontsObj, "then");
         if (!thenDesc || thenDesc.configurable !== false) {
@@ -4494,13 +4616,19 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     } catch {
       /* ignore */
     }
+    try {
+      if (_ObjectIsExtensible(fontsObj)) _ObjectPreventExtensions(fontsObj);
+    } catch {
+      /* ignore exotic host object */
+    }
   }
 
   // Seal persistent host singletons (`document`, `document.documentElement`, `document.head`,
-  // `document.body`, `navigator`, `navigator.connection`, `screen`, `screen.orientation`,
-  // `history`, `visualViewport`, `CSS`, `CSS.highlights`) so untrusted Epoch 1 code cannot
-  // define non-configurable own properties (e.g. `document.dispatchEvent` or `document.createElement`)
-  // or cross-epoch expandos that permanently hijack later epochs or host code.
+  // `document.body`, `document.implementation`, `document.timeline`, `document.styleSheets`,
+  // `crypto`, `Intl` + its constructors/prototypes, `navigator`, `navigator.connection`,
+  // `screen`, `screen.orientation`, `history`, `visualViewport`, `CSS`, `CSS.highlights`,
+  // `performance.timing`, `performance.navigation`) so untrusted Epoch 1 code cannot define
+  // non-configurable own properties or cross-epoch expandos that persist across epochs.
   const sealHostSingleton = (obj: unknown): void => {
     if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
     if (obj === target || obj === objectProto) return;
@@ -4514,12 +4642,63 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       /* ignore non-extensible or exotic host singleton */
     }
   };
+  const sealPersistentElement = (el: unknown): void => {
+    if (!el || typeof el !== "object") return;
+    const rec = el as Record<string, unknown>;
+    try { sealHostSingleton(rec.style); } catch { /* ignore */ }
+    try { sealHostSingleton(rec.classList); } catch { /* ignore */ }
+    try { sealHostSingleton(rec.dataset); } catch { /* ignore */ }
+    try { sealHostSingleton(rec.attributes); } catch { /* ignore */ }
+    sealHostSingleton(el);
+  };
   if (docObj && typeof docObj === "object") {
     const docRec = docObj as Record<string, unknown>;
-    try { sealHostSingleton(docRec.documentElement); } catch { /* ignore */ }
-    try { sealHostSingleton(docRec.head); } catch { /* ignore */ }
-    try { sealHostSingleton(docRec.body); } catch { /* ignore */ }
+    try { sealPersistentElement(docRec.documentElement); } catch { /* ignore */ }
+    try { sealPersistentElement(docRec.head); } catch { /* ignore */ }
+    try { sealPersistentElement(docRec.body); } catch { /* ignore */ }
+    try { sealHostSingleton(docRec.implementation); } catch { /* ignore */ }
+    try {
+      const tl = docRec.timeline;
+      if (tl && typeof tl === "object") {
+        let curProto = _ObjectGetPrototypeOf(tl) as object | null;
+        while (curProto && curProto !== objectProto) {
+          sealHostSingleton(curProto);
+          curProto = _ObjectGetPrototypeOf(curProto) as object | null;
+        }
+        sealHostSingleton(tl);
+      }
+    } catch { /* ignore */ }
+    try { sealHostSingleton(docRec.styleSheets); } catch { /* ignore */ }
     sealHostSingleton(docRec);
+  }
+  const cryptoObj = target.crypto;
+  if (cryptoObj && typeof cryptoObj === "object") {
+    lockBuiltinDescriptor(target, "crypto");
+    const cryptoProto = _ObjectGetPrototypeOf(cryptoObj) as object | null;
+    if (cryptoProto && cryptoProto !== objectProto) sealHostSingleton(cryptoProto);
+    sealHostSingleton(cryptoObj);
+  }
+  const intlObj = target.Intl;
+  if (intlObj && typeof intlObj === "object") {
+    lockBuiltinDescriptor(target, "Intl");
+    const intlRec = intlObj as Record<string, unknown>;
+    const intlKeys = _ReflectOwnKeys(intlObj);
+    for (let i = 0; i < intlKeys.length; i++) {
+      const sub = intlRec[intlKeys[i] as string];
+      if (typeof sub === "function") {
+        const subProto = (sub as { prototype?: unknown }).prototype;
+        if (subProto && typeof subProto === "object" && subProto !== objectProto) {
+          sealHostSingleton(subProto);
+        }
+        sealHostSingleton(sub);
+      }
+    }
+    sealHostSingleton(intlObj);
+  }
+  if (perfObj && typeof perfObj === "object") {
+    const perfRec = perfObj as Record<string, unknown>;
+    try { sealHostSingleton(perfRec.timing); } catch { /* ignore */ }
+    try { sealHostSingleton(perfRec.navigation); } catch { /* ignore */ }
   }
   const navObj = target.navigator;
   if (navObj && typeof navObj === "object") {

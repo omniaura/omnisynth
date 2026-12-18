@@ -39,11 +39,9 @@ const _TypeError = TypeError;
 const _Error = Error;
 const _Set = Set;
 const _SetAdd = Set.prototype.add;
-const _SetDelete = Set.prototype.delete;
 const _SetHas = Set.prototype.has;
 const _SetValues = Set.prototype.values;
 const _SetIterNext = (Object.getPrototypeOf(new Set().values()) as { next: () => IteratorResult<unknown> }).next;
-const _SetSizeGet = Object.getOwnPropertyDescriptor(Set.prototype, "size")?.get;
 const _StringIndexOf = String.prototype.indexOf;
 const _ObjectToString = Object.prototype.toString;
 const _isFinite = Number.isFinite;
@@ -60,6 +58,7 @@ const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectSetPrototypeOf = Object.setPrototypeOf;
 const _ObjectKeys = Object.keys;
 const _ObjectPreventExtensions = Object.preventExtensions;
 const _Proxy = Proxy;
@@ -3874,7 +3873,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const maxLiveAudioContexts = opts.maxLiveAudioContexts ?? MAX_LIVE_AUDIO_CONTEXTS;
   const maxLiveOfflineAudioContexts = opts.maxLiveOfflineAudioContexts ?? MAX_LIVE_OFFLINE_AUDIO_CONTEXTS;
   const maxHrtfSampleRates = opts.maxHrtfSampleRates ?? MAX_HRTF_SAMPLE_RATES;
-  const hrtfSampleRates = new _Set<number>();
+  const hrtfSampleRates = new _Map<number, { pending: number; committed: boolean; rollback: () => void }>();
   const pannerState = new _WeakMap<object, { isHrtf: boolean; sampleRate: number }>();
   const audioNodeContextGet =
     typeof AudioNode !== "undefined" ? _ObjectGetOwnPropertyDescriptor(AudioNode.prototype, "context")?.get : undefined;
@@ -5130,23 +5129,44 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   }
 
   // --- PannerNode & PannerNode.prototype.panningModel (HRTF FFTConvolver & per-sampleRate HRTFDatabase caps) ---
-  const reserveHrtfDatabase = (sampleRate: number, label: string): (() => void) => {
+  const reserveHrtfDatabase = (sampleRate: number, label: string): { commit: () => void; rollback: () => void } => {
     // Key by WebIDL float32 (`Math.fround`) rather than `Math.floor` to match Blink's
     // `HRTFDatabaseLoader::CreateAndLoadAsynchronouslyIfNecessary(float sample_rate)` LoaderMap,
     // preventing fractional sample rates (e.g. 3000 + i/1024) from collapsing into one bucket.
     const srKey = _isFinite(sampleRate) && sampleRate > 0 ? _MathFround(sampleRate) : 48_000;
-    if (_ReflectApply(_SetHas, hrtfSampleRates, [srKey]) as boolean) {
-      return () => {};
+    let entry = _ReflectApply(_MapGet, hrtfSampleRates, [srKey]) as
+      | { pending: number; committed: boolean; rollback: () => void }
+      | undefined;
+    if (entry) {
+      entry.pending++;
+    } else {
+      const currentRates = _MapSizeGet ? (_ReflectApply(_MapSizeGet, hrtfSampleRates, []) as number) : hrtfSampleRates.size;
+      if (currentRates >= maxHrtfSampleRates) {
+        throw new _RangeError(`${label} HRTF distinct sample rate limit (${maxHrtfSampleRates}) exceeded.`);
+      }
+      const dbRollback = budget.reserve(HRTF_DATABASE_SAMPLES, `${label} HRTFDatabase`);
+      entry = { pending: 1, committed: false, rollback: dbRollback };
+      _ReflectApply(_MapSet, hrtfSampleRates, [srKey, entry]);
     }
-    const currentRates = _SetSizeGet ? (_ReflectApply(_SetSizeGet, hrtfSampleRates, []) as number) : hrtfSampleRates.size;
-    if (currentRates >= maxHrtfSampleRates) {
-      throw new _RangeError(`${label} HRTF distinct sample rate limit (${maxHrtfSampleRates}) exceeded.`);
-    }
-    const dbRollback = budget.reserve(HRTF_DATABASE_SAMPLES, `${label} HRTFDatabase`);
-    _ReflectApply(_SetAdd, hrtfSampleRates, [srKey]);
-    return () => {
-      _ReflectApply(_SetDelete, hrtfSampleRates, [srKey]);
-      dbRollback();
+    let settled = false;
+    return {
+      commit() {
+        if (settled) return;
+        settled = true;
+        entry!.committed = true;
+        if (entry!.pending > 0) entry!.pending--;
+      },
+      rollback() {
+        if (settled) return;
+        settled = true;
+        if (entry!.pending > 0) entry!.pending--;
+        // Never delete `srKey` or refund `HRTF_DATABASE_SAMPLES` if any other call already
+        // committed or still holds a pending reservation for this sample rate.
+        if (!entry!.committed && entry!.pending === 0) {
+          _ReflectApply(_MapDelete, hrtfSampleRates, [srKey]);
+          entry!.rollback();
+        }
+      },
     };
   };
 
@@ -5177,16 +5197,17 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
                 /* keep default */
               }
             }
-            const dbRollback = reserveHrtfDatabase(sr, "PannerNode.panningModel");
+            const dbReservation = reserveHrtfDatabase(sr, "PannerNode.panningModel");
             let update: ReturnType<typeof budget.prepareObjectUpdate>;
             try {
               update = budget.prepareObjectUpdate(this, HRTF_PANNER_NODE_SAMPLES, "PannerNode.panningModel");
             } catch (err) {
-              dbRollback();
+              dbReservation.rollback();
               throw err;
             }
             try {
               _ReflectApply(origPmSet, this, [nextModel]);
+              dbReservation.commit();
               update.commit();
               if (st) {
                 st.isHrtf = true;
@@ -5195,7 +5216,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               }
             } catch (err) {
               update.rollback();
-              dbRollback();
+              dbReservation.rollback();
               throw err;
             }
             return;
@@ -5267,22 +5288,36 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           _ReflectApply(_WeakMapSet, pannerState, [node, { isHrtf: false, sampleRate: sr }]);
           return node;
         }
-        const dbRollback = reserveHrtfDatabase(sr, "PannerNode");
+        // Resolve `newTarget.prototype` BEFORE reserving the HRTF database so a hostile
+        // `newTarget.prototype` getter cannot re-enter `PannerNode` construction while a
+        // provisional `hrtfSampleRates` reservation is in flight.
+        let customProto: object | null = null;
+        if (nt !== target) {
+          const rawProto = (nt as { prototype?: unknown }).prototype;
+          if (rawProto && (typeof rawProto === "object" || typeof rawProto === "function")) {
+            customProto = rawProto as object;
+          }
+        }
+        const dbReservation = reserveHrtfDatabase(sr, "PannerNode");
         let nodeRollback: () => void;
         try {
           nodeRollback = budget.reserve(HRTF_PANNER_NODE_SAMPLES, "PannerNode");
         } catch (err) {
-          dbRollback();
+          dbReservation.rollback();
           throw err;
         }
         try {
-          const node = _ReflectConstruct(target, fwd, nt) as PannerNode;
+          const node = _ReflectConstruct(target, fwd, target) as PannerNode;
+          if (customProto && customProto !== target.prototype) {
+            _ObjectSetPrototypeOf(node, customProto);
+          }
+          dbReservation.commit();
           budget.commitObject(node, HRTF_PANNER_NODE_SAMPLES, nodeRollback);
           _ReflectApply(_WeakMapSet, pannerState, [node, { isHrtf: true, sampleRate: sr }]);
           return node;
         } catch (err) {
           nodeRollback();
-          dbRollback();
+          dbReservation.rollback();
           throw err;
         }
       },

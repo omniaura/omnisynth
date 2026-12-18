@@ -5085,3 +5085,102 @@ test("Pass 64: real Chromium render host blocks dynamic import() (direct/eval/Fu
     await host.close();
   }
 });
+
+test("Pass 65: real Chromium render host reparents derived Function constructors, blocks await/sloppy-let dynamic import() bypasses, bounds Canvas2D clip()+beginPath(), and seals Strudel scope objects & baseline DOM nodes", async () => {
+  const host = await openRenderHost({ seed: 42, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    const checkRes = (await invokeRender(host.page, "check", {
+      code: `
+        // 1. Object.getPrototypeOf() on derived Function constructors must return guarded Function.
+        for (const ctor of [(async () => {}).constructor, (function* () {}).constructor, (async function* () {}).constructor]) {
+          const parent = Object.getPrototypeOf(ctor);
+          if (parent !== Function) throw new Error('derived Function prototype leaked raw Function');
+          let blocked = false;
+          try { parent('return import("data:text/javascript,")'); } catch (e) { blocked = /Dynamic import\\(\\) is disabled/i.test(String(e)); }
+          if (!blocked) throw new Error('derived Function prototype allowed dynamic import()');
+        }
+
+        // 2. Sloppy-mode await+newline and let-identifier lexer differentials must be blocked by Function()/eval().
+        const q = String.fromCharCode(39);
+        const lexerPayloads = [
+          'var await = 1;\\nawait\\n{} /' + q + '/; import("data:text/javascript,"); //' + q,
+          'var await = 1;\\nawait\\nfunction g() {} /' + q + '/; import("data:text/javascript,"); //' + q,
+          'var await = 1;\\nawait\\nclass C {} /' + q + '/; import("data:text/javascript,"); //' + q,
+          'var let = 1, x = 1;\\n0 + let\\nx\\n/ (import("data:text/javascript,"), 1) / 1',
+          'var let = 1, x = 1;\\nif (0)\\nlet\\nx\\n/ (import("data:text/javascript,"), 1) / 1',
+        ];
+        for (const payload of lexerPayloads) {
+          let blocked = false;
+          try { Function(payload); } catch (e) { blocked = /Dynamic import\\(\\) is disabled/i.test(String(e)); }
+          if (!blocked) throw new Error('Function() allowed lexer bypass: ' + payload);
+        }
+
+        // 3. Canvas2D clip() + beginPath() must retain segment accounting and cap repeated large clips.
+        const c = document.createElement('canvas');
+        c.width = 4;
+        c.height = 4;
+        const ctx = c.getContext('2d');
+        ctx.save();
+        for (let i = 0; i < 60000; i++) ctx.roundRect(0, 0, 1, 1, 0);
+        ctx.clip();
+        ctx.beginPath();
+        for (let i = 0; i < 60000; i++) ctx.roundRect(0, 0, 1, 1, 0);
+        let clipBlocked = false;
+        try { ctx.clip(); } catch (e) { clipBlocked = /maximum retained clip path segments/i.test(String(e)); }
+        if (!clipBlocked) throw new Error('Canvas2D clip()+beginPath() bypassed clip segment cap');
+        ctx.beginPath();
+        ctx.restore();
+
+        // 4. Strudel scope plain objects and baseline DOM nodes must be non-extensible.
+        for (const k of ['plyWith', 'plyForEach', 'euclidLegato', 'euclidLegatoRot']) {
+          if (typeof globalThis[k] === 'object' && globalThis[k] !== null && Object.isExtensible(globalThis[k])) {
+            throw new Error('Strudel scope object still extensible: ' + k);
+          }
+        }
+        if (document.doctype && Object.isExtensible(document.doctype)) throw new Error('document.doctype still extensible');
+        if (document.scripts[0] && Object.isExtensible(document.scripts[0])) throw new Error('document.scripts[0] still extensible');
+        const titleEl = document.head.querySelector('title');
+        if (titleEl && Object.isExtensible(titleEl)) throw new Error('<title> still extensible');
+        if (document.documentElement.attributes[0] && Object.isExtensible(document.documentElement.attributes[0])) {
+          throw new Error('baseline Attr still extensible');
+        }
+
+        // 5. Persistent Blink legacy collections reject non-configurable defines and scrub expandos across epochs.
+        for (const hostColl of [document.children, document.childNodes, document.adoptedStyleSheets, navigator.plugins]) {
+          let nonConfigBlocked = false;
+          try {
+            Object.defineProperty(hostColl, '__p65Locked', { value: 1, configurable: false });
+          } catch {
+            nonConfigBlocked = true;
+          }
+          if (!nonConfigBlocked) throw new Error('non-configurable define on persistent legacy collection was allowed');
+        }
+        document.children.__p65Leak = 'epoch1';
+        document.childNodes.__p65Leak = 'epoch1';
+        document.adoptedStyleSheets.__p65Leak = 'epoch1';
+        document.documentElement.style.__p65Leak = 'epoch1';
+        navigator.plugins.__p65Leak = 'epoch1';
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(checkRes.ok, true, `Pass 65 real Chromium check failed: ${checkRes.error ?? ""}`);
+
+    const postReset = await host.page.evaluate(() => ({
+      childrenLeak: (document.children as unknown as Record<string, unknown>).__p65Leak,
+      childNodesLeak: (document.childNodes as unknown as Record<string, unknown>).__p65Leak,
+      adoptedLeak: (document.adoptedStyleSheets as unknown as Record<string, unknown>).__p65Leak,
+      styleLeak: (document.documentElement.style as unknown as Record<string, unknown>).__p65Leak,
+      pluginsLeak: (navigator.plugins as unknown as Record<string, unknown>).__p65Leak,
+    }));
+    assert.equal(postReset.childrenLeak, undefined, "document.children expando must be scrubbed after eval");
+    assert.equal(postReset.childNodesLeak, undefined, "document.childNodes expando must be scrubbed after eval");
+    assert.equal(postReset.adoptedLeak, undefined, "document.adoptedStyleSheets expando must be scrubbed after eval");
+    assert.equal(postReset.styleLeak, undefined, "documentElement.style expando must be scrubbed after eval");
+    assert.equal(postReset.pluginsLeak, undefined, "navigator.plugins expando must be scrubbed after eval");
+  } finally {
+    await host.close();
+  }
+});

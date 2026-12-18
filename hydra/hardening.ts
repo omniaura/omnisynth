@@ -78,6 +78,23 @@ const _imageDataDataGet =
   typeof ImageData === "function"
     ? _ObjectGetOwnPropertyDescriptor(ImageData.prototype, "data")?.get
     : undefined;
+const _typedArrayProto = _ObjectGetPrototypeOf(Uint8Array.prototype) as object;
+const _typedArrayByteLengthGet = _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "byteLength")?.get;
+// Exact 9 legacy TypedArray prototypes recognized by regl/lib/util/is-typed-array.js.
+// DataView, BigInt64Array, BigUint64Array, Float16Array, subclasses, and reparented views
+// fail regl's isTypedArray() and fall through to isNDArrayLike(), which would allocate
+// unbounded pre-GL pool memory if expando shape/stride/data properties are attached.
+const _REGL_TYPED_ARRAY_PROTOS = new _Set<object>([
+  Uint8Array.prototype,
+  Uint16Array.prototype,
+  Uint32Array.prototype,
+  Int8Array.prototype,
+  Int16Array.prototype,
+  Int32Array.prototype,
+  Float32Array.prototype,
+  Float64Array.prototype,
+  Uint8ClampedArray.prototype,
+]);
 
 const HYDRA_BLOCKED_GLSL_LOOP_WORDS = new _Set(["for", "while", "do"]);
 const MAX_HYDRA_CUSTOM_CALL_WEIGHT = 32;
@@ -1292,13 +1309,39 @@ export function hardenHydraRuntime(
     if (_isArray(srcVal) || typeof srcVal !== "object") {
       throw new _TypeError(`${label} must be a canvas, image, video, ImageBitmap, ImageData, or bounded TypedArray.`);
     }
+    const srcRec = srcVal as Record<PropertyKey, unknown>;
     if (_isArrayBufferView(srcVal)) {
-      if (srcVal.byteLength > MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES) {
+      const proto = _ObjectGetPrototypeOf(srcVal) as object | null;
+      if (
+        !proto ||
+        !(_ReflectApply(_SetHas, _REGL_TYPED_ARRAY_PROTOS, [proto]) as boolean) ||
+        !hasNativeBrand(srcVal, _typedArrayByteLengthGet)
+      ) {
+        throw new _TypeError(`${label} only allows standard TypedArray views (no DataView, 64-bit/Float16, or reparented views).`);
+      }
+      if (
+        _ObjectHasOwn(srcRec, _SymbolToStringTag) ||
+        "data" in srcRec ||
+        "shape" in srcRec ||
+        "stride" in srcRec ||
+        "offset" in srcRec ||
+        "mipmap" in srcRec ||
+        srcRec.data !== undefined ||
+        srcRec.shape !== undefined ||
+        srcRec.stride !== undefined ||
+        srcRec.offset !== undefined ||
+        srcRec.mipmap !== undefined
+      ) {
+        throw new _TypeError(`${label} does not allow NDArray/mipmap descriptors or spoofed Symbol.toStringTag on TypedArrays.`);
+      }
+      const byteLength = _typedArrayByteLengthGet
+        ? (_ReflectApply(_typedArrayByteLengthGet, srcVal, []) as number)
+        : srcVal.byteLength;
+      if (!_isFinite(byteLength) || byteLength > MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES) {
         throw new _RangeError(`${label} TypedArray exceeds maximum texture byte limit.`);
       }
       return;
     }
-    const srcRec = srcVal as Record<PropertyKey, unknown>;
     const inBrowserDom = typeof HTMLCanvasElement === "function";
     if (inBrowserDom) {
       // Check native WebIDL internal slots via captured prototype getters so `Proxy` traps
@@ -1317,7 +1360,11 @@ export function hardenHydraRuntime(
       }
       if (isNativeImageData && _imageDataDataGet) {
         const pixels = _ReflectApply(_imageDataDataGet, srcVal, []) as Uint8ClampedArray | undefined;
-        if (!pixels || !_isArrayBufferView(pixels) || pixels.byteLength > MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES) {
+        const pixelBytes =
+          pixels && _isArrayBufferView(pixels) && _typedArrayByteLengthGet
+            ? (_ReflectApply(_typedArrayByteLengthGet, pixels, []) as number)
+            : -1;
+        if (!pixels || !_isFinite(pixelBytes) || pixelBytes < 0 || pixelBytes > MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES) {
           throw new _RangeError(`${label} ImageData exceeds maximum texture byte limit.`);
         }
       }

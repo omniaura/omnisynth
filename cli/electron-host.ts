@@ -18,6 +18,7 @@ import {
   DEFAULT_SESSION_MAX_NEGATIVE_WRITES,
   DEFAULT_SESSION_MAX_REQUESTS,
 } from "../shared/net.ts";
+import { sanitizeCliText } from "../shared/sanitize.ts";
 import { cachedFetch, MAX_CACHE_STATS_ENTRIES, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
 import { ensureRenderPage, formatBoundedHostLog, initScript, isAllowedRenderNavUrl, registerRenderPageToken, revokeRenderPageToken, serve, type HostOptions, type RenderHost, type RenderPage } from "./browser.ts";
 
@@ -71,7 +72,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   const { server, origin } = await serve(initScript(opts.seed ?? 0), { allowHttpOrigins: userHttpOrigins(userSources) });
   const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
   const recordFailure = (msg: string) => {
-    if (stats.failures.length < MAX_CACHE_STATS_ENTRIES) stats.failures.push(msg);
+    if (stats.failures.length < MAX_CACHE_STATS_ENTRIES) stats.failures.push(sanitizeCliText(msg, 512));
   };
   // In-memory partition: nothing is written to the app's profile.
   const ses: Session = session.fromPartition(`omnisynth-cli-render-${process.pid}-${new URL(origin).port}`);

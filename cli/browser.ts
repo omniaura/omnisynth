@@ -30,6 +30,7 @@ import {
   installWorkletAddModuleGuard,
   WORKLET_LOCKDOWN_PRELUDE,
 } from "../shared/worklet-guard.ts";
+import { sanitizeCliText } from "../shared/sanitize.ts";
 import { clampFiniteSample } from "./dsp.ts";
 import { cachedFetch, MAX_CACHE_STATS_ENTRIES, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
 
@@ -1916,7 +1917,7 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
     });
     const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
     const recordFailure = (msg: string) => {
-      if (stats.failures.length < MAX_CACHE_STATS_ENTRIES) stats.failures.push(msg);
+      if (stats.failures.length < MAX_CACHE_STATS_ENTRIES) stats.failures.push(sanitizeCliText(msg, 512));
     };
     let hostEventLogs = 0;
     const logBoundedEvent = (prefix: string, raw: unknown) => {

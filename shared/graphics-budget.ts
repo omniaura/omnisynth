@@ -1544,7 +1544,7 @@ function scanSvgPathData(
 const SVG_CSS_DISALLOWED_SIZE_PROP_RE =
   /(?:^|[;{}\s)/])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|-webkit-logical-width|-webkit-logical-height|-webkit-min-logical-width|-webkit-min-logical-height|-webkit-max-logical-width|-webkit-max-logical-height|aspect-ratio|contain-intrinsic-size|contain-intrinsic-width|contain-intrinsic-height|contain-intrinsic-block-size|contain-intrinsic-inline-size|font-size|font-size-adjust|font|zoom|filter|backdrop-filter|-webkit-filter|-webkit-backdrop-filter|transform|-webkit-transform|scale|translate|rotate|r|rx|ry|cx|cy|x|y|d|stroke-width|stroke-miterlimit|letter-spacing|word-spacing)\s*:/i;
 const SVG_CSS_URL_FUNC_RE = /\burl\s*\(/i;
-const SVG_LOCAL_URL_REF_RE = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s'"]+))\s*\)/gi;
+const SVG_LOCAL_URL_REF_RE = /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)\s'"]+))(?:\s*\)|\s*$)/gi;
 const MAX_SVG_PATTERN_ELEMENTS = 16;
 const MAX_SVG_MASK_ELEMENTS = 16;
 const MAX_SVG_MARKER_ELEMENTS = 16;
@@ -1718,8 +1718,12 @@ function inspectSvgTransformAttr(
       if (dist90 < 1) {
         return { ok: false, reason: `${label} ${fn}() angle near 90deg exceeds safety limit` };
       }
-      // tan(89deg) ≈ 57.3; cap cumulative shear/scale conservatively.
-      cumScale *= _MathMax(1, _MathAbs(_MathTan((nums[0] * _MathPI) / 180)));
+      // tan(89deg) ≈ 57.3; cap cumulative shear/scale conservatively and fold the shear matrix's
+      // singular-value lower bound (1 / sqrt(1 + s^2), matching det / maxCol in matrix()) into
+      // cumMinScale so steep shears cannot collapse userSpaceOnUse <pattern> tiles below minimum bounds.
+      const shear = _MathAbs(_MathTan((nums[0] * _MathPI) / 180));
+      cumScale *= _MathMax(1, shear);
+      cumMinScale *= 1 / _MathSqrt(1 + shear * shear);
     } else {
       return { ok: false, reason: `${label} uses unsupported transform function ${fn}()` };
     }
@@ -1759,12 +1763,27 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
   const idScale = new _Map<string, number>();
   const directRefMinScale = new _Map<string, number>();
   const markerStrokeUnits = new _Map<string, boolean>();
-  const symbolViewBoxes = new _Map<string, { vbW: number; vbH: number; symW: number | null; symH: number | null }>();
+  const symbolViewBoxes = new _Map<
+    string,
+    {
+      vbW: number;
+      vbH: number;
+      maxVbW: number;
+      maxVbH: number;
+      symW: number | null;
+      symH: number | null;
+      symMinW: number | null;
+      symMinH: number | null;
+    }
+  >();
   const useTargetViewports: Array<{
     targetId: string;
     useW: number | null;
     useH: number | null;
+    useMinW: number | null;
+    useMinH: number | null;
     callerScale: number;
+    callerMinScale: number;
     ownerIds: string[];
   }> = [];
   interface PatternDecl {
@@ -1861,6 +1880,42 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     }
   };
 
+  const extractSvgLocalFragment = (
+    rawUrl: string,
+    label: string,
+  ): { ok: true; id: string | null } | { ok: false; reason: string } => {
+    // Trim leading/trailing WHATWG C0 control + space (<= 0x20) on the whole URL value, then reject
+    // any embedded C0/DEL control (including \t/\n/\r from XML character references like &#x09; that
+    // WHATWG URL strips inside Blink's KURL) or percent-encoding (%XX that Blink decodes before
+    // getElementById) so local #id references cannot diverge from exact-string DAG/scale/pattern maps.
+    let start = 0;
+    let end = rawUrl.length;
+    while (start < end && (_ReflectApply(_StringCharCodeAt, rawUrl, [start]) as number) <= 0x20) start++;
+    while (end > start && (_ReflectApply(_StringCharCodeAt, rawUrl, [end - 1]) as number) <= 0x20) end--;
+    if (start >= end) return { ok: true, id: null };
+    const trimmed = _ReflectApply(_StringSlice, rawUrl, [start, end]) as string;
+    const hashIdx = _ReflectApply(_StringIndexOf, trimmed, ["#"]) as number;
+    if (hashIdx < 0) return { ok: true, id: null };
+    for (let ci = 0; ci < hashIdx; ci++) {
+      const ch = _ReflectApply(_StringCharCodeAt, trimmed, [ci]) as number;
+      if (ch <= 0x1f || ch === 0x7f) {
+        return { ok: false, reason: `${label} contains disallowed control character in URL` };
+      }
+    }
+    const frag = _ReflectApply(_StringSlice, trimmed, [hashIdx + 1]) as string;
+    for (let ci = 0; ci < frag.length; ci++) {
+      const ch = _ReflectApply(_StringCharCodeAt, frag, [ci]) as number;
+      if (ch <= 0x1f || ch === 0x7f || ch === 0x25 /* % */) {
+        return {
+          ok: false,
+          reason: `${label} contains disallowed control character or percent-encoding in local #fragment`,
+        };
+      }
+    }
+    const cleanFrag = _ReflectApply(_StringTrim, frag, []) as string;
+    return { ok: true, id: cleanFrag || null };
+  };
+
   const recordUrlRefsFromText = (
     rawVal: string,
     curElemIds: string[],
@@ -1868,17 +1923,18 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     curMinScale: number,
     weight = 1,
     markerStrokeScale = 1,
-  ) => {
+  ): { ok: true } | { ok: false; reason: string } => {
     SVG_LOCAL_URL_REF_RE.lastIndex = 0;
     let um: RegExpExecArray | null;
     while ((um = _ReflectApply(_RegExpExec, SVG_LOCAL_URL_REF_RE, [rawVal]) as RegExpExecArray | null) !== null) {
       const refRaw = um[1] ?? um[2] ?? um[3] ?? "";
-      const hashIdx = _ReflectApply(_StringIndexOf, refRaw, ["#"]) as number;
-      if (hashIdx >= 0) {
-        const tid = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, refRaw, [hashIdx + 1]), []) as string;
-        if (tid) recordIdRef(tid, curElemIds, curCumScale, curMinScale, weight, markerStrokeScale);
+      const extracted = extractSvgLocalFragment(refRaw, "SVG url() reference");
+      if (!extracted.ok) return extracted;
+      if (extracted.id) {
+        recordIdRef(extracted.id, curElemIds, curCumScale, curMinScale, weight, markerStrokeScale);
       }
     }
+    return { ok: true };
   };
 
   const isWs = (c: number) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d;
@@ -2389,7 +2445,8 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             reason: `SVG ${refAttr} attribute must not contain CSS backslash escapes`,
           };
         }
-        recordUrlRefsFromText(stripCssComments(decodedRef), elemIds, nextCumScale, nextMinScale, refWeight, refMarkerStroke);
+        const urlRefCheck = recordUrlRefsFromText(stripCssComments(decodedRef), elemIds, nextCumScale, nextMinScale, refWeight, refMarkerStroke);
+        if (!urlRefCheck.ok) return urlRefCheck;
       }
     }
 
@@ -2464,18 +2521,17 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       const rawPatHrefs = attrs.href;
       if (rawPatHrefs) {
         for (let hi = 0; hi < rawPatHrefs.length; hi++) {
-          const decodedHref = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawPatHrefs[hi]), []) as string;
-          const hashIdx = _ReflectApply(_StringIndexOf, decodedHref, ["#"]) as number;
-          if (hashIdx >= 0) {
-            const tid = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]), []) as string;
-            if (tid && !(_ReflectApply(_SetHas, seenPatHrefs, [tid]) as boolean)) {
-              if (patHrefTargets.length >= 4) {
-                return { ok: false, reason: "SVG <pattern> declares too many href targets" };
-              }
-              _ReflectApply(_SetAdd, seenPatHrefs, [tid]);
-              patHrefTargets[patHrefTargets.length] = tid;
-              recordIdRef(tid, elemIds, nextCumScale, nextMinScale, 1, 1, true);
+          const decodedHref = decodeXmlAttrEntities(rawPatHrefs[hi]);
+          const extracted = extractSvgLocalFragment(decodedHref, "SVG <pattern> href");
+          if (!extracted.ok) return extracted;
+          const tid = extracted.id;
+          if (tid && !(_ReflectApply(_SetHas, seenPatHrefs, [tid]) as boolean)) {
+            if (patHrefTargets.length >= 4) {
+              return { ok: false, reason: "SVG <pattern> declares too many href targets" };
             }
+            _ReflectApply(_SetAdd, seenPatHrefs, [tid]);
+            patHrefTargets[patHrefTargets.length] = tid;
+            recordIdRef(tid, elemIds, nextCumScale, nextMinScale, 1, 1, true);
           }
         }
       }
@@ -2639,6 +2695,8 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     } else if (localTag === "symbol") {
       let symW: number | null = null;
       let symH: number | null = null;
+      let symMinW: number | null = null;
+      let symMinH: number | null = null;
       for (const sDim of ["width", "height"] as const) {
         const rawDims = attrs[sDim];
         if (!rawDims) continue;
@@ -2648,19 +2706,28 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             return { ok: false, reason: `SVG <symbol> ${sDim} uses invalid syntax` };
           }
           let pxVal = 0;
+          let minPxVal: number | null = null;
           if (parsed.kind === "px") {
             if (!_isFinite(parsed.value) || parsed.value > MAX_SVG_SINGLE_DIM_LOCAL) {
               return { ok: false, reason: `SVG <symbol> ${sDim} exceeds safety limit` };
             }
             pxVal = parsed.value;
+            minPxVal = parsed.value;
           } else if (parsed.kind === "percent") {
             if (!_isFinite(parsed.value) || parsed.value > 400) {
               return { ok: false, reason: `SVG <symbol> ${sDim} percentage exceeds safety limit` };
             }
             pxVal = (parsed.value / 100) * MAX_SURFACE_DIM;
+            const refAxis = sDim === "width" ? (rootSvgMaxW ?? 300) : (rootSvgMaxH ?? 150);
+            minPxVal = (parsed.value / 100) * refAxis;
           }
-          if (sDim === "width") symW = symW === null ? pxVal : _MathMax(symW, pxVal);
-          else symH = symH === null ? pxVal : _MathMax(symH, pxVal);
+          if (sDim === "width") {
+            symW = symW === null ? pxVal : _MathMax(symW, pxVal);
+            if (minPxVal !== null) symMinW = symMinW === null ? minPxVal : _MathMin(symMinW, minPxVal);
+          } else {
+            symH = symH === null ? pxVal : _MathMax(symH, pxVal);
+            if (minPxVal !== null) symMinH = symMinH === null ? minPxVal : _MathMin(symMinH, minPxVal);
+          }
         }
       }
       const rawSymViewBoxes = attrs.viewbox;
@@ -2686,17 +2753,35 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
                 };
               }
             }
+            if (symMinW !== null || symMinH !== null) {
+              const directMinW = symMinW !== null ? symMinW / vbW : 1;
+              const directMinH = symMinH !== null ? symMinH / vbH : 1;
+              nextMinScale *= _MathMin(1, directMinW, directMinH);
+            }
             for (let idi = 0; idi < elemIds.length; idi++) {
               const prev = _ReflectApply(_MapGet, symbolViewBoxes, [elemIds[idi]]) as
-                | { vbW: number; vbH: number; symW: number | null; symH: number | null }
+                | {
+                    vbW: number;
+                    vbH: number;
+                    maxVbW: number;
+                    maxVbH: number;
+                    symW: number | null;
+                    symH: number | null;
+                    symMinW: number | null;
+                    symMinH: number | null;
+                  }
                 | undefined;
               _ReflectApply(_MapSet, symbolViewBoxes, [
                 elemIds[idi],
                 {
                   vbW: prev ? _MathMin(prev.vbW, vbW) : vbW,
                   vbH: prev ? _MathMin(prev.vbH, vbH) : vbH,
+                  maxVbW: prev ? _MathMax(prev.maxVbW, vbW) : vbW,
+                  maxVbH: prev ? _MathMax(prev.maxVbH, vbH) : vbH,
                   symW: symW !== null ? (prev?.symW != null ? _MathMax(prev.symW, symW) : symW) : (prev?.symW ?? null),
                   symH: symH !== null ? (prev?.symH != null ? _MathMax(prev.symH, symH) : symH) : (prev?.symH ?? null),
+                  symMinW: symMinW !== null ? (prev?.symMinW != null ? _MathMin(prev.symMinW, symMinW) : symMinW) : (prev?.symMinW ?? null),
+                  symMinH: symMinH !== null ? (prev?.symMinH != null ? _MathMin(prev.symMinH, symMinH) : symMinH) : (prev?.symMinH ?? null),
                 },
               ]);
             }
@@ -2712,10 +2797,11 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       const rawFeHrefs = attrs.href;
       if (rawFeHrefs) {
         for (let hi = 0; hi < rawFeHrefs.length; hi++) {
-          const decodedHref = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawFeHrefs[hi]), []) as string;
-          const hashIdx = _ReflectApply(_StringIndexOf, decodedHref, ["#"]) as number;
-          if (hashIdx >= 0) {
-            recordIdRef(_ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string, elemIds, nextCumScale, nextMinScale);
+          const decodedHref = decodeXmlAttrEntities(rawFeHrefs[hi]);
+          const extracted = extractSvgLocalFragment(decodedHref, "SVG <feImage> href");
+          if (!extracted.ok) return extracted;
+          if (extracted.id) {
+            recordIdRef(extracted.id, elemIds, nextCumScale, nextMinScale);
           }
         }
       }
@@ -2727,6 +2813,8 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       }
       let useW: number | null = null;
       let useH: number | null = null;
+      let useMinW: number | null = null;
+      let useMinH: number | null = null;
       for (const uDim of ["width", "height"] as const) {
         const rawDims = attrs[uDim];
         if (!rawDims) continue;
@@ -2736,19 +2824,28 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             return { ok: false, reason: `SVG <use> ${uDim} uses invalid syntax` };
           }
           let pxVal = 0;
+          let minPxVal: number | null = null;
           if (parsed.kind === "px") {
             if (!_isFinite(parsed.value) || parsed.value > MAX_SVG_SINGLE_DIM_LOCAL) {
               return { ok: false, reason: `SVG <use> ${uDim} exceeds safety limit` };
             }
             pxVal = parsed.value;
+            minPxVal = parsed.value;
           } else if (parsed.kind === "percent") {
             if (!_isFinite(parsed.value) || parsed.value > 400) {
               return { ok: false, reason: `SVG <use> ${uDim} percentage exceeds safety limit` };
             }
             pxVal = (parsed.value / 100) * MAX_SURFACE_DIM;
+            const refAxis = uDim === "width" ? (rootSvgMaxW ?? 300) : (rootSvgMaxH ?? 150);
+            minPxVal = (parsed.value / 100) * refAxis;
           }
-          if (uDim === "width") useW = useW === null ? pxVal : _MathMax(useW, pxVal);
-          else useH = useH === null ? pxVal : _MathMax(useH, pxVal);
+          if (uDim === "width") {
+            useW = useW === null ? pxVal : _MathMax(useW, pxVal);
+            if (minPxVal !== null) useMinW = useMinW === null ? minPxVal : _MathMin(useMinW, minPxVal);
+          } else {
+            useH = useH === null ? pxVal : _MathMax(useH, pxVal);
+            if (minPxVal !== null) useMinH = useMinH === null ? minPxVal : _MathMin(useMinH, minPxVal);
+          }
         }
       }
       const rawHrefs = attrs.href;
@@ -2760,21 +2857,22 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         }
         for (let ei = 0; ei < elemIds.length; ei++) ownerIds[ownerIds.length] = elemIds[ei];
         for (let hi = 0; hi < rawHrefs.length; hi++) {
-          const decodedHref = _ReflectApply(_StringTrim, decodeXmlAttrEntities(rawHrefs[hi]), []) as string;
-          if (!decodedHref) continue;
-          const hashIdx = _ReflectApply(_StringIndexOf, decodedHref, ["#"]) as number;
-          if (hashIdx >= 0) {
-            const targetId = _ReflectApply(_StringSlice, decodedHref, [hashIdx + 1]) as string;
-            if (targetId) {
-              recordIdRef(targetId, elemIds, nextCumScale, nextMinScale);
-              useTargetViewports[useTargetViewports.length] = {
-                targetId,
-                useW,
-                useH,
-                callerScale: _MathMax(1, nextCumScale),
-                ownerIds,
-              };
-            }
+          const decodedHref = decodeXmlAttrEntities(rawHrefs[hi]);
+          const extracted = extractSvgLocalFragment(decodedHref, "SVG <use> href");
+          if (!extracted.ok) return extracted;
+          const targetId = extracted.id;
+          if (targetId) {
+            recordIdRef(targetId, elemIds, nextCumScale, nextMinScale);
+            useTargetViewports[useTargetViewports.length] = {
+              targetId,
+              useW,
+              useH,
+              useMinW,
+              useMinH,
+              callerScale: _MathMax(1, nextCumScale),
+              callerMinScale: _MathMin(1, nextMinScale),
+              ownerIds,
+            };
           }
         }
       }
@@ -2929,15 +3027,28 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
               nextMinScale *= vbMinScale;
               for (let idi = 0; idi < elemIds.length; idi++) {
                 const prev = _ReflectApply(_MapGet, symbolViewBoxes, [elemIds[idi]]) as
-                  | { vbW: number; vbH: number; symW: number | null; symH: number | null }
+                  | {
+                      vbW: number;
+                      vbH: number;
+                      maxVbW: number;
+                      maxVbH: number;
+                      symW: number | null;
+                      symH: number | null;
+                      symMinW: number | null;
+                      symMinH: number | null;
+                    }
                   | undefined;
                 _ReflectApply(_MapSet, symbolViewBoxes, [
                   elemIds[idi],
                   {
                     vbW: prev ? _MathMin(prev.vbW, vbW) : vbW,
                     vbH: prev ? _MathMin(prev.vbH, vbH) : vbH,
+                    maxVbW: prev ? _MathMax(prev.maxVbW, vbW) : vbW,
+                    maxVbH: prev ? _MathMax(prev.maxVbH, vbH) : vbH,
                     symW: maxWPx !== null ? (prev?.symW != null ? _MathMax(prev.symW, maxWPx) : maxWPx) : (prev?.symW ?? null),
                     symH: maxHPx !== null ? (prev?.symH != null ? _MathMax(prev.symH, maxHPx) : maxHPx) : (prev?.symH ?? null),
+                    symMinW: fixedWPx !== null ? (prev?.symMinW != null ? _MathMin(prev.symMinW, fixedWPx) : fixedWPx) : (prev?.symMinW ?? null),
+                    symMinH: fixedHPx !== null ? (prev?.symMinH != null ? _MathMin(prev.symMinH, fixedHPx) : fixedHPx) : (prev?.symMinH ?? null),
                   },
                 ]);
               }
@@ -3168,12 +3279,22 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     return { ok: false, reason: "SVG filtered, patterned, masked, or marker element geometry exceeds safety limit" };
   }
 
-  // Fold `<use>` -> `<symbol viewBox>` viewport-to-viewBox magnification into `idScale` / `edges`
-  // before evaluating transitive scale across the reference DAG.
+  // Fold `<use>` -> `<symbol viewBox>` / `<svg viewBox>` viewport-to-viewBox magnification and
+  // downscaling into `idScale`, `directRefMinScale`, and `edges` before evaluating transitive
+  // scale and `<pattern patternUnits="userSpaceOnUse">` micro-tile bounds.
   for (let ui = 0; ui < useTargetViewports.length; ui++) {
     const u = useTargetViewports[ui];
     const sym = _ReflectApply(_MapGet, symbolViewBoxes, [u.targetId]) as
-      | { vbW: number; vbH: number; symW: number | null; symH: number | null }
+      | {
+          vbW: number;
+          vbH: number;
+          maxVbW: number;
+          maxVbH: number;
+          symW: number | null;
+          symH: number | null;
+          symMinW: number | null;
+          symMinH: number | null;
+        }
       | undefined;
     if (!sym) continue;
     const effW = u.useW ?? sym.symW ?? rootSvgMaxW ?? MAX_SURFACE_DIM;
@@ -3188,6 +3309,28 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     }
     const prevSymSc = (_ReflectApply(_MapGet, idScale, [u.targetId]) as number | undefined) ?? 1;
     _ReflectApply(_MapSet, idScale, [u.targetId, _MathMax(prevSymSc, symScale)]);
+
+    const effMinW = u.useMinW ?? sym.symMinW ?? rootSvgMaxW ?? 300;
+    const effMinH = u.useMinH ?? sym.symMinH ?? rootSvgMaxH ?? 150;
+    const symMinScale = _MathMin(1, effMinW / sym.maxVbW, effMinH / sym.maxVbH);
+    if (symMinScale < 1) {
+      const combinedMin = u.callerMinScale * symMinScale;
+      const prevDirectMin = _ReflectApply(_MapGet, directRefMinScale, [u.targetId]) as number | undefined;
+      if (prevDirectMin === undefined || combinedMin < prevDirectMin) {
+        _ReflectApply(_MapSet, directRefMinScale, [u.targetId, combinedMin]);
+      }
+      for (let oi = 0; oi < u.ownerIds.length; oi++) {
+        const ownerEdges = _ReflectApply(_MapGet, edges, [u.ownerIds[oi]]) as
+          | Array<{ targetId: string; edgeScale: number; edgeMinScale: number; weight: number; markerStrokeScale: number; isPatternHref?: boolean }>
+          | undefined;
+        if (!ownerEdges) continue;
+        for (let ei = 0; ei < ownerEdges.length; ei++) {
+          if (ownerEdges[ei].targetId === u.targetId && symMinScale < ownerEdges[ei].edgeMinScale) {
+            ownerEdges[ei].edgeMinScale = _MathMin(ownerEdges[ei].edgeMinScale, ownerEdges[ei].edgeMinScale * symMinScale);
+          }
+        }
+      }
+    }
   }
 
   // Resolve transitive `<pattern href="#base">` / `xlink:href="#base"` attribute inheritance
@@ -11112,6 +11255,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   // references it.
 
   const texLevelBytes = new _WeakMap<object, Map<string, number>>();
+  const texLevelMipExtra = new _WeakMap<object, Map<string, number>>();
   const deletedResources = new _WeakSet<object>();
   const resourceOwner = new _WeakMap<object, object>();
   const vaoExtOwner = new _WeakMap<object, object>();
@@ -11165,6 +11309,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     if (!_ReflectApply(_WeakSetHas, deletedResources, [res])) return;
     if (isResourceRetained(res)) return;
     _ReflectApply(_WeakMapDelete, texLevelBytes, [res]);
+    _ReflectApply(_WeakMapDelete, texLevelMipExtra, [res]);
     webglBudget.releaseObject(res);
   };
 
@@ -11253,7 +11398,27 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return null;
   };
 
-  const prepareTextureSlot = (tex: object | null, slotKey: string, slotBytes: number, label: string) => {
+  const computeMipExtraBytes = (
+    w: number,
+    h: number,
+    d: number,
+    baseBytes: number,
+    isArray: boolean,
+  ): number => {
+    if (w <= 0 || h <= 0 || d <= 0 || baseBytes <= 0) return 0;
+    const effBpp = baseBytes / (w * h * d);
+    if (!_isFinite(effBpp) || effBpp <= 0) return 0;
+    const full = estimateWebglMipChainBytes(w, h, d, MAX_WEBGL_MIP_LEVELS, effBpp, isArray);
+    return _MathMax(0, _MathCeil(full - baseBytes));
+  };
+
+  const prepareTextureSlot = (
+    tex: object | null,
+    slotKey: string,
+    slotBytes: number,
+    label: string,
+    mipExtraBytes?: number,
+  ) => {
     if (!tex) {
       return { commit() {}, rollback() {} };
     }
@@ -11275,6 +11440,15 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return {
       commit() {
         _ReflectApply(_MapSet, slots!, [slotKey, effectiveSlotBytes]);
+        if (mipExtraBytes !== undefined && mipExtraBytes > 0) {
+          let extraSlots = _ReflectApply(_WeakMapGet, texLevelMipExtra, [tex]) as Map<string, number> | undefined;
+          if (!extraSlots) {
+            extraSlots = new _Map<string, number>();
+            _ReflectApply(_WeakMapSet, texLevelMipExtra, [tex, extraSlots]);
+          }
+          const prevExtra = (_ReflectApply(_MapGet, extraSlots, [slotKey]) as number | undefined) ?? 0;
+          _ReflectApply(_MapSet, extraSlots, [slotKey, _MathMax(prevExtra, mipExtraBytes)]);
+        }
         update.commit();
       },
       rollback() {
@@ -11573,7 +11747,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           throw new _RangeError(`WebGL texImage2D allocation (${bytes} bytes) exceeds per-texture limit.`);
         }
         const tex = getBound(this, textureBindingForTarget(target));
-        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL texImage2D");
+        const mipExtra = computeMipExtraBytes(w, h, 1, bytes, false);
+        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL texImage2D", mipExtra);
         try {
           const res = _ReflectApply(orig, this, fwd);
           update.commit();
@@ -11612,7 +11787,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           throw new _RangeError(`WebGL copyTexImage2D allocation (${bytes} bytes) exceeds per-texture limit.`);
         }
         const tex = getBound(this, textureBindingForTarget(target));
-        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL copyTexImage2D");
+        const mipExtra = computeMipExtraBytes(w, h, 1, bytes, false);
+        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL copyTexImage2D", mipExtra);
         try {
           const res = _ReflectApply(orig, this, [target, level, internalformat, x, y, w, h, border]);
           update.commit();
@@ -11704,7 +11880,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             ? [target, level, internalformat, w, h, d, border, format, type, cleanSrc, toGLenum(args[10])]
             : [target, level, internalformat, w, h, d, border, format, type, cleanSrc];
         const tex = getBound(this, textureBindingForTarget(target));
-        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL texImage3D");
+        const mipExtra = computeMipExtraBytes(w, h, d, bytes, target === 0x8c1a /* TEXTURE_2D_ARRAY */);
+        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL texImage3D", mipExtra);
         try {
           const res = _ReflectApply(orig, this, fwd);
           update.commit();
@@ -11832,7 +12009,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           throw new _RangeError(`WebGL compressedTexImage2D allocation exceeds per-texture limit.`);
         }
         const tex = getBound(this, textureBindingForTarget(target));
-        const update = prepareTextureSlot(tex, `${target}:${level}`, billedBytes, "WebGL compressedTexImage2D");
+        const mipExtra = computeMipExtraBytes(w, h, 1, billedBytes, false);
+        const update = prepareTextureSlot(tex, `${target}:${level}`, billedBytes, "WebGL compressedTexImage2D", mipExtra);
         try {
           const res = _ReflectApply(orig, this, fwd);
           update.commit();
@@ -11889,7 +12067,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           throw new _RangeError(`WebGL compressedTexImage3D allocation exceeds per-texture limit.`);
         }
         const tex = getBound(this, textureBindingForTarget(target));
-        const update = prepareTextureSlot(tex, `${target}:${level}`, billedBytes, "WebGL compressedTexImage3D");
+        const mipExtra = computeMipExtraBytes(w, h, d, billedBytes, target === 0x8c1a /* TEXTURE_2D_ARRAY */);
+        const update = prepareTextureSlot(tex, `${target}:${level}`, billedBytes, "WebGL compressedTexImage3D", mipExtra);
         try {
           const res = _ReflectApply(orig, this, fwd);
           update.commit();
@@ -12108,29 +12287,40 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                 baseLevelQueried = false;
               }
             }
+            const extraSlots = _ReflectApply(_WeakMapGet, texLevelMipExtra, [tex]) as Map<string, number> | undefined;
             let baseBytes = 0;
+            let mipExtraBytes = 0;
             if (target === 0x8513 /* TEXTURE_CUBE_MAP */) {
               for (let face = 0x8515; face <= 0x851a; face++) {
                 let faceBytes = (_ReflectApply(_MapGet, slots, [`${face}:${baseLevel}`]) as number | undefined) ?? 0;
+                let faceExtra = (extraSlots ? (_ReflectApply(_MapGet, extraSlots, [`${face}:${baseLevel}`]) as number | undefined) : undefined) ?? 0;
                 if (isWebGL2 && !baseLevelQueried && faceBytes === 0) {
                   for (let lvl = 0; lvl < MAX_WEBGL_MIP_LEVELS; lvl++) {
                     const lvlBytes = (_ReflectApply(_MapGet, slots, [`${face}:${lvl}`]) as number | undefined) ?? 0;
                     if (lvlBytes > faceBytes) faceBytes = lvlBytes;
+                    const lvlExtra = (extraSlots ? (_ReflectApply(_MapGet, extraSlots, [`${face}:${lvl}`]) as number | undefined) : undefined) ?? 0;
+                    if (lvlExtra > faceExtra) faceExtra = lvlExtra;
                   }
                 }
                 baseBytes += faceBytes;
+                mipExtraBytes += _MathMax(_MathCeil(faceBytes / 3), faceExtra);
               }
             } else {
               baseBytes = (_ReflectApply(_MapGet, slots, [`${target}:${baseLevel}`]) as number | undefined) ?? 0;
+              mipExtraBytes = (extraSlots ? (_ReflectApply(_MapGet, extraSlots, [`${target}:${baseLevel}`]) as number | undefined) : undefined) ?? 0;
               if (isWebGL2 && !baseLevelQueried && baseBytes === 0) {
                 for (let lvl = 0; lvl < MAX_WEBGL_MIP_LEVELS; lvl++) {
                   const lvlBytes = (_ReflectApply(_MapGet, slots, [`${target}:${lvl}`]) as number | undefined) ?? 0;
                   if (lvlBytes > baseBytes) baseBytes = lvlBytes;
+                  const lvlExtra = (extraSlots ? (_ReflectApply(_MapGet, extraSlots, [`${target}:${lvl}`]) as number | undefined) : undefined) ?? 0;
+                  if (lvlExtra > mipExtraBytes) mipExtraBytes = lvlExtra;
                 }
               }
             }
             if (baseBytes > 0) {
-              const mipBytes = _MathCeil(baseBytes / 3);
+              // 1D-aspect textures (e.g. 4096x1 or 4096x1x64 TEXTURE_2D_ARRAY) halve only one axis per
+              // mip level (~1.0x baseBytes extra vs 1/3x for square 2D textures); bill the exact mip chain.
+              const mipBytes = _MathMax(_MathCeil(baseBytes / 3), mipExtraBytes);
               if (baseBytes + mipBytes > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
                 throw new _RangeError(
                   `WebGL generateMipmap total texture allocation (${baseBytes + mipBytes} bytes) exceeds per-texture limit.`,

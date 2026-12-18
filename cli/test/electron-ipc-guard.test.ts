@@ -19527,10 +19527,9 @@ test("Pass 63: WebGL2/ImageData RAB TOCTOU, OCULUS_multiview MSAA billing, Audio
     const hydraCanvasSrc = readFileSync(resolve(process.cwd(), "src/components/HydraCanvas.tsx"), "utf8");
     assert.match(hydraCanvasSrc, /onResetRequired/);
     const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel/main.ts"), "utf8");
-    assert.match(strudelMainSrc, /abortPendingEval/);
-    assert.match(strudelMainSrc, /resetRequired:\s*evalInFlight > 0 \|\| undefined/);
+    assert.match(strudelMainSrc, /value instanceof PatternSafetyError && evalInFlight > 0/);
     const strudelEngineSrc = readFileSync(resolve(process.cwd(), "src/engine/strudel.ts"), "utf8");
-    assert.match(strudelEngineSrc, /data\.resetRequired === true/);
+    assert.match(strudelEngineSrc, /data\.resetRequired === true && call\.operation === revision/);
   }
 
   // 5. Electron Bridge pre-consent pure-lexical validation (zero filesystem/TCC oracle),

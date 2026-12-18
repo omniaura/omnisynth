@@ -181,20 +181,14 @@ async function initialize(): Promise<void> {
           clearTimeout(call.timer);
           pending.delete(data.id as number);
           if (data.state && typeof data.state === "object" && !Array.isArray(data.state) && call.operation === revision) update(data.state as Record<string, unknown>);
-          const needsReset = data.resetRequired === true;
           if (data.ok === true) {
-            if (needsReset) {
-              // Prior untrusted evaluation is still settling in this iframe; dispose it immediately
-              // after settling this stop/reply so the next evaluation starts on a clean frame.
-              resetFrame(iframe, revision, new Error("Strudel frame was reset."), true);
-            }
             call.resolve(data.state);
           } else {
             const errMsg = typeof data.error === "string" ? data.error.slice(0, 2000) : "Strudel evaluation failed.";
             const err = new Error(errMsg) as Error & { resetRequired?: boolean };
-            if (needsReset) {
+            if (data.resetRequired === true && call.operation === revision) {
               err.resetRequired = true;
-              resetFrame(iframe, revision, err, true);
+              resetFrame(iframe, call.operation, err);
             }
             call.reject(err);
           }

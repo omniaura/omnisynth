@@ -5483,3 +5483,113 @@ test("Pass 70: real Chromium enforces postfix ++/-- dynamic import() blocks and 
     await host.close();
   }
 });
+
+test("Pass 71 (Chromium): CSS NUL-byte <style> blob:#fragment/@import bypass, Worklet seal, IIRFilterNode cap, epoch-gated rejections, and baseline DOM tree restoration", async () => {
+  const host = await openRenderHost({ seed: 71, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    const baseline = await host.page.evaluate(() => ({
+      hasDoctype: document.doctype !== null,
+      docChildren: Array.from(document.childNodes).map((n) => n.nodeName),
+      htmlChildren: Array.from(document.documentElement.childNodes).map((n) => n.nodeName),
+      headTagCount: document.head?.childNodes.length ?? 0,
+      bodyTagCount: document.body?.childNodes.length ?? 0,
+    }));
+
+    const epoch1 = (await invokeRender(host.page, "check", {
+      code: `
+        // 1. CSS NUL-byte comment-stripper desync in <style> must NOT bypass blob:#fragment or @import blob: guards.
+        const svgBlob = new Blob([
+          '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" fill="red"/></svg>'
+        ], { type: 'image/svg+xml' });
+        const blobUrl = URL.createObjectURL(svgBlob);
+        const st = document.createElement('style');
+        let nulFragBlocked = false;
+        try {
+          st.textContent = 'a{x:' + String.fromCharCode(0) + 'url(/*)"*/)}div{a:"/*";background:url(' + blobUrl + '#svgView(viewBox(0,0,0.0001,0.0001)))}/**/';
+        } catch { nulFragBlocked = true; }
+        if (!nulFragBlocked) throw new Error('NUL-byte CSS comment-stripper bypassed blob:#fragment guard');
+
+        let nulImportBlocked = false;
+        try {
+          st.textContent = 'a{x:' + String.fromCharCode(0) + 'url(/*)"*/)}div{a:"/*";}@import "' + blobUrl + '";/**/';
+        } catch { nulImportBlocked = true; }
+        if (!nulImportBlocked) throw new Error('NUL-byte CSS comment-stripper bypassed @import blob: guard');
+
+        // 2. Worklet constructor and Worklet.prototype must be sealed.
+        if (typeof Worklet !== 'undefined') {
+          if (Object.isExtensible(Worklet)) throw new Error('Worklet constructor is extensible');
+          if (Object.isExtensible(Worklet.prototype)) throw new Error('Worklet.prototype is extensible');
+        }
+
+        // 3. IIRFilterNode / createIIRFilter must cap sequence<double> at 20 elements.
+        const oac = new OfflineAudioContext(1, 128, 48000);
+        let genSteps = 0;
+        function* hugeCoeffs() { while (true) { genSteps++; yield 1; } }
+        let iirBlocked = false;
+        try { oac.createIIRFilter(hugeCoeffs(), [1]); } catch { iirBlocked = true; }
+        if (!iirBlocked || genSteps > 25) throw new Error('createIIRFilter failed to bound sequence<double>: ' + genSteps);
+
+        // 4. Detach and reorder baseline DOM nodes (doctype, head, body, documentElement).
+        const injectedSpan = document.createElement('span');
+        document.head.appendChild(injectedSpan);
+        document.body.remove();
+        document.head.remove();
+        document.doctype?.remove();
+        document.documentElement.remove();
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(epoch1.ok, true, `Pass 71 Chromium epoch1 failed: ${epoch1.error ?? ""}`);
+
+    const postEpoch1 = await host.page.evaluate(() => ({
+      hasDoctype: document.doctype !== null,
+      docChildren: Array.from(document.childNodes).map((n) => n.nodeName),
+      htmlChildren: Array.from(document.documentElement?.childNodes ?? []).map((n) => n.nodeName),
+      headTagCount: document.head?.childNodes.length ?? 0,
+      bodyTagCount: document.body?.childNodes.length ?? 0,
+      hasSpan: document.querySelector("span") !== null,
+    }));
+    assert.equal(postEpoch1.hasDoctype, baseline.hasDoctype, "document.doctype must be restored after eval");
+    assert.deepEqual(postEpoch1.docChildren, baseline.docChildren, "document childNodes order must be restored");
+    assert.deepEqual(postEpoch1.htmlChildren, baseline.htmlChildren, "html childNodes [HEAD, ..., BODY] must be restored");
+    assert.equal(postEpoch1.headTagCount, baseline.headTagCount, "head baseline children must be restored");
+    assert.equal(postEpoch1.bodyTagCount, baseline.bodyTagCount, "body baseline children must be restored");
+    assert.equal(postEpoch1.hasSpan, false, "injected span inside detached head must be pruned");
+
+    // 5. Synchronous rejections in createImageBitmap / HTMLImageElement.decode / decodeAudioData must be epoch-gated
+    //    when an evaluation throws synchronously (no post-teardown microtask execution).
+    const epoch2 = (await invokeRender(host.page, "check", {
+      code: `
+        createImageBitmap(new Blob(['ab'])).catch(() => { globalThis.__p71BitmapLeak = true; });
+        const img = new Image();
+        img.srcset = 'http://[::1';
+        img.decode().catch(() => { globalThis.__p71DecodeLeak = true; });
+        const oac2 = new OfflineAudioContext(1, 128, 48000);
+        oac2.decodeAudioData(new ArrayBuffer(0)).catch(() => { globalThis.__p71AudioLeak = true; });
+        throw new Error('intentional-abort');
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(epoch2.ok, false, "epoch2 should fail with intentional-abort");
+
+    await new Promise((r) => setTimeout(r, 20));
+    const leaks = await host.page.evaluate(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      const g = globalThis as unknown as Record<string, unknown>;
+      return {
+        bitmap: g.__p71BitmapLeak ?? false,
+        imgDecode: g.__p71DecodeLeak ?? false,
+        audioDecode: g.__p71AudioLeak ?? false,
+      };
+    });
+    assert.equal(leaks.bitmap, false, "createImageBitmap synchronous rejection must not execute after eval teardown");
+    assert.equal(leaks.imgDecode, false, "HTMLImageElement.decode synchronous rejection must not execute after eval teardown");
+    assert.equal(leaks.audioDecode, false, "decodeAudioData synchronous rejection must not execute after eval teardown");
+  } finally {
+    await host.close();
+  }
+});

@@ -153,6 +153,50 @@ let _capturedMediaStreamTrackProto: Record<string, unknown> | null =
   typeof (globalThis as unknown as { MediaStreamTrack?: { prototype?: Record<string, unknown> } }).MediaStreamTrack === "function"
     ? ((globalThis as unknown as { MediaStreamTrack: { prototype?: Record<string, unknown> } }).MediaStreamTrack.prototype ?? null)
     : null;
+// Capture raw un-wrapped Node.prototype.{appendChild,insertBefore,removeChild} before
+// `installUntrustedFrameSandbox()` locks insertion guards so `installScopedEventListeners()`'s
+// `resetEpoch()` can safely re-attach detached baseline nodes (including `documentElement`,
+// `head`, `body`, `doctype`, and initial `<script>`/`<style>` tags) in exact baseline order.
+type RawNodeDomOps = {
+  appendChild?: (this: unknown, child: unknown) => unknown;
+  insertBefore?: (this: unknown, child: unknown, ref: unknown) => unknown;
+  removeChild?: (this: unknown, child: unknown) => unknown;
+};
+const _rawNodeDomOps = new _WeakMap<object, RawNodeDomOps>();
+function captureRawNodeDomOps(proto: object | null | undefined): void {
+  if (!proto || _ReflectApply(_WeakMapGet, _rawNodeDomOps, [proto]) !== undefined) return;
+  const ops: RawNodeDomOps = {};
+  const appendDesc = _ObjectGetOwnPropertyDescriptor(proto, "appendChild");
+  if (appendDesc && typeof appendDesc.value === "function") {
+    ops.appendChild = appendDesc.value as (this: unknown, child: unknown) => unknown;
+  }
+  const insertDesc = _ObjectGetOwnPropertyDescriptor(proto, "insertBefore");
+  if (insertDesc && typeof insertDesc.value === "function") {
+    ops.insertBefore = insertDesc.value as (this: unknown, child: unknown, ref: unknown) => unknown;
+  }
+  const removeDesc = _ObjectGetOwnPropertyDescriptor(proto, "removeChild");
+  if (removeDesc && typeof removeDesc.value === "function") {
+    ops.removeChild = removeDesc.value as (this: unknown, child: unknown) => unknown;
+  }
+  if (ops.appendChild || ops.insertBefore || ops.removeChild) {
+    _ReflectApply(_WeakMapSet, _rawNodeDomOps, [proto, ops]);
+  }
+}
+if (typeof Node !== "undefined" && Node.prototype) {
+  const claimDomOps = (globalThis as unknown as { __omnisynthClaimDomOps?: () => RawNodeDomOps | null })
+    .__omnisynthClaimDomOps;
+  if (typeof claimDomOps === "function") {
+    try {
+      const claimed = claimDomOps();
+      if (claimed && typeof claimed === "object" && (claimed.appendChild || claimed.insertBefore || claimed.removeChild)) {
+        _ReflectApply(_WeakMapSet, _rawNodeDomOps, [Node.prototype, claimed]);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  captureRawNodeDomOps(Node.prototype);
+}
 let _capturedFontFaceProto: Record<string, unknown> | null =
   typeof (globalThis as unknown as { FontFace?: { prototype?: Record<string, unknown> } }).FontFace === "function"
     ? ((globalThis as unknown as { FontFace: { prototype?: Record<string, unknown> } }).FontFace.prototype ?? null)
@@ -2280,6 +2324,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   };
 
   if (typeof Node !== "undefined") {
+    captureRawNodeDomOps(Node.prototype);
     guardInsertion(Node.prototype, "appendChild", false);
     guardInsertion(Node.prototype, "insertBefore", false);
     guardInsertion(Node.prototype, "replaceChild", false);
@@ -2697,6 +2742,8 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const initialDomNodes = new _WeakSet<object>();
   const capturedDomContainers = new _WeakSet<object>();
   const capturedDomRoots: object[] = [];
+  const capturedDomChildren: Array<{ parent: object; children: object[] }> = [];
+  const capturedDomParentSet = new _WeakSet<object>();
   const capturedStyleSnapshots: Array<{ node: object; text: string; disabled?: boolean; media?: string; typeAttr?: string | null }> = [];
   const capturedStyleNodes = new _WeakSet<object>();
   const capturedCharDataSnapshots: Array<{ node: object; data: string }> = [];
@@ -2719,10 +2766,26 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const charDataDesc = charDataProto ? _ObjectGetOwnPropertyDescriptor(charDataProto, "data") : undefined;
   const origCharDataGet = charDataDesc?.get;
   const origCharDataSet = charDataDesc?.set;
+  const rawOps = nodeProto ? (_ReflectApply(_WeakMapGet, _rawNodeDomOps, [nodeProto]) as RawNodeDomOps | undefined) : undefined;
+  const nodeAppendChild =
+    rawOps?.appendChild ??
+    (nodeProto && typeof _ObjectGetOwnPropertyDescriptor(nodeProto, "appendChild")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(nodeProto, "appendChild")!.value as (this: unknown, child: unknown) => unknown)
+      : null);
+  const nodeInsertBefore =
+    rawOps?.insertBefore ??
+    (nodeProto && typeof _ObjectGetOwnPropertyDescriptor(nodeProto, "insertBefore")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(nodeProto, "insertBefore")!.value as (
+          this: unknown,
+          child: unknown,
+          ref: unknown,
+        ) => unknown)
+      : null);
   const nodeRemoveChild =
-    nodeProto && typeof _ObjectGetOwnPropertyDescriptor(nodeProto, "removeChild")?.value === "function"
+    rawOps?.removeChild ??
+    (nodeProto && typeof _ObjectGetOwnPropertyDescriptor(nodeProto, "removeChild")?.value === "function"
       ? (_ObjectGetOwnPropertyDescriptor(nodeProto, "removeChild")!.value as (this: unknown, child: unknown) => unknown)
-      : null;
+      : null);
   const docProtoForAnim =
     typeof target.Document === "function"
       ? ((target.Document as { prototype?: Record<string, unknown> }).prototype ?? null)
@@ -3055,7 +3118,16 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       return false;
     }
     let clean = true;
+    const directChildren: object[] = [];
+    const recordChildren = !insideStyle && !(_ReflectApply(_WeakSetHas, capturedDomParentSet, [root]) as boolean);
+    let snapIdx = -1;
+    if (recordChildren) {
+      _ReflectApply(_WeakSetAdd, capturedDomParentSet, [root]);
+      snapIdx = capturedDomChildren.length;
+      capturedDomChildren[snapIdx] = { parent: root, children: directChildren };
+    }
     while (child && typeof child === "object") {
+      if (recordChildren) directChildren[directChildren.length] = child;
       _ReflectApply(_WeakSetAdd, initialDomNodes, [child]);
       snapshotBaselineElementAttrs(child);
       let childIsStyle = false;
@@ -4202,6 +4274,11 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       for (let ri = 0; ri < capturedDomRoots.length; ri++) {
         pruneIfNew(capturedDomRoots[ri]);
       }
+      // Also prune every captured baseline parent directly so non-baseline nodes appended inside
+      // a detached baseline subtree (e.g. a detached `<title>` or `<body>`) are still removed.
+      for (let pi = 0; pi < capturedDomChildren.length; pi++) {
+        pruneIfNew(capturedDomChildren[pi].parent);
+      }
       // Also prune any replacement live document roots (when the corresponding baseline root was
       // cleanly captured and untrusted code later swapped documentElement/head/body) so added
       // nodes/styles inside the replacement tree cannot survive epoch reset, while never pruning
@@ -4214,6 +4291,101 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       }
       if (capturedBodyEl && liveBodyElObj && liveBodyElObj !== capturedBodyEl && (_ReflectApply(_WeakSetHas, capturedDomContainers, [capturedBodyEl]) as boolean)) {
         pruneIfNew(liveBodyElObj);
+      }
+      // Restore baseline DOM parent/child structure in exact order so detaching or reparenting
+      // baseline nodes (`doctype`, `documentElement`, `head`, `body`, `<title>`, `<style>`, etc.)
+      // cannot persist across epochs or create a cross-epoch structural channel.
+      if (nodeInsertBefore || nodeAppendChild) {
+        const childrenMatchBaseline = (parent: object, expected: object[]): boolean => {
+          let cur: unknown;
+          try {
+            cur = _ReflectApply(nodeFirstChildGet, parent, []);
+          } catch {
+            return true;
+          }
+          for (let ei = 0; ei < expected.length; ei++) {
+            if (cur !== expected[ei]) return false;
+            try {
+              cur = _ReflectApply(nodeNextSiblingGet, cur as object, []);
+            } catch {
+              return false;
+            }
+          }
+          return cur === null || cur === undefined;
+        };
+        const mismatchedIndices: number[] = [];
+        for (let pi = 0; pi < capturedDomChildren.length; pi++) {
+          const snap = capturedDomChildren[pi];
+          if (!childrenMatchBaseline(snap.parent, snap.children)) {
+            mismatchedIndices[mismatchedIndices.length] = pi;
+          }
+        }
+        if (mismatchedIndices.length > 0) {
+          // Phase A: detach any misplaced child from mismatched baseline parents first so
+          // restoring `Document` children (e.g. `doctype` + `documentElement`) cannot hit
+          // `HierarchyRequestError` due to a foreign baseline element temporarily attached.
+          for (let mi = 0; mi < mismatchedIndices.length; mi++) {
+            const snap = capturedDomChildren[mismatchedIndices[mi]];
+            const expectedSet = new _WeakSet<object>();
+            for (let ei = 0; ei < snap.children.length; ei++) {
+              _ReflectApply(_WeakSetAdd, expectedSet, [snap.children[ei]]);
+            }
+            let cur: unknown;
+            try {
+              cur = _ReflectApply(nodeFirstChildGet, snap.parent, []);
+            } catch {
+              continue;
+            }
+            while (cur && typeof cur === "object") {
+              let next: unknown = null;
+              try {
+                next = _ReflectApply(nodeNextSiblingGet, cur, []);
+              } catch {
+                next = null;
+              }
+              if (!(_ReflectApply(_WeakSetHas, expectedSet, [cur]) as boolean)) {
+                try {
+                  _ReflectApply(nodeRemoveChild, snap.parent, [cur]);
+                } catch {
+                  /* ignore */
+                }
+              }
+              cur = next;
+            }
+          }
+          // Phase B: re-attach and reorder baseline children in captured top-down order.
+          for (let mi = 0; mi < mismatchedIndices.length; mi++) {
+            const snap = capturedDomChildren[mismatchedIndices[mi]];
+            let cursor: unknown = null;
+            try {
+              cursor = _ReflectApply(nodeFirstChildGet, snap.parent, []);
+            } catch {
+              continue;
+            }
+            for (let ei = 0; ei < snap.children.length; ei++) {
+              const expectedChild = snap.children[ei];
+              if (cursor === expectedChild) {
+                try {
+                  cursor = _ReflectApply(nodeNextSiblingGet, cursor as object, []);
+                } catch {
+                  cursor = null;
+                }
+                continue;
+              }
+              try {
+                if (cursor && nodeInsertBefore) {
+                  _ReflectApply(nodeInsertBefore, snap.parent, [expectedChild, cursor]);
+                } else if (nodeAppendChild) {
+                  _ReflectApply(nodeAppendChild, snap.parent, [expectedChild]);
+                } else if (nodeInsertBefore) {
+                  _ReflectApply(nodeInsertBefore, snap.parent, [expectedChild, null]);
+                }
+              } catch {
+                /* ignore non-standard node */
+              }
+            }
+          }
+        }
       }
       for (let si = 0; si < capturedStyleSnapshots.length; si++) {
         const snap = capturedStyleSnapshots[si];

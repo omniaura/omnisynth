@@ -1393,7 +1393,7 @@ test("Pass 35: Hydra hides callable o0 regl FBO/buffer handles from sketches and
   const hydraMainSrc = read("hydra/main.ts");
   assert.match(hydraMainSrc, /autoLoop:\s*false/);
   assert.match(hydraMainSrc, /_requestAnimationFrame\(runFrameLoop\);\s*\n\s*try\s*\{\s*\n\s*tickFrame\(dt\);/);
-  assert.match(hydraMainSrc, /catch\s*\(err\)\s*\{[\s\S]{0,600}resetSketch\(\);[\s\S]{0,400}activeEvalId = null;/);
+  assert.match(hydraMainSrc, /catch\s*\(err\)\s*\{[\s\S]{0,600}(?:resetSketch|cleanupSketchState)\(\);[\s\S]{0,400}activeEvalId = null;/);
   // 5. hydra/main.ts snapshots initialHostGlobalKeys so Sketch 1 defining globalThis.osc cannot hijack Sketch 2.
   assert.match(hydraMainSrc, /initialHostGlobalKeys/);
   assert.doesNotMatch(hydraMainSrc, /!\(key in globalThis\)/);
@@ -2892,4 +2892,12 @@ test("Pass 70: Hydra assertSafeHydraSourceSrc rejects reparented native canvas/m
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
   assert.equal(run.status, 0, `Hydra Pass 70 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /HYDRA_PASS70_OK/);
+});
+
+test("Pass 71: Hydra runFrameLoop error catch delegates to fault-isolated cleanupSketchState()", () => {
+  const src = readFileSync(join(ROOT, "hydra/main.ts"), "utf8");
+  const loopMatch = src.match(/const runFrameLoop =[\s\S]*?catch \(err\) \{([\s\S]*?)if \(activeEvalId !== null\)/);
+  assert.ok(loopMatch, "runFrameLoop catch block must exist in hydra/main.ts");
+  assert.match(loopMatch[1], /cleanupSketchState\(\);/, "runFrameLoop catch must call cleanupSketchState()");
+  assert.doesNotMatch(loopMatch[1], /clearSketchTimers\(\);/, "runFrameLoop catch must not invoke bare teardown steps");
 });

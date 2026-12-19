@@ -560,11 +560,7 @@ const runFrameLoop = (now: number) => {
     // Stop and reset the offending sketch after a per-frame sandbox violation (e.g. `.out()` or
     // `output.render()` called from a uniform/update callback) so it cannot throw uncaught on
     // every 60 Hz animation frame, and report the failure once to the parent.
-    clearSketchTimers();
-    resetSketch();
-    restoreHydraSurface();
-    scrubUntrustedGlobals();
-    graphicsGuards.revokeTrackedBlobUrls();
+    cleanupSketchState();
     if (activeEvalId !== null) {
       const failedId = activeEvalId;
       activeEvalId = null;

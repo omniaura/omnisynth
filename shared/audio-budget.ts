@@ -71,6 +71,7 @@ const _u8Subarray = Uint8Array.prototype.subarray;
 const _DataView = DataView;
 const _dvGetFloat64 = DataView.prototype.getFloat64;
 const _Float32Array = typeof Float32Array === "function" ? Float32Array : undefined;
+const _Float64Array = typeof Float64Array === "function" ? Float64Array : undefined;
 const _SymbolIterator = Symbol.iterator;
 const _SymbolHasInstance = Symbol.hasInstance;
 const _ArrayBufferProto = ArrayBuffer.prototype;
@@ -567,7 +568,7 @@ function estimateWav(b: Uint8Array, maxSamples: number, targetSampleRate: number
     for (let i = 0; i < dataSlices.length; i++) {
       const slice = _ReflectApply(_u8Subarray, b, [dataSlices[i].start, dataSlices[i].end]) as Uint8Array;
       const rem = maxSamples - mp3Samples;
-      const est = estimateMp3(slice, rem, targetSampleRate, 2048, 2048);
+      const est = estimateMp3(slice, rem, targetSampleRate, 2048, 2048, false);
       if (!est.ok) return est;
       mp3Samples += est.samples;
       if (!_isFinite(mp3Samples) || mp3Samples > maxSamples) {
@@ -1612,10 +1613,14 @@ function estimateMp3(
   targetSampleRate: number,
   maxTotalSkipped = 1024,
   maxConsecutiveSkipped = 256,
+  allowLeadingId3 = true,
 ): { ok: true; samples: number } | { ok: false; reason: string } {
-  const id3 = skipLeadingId3v2Checked(b);
-  if (!id3.ok) return id3;
-  const startPos = id3.pos;
+  let startPos = 0;
+  if (allowLeadingId3) {
+    const id3 = skipLeadingId3v2Checked(b);
+    if (!id3.ok) return id3;
+    startPos = id3.pos;
+  }
   let pos = startPos;
 
   let totalSamples = 0;
@@ -1983,6 +1988,9 @@ function parseAc3FrameHeader(
   }
   if (bsid <= 16) {
     // Enhanced AC-3 (E-AC-3)
+    const strmtyp = (b[pos + 2] >> 6) & 0x03;
+    // ATSC A/52 Annex E & FFmpeg `ff_ac3_parse_header`: strmtyp === 3 (EAC3_FRAME_TYPE_RESERVED) is invalid.
+    if (strmtyp === 3) return null;
     const frmsiz = ((b[pos + 2] & 0x07) << 8) | b[pos + 3];
     const frameSize = (frmsiz + 1) * 2;
     if (frameSize < 8 || pos + frameSize > end) return null;
@@ -3984,7 +3992,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               } catch {
                 /* ignore callback throw */
               }
-              return _PromiseReject(err);
+              return gateEpochPromise(_PromiseReject(err), ownerEpoch);
             }
             if (soundfontNullOnError && typeof success === "function") {
               try {
@@ -3992,9 +4000,9 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               } catch {
                 /* ignore callback throw */
               }
-              return _PromiseResolve(null as unknown as AudioBuffer);
+              return gateEpochPromise(_PromiseResolve(null as unknown as AudioBuffer), ownerEpoch);
             }
-            return _PromiseReject(err);
+            return gateEpochPromise(_PromiseReject(err), ownerEpoch);
           };
 
           let byteLength: number;
@@ -4449,15 +4457,18 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
 
   const sanitizeAudioNodeOptions = (rec: Record<string, unknown>, clean: Record<string, unknown>): number | undefined => {
     let chCount: number | undefined;
-    if (rec.channelCount !== undefined) {
+    const rawChCount = rec.channelCount;
+    if (rawChCount !== undefined) {
       // Per WebIDL, AudioNodeOptions.channelCount is `unsigned long` (ToUint32); normalize before
       // budget calculation and native forwarding so negative values cannot wrap to 32 channels.
-      const raw = _Number(rec.channelCount);
+      const raw = _Number(rawChCount);
       chCount = _isFinite(raw) ? raw >>> 0 : raw;
       clean.channelCount = chCount;
     }
-    if (rec.channelCountMode !== undefined) clean.channelCountMode = _String(rec.channelCountMode);
-    if (rec.channelInterpretation !== undefined) clean.channelInterpretation = _String(rec.channelInterpretation);
+    const rawChMode = rec.channelCountMode;
+    if (rawChMode !== undefined) clean.channelCountMode = _String(rawChMode);
+    const rawChInterp = rec.channelInterpretation;
+    if (rawChInterp !== undefined) clean.channelInterpretation = _String(rawChInterp);
     return chCount;
   };
 
@@ -4530,6 +4541,56 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   };
   const sanitizePeriodicWaveSequence = (value: unknown, label: string): unknown =>
     sanitizeFloat32Sequence(value, maxPeriodicWaveLength, label);
+
+  const MAX_IIR_FILTER_COEFFS = 20;
+  const sanitizeDoubleSequence = (value: unknown, maxLen: number, label: string): unknown => {
+    if (value === undefined || !_Float64Array) return value;
+    const taLen = readTypedArrayLength(value);
+    if (taLen !== null) {
+      if (taLen > maxLen) {
+        throw new _RangeError(`${label} length (${taLen}) exceeds maximum ${maxLen}.`);
+      }
+      const copy = new _Float64Array(taLen);
+      const src = value as ArrayLike<number>;
+      for (let i = 0; i < taLen; i++) copy[i] = _Number(src[i]);
+      return copy;
+    }
+    if (_ArrayIsArray(value)) {
+      const rawLen = _Number(value.length);
+      if (!_isFinite(rawLen) || rawLen < 0 || rawLen > maxLen) {
+        throw new _RangeError(`${label} length (${rawLen}) exceeds maximum ${maxLen}.`);
+      }
+      const len = rawLen >>> 0;
+      const copy = new _Float64Array(len);
+      for (let i = 0; i < len; i++) copy[i] = _Number(value[i]);
+      return copy;
+    }
+    if (isWebIdlObject(value)) {
+      const iterFn = (value as Record<PropertyKey, unknown>)[_SymbolIterator];
+      if (typeof iterFn === "function") {
+        const iter = _ReflectApply(iterFn as () => Iterator<unknown>, value, []);
+        const buf = new _Float64Array(maxLen);
+        let count = 0;
+        while (true) {
+          const step = iter.next();
+          if (step.done) break;
+          if (count >= maxLen) {
+            try {
+              iter.return?.();
+            } catch {
+              /* ignore */
+            }
+            throw new _RangeError(`${label} length exceeds maximum ${maxLen}.`);
+          }
+          buf[count++] = _Number(step.value);
+        }
+        const out = new _Float64Array(count);
+        for (let i = 0; i < count; i++) out[i] = buf[i];
+        return out;
+      }
+    }
+    return value;
+  };
 
   // --- DelayNode, createDelay, createFeedbackDelay, adjustLength, and AudioNode.channelCount/Mode ---
 
@@ -5063,7 +5124,8 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           if (arguments.length >= 3 && isWebIdlObject(constraints)) {
             const cleanConstraints = _ObjectCreate(null) as Record<string, unknown>;
             const rec = constraints as Record<string, unknown>;
-            if (rec.disableNormalization !== undefined) cleanConstraints.disableNormalization = _Boolean(rec.disableNormalization);
+            const rawDisableNorm = rec.disableNormalization;
+            if (rawDisableNorm !== undefined) cleanConstraints.disableNormalization = _Boolean(rawDisableNorm);
             fwd = [cleanReal, cleanImag, cleanConstraints];
           } else {
             fwd = [cleanReal, cleanImag];
@@ -5077,6 +5139,22 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             rollback();
             throw err;
           }
+        },
+      });
+    }
+
+    const ciirDesc = _ObjectGetOwnPropertyDescriptor(proto, "createIIRFilter");
+    if (ciirDesc && typeof ciirDesc.value === "function" && ciirDesc.configurable !== false) {
+      const origCreateIirFilter = ciirDesc.value as (...args: unknown[]) => IIRFilterNode;
+      _ObjectDefineProperty(proto, "createIIRFilter", {
+        configurable: false,
+        writable: false,
+        enumerable: ciirDesc.enumerable ?? true,
+        value(this: BaseAudioContext, feedforward: unknown, feedback: unknown) {
+          if (arguments.length < 2) return _ReflectApply(origCreateIirFilter, this, arguments);
+          const cleanFf = sanitizeDoubleSequence(feedforward, MAX_IIR_FILTER_COEFFS, "IIRFilterNode feedforward");
+          const cleanFb = sanitizeDoubleSequence(feedback, MAX_IIR_FILTER_COEFFS, "IIRFilterNode feedback");
+          return _ReflectApply(origCreateIirFilter, this, [cleanFf, cleanFb]);
         },
       });
     }
@@ -5293,12 +5371,14 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           }
           const rec = rawOpts as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
-          if (rec.panningModel !== undefined) {
-            const pm = _String(rec.panningModel);
+          const rawPm = rec.panningModel;
+          if (rawPm !== undefined) {
+            const pm = _String(rawPm);
             clean.panningModel = pm;
             isHrtf = pm === "HRTF";
           }
-          if (rec.distanceModel !== undefined) clean.distanceModel = _String(rec.distanceModel);
+          const rawDm = rec.distanceModel;
+          if (rawDm !== undefined) clean.distanceModel = _String(rawDm);
           const pannerNumKeys = [
             "positionX",
             "positionY",
@@ -5315,7 +5395,8 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           ] as const;
           for (let pki = 0; pki < pannerNumKeys.length; pki++) {
             const numKey = pannerNumKeys[pki];
-            if (rec[numKey] !== undefined) clean[numKey] = _Number(rec[numKey]);
+            const rawNum = rec[numKey];
+            if (rawNum !== undefined) clean[numKey] = _Number(rawNum);
           }
           sanitizeAudioNodeOptions(rec, clean);
           fwd = [ctx, clean];
@@ -5401,14 +5482,16 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         } else if (typeof rawOpts === "object" || typeof rawOpts === "function") {
           const rec = rawOpts as unknown as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
-          if (rec.maxDelayTime !== undefined) {
-            mdt = _Number(rec.maxDelayTime);
+          const rawMdt = rec.maxDelayTime;
+          if (rawMdt !== undefined) {
+            mdt = _Number(rawMdt);
             if (!_isFinite(mdt) || mdt > maxDelaySeconds) {
               throw new _RangeError(`DelayNode maxDelayTime (${mdt}s) exceeds maximum ${maxDelaySeconds}s.`);
             }
             clean.maxDelayTime = mdt;
           }
-          if (rec.delayTime !== undefined) clean.delayTime = _Number(rec.delayTime);
+          const rawDelayTime = rec.delayTime;
+          if (rawDelayTime !== undefined) clean.delayTime = _Number(rawDelayTime);
           chCount = sanitizeAudioNodeOptions(rec, clean);
           if (clean.channelCountMode !== undefined) {
             mode = clean.channelCountMode as string;
@@ -5507,11 +5590,13 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         const rec = argArray[1] as Record<string, unknown>;
         const clean = _ObjectCreate(null) as Record<string, unknown>;
         let buf: unknown = undefined;
-        if (rec.buffer !== undefined) {
-          buf = rec.buffer;
+        const rawBuf = rec.buffer;
+        if (rawBuf !== undefined) {
+          buf = rawBuf;
           clean.buffer = buf;
         }
-        if (rec.disableNormalization !== undefined) clean.disableNormalization = _Boolean(rec.disableNormalization);
+        const rawDisableNorm = rec.disableNormalization;
+        if (rawDisableNorm !== undefined) clean.disableNormalization = _Boolean(rawDisableNorm);
         sanitizeAudioNodeOptions(rec, clean);
         const samples = buf ? readAudioBufferSamples(buf) * CONVOLVER_IR_SAMPLE_MULTIPLIER : 0;
         const rollback = budget.reserve(samples, "ConvolverNode");
@@ -5594,16 +5679,18 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         const rec = argArray[1] as Record<string, unknown>;
         const clean = _ObjectCreate(null) as Record<string, unknown>;
         let curveVal: unknown = undefined;
-        if (rec.curve !== undefined) {
+        const rawCurve = rec.curve;
+        if (rawCurve !== undefined) {
           // WaveShaperOptions.curve accepts WebIDL `sequence<float>` (TypedArray, Array, or iterable);
           // single-pass copy enforces maxWaveShaperCurveLength and blocks array/iterable bypasses & TOCTOU.
           curveVal =
-            rec.curve === null
+            rawCurve === null
               ? null
-              : sanitizeFloat32Sequence(rec.curve, maxWaveShaperCurveLength, "WaveShaperNode curve");
+              : sanitizeFloat32Sequence(rawCurve, maxWaveShaperCurveLength, "WaveShaperNode curve");
           clean.curve = curveVal;
         }
-        if (rec.oversample !== undefined) clean.oversample = _String(rec.oversample);
+        const rawOversample = rec.oversample;
+        if (rawOversample !== undefined) clean.oversample = _String(rawOversample);
         sanitizeAudioNodeOptions(rec, clean);
         const samples = checkCurveSamples(curveVal);
         const rollback = budget.reserve(samples, "WaveShaperNode");
@@ -5685,13 +5772,17 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         if (argArray.length >= 2 && isWebIdlObject(rawOpts)) {
           const rec = rawOpts as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
-          if (rec.fftSize !== undefined) {
-            fftSize = _Number(rec.fftSize);
+          const rawFftSize = rec.fftSize;
+          if (rawFftSize !== undefined) {
+            fftSize = _Number(rawFftSize);
             clean.fftSize = _isFinite(fftSize) && fftSize >= 0 && fftSize <= 32768 ? fftSize >>> 0 : fftSize;
           }
-          if (rec.minDecibels !== undefined) clean.minDecibels = _Number(rec.minDecibels);
-          if (rec.maxDecibels !== undefined) clean.maxDecibels = _Number(rec.maxDecibels);
-          if (rec.smoothingTimeConstant !== undefined) clean.smoothingTimeConstant = _Number(rec.smoothingTimeConstant);
+          const rawMinDb = rec.minDecibels;
+          if (rawMinDb !== undefined) clean.minDecibels = _Number(rawMinDb);
+          const rawMaxDb = rec.maxDecibels;
+          if (rawMaxDb !== undefined) clean.maxDecibels = _Number(rawMaxDb);
+          const rawSmooth = rec.smoothingTimeConstant;
+          if (rawSmooth !== undefined) clean.smoothingTimeConstant = _Number(rawSmooth);
           sanitizeAudioNodeOptions(rec, clean);
           fwd = [ctx, clean];
         } else {
@@ -5983,9 +6074,12 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         if (argArray.length >= 2 && isWebIdlObject(argArray[1])) {
           const rec = argArray[1] as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
-          if (rec.real !== undefined) clean.real = sanitizePeriodicWaveSequence(rec.real, "PeriodicWave real");
-          if (rec.imag !== undefined) clean.imag = sanitizePeriodicWaveSequence(rec.imag, "PeriodicWave imag");
-          if (rec.disableNormalization !== undefined) clean.disableNormalization = _Boolean(rec.disableNormalization);
+          const rawReal = rec.real;
+          if (rawReal !== undefined) clean.real = sanitizePeriodicWaveSequence(rawReal, "PeriodicWave real");
+          const rawImag = rec.imag;
+          if (rawImag !== undefined) clean.imag = sanitizePeriodicWaveSequence(rawImag, "PeriodicWave imag");
+          const rawDisableNorm = rec.disableNormalization;
+          if (rawDisableNorm !== undefined) clean.disableNormalization = _Boolean(rawDisableNorm);
           const lenOf = (v: unknown) => readTypedArrayLength(v) ?? (_ArrayIsArray(v) ? (v as unknown[]).length : 0);
           const samples = computeAudioSampleCount(2, _MathMax(lenOf(clean.real), lenOf(clean.imag)));
           const rollback = budget.reserve(samples, "PeriodicWave");
@@ -6114,46 +6208,51 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         } else if (isWebIdlObject(rawOpts)) {
           const rec = rawOpts as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
-          if (rec.numberOfInputs !== undefined) {
-            const n = _Number(rec.numberOfInputs);
+          const rawNumIn = rec.numberOfInputs;
+          if (rawNumIn !== undefined) {
+            const n = _Number(rawNumIn);
             if (!_isFinite(n) || n < 0 || n > MAX_AUDIO_WORKLET_NODE_BUSES) {
               throw new _RangeError(`AudioWorkletNode numberOfInputs (${n}) exceeds maximum ${MAX_AUDIO_WORKLET_NODE_BUSES}.`);
             }
             numIn = n >>> 0;
             clean.numberOfInputs = numIn;
           }
-          if (rec.numberOfOutputs !== undefined) {
-            const n = _Number(rec.numberOfOutputs);
+          const rawNumOut = rec.numberOfOutputs;
+          if (rawNumOut !== undefined) {
+            const n = _Number(rawNumOut);
             if (!_isFinite(n) || n < 0 || n > MAX_AUDIO_WORKLET_NODE_BUSES) {
               throw new _RangeError(`AudioWorkletNode numberOfOutputs (${n}) exceeds maximum ${MAX_AUDIO_WORKLET_NODE_BUSES}.`);
             }
             numOut = n >>> 0;
             clean.numberOfOutputs = numOut;
           }
-          if (rec.outputChannelCount !== undefined) {
-            const parsed = sanitizeOutputChannelCount(rec.outputChannelCount);
+          const rawOutCh = rec.outputChannelCount;
+          if (rawOutCh !== undefined) {
+            const parsed = sanitizeOutputChannelCount(rawOutCh);
             clean.outputChannelCount = parsed.list;
             outChTotal = parsed.total;
           }
-          if (rec.parameterData !== undefined) {
-            if (isWebIdlObject(rec.parameterData)) {
-              const rawPd = rec.parameterData as Record<string, unknown>;
-              const keys = _ObjectKeys(rawPd);
+          const rawPd = rec.parameterData;
+          if (rawPd !== undefined) {
+            if (isWebIdlObject(rawPd)) {
+              const pdObj = rawPd as Record<string, unknown>;
+              const keys = _ObjectKeys(pdObj);
               if (keys.length > 256) {
                 throw new _RangeError(`AudioWorkletNode parameterData exceeds maximum 256 entries.`);
               }
               const cleanPd = _ObjectCreate(null) as Record<string, number>;
               for (let i = 0; i < keys.length; i++) {
-                cleanPd[keys[i]] = _Number(rawPd[keys[i]]);
+                cleanPd[keys[i]] = _Number(pdObj[keys[i]]);
               }
               clean.parameterData = cleanPd;
             } else {
-              clean.parameterData = rec.parameterData;
+              clean.parameterData = rawPd;
             }
           }
-          if (rec.processorOptions !== undefined) {
+          const rawProcOpts = rec.processorOptions;
+          if (rawProcOpts !== undefined) {
             clean.processorOptions = sanitizeUntrustedStructuredClone(
-              rec.processorOptions,
+              rawProcOpts,
               "AudioWorkletNode processorOptions",
             );
           }
@@ -6208,6 +6307,50 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     if (!gDesc || gDesc.configurable !== false) {
       _ObjectDefineProperty(globalThis, "AudioWorkletNode", {
         value: CappedAudioWorkletNode,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+  }
+
+  // --- IIRFilterNode constructor (cap WebIDL sequence<double> materialization before Blink's >20 check) ---
+
+  const NativeIIRFilterNode = typeof IIRFilterNode !== "undefined" ? IIRFilterNode : undefined;
+  if (NativeIIRFilterNode) {
+    const CappedIIRFilterNode: typeof IIRFilterNode = new _Proxy(NativeIIRFilterNode, {
+      construct(target, argArray, newTarget): IIRFilterNode {
+        const nt = newTarget === CappedIIRFilterNode ? target : newTarget;
+        if (argArray.length >= 2 && isWebIdlObject(argArray[1])) {
+          const rec = argArray[1] as Record<string, unknown>;
+          const clean = _ObjectCreate(null) as Record<string, unknown>;
+          const rawFf = rec.feedforward;
+          if (rawFf !== undefined) {
+            clean.feedforward = sanitizeDoubleSequence(rawFf, MAX_IIR_FILTER_COEFFS, "IIRFilterNode feedforward");
+          }
+          const rawFb = rec.feedback;
+          if (rawFb !== undefined) {
+            clean.feedback = sanitizeDoubleSequence(rawFb, MAX_IIR_FILTER_COEFFS, "IIRFilterNode feedback");
+          }
+          sanitizeAudioNodeOptions(rec, clean);
+          return _ReflectConstruct(target, [argArray[0], clean], nt) as IIRFilterNode;
+        }
+        return _ReflectConstruct(target, argArray, nt) as IIRFilterNode;
+      },
+    });
+    const ctorDesc = _ObjectGetOwnPropertyDescriptor(NativeIIRFilterNode.prototype, "constructor");
+    if (!ctorDesc || ctorDesc.configurable !== false) {
+      _ObjectDefineProperty(NativeIIRFilterNode.prototype, "constructor", {
+        value: CappedIIRFilterNode,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+    const gDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "IIRFilterNode");
+    if (!gDesc || gDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "IIRFilterNode", {
+        value: CappedIIRFilterNode,
         writable: false,
         configurable: false,
         enumerable: false,
@@ -6389,6 +6532,7 @@ const WEB_AUDIO_LOCKED_INTERFACES: readonly string[] = [
   "AudioParam",
   "AudioParamMap",
   "AudioBuffer",
+  "Worklet",
   "AudioWorklet",
   "AudioWorkletNode",
   "AudioDestinationNode",

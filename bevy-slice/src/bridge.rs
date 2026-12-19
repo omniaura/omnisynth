@@ -65,10 +65,7 @@ fn is_valid_http_header_value(value: &str) -> bool {
 }
 
 fn is_valid_http_request_target(target: &str) -> bool {
-    !target.is_empty()
-        && target
-            .bytes()
-            .all(|b| b > 0x20 && b < 0x7f)
+    !target.is_empty() && target.bytes().all(|b| b > 0x20 && b < 0x7f)
 }
 
 fn parse_http_head(head_bytes: &[u8]) -> Result<ParsedHead, u16> {
@@ -424,7 +421,10 @@ fn create_private_dir(directory: &Path) -> std::io::Result<()> {
         opts.custom_flags(0x8000 | 0x4000); // O_NOFOLLOW | O_DIRECTORY
         #[cfg(not(any(
             target_os = "macos",
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         )))]
         compile_error!("Unsupported Unix target: define O_NOFOLLOW | O_DIRECTORY flags explicitly");
         let dir_file = opts.open(&normalized)?;
@@ -483,7 +483,10 @@ fn read_bridge_discovery_bounded(path: &Path) -> Option<String> {
         unix,
         not(any(
             target_os = "macos",
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
         ))
     ))]
     compile_error!("Unsupported Unix target: define O_NOFOLLOW | O_NONBLOCK flags explicitly");
@@ -871,7 +874,9 @@ impl Bridge {
                     }
                 }
                 pending = next_pending;
-                if !read_progressed && (accepted == 0 || pending.len() >= MAX_PENDING_UNAUTH_CONNECTIONS) {
+                if !read_progressed
+                    && (accepted == 0 || pending.len() >= MAX_PENDING_UNAUTH_CONNECTIONS)
+                {
                     thread::sleep(Duration::from_millis(5));
                 }
             }

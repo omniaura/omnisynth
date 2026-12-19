@@ -409,6 +409,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     // 0 = none, 1 = saw `function`, 2 = saw `*`, 3 = saw optional name.
     let fnExprHeader = 0;
     let fnExprFromAwaitNl = false;
+    let prevWasAmbiguousForOf = false;
     let sawLineTerm = false;
 
     const resetTransientState = () => {
@@ -428,6 +429,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       prevClosedAmbiguousBrace = false;
       prevWasModuleSpec = false;
       prevWasPrefixUpdate = false;
+      prevWasAmbiguousForOf = false;
       fnExprHeader = 0;
       fnExprFromAwaitNl = false;
       sawLineTerm = false;
@@ -441,7 +443,10 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     const abortPendingForAwaitUsing = () => {
       if (isInForHeader()) {
         const st = forAwaitUsingState[parenLen - 1];
-        if (st === 1 || st === 2) {
+        // When `st === 1` (`for (await` followed by `.` / `[`), `await` may be an IdentifierReference
+        // in `for (await.x of /re/)` or `for (await[0] of /re/)`, so keep `forCanBeOf` intact.
+        // Only `st === 2` (`for (await using` followed by a non-identifier) cannot be `for-of`.
+        if (st === 2) {
           forCanBeOf[parenLen - 1] = false;
         }
         if (st) forAwaitUsingState[parenLen - 1] = 0;
@@ -650,7 +655,9 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (c === 47 && allowRegex) {
         const start = i;
         if (
-          (regexViaVarDecl || (prevKind === "ident" && (prevValue === "await" || prevValue === "yield"))) &&
+          (regexViaVarDecl ||
+            prevWasAmbiguousForOf ||
+            (prevKind === "ident" && (prevValue === "await" || prevValue === "yield"))) &&
           recordAmbiguousDiv !== null
         ) {
           setArrElem(recordAmbiguousDiv, recordAmbiguousDiv.length, start);
@@ -890,7 +897,11 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
               isAwaitUsingLead = true;
             } else {
               forAwaitUsingState[parenLen - 1] = 0;
-              forCanBeOf[parenLen - 1] = false;
+              // `for (await of /re/)` is valid in non-async functions (strict & sloppy), so only
+              // clear `forCanBeOf` when the identifier following `await` is not `of`.
+              if (prevWasMember || word !== "of") {
+                forCanBeOf[parenLen - 1] = false;
+              }
             }
           } else if (awSt === 2) {
             if (!prevWasMember && !sawLineTerm) {
@@ -921,12 +932,26 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
                 prevValue !== "const" &&
                 prevValue !== "class" &&
                 prevValue !== "function" &&
-                !EXPR_KEYWORDS[prevValue]))) ||
+                (!EXPR_KEYWORDS[prevValue] || prevValue === "await" || prevValue === "yield")))) ||
             (prevKind === "punct" && (prevValue === "]" || prevValue === "}" || prevValue === ")")));
+        // `for (await of /...)` and `for (yield of /...)` are context-dependent: in non-async/non-generator
+        // functions `of` is the `for-of` keyword (so `/` is RegExp), whereas in async/generator functions
+        // `await of / 1` / `yield of / 1` parses `/` as division. Dual-verify `/` as division too.
+        const isAmbiguousForOf =
+          isForOf &&
+          prevKind === "ident" &&
+          !prevWasMemberIdent &&
+          (prevValue === "await" || prevValue === "yield");
         if (
           inForHeader &&
           !isAwaitUsingLead &&
-          (isForOf || (!prevWasMember && EXPR_KEYWORDS[word] && word !== "new" && word !== "extends"))
+          (isForOf ||
+            (!prevWasMember &&
+              EXPR_KEYWORDS[word] &&
+              word !== "new" &&
+              word !== "extends" &&
+              word !== "await" &&
+              word !== "yield"))
         ) {
           forCanBeOf[parenLen - 1] = false;
         }
@@ -1058,6 +1083,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         prevWasObjKw = (!prevWasMember && Boolean(OBJ_KEYWORDS[word])) || isForOf || isExportDefault;
         prevWasAsiExprKw = !prevWasMember && (word === "return" || word === "yield");
         prevWasAwait = !prevWasMember && word === "await";
+        prevWasAmbiguousForOf = isAmbiguousForOf;
         prevWasBreakContinue = nextBreakContinue;
         prevWasMemberIdent = prevWasMember;
         prevWasExport = !prevWasMember && word === "export";

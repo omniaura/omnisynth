@@ -2456,3 +2456,115 @@ test("Pass 66: HydraSource init() params getter and tick() own-getter TOCTOU can
   assert.equal(run.status, 0, `Hydra Pass 66 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /HYDRA_PASS66_OK/);
 });
+
+test("Pass 67: Hydra rejects shadowed own data/options on ImageData, snapshots ImageData pixels into private TypedArrays, and cleans up failed evaluate()", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const hydraHardeningUrl = pathToFileURL(join(ROOT, "hydra/hardening.ts")).href;
+  const genFactoryUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href;
+  const outputUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href;
+  const sourceUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import GeneratorFactory from ${JSON.stringify(genFactoryUrl)};
+    import Output from ${JSON.stringify(outputUrl)};
+    import HydraSource from ${JSON.stringify(sourceUrl)};
+
+    // Provide minimal DOM-like constructors so assertSafeHydraSourceSrc takes the browser DOM branch.
+    class FakeHTMLCanvasElement { get width() { return 1; } get height() { return 1; } }
+    class FakeImageData {
+      constructor(w, h) {
+        this._w = w; this._h = h;
+        this._d = new Uint8ClampedArray(w * h * 4);
+        this._d.fill(42);
+      }
+      get width() { return this._w; }
+      get height() { return this._h; }
+      get data() { return this._d; }
+      get [Symbol.toStringTag]() { return "ImageData"; }
+    }
+    globalThis.HTMLCanvasElement = FakeHTMLCanvasElement;
+    globalThis.ImageData = FakeImageData;
+
+    const { hardenHydraRuntime } = await import(${JSON.stringify(hydraHardeningUrl)});
+
+    const uploadedInit = [];
+    const uploadedSub = [];
+    const fakeRegl = Object.assign(() => () => {}, {
+      framebuffer: () => ({ destroy() {}, color: [{ destroy() {}, subimage() {} }] }),
+      buffer: () => ({ destroy() {}, subdata() {} }),
+      texture: (opts) => {
+        if (opts && opts.data !== undefined) uploadedInit.push(opts);
+        return {
+          width: opts?.width ?? 1,
+          height: opts?.height ?? 1,
+          destroy() {},
+          resize(w, h) { this.width = w; this.height = h; },
+          subimage(src) { uploadedSub.push(src); },
+        };
+      },
+      prop: (k) => ({ prop: k }),
+      this: (k) => ({ this: k }),
+      destroy() {}, frame() {}, on() {},
+    });
+    const fakeCanvas = new FakeHTMLCanvasElement();
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const synth = {
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      render() {}, hush() {}, update: () => {}, afterUpdate: () => {},
+    };
+    const gen = new GeneratorFactory({
+      defaultOutput: outputs[0],
+      defaultUniforms: { time: fakeRegl.prop("time"), resolution: fakeRegl.prop("resolution") },
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    hydraObj.generator = gen;
+    hydraObj.synth = synth;
+    synth.setFunction = gen.setFunction.bind(gen);
+    hardenHydraRuntime(hydraObj, synth);
+
+    // 1. Own shadowed data (NDArray or cyclic array) or type/copy option on native ImageData must be rejected.
+    const imgNd = new ImageData(1, 1);
+    Object.defineProperty(imgNd, "data", { value: { data: [0], shape: [8192, 8192, 4], stride: [0, 0, 0], offset: 0 } });
+    assert.throws(() => synth.s0.init({ src: imgNd, dynamic: true }), /shadowed texture properties|NDArray/i);
+
+    const imgCyc = new ImageData(1, 1);
+    const cyc = []; cyc[0] = cyc;
+    Object.defineProperty(imgCyc, "data", { value: cyc });
+    assert.throws(() => synth.s0.init({ src: imgCyc, dynamic: true }), /shadowed texture properties|NDArray/i);
+
+    const imgOpt = new ImageData(1, 1);
+    Object.defineProperty(imgOpt, "type", { value: "float" });
+    assert.throws(() => synth.s0.init({ src: imgOpt, dynamic: true }), /shadowed texture properties|NDArray/i);
+
+    // 2. Clean native ImageData succeeds AND is snapshotted into a private Uint8ClampedArray (never raw ImageData).
+    const imgOk = new ImageData(2, 2);
+    synth.s0.init({ src: imgOk, dynamic: true });
+    assert.equal(uploadedInit.length, 1);
+    assert.ok(uploadedInit[0].data instanceof Uint8ClampedArray, "init() must snapshot ImageData into Uint8ClampedArray");
+    assert.notEqual(uploadedInit[0].data, imgOk.data, "init() snapshot must copy pixels into a private buffer");
+    assert.equal(uploadedInit[0].width, 2);
+    assert.equal(uploadedInit[0].height, 2);
+    synth.s0.tick();
+    assert.equal(uploadedSub.length, 1);
+    assert.ok(uploadedSub[0] instanceof Uint8ClampedArray, "tick() must pass private Uint8ClampedArray to tex.subimage()");
+    assert.notEqual(uploadedSub[0], imgOk.data);
+
+    // 3. Post-init shadowing of imgOk.data must be caught on tick().
+    Object.defineProperty(imgOk, "data", { value: cyc });
+    assert.throws(() => synth.s0.tick(), /shadowed texture properties|NDArray/i);
+
+    console.log("HYDRA_PASS67_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 67 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS67_OK/);
+
+  // 4. Verify hydra/main.ts runs cleanupSketchState() in the message handler's catch block.
+  const hydraMainSrc = read("hydra/main.ts");
+  assert.match(hydraMainSrc, /function cleanupSketchState\(\): void/);
+  assert.match(hydraMainSrc, /catch \(error\) \{\s*activeEvalId = null;[\s\S]*?cleanupSketchState\(\);/);
+});

@@ -1703,31 +1703,42 @@ function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): 
       return resolve(d);
     }
   };
-  const blockedAppDirs = [canonicalDir(opts.userDataDir), canonicalDir(opts.bridgeDataDir)].filter(
-    (d): d is string => Boolean(d),
-  );
-  const dittoConfig = canonicalDir(opts.dittoConfigDir);
+  const addCanonicalAndLexical = (list: string[], rawDir: string | undefined) => {
+    if (!rawDir || !rawDir.trim()) return;
+    const canon = canonicalDir(rawDir);
+    if (canon && !list.includes(canon)) list.push(canon);
+    const lexical = resolve(rawDir);
+    if (!list.includes(lexical)) list.push(lexical);
+  };
+  const blockedAppDirs: string[] = [];
+  addCanonicalAndLexical(blockedAppDirs, opts.userDataDir);
+  addCanonicalAndLexical(blockedAppDirs, opts.bridgeDataDir);
+  const dittoConfigDirs: string[] = [];
+  addCanonicalAndLexical(dittoConfigDirs, opts.dittoConfigDir);
   const blockedDittoDesktopDirs: string[] = [];
   if (opts.dittoHomeDirs) {
     for (const rawHome of opts.dittoHomeDirs) {
-      const dir = canonicalDir(rawHome);
-      if (!dir) continue;
-      for (const sub of ["userdata", "secrets"]) {
-        blockedDittoDesktopDirs.push(canonicalDir(resolve(dir, sub)) ?? resolve(dir, sub));
+      const homeVariants: string[] = [];
+      addCanonicalAndLexical(homeVariants, rawHome);
+      for (const dir of homeVariants) {
+        for (const sub of ["userdata", "secrets"]) {
+          addCanonicalAndLexical(blockedDittoDesktopDirs, resolve(dir, sub));
+        }
       }
     }
   }
-  const blockedSysDirs = SENSITIVE_SYSTEM_DIRS.map((sysDir) => ({
-    sysDir,
-    blocked: canonicalDir(sysDir) ?? sysDir,
-  }));
+  const blockedSysDirs: Array<{ sysDir: string; blocked: string }> = [];
+  for (const sysDir of SENSITIVE_SYSTEM_DIRS) {
+    const canon = canonicalDir(sysDir) ?? sysDir;
+    blockedSysDirs.push({ sysDir, blocked: canon });
+    const lexical = resolve(sysDir);
+    if (lexical !== canon) {
+      blockedSysDirs.push({ sysDir, blocked: lexical });
+    }
+  }
   const homes: string[] = [];
   const addHome = (rawHome: string | undefined) => {
-    if (!rawHome || !rawHome.trim()) return;
-    const canon = canonicalDir(rawHome) ?? resolve(rawHome);
-    if (!homes.includes(canon)) homes.push(canon);
-    const lexical = resolve(rawHome);
-    if (!homes.includes(lexical)) homes.push(lexical);
+    addCanonicalAndLexical(homes, rawHome);
   };
   addHome(opts.home);
   if (opts.additionalHomes) {
@@ -1743,11 +1754,19 @@ function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): 
       }
     }
   }
-  const xdgConfig = canonicalDir(opts.xdgConfigHome);
+  const xdgConfigVariants: string[] = [];
+  addCanonicalAndLexical(xdgConfigVariants, opts.xdgConfigHome);
   const blockedXdgDirs: Array<{ sub: string; blocked: string }> = [];
-  if (xdgConfig) {
+  for (const xdgConfig of xdgConfigVariants) {
     for (const sub of SENSITIVE_XDG_CONFIG_SUBDIRS) {
-      blockedXdgDirs.push({ sub, blocked: canonicalDir(resolve(xdgConfig, sub)) ?? resolve(xdgConfig, sub) });
+      const canonSub = canonicalDir(resolve(xdgConfig, sub)) ?? resolve(xdgConfig, sub);
+      if (!blockedXdgDirs.some((e) => e.blocked === canonSub)) {
+        blockedXdgDirs.push({ sub, blocked: canonSub });
+      }
+      const lexSub = resolve(xdgConfig, sub);
+      if (lexSub !== canonSub && !blockedXdgDirs.some((e) => e.blocked === lexSub)) {
+        blockedXdgDirs.push({ sub, blocked: lexSub });
+      }
     }
   }
 
@@ -1755,8 +1774,8 @@ function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): 
     for (const dir of blockedAppDirs) {
       if (isInsideDir(candidate, dir)) return "access to OmniSynth application data is blocked";
     }
-    if (dittoConfig && isInsideDir(candidate, dittoConfig)) {
-      return "access to Ditto CLI configuration is blocked";
+    for (const dir of dittoConfigDirs) {
+      if (isInsideDir(candidate, dir)) return "access to Ditto CLI configuration is blocked";
     }
     for (const blocked of blockedDittoDesktopDirs) {
       if (isInsideDir(candidate, blocked)) return "access to Ditto Desktop data is blocked";

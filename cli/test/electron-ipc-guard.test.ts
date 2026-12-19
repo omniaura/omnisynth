@@ -8679,10 +8679,18 @@ test("Pass 35: worklet for-header/await-using lexer, MP4 non-soun hdlr audio pro
     ["for using x of /re/", 'for (using x of /`/g) {}\nimport "https://evil.example/k.js";\n// ` ) {}'],
   ] as const;
   for (const [label, src] of workletPayloads) {
-    const res = analyze(src);
+    let detected = false;
+    try {
+      const res = analyze(src);
+      detected = res.specifiers.some((s) => s.value.startsWith("https://evil.example/"));
+    } catch (err) {
+      // Context-dependent forms like `for (await of / 1 ...)` (RegExp in non-async functions,
+      // division in async functions) fail closed when the two parses disagree on import tokens.
+      detected = /Ambiguous newline division\/RegExp/i.test(String(err));
+    }
     assert.ok(
-      res.specifiers.some((s) => s.value.startsWith("https://evil.example/")),
-      `worklet analyzer must detect hidden static import for ${label}`,
+      detected,
+      `worklet analyzer must detect or fail closed on hidden static import for ${label}`,
     );
   }
 
@@ -20219,7 +20227,12 @@ test("Pass 66: createImageBitmap imageOrientation:'none' EXIF rotation enforceme
     ctx.font = "italic 24pt Georgia";
     assert.equal(ctx.font, "italic 24pt Georgia");
     assert.throws(() => { ctx.font = "100000px sans-serif"; }, /font size.*exceeds maximum/i);
-    assert.throws(() => { ctx.font = "50em sans-serif"; }, /font relative size.*exceeds maximum/i);
+    assert.throws(() => { ctx.font = "50em sans-serif"; }, /font relative size.*not allowed/i);
+    assert.throws(() => { ctx.font = "32em sans-serif"; }, /font relative size.*not allowed/i);
+    assert.throws(() => { ctx.font = "32rem sans-serif"; }, /font relative size.*not allowed/i);
+    assert.throws(() => { ctx.font = "3200% sans-serif"; }, /font relative size.*not allowed/i);
+    assert.throws(() => { ctx.font = "larger sans-serif"; }, /font relative size keyword.*not allowed/i);
+    assert.throws(() => { ctx.font = "inherit"; }, /font relative size keyword.*not allowed/i);
     assert.throws(() => { ctx.font = "calc(1000px) sans-serif"; }, /dynamic CSS/i);
 
     // (d) CanvasGradient.prototype.addColorStop stop count cap.
@@ -20232,4 +20245,236 @@ test("Pass 66: createImageBitmap imageOrientation:'none' EXIF rotation enforceme
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
   assert.equal(run.status, 0, `Pass 66 graphics subprocess failed:\n${run.stderr}`);
   assert.equal(run.stdout.trim(), "PASS66_GRAPHICS_OK");
+});
+
+test("Pass 67: dynamic import() blocks for (await/yield ... of /re/), SVG inherited marker/pattern bounds, PerformanceMark/mark/measure clone guard, live DOM collection & ancestorOrigins seals, premature br/deflate teardown, and lexical attachment dir blocking", async () => {
+  const { assertNoDynamicImport } = await import("../../shared/worklet-guard.ts");
+  // 1. Dynamic import() lexer: all for (await/yield ... of /re/) forms + reverse async/generator division forms.
+  const lexerPayloads = [
+    `"use strict"; function f(){ let await; for (await of /"/.test("x")?[1]:[]) return import("data:text/javascript,export const x=1"); // " )\n}`,
+    `"use strict"; function f(){ for (let await of /"/.test("x")?[1]:[]) return import("data:text/javascript,export const x=1"); // " )\n}`,
+    `"use strict"; function f(){ for (const await of /"/.test("x")?[1]:[]) return import("data:text/javascript,export const x=1"); // " )\n}`,
+    `"use strict"; function f(){ const await = {}; for (await.x of /"/.test("x")?[1]:[]) return import("data:text/javascript,export const x=1"); // " )\n}`,
+    `"use strict"; function f(){ const await = []; for (await[0] of /"/.test("x")?[1]:[]) return import("data:text/javascript,export const x=1"); // " )\n}`,
+    `function f(){ var yield; for (yield of /"/.test("x")?[1]:[]) return import("data:text/javascript,export const x=1"); // " )\n}`,
+    `function f(){ for (let yield of /"/.test("x")?[1]:[]) return import("data:text/javascript,export const x=1"); // " )\n}`,
+    `function f(){ const yield = {}; for (yield.x of /"/.test("x")?[1]:[]) return import("data:text/javascript,export const x=1"); // " )\n}`,
+    `async function f(of){ for (await of / 1; false;) {} import("data:text/javascript,export const x=1") / 1; }`,
+    `function* g(of){ for (yield of / 1; false;) {} import("data:text/javascript,export const x=1") / 1; }`,
+  ];
+  for (const payload of lexerPayloads) {
+    assert.throws(() => assertNoDynamicImport(payload, "Pass 67"), /Dynamic import\(\)/i, `must block: ${payload.slice(0, 60)}`);
+  }
+  assert.doesNotThrow(() =>
+    assertNoDynamicImport(`function f(){ let await; for (await of /a/g.exec("a") || []) console.log(await); }`, "Pass 67"),
+  );
+
+  // 2. SVG inherited presentation attributes (<g marker-mid>, <g marker-start>, <g fill>) and <use> inheritance.
+  const segs = " h1 h-1".repeat(200);
+  assert.equal(
+    inspectSvgPayload(
+      Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><filter id="f"><feGaussianBlur stdDeviation="64"/></filter><marker id="m" markerWidth="10" markerHeight="10"><rect width="10" height="10" filter="url(#f)"/></marker></defs><g marker-mid="url(#m)"><path stroke-width="8192" d="M0 0${segs}"/></g></svg>`,
+      ),
+    ).ok,
+    false,
+    "inherited <g marker-mid> vertex fan-out must be blocked",
+  );
+  assert.equal(
+    inspectSvgPayload(
+      Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><filter id="f"><feGaussianBlur stdDeviation="64"/></filter><marker id="m" markerWidth="10" markerHeight="10"><rect width="10" height="10" filter="url(#f)"/></marker></defs><g marker-start="url(#m)"><path stroke-width="200" d="M0 0 L10 10"/></g></svg>`,
+      ),
+    ).ok,
+    false,
+    "inherited <g marker-start> stroke-width scale amplification must be blocked",
+  );
+  assert.equal(
+    inspectSvgPayload(
+      Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><filter id="f"><feGaussianBlur stdDeviation="64"/></filter><marker id="m" markerWidth="10" markerHeight="10"><rect width="10" height="10" filter="url(#f)"/></marker><g id="g1"><path stroke-width="200" d="M0 0 L10 10"/></g></defs><g marker-start="url(#m)"><use href="#g1"/></g></svg>`,
+      ),
+    ).ok,
+    false,
+    "inherited <g marker-start><use href=#g1> stroke-width scale amplification must be blocked",
+  );
+  assert.equal(
+    inspectSvgPayload(
+      Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8" fill="red"/></pattern></defs><g fill="url(#p)"><g transform="scale(0.0001)"><rect width="8192" height="8192"/></g></g></svg>`,
+      ),
+    ).ok,
+    false,
+    "inherited <g fill=url(#p)> userSpaceOnUse micro-tile downscale must be blocked",
+  );
+  assert.equal(
+    inspectSvgPayload(
+      Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8" fill="red"/></pattern><g id="g1" transform="scale(0.0001)"><rect width="8192" height="8192"/></g></defs><g fill="url(#p)"><use href="#g1"/></g></svg>`,
+      ),
+    ).ok,
+    false,
+    "inherited <g fill=url(#p)><use href=#g1> userSpaceOnUse micro-tile downscale must be blocked",
+  );
+
+  // 3. shared/net.ts readBoundedIncomingBody destroys open response on premature br/deflate EOF.
+  const { readBoundedIncomingBody } = await import("../../shared/net.ts");
+  const { brotliCompressSync, deflateSync } = await import("node:zlib");
+  const { PassThrough } = await import("node:stream");
+  for (const [encoding, compressed] of [
+    ["br", brotliCompressSync(Buffer.from("hello-br"))],
+    ["deflate", deflateSync(Buffer.from("hello-deflate"))],
+  ] as const) {
+    const res = new PassThrough();
+    const result = await new Promise<{ err: Error | null; body?: Buffer; destroyed: boolean }>((resolve) => {
+      readBoundedIncomingBody(res as unknown as import("node:http").IncomingMessage, {
+        encoding,
+        maxBytes: 1024,
+        makeSizeError: () => new Error("too large"),
+        makeBudgetError: (e) => (e instanceof Error ? e : new Error(String(e))),
+        makePrematureCloseError: () => new Error("premature close"),
+        onDone: (err, body) => resolve({ err, body, destroyed: res.destroyed }),
+      });
+      res.write(Buffer.concat([compressed, Buffer.from("trailing-junk")]));
+    });
+    assert.equal(result.err, null);
+    assert.equal(result.destroyed, true, `${encoding} premature decompressor end must destroy open response stream`);
+  }
+
+  // 4. electron/ipc-guard.ts lexical pre-consent attachment check covers symlinked config/data dirs.
+  const symlinkBase = mkdtempSync(join(tmpdir(), "omnisynth-p67-lex-"));
+  const realCfg = join(symlinkBase, "real-cfg");
+  const linkCfg = join(symlinkBase, "link-cfg");
+  mkdirSync(realCfg, { recursive: true });
+  symlinkSync(realCfg, linkCfg);
+  try {
+    const lexDitto = validateBridgeAttachmentPathLexical(join(linkCfg, "config.json"), {
+      home: "/Users/alice",
+      dittoConfigDir: linkCfg,
+    });
+    assert.equal(lexDitto.ok, false, "lexical symlinked dittoConfigDir must be blocked pre-consent");
+    const lexUserData = validateBridgeAttachmentPathLexical(join(linkCfg, "secrets.enc"), {
+      home: "/Users/alice",
+      userDataDir: linkCfg,
+    });
+    assert.equal(lexUserData.ok, false, "lexical symlinked userDataDir must be blocked pre-consent");
+    const lexXdg = validateBridgeAttachmentPathLexical(join(linkCfg, "gh/hosts.yml"), {
+      home: "/Users/alice",
+      xdgConfigHome: linkCfg,
+    });
+    assert.equal(lexXdg.ok, false, "lexical symlinked xdgConfigHome must be blocked pre-consent");
+  } finally {
+    rmSync(symlinkBase, { recursive: true, force: true });
+  }
+
+  // 5. Subprocess unit check for PerformanceMark/performance.mark/performance.measure clone guard +
+  //    location.ancestorOrigins & getElementsByTagName* dynamic collection scrubbing.
+  const graphicsUrl = pathToFileURL(resolve(process.cwd(), "shared/graphics-budget.ts")).href;
+  const frameUrl = pathToFileURL(resolve(process.cwd(), "shared/frame-sandbox.ts")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import { installGraphicsAllocationGuards } from ${JSON.stringify(graphicsUrl)};
+    import { installGlobalDefineGuard } from ${JSON.stringify(frameUrl)};
+
+    // (a) PerformanceMark / performance.mark / performance.measure structured-clone guard.
+    class FakeImageData {
+      constructor(w, h) {
+        this._w = w; this._h = h;
+        this._d = new Uint8ClampedArray(w * h * 4);
+      }
+      get width() { if (!(this instanceof FakeImageData)) throw new TypeError("Illegal invocation"); return this._w; }
+      get height() { if (!(this instanceof FakeImageData)) throw new TypeError("Illegal invocation"); return this._h; }
+      get data() { if (!(this instanceof FakeImageData)) throw new TypeError("Illegal invocation"); return this._d; }
+    }
+    class FakePerformanceMark {
+      constructor(name, opts) {
+        this.name = String(name);
+        this.detail = opts && "detail" in opts ? opts.detail : null;
+      }
+    }
+    class FakePerformance {
+      mark(name, opts) { return new FakePerformanceMark(name, opts); }
+      measure(name, opts) { return { name: String(name), detail: opts && typeof opts === "object" ? opts.detail : null }; }
+    }
+    globalThis.ImageData = FakeImageData;
+    const origNodeStructuredClone = globalThis.structuredClone;
+    globalThis.structuredClone = (val) => {
+      const revive = (v) => {
+        if (v instanceof FakeImageData) return new FakeImageData(v.width, v.height);
+        if (Array.isArray(v)) return v.map(revive);
+        if (v && typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype) {
+          const out = {};
+          for (const k of Object.keys(v)) out[k] = revive(v[k]);
+          return out;
+        }
+        return origNodeStructuredClone(v);
+      };
+      return revive(val);
+    };
+    globalThis.PerformanceMark = FakePerformanceMark;
+    globalThis.Performance = FakePerformance;
+    globalThis.performance = new FakePerformance();
+    installGraphicsAllocationGuards();
+
+    const img = new ImageData(4, 4);
+    assert.throws(() => new PerformanceMark("m", { detail: img }), /graphics surfaces outside the graphics memory budget/i);
+    assert.throws(() => globalThis.performance.mark("m", { detail: { nested: img } }), /graphics surfaces outside the graphics memory budget/i);
+    assert.throws(() => globalThis.performance.measure("m", { detail: [img] }), /graphics surfaces outside the graphics memory budget/i);
+    // Plain serializable detail still works cleanly.
+    const okMark = new PerformanceMark("ok", { detail: { a: 1 } });
+    assert.deepEqual(okMark.detail, { a: 1 });
+    assert.deepEqual(globalThis.performance.mark("ok2", { detail: "hi" }).detail, "hi");
+    assert.deepEqual(globalThis.performance.measure("ok3", { detail: [1, 2] }).detail, [1, 2]);
+
+    // (b) location.ancestorOrigins and cached Document/Element getElementsByTagName* collections.
+    const cachedByTag = new Map();
+    const cachedAncestorOrigins = Object.assign([], { item: () => null });
+    class FakeDocument {
+      getElementsByTagName(tag) {
+        if (!cachedByTag.has(tag)) cachedByTag.set(tag, Object.assign([], { item: () => null }));
+        return cachedByTag.get(tag);
+      }
+      getElementsByTagNameNS(_ns, tag) { return this.getElementsByTagName(tag); }
+      getElementsByClassName(cls) { return this.getElementsByTagName("cls:" + cls); }
+      getElementsByName(name) { return this.getElementsByTagName("name:" + name); }
+    }
+    class FakeElement {
+      constructor() { this.nodeType = 1; this.childNodes = []; }
+      getElementsByTagName(tag) {
+        const k = "el:" + tag;
+        if (!cachedByTag.has(k)) cachedByTag.set(k, Object.assign([], { item: () => null }));
+        return cachedByTag.get(k);
+      }
+      getElementsByTagNameNS(_ns, tag) { return this.getElementsByTagName(tag); }
+      getElementsByClassName(cls) { return this.getElementsByTagName("elcls:" + cls); }
+    }
+    const fakeBody = new FakeElement();
+    const fakeDoc = new FakeDocument();
+    fakeDoc.body = fakeBody;
+    globalThis.Document = FakeDocument;
+    globalThis.Element = FakeElement;
+    globalThis.document = fakeDoc;
+    globalThis.location = { ancestorOrigins: cachedAncestorOrigins };
+
+    const guard = installGlobalDefineGuard({ label: "Pass 67" });
+    guard.enable();
+
+    const col = fakeDoc.getElementsByTagName("body");
+    const elCol = fakeBody.getElementsByClassName("x");
+    assert.throws(() => Object.defineProperty(col, "locked", { value: 1, configurable: false }), TypeError);
+    assert.throws(() => Object.defineProperty(elCol, "locked", { value: 1, configurable: false }), TypeError);
+    assert.throws(() => Object.defineProperty(globalThis.location.ancestorOrigins, "locked", { value: 1, configurable: false }), TypeError);
+    col.persisted = "epoch1";
+    elCol.persisted = "epoch1";
+    globalThis.location.ancestorOrigins.persisted = "epoch1";
+    guard.scrubBlockedProtos();
+    assert.equal(fakeDoc.getElementsByTagName("body").persisted, undefined, "cached getElementsByTagName expando must be scrubbed");
+    assert.equal(fakeBody.getElementsByClassName("x").persisted, undefined, "cached Element.getElementsByClassName expando must be scrubbed");
+    assert.equal(globalThis.location.ancestorOrigins.persisted, undefined, "location.ancestorOrigins expando must be scrubbed");
+
+    console.log("PASS67_UNIT_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
+  assert.equal(run.status, 0, `Pass 67 unit subprocess failed:\n${run.stderr}`);
+  assert.equal(run.stdout.trim(), "PASS67_UNIT_OK");
 });

@@ -438,6 +438,11 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
     if (settled) return;
     settled = true;
     clearReplayCache();
+    // Always tear down an open response stream (e.g. when BrotliDecompress/Inflate emits
+    // `end` at the compressed EOF while trailing wire bytes remain) so sockets cannot leak,
+    // timeouts are never disarmed early, and trailing traffic cannot bypass `maxWireBytes`.
+    if (!resEnded) res.destroy();
+    activeDecompressor?.destroy();
     if (err) {
       chunks.length = 0;
       releaseAllReserved();
@@ -451,6 +456,7 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
     settled = true;
     chunks.length = 0;
     clearReplayCache();
+    if (!resEnded) res.destroy();
     activeDecompressor?.destroy();
     releaseAllReserved();
   });

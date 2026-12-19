@@ -24,7 +24,10 @@ parser.add_argument("--out", type=Path, required=True)
 args = parser.parse_args()
 binary = args.binary.resolve()
 out = args.out.resolve()
-out.mkdir(parents=True, exist_ok=False)
+if any(ch.isspace() or ch in "\"'\\;" or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in str(out)):
+    raise ValueError(f"Refusing unsafe characters in --out path: {out!r}")
+out.mkdir(parents=True, exist_ok=False, mode=0o700)
+os.chmod(out, 0o700)
 processes = []
 logs = []
 

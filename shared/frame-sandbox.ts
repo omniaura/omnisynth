@@ -4911,11 +4911,19 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
   const initialBlockedProtoKeys = new _Map<object, Set<PropertyKey>>();
   // Also track persistent Blink legacy platform objects (HTMLCollection, NodeList, NamedNodeMap,
   // DOMTokenList, CSSStyleDeclaration, StyleSheetList, ObservableArray `adoptedStyleSheets`,
-  // PluginArray, MimeTypeArray, HTMLAllCollection) that reject `Object.preventExtensions()` per
-  // WebIDL §3.9.4 so untrusted code cannot pin non-configurable expandos or persist expandos
-  // across epochs.
+  // PluginArray, MimeTypeArray, HTMLAllCollection, DOMStringList `location.ancestorOrigins`)
+  // that reject `Object.preventExtensions()` per WebIDL §3.9.4, plus dynamically cached live
+  // collections returned by `getElementsByTagName*`/`getElementsByClassName`/`getElementsByName`
+  // on persistent baseline nodes, so untrusted code cannot pin non-configurable expandos or
+  // persist expandos across epochs.
   const guardedHostCollections = new _Set<object>();
   const initialHostCollectionKeys = new _Map<object, Set<PropertyKey>>();
+  const baselineNodes = new _WeakSet<object>();
+  const guardedDynamicCollections = new _WeakSet<object>();
+  const activeDynamicCollections = new _Set<object>();
+  const MAX_DYNAMIC_HOST_COLLECTIONS = 512;
+  const _SetClear = Set.prototype.clear;
+  const _SetSizeGet = _ObjectGetOwnPropertyDescriptor(Set.prototype, "size")?.get;
   const isCanonicalArrayIndex = (k: PropertyKey): boolean => {
     if (typeof k !== "string") return false;
     const n = _Number(k);
@@ -4945,6 +4953,7 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
   const snapshotGuardedHostCollections = () => {
     const doc = target.document as Record<string, unknown> | undefined;
     if (doc && typeof doc === "object") {
+      _ReflectApply(_WeakSetAdd, baselineNodes, [doc as object]);
       for (const k of [
         "children",
         "childNodes",
@@ -4977,6 +4986,7 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
           throw new _Error(`Baseline DOM exceeds host-collection guard bounds in ${label}.`);
         }
         _ReflectApply(_WeakSetAdd, seenEls, [node as object]);
+        _ReflectApply(_WeakSetAdd, baselineNodes, [node as object]);
         count++;
         const rec = node as Record<string, unknown>;
         for (const ek of [
@@ -5052,6 +5062,14 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
         }
       }
     }
+    const loc = target.location as Record<string, unknown> | undefined;
+    if (loc && typeof loc === "object") {
+      try {
+        recordHostCollection(loc.ancestorOrigins);
+      } catch {
+        /* ignore */
+      }
+    }
   };
   const snapshotBlockedProtos = () => {
     let curProto = _ObjectGetPrototypeOf(target) as object | null;
@@ -5125,7 +5143,12 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
   };
 
   const isGuardedHostCollection = (obj: unknown): boolean =>
-    Boolean(obj && typeof obj === "object" && _ReflectApply(_SetHas, guardedHostCollections, [obj as object]));
+    Boolean(
+      obj &&
+        typeof obj === "object" &&
+        (_ReflectApply(_SetHas, guardedHostCollections, [obj as object]) ||
+          _ReflectApply(_WeakSetHas, guardedDynamicCollections, [obj as object])),
+    );
 
   const isBlockedProtoTarget = (obj: unknown): boolean => {
     if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return false;
@@ -5150,6 +5173,57 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
       value: fn,
     });
   };
+
+  // Wrap live cached DOM collection getters on `Document.prototype` and `Element.prototype` so
+  // collections cached in Blink's `NodeListsNodeData` on persistent baseline nodes (`document`,
+  // `documentElement`, `head`, `body`, etc.) are guarded against non-configurable defines and
+  // scrubbed across epochs.
+  const recordDynamicHostCollection = (col: unknown): void => {
+    if (!col || typeof col !== "object") return;
+    const obj = col as object;
+    if (obj === target || obj === targetObjectProto || obj === _ObjectProto) return;
+    if (_ReflectApply(_SetHas, guardedHostCollections, [obj])) return;
+    if (!_ReflectApply(_SetHas, activeDynamicCollections, [obj])) {
+      const sz = _SetSizeGet ? (_ReflectApply(_SetSizeGet, activeDynamicCollections, []) as number) : 0;
+      if (sz >= MAX_DYNAMIC_HOST_COLLECTIONS) {
+        throw new _Error(`Live DOM collection cache limit (${MAX_DYNAMIC_HOST_COLLECTIONS}) exceeded in ${label}.`);
+      }
+      _ReflectApply(_SetAdd, activeDynamicCollections, [obj]);
+    }
+    _ReflectApply(_WeakSetAdd, guardedDynamicCollections, [obj]);
+  };
+  const wrapBaselineCollectionGetter = (proto: object | null | undefined, methodName: string) => {
+    if (!proto || typeof proto !== "object") return;
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, methodName);
+    if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+    const origFn = desc.value as (...args: unknown[]) => unknown;
+    _ObjectDefineProperty(proto, methodName, {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable ?? true,
+      value(this: unknown): unknown {
+        const res = _ReflectApply(origFn, this, arguments);
+        if (enabled && this && typeof this === "object" && _ReflectApply(_WeakSetHas, baselineNodes, [this as object])) {
+          recordDynamicHostCollection(res);
+        }
+        return res;
+      },
+    });
+  };
+  const targetDocProto =
+    typeof target.Document === "function"
+      ? ((target.Document as { prototype?: object }).prototype ?? null)
+      : null;
+  for (const m of ["getElementsByTagName", "getElementsByTagNameNS", "getElementsByClassName", "getElementsByName"] as const) {
+    wrapBaselineCollectionGetter(targetDocProto, m);
+  }
+  const targetElemProto =
+    typeof target.Element === "function"
+      ? ((target.Element as { prototype?: object }).prototype ?? null)
+      : null;
+  for (const m of ["getElementsByTagName", "getElementsByTagNameNS", "getElementsByClassName"] as const) {
+    wrapBaselineCollectionGetter(targetElemProto, m);
+  }
 
   wrapMethod(
     targetObject,
@@ -5407,6 +5481,27 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
           /* ignore */
         }
       }
+      const dynIter = _ReflectApply(_SetValues, activeDynamicCollections, []) as IterableIterator<object>;
+      for (;;) {
+        const step = _ReflectApply(_SetIterNext, dynIter, []) as IteratorResult<object>;
+        if (step.done) break;
+        const coll = step.value;
+        try {
+          const keys = _ReflectOwnKeys(coll);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            if (isCanonicalArrayIndex(k)) continue;
+            try {
+              _ReflectDeleteProperty(coll, k);
+            } catch {
+              /* ignore non-configurable host properties */
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      _ReflectApply(_SetClear, activeDynamicCollections, []);
     },
   };
 }

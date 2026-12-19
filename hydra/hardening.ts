@@ -1443,10 +1443,36 @@ export function hardenHydraRuntime(
         if (!pixels || !_isFinite(pixelBytes) || pixelBytes < 0 || pixelBytes > MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES) {
           throw new _RangeError(`${label} ImageData exceeds maximum texture byte limit.`);
         }
+        const imgW = _imageDataWidthGet ? _Number(_ReflectApply(_imageDataWidthGet, srcVal, [])) : NaN;
+        const imgH = _imageDataHeightGet ? _Number(_ReflectApply(_imageDataHeightGet, srcVal, [])) : NaN;
+        if (
+          !_isFinite(imgW) ||
+          !_isFinite(imgH) ||
+          imgW < 1 ||
+          imgH < 1 ||
+          imgW > MAX_HYDRA_SOURCE_DIM ||
+          imgH > MAX_HYDRA_SOURCE_DIM
+        ) {
+          throw new _RangeError(`${label} ImageData dimensions exceed maximum texture limit (${MAX_HYDRA_SOURCE_DIM}).`);
+        }
       }
-      // Also guard real native elements against expando NDArray properties + `Symbol.toStringTag` spoofing.
+      // Also guard real native elements against expando NDArray/regl-option shadowing + `Symbol.toStringTag` spoofing.
+      // Note: genuine WebIDL `ImageData` and media/canvas elements expose `data`/`width`/`height`/etc.
+      // on their prototype, never as own properties — rejecting own `data` and regl option keys closes
+      // `regl` `parseImage()` option-bag / NDArray / cyclic-array smuggling.
       if (
         _ObjectHasOwn(srcRec, _SymbolToStringTag) ||
+        _ObjectHasOwn(srcRec, "data") ||
+        _ObjectHasOwn(srcRec, "width") ||
+        _ObjectHasOwn(srcRec, "height") ||
+        _ObjectHasOwn(srcRec, "videoWidth") ||
+        _ObjectHasOwn(srcRec, "videoHeight") ||
+        _ObjectHasOwn(srcRec, "naturalWidth") ||
+        _ObjectHasOwn(srcRec, "naturalHeight") ||
+        _ObjectHasOwn(srcRec, "copy") ||
+        _ObjectHasOwn(srcRec, "type") ||
+        _ObjectHasOwn(srcRec, "format") ||
+        _ObjectHasOwn(srcRec, "channels") ||
         "shape" in srcRec ||
         "stride" in srcRec ||
         "mipmap" in srcRec ||
@@ -1455,7 +1481,7 @@ export function hardenHydraRuntime(
         srcRec.mipmap !== undefined ||
         (!isNativeImageData && ("data" in srcRec || srcRec.data !== undefined))
       ) {
-        throw new _TypeError(`${label} does not allow NDArray/mipmap descriptors or spoofed Symbol.toStringTag.`);
+        throw new _TypeError(`${label} does not allow NDArray/mipmap descriptors, shadowed texture properties, or spoofed Symbol.toStringTag.`);
       }
       const tag = _ReflectApply(_ObjectToString, srcVal, []) as string;
       if (
@@ -1510,6 +1536,33 @@ export function hardenHydraRuntime(
       _ReflectApply(_u8Set, dst, [srcBytes]);
     }
     return new ctor(copyBuf);
+  };
+  const snapshotHydraImageData = (
+    srcVal: object,
+    label: string,
+  ): { data: ArrayBufferView; width: number; height: number } | null => {
+    if (!_imageDataDataGet || !hasNativeBrand(srcVal, _imageDataDataGet)) return null;
+    const pixels = _ReflectApply(_imageDataDataGet, srcVal, []) as Uint8ClampedArray | undefined;
+    if (!pixels || !_isArrayBufferView(pixels)) {
+      throw new _TypeError(`${label} ImageData pixels are invalid.`);
+    }
+    const w = _imageDataWidthGet ? _Number(_ReflectApply(_imageDataWidthGet, srcVal, [])) : NaN;
+    const h = _imageDataHeightGet ? _Number(_ReflectApply(_imageDataHeightGet, srcVal, [])) : NaN;
+    if (
+      !_isFinite(w) ||
+      !_isFinite(h) ||
+      w < 1 ||
+      h < 1 ||
+      w > MAX_HYDRA_SOURCE_DIM ||
+      h > MAX_HYDRA_SOURCE_DIM
+    ) {
+      throw new _RangeError(`${label} ImageData dimensions exceed maximum texture limit (${MAX_HYDRA_SOURCE_DIM}).`);
+    }
+    return {
+      data: snapshotHydraTypedArray(pixels, label),
+      width: _MathFloor(w),
+      height: _MathFloor(h),
+    };
   };
   const readNativeHydraSourceDims = (src: object): { w: number | null; h: number | null } => {
     const clampDim = (raw: unknown): number | null => {
@@ -1618,15 +1671,23 @@ export function hardenHydraRuntime(
             }
             if (hasSrc) {
               assertSafeHydraSourceSrc(srcVal, "Hydra source.init() src");
-              const uploadSrc =
-                srcVal && typeof srcVal === "object" && _isArrayBufferView(srcVal)
+              const imgSnap =
+                srcVal && typeof srcVal === "object"
+                  ? snapshotHydraImageData(srcVal, "Hydra source.init() src")
+                  : null;
+              const uploadSrc = imgSnap
+                ? imgSnap.data
+                : srcVal && typeof srcVal === "object" && _isArrayBufferView(srcVal)
                   ? snapshotHydraTypedArray(srcVal, "Hydra source.init() src")
                   : srcVal;
               _ReflectApply(_WeakMapSet, sourceSrcMap, [this, srcVal]);
               const mkTex = (_ReflectApply(_WeakMapGet, sourceTextureCreators, [this]) as ((o: unknown) => unknown) | undefined) ?? capturedReglTexture;
               if (mkTex) {
                 const prevTex = _ReflectApply(_WeakMapGet, sourceTexMap, [this]);
-                const nextTex = mkTex({ data: uploadSrc, ...cleanParams });
+                const texOpts: Record<string, unknown> = imgSnap
+                  ? { width: imgSnap.width, height: imgSnap.height, ...cleanParams, data: uploadSrc }
+                  : { data: uploadSrc, ...cleanParams };
+                const nextTex = mkTex(texOpts);
                 lockSourceTexture(nextTex);
                 _ReflectApply(_WeakMapSet, sourceTexMap, [this, nextTex]);
                 if (prevTex && prevTex !== nextTex) destroySourceTexture(prevTex);
@@ -1666,9 +1727,12 @@ export function hardenHydraRuntime(
               tex.resize(dims.w, dims.h ?? tex.height);
             }
             if (typeof tex.subimage === "function") {
-              const uploadSrc = _isArrayBufferView(src)
-                ? snapshotHydraTypedArray(src, "Hydra source.tick() src")
-                : src;
+              const imgSnap = snapshotHydraImageData(src, "Hydra source.tick() src");
+              const uploadSrc = imgSnap
+                ? imgSnap.data
+                : _isArrayBufferView(src)
+                  ? snapshotHydraTypedArray(src, "Hydra source.tick() src")
+                  : src;
               tex.subimage(uploadSrc);
             }
           } finally {

@@ -612,3 +612,33 @@ test("renderPageCsp omits unsafe-inline by default, invokeRender blocks blob: na
     },
   );
 });
+
+test("Pass 67: readNegative rejects non-404/410 HTTP statuses and future timestamps", async () => {
+  const { readNegative } = await import("../samples.ts");
+  const { createHash } = await import("node:crypto");
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-neg-p67-"));
+  const prevCache = process.env.OMNISYNTH_CACHE_DIR;
+  process.env.OMNISYNTH_CACHE_DIR = dir;
+  try {
+    const u1 = "https://example.com/p67-bad-status.wav";
+    const hash = createHash("sha256").update(u1).digest("hex").slice(0, 32);
+    const hostDir = join(dir, "example.com");
+    mkdirSync(hostDir, { recursive: true });
+    const negFile = join(hostDir, `${hash}.missing.json`);
+    writeFileSync(negFile, JSON.stringify({ status: 404, at: new Date().toISOString() }));
+    assert.equal(readNegative(u1)?.status, 404, "valid 404 negative entry must be readable");
+    writeFileSync(negFile, JSON.stringify({ status: 410, at: new Date().toISOString() }));
+    assert.equal(readNegative(u1)?.status, 410, "valid 410 negative entry must be readable");
+    for (const badStatus of [0, 200, 500, 999, -1]) {
+      writeFileSync(negFile, JSON.stringify({ status: badStatus, at: new Date().toISOString() }));
+      assert.equal(readNegative(u1), null, `readNegative must reject status ${badStatus}`);
+    }
+    writeFileSync(negFile, JSON.stringify({ status: 404, at: "9999-12-31T00:00:00.000Z" }));
+    assert.equal(readNegative(u1), null, "readNegative must reject future timestamps");
+  } finally {
+    if (prevCache === undefined) delete process.env.OMNISYNTH_CACHE_DIR;
+    else process.env.OMNISYNTH_CACHE_DIR = prevCache;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

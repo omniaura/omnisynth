@@ -1775,7 +1775,56 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
   let rootMaxDrawVbScale = 1;
   let maxCumScale = 1;
   let globalMinElementScale = 1;
-  const openStack: Array<{ tag: string; ids: string[]; cumScale: number; minScale: number; strokeWidth: number }> = [];
+  const openStack: Array<{
+    tag: string;
+    ids: string[];
+    cumScale: number;
+    minScale: number;
+    strokeWidth: number;
+    inheritedMarkerIds: string[];
+    inheritedMarkerMidIds: string[];
+    inheritedPaintIds: string[];
+  }> = [];
+  const idDescendantStats = new _Map<
+    string,
+    { minRelScale: number; maxRelScale: number; maxStroke: number; maxVertices: number }
+  >();
+  const useInheritedRefs: Array<{
+    targetId: string;
+    callerScale: number;
+    callerMinScale: number;
+    callerStrokeWidth: number;
+    ownerIds: string[];
+    markerIds: string[];
+    markerMidIds: string[];
+    paintIds: string[];
+  }> = [];
+  const MAX_SVG_INHERITED_REF_IDS = 64;
+  const mergeUniqueIds = (
+    base: string[],
+    added: string[],
+  ): { ok: true; ids: string[] } | { ok: false; reason: string } => {
+    if (added.length === 0) return { ok: true, ids: base };
+    const out: string[] = [];
+    for (let bi = 0; bi < base.length; bi++) pushArr(out, base[bi]);
+    for (let ai = 0; ai < added.length; ai++) {
+      const id = added[ai];
+      let found = false;
+      for (let oi = 0; oi < out.length; oi++) {
+        if (out[oi] === id) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        if (out.length >= MAX_SVG_INHERITED_REF_IDS) {
+          return { ok: false, reason: `SVG inherited presentation reference count exceeds limit (${MAX_SVG_INHERITED_REF_IDS})` };
+        }
+        pushArr(out, id);
+      }
+    }
+    return { ok: true, ids: out };
+  };
   const edges = new _Map<
     string,
     Array<{ targetId: string; edgeScale: number; edgeMinScale: number; weight: number; markerStrokeScale: number; isPatternHref?: boolean }>
@@ -1943,6 +1992,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     curMinScale: number,
     weight = 1,
     markerStrokeScale = 1,
+    collectedIds?: string[],
   ): { ok: true } | { ok: false; reason: string } => {
     SVG_LOCAL_URL_REF_RE.lastIndex = 0;
     let um: RegExpExecArray | null;
@@ -1952,6 +2002,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       if (!extracted.ok) return extracted;
       if (extracted.id) {
         recordIdRef(extracted.id, curElemIds, curCumScale, curMinScale, weight, markerStrokeScale);
+        if (collectedIds) pushArr(collectedIds, extracted.id);
       }
     }
     return { ok: true };
@@ -2189,9 +2240,10 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       }
       if (maxSw > 0) nextStrokeWidth = maxSw;
     }
-    // Count shape vertices for `marker`/`marker-mid` fan-out accounting even if `hasOversizedGeom` is already set.
+    // Count shape vertices for `marker`/`marker-mid` fan-out accounting (both direct and inherited
+    // via ancestor `<g marker-mid=...>` or `<use>`). Early-exits at `MAX_SVG_USE_EXPANSION + 1`.
     let elemMarkerVertexWeight = 1;
-    if (attrs.marker || attrs["marker-mid"] || attrs.style) {
+    if (attrs.d || attrs.points) {
       const rawD = attrs.d;
       if (rawD) {
         for (let di = 0; di < rawD.length; di++) {
@@ -2482,6 +2534,9 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     // Reject CSS backslash escapes (`\`) fail-closed because Blink parses SVG presentation attributes
     // through its CSS Syntax Level 3 parser, where `\75 rl(#id)` or `url(#\70 1)` would otherwise evade
     // literal `SVG_LOCAL_URL_REF_RE` extraction.
+    const ownMarkerIds: string[] = [];
+    const ownMarkerMidIds: string[] = [];
+    const ownPaintIds: string[] = [];
     const refAttrs = [
       "fill",
       "stroke",
@@ -2504,8 +2559,9 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         refAttr === "marker-mid" ||
         refAttr === "marker-end" ||
         refAttr === "style";
-      const refWeight =
-        refAttr === "marker" || refAttr === "marker-mid" || refAttr === "style" ? elemMarkerVertexWeight : 1;
+      const isMarkerMidAttr = refAttr === "marker" || refAttr === "marker-mid" || refAttr === "style";
+      const isPaintAttr = refAttr === "fill" || refAttr === "stroke" || refAttr === "style";
+      const refWeight = isMarkerMidAttr ? elemMarkerVertexWeight : 1;
       const refMarkerStroke = isMarkerAttr ? _MathMax(1, nextStrokeWidth) : 1;
       for (let ri = 0; ri < rawRefs.length; ri++) {
         const decodedRef = decodeXmlAttrEntities(rawRefs[ri]);
@@ -2515,8 +2571,62 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             reason: `SVG ${refAttr} attribute must not contain CSS backslash escapes`,
           };
         }
-        const urlRefCheck = recordUrlRefsFromText(stripCssComments(decodedRef), elemIds, nextCumScale, nextMinScale, refWeight, refMarkerStroke);
+        const collected: string[] | undefined = isMarkerAttr || isPaintAttr ? [] : undefined;
+        const urlRefCheck = recordUrlRefsFromText(
+          stripCssComments(decodedRef),
+          elemIds,
+          nextCumScale,
+          nextMinScale,
+          refWeight,
+          refMarkerStroke,
+          collected,
+        );
         if (!urlRefCheck.ok) return urlRefCheck;
+        if (collected && collected.length > 0) {
+          for (let ci = 0; ci < collected.length; ci++) {
+            const cid = collected[ci];
+            if (isMarkerMidAttr) pushArr(ownMarkerMidIds, cid);
+            if (isMarkerAttr) pushArr(ownMarkerIds, cid);
+            if (isPaintAttr) pushArr(ownPaintIds, cid);
+          }
+        }
+      }
+    }
+    const parentFrame = openStack.length > 0 ? openStack[openStack.length - 1] : null;
+    const parentMarkerIds = parentFrame ? parentFrame.inheritedMarkerIds : [];
+    const parentMarkerMidIds = parentFrame ? parentFrame.inheritedMarkerMidIds : [];
+    const parentPaintIds = parentFrame ? parentFrame.inheritedPaintIds : [];
+    const mergedMarkerIdsRes = mergeUniqueIds(parentMarkerIds, ownMarkerIds);
+    if (!mergedMarkerIdsRes.ok) return mergedMarkerIdsRes;
+    const mergedMarkerMidIdsRes = mergeUniqueIds(parentMarkerMidIds, ownMarkerMidIds);
+    if (!mergedMarkerMidIdsRes.ok) return mergedMarkerMidIdsRes;
+    const mergedPaintIdsRes = mergeUniqueIds(parentPaintIds, ownPaintIds);
+    if (!mergedPaintIdsRes.ok) return mergedPaintIdsRes;
+    const nextInheritedMarkerIds = mergedMarkerIdsRes.ids;
+    const nextInheritedMarkerMidIds = mergedMarkerMidIdsRes.ids;
+    const nextInheritedPaintIds = mergedPaintIdsRes.ids;
+
+    // Account for inherited SVG presentation properties (`marker`, `marker-start`, `marker-mid`,
+    // `marker-end`, `fill`, `stroke`) evaluated in descendant coordinate systems and vertex/stroke scopes.
+    const hasShapeGeometry = Boolean(attrs.d || attrs.points);
+    if (
+      parentMarkerMidIds.length > 0 &&
+      (hasShapeGeometry || nextStrokeWidth > parentStrokeWidth || elemTransformScale > 1)
+    ) {
+      for (let mi = 0; mi < parentMarkerMidIds.length; mi++) {
+        recordIdRef(
+          parentMarkerMidIds[mi],
+          elemIds,
+          nextCumScale,
+          nextMinScale,
+          elemMarkerVertexWeight,
+          _MathMax(1, nextStrokeWidth),
+        );
+      }
+    }
+    if (parentMarkerIds.length > 0 && (nextStrokeWidth > parentStrokeWidth || elemTransformScale > 1)) {
+      for (let mi = 0; mi < parentMarkerIds.length; mi++) {
+        recordIdRef(parentMarkerIds[mi], elemIds, nextCumScale, nextMinScale, 1, _MathMax(1, nextStrokeWidth));
       }
     }
 
@@ -2953,6 +3063,22 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
               callerMinScale: _MathMin(1, nextMinScale),
               ownerIds,
             });
+            if (
+              nextInheritedMarkerIds.length > 0 ||
+              nextInheritedMarkerMidIds.length > 0 ||
+              nextInheritedPaintIds.length > 0
+            ) {
+              pushArr(useInheritedRefs, {
+                targetId,
+                callerScale: _MathMax(1, nextCumScale),
+                callerMinScale: _MathMin(1, nextMinScale),
+                callerStrokeWidth: _MathMax(1, nextStrokeWidth),
+                ownerIds,
+                markerIds: nextInheritedMarkerIds,
+                markerMidIds: nextInheritedMarkerMidIds,
+                paintIds: nextInheritedPaintIds,
+              });
+            }
           }
         }
       }
@@ -3348,6 +3474,47 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       }
     }
 
+    // Propagate descendant transform downscale/upscale into inherited paint servers (`fill`/`stroke`)
+    // AFTER `<svg>`/`<symbol>`/`<marker>` viewBox updates to `nextCumScale` and `nextMinScale`.
+    if (parentPaintIds.length > 0 && (nextMinScale < parentMinScale || nextCumScale > parentCumScale)) {
+      const safeCurMin = _MathMin(1, nextMinScale);
+      for (let pi = 0; pi < parentPaintIds.length; pi++) {
+        const paintId = parentPaintIds[pi];
+        const prevMin = _ReflectApply(_MapGet, directRefMinScale, [paintId]) as number | undefined;
+        if (prevMin === undefined || safeCurMin < prevMin) {
+          _ReflectApply(_MapSet, directRefMinScale, [paintId, safeCurMin]);
+        }
+        if (nextCumScale > parentCumScale) {
+          recordIdRef(paintId, elemIds, nextCumScale, nextMinScale, 1, 1);
+        }
+      }
+    }
+    // Update per-ancestor-id descendant scale/stroke/vertex summaries so `<g fill/marker*><use href="#id"/>`
+    // inherits descendant scales, stroke-widths, and vertex weights accurately.
+    const updateDescendantStat = (id: string, relMin: number, relMax: number) => {
+      let st = _ReflectApply(_MapGet, idDescendantStats, [id]) as
+        | { minRelScale: number; maxRelScale: number; maxStroke: number; maxVertices: number }
+        | undefined;
+      if (!st) {
+        st = { minRelScale: 1, maxRelScale: 1, maxStroke: 1, maxVertices: 1 };
+        _ReflectApply(_MapSet, idDescendantStats, [id, st]);
+      }
+      if (_isFinite(relMin) && relMin < st.minRelScale) st.minRelScale = relMin;
+      if (_isFinite(relMax) && relMax > st.maxRelScale) st.maxRelScale = relMax;
+      if (_isFinite(nextStrokeWidth) && nextStrokeWidth > st.maxStroke) st.maxStroke = nextStrokeWidth;
+      if (elemMarkerVertexWeight > st.maxVertices) st.maxVertices = elemMarkerVertexWeight;
+    };
+    for (let s = 0; s < openStack.length; s++) {
+      const anc = openStack[s];
+      if (anc.ids.length === 0) continue;
+      const relMin = anc.minScale > 0 ? _MathMin(1, nextMinScale / anc.minScale) : _MathMin(1, nextMinScale);
+      const relMax = anc.cumScale > 0 ? _MathMax(1, nextCumScale / anc.cumScale) : _MathMax(1, nextCumScale);
+      for (let ai = 0; ai < anc.ids.length; ai++) updateDescendantStat(anc.ids[ai], relMin, relMax);
+    }
+    for (let ei = 0; ei < elemIds.length; ei++) {
+      updateDescendantStat(elemIds[ei], _MathMin(1, elemMinScale), _MathMax(1, elemTransformScale));
+    }
+
     if (nextCumScale > maxCumScale) {
       maxCumScale = nextCumScale;
     }
@@ -3362,6 +3529,9 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         cumScale: nextCumScale,
         minScale: nextMinScale,
         strokeWidth: nextStrokeWidth,
+        inheritedMarkerIds: nextInheritedMarkerIds,
+        inheritedMarkerMidIds: nextInheritedMarkerMidIds,
+        inheritedPaintIds: nextInheritedPaintIds,
       });
     }
   }
@@ -3673,6 +3843,90 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           pat.ownPatMaxTransformScale,
         );
         if (!res.ok) return res;
+      }
+    }
+  }
+
+  // Propagate inherited paint/marker references into `<use href="#target">` shadow subtrees
+  // BEFORE the DAG expansion/scale check so `<g fill="url(#p)"><use href="#scaledG"/></g>` and
+  // `<g marker-mid="url(#m)"><use href="#pathG"/></g>` (including transitive `<use>` chains)
+  // inherit the target subtree's minimum scale, maximum scale, stroke-width, and vertex weight.
+  if (useInheritedRefs.length > 0) {
+    const resolveSubtreeStats = (
+      rootId: string,
+    ): { minRelScale: number; maxRelScale: number; maxStroke: number; maxVertices: number } => {
+      let minRelScale = 1;
+      let maxRelScale = 1;
+      let maxStroke = 1;
+      let maxVertices = 1;
+      const visited = new _Set<string>();
+      const walk = (id: string, curMin: number, curMax: number, depth: number) => {
+        if (depth > 32 || (_ReflectApply(_SetHas, visited, [id]) as boolean)) return;
+        _ReflectApply(_SetAdd, visited, [id]);
+        const st = _ReflectApply(_MapGet, idDescendantStats, [id]) as
+          | { minRelScale: number; maxRelScale: number; maxStroke: number; maxVertices: number }
+          | undefined;
+        if (st) {
+          const effMin = curMin * st.minRelScale;
+          const effMax = curMax * st.maxRelScale;
+          if (_isFinite(effMin) && effMin < minRelScale) minRelScale = effMin;
+          if (_isFinite(effMax) && effMax > maxRelScale) maxRelScale = effMax;
+          if (_isFinite(st.maxStroke) && st.maxStroke > maxStroke) maxStroke = st.maxStroke;
+          if (st.maxVertices > maxVertices) maxVertices = st.maxVertices;
+        }
+        const targets = _ReflectApply(_MapGet, edges, [id]) as
+          | Array<{ targetId: string; edgeScale: number; edgeMinScale: number }>
+          | undefined;
+        if (targets) {
+          for (let ti = 0; ti < targets.length; ti++) {
+            const e = targets[ti];
+            walk(e.targetId, curMin * e.edgeMinScale, curMax * e.edgeScale, depth + 1);
+          }
+        }
+      };
+      walk(rootId, 1, 1, 0);
+      return { minRelScale, maxRelScale, maxStroke, maxVertices };
+    };
+    for (let ui = 0; ui < useInheritedRefs.length; ui++) {
+      const ref = useInheritedRefs[ui];
+      const st = resolveSubtreeStats(ref.targetId);
+      const effMin = _MathMin(1, ref.callerMinScale * st.minRelScale);
+      const effMax = _MathMax(1, ref.callerScale * st.maxRelScale);
+      const effStroke = _MathMax(1, ref.callerStrokeWidth, st.maxStroke);
+      for (let pi = 0; pi < ref.paintIds.length; pi++) {
+        const pid = ref.paintIds[pi];
+        const prevMin = _ReflectApply(_MapGet, directRefMinScale, [pid]) as number | undefined;
+        if (prevMin === undefined || effMin < prevMin) {
+          _ReflectApply(_MapSet, directRefMinScale, [pid, effMin]);
+        }
+        if (effMax > ref.callerScale) {
+          hasRefEdges = true;
+          pushArr(topUseTargets, { targetId: pid, callerScale: effMax, callerMinScale: effMin, weight: 1, markerStrokeScale: 1 });
+        }
+      }
+      if (st.maxVertices > 1 || effStroke > ref.callerStrokeWidth || effMax > ref.callerScale) {
+        for (let mi = 0; mi < ref.markerMidIds.length; mi++) {
+          hasRefEdges = true;
+          pushArr(topUseTargets, {
+            targetId: ref.markerMidIds[mi],
+            callerScale: effMax,
+            callerMinScale: effMin,
+            weight: _MathMin(st.maxVertices, MAX_SVG_USE_EXPANSION + 1),
+            markerStrokeScale: effStroke,
+          });
+        }
+      }
+      if (effStroke > ref.callerStrokeWidth || effMax > ref.callerScale) {
+        for (let mi = 0; mi < ref.markerIds.length; mi++) {
+          hasRefEdges = true;
+          pushArr(topUseTargets, {
+            targetId: ref.markerIds[mi],
+            callerScale: effMax,
+            callerMinScale: effMin,
+            weight: 1,
+            markerStrokeScale: effStroke,
+          });
+        }
       }
     }
   }
@@ -8500,6 +8754,134 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     };
     wrapWindowPostMessage(globalThis, "postMessage");
     if (typeof Window !== "undefined") wrapWindowPostMessage(Window.prototype, "postMessage");
+
+    // Guard W3C User Timing Level 3 (`new PerformanceMark`, `performance.mark`, `performance.measure`),
+    // whose `options.detail` performs Blink `StructuredSerialize` and would otherwise clone native
+    // `ImageBitmap` / `ImageData` surfaces completely outside `graphicsBudget`.
+    const sanitizeUserTimingDetail = (rawDetail: unknown, label: string): unknown => {
+      if (rawDetail === undefined || rawDetail === null) return rawDetail;
+      return cloneAndValidateTransfer(rawDetail, undefined, label, false).cloned;
+    };
+    const sanitizeMarkOptions = (rawOpts: unknown, label: string): Record<string, unknown> | undefined => {
+      if (rawOpts === undefined || rawOpts === null) return undefined;
+      if (typeof rawOpts !== "object" && typeof rawOpts !== "function") {
+        throw new _TypeError(`${label} options must be an object.`);
+      }
+      const src = rawOpts as Record<string, unknown>;
+      const clean = _ObjectCreate(null) as Record<string, unknown>;
+      // Read and coerce each dictionary field once before native User Timing conversion.
+      const rawStartTime = src.startTime;
+      if (rawStartTime !== undefined) clean.startTime = _Number(rawStartTime);
+      const rawDetail = src.detail;
+      if (rawDetail !== undefined) clean.detail = sanitizeUserTimingDetail(rawDetail, label);
+      return clean;
+    };
+    const sanitizeMeasureEndpoint = (raw: unknown): string | number =>
+      typeof raw === "number" ? raw : _String(raw);
+    const sanitizeMeasureOptions = (rawOpts: unknown, label: string): Record<string, unknown> => {
+      const src = rawOpts as Record<string, unknown>;
+      const clean = _ObjectCreate(null) as Record<string, unknown>;
+      const rawStart = src.start;
+      if (rawStart !== undefined) clean.start = sanitizeMeasureEndpoint(rawStart);
+      const rawDuration = src.duration;
+      if (rawDuration !== undefined) clean.duration = _Number(rawDuration);
+      const rawEnd = src.end;
+      if (rawEnd !== undefined) clean.end = sanitizeMeasureEndpoint(rawEnd);
+      const rawDetail = src.detail;
+      if (rawDetail !== undefined) clean.detail = sanitizeUserTimingDetail(rawDetail, label);
+      return clean;
+    };
+    const NativePerformanceMark =
+      typeof (globalThis as Record<string, unknown>).PerformanceMark === "function"
+        ? ((globalThis as Record<string, unknown>).PerformanceMark as new (...args: unknown[]) => unknown)
+        : undefined;
+    if (NativePerformanceMark) {
+      const GuardedPerformanceMark = new _Proxy(NativePerformanceMark, {
+        construct(target, argArray, newTarget): object {
+          const nt = newTarget === GuardedPerformanceMark ? target : newTarget;
+          if (argArray.length === 0) {
+            return _ReflectConstruct(target, [], nt) as object;
+          }
+          const safeName = _String(argArray[0]);
+          if (argArray.length < 2 || argArray[1] === undefined || argArray[1] === null) {
+            return _ReflectConstruct(target, [safeName], nt) as object;
+          }
+          const safeOpts = sanitizeMarkOptions(argArray[1], "PerformanceMark");
+          return _ReflectConstruct(target, safeOpts ? [safeName, safeOpts] : [safeName], nt) as object;
+        },
+      });
+      if (NativePerformanceMark.prototype) {
+        const pmCtorDesc = _ObjectGetOwnPropertyDescriptor(NativePerformanceMark.prototype, "constructor");
+        if (!pmCtorDesc || pmCtorDesc.configurable !== false) {
+          _ObjectDefineProperty(NativePerformanceMark.prototype, "constructor", {
+            value: GuardedPerformanceMark,
+            writable: false,
+            configurable: false,
+            enumerable: false,
+          });
+        }
+      }
+      const pmGlobalDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "PerformanceMark");
+      if (!pmGlobalDesc || pmGlobalDesc.configurable !== false) {
+        _ObjectDefineProperty(globalThis, "PerformanceMark", {
+          value: GuardedPerformanceMark,
+          writable: false,
+          configurable: false,
+          enumerable: pmGlobalDesc?.enumerable ?? false,
+        });
+      }
+    }
+    const PerfCtor =
+      typeof (globalThis as Record<string, unknown>).Performance === "function"
+        ? ((globalThis as Record<string, unknown>).Performance as { prototype?: Record<string, unknown> })
+        : undefined;
+    const perfProto = PerfCtor?.prototype;
+    if (perfProto) {
+      const markDesc = _ObjectGetOwnPropertyDescriptor(perfProto, "mark");
+      if (markDesc && typeof markDesc.value === "function" && markDesc.configurable !== false) {
+        const origPerfMark = markDesc.value as (...args: unknown[]) => unknown;
+        _ObjectDefineProperty(perfProto, "mark", {
+          configurable: false,
+          writable: false,
+          enumerable: markDesc.enumerable ?? true,
+          value(this: unknown, markName?: unknown, markOptions?: unknown): unknown {
+            if (arguments.length === 0) return _ReflectApply(origPerfMark, this, []);
+            const safeName = _String(markName);
+            if (arguments.length < 2 || markOptions === undefined || markOptions === null) {
+              return _ReflectApply(origPerfMark, this, [safeName]);
+            }
+            const safeOpts = sanitizeMarkOptions(markOptions, "performance.mark");
+            return _ReflectApply(origPerfMark, this, safeOpts ? [safeName, safeOpts] : [safeName]);
+          },
+        });
+      }
+      const measureDesc = _ObjectGetOwnPropertyDescriptor(perfProto, "measure");
+      if (measureDesc && typeof measureDesc.value === "function" && measureDesc.configurable !== false) {
+        const origPerfMeasure = measureDesc.value as (...args: unknown[]) => unknown;
+        _ObjectDefineProperty(perfProto, "measure", {
+          configurable: false,
+          writable: false,
+          enumerable: measureDesc.enumerable ?? true,
+          value(this: unknown, measureName?: unknown, startOrOptions?: unknown, endMark?: unknown): unknown {
+            if (arguments.length === 0) return _ReflectApply(origPerfMeasure, this, []);
+            const safeName = _String(measureName);
+            if (arguments.length < 2 || startOrOptions === undefined) {
+              return _ReflectApply(origPerfMeasure, this, [safeName]);
+            }
+            const fwd: unknown[] = [safeName];
+            if (startOrOptions !== null && typeof startOrOptions === "object") {
+              fwd[1] = sanitizeMeasureOptions(startOrOptions, "performance.measure");
+            } else {
+              fwd[1] = _String(startOrOptions);
+            }
+            if (arguments.length >= 3 && endMark !== undefined) {
+              fwd[2] = _String(endMark);
+            }
+            return _ReflectApply(origPerfMeasure, this, fwd);
+          },
+        });
+      }
+    }
   }
 
   // --- Blob / File pre-decode raster inspection, Blob URL tracking & HTMLImageElement.prototype.decode ---
@@ -12382,6 +12764,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       // Split `<font-size>/<line-height>` shorthand on `/`.
       const slashIdx = _ReflectApply(_StringIndexOf, token, ["/"]) as number;
       const sizePart = slashIdx >= 0 ? (_ReflectApply(_StringSlice, token, [0, slashIdx]) as string) : token;
+      const sizeLower = _ReflectApply(_StringToLowerCase, sizePart, []) as string;
+      if (
+        sizeLower === "larger" ||
+        sizeLower === "smaller" ||
+        sizeLower === "inherit" ||
+        sizeLower === "unset" ||
+        sizeLower === "revert" ||
+        sizeLower === "revert-layer"
+      ) {
+        throw new _RangeError(`${label}.font relative size keyword "${sizeLower}" is not allowed.`);
+      }
       const m = _ReflectApply(_RegExpExec, CANVAS_FONT_SIZE_TOKEN_RE, [sizePart]) as RegExpExecArray | null;
       if (!m) continue;
       const num = _Number(m[1]);
@@ -12396,27 +12789,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         continue;
       }
-      if (
-        unit === "em" ||
-        unit === "rem" ||
-        unit === "ex" ||
-        unit === "ch" ||
-        unit === "cap" ||
-        unit === "ic" ||
-        unit === "lh" ||
-        unit === "rlh"
-      ) {
-        if (num > 32) {
-          throw new _RangeError(`${label}.font relative size (${sizePart}) exceeds maximum 32${unit}.`);
-        }
-        continue;
-      }
-      if (unit === "%") {
-        if (num > 3200) {
-          throw new _RangeError(`${label}.font percentage size (${sizePart}) exceeds maximum 3200%.`);
-        }
-        continue;
-      }
+      // Reject font-relative and percentage units (`em`, `rem`, `ex`, `ch`, `cap`, `ic`, `lh`, `rlh`,
+      // `%`, etc.) because on connected `<canvas>` elements Blink resolves them against the canvas or
+      // `:root` CSS `font-size`, allowing unbounded glyph rasterization amplification.
       if (
         unit === "vw" ||
         unit === "vh" ||
@@ -12436,7 +12811,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         continue;
       }
-      throw new _RangeError(`${label}.font size unit "${unit}" is not allowed.`);
+      throw new _RangeError(`${label}.font relative size unit "${unit}" is not allowed.`);
     }
   };
   const MAX_CANVAS_GRADIENT_STOPS = 256;

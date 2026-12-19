@@ -183,18 +183,6 @@ function captureRawNodeDomOps(proto: object | null | undefined): void {
   }
 }
 if (typeof Node !== "undefined" && Node.prototype) {
-  const claimDomOps = (globalThis as unknown as { __omnisynthClaimDomOps?: () => RawNodeDomOps | null })
-    .__omnisynthClaimDomOps;
-  if (typeof claimDomOps === "function") {
-    try {
-      const claimed = claimDomOps();
-      if (claimed && typeof claimed === "object" && (claimed.appendChild || claimed.insertBefore || claimed.removeChild)) {
-        _ReflectApply(_WeakMapSet, _rawNodeDomOps, [Node.prototype, claimed]);
-      }
-    } catch {
-      /* ignore */
-    }
-  }
   captureRawNodeDomOps(Node.prototype);
 }
 let _capturedFontFaceProto: Record<string, unknown> | null =

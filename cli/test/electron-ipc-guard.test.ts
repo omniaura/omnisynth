@@ -18180,12 +18180,12 @@ test("Pass 61: Array.prototype/iterator bypasses, WebGL1 bufferData, Canvas2D dr
         const gl1 = new FakeWebGL();
         const tex = gl1.createTexture();
         gl1.bindTexture(0x0de1, tex);
-        gl1.texImage2D(0x0de1, 0, 0x1908, 2048, 2048, 0, 0x1908, 0x1401, null);
+        gl1.texImage2D(0x0de1, 0, 0x1908, 4096, 4096, 0, 0x1908, 0x1401, null);
         const beforeMip = webgl.liveBytes();
-        assert.ok(beforeMip >= 16 * 1024 * 1024);
+        assert.ok(beforeMip >= 64 * 1024 * 1024);
         // Uploading a 1x1 level-1 mip must NOT shrink level-0 VRAM to 4 bytes.
         gl1.texImage2D(0x0de1, 1, 0x1908, 1, 1, 0, 0x1908, 0x1401, null);
-        assert.ok(webgl.liveBytes() >= 16 * 1024 * 1024, "level-1 mip must not zero level-0 VRAM");
+        assert.ok(webgl.liveBytes() >= 64 * 1024 * 1024, "level-1 mip must not zero level-0 VRAM");
 
         // Attaching texture to FBO and deleting texture must retain VRAM despite SetIterator tampering.
         const fbo = gl1.createFramebuffer();
@@ -18193,7 +18193,7 @@ test("Pass 61: Array.prototype/iterator bypasses, WebGL1 bufferData, Canvas2D dr
         gl1.framebufferTexture2D(0x8d40, 0x8ce0, 0x0de1, tex, 0);
         gl1.bindFramebuffer(0x8d40, null);
         gl1.deleteTexture(tex);
-        assert.ok(webgl.liveBytes() >= 16 * 1024 * 1024, "FBO-retained texture VRAM must stay billed");
+        assert.ok(webgl.liveBytes() >= 64 * 1024 * 1024, "FBO-retained texture VRAM must stay billed");
         gl1.deleteFramebuffer(fbo);
         assert.equal(webgl.liveBytes(), 0, "deleting FBO releases retained texture VRAM");
 

@@ -5516,7 +5516,11 @@ test("Pass 71 (Chromium): CSS NUL-byte <style> blob:#fragment/@import bypass, Wo
         } catch { nulImportBlocked = true; }
         if (!nulImportBlocked) throw new Error('NUL-byte CSS comment-stripper bypassed @import blob: guard');
 
-        // 2. Worklet constructor and Worklet.prototype must be sealed.
+        // 2. No page-visible raw DOM mutator claim global exists, and Worklet constructor/prototype are sealed.
+        if ('__omnisynthClaimDomOps' in globalThis) throw new Error('__omnisynthClaimDomOps must not exist on globalThis');
+        let newScriptBlocked = false;
+        try { document.createElement('script'); } catch { newScriptBlocked = true; }
+        if (!newScriptBlocked) throw new Error('creating new <script> must stay blocked');
         if (typeof Worklet !== 'undefined') {
           if (Object.isExtensible(Worklet)) throw new Error('Worklet constructor is extensible');
           if (Object.isExtensible(Worklet.prototype)) throw new Error('Worklet.prototype is extensible');

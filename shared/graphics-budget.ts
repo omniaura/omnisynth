@@ -13257,12 +13257,16 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return _MathMax(0, _MathCeil(full - baseBytes));
   };
 
+  const MAX_WEBGL_TEXTURE_MIP_TOTAL_BYTES = _MathCeil((MAX_WEBGL_SINGLE_ALLOC_BYTES * 4) / 3);
+  const isCubeMapTarget = (target: number): boolean => target === 0x8513 || (target >= 0x8515 && target <= 0x851a);
+
   const prepareTextureSlot = (
     tex: object | null,
     slotKey: string,
     slotBytes: number,
     label: string,
     mipExtraBytes?: number,
+    maxTotalBytes: number = MAX_WEBGL_SINGLE_ALLOC_BYTES,
   ) => {
     if (!tex) {
       return { commit() {}, rollback() {} };
@@ -13285,7 +13289,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       total += step.value;
     }
     const nextTotal = _MathMax(0, total - prevSlot + effectiveSlotBytes);
-    if (!_isFinite(nextTotal) || nextTotal > MAX_WEBGL_SINGLE_ALLOC_BYTES) {
+    if (!_isFinite(nextTotal) || nextTotal > maxTotalBytes) {
       throw new _RangeError(`${label} total texture allocation (${nextTotal} bytes) exceeds per-texture limit.`);
     }
     // Re-validate and re-bill any active OCULUS_multiview implicit MSAA attachments referencing
@@ -13704,7 +13708,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         const tex = getBound(this, textureBindingForTarget(target));
         const mipExtra = computeMipExtraBytes(w, h, 1, bytes, false);
-        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL texImage2D", mipExtra);
+        const maxTexBytes = isCubeMapTarget(target) ? MAX_WEBGL_SINGLE_ALLOC_BYTES : MAX_WEBGL_TEXTURE_MIP_TOTAL_BYTES;
+        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL texImage2D", mipExtra, maxTexBytes);
         try {
           const res = _ReflectApply(orig, this, fwd);
           update.commit();
@@ -13744,7 +13749,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         const tex = getBound(this, textureBindingForTarget(target));
         const mipExtra = computeMipExtraBytes(w, h, 1, bytes, false);
-        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL copyTexImage2D", mipExtra);
+        const maxTexBytes = isCubeMapTarget(target) ? MAX_WEBGL_SINGLE_ALLOC_BYTES : MAX_WEBGL_TEXTURE_MIP_TOTAL_BYTES;
+        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL copyTexImage2D", mipExtra, maxTexBytes);
         try {
           const res = _ReflectApply(orig, this, [target, level, internalformat, x, y, w, h, border]);
           update.commit();
@@ -13837,7 +13843,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             : [target, level, internalformat, w, h, d, border, format, type, cleanSrc];
         const tex = getBound(this, textureBindingForTarget(target));
         const mipExtra = computeMipExtraBytes(w, h, d, bytes, target === 0x8c1a /* TEXTURE_2D_ARRAY */);
-        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL texImage3D", mipExtra);
+        const update = prepareTextureSlot(
+          tex,
+          `${target}:${level}`,
+          bytes,
+          "WebGL texImage3D",
+          mipExtra,
+          MAX_WEBGL_TEXTURE_MIP_TOTAL_BYTES,
+        );
         try {
           const res = _ReflectApply(orig, this, fwd);
           update.commit();
@@ -13968,7 +13981,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         const tex = getBound(this, textureBindingForTarget(target));
         const mipExtra = computeMipExtraBytes(w, h, 1, billedBytes, false);
-        const update = prepareTextureSlot(tex, `${target}:${level}`, billedBytes, "WebGL compressedTexImage2D", mipExtra);
+        const maxTexBytes = isCubeMapTarget(target) ? MAX_WEBGL_SINGLE_ALLOC_BYTES : MAX_WEBGL_TEXTURE_MIP_TOTAL_BYTES;
+        const update = prepareTextureSlot(tex, `${target}:${level}`, billedBytes, "WebGL compressedTexImage2D", mipExtra, maxTexBytes);
         try {
           const res = _ReflectApply(orig, this, fwd);
           update.commit();
@@ -14028,7 +14042,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         const tex = getBound(this, textureBindingForTarget(target));
         const mipExtra = computeMipExtraBytes(w, h, d, billedBytes, target === 0x8c1a /* TEXTURE_2D_ARRAY */);
-        const update = prepareTextureSlot(tex, `${target}:${level}`, billedBytes, "WebGL compressedTexImage3D", mipExtra);
+        const update = prepareTextureSlot(
+          tex,
+          `${target}:${level}`,
+          billedBytes,
+          "WebGL compressedTexImage3D",
+          mipExtra,
+          MAX_WEBGL_TEXTURE_MIP_TOTAL_BYTES,
+        );
         try {
           const res = _ReflectApply(orig, this, fwd);
           update.commit();

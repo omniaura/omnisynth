@@ -501,6 +501,45 @@ export function initScript(seed: number): string {
   const origFragQuerySelectorAll = typeof DocumentFragment !== "undefined" ? _getOwnProp(DocumentFragment.prototype, "querySelectorAll")?.value : undefined;
   const origDocQuerySelector = typeof Document !== "undefined" ? _getOwnProp(Document.prototype, "querySelector")?.value : undefined;
   const origDocQuerySelectorAll = typeof Document !== "undefined" ? _getOwnProp(Document.prototype, "querySelectorAll")?.value : undefined;
+  const origScriptSrcGet = typeof HTMLScriptElement !== "undefined" ? _getOwnProp(HTMLScriptElement.prototype, "src")?.get : undefined;
+  const _WeakSet = WeakSet;
+  const _WeakSetAdd = WeakSet.prototype.add;
+  const _WeakSetHas = WeakSet.prototype.has;
+  const initialBootScripts = new _WeakSet();
+  const isTopRenderWindow = (() => {
+    try { return typeof window !== "undefined" && window === window.top && typeof location !== "undefined" && location.origin !== "null"; } catch { return false; }
+  })();
+  if (isTopRenderWindow && typeof document !== "undefined" && typeof origDocQuerySelectorAll === "function") {
+    let bootScriptsCaptured = false;
+    const recordInitialBootScripts = () => {
+      if (bootScriptsCaptured) return;
+      bootScriptsCaptured = true;
+      try {
+        const originPrefix = _String(location.origin) + "/";
+        const scripts = _reflectApply(origDocQuerySelectorAll, document, ["script"]);
+        if (scripts && typeof scripts.length === "number") {
+          for (let i = 0; i < scripts.length; i++) {
+            const sc = scripts[i];
+            if (!sc || typeof sc !== "object") continue;
+            const srcVal = origScriptSrcGet ? _String(_reflectApply(origScriptSrcGet, sc, [])) : "";
+            const txtVal = origNodeTextContentGet ? _String(_reflectApply(origNodeTextContentGet, sc, [])) : "";
+            if (srcVal && _reflectApply(_indexOf, srcVal, [originPrefix]) === 0 && txtVal === "") {
+              _reflectApply(_WeakSetAdd, initialBootScripts, [sc]);
+            }
+          }
+        }
+      } catch {}
+    };
+    if (typeof document.readyState === "string" && document.readyState !== "loading") {
+      recordInitialBootScripts();
+    } else if (typeof EventTarget !== "undefined" && typeof EventTarget.prototype.addEventListener === "function") {
+      const origAddEv = EventTarget.prototype.addEventListener;
+      _reflectApply(origAddEv, document, ["readystatechange", () => {
+        if (typeof document.readyState === "string" && document.readyState !== "loading") recordInitialBootScripts();
+      }, { capture: true }]);
+      _reflectApply(origAddEv, document, ["DOMContentLoaded", recordInitialBootScripts, { once: true, capture: true }]);
+    }
+  }
   const getProtoGetter = (proto, prop) => {
     let cur = proto;
     while (cur) {
@@ -782,21 +821,32 @@ export function initScript(seed: number): string {
   if (typeof SVGScriptElement !== "undefined") {
     lockNullGetter(SVGScriptElement.prototype, "href");
   }
+  const hasDisallowedDescendant = (root, qsaFn) => {
+    if (typeof qsaFn !== "function") return false;
+    const matches = _reflectApply(qsaFn, root, [BLOCKED_SEL]);
+    if (!matches || typeof matches.length !== "number") return false;
+    for (let i = 0; i < matches.length; i++) {
+      const el = matches[i];
+      if (!el || !(_reflectApply(_WeakSetHas, initialBootScripts, [el]))) return true;
+    }
+    return false;
+  };
   const assertNoBlockedNode = (candidate) => {
     if (!origNodeTypeGet || !candidate || typeof candidate !== "object") return;
     let nt = 0;
     try { nt = _reflectApply(origNodeTypeGet, candidate, []); } catch { return; }
     if (nt === 1) {
+      if (_reflectApply(_WeakSetHas, initialBootScripts, [candidate])) return;
       if (origElementLocalNameGet) {
         const local = _String(_reflectApply(origElementLocalNameGet, candidate, []));
         if (isBlockedInsertTag(local)) throw new Error("Inserting <" + local + "> elements is disabled in the render host.");
       }
-      if (typeof origElementQuerySelector === "function" && _reflectApply(origElementQuerySelector, candidate, [BLOCKED_SEL])) {
+      if (hasDisallowedDescendant(candidate, origElementQuerySelectorAll)) {
         throw new Error("Inserting embedded frame/object elements is disabled in the render host.");
       }
-    } else if (nt === 11 && typeof origFragQuerySelector === "function" && _reflectApply(origFragQuerySelector, candidate, [BLOCKED_SEL])) {
+    } else if (nt === 11 && hasDisallowedDescendant(candidate, origFragQuerySelectorAll)) {
       throw new Error("Inserting embedded frame/object elements is disabled in the render host.");
-    } else if (nt === 9 && typeof origDocQuerySelector === "function" && _reflectApply(origDocQuerySelector, candidate, [BLOCKED_SEL])) {
+    } else if (nt === 9 && hasDisallowedDescendant(candidate, origDocQuerySelectorAll)) {
       throw new Error("Inserting embedded frame/object elements is disabled in the render host.");
     }
   };
@@ -1728,29 +1778,6 @@ export function initScript(seed: number): string {
     });
   };
   if (typeof Node !== "undefined") {
-    const _rawAppendChild = _getOwnProp(Node.prototype, "appendChild")?.value;
-    const _rawInsertBefore = _getOwnProp(Node.prototype, "insertBefore")?.value;
-    const _rawRemoveChild = _getOwnProp(Node.prototype, "removeChild")?.value;
-    if (!Object.prototype.hasOwnProperty.call(globalThis, "__omnisynthClaimDomOps")) {
-      let claimedDomOps = false;
-      const domOps = Object.freeze({
-        appendChild: typeof _rawAppendChild === "function" ? _rawAppendChild : undefined,
-        insertBefore: typeof _rawInsertBefore === "function" ? _rawInsertBefore : undefined,
-        removeChild: typeof _rawRemoveChild === "function" ? _rawRemoveChild : undefined,
-      });
-      const claimDomOps = Object.freeze(() => {
-        if (claimedDomOps) return null;
-        claimedDomOps = true;
-        try { Reflect.deleteProperty(globalThis, "__omnisynthClaimDomOps"); } catch {}
-        return domOps;
-      });
-      _defineProperty(globalThis, "__omnisynthClaimDomOps", {
-        value: claimDomOps,
-        writable: false,
-        configurable: true,
-        enumerable: false,
-      });
-    }
     guardInsert(Node.prototype, "appendChild", false);
     guardInsert(Node.prototype, "insertBefore", false);
     guardInsert(Node.prototype, "replaceChild", false);

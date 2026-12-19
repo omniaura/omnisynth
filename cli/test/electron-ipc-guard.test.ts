@@ -21060,7 +21060,7 @@ test("Pass 70: postfix ++/-- worklet lexer bypass, bridge generate queue/memory 
     assert.match(bridgeSrc, /resetRendererState\(\): void/);
     assert.match(bridgeSrc, /if \(!dispatched\.ok\)/);
     const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
-    assert.match(mainSrc, /did-start-loading[\s\S]{0,80}bridge\.resetRendererState\(\)/);
+    assert.match(mainSrc, /did-start-navigation[\s\S]{0,180}isMainFrame && !isInPlace[\s\S]{0,40}bridge\.resetRendererState\(\)/);
     assert.match(mainSrc, /render-process-gone[\s\S]{0,80}bridge\.resetRendererState\(\)/);
     assert.match(mainSrc, /win\.on\("closed"[\s\S]{0,80}bridge\.resetRendererState\(\)/);
     const rendererBridgeSrc = readFileSync(join(process.cwd(), "src", "lib", "bridge.ts"), "utf8");

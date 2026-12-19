@@ -2036,11 +2036,12 @@ export function hardenHydraRuntime(
               const isRawCpuSrc = readHydraRawCpuSourceBytes(srcVal) > 0;
               // Default `dynamic` to `false` for raw TypedArray/ImageData sources unless explicitly opted in
               // so static pixel uploads do not re-copy and re-upload huge textures at 60 Hz inside the host loop.
+              const priorDynamic = _ReflectApply(_WeakMapGet, sourceDynamicMap, [this]) as boolean | undefined;
               const effectiveDynamic = hasDynamic
                 ? Boolean(dynamicVal)
                 : isRawCpuSrc
-                  ? false
-                  : Boolean(_ReflectApply(_WeakMapGet, sourceDynamicMap, [this]) ?? true);
+                  ? (priorDynamic ?? false)
+                  : Boolean(priorDynamic ?? true);
               assertHydraDynamicSourceBudget(this, srcVal, effectiveDynamic, "Hydra source.init() src");
               const snapLimit = effectiveDynamic ? MAX_HYDRA_DYNAMIC_SOURCE_BYTES : MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES;
               const imgSnap =

@@ -5261,22 +5261,23 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
           }
         }
       };
+      let docCn: { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
       try {
-        const docCn = doc.childNodes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
-        if (docCn && typeof docCn === "object" && typeof docCn.length === "number" && docCn.length > 0) {
-          const dn = docCn.length > 256 ? 256 : docCn.length;
-          for (let di = 0; di < dn; di++) {
-            let child: unknown;
-            try {
-              child = typeof docCn.item === "function" ? docCn.item(di) : docCn[di];
-            } catch {
-              continue;
-            }
-            walkNode(child, 0);
-          }
-        }
+        docCn = doc.childNodes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
       } catch {
-        /* ignore */
+        docCn = undefined;
+      }
+      if (docCn && typeof docCn === "object" && typeof docCn.length === "number" && docCn.length > 0) {
+        const dn = docCn.length > 256 ? 256 : docCn.length;
+        for (let di = 0; di < dn; di++) {
+          let child: unknown;
+          try {
+            child = typeof docCn.item === "function" ? docCn.item(di) : docCn[di];
+          } catch {
+            continue;
+          }
+          walkNode(child, 0);
+        }
       }
       for (const rootKey of ["doctype", "documentElement", "head", "body"] as const) {
         let rootNode: unknown;

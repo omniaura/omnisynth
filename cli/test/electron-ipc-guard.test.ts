@@ -21016,6 +21016,9 @@ test("Pass 70: postfix ++/-- worklet lexer bypass, bridge generate queue/memory 
     "export async function f(x) { return await ++x; }",
     "export function* g(x) { yield ++x; }",
     "for (const x of arr) { await ++y; }",
+    // More than 16 valid `await ++x` / `yield ++x` prefix expressions must not trip the ambiguity cap.
+    `export async function many(x) { ${Array.from({ length: 24 }, () => "await ++x;").join(" ")} }`,
+    `export function* manyGen(x) { ${Array.from({ length: 24 }, () => "yield ++x;").join(" ")} }`,
   ]) {
     assert.doesNotThrow(() => analyze(okSrc), `benign code must pass: ${okSrc}`);
   }
@@ -21048,6 +21051,12 @@ test("Pass 70: postfix ++/-- worklet lexer bypass, bridge generate queue/memory 
     const bridgeSrc = readFileSync(join(process.cwd(), "electron", "bridge.ts"), "utf8");
     assert.match(bridgeSrc, /this\.generateBudget\.tryReserve\(callId, prepared\.retainedInlineBytes\)/);
     assert.match(bridgeSrc, /this\.generateBudget\.release\(reply\.id\)/);
+    // Both wait:true HTTP /generate and MCP omnisynth_generate must release budget in finally on timeout.
+    assert.equal(
+      (bridgeSrc.match(/finally\s*\{\s*this\.generateBudget\.release\(callId\);/g) ?? []).length,
+      2,
+      "both HTTP /generate wait:true and MCP omnisynth_generate must release generateBudget in finally",
+    );
     assert.match(bridgeSrc, /resetRendererState\(\): void/);
     assert.match(bridgeSrc, /if \(!dispatched\.ok\)/);
     const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
@@ -21241,6 +21250,20 @@ test("Pass 70: postfix ++/-- worklet lexer bypass, bridge generate queue/memory 
     assert.equal(doc._children.includes(injectedDocComment), false, "direct document child comment must be pruned on resetEpoch");
     assert.equal(doc._children.includes(doc.doctype), true, "baseline doctype must remain intact");
     assert.equal(doc._children.includes(doc.documentElement), true, "baseline documentElement must remain intact");
+
+    // C. Baseline document subtree exceeding MAX_HOST_DOM_DEPTH must fail closed (not be swallowed by doc.childNodes walk).
+    const deepDoc = new FakeDocument();
+    let cur = deepDoc.body;
+    for (let d = 0; d < 70; d++) {
+      const next = new FakeElement("div");
+      cur.appendChild(next);
+      cur = next;
+    }
+    const deepTarget = { document: deepDoc, Object, Reflect };
+    assert.throws(
+      () => installGlobalDefineGuard({ label: "deep-test", target: deepTarget }).enable(),
+      /exceeds host-collection guard bounds/i,
+    );
 
     console.log("PASS70_FRAME_OK");
   `;

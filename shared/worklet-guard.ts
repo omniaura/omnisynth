@@ -315,6 +315,60 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       return false;
     };
 
+    const hasAmbiguousPostfixFollow = (pos: number): boolean => {
+      let k = pos;
+      let nl = false;
+      while (k < len) {
+        const nc = ch(k);
+        if (isWs(nc)) {
+          if (isLineTerm(nc)) nl = true;
+          k++;
+          continue;
+        }
+        if (nc === 47 && k + 1 < len) {
+          const nc2 = ch(k + 1);
+          if (nc2 === 47) {
+            k += 2;
+            while (k < len && !isLineTerm(ch(k))) k++;
+            continue;
+          }
+          if (nc2 === 42) {
+            k += 2;
+            while (k < len) {
+              const bc = ch(k);
+              if (isLineTerm(bc)) nl = true;
+              if (bc === 42 && k + 1 < len && ch(k + 1) === 47) {
+                k += 2;
+                break;
+              }
+              k++;
+            }
+            continue;
+          }
+          return true;
+        }
+        if (nc === 47) return true;
+        if (nc === 60 && k + 3 < len && ch(k + 1) === 33 && ch(k + 2) === 45 && ch(k + 3) === 45) {
+          k += 4;
+          while (k < len && !isLineTerm(ch(k))) k++;
+          continue;
+        }
+        if (nl) {
+          if (nc === 123 || nc === 92) return true;
+          if (isIdentStart(nc)) {
+            const wStart = k;
+            let wEnd = k + 1;
+            while (wEnd < len && isIdentPart(ch(wEnd))) wEnd++;
+            if (wEnd < len && ch(wEnd) === 92) return true;
+            const w = sub(wStart, wEnd);
+            return w === "function" || w === "class" || w === "async" || w === "let" || w === "var";
+          }
+        }
+        return false;
+      }
+      return false;
+    };
+
     type Tok = {
       kind: "ident" | "string" | "punct" | "other";
       value: string;
@@ -1355,11 +1409,14 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         // Postfix `++`/`--` has [no LineTerminator here], so `++`/`--` after a newline is always prefix.
         // Same-line `++`/`--` immediately after contextual `await`, `yield`, or `for (await|yield of`
         // can parse as either prefix (`await ++x`, `for (await of ++x)`) or postfix (`await++ / 1`,
-        // `await++\n{} /re/`, `for (await of++ / 1; ...)`), so dual-verify as postfix too.
+        // `await++\n{} /re/`, `for (await of++ / 1; ...)`). Only dual-verify when the following token
+        // can actually diverge lexically (`/` or newline-preceded `{`/declaration keyword) so benign
+        // modules with >16 `await ++x` expressions are never rejected by the ambiguity budget.
         const isAmbiguousPrefixUpdate =
           !sawLineTerm &&
           (prevWasAmbiguousForOf ||
-            (prevKind === "ident" && !prevWasMemberIdent && (prevValue === "await" || prevValue === "yield")));
+            (prevKind === "ident" && !prevWasMemberIdent && (prevValue === "await" || prevValue === "yield"))) &&
+          hasAmbiguousPostfixFollow(i);
         const forcedPostfixUpdate = forcePostfixUpdateOffsets !== null && Boolean(forcePostfixUpdateOffsets[start]);
         if (isAmbiguousPrefixUpdate && !forcedPostfixUpdate && recordAmbiguousPostfixUpdate !== null) {
           setArrElem(recordAmbiguousPostfixUpdate, recordAmbiguousPostfixUpdate.length, start);

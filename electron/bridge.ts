@@ -486,6 +486,7 @@ export class Bridge {
           const r = await dispatched.promise;
           return json(res, r.ok ? 200 : /not open|timed out|shutting down/.test(r.error ?? "") ? 503 : 500, { ok: r.ok, ...(typeof r.result === "object" && r.result ? (r.result as object) : {}), error: r.error });
         } finally {
+          this.generateBudget.release(callId);
           if (prepared.grantId) this.deleteAttachmentGrant(prepared.grantId);
         }
       }
@@ -743,6 +744,7 @@ export class Bridge {
             const text = r.ok ? JSON.stringify(r.result) : `Error: ${r.error}`;
             return reply({ content: [{ type: "text", text }], isError: !r.ok });
           } finally {
+            this.generateBudget.release(callId);
             if (prepared.grantId) this.deleteAttachmentGrant(prepared.grantId);
           }
         }

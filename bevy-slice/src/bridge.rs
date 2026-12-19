@@ -433,21 +433,19 @@ fn create_private_dir(directory: &Path) -> std::io::Result<()> {
                     ));
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                match builder.create(&cur) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        let meta = fs::symlink_metadata(&cur)?;
-                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                "Refusing symlink or non-directory bridge data path",
-                            ));
-                        }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => match builder.create(&cur) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&cur)?;
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Refusing symlink or non-directory bridge data path",
+                        ));
                     }
-                    Err(e) => return Err(e),
                 }
-            }
+                Err(e) => return Err(e),
+            },
             Err(err) => return Err(err),
         }
     }
@@ -1543,7 +1541,11 @@ mod tests {
         let link = base.join("link");
         symlink(&victim, &link).unwrap();
 
-        let traversal = base.join("nonexistent").join("..").join("link").join("created");
+        let traversal = base
+            .join("nonexistent")
+            .join("..")
+            .join("link")
+            .join("created");
         let err = create_private_dir(&traversal).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(

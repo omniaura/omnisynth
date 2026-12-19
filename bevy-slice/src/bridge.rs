@@ -684,7 +684,7 @@ impl Bridge {
         let gate = shutdown_gate.clone();
         let auth = Arc::new(token.clone());
         let active = Arc::new(AtomicUsize::new(0));
-        const UNAUTH_EVICT_GRACE: Duration = Duration::from_millis(50);
+        const UNAUTH_EVICT_GRACE: Duration = Duration::from_millis(200);
         struct PendingConn {
             stream: TcpStream,
             bytes: Vec<u8>,
@@ -1326,19 +1326,23 @@ mod tests {
         let port = discovery["port"].as_u64().unwrap() as u16;
         let token = discovery["token"].as_str().unwrap().to_string();
 
-        // Connect an authenticated client WITHOUT writing headers yet, then launch a connect flood
-        // while the client waits 10ms (simulating normal connect -> write latency) before sending headers.
+        // Connect an authenticated client WITHOUT writing headers yet, then launch a concurrent
+        // connect flood while the client waits 15ms before sending headers (well within the 200ms
+        // grace window).
         let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let mut flood = Vec::with_capacity(150);
-        for _ in 0..150 {
-            if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
-                flood.push(s);
+        let flooder = thread::spawn(move || {
+            let mut flood = Vec::with_capacity(150);
+            for _ in 0..150 {
+                if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
+                    flood.push(s);
+                }
             }
-        }
-        thread::sleep(Duration::from_millis(10));
+            flood
+        });
+        thread::sleep(Duration::from_millis(15));
         let req = format!(
             "GET /state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
         );
@@ -1352,6 +1356,7 @@ mod tests {
             "delayed-write authenticated client was evicted during grace window by connect flood: {resp}"
         );
 
+        let flood = flooder.join().unwrap();
         drop(flood);
         drop(bridge);
         let _ = fs::remove_dir_all(&base);

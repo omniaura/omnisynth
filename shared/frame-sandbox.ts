@@ -5266,12 +5266,13 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
         if (docCn && typeof docCn === "object" && typeof docCn.length === "number" && docCn.length > 0) {
           const dn = docCn.length > 256 ? 256 : docCn.length;
           for (let di = 0; di < dn; di++) {
+            let child: unknown;
             try {
-              const child = typeof docCn.item === "function" ? docCn.item(di) : docCn[di];
-              walkNode(child, 0);
+              child = typeof docCn.item === "function" ? docCn.item(di) : docCn[di];
             } catch {
-              /* ignore */
+              continue;
             }
+            walkNode(child, 0);
           }
         }
       } catch {

@@ -40,6 +40,7 @@ const _WeakMapSet = WeakMap.prototype.set;
 const _WeakMapDelete = WeakMap.prototype.delete;
 const _WeakSet = WeakSet;
 const _WeakSetAdd = WeakSet.prototype.add;
+const _WeakSetDelete = WeakSet.prototype.delete;
 const _WeakSetHas = WeakSet.prototype.has;
 const _RegExpTest = RegExp.prototype.test;
 const _isArray = Array.isArray;
@@ -1590,6 +1591,7 @@ export function hardenHydraRuntime(
   const sourceSrcMap = new _WeakMap<object, unknown>();
   const sourceTexMap = new _WeakMap<object, unknown>();
   const sourceDynamicMap = new _WeakMap<object, boolean>();
+  const sourceDynamicExplicitSet = new _WeakSet<object>();
   const sourceWidthMap = new _WeakMap<object, number>();
   const sourceHeightMap = new _WeakMap<object, number>();
   const sourceCanvasesMap = new _WeakMap<object, Record<string, unknown>>();
@@ -1634,6 +1636,7 @@ export function hardenHydraRuntime(
       }
       _ReflectApply(_WeakMapSet, sourceSrcMap, [this, null]);
       _ReflectApply(_WeakMapDelete, sourceStagingBufMap, [this]);
+      _ReflectApply(_WeakSetDelete, sourceDynamicExplicitSet, [this]);
       const mkTex = (_ReflectApply(_WeakMapGet, sourceTextureCreators, [this]) as ((o: unknown) => unknown) | undefined) ?? capturedReglTexture;
       if (mkTex) {
         const prevTex = _ReflectApply(_WeakMapGet, sourceTexMap, [this]);
@@ -2035,12 +2038,15 @@ export function hardenHydraRuntime(
               assertSafeHydraSourceSrc(srcVal, "Hydra source.init() src");
               const isRawCpuSrc = readHydraRawCpuSourceBytes(srcVal) > 0;
               // Default `dynamic` to `false` for raw TypedArray/ImageData sources unless explicitly opted in
-              // so static pixel uploads do not re-copy and re-upload huge textures at 60 Hz inside the host loop.
+              // via `init({ dynamic: ... })` or a prior explicit `source.dynamic = ...` assignment,
+              // so fresh/reset sources (whose default `sourceDynamicMap` is `true`) do not re-copy and
+              // re-upload huge static pixel buffers at 60 Hz inside the host render loop.
               const priorDynamic = _ReflectApply(_WeakMapGet, sourceDynamicMap, [this]) as boolean | undefined;
+              const priorDynamicExplicit = _ReflectApply(_WeakSetHas, sourceDynamicExplicitSet, [this]) as boolean;
               const effectiveDynamic = hasDynamic
                 ? Boolean(dynamicVal)
                 : isRawCpuSrc
-                  ? (priorDynamic ?? false)
+                  ? (priorDynamicExplicit ? Boolean(priorDynamic) : false)
                   : Boolean(priorDynamic ?? true);
               assertHydraDynamicSourceBudget(this, srcVal, effectiveDynamic, "Hydra source.init() src");
               const snapLimit = effectiveDynamic ? MAX_HYDRA_DYNAMIC_SOURCE_BYTES : MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES;
@@ -2055,6 +2061,7 @@ export function hardenHydraRuntime(
                   : srcVal;
               _ReflectApply(_WeakMapSet, sourceSrcMap, [this, srcVal]);
               _ReflectApply(_WeakMapSet, sourceDynamicMap, [this, effectiveDynamic]);
+              if (hasDynamic) _ReflectApply(_WeakSetAdd, sourceDynamicExplicitSet, [this]);
               const mkTex = (_ReflectApply(_WeakMapGet, sourceTextureCreators, [this]) as ((o: unknown) => unknown) | undefined) ?? capturedReglTexture;
               if (mkTex) {
                 const prevTex = _ReflectApply(_WeakMapGet, sourceTexMap, [this]);
@@ -2070,6 +2077,7 @@ export function hardenHydraRuntime(
               const curSrc = _ReflectApply(_WeakMapGet, sourceSrcMap, [this]);
               assertHydraDynamicSourceBudget(this, curSrc, Boolean(dynamicVal), "Hydra source.init() dynamic");
               _ReflectApply(_WeakMapSet, sourceDynamicMap, [this, Boolean(dynamicVal)]);
+              _ReflectApply(_WeakSetAdd, sourceDynamicExplicitSet, [this]);
             }
             return undefined;
           } finally {
@@ -2281,6 +2289,7 @@ export function hardenHydraRuntime(
           const nextDyn = Boolean(v);
           const curSrc = _ReflectApply(_WeakMapGet, sourceSrcMap, [self]);
           assertHydraDynamicSourceBudget(self, curSrc, nextDyn, "Hydra source.dynamic");
+          _ReflectApply(_WeakSetAdd, sourceDynamicExplicitSet, [self]);
           return nextDyn;
         },
       ],
@@ -3914,6 +3923,7 @@ export function hardenHydraRuntime(
       if (srcObj && typeof srcObj === "object") {
         _ReflectApply(_WeakMapSet, sourceSrcMap, [srcObj, null]);
         _ReflectApply(_WeakMapSet, sourceDynamicMap, [srcObj, true]);
+        _ReflectApply(_WeakSetDelete, sourceDynamicExplicitSet, [srcObj]);
         _ReflectApply(_WeakMapDelete, sourceStagingBufMap, [srcObj]);
         _ReflectApply(_WeakMapSet, sourceWidthMap, [srcObj, synthWidth]);
         _ReflectApply(_WeakMapSet, sourceHeightMap, [srcObj, synthHeight]);

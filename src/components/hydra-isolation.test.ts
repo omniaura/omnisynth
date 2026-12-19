@@ -2985,6 +2985,14 @@ test("Pass 72: Hydra bounds dynamic TypedArray/ImageData 60 Hz source.tick() upl
     assert.equal(uploadedBufs[0], uploadedBufs[1], "source.tick() must reuse its staging ArrayBuffer across frames");
     assert.notEqual(uploadedBufs[0], small.buffer, "staging buffer must remain isolated from user buffer");
 
+    // 5. Explicit prior s3.dynamic = true opt-in is preserved when s3.init({ src: small }) omits dynamic.
+    synth.s3.dynamic = true;
+    synth.s3.init({ src: small }, { width: 128, height: 128 });
+    assert.equal(synth.s3.dynamic, true, "explicit prior source.dynamic = true must be preserved on raw init()");
+    subimageCalls = 0;
+    synth.s3.tick();
+    assert.equal(subimageCalls, 1, "explicitly opted-in dynamic TypedArray source must re-upload on tick()");
+
     console.log("HYDRA_PASS72_OK");
   `;
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });

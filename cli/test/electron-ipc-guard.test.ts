@@ -21314,7 +21314,9 @@ test("Pass 72: Ditto logout/deviceLogin synchronous credential wipe before async
     "providersSetCustom must not gate clearCustomKey inside if (prevBaseUrl)",
   );
   assert.match(providersSrc, /getSecret\("custom\.keyBaseUrl"\)/);
+  assert.match(providersSrc, /hasRawSecretEntry\("custom\.keyBaseUrl"\)/);
   assert.match(providersSrc, /boundBaseUrl === info\.baseUrl \? getSecret\("custom\.key"\) : undefined/);
+  assert.match(providersSrc, /setSecret\("custom\.keyBaseUrl", info\.baseUrl\)/);
 
   // 3. Broadened macOS ~/Library attachment denylist blocks Containers, Preferences, Caches, Accounts, HTTPStorages, WebKit, Logs, and unlisted Application Support apps.
   const home = "/Users/testuser";

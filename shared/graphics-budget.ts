@@ -8871,6 +8871,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             const fwd: unknown[] = [safeName];
             if (startOrOptions !== null && typeof startOrOptions === "object") {
               fwd[1] = sanitizeMeasureOptions(startOrOptions, "performance.measure");
+            } else if (startOrOptions === null) {
+              fwd[1] = null;
             } else {
               fwd[1] = _String(startOrOptions);
             }

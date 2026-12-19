@@ -552,10 +552,11 @@ const ALLOWED_HYDRA_SOURCE_INIT_PARAMS = new _Set<string>([
 ]);
 const MAX_HYDRA_SOURCE_DIM = 4096;
 const MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES = 64 * 1024 * 1024;
-/** Maximum byte size for a single dynamic (`dynamic: true`) TypedArray/ImageData source re-uploaded at 60 Hz. */
+/** Maximum byte size for a single dynamic (`dynamic: true`) Hydra source re-uploaded at 60 Hz. */
 const MAX_HYDRA_DYNAMIC_SOURCE_BYTES = 4 * 1024 * 1024;
-/** Maximum aggregate byte size across all dynamic (`dynamic: true`) TypedArray/ImageData sources (`s0..s3`) per frame. */
+/** Maximum aggregate byte size across all dynamic (`dynamic: true`) Hydra sources (`s0..s3`) per frame. */
 const MAX_HYDRA_DYNAMIC_TOTAL_BYTES = 8 * 1024 * 1024;
+const HYDRA_MIPMAP_RE = /mipmap/i;
 
 function assertSafeHydraGlsl(
   glsl: unknown,
@@ -1592,6 +1593,7 @@ export function hardenHydraRuntime(
   const sourceTexMap = new _WeakMap<object, unknown>();
   const sourceDynamicMap = new _WeakMap<object, boolean>();
   const sourceDynamicExplicitSet = new _WeakSet<object>();
+  const sourceHasMipmapSet = new _WeakSet<object>();
   const sourceWidthMap = new _WeakMap<object, number>();
   const sourceHeightMap = new _WeakMap<object, number>();
   const sourceCanvasesMap = new _WeakMap<object, Record<string, unknown>>();
@@ -1637,6 +1639,7 @@ export function hardenHydraRuntime(
       _ReflectApply(_WeakMapSet, sourceSrcMap, [this, null]);
       _ReflectApply(_WeakMapDelete, sourceStagingBufMap, [this]);
       _ReflectApply(_WeakSetDelete, sourceDynamicExplicitSet, [this]);
+      _ReflectApply(_WeakSetDelete, sourceHasMipmapSet, [this]);
       const mkTex = (_ReflectApply(_WeakMapGet, sourceTextureCreators, [this]) as ((o: unknown) => unknown) | undefined) ?? capturedReglTexture;
       if (mkTex) {
         const prevTex = _ReflectApply(_WeakMapGet, sourceTexMap, [this]);
@@ -1831,18 +1834,25 @@ export function hardenHydraRuntime(
     }
     return 0;
   };
-  const assertHydraDynamicSourceBudget = (
+  const readHydraDynamicSourceBytes = (srcVal: unknown): number => {
+    if (!srcVal || typeof srcVal !== "object") return 0;
+    const rawCpuBytes = readHydraRawCpuSourceBytes(srcVal);
+    if (rawCpuBytes > 0) return rawCpuBytes;
+    const dims = readNativeHydraSourceDims(srcVal);
+    if (dims.w !== null && dims.h !== null && dims.w > 0 && dims.h > 0) {
+      return dims.w * dims.h * 4;
+    }
+    return 0;
+  };
+  const assertHydraDynamicBytesBudget = (
     targetSrcObj: object,
-    candidateSrc: unknown,
-    candidateDynamic: boolean,
+    candidateBytes: number,
     label: string,
   ): void => {
-    if (!candidateDynamic) return;
-    const candidateBytes = readHydraRawCpuSourceBytes(candidateSrc);
     if (candidateBytes <= 0) return;
     if (candidateBytes > MAX_HYDRA_DYNAMIC_SOURCE_BYTES) {
       throw new _RangeError(
-        `${label} dynamic TypedArray/ImageData exceeds maximum per-frame upload limit (${MAX_HYDRA_DYNAMIC_SOURCE_BYTES} bytes).`,
+        `${label} dynamic source exceeds maximum per-frame upload limit (${MAX_HYDRA_DYNAMIC_SOURCE_BYTES} bytes).`,
       );
     }
     let totalBytes = candidateBytes;
@@ -1850,13 +1860,23 @@ export function hardenHydraRuntime(
       const other = synth[`s${si}`];
       if (!other || typeof other !== "object" || other === targetSrcObj) continue;
       if ((_ReflectApply(_WeakMapGet, sourceDynamicMap, [other]) as boolean | undefined) !== true) continue;
-      totalBytes += readHydraRawCpuSourceBytes(_ReflectApply(_WeakMapGet, sourceSrcMap, [other]));
+      totalBytes += readHydraDynamicSourceBytes(_ReflectApply(_WeakMapGet, sourceSrcMap, [other]));
       if (totalBytes > MAX_HYDRA_DYNAMIC_TOTAL_BYTES) {
         throw new _RangeError(
-          `${label} aggregate dynamic TypedArray/ImageData sources exceed per-frame upload limit (${MAX_HYDRA_DYNAMIC_TOTAL_BYTES} bytes).`,
+          `${label} aggregate dynamic sources exceed per-frame upload limit (${MAX_HYDRA_DYNAMIC_TOTAL_BYTES} bytes).`,
         );
       }
     }
+  };
+  const assertHydraDynamicSourceBudget = (
+    targetSrcObj: object,
+    candidateSrc: unknown,
+    candidateDynamic: boolean,
+    label: string,
+  ): void => {
+    if (!candidateDynamic) return;
+    const candidateBytes = readHydraDynamicSourceBytes(candidateSrc);
+    assertHydraDynamicBytesBudget(targetSrcObj, candidateBytes, label);
   };
   const snapshotHydraTypedArray = (
     view: ArrayBufferView,
@@ -2048,6 +2068,12 @@ export function hardenHydraRuntime(
                 : isRawCpuSrc
                   ? (priorDynamicExplicit ? Boolean(priorDynamic) : false)
                   : Boolean(priorDynamic ?? true);
+              const hasMipmapMin =
+                typeof cleanParams.min === "string" &&
+                (_ReflectApply(_RegExpTest, HYDRA_MIPMAP_RE, [cleanParams.min]) as boolean);
+              if (effectiveDynamic && hasMipmapMin) {
+                throw new _RangeError("Hydra source.init() does not allow mipmap minification on dynamic sources.");
+              }
               assertHydraDynamicSourceBudget(this, srcVal, effectiveDynamic, "Hydra source.init() src");
               const snapLimit = effectiveDynamic ? MAX_HYDRA_DYNAMIC_SOURCE_BYTES : MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES;
               const imgSnap =
@@ -2062,6 +2088,8 @@ export function hardenHydraRuntime(
               _ReflectApply(_WeakMapSet, sourceSrcMap, [this, srcVal]);
               _ReflectApply(_WeakMapSet, sourceDynamicMap, [this, effectiveDynamic]);
               if (hasDynamic) _ReflectApply(_WeakSetAdd, sourceDynamicExplicitSet, [this]);
+              if (hasMipmapMin) _ReflectApply(_WeakSetAdd, sourceHasMipmapSet, [this]);
+              else _ReflectApply(_WeakSetDelete, sourceHasMipmapSet, [this]);
               const mkTex = (_ReflectApply(_WeakMapGet, sourceTextureCreators, [this]) as ((o: unknown) => unknown) | undefined) ?? capturedReglTexture;
               if (mkTex) {
                 const prevTex = _ReflectApply(_WeakMapGet, sourceTexMap, [this]);
@@ -2075,6 +2103,9 @@ export function hardenHydraRuntime(
               }
             } else if (hasDynamic) {
               const curSrc = _ReflectApply(_WeakMapGet, sourceSrcMap, [this]);
+              if (Boolean(dynamicVal) && (_ReflectApply(_WeakSetHas, sourceHasMipmapSet, [this]) as boolean)) {
+                throw new _RangeError("Hydra source.init() cannot enable dynamic uploads on a mipmap texture.");
+              }
               assertHydraDynamicSourceBudget(this, curSrc, Boolean(dynamicVal), "Hydra source.init() dynamic");
               _ReflectApply(_WeakMapSet, sourceDynamicMap, [this, Boolean(dynamicVal)]);
               _ReflectApply(_WeakSetAdd, sourceDynamicExplicitSet, [this]);
@@ -2083,6 +2114,42 @@ export function hardenHydraRuntime(
           } finally {
             hostOutputResourceDepth = savedDepth;
           }
+        },
+      });
+    }
+    const srcInitCanvasDesc = _ObjectGetOwnPropertyDescriptor(sourceProto, "initCanvas");
+    if (srcInitCanvasDesc && typeof srcInitCanvasDesc.value === "function" && srcInitCanvasDesc.configurable !== false) {
+      const origInitCanvas = srcInitCanvasDesc.value as (this: object, width?: unknown, height?: unknown) => unknown;
+      _ObjectDefineProperty(sourceProto, "initCanvas", {
+        configurable: false,
+        writable: false,
+        enumerable: srcInitCanvasDesc.enumerable ?? false,
+        value(this: object, width: unknown = 1000, height: unknown = 1000) {
+          if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, hardenedSources, [this])) {
+            throw new _TypeError("Hydra source.initCanvas() requires a valid Hydra source.");
+          }
+          const w = _Number(width);
+          const h = _Number(height);
+          if (
+            !_isFinite(w) ||
+            !_isFinite(h) ||
+            w < 1 ||
+            h < 1 ||
+            w > MAX_HYDRA_SOURCE_DIM ||
+            h > MAX_HYDRA_SOURCE_DIM
+          ) {
+            throw new _RangeError(
+              `Hydra source.initCanvas() dimensions must be between 1 and ${MAX_HYDRA_SOURCE_DIM}.`,
+            );
+          }
+          const fw = _MathFloor(w);
+          const fh = _MathFloor(h);
+          // `HydraSource.prototype.initCanvas()` (`hydra-synth/src/hydra-source.js:116`)
+          // unconditionally sets `this.dynamic = true` after `this.init({ src: canvas })`, so it
+          // always creates a dynamic canvas regardless of any prior `source.dynamic = false` state.
+          // Enforce the dynamic byte budget upfront before allocating the backing canvas/texture.
+          assertHydraDynamicBytesBudget(this, fw * fh * 4, "Hydra source.initCanvas()");
+          return _ReflectApply(origInitCanvas, this, [fw, fh]);
         },
       });
     }
@@ -2100,6 +2167,7 @@ export function hardenHydraRuntime(
             const dyn = _ReflectApply(_WeakMapGet, sourceDynamicMap, [this]) as boolean | undefined;
             if (!src || dyn !== true) return;
             assertSafeHydraSourceSrc(src, "Hydra source.tick() src");
+            assertHydraDynamicSourceBudget(this, src, true, "Hydra source.tick() src");
             const tex = _ReflectApply(_WeakMapGet, sourceTexMap, [this]) as
               | { width?: unknown; height?: unknown; resize?: (w: unknown, h: unknown) => void; subimage?: (s: unknown) => void }
               | null
@@ -2110,7 +2178,6 @@ export function hardenHydraRuntime(
               tex.resize(dims.w, dims.h ?? tex.height);
             }
             if (typeof tex.subimage === "function") {
-              assertHydraDynamicSourceBudget(this, src, true, "Hydra source.tick() src");
               const imgSnap = snapshotHydraImageData(src, "Hydra source.tick() src", MAX_HYDRA_DYNAMIC_SOURCE_BYTES, this);
               const uploadSrc = imgSnap
                 ? imgSnap.data
@@ -2288,6 +2355,9 @@ export function hardenHydraRuntime(
         (self: object, v: unknown) => {
           const nextDyn = Boolean(v);
           const curSrc = _ReflectApply(_WeakMapGet, sourceSrcMap, [self]);
+          if (nextDyn && (_ReflectApply(_WeakSetHas, sourceHasMipmapSet, [self]) as boolean)) {
+            throw new _RangeError("Hydra source.dynamic cannot enable dynamic uploads on a mipmap texture.");
+          }
           assertHydraDynamicSourceBudget(self, curSrc, nextDyn, "Hydra source.dynamic");
           _ReflectApply(_WeakSetAdd, sourceDynamicExplicitSet, [self]);
           return nextDyn;
@@ -3924,6 +3994,7 @@ export function hardenHydraRuntime(
         _ReflectApply(_WeakMapSet, sourceSrcMap, [srcObj, null]);
         _ReflectApply(_WeakMapSet, sourceDynamicMap, [srcObj, true]);
         _ReflectApply(_WeakSetDelete, sourceDynamicExplicitSet, [srcObj]);
+        _ReflectApply(_WeakSetDelete, sourceHasMipmapSet, [srcObj]);
         _ReflectApply(_WeakMapDelete, sourceStagingBufMap, [srcObj]);
         _ReflectApply(_WeakMapSet, sourceWidthMap, [srcObj, synthWidth]);
         _ReflectApply(_WeakMapSet, sourceHeightMap, [srcObj, synthHeight]);

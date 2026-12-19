@@ -405,12 +405,14 @@ async function runCode(): Promise<string> {
       reply = await request("evaluate", value, ticket, tempo ? tempo.bpm / (60 * tempo.beats) : undefined) as { sourceCps?: number };
     } catch (firstErr) {
       const flagged = firstErr as (Error & { resetRequired?: boolean }) | null;
-      // If a *previous* timed-out evaluation wedged the old iframe (`evalInFlight > 0`), `onReply`
-      // has already torn down that iframe; transparently retry this new evaluation once on a clean frame.
+      // If a *previous* timed-out evaluation wedged the old iframe (`evalInFlight > 0`), or
+      // retained module-global audio caches pushed the iframe near capacity (`frame reset required`),
+      // `onReply` has already torn down that iframe; transparently retry once on a clean frame.
       if (
         ticket === revision &&
         flagged?.resetRequired === true &&
-        flagged.message.includes("Previous pattern evaluation timed out")
+        (flagged.message.includes("Previous pattern evaluation timed out") ||
+          flagged.message.includes("frame reset required"))
       ) {
         await initialize();
         if (ticket !== revision) throw new Error("Strudel evaluation was cancelled.");

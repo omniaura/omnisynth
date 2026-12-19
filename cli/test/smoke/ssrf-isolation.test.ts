@@ -977,7 +977,8 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.equal(hydraPass21Sandbox, "ok", `Hydra Pass 21 sandbox check failed: ${hydraPass21Sandbox}`);
     const bitmapCheck = await hydraFrame!.evaluate(async (stalledBase: string) => {
       const src = new Image();
-      src.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='5000' height='16'/%3E";
+      // 5000x128 (>4096 wide so unresized createImageBitmap is rejected, while 128 -> 4096 = 32x <= MAX_SVG_TRANSFORM_SCALE).
+      src.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='5000' height='128'/%3E";
       await src.decode();
       const bm1 = await createImageBitmap(src, { resizeWidth: 65535, resizeHeight: 65535 });
       const r1 = { w: bm1.width, h: bm1.height };
@@ -5661,6 +5662,88 @@ test("Pass 72 (Chromium): CSS comment token-fusion, Canvas2D font/drop-shadow ad
     })) as { ok: boolean; error?: string | null; skippedVoices?: number };
     assert.equal(r2.ok, true, `Pass 72 reused-page render 2 failed: ${r2.error ?? ""}`);
     assert.equal(r2.skippedVoices ?? 0, 0, "render 2 on reused page must not hit InvalidAccessError from stale nodePools filters");
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 73 (Chromium): SVG revoked-blob/whitespace drawImage & createPattern/createImageBitmap scale guards, AudioBufferSourceNode disconnect buffer detach, supersaw worklet render, and AI/Performance lockdown", async () => {
+  const host = await openRenderHost({ seed: 73, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    const checkRes = (await invokeRender(host.page, "check", {
+      code: `
+        const svgMarkup = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="red"/></svg>';
+
+        // 1. Space-prefixed data: image/svg+xml must enforce MAX_SVG_TRANSFORM_SCALE in drawImage,
+        //    createPattern, and createImageBitmap.
+        const imgSpace = new Image();
+        imgSpace.src = 'data: image/svg+xml,' + encodeURIComponent(svgMarkup);
+        await imgSpace.decode();
+
+        const cv = new OffscreenCanvas(64, 64);
+        const ctx = cv.getContext('2d');
+        let spaceDrawBlocked = false;
+        try { ctx.drawImage(imgSpace, 0, 0, 1, 1, 0, 0, 1000, 1000); } catch (e) { spaceDrawBlocked = e instanceof RangeError; }
+        if (!spaceDrawBlocked) throw new Error('space-prefixed data: SVG drawImage magnification was not blocked');
+
+        let patBlocked = false;
+        try { ctx.createPattern(imgSpace, 'repeat'); } catch (e) { patBlocked = e instanceof RangeError; }
+        if (!patBlocked) throw new Error('createPattern(svgImg) was not blocked');
+
+        let bm2Blocked = false;
+        try { await createImageBitmap(imgSpace, { resizeWidth: 4096, resizeHeight: 4096 }); } catch (e) { bm2Blocked = e instanceof RangeError; }
+        if (!bm2Blocked) throw new Error('createImageBitmap(svgImg, { resizeWidth: 4096 }) was not blocked');
+
+        let bm6Blocked = false;
+        try { await createImageBitmap(imgSpace, 0, 0, 1, 1, { resizeWidth: 1000, resizeHeight: 1000 }); } catch (e) { bm6Blocked = e instanceof RangeError; }
+        if (!bm6Blocked) throw new Error('createImageBitmap(svgImg, crop, { resizeWidth: 1000 }) was not blocked');
+
+        // 2. Revoked blob: SVG URL must remain treated as SVG after URL.revokeObjectURL().
+        const svgBlobUrl = URL.createObjectURL(new Blob([svgMarkup], { type: 'image/svg+xml' }));
+        const imgBlob = new Image();
+        imgBlob.src = svgBlobUrl;
+        await imgBlob.decode();
+        URL.revokeObjectURL(svgBlobUrl);
+        let revokedDrawBlocked = false;
+        try { ctx.drawImage(imgBlob, 0, 0, 1, 1, 0, 0, 1000, 1000); } catch (e) { revokedDrawBlocked = e instanceof RangeError; }
+        if (!revokedDrawBlocked) throw new Error('revoked SVG blob: URL drawImage magnification was not blocked');
+
+        // 3. Real Chromium AudioBufferSourceNode.disconnect() clears .buffer = null after start().
+        const oac = new OfflineAudioContext(1, 256, 24000);
+        const buf = oac.createBuffer(1, 256, 24000);
+        const src = oac.createBufferSource();
+        src.buffer = buf;
+        src.connect(oac.destination);
+        src.start(0);
+        src.disconnect();
+        if (src.buffer !== null) throw new Error('AudioBufferSourceNode.disconnect() did not detach .buffer = null');
+
+        // 4. WebNN / Built-in AI / shape detection globals and Performance.measureUserAgentSpecificMemory locked.
+        for (const k of ['FaceDetector', 'TextDetector', 'ImageCapture', 'ML', 'LanguageModel', 'ai']) {
+          if (globalThis[k] !== undefined) throw new Error('Expected blocked global ' + k);
+        }
+        if (typeof performance.measureUserAgentSpecificMemory === 'function') {
+          let memBlocked = false;
+          try { performance.measureUserAgentSpecificMemory(); } catch { memBlocked = true; }
+          if (!memBlocked) throw new Error('performance.measureUserAgentSpecificMemory was not blocked');
+        }
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(checkRes.ok, true, `Pass 73 Chromium check failed: ${checkRes.error ?? ""}`);
+
+    // 5. Generalized StoppableProcessor in WORKLET_LOCKDOWN_PRELUDE renders supersaw cleanly in real Chromium.
+    const r = (await invokeRender(host.page, "renderStrudel", {
+      id: "p73-supersaw",
+      code: `s("supersaw").note("c3").unison(8)`,
+      seconds: 0.25,
+      sampleRate: 24000,
+      seed: 73,
+    })) as { ok: boolean; error?: string | null; skippedVoices?: number };
+    assert.equal(r.ok, true, `Pass 73 supersaw render failed: ${r.error ?? ""}`);
+    assert.equal(r.skippedVoices ?? 0, 0, "supersaw render must not skip voices");
   } finally {
     await host.close();
   }

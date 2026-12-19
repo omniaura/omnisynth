@@ -1,7 +1,7 @@
 import type { CreditSnapshot, DittoDeviceCode, DittoEndpoint, DittoStatus } from "../shared/ipc";
 import { clampDeviceLoginTiming, isPrivateOmnisynthEndpoint, isQaCredentialsIsolated, selectPrivateOmnisynthEndpoint, validateCustomBaseUrl, validateDeviceVerificationUrl, validateDittoExternalUrl } from "./ipc-guard";
 import { which } from "./providers";
-import { getSecret, updateSecrets } from "./secrets";
+import { getSecret, hasRawSecretEntry, updateSecrets } from "./secrets";
 import { detectDittoDesktop } from "./ditto-desktop";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig, type HeydittoCliConfig } from "../shared/ditto-cli-login";
 import { errorMessage } from "../shared/errors";
@@ -49,6 +49,20 @@ interface Session {
   endpoint?: DittoEndpoint;
   endpointApiOrigin?: string;
   endpointRouterOrigin?: string;
+  endpointApiOriginUnreadable?: boolean;
+  endpointRouterOriginUnreadable?: boolean;
+}
+
+/**
+ * Read a stored origin-binding secret fail-closed: if the key is absent from disk (legacy pre-metadata
+ * store), fall back to `legacyDefault`; if the key exists on disk (`hasRawSecretEntry`) but failed to
+ * decrypt or `safeStorage` is locked, return `null` so credentials never fail open to default hosts.
+ */
+function readBoundOriginSecret(key: string, legacyDefault: string): string | null {
+  const value = getSecret(key);
+  if (value !== undefined) return value;
+  if (hasRawSecretEntry(key)) return null;
+  return legacyDefault;
 }
 
 /** A linked account's API host, accepted only over https (or http to loopback), with no credentials, query, or fragment. */
@@ -70,7 +84,10 @@ export function readDittoSession(): Session {
   const endpointKey = getSecret(SECRET_ENDPOINT_KEY);
   const endpointRaw = getSecret(SECRET_ENDPOINT);
   const endpointApiOrigin = getSecret(SECRET_ENDPOINT_API_ORIGIN);
+  const endpointApiOriginUnreadable = endpointApiOrigin === undefined && hasRawSecretEntry(SECRET_ENDPOINT_API_ORIGIN);
   const endpointRouterOrigin = getSecret(SECRET_ENDPOINT_ROUTER_ORIGIN);
+  const endpointRouterOriginUnreadable =
+    endpointRouterOrigin === undefined && hasRawSecretEntry(SECRET_ENDPOINT_ROUTER_ORIGIN);
   let endpoint: DittoEndpoint | undefined;
   if (endpointRaw) {
     try {
@@ -79,7 +96,14 @@ export function readDittoSession(): Session {
       endpoint = undefined;
     }
   }
-  const epFields = { endpointKey, endpoint, endpointApiOrigin, endpointRouterOrigin };
+  const epFields = {
+    endpointKey,
+    endpoint,
+    endpointApiOrigin,
+    endpointRouterOrigin,
+    endpointApiOriginUnreadable,
+    endpointRouterOriginUnreadable,
+  };
   let activeApiBase: string | null = null;
   try {
     activeApiBase = dittoApiBase();
@@ -89,9 +113,10 @@ export function readDittoSession(): Session {
   const appKey = getSecret(SECRET_ACCOUNT_KEY);
   if (appKey) {
     // Bind stored app account keys to the exact normalized management API base URL (origin + path)
-    // that issued them (legacy entries without recorded metadata remain pinned to the default root).
-    const boundAccountBase = getSecret(SECRET_ACCOUNT_API_ORIGIN) ?? DEFAULT_DITTO_API_ORIGIN;
-    if (activeApiBase && boundAccountBase === activeApiBase) {
+    // that issued them (legacy entries without recorded metadata remain pinned to the default root;
+    // unreadable metadata fails closed).
+    const boundAccountBase = readBoundOriginSecret(SECRET_ACCOUNT_API_ORIGIN, DEFAULT_DITTO_API_ORIGIN);
+    if (activeApiBase && boundAccountBase !== null && boundAccountBase === activeApiBase) {
       return { loggedIn: true, source: "app", accountKey: appKey, apiBaseUrl: activeApiBase, ...epFields };
     }
   }
@@ -119,7 +144,7 @@ export function cliInstalled(): boolean {
 }
 
 export function hasMatchingEndpointKey(session: Session): boolean {
-  if (!session.endpointKey) return false;
+  if (!session.endpointKey || session.endpointRouterOriginUnreadable) return false;
   try {
     const activeRouterBase = dittoRouterBase();
     const boundRouterBase = session.endpointRouterOrigin ?? DEFAULT_DITTO_ROUTER_ORIGIN;
@@ -155,9 +180,10 @@ export function routerKey(session: Session, env: NodeJS.ProcessEnv): string | un
   } catch {
     return undefined;
   }
-  if (session.endpointKey) {
+  if (session.endpointKey && !session.endpointRouterOriginUnreadable) {
     // Bind stored endpoint keys to the exact normalized router base URL (origin + path) they were
-    // provisioned for (legacy entries without recorded metadata remain pinned to the default root).
+    // provisioned for (legacy entries without recorded metadata remain pinned to the default root;
+    // unreadable metadata fails closed).
     const boundRouterBase = session.endpointRouterOrigin ?? DEFAULT_DITTO_ROUTER_ORIGIN;
     if (boundRouterBase === activeRouterBase) return session.endpointKey;
   }
@@ -289,6 +315,7 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
     auth: false,
     body: { client: DEVICE_CLIENT, intent: "login" },
   });
+  if (generation !== loginGeneration) throw new Error("login was cancelled");
   if (!code.device_code || !code.user_code || !code.verification_url) {
     throw new Error("device login is not available on this API");
   }
@@ -370,8 +397,8 @@ interface StoredKeyRevocationSnapshot {
 function snapshotStoredKeyRevocation(): StoredKeyRevocationSnapshot | null {
   const keyId = getSecret(SECRET_ENDPOINT_KEY_ID);
   const rawEndpoint = getSecret(SECRET_ENDPOINT);
-  const storedApiBase = getSecret(SECRET_ENDPOINT_API_ORIGIN) || DEFAULT_DITTO_API_ORIGIN;
-  if (!keyId || !rawEndpoint) return null;
+  const storedApiBase = readBoundOriginSecret(SECRET_ENDPOINT_API_ORIGIN, DEFAULT_DITTO_API_ORIGIN);
+  if (!keyId || !rawEndpoint || !storedApiBase) return null;
   try {
     const session = readDittoSession();
     return { keyId, rawEndpoint, storedApiBase, session };
@@ -432,8 +459,8 @@ interface EndpointRecord {
   recordEnabled?: boolean;
 }
 
-async function fetchEndpointRecords(): Promise<EndpointRecord[]> {
-  const res = await api<{ endpoints?: EndpointRecord[] }>("/api/v5/inference/endpoints");
+async function fetchEndpointRecords(session?: Session): Promise<EndpointRecord[]> {
+  const res = await api<{ endpoints?: EndpointRecord[] }>("/api/v5/inference/endpoints", session ? { session } : {});
   return res.endpoints ?? [];
 }
 
@@ -441,9 +468,12 @@ export async function listEndpoints(): Promise<DittoEndpoint[]> {
   return (await fetchEndpointRecords()).map(({ id, slug, name, model }) => ({ id, slug, name, model }));
 }
 
-async function mintKey(endpoint: DittoEndpoint): Promise<void> {
-  const generation = loginGeneration;
-  const session = readDittoSession();
+async function mintKey(endpoint: DittoEndpoint, capturedSession?: Session, capturedGeneration?: number): Promise<void> {
+  const generation = capturedGeneration ?? loginGeneration;
+  const session = capturedSession ?? readDittoSession();
+  if (generation !== loginGeneration) {
+    throw new Error("signed out while the endpoint key was being created");
+  }
   const issuingApiBase = session.apiBaseUrl ?? dittoApiBase();
   const targetRouterBase = dittoRouterBase();
   assertMatchingDittoOrigins(issuingApiBase, targetRouterBase);
@@ -468,7 +498,7 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
   }
   const previousKeyId = getSecret(SECRET_ENDPOINT_KEY_ID);
   const previousEndpointRaw = getSecret(SECRET_ENDPOINT);
-  const previousApiBase = getSecret(SECRET_ENDPOINT_API_ORIGIN) || DEFAULT_DITTO_API_ORIGIN;
+  const previousApiBase = readBoundOriginSecret(SECRET_ENDPOINT_API_ORIGIN, DEFAULT_DITTO_API_ORIGIN);
   const safeNewKeyId = key.id ? assertSafePathSegment(key.id, "endpoint key ID") : undefined;
   try {
     const toSet: Record<string, string> = {
@@ -493,7 +523,7 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
     }
     throw error;
   }
-  if (previousKeyId && previousEndpointRaw && previousApiBase === issuingApiBase) {
+  if (previousKeyId && previousEndpointRaw && previousApiBase !== null && previousApiBase === issuingApiBase) {
     try {
       const previousEndpoint = JSON.parse(previousEndpointRaw) as DittoEndpoint;
       const safePrevEndpointId = assertSafePathSegment(previousEndpoint.id, "endpoint ID");
@@ -508,17 +538,24 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
 
 /** Reuses an existing private omnisynth-* endpoint (passthrough, recording off) when present, otherwise creates one; always mints a fresh key for this install. */
 export async function createEndpoint(model = DEFAULT_ENDPOINT_MODEL): Promise<DittoEndpoint> {
+  const generation = loginGeneration;
   const session = readDittoSession();
   const issuingApiBase = session.apiBaseUrl ?? dittoApiBase();
   const targetRouterBase = dittoRouterBase();
   assertMatchingDittoOrigins(issuingApiBase, targetRouterBase);
   const owned =
-    (session.endpointApiOrigin ?? DEFAULT_DITTO_API_ORIGIN) === issuingApiBase ? session.endpoint : undefined;
-  const matched = selectPrivateOmnisynthEndpoint(await fetchEndpointRecords(), model, owned);
+    !session.endpointApiOriginUnreadable &&
+    (session.endpointApiOrigin ?? DEFAULT_DITTO_API_ORIGIN) === issuingApiBase
+      ? session.endpoint
+      : undefined;
+  const records = await fetchEndpointRecords(session);
+  if (generation !== loginGeneration) throw new Error("signed out while provisioning endpoint");
+  const matched = selectPrivateOmnisynthEndpoint(records, model, owned);
   let endpoint: DittoEndpoint | undefined = matched ? { id: matched.id, slug: matched.slug, name: matched.name, model: matched.model } : undefined;
   if (!endpoint) {
     const created = await api<EndpointRecord | { endpoint: EndpointRecord }>("/api/v5/inference/endpoints", {
       method: "POST",
+      session,
       body: {
         name: "OmniSynth",
         slug: `${ENDPOINT_SLUG_PREFIX}-${Math.random().toString(36).slice(2, 6)}`,
@@ -536,26 +573,32 @@ export async function createEndpoint(model = DEFAULT_ENDPOINT_MODEL): Promise<Di
         contextCompaction: "off",
       },
     });
+    if (generation !== loginGeneration) throw new Error("signed out while provisioning endpoint");
     const rec = "endpoint" in created ? created.endpoint : created;
     endpoint = { id: rec.id, slug: rec.slug, name: rec.name, model: rec.model };
   }
-  await mintKey(endpoint);
+  await mintKey(endpoint, session, generation);
   return endpoint;
 }
 
 export async function useEndpoint(id: string): Promise<DittoEndpoint> {
+  const generation = loginGeneration;
   const session = readDittoSession();
   const issuingApiBase = session.apiBaseUrl ?? dittoApiBase();
   const targetRouterBase = dittoRouterBase();
   assertMatchingDittoOrigins(issuingApiBase, targetRouterBase);
-  const rec = (await fetchEndpointRecords()).find((e) => e.id === id || e.slug === id);
+  const rec = (await fetchEndpointRecords(session)).find((e) => e.id === id || e.slug === id);
+  if (generation !== loginGeneration) throw new Error("signed out while provisioning endpoint");
   if (!rec) throw new Error(`no endpoint "${id}"`);
   const owned =
-    (session.endpointApiOrigin ?? DEFAULT_DITTO_API_ORIGIN) === issuingApiBase ? session.endpoint : undefined;
+    !session.endpointApiOriginUnreadable &&
+    (session.endpointApiOrigin ?? DEFAULT_DITTO_API_ORIGIN) === issuingApiBase
+      ? session.endpoint
+      : undefined;
   if (!isPrivateOmnisynthEndpoint(rec, owned)) {
     throw new Error(`endpoint "${rec.slug || rec.id}" cannot be used by OmniSynth: requires passthrough mode with recording disabled`);
   }
   const endpoint: DittoEndpoint = { id: rec.id, slug: rec.slug, name: rec.name, model: rec.model };
-  await mintKey(endpoint);
+  await mintKey(endpoint, session, generation);
   return endpoint;
 }

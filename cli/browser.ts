@@ -387,6 +387,17 @@ export function initScript(seed: number): string {
       });
     }
   }
+  if (typeof Performance !== "undefined") {
+    const memDesc = _getOwnProp(Performance.prototype, "measureUserAgentSpecificMemory");
+    if (memDesc && memDesc.configurable !== false) {
+      _defineProperty(Performance.prototype, "measureUserAgentSpecificMemory", {
+        configurable: false,
+        writable: false,
+        enumerable: memDesc.enumerable !== undefined ? memDesc.enumerable : true,
+        value() { throw new Error("Performance.measureUserAgentSpecificMemory is disabled in the render host."); },
+      });
+    }
+  }
   if (typeof ServiceWorkerContainer !== "undefined") {
     const regDesc = _getOwnProp(ServiceWorkerContainer.prototype, "register");
     if (regDesc && typeof regDesc.value === "function" && regDesc.configurable !== false) {
@@ -963,6 +974,7 @@ export function initScript(seed: number): string {
         }
         if (ch === 0x2f && i + 1 < len && _reflectApply(_charCodeAt, lower, [i + 1]) === 0x2a) {
           if (i > seg) out += _reflectApply(_slice, lower, [seg, i]);
+          out += " ";
           const end = _reflectApply(_indexOf, lower, ["*/", i + 2]);
           if (end < 0) { seg = len; break; }
           i = end + 2;

@@ -1074,9 +1074,24 @@ describe("importSong validation", () => {
       const o2 = p2.options.oscillator as Record<string, unknown>;
       assert.equal(o2.type, "fmsine64");
       assert.equal(o2.baseType, "sawtooth");
+
+      // Pass 73: `partials` array also activates `partialCount` in Tone.Oscillator, so `baseType`
+      // numeric suffixes must be stripped to prevent `"square64" + "64" -> "square6464"`.
+      const p3 = engPatch.createPatch("test-osc-partials-basetype", {
+        type: "Synth",
+        options: {
+          oscillator: {
+            partials: Array.from({ length: 64 }, () => 1),
+            baseType: "square64",
+          },
+        },
+      });
+      const o3 = p3.options.oscillator as Record<string, unknown>;
+      assert.equal(o3.baseType, "square");
     } finally {
       delete INSTRUMENT_PRESETS["test-osc-concat"];
       delete INSTRUMENT_PRESETS["test-osc-basetype-concat"];
+      delete INSTRUMENT_PRESETS["test-osc-partials-basetype"];
     }
 
     // 6. ModMatrix.add() rejects overlong LFO rate strings, out-of-range random.smooth, and unsafe follower/macro keys.

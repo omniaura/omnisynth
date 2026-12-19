@@ -68,8 +68,10 @@ const _isFinite = Number.isFinite;
 const _isSafeInteger = Number.isSafeInteger;
 const _MathMax = Math.max;
 const _MathMin = Math.min;
+const _MathFloor = Math.floor;
 const _MathCeil = Math.ceil;
 const _MathSqrt = Math.sqrt;
+const _StringIndexOf = String.prototype.indexOf;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
@@ -102,6 +104,7 @@ const _performanceNow =
 const _Set = Set;
 const _SetAdd = Set.prototype.add;
 const _SetHas = Set.prototype.has;
+const _SetDelete = Set.prototype.delete;
 const _SetClear = Set.prototype.clear;
 const _SetValues = Set.prototype.values;
 const _SetIterNext = (_ObjectGetPrototypeOf(new _Set().values()) as { next: () => IteratorResult<unknown> }).next;
@@ -211,7 +214,7 @@ const untrustedOfflineDrains = new _Map<OfflineAudioContext, () => void>();
 let globalBaselineScrubber: GlobalBaselineScrubber | null = null;
 let globalDefineGuard: { enable(): void; scrubBlockedProtos(): void } | null = null;
 let pendingGlobalScrub = false;
-const activeDjfNodes = new _Set<AudioWorkletNode>();
+const activeWorkletNodes = new _Set<AudioWorkletNode>();
 const isLiveFrameActive = (): boolean => !frameStopped && !(settlingEvalEpoch !== null && activeEvalTicket === null);
 const liveAsyncEpoch = {
   getEpoch: () => evalEpoch,
@@ -235,15 +238,13 @@ const graphicsGuards = installGraphicsAllocationGuards({
   allowWebglContext: () => false,
   asyncEpoch: liveAsyncEpoch,
 });
-installAudioAllocationGuards({
+const audioBudget = installAudioAllocationGuards({
   blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   allowUntrustedContext: () => !trackUntrustedAudioContexts || isFrameActive(),
   disableOfflineSuspend: true,
   asyncEpoch: liveAsyncEpoch,
-  onWorkletNodeCreated: (name, node) => {
-    if (name === "djf-processor") {
-      _ReflectApply(_SetAdd, activeDjfNodes, [node]);
-    }
+  onWorkletNodeCreated: (_name, node) => {
+    _ReflectApply(_SetAdd, activeWorkletNodes, [node]);
   },
   onOfflineAudioContextCreated: (ctx, drainUntrusted) => {
     if (!trackUntrustedAudioContexts || !drainUntrusted) return;
@@ -452,7 +453,11 @@ const scopedListeners = installScopedEventListeners({
 });
 // Harden Superdough bus-modulator fan-out teardown and disable cross-epoch nodePools retention
 // BEFORE lockWebAudioPrototypes() seals AudioNode.prototype.{connect,disconnect}.
-const superdoughNodeLifecycle = installSuperdoughAudioNodeLifecycleGuards();
+const superdoughNodeLifecycle = installSuperdoughAudioNodeLifecycleGuards(globalThis as Record<string, unknown>, {
+  onWorkletDisconnected: (node) => {
+    _ReflectApply(_SetDelete, activeWorkletNodes, [node]);
+  },
+});
 // Seal Web Audio constructors, prototypes, and EventTarget listener hooks after all host
 // wrappers (`installAudioAllocationGuards`, `createReverb`, `scopedListeners`, `superdoughNodeLifecycle`) are installed.
 lockWebAudioPrototypes();
@@ -965,13 +970,17 @@ const mapSize = (map: Map<unknown, number>): number =>
 const isActiveCurrentEval = (): boolean => activeEvalTicket !== null && activeEvalTicket === generation;
 const isFrameActive = isLiveFrameActive;
 
-function stopAndClearDjfNodes(): void {
-  const iter = _ReflectApply(_SetValues, activeDjfNodes, []) as IterableIterator<AudioWorkletNode>;
+function stopAndClearWorkletNodes(): void {
+  const iter = _ReflectApply(_SetValues, activeWorkletNodes, []) as IterableIterator<AudioWorkletNode>;
+  const snapshot: AudioWorkletNode[] = [];
   for (;;) {
     const step = _ReflectApply(_SetIterNext, iter, []) as IteratorResult<AudioWorkletNode>;
     if (step.done) break;
-    const node = step.value;
-    if (!node) continue;
+    if (step.value) snapshot[snapshot.length] = step.value;
+  }
+  _ReflectApply(_SetClear, activeWorkletNodes, []);
+  for (let i = 0; i < snapshot.length; i++) {
+    const node = snapshot[i];
     try {
       if (_AudioNodeDisconnect) _ReflectApply(_AudioNodeDisconnect, node, []);
     } catch {
@@ -986,7 +995,6 @@ function stopAndClearDjfNodes(): void {
       /* ignore */
     }
   }
-  _ReflectApply(_SetClear, activeDjfNodes, []);
 }
 
 function resetGlobalEffects(): void {
@@ -998,7 +1006,7 @@ function resetGlobalEffects(): void {
     } catch {
       /* AudioController may not be initialized yet */
     }
-    stopAndClearDjfNodes();
+    stopAndClearWorkletNodes();
   }
 }
 
@@ -1080,6 +1088,7 @@ function clearEvalEffects(mode: "all" | "prior-only" = "all"): void {
     settlingEvalEpoch = null;
     evalEpoch++;
     clearTrackedLiveVoices();
+    stopAndClearWorkletNodes();
     resetLiveRateWindows();
   } else {
     // `stop` arrived while an async evaluation is settling: allow already-pending `setTimeout`s
@@ -1716,6 +1725,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       try { resetGlobalEffects(); } catch { /* ignore */ }
       resetStrudelTimelines();
       playing = false;
+      const preEvalBudgetHigh = audioBudget.liveSamples() >= _MathFloor(audioBudget.maxSamples * 0.85);
       lastRejectedCps = null;
       const prevTempoOverride = tempoOverride;
       tempoOverride = undefined;
@@ -1776,6 +1786,14 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
         ])) as Pattern | undefined;
       } catch (err) {
         abortFailedEval();
+        if (
+          preEvalBudgetHigh &&
+          (_ReflectApply(_StringIndexOf, err instanceof _Error ? err.message : _String(err), [
+            "exceeds maximum audio sample budget",
+          ]) as number) >= 0
+        ) {
+          throw new PatternSafetyError("Strudel audio budget exhausted by prior evaluation; frame reset required.");
+        }
         throw err;
       } finally {
         if (evalTimer !== undefined) _clearTimeout(evalTimer);
@@ -1841,7 +1859,13 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
     // (`evalInFlight > 0` with `PatternSafetyError`) or baseline globals could not be restored,
     // so normal superseded/stopped evaluations keep the existing frame intact while poisoned or
     // never-settling realms are never reused.
-    const resetRequired = (value instanceof PatternSafetyError && evalInFlight > 0) || globalScrubCorrupted ? true : undefined;
+    const audioBudgetExhausted =
+      audioBudget.liveSamples() >= _MathFloor(audioBudget.maxSamples * 0.85) ||
+      (_ReflectApply(_StringIndexOf, failure, ["exceeds maximum audio sample budget"]) as number) >= 0;
+    const resetRequired =
+      (value instanceof PatternSafetyError && evalInFlight > 0) || globalScrubCorrupted || audioBudgetExhausted
+        ? true
+        : undefined;
     message({
       type: "reply",
       id,

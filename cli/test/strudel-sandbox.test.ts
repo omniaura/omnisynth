@@ -3275,16 +3275,16 @@ test("Pass 53: s('one') ended/release patching, per-hap FX delay stage cap, inli
   assert.throws(() => wrappedSamples({ a: "x.wav" }, "data:text/plain,x"), /scheme.*disabled/i);
   await wrappedSamples({ _base: "https://example.test/samples/", a: ["kick.wav"], b: "https://example.test/snare.wav" });
 
-  // 4. WORKLET_LOCKDOWN_PRELUDE wraps 'djf-processor' via addEventListener (preserving existing onmessage),
-  //    makes process() return false on '__omnisynth_stop__', and strudel/main.ts plumbs asyncEpoch, stops djf-processor,
+  // 4. WORKLET_LOCKDOWN_PRELUDE wraps registered AudioWorkletProcessors via addEventListener (preserving existing onmessage),
+  //    makes process() return false on '__omnisynth_stop__', and strudel/main.ts plumbs asyncEpoch, stops live worklets,
   //    and releases both untrusted and host AudioContext slots.
-  assert.match(WORKLET_LOCKDOWN_PRELUDE, /djf-processor/);
+  assert.match(WORKLET_LOCKDOWN_PRELUDE, /StoppableProcessor/);
   assert.match(WORKLET_LOCKDOWN_PRELUDE, /addEventListener\("message"/);
   assert.match(WORKLET_LOCKDOWN_PRELUDE, /__omnisynth_stop__/);
   const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
   assert.match(strudelMainSrc, /installUntrustedFrameSandbox\(\{[\s\S]*?asyncEpoch:\s*liveAsyncEpoch/);
   assert.match(strudelMainSrc, /onWorkletNodeCreated:/);
-  assert.match(strudelMainSrc, /stopAndClearDjfNodes\(\)/);
+  assert.match(strudelMainSrc, /stopAndClearWorkletNodes\(\)/);
   assert.match(strudelMainSrc, /releaseSlot\?\.\(\)/);
   assert.match(strudelMainSrc, /hostAudioContextReleases/);
 });
@@ -4376,4 +4376,168 @@ test("Pass 68: Fraction ftype worklet budget, falsy loop/clip sample caps, built
   assert.match(renderPageSrc, /const hasActiveClip = typeof value\.clip === "number" && _isFinite\(value\.clip\) && value\.clip > 0;/);
   assert.match(renderPageSrc, /const hasActiveLoop = Boolean\(value\.loop\);/);
   assert.match(renderPageSrc, /sealFunctionObject\(\(apiObj as Record<string, unknown>\)\[k\]\)/);
+});
+
+test("Pass 73: generalized stoppable worklets, worklet voice stop()/disconnect() end clamping, unison=16 cap, AudioBufferSourceNode disconnect buffer detach, and Strudel audio-budget resetRequired", async () => {
+  const vm = await import("node:vm");
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
+  const { installSuperdoughAudioNodeLifecycleGuards } = await import("../../shared/strudel-sandbox.ts");
+
+  // 1. MAX_STRUDEL_UNISON reduced from 100 to 16.
+  assert.equal(MAX_STRUDEL_UNISON, 16, "MAX_STRUDEL_UNISON must be capped at 16");
+
+  // 2. WORKLET_LOCKDOWN_PRELUDE wraps ALL registered processors (e.g. supersaw-oscillator,
+  //    wavetable-oscillator-processor, lfo-processor, djf-processor) so '__omnisynth_stop__' makes
+  //    process() return false while preserving static parameterDescriptors and existing port.onmessage.
+  const registered = new Map<string, new () => { port: { postMessage?: (m: unknown) => void; dispatch: (d: unknown) => void }; process: () => boolean }>();
+  const ctx = vm.createContext({
+    registerProcessor(name: string, ctor: unknown) {
+      registered.set(name, ctor as never);
+    },
+  });
+  vm.runInContext(WORKLET_LOCKDOWN_PRELUDE, ctx);
+  const msgReceived: unknown[] = [];
+  const createFakePort = () => {
+    const listeners: Array<(ev: { data: unknown }) => void> = [];
+    const port: {
+      onmessage: ((ev: { data: unknown }) => void) | null;
+      addEventListener: (t: string, fn: (ev: { data: unknown }) => void) => void;
+      start: () => void;
+      dispatch: (data: unknown) => void;
+    } = {
+      onmessage: null,
+      addEventListener(t, fn) { if (t === "message") listeners.push(fn); },
+      start() {},
+      dispatch(data) {
+        port.onmessage?.({ data });
+        for (const fn of listeners) fn({ data });
+      },
+    };
+    return port;
+  };
+  (ctx as Record<string, unknown>).createFakePort = createFakePort;
+  (ctx as Record<string, unknown>).msgReceived = msgReceived;
+  vm.runInContext(
+    `
+      class BaseProc {
+        constructor() {
+          this.port = createFakePort();
+          this.port.onmessage = (e) => {
+            const { type } = e.data || {};
+            if (type === "initialize") msgReceived.push("init");
+          };
+        }
+        static get parameterDescriptors() { return [{ name: "end", defaultValue: 0 }]; }
+        process() { return true; }
+      }
+      registerProcessor("supersaw-oscillator", BaseProc);
+      registerProcessor("wavetable-oscillator-processor", BaseProc);
+      registerProcessor("lfo-processor", BaseProc);
+      registerProcessor("djf-processor", BaseProc);
+    `,
+    ctx,
+  );
+  for (const procName of ["supersaw-oscillator", "wavetable-oscillator-processor", "lfo-processor", "djf-processor"]) {
+    const Ctor = registered.get(procName) as unknown as {
+      new (): { port: { dispatch: (d: unknown) => void }; process: () => boolean };
+      parameterDescriptors: Array<{ name: string }>;
+    };
+    assert.ok(Ctor, `${procName} must be registered`);
+    assert.equal(Ctor.parameterDescriptors[0]?.name, "end", `${procName} must preserve static parameterDescriptors`);
+    const inst = new Ctor();
+    inst.port.dispatch({ type: "initialize" });
+    assert.equal(inst.process(), true, `${procName} must run before stop`);
+    inst.port.dispatch("__omnisynth_stop__");
+    assert.equal(inst.process(), false, `${procName} must return false after __omnisynth_stop__`);
+  }
+  assert.equal(msgReceived.length, 4, "existing onmessage initialize handler must still run");
+
+  // 3. hardenSuperdoughSoundMap patches handle.stop(endTime) on supersaw/pulse/wt_* to clamp `end` AudioParam on worklets.
+  const makeEndParam = (initial: number) => {
+    const param = {
+      value: initial,
+      cancelledAt: null as number | null,
+      setAt: null as [number, number] | null,
+      cancelScheduledValues(t: number) { param.cancelledAt = t; },
+      setValueAtTime(v: number, t: number) { param.setAt = [v, t]; param.value = v; },
+    };
+    return param;
+  };
+  const srcEnd = makeEndParam(90.5);
+  const modEnd = makeEndParam(90.5);
+  let timeoutStoppedAt: number | null = null;
+  const fakeSoundMap = {
+    value: {
+      supersaw: {
+        data: { type: "synth" },
+        onTrigger: () => ({
+          nodes: {
+            source: [{ parameters: new Map([["end", srcEnd]]) }],
+            wt_lfo: [[{ parameters: new Map([["end", modEnd]]) }]],
+          },
+          stop: (t: number) => { timeoutStoppedAt = t; },
+        }),
+      },
+    } as Record<string, { data?: Record<string, unknown>; onTrigger: (...a: unknown[]) => unknown }>,
+    get() { return this.value; },
+    set(next: Record<string, unknown>) { this.value = next as typeof this.value; },
+    setKey(k: string, v: unknown) { this.value[k] = v as (typeof this.value)[string]; },
+  };
+  hardenSuperdoughSoundMap(fakeSoundMap);
+  const handle = fakeSoundMap.get().supersaw.onTrigger(1, { s: "supersaw", unison: 99, duration: 60, release: 30 }) as {
+    stop: (t: number) => void;
+  };
+  handle.stop(2.25);
+  assert.equal(timeoutStoppedAt, 2.25);
+  assert.equal(srcEnd.value, 2.25, "supersaw stop(2.25) must clamp source worklet end AudioParam");
+  assert.equal(modEnd.value, 2.25, "supersaw stop(2.25) must clamp nested modulator worklet end AudioParam");
+
+  // 4. installSuperdoughAudioNodeLifecycleGuards stops disconnected AudioWorkletNodes, invokes onWorkletDisconnected,
+  //    and clears `.buffer = null` on disconnected AudioBufferSourceNodes (preventing cutGroups AudioBuffer retention).
+  const disconnectedWorklets: unknown[] = [];
+  const postedMsgs: unknown[] = [];
+  const realmObj: Record<string, unknown> = {};
+  class MockAudioNode {
+    _ctx = { currentTime: 3.5 };
+    get context() { return this._ctx; }
+    connect() { return this; }
+    disconnect() {}
+  }
+  class MockAudioWorkletNode extends MockAudioNode {
+    _port = { postMessage: (m: unknown) => postedMsgs.push(m) };
+    _params = new Map([["end", makeEndParam(90.5)]]);
+    get port() { return this._port; }
+    get parameters() { return this._params; }
+  }
+  class MockAudioBufferSourceNode extends MockAudioNode {
+    _buf: unknown = { length: 134400 };
+    get buffer() { return this._buf; }
+    set buffer(v: unknown) { this._buf = v; }
+  }
+  realmObj.AudioNode = MockAudioNode;
+  realmObj.AudioWorkletNode = MockAudioWorkletNode;
+  realmObj.AudioBufferSourceNode = MockAudioBufferSourceNode;
+  installSuperdoughAudioNodeLifecycleGuards(realmObj, {
+    onWorkletDisconnected: (n) => disconnectedWorklets.push(n),
+  });
+  const wNode = new MockAudioWorkletNode();
+  wNode.disconnect();
+  assert.equal((wNode.parameters.get("end") as { value: number }).value, 3.5, "disconnect() must clamp worklet end param to currentTime");
+  assert.deepEqual(postedMsgs, ["__omnisynth_stop__"], "disconnect() must post __omnisynth_stop__ to worklet port");
+  assert.equal(disconnectedWorklets.length, 1);
+
+  const bNode = new MockAudioBufferSourceNode();
+  bNode.disconnect();
+  assert.equal(bNode.buffer, null, "disconnect() must clear AudioBufferSourceNode.buffer to prevent cutGroups AudioBuffer pinning");
+
+  // 5. strudel/main.ts and src/engine/strudel.ts wire audio-budget resetRequired recovery.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /const audioBudget = installAudioAllocationGuards\(/);
+  assert.match(strudelMainSrc, /audioBudget\.liveSamples\(\) >= _MathFloor\(audioBudget\.maxSamples \* 0\.85\)/);
+  assert.match(strudelMainSrc, /"exceeds maximum audio sample budget"/);
+  assert.doesNotMatch(strudelMainSrc, /"Web Audio memory budget exceeded"/);
+  const parentStrudelSrc = readFileSync(resolve(process.cwd(), "src", "engine", "strudel.ts"), "utf8");
+  assert.match(parentStrudelSrc, /flagged\.message\.includes\("frame reset required"\)/);
 });

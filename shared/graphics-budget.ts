@@ -7466,8 +7466,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
   };
 
-  const assertSafeSrcsetValue = (rawSrcset: string, label: string): void => {
-    if ((_ReflectApply(_StringIndexOf, rawSrcset, [":"]) as number) < 0) return;
+  const parseSrcsetCandidateUrls = (rawSrcset: string): string[] => {
+    const urls: string[] = [];
+    if ((_ReflectApply(_StringIndexOf, rawSrcset, [":"]) as number) < 0) return urls;
     const len = rawSrcset.length;
     let pos = 0;
     const isWs = (c: number): boolean => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
@@ -7499,8 +7500,16 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
       }
       if (rawUrl.length > 0) {
-        assertSafeDataImageUrl(rawUrl, label);
+        pushArr(urls, rawUrl);
       }
+    }
+    return urls;
+  };
+
+  const assertSafeSrcsetValue = (rawSrcset: string, label: string): void => {
+    const urls = parseSrcsetCandidateUrls(rawSrcset);
+    for (let i = 0; i < urls.length; i++) {
+      assertSafeDataImageUrl(urls[i], label);
     }
   };
 
@@ -7639,6 +7648,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (backing && backing.url === lookupUrl) {
           if (backing.isSvg) return true;
           continue;
+        }
+        const srcsetMap = _ReflectApply(_WeakMapGet, imgSrcsetBlobs, [source]) as
+          | Map<string, { ref: WeakRef<Blob>; isSvg: boolean }>
+          | undefined;
+        if (srcsetMap) {
+          const srcsetEntry = _ReflectApply(_MapGet, srcsetMap, [lookupUrl]) as
+            | { ref: WeakRef<Blob>; isSvg: boolean }
+            | undefined;
+          if (srcsetEntry) {
+            if (srcsetEntry.isSvg) return true;
+            continue;
+          }
         }
         // Fail closed on revoked/GC'd/untracked `blob:` URLs (e.g. after `URL.revokeObjectURL()` or
         // `<picture>`/`srcset` loads) so revoking an SVG Blob URL cannot disable SVG scale guards.
@@ -9218,6 +9239,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   let liveBlobUrlBytes = 0;
   let revokeTrackedBlobUrlsImpl: () => void = () => {};
   const imgBackingBlob = new _WeakMap<object, { url: string; ref: WeakRef<Blob>; isSvg: boolean }>();
+  const imgSrcsetBlobs = new _WeakMap<object, Map<string, { ref: WeakRef<Blob>; isSvg: boolean }>>();
 
   const toUint8View = (part: unknown): { view: Uint8Array | null; isBufferSource: boolean; shared: boolean } => {
     if (!part || typeof part !== "object") return { view: null, isBufferSource: false, shared: false };
@@ -9972,6 +9994,31 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       _ReflectApply(_WeakMapDelete, imgBackingBlob, [img]);
     }
   };
+  const recordImgBlobSrcset = (img: object, rawSrcset: string): void => {
+    const urls = parseSrcsetCandidateUrls(rawSrcset);
+    let recorded: Map<string, { ref: WeakRef<Blob>; isSvg: boolean }> | null = null;
+    for (let i = 0; i < urls.length; i++) {
+      const trimmed = stripWhatwgUrlControls(urls[i]);
+      const hashIdx = _ReflectApply(_StringIndexOf, trimmed, ["#"]) as number;
+      const lookupUrl = hashIdx >= 0 ? (_ReflectApply(_StringSlice, trimmed, [0, hashIdx]) as string) : trimmed;
+      const tracked = _ReflectApply(_MapGet, blobUrlMap, [lookupUrl]) as WeakRef<Blob> | undefined;
+      if (!tracked) continue;
+      const blob = _WeakRefDeref ? (_ReflectApply(_WeakRefDeref, tracked, []) as Blob | undefined) : tracked.deref();
+      let isSvg = true;
+      if (blob) {
+        const rawMime = _blobTypeGet ? _ReflectApply(_blobTypeGet, blob, []) : "";
+        const mime = _ReflectApply(_StringToLowerCase, _String(rawMime ?? ""), []) as string;
+        isSvg = !mime || isXmlMimeType(mime);
+      }
+      if (!recorded) recorded = new _Map<string, { ref: WeakRef<Blob>; isSvg: boolean }>();
+      _ReflectApply(_MapSet, recorded, [lookupUrl, { ref: tracked, isSvg }]);
+    }
+    if (recorded) {
+      _ReflectApply(_WeakMapSet, imgSrcsetBlobs, [img, recorded]);
+    } else {
+      _ReflectApply(_WeakMapDelete, imgSrcsetBlobs, [img]);
+    }
+  };
 
   const guardUrlStringAccessor = (
     proto: object | undefined,
@@ -10130,6 +10177,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         set(this: HTMLImageElement, value: string) {
           const str = _String(value);
           assertSafeSrcsetValue(str, "HTMLImageElement.srcset");
+          recordImgBlobSrcset(this, str);
           _ReflectApply(origImgSrcsetSet, this, [str]);
         },
       });
@@ -11032,6 +11080,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       }
       if (localLower === "src" && hasNativeGetter(el, origImgNatWidthGet)) {
         recordImgBlobSrc(el as object, valStr);
+      } else if (localLower === "srcset" && hasNativeGetter(el, origImgNatWidthGet)) {
+        recordImgBlobSrcset(el as object, valStr);
       }
       return valStr;
     }

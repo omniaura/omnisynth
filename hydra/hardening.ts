@@ -2144,7 +2144,11 @@ export function hardenHydraRuntime(
           }
           const fw = _MathFloor(w);
           const fh = _MathFloor(h);
-          if ((_ReflectApply(_WeakMapGet, sourceDynamicMap, [this]) as boolean | undefined) === true) assertHydraDynamicBytesBudget(this, fw * fh * 4, "Hydra source.initCanvas()");
+          // `HydraSource.prototype.initCanvas()` (`hydra-synth/src/hydra-source.js:116`)
+          // unconditionally sets `this.dynamic = true` after `this.init({ src: canvas })`, so it
+          // always creates a dynamic canvas regardless of any prior `source.dynamic = false` state.
+          // Enforce the dynamic byte budget upfront before allocating the backing canvas/texture.
+          assertHydraDynamicBytesBudget(this, fw * fh * 4, "Hydra source.initCanvas()");
           return _ReflectApply(origInitCanvas, this, [fw, fh]);
         },
       });

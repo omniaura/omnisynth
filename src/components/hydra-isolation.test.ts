@@ -3074,6 +3074,13 @@ test("Pass 73: Hydra bounds dynamic canvas/media sources across init/initCanvas/
     synth.s0.init({ src: bigCanvas, dynamic: false });
     assert.equal(synth.s0.dynamic, false);
     assert.throws(() => { synth.s0.dynamic = true; }, /dynamic source exceeds maximum per-frame upload limit/i);
+    // Even after setting dynamic = false, initCanvas() unconditionally sets dynamic = true in HydraSource,
+    // so initCanvas(4096, 4096) must still reject upfront before creating a 64 MiB backing canvas/texture.
+    assert.throws(
+      () => synth.s0.initCanvas(4096, 4096),
+      /dynamic source exceeds maximum per-frame upload limit/i,
+      "initCanvas(4096, 4096) must reject upfront even when prior source.dynamic is false",
+    );
 
     // 2. Aggregate dynamic canvas bytes across s0..s3 must stay <= 8 MiB (2 x 1024x1024 = 8 MiB ok, 3rd rejected).
     resetSketch();

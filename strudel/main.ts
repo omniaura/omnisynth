@@ -1789,7 +1789,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
         if (
           preEvalBudgetHigh &&
           (_ReflectApply(_StringIndexOf, err instanceof _Error ? err.message : _String(err), [
-            "Web Audio memory budget exceeded",
+            "exceeds maximum audio sample budget",
           ]) as number) >= 0
         ) {
           throw new PatternSafetyError("Strudel audio budget exhausted by prior evaluation; frame reset required.");
@@ -1861,7 +1861,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
     // never-settling realms are never reused.
     const audioBudgetExhausted =
       audioBudget.liveSamples() >= _MathFloor(audioBudget.maxSamples * 0.85) ||
-       (_ReflectApply(_StringIndexOf, failure, ["exceeds maximum audio sample budget"]) as number) >= 0;
+      (_ReflectApply(_StringIndexOf, failure, ["exceeds maximum audio sample budget"]) as number) >= 0;
     const resetRequired =
       (value instanceof PatternSafetyError && evalInFlight > 0) || globalScrubCorrupted || audioBudgetExhausted
         ? true

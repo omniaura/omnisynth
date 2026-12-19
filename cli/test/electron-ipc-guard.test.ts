@@ -21360,16 +21360,16 @@ test("Pass 73: SVG blob/whitespace drawImage/createPattern/createImageBitmap sca
     import assert from "node:assert/strict";
     import { installGraphicsAllocationGuards } from ${JSON.stringify(graphicsUrl)};
 
-    class MockBlob {
-      constructor(parts = [], opts = {}) { this._type = opts.type || ""; this._size = 32; }
-      get type() { return this._type; }
-      get size() { return this._size; }
-      async arrayBuffer() { return new ArrayBuffer(this._size); }
-    }
     class MockImage {
-      constructor() { this._src = ""; this._currentSrc = ""; this._nw = 10; this._nh = 10; }
+      constructor() { this._src = ""; this._srcset = ""; this._currentSrc = ""; this._nw = 10; this._nh = 10; }
       get src() { return this._src; }
       set src(v) { this._src = String(v); this._currentSrc = this._src; }
+      get srcset() { return this._srcset; }
+      set srcset(v) {
+        this._srcset = String(v);
+        const first = this._srcset.trim().split(/[\\s,]+/)[0] || "";
+        if (first) this._currentSrc = first;
+      }
       get currentSrc() { return this._currentSrc; }
       get naturalWidth() { return this._nw; }
       get naturalHeight() { return this._nh; }
@@ -21390,13 +21390,18 @@ test("Pass 73: SVG blob/whitespace drawImage/createPattern/createImageBitmap sca
       reset() {}
     }
     let blobSeq = 0;
-    globalThis.Blob = MockBlob;
     globalThis.HTMLImageElement = MockImage;
     globalThis.CanvasRenderingContext2D = MockCtx2D;
-    globalThis.URL = {
-      createObjectURL() { return "blob:https://app.test/" + (++blobSeq); },
-      revokeObjectURL() {},
-    };
+    Object.defineProperty(globalThis.URL, "createObjectURL", {
+      configurable: true,
+      writable: true,
+      value() { return "blob:https://app.test/" + (++blobSeq); },
+    });
+    Object.defineProperty(globalThis.URL, "revokeObjectURL", {
+      configurable: true,
+      writable: true,
+      value() {},
+    });
     let bitmapCalls = 0;
     globalThis.createImageBitmap = async () => { bitmapCalls++; return { width: 10, height: 10, close() {} }; };
 
@@ -21413,7 +21418,7 @@ test("Pass 73: SVG blob/whitespace drawImage/createPattern/createImageBitmap sca
     );
 
     // 1b. Revoked SVG blob: URL must remain treated as SVG on drawImage, while revoked raster PNG stays allowed.
-    const svgBlob = new MockBlob(["<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'/>"], { type: "image/svg+xml" });
+    const svgBlob = new Blob(["<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'/>"], { type: "image/svg+xml" });
     const svgUrl = URL.createObjectURL(svgBlob);
     const svgBlobImg = new MockImage();
     svgBlobImg.src = svgUrl;
@@ -21433,9 +21438,21 @@ test("Pass 73: SVG blob/whitespace drawImage/createPattern/createImageBitmap sca
       "untracked/revoked blob: URL must fail closed as SVG",
     );
 
-    // 1c. createPattern must reject SVG HTMLImageElement sources (both data: and revoked blob:).
+    // 1c. createPattern must reject SVG HTMLImageElement sources (both data: and revoked blob:),
+    //     while allowing a raster PNG blob: URL selected via srcset even after revokeObjectURL().
     assert.throws(() => ctx.createPattern(svgSpaceImg, "repeat"), /does not allow SVG image sources/i);
     assert.throws(() => ctx.createPattern(svgBlobImg, "repeat"), /does not allow SVG image sources/i);
+    const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 10, 0, 0, 0, 10, 8, 2, 0, 0, 0, 0, 0, 0, 0])], { type: "image/png" });
+    const pngBlobUrl = URL.createObjectURL(pngBlob);
+    const pngSrcsetImg = new MockImage();
+    pngSrcsetImg.srcset = pngBlobUrl + " 1x";
+    URL.revokeObjectURL(pngBlobUrl);
+    assert.deepEqual(ctx.createPattern(pngSrcsetImg, "repeat"), { tag: "pattern" }, "revoked raster PNG blob via srcset must remain usable in createPattern");
+    const svgSrcsetUrl = URL.createObjectURL(svgBlob);
+    const svgSrcsetImg = new MockImage();
+    svgSrcsetImg.srcset = svgSrcsetUrl + " 2x";
+    URL.revokeObjectURL(svgSrcsetUrl);
+    assert.throws(() => ctx.createPattern(svgSrcsetImg, "repeat"), /does not allow SVG image sources/i, "revoked SVG blob via srcset must remain rejected in createPattern");
 
     // 1d. createImageBitmap(svgImg, ...) must enforce MAX_SVG_TRANSFORM_SCALE on 2-arg and 6-arg overloads.
     assert.throws(

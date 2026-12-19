@@ -1861,7 +1861,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
     // never-settling realms are never reused.
     const audioBudgetExhausted =
       audioBudget.liveSamples() >= _MathFloor(audioBudget.maxSamples * 0.85) ||
-      (_ReflectApply(_StringIndexOf, failure, ["Web Audio memory budget exceeded"]) as number) >= 0;
+       (_ReflectApply(_StringIndexOf, failure, ["exceeds maximum audio sample budget"]) as number) >= 0;
     const resetRequired =
       (value instanceof PatternSafetyError && evalInFlight > 0) || globalScrubCorrupted || audioBudgetExhausted
         ? true

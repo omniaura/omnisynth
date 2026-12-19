@@ -2144,7 +2144,7 @@ export function hardenHydraRuntime(
           }
           const fw = _MathFloor(w);
           const fh = _MathFloor(h);
-          assertHydraDynamicBytesBudget(this, fw * fh * 4, "Hydra source.initCanvas()");
+          if ((_ReflectApply(_WeakMapGet, sourceDynamicMap, [this]) as boolean | undefined) === true) assertHydraDynamicBytesBudget(this, fw * fh * 4, "Hydra source.initCanvas()");
           return _ReflectApply(origInitCanvas, this, [fw, fh]);
         },
       });

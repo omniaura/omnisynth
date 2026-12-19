@@ -501,6 +501,45 @@ export function initScript(seed: number): string {
   const origFragQuerySelectorAll = typeof DocumentFragment !== "undefined" ? _getOwnProp(DocumentFragment.prototype, "querySelectorAll")?.value : undefined;
   const origDocQuerySelector = typeof Document !== "undefined" ? _getOwnProp(Document.prototype, "querySelector")?.value : undefined;
   const origDocQuerySelectorAll = typeof Document !== "undefined" ? _getOwnProp(Document.prototype, "querySelectorAll")?.value : undefined;
+  const origScriptSrcGet = typeof HTMLScriptElement !== "undefined" ? _getOwnProp(HTMLScriptElement.prototype, "src")?.get : undefined;
+  const _WeakSet = WeakSet;
+  const _WeakSetAdd = WeakSet.prototype.add;
+  const _WeakSetHas = WeakSet.prototype.has;
+  const initialBootScripts = new _WeakSet();
+  const isTopRenderWindow = (() => {
+    try { return typeof window !== "undefined" && window === window.top && typeof location !== "undefined" && location.origin !== "null"; } catch { return false; }
+  })();
+  if (isTopRenderWindow && typeof document !== "undefined" && typeof origDocQuerySelectorAll === "function") {
+    let bootScriptsCaptured = false;
+    const recordInitialBootScripts = () => {
+      if (bootScriptsCaptured) return;
+      bootScriptsCaptured = true;
+      try {
+        const originPrefix = _String(location.origin) + "/";
+        const scripts = _reflectApply(origDocQuerySelectorAll, document, ["script"]);
+        if (scripts && typeof scripts.length === "number") {
+          for (let i = 0; i < scripts.length; i++) {
+            const sc = scripts[i];
+            if (!sc || typeof sc !== "object") continue;
+            const srcVal = origScriptSrcGet ? _String(_reflectApply(origScriptSrcGet, sc, [])) : "";
+            const txtVal = origNodeTextContentGet ? _String(_reflectApply(origNodeTextContentGet, sc, [])) : "";
+            if (srcVal && _reflectApply(_indexOf, srcVal, [originPrefix]) === 0 && txtVal === "") {
+              _reflectApply(_WeakSetAdd, initialBootScripts, [sc]);
+            }
+          }
+        }
+      } catch {}
+    };
+    if (typeof document.readyState === "string" && document.readyState !== "loading") {
+      recordInitialBootScripts();
+    } else if (typeof EventTarget !== "undefined" && typeof EventTarget.prototype.addEventListener === "function") {
+      const origAddEv = EventTarget.prototype.addEventListener;
+      _reflectApply(origAddEv, document, ["readystatechange", () => {
+        if (typeof document.readyState === "string" && document.readyState !== "loading") recordInitialBootScripts();
+      }, { capture: true }]);
+      _reflectApply(origAddEv, document, ["DOMContentLoaded", recordInitialBootScripts, { once: true, capture: true }]);
+    }
+  }
   const getProtoGetter = (proto, prop) => {
     let cur = proto;
     while (cur) {
@@ -782,21 +821,32 @@ export function initScript(seed: number): string {
   if (typeof SVGScriptElement !== "undefined") {
     lockNullGetter(SVGScriptElement.prototype, "href");
   }
+  const hasDisallowedDescendant = (root, qsaFn) => {
+    if (typeof qsaFn !== "function") return false;
+    const matches = _reflectApply(qsaFn, root, [BLOCKED_SEL]);
+    if (!matches || typeof matches.length !== "number") return false;
+    for (let i = 0; i < matches.length; i++) {
+      const el = matches[i];
+      if (!el || !(_reflectApply(_WeakSetHas, initialBootScripts, [el]))) return true;
+    }
+    return false;
+  };
   const assertNoBlockedNode = (candidate) => {
     if (!origNodeTypeGet || !candidate || typeof candidate !== "object") return;
     let nt = 0;
     try { nt = _reflectApply(origNodeTypeGet, candidate, []); } catch { return; }
     if (nt === 1) {
+      if (_reflectApply(_WeakSetHas, initialBootScripts, [candidate])) return;
       if (origElementLocalNameGet) {
         const local = _String(_reflectApply(origElementLocalNameGet, candidate, []));
         if (isBlockedInsertTag(local)) throw new Error("Inserting <" + local + "> elements is disabled in the render host.");
       }
-      if (typeof origElementQuerySelector === "function" && _reflectApply(origElementQuerySelector, candidate, [BLOCKED_SEL])) {
+      if (hasDisallowedDescendant(candidate, origElementQuerySelectorAll)) {
         throw new Error("Inserting embedded frame/object elements is disabled in the render host.");
       }
-    } else if (nt === 11 && typeof origFragQuerySelector === "function" && _reflectApply(origFragQuerySelector, candidate, [BLOCKED_SEL])) {
+    } else if (nt === 11 && hasDisallowedDescendant(candidate, origFragQuerySelectorAll)) {
       throw new Error("Inserting embedded frame/object elements is disabled in the render host.");
-    } else if (nt === 9 && typeof origDocQuerySelector === "function" && _reflectApply(origDocQuerySelector, candidate, [BLOCKED_SEL])) {
+    } else if (nt === 9 && hasDisallowedDescendant(candidate, origDocQuerySelectorAll)) {
       throw new Error("Inserting embedded frame/object elements is disabled in the render host.");
     }
   };
@@ -838,8 +888,9 @@ export function initScript(seed: number): string {
       return stripped;
     };
     const isCssWs = (c) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
+    // CSS Syntax Level 3 §3.3 preprocesses U+0000 to U+FFFD (an ident code point) before tokenization.
     const isIdentChar = (c) =>
-      (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f || c === 0x2d || c >= 0x80;
+      (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f || c === 0x2d || c === 0x00 || c >= 0x80;
     const lower = _reflectApply(_toLower, cssText, []);
     // Strip CSS comments BEFORE stripping C0/newlines so CSS Syntax Level 3 bad-string
     // newline termination and unquoted url(/*) tokens match Blink's tokenizer.
@@ -924,49 +975,59 @@ export function initScript(seed: number): string {
       decommented = out;
     }
     const normalized = stripC0(decommented);
-    if (_reflectApply(_indexOf, normalized, ["data:"]) >= 0 || _reflectApply(_indexOf, stripC0(lower), ["data:"]) >= 0) {
+    const rawNormalized = stripC0(lower);
+    if (_reflectApply(_indexOf, normalized, ["data:"]) >= 0 || _reflectApply(_indexOf, rawNormalized, ["data:"]) >= 0) {
       throw new Error("Embedding data: URLs or CSS escapes inside <style> is disabled in the render host.");
     }
     // Any single backslash (U+005C) was already rejected above, so CSS escapes cannot reach this scan.
-    // Reject blob: URLs with #fragment identifiers (e.g. #svgView(...)).
-    let blobFragPos = _reflectApply(_indexOf, normalized, ["blob:", 0]);
-    while (blobFragPos >= 0) {
-      let scan = blobFragPos + 5;
-      while (scan < normalized.length) {
-        const ch = _reflectApply(_charCodeAt, normalized, [scan]);
-        if (ch === 0x23) {
-          throw new Error("blob: URLs with #fragment identifiers inside <style> are disabled in the render host.");
+    // Reject blob: URLs with #fragment identifiers (e.g. #svgView(...)) across both comment-stripped
+    // and raw normalized CSS so tokenizer differentials cannot hide a fragment-bearing blob: URL.
+    const rejectBlobFragments = (src) => {
+      let blobFragPos = _reflectApply(_indexOf, src, ["blob:", 0]);
+      while (blobFragPos >= 0) {
+        let scan = blobFragPos + 5;
+        while (scan < src.length) {
+          const ch = _reflectApply(_charCodeAt, src, [scan]);
+          if (ch === 0x23) {
+            throw new Error("blob: URLs with #fragment identifiers inside <style> are disabled in the render host.");
+          }
+          if (ch === 0x22 || ch === 0x27 || ch === 0x29 || ch === 0x3b || ch === 0x7d || ch === 0x20) {
+            break;
+          }
+          scan++;
         }
-        if (ch === 0x22 || ch === 0x27 || ch === 0x29 || ch === 0x3b || ch === 0x7d || ch === 0x20) {
-          break;
-        }
-        scan++;
+        blobFragPos = _reflectApply(_indexOf, src, ["blob:", scan > blobFragPos + 5 ? scan : blobFragPos + 5]);
       }
-      blobFragPos = _reflectApply(_indexOf, normalized, ["blob:", scan > blobFragPos + 5 ? scan : blobFragPos + 5]);
-    }
+    };
+    rejectBlobFragments(normalized);
+    rejectBlobFragments(rawNormalized);
     // Check every @import occurrence (matching shared/graphics-budget.ts hasBlockedCssBlobImport)
-    // without skipping strings, using newline-aware bad-string termination on decommented CSS.
-    let importPos = _reflectApply(_indexOf, decommented, ["@import", 0]);
-    while (importPos >= 0) {
-      let stmtEnd = importPos + 7;
-      let quote = 0;
-      while (stmtEnd < decommented.length) {
-        const ch = _reflectApply(_charCodeAt, decommented, [stmtEnd]);
-        if (quote) {
-          if (ch === quote || ch === 0x0a || ch === 0x0c || ch === 0x0d) quote = 0;
+    // without skipping strings, using newline-aware bad-string termination on both decommented and raw CSS.
+    const rejectBlobImports = (src) => {
+      let importPos = _reflectApply(_indexOf, src, ["@import", 0]);
+      while (importPos >= 0) {
+        let stmtEnd = importPos + 7;
+        let quote = 0;
+        while (stmtEnd < src.length) {
+          const ch = _reflectApply(_charCodeAt, src, [stmtEnd]);
+          if (quote) {
+            if (ch === quote || ch === 0x0a || ch === 0x0c || ch === 0x0d) quote = 0;
+            stmtEnd++;
+            continue;
+          }
+          if (ch === 0x22 || ch === 0x27) { quote = ch; stmtEnd++; continue; }
+          if (ch === 0x3b || ch === 0x7b) break;
           stmtEnd++;
-          continue;
         }
-        if (ch === 0x22 || ch === 0x27) { quote = ch; stmtEnd++; continue; }
-        if (ch === 0x3b || ch === 0x7b) break;
-        stmtEnd++;
+        const stmtText = stripC0(_reflectApply(_slice, src, [importPos + 7, stmtEnd]));
+        if (_reflectApply(_indexOf, stmtText, ["blob:"]) >= 0) {
+          throw new Error("@import with blob: URLs inside <style> is disabled in the render host.");
+        }
+        importPos = _reflectApply(_indexOf, src, ["@import", stmtEnd > importPos + 7 ? stmtEnd : importPos + 7]);
       }
-      const stmtText = stripC0(_reflectApply(_slice, decommented, [importPos + 7, stmtEnd]));
-      if (_reflectApply(_indexOf, stmtText, ["blob:"]) >= 0) {
-        throw new Error("@import with blob: URLs inside <style> is disabled in the render host.");
-      }
-      importPos = _reflectApply(_indexOf, decommented, ["@import", stmtEnd > importPos + 7 ? stmtEnd : importPos + 7]);
-    }
+    };
+    rejectBlobImports(decommented);
+    rejectBlobImports(lower);
   };
   const getParentElementSafe = (node) => {
     if (!origNodeParentElementGet || !node || typeof node !== "object") return null;

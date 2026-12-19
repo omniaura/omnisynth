@@ -3234,7 +3234,14 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
               }
               const vbMinScale = _MathMin(1, effW / vbW, effH / vbH);
               nextMinScale *= vbMinScale;
+              // Record `<svg id="..." viewBox="...">` magnification into `idScale` so non-`<use>`
+              // references (e.g. `<feImage href="#nestedSvg"/>`) include the nested `<svg>`'s
+              // `viewBox` scale during transitive scale validation.
+              const svgDefScale =
+                openStack.length > 0 && rootSvgVbScale > 1 ? _MathMax(1, nextCumScale / rootSvgVbScale) : nextCumScale;
               for (let idi = 0; idi < elemIds.length; idi++) {
+                const prevIdSc = (_ReflectApply(_MapGet, idScale, [elemIds[idi]]) as number | undefined) ?? 1;
+                _ReflectApply(_MapSet, idScale, [elemIds[idi], _MathMax(prevIdSc, svgDefScale)]);
                 const prev = _ReflectApply(_MapGet, symbolViewBoxes, [elemIds[idi]]) as
                   | {
                       vbW: number;
@@ -6890,19 +6897,67 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   const origImageDataPixelFormatGet = NativeImageData
     ? _ObjectGetOwnPropertyDescriptor(NativeImageData.prototype, "pixelFormat")?.get
     : undefined;
+  const origImageDataStorageFormatGet = NativeImageData
+    ? _ObjectGetOwnPropertyDescriptor(NativeImageData.prototype, "storageFormat")?.get
+    : undefined;
+  const origImageDataDataGet = NativeImageData
+    ? _ObjectGetOwnPropertyDescriptor(NativeImageData.prototype, "data")?.get
+    : undefined;
+  const readImageDataColorBpp = (source: unknown, fallbackOnError: number): number | null => {
+    if (!source || typeof source !== "object") return null;
+    let recognized = false;
+    if (origImageDataPixelFormatGet) {
+      try {
+        const pf = _ReflectApply(origImageDataPixelFormatGet, source, []);
+        recognized = true;
+        if (pf === "rgba-float16") return 8;
+      } catch {
+        /* not an ImageData instance (or getter threw) */
+      }
+    }
+    if (origImageDataStorageFormatGet) {
+      try {
+        const sf = _ReflectApply(origImageDataStorageFormatGet, source, []);
+        recognized = true;
+        if (sf === "float16") return 8;
+      } catch {
+        /* not an ImageData instance */
+      }
+    }
+    if (origImageDataDataGet) {
+      try {
+        const data = _ReflectApply(origImageDataDataGet, source, []);
+        recognized = true;
+        if (data && typeof data === "object" && _typedArrayByteLengthGet && _typedArrayLenGet) {
+          const bl = _Number(_ReflectApply(_typedArrayByteLengthGet, data, []));
+          const ln = _Number(_ReflectApply(_typedArrayLenGet, data, []));
+          if (_isFinite(bl) && _isFinite(ln) && ln > 0 && bl / ln >= 2) return 8;
+        }
+      } catch {
+        /* not an ImageData instance */
+      }
+    }
+    if (!recognized) {
+      return fallbackOnError;
+    }
+    return 4;
+  };
   const sanitizeImageDataSettings = (raw: unknown): { settings: unknown; bpp: number } => {
     if (!isWebIdlObject(raw)) return { settings: raw, bpp: 4 };
     const rec = raw as Record<string, unknown>;
     const clean = _ObjectCreate(null) as Record<string, unknown>;
     let bpp = 4;
-    if (rec.colorSpace !== undefined) clean.colorSpace = _String(rec.colorSpace);
-    if (rec.pixelFormat !== undefined) {
-      const pf = _String(rec.pixelFormat);
+    const rawColorSpace = rec.colorSpace;
+    if (rawColorSpace !== undefined) clean.colorSpace = _String(rawColorSpace);
+    const rawPixelFormat = rec.pixelFormat;
+    if (rawPixelFormat !== undefined) {
+      const pf = _String(rawPixelFormat);
       clean.pixelFormat = pf;
       if (pf === "rgba-float16") bpp = 8;
     }
-    if (rec.storageFormat !== undefined) {
-      const sf = _String(rec.storageFormat);
+    const rawStorageFormat = rec.storageFormat;
+    if (rawStorageFormat !== undefined) {
+      const sf = _String(rawStorageFormat);
       clean.storageFormat = sf;
       if (sf === "float16") bpp = 8;
     }
@@ -7073,14 +7128,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             w = 0;
             h = 0;
           }
-          let bpp = 4;
-          if (origImageDataPixelFormatGet) {
-            try {
-              bpp = _ReflectApply(origImageDataPixelFormatGet, args[0], []) === "rgba-float16" ? 8 : 4;
-            } catch {
-              bpp = 8;
-            }
-          }
+          const bpp =
+            origImageDataPixelFormatGet || origImageDataStorageFormatGet || origImageDataDataGet
+              ? (readImageDataColorBpp(args[0], 8) ?? 8)
+              : 4;
           const bytes = _isFinite(w) && _isFinite(h) && w > 0 && h > 0 ? _MathMin(w, maxDim) * _MathMin(h, maxDim) * bpp : 0;
           const rollback = graphicsBudget.reserve(bytes, "createImageData");
           try {
@@ -7531,13 +7582,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     if (canvasInfo) return canvasInfo.colorBpp;
     const bmBpp = _ReflectApply(_WeakMapGet, imageBitmapBpp, [source]) as number | undefined;
     if (bmBpp !== undefined) return bmBpp;
-    if (origImageDataPixelFormatGet) {
-      try {
-        if (_ReflectApply(origImageDataPixelFormatGet, source, []) === "rgba-float16") return 8;
-      } catch {
-        /* not an ImageData instance */
-      }
-    }
+    const idBpp = readImageDataColorBpp(source, 4);
+    if (idBpp !== null) return idBpp;
     return 4;
   };
 
@@ -7935,12 +7981,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         return new _Promise<ImageBitmap>(() => {});
       }
       if (!_Blob || !_blobSizeGet || !_blobArrayBuffer) {
-        return _PromiseReject(new _RangeError("createImageBitmap Blob inspection is unavailable."));
+        return gateEpochPromise(
+          _PromiseReject(new _RangeError("createImageBitmap Blob inspection is unavailable.")),
+          ownerEpoch,
+        );
       }
       const blobSize = _Number(_ReflectApply(_blobSizeGet, blob, []));
       if (!_isFinite(blobSize) || blobSize < 4 || blobSize > MAX_IMAGE_BLOB_BYTES) {
-        return _PromiseReject(
-          new _RangeError(`createImageBitmap Blob exceeds maximum input size (${MAX_IMAGE_BLOB_BYTES} bytes).`),
+        return gateEpochPromise(
+          _PromiseReject(
+            new _RangeError(`createImageBitmap Blob exceeds maximum input size (${MAX_IMAGE_BLOB_BYTES} bytes).`),
+          ),
+          ownerEpoch,
         );
       }
       const mimeType = _blobTypeGet ? _String(_ReflectApply(_blobTypeGet, blob, [])) : "";
@@ -7969,7 +8021,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           rawOptsSnap = snapshotRawBitmapOptions(args[1]);
         }
       } catch (err) {
-        return _PromiseReject(err);
+        return gateEpochPromise(_PromiseReject(err), ownerEpoch);
       }
       const bytesP = readBoundedBlobForInspect(blob, MAX_IMAGE_BLOB_BYTES, "createImageBitmap");
       const chained = safePromiseThen(bytesP, (bytes: Uint8Array) => {
@@ -10432,18 +10484,28 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           if (initial.srcset) {
             const candidates = parseSrcsetCandidates(initial.srcset, baseUri);
             if (!candidates) {
-              return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect pending srcset image source."));
+              return gate(
+                _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect pending srcset image source.")),
+              );
             }
             for (let i = 0; i < candidates.length; i++) addUniqueUrl(candidates[i]);
           }
           for (let pi = 0; pi < initial.pictureSrcsets.length; pi++) {
             const candidates = parseSrcsetCandidates(initial.pictureSrcsets[pi], baseUri);
             if (!candidates) {
-              return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect pending <picture> srcset source."));
+              return gate(
+                _PromiseReject(
+                  new _RangeError("HTMLImageElement.decode could not inspect pending <picture> srcset source."),
+                ),
+              );
             }
             for (let i = 0; i < candidates.length; i++) addUniqueUrl(candidates[i]);
             if (urlsToInspect.length > 32) {
-              return _PromiseReject(new _RangeError("HTMLImageElement.decode <picture> source candidate count exceeded limit."));
+              return gate(
+                _PromiseReject(
+                  new _RangeError("HTMLImageElement.decode <picture> source candidate count exceeded limit."),
+                ),
+              );
             }
           }
           if (urlsToInspect.length === 0) {
@@ -13195,12 +13257,16 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return _MathMax(0, _MathCeil(full - baseBytes));
   };
 
+  const MAX_WEBGL_TEXTURE_MIP_TOTAL_BYTES = _MathCeil((MAX_WEBGL_SINGLE_ALLOC_BYTES * 4) / 3);
+  const isCubeMapTarget = (target: number): boolean => target === 0x8513 || (target >= 0x8515 && target <= 0x851a);
+
   const prepareTextureSlot = (
     tex: object | null,
     slotKey: string,
     slotBytes: number,
     label: string,
     mipExtraBytes?: number,
+    maxTotalBytes: number = MAX_WEBGL_SINGLE_ALLOC_BYTES,
   ) => {
     if (!tex) {
       return { commit() {}, rollback() {} };
@@ -13223,6 +13289,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       total += step.value;
     }
     const nextTotal = _MathMax(0, total - prevSlot + effectiveSlotBytes);
+    if (!_isFinite(nextTotal) || nextTotal > maxTotalBytes) {
+      throw new _RangeError(`${label} total texture allocation (${nextTotal} bytes) exceeds per-texture limit.`);
+    }
     // Re-validate and re-bill any active OCULUS_multiview implicit MSAA attachments referencing
     // `tex` so attaching a 0-byte / small texture before allocating storage cannot bypass per-buffer
     // or aggregate WebGL VRAM limits.
@@ -13639,7 +13708,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         const tex = getBound(this, textureBindingForTarget(target));
         const mipExtra = computeMipExtraBytes(w, h, 1, bytes, false);
-        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL texImage2D", mipExtra);
+        const maxTexBytes = isCubeMapTarget(target) ? MAX_WEBGL_SINGLE_ALLOC_BYTES : MAX_WEBGL_TEXTURE_MIP_TOTAL_BYTES;
+        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL texImage2D", mipExtra, maxTexBytes);
         try {
           const res = _ReflectApply(orig, this, fwd);
           update.commit();
@@ -13679,7 +13749,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         const tex = getBound(this, textureBindingForTarget(target));
         const mipExtra = computeMipExtraBytes(w, h, 1, bytes, false);
-        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL copyTexImage2D", mipExtra);
+        const maxTexBytes = isCubeMapTarget(target) ? MAX_WEBGL_SINGLE_ALLOC_BYTES : MAX_WEBGL_TEXTURE_MIP_TOTAL_BYTES;
+        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL copyTexImage2D", mipExtra, maxTexBytes);
         try {
           const res = _ReflectApply(orig, this, [target, level, internalformat, x, y, w, h, border]);
           update.commit();
@@ -13772,7 +13843,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             : [target, level, internalformat, w, h, d, border, format, type, cleanSrc];
         const tex = getBound(this, textureBindingForTarget(target));
         const mipExtra = computeMipExtraBytes(w, h, d, bytes, target === 0x8c1a /* TEXTURE_2D_ARRAY */);
-        const update = prepareTextureSlot(tex, `${target}:${level}`, bytes, "WebGL texImage3D", mipExtra);
+        const update = prepareTextureSlot(
+          tex,
+          `${target}:${level}`,
+          bytes,
+          "WebGL texImage3D",
+          mipExtra,
+          MAX_WEBGL_TEXTURE_MIP_TOTAL_BYTES,
+        );
         try {
           const res = _ReflectApply(orig, this, fwd);
           update.commit();
@@ -13903,7 +13981,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         const tex = getBound(this, textureBindingForTarget(target));
         const mipExtra = computeMipExtraBytes(w, h, 1, billedBytes, false);
-        const update = prepareTextureSlot(tex, `${target}:${level}`, billedBytes, "WebGL compressedTexImage2D", mipExtra);
+        const maxTexBytes = isCubeMapTarget(target) ? MAX_WEBGL_SINGLE_ALLOC_BYTES : MAX_WEBGL_TEXTURE_MIP_TOTAL_BYTES;
+        const update = prepareTextureSlot(tex, `${target}:${level}`, billedBytes, "WebGL compressedTexImage2D", mipExtra, maxTexBytes);
         try {
           const res = _ReflectApply(orig, this, fwd);
           update.commit();
@@ -13963,7 +14042,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }
         const tex = getBound(this, textureBindingForTarget(target));
         const mipExtra = computeMipExtraBytes(w, h, d, billedBytes, target === 0x8c1a /* TEXTURE_2D_ARRAY */);
-        const update = prepareTextureSlot(tex, `${target}:${level}`, billedBytes, "WebGL compressedTexImage3D", mipExtra);
+        const update = prepareTextureSlot(
+          tex,
+          `${target}:${level}`,
+          billedBytes,
+          "WebGL compressedTexImage3D",
+          mipExtra,
+          MAX_WEBGL_TEXTURE_MIP_TOTAL_BYTES,
+        );
         try {
           const res = _ReflectApply(orig, this, fwd);
           update.commit();

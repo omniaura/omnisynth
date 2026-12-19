@@ -104,10 +104,15 @@ fn parse_http_head(head_bytes: &[u8]) -> Result<ParsedHead, u16> {
         return Err(400);
     }
     let content_length = match headers.get("content-length") {
-        Some(value) => match value.parse::<usize>() {
-            Ok(n) if n <= 8192 => n,
-            _ => return Err(413),
-        },
+        Some(value) => {
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(400);
+            }
+            match value.parse::<usize>() {
+                Ok(n) if n <= 8192 => n,
+                _ => return Err(413),
+            }
+        }
         None if method == "GET" => 0,
         None => return Err(411),
     };
@@ -1422,5 +1427,31 @@ mod tests {
         drop(stalled);
         drop(bridge);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn content_length_requires_ascii_digits_and_returns_400_on_invalid_syntax() {
+        for bad in ["+2", "-1", "abc", "", "12a", " 2a"] {
+            let raw = format!(
+                "POST /api/pattern HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: {bad}\r\n\r\n"
+            );
+            assert_eq!(
+                parse_http_head(raw.as_bytes()).err(),
+                Some(400),
+                "Content-Length '{bad}' must return 400 Bad Request"
+            );
+        }
+        for too_big in ["8193", "999999999999999999999999999999"] {
+            let raw = format!(
+                "POST /api/pattern HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: {too_big}\r\n\r\n"
+            );
+            assert_eq!(
+                parse_http_head(raw.as_bytes()).err(),
+                Some(413),
+                "Content-Length '{too_big}' must return 413 Payload Too Large"
+            );
+        }
+        let ok_raw = "POST /api/pattern HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 2\r\n\r\n";
+        assert_eq!(parse_http_head(ok_raw.as_bytes()).unwrap().content_length, 2);
     }
 }

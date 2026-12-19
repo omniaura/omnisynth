@@ -2698,6 +2698,9 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const capturedDomContainers = new _WeakSet<object>();
   const capturedDomRoots: object[] = [];
   const capturedStyleSnapshots: Array<{ node: object; text: string; disabled?: boolean; media?: string; typeAttr?: string | null }> = [];
+  const capturedStyleNodes = new _WeakSet<object>();
+  const capturedCharDataSnapshots: Array<{ node: object; data: string }> = [];
+  const capturedCharDataNodes = new _WeakSet<object>();
   const nodeProto =
     typeof target.Node === "function"
       ? ((target.Node as { prototype?: Record<string, unknown> }).prototype ?? null)
@@ -2705,9 +2708,17 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const nodeFirstChildGet = nodeProto ? _ObjectGetOwnPropertyDescriptor(nodeProto, "firstChild")?.get : undefined;
   const nodeNextSiblingGet = nodeProto ? _ObjectGetOwnPropertyDescriptor(nodeProto, "nextSibling")?.get : undefined;
   const nodeNameGet = nodeProto ? _ObjectGetOwnPropertyDescriptor(nodeProto, "nodeName")?.get : undefined;
+  const nodeTypeGet = nodeProto ? _ObjectGetOwnPropertyDescriptor(nodeProto, "nodeType")?.get : undefined;
   const nodeTextContentDesc = nodeProto ? _ObjectGetOwnPropertyDescriptor(nodeProto, "textContent") : undefined;
   const nodeTextContentGet = nodeTextContentDesc?.get;
   const nodeTextContentSet = nodeTextContentDesc?.set;
+  const charDataProto =
+    typeof target.CharacterData === "function"
+      ? ((target.CharacterData as { prototype?: Record<string, unknown> }).prototype ?? null)
+      : null;
+  const charDataDesc = charDataProto ? _ObjectGetOwnPropertyDescriptor(charDataProto, "data") : undefined;
+  const origCharDataGet = charDataDesc?.get;
+  const origCharDataSet = charDataDesc?.set;
   const nodeRemoveChild =
     nodeProto && typeof _ObjectGetOwnPropertyDescriptor(nodeProto, "removeChild")?.value === "function"
       ? (_ObjectGetOwnPropertyDescriptor(nodeProto, "removeChild")!.value as (this: unknown, child: unknown) => unknown)
@@ -3035,7 +3046,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       /* ignore */
     }
   };
-  const recordBaselineSubtree = (root: object, depth: number): boolean => {
+  const recordBaselineSubtree = (root: object, depth: number, insideStyle = false): boolean => {
     if (!nodeFirstChildGet || !nodeNextSiblingGet || depth > 64) return false;
     let child: unknown;
     try {
@@ -3047,39 +3058,68 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     while (child && typeof child === "object") {
       _ReflectApply(_WeakSetAdd, initialDomNodes, [child]);
       snapshotBaselineElementAttrs(child);
+      let childIsStyle = false;
       if (nodeNameGet && nodeTextContentGet) {
         try {
           const nName = _ReflectApply(nodeNameGet, child, []);
           if (typeof nName === "string" && _ReflectApply(_StringToLowerCase, nName, []) === "style") {
-            const text = _ReflectApply(nodeTextContentGet, child, []);
-            if (typeof text === "string") {
-              const snap: { node: object; text: string; disabled?: boolean; media?: string; typeAttr?: string | null } = { node: child, text };
-              if (styleDisabledGet) {
-                try {
-                  const d = _ReflectApply(styleDisabledGet, child, []);
-                  if (typeof d === "boolean") snap.disabled = d;
-                } catch { /* ignore */ }
+            childIsStyle = true;
+            if (!(_ReflectApply(_WeakSetHas, capturedStyleNodes, [child]) as boolean)) {
+              const text = _ReflectApply(nodeTextContentGet, child, []);
+              if (typeof text === "string") {
+                const snap: { node: object; text: string; disabled?: boolean; media?: string; typeAttr?: string | null } = { node: child, text };
+                if (styleDisabledGet) {
+                  try {
+                    const d = _ReflectApply(styleDisabledGet, child, []);
+                    if (typeof d === "boolean") snap.disabled = d;
+                  } catch { /* ignore */ }
+                }
+                if (styleMediaGet) {
+                  try {
+                    const m = _ReflectApply(styleMediaGet, child, []);
+                    if (typeof m === "string") snap.media = m;
+                  } catch { /* ignore */ }
+                }
+                if (elemGetAttr) {
+                  try {
+                    const t = _ReflectApply(elemGetAttr, child, ["type"]);
+                    if (t === null || typeof t === "string") snap.typeAttr = t;
+                  } catch { /* ignore */ }
+                }
+                _ReflectApply(_WeakSetAdd, capturedStyleNodes, [child]);
+                capturedStyleSnapshots[capturedStyleSnapshots.length] = snap;
               }
-              if (styleMediaGet) {
-                try {
-                  const m = _ReflectApply(styleMediaGet, child, []);
-                  if (typeof m === "string") snap.media = m;
-                } catch { /* ignore */ }
-              }
-              if (elemGetAttr) {
-                try {
-                  const t = _ReflectApply(elemGetAttr, child, ["type"]);
-                  if (t === null || typeof t === "string") snap.typeAttr = t;
-                } catch { /* ignore */ }
-              }
-              capturedStyleSnapshots[capturedStyleSnapshots.length] = snap;
             }
           }
         } catch {
           /* ignore non-standard node */
         }
       }
-      if (!recordBaselineSubtree(child, depth + 1)) clean = false;
+      // Snapshot baseline CharacterData nodes (Text/CDATASection/Comment outside `<style>`) so
+      // Epoch 1 mutations via `.data`/`appendData()`/`nodeValue`/`textContent` are restored in `resetEpoch()`.
+      if (!insideStyle && !childIsStyle && !(_ReflectApply(_WeakSetHas, capturedCharDataNodes, [child]) as boolean)) {
+        try {
+          const nType = nodeTypeGet
+            ? _ReflectApply(nodeTypeGet, child, [])
+            : (child as { nodeType?: unknown }).nodeType;
+          if (nType === 3 || nType === 4 || nType === 8) {
+            const rawData = origCharDataGet
+              ? _ReflectApply(origCharDataGet, child, [])
+              : typeof (child as { data?: unknown }).data === "string"
+                ? (child as { data: string }).data
+                : nodeTextContentGet
+                  ? _ReflectApply(nodeTextContentGet, child, [])
+                  : undefined;
+            if (typeof rawData === "string") {
+              _ReflectApply(_WeakSetAdd, capturedCharDataNodes, [child]);
+              capturedCharDataSnapshots[capturedCharDataSnapshots.length] = { node: child, data: rawData };
+            }
+          }
+        } catch {
+          /* ignore non-standard node */
+        }
+      }
+      if (!recordBaselineSubtree(child, depth + 1, insideStyle || childIsStyle)) clean = false;
       try {
         child = _ReflectApply(nodeNextSiblingGet, child, []);
       } catch {
@@ -3103,7 +3143,9 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       if (container && typeof container === "object") snapshotBaselineElementAttrs(container);
     }
     if (!pruneAddedDomNodes || !nodeFirstChildGet || !nodeNextSiblingGet) return;
-    for (const container of [capturedDocEl, capturedHeadEl, capturedBodyEl]) {
+    // Include `doc` so direct `Document` children (e.g. `document.appendChild(document.createComment(...))`
+    // or `ProcessingInstruction`s outside `<html>`) are also recorded and pruned on `resetEpoch()`.
+    for (const container of [doc, capturedDocEl, capturedHeadEl, capturedBodyEl]) {
       if (!container || typeof container !== "object") continue;
       if (_ReflectApply(_WeakSetHas, capturedDomContainers, [container]) as boolean) continue;
       _ReflectApply(_WeakSetAdd, initialDomNodes, [container]);
@@ -4206,6 +4248,29 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           /* ignore */
         }
       }
+      for (let ci = 0; ci < capturedCharDataSnapshots.length; ci++) {
+        const snap = capturedCharDataSnapshots[ci];
+        try {
+          const cur = origCharDataGet
+            ? _ReflectApply(origCharDataGet, snap.node, [])
+            : typeof (snap.node as { data?: unknown }).data === "string"
+              ? (snap.node as { data: string }).data
+              : nodeTextContentGet
+                ? _ReflectApply(nodeTextContentGet, snap.node, [])
+                : undefined;
+          if (cur !== snap.data) {
+            if (origCharDataSet) {
+              _ReflectApply(origCharDataSet, snap.node, [snap.data]);
+            } else if (nodeTextContentSet) {
+              _ReflectApply(nodeTextContentSet, snap.node, [snap.data]);
+            } else if ("data" in (snap.node as Record<string, unknown>)) {
+              (snap.node as { data: string }).data = snap.data;
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
     }
     // Restore baseline element attributes (removing untrusted `data-*`, `style`, `class`, etc.
     // and restoring modified/removed baseline attributes) so persistent DOM nodes cannot carry
@@ -5111,7 +5176,7 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
       const MAX_HOST_DOM_NODES = 4096;
       const seenEls = new _WeakSet<object>();
       let count = 0;
-      const walkEl = (node: unknown, depth: number): void => {
+      const walkNode = (node: unknown, depth: number): void => {
         if (!node || typeof node !== "object") return;
         if (_ReflectApply(_WeakSetHas, seenEls, [node as object])) return;
         if (depth > MAX_HOST_DOM_DEPTH || count >= MAX_HOST_DOM_NODES) {
@@ -5121,18 +5186,53 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
         _ReflectApply(_WeakSetAdd, baselineNodes, [node as object]);
         count++;
         const rec = node as Record<string, unknown>;
-        for (const ek of [
-          "children",
-          "childNodes",
-          "attributes",
-          "classList",
-          "part",
-          "dataset",
-          "style",
-          "attributeStyleMap",
-        ] as const) {
+        const isElement = rec.nodeType === 1;
+        if (isElement) {
+          for (const ek of [
+            "children",
+            "childNodes",
+            "attributes",
+            "classList",
+            "part",
+            "dataset",
+            "style",
+            "attributeStyleMap",
+          ] as const) {
+            try {
+              recordHostCollection(rec[ek]);
+            } catch {
+              /* ignore */
+            }
+          }
           try {
-            recordHostCollection(rec[ek]);
+            const attrs = rec.attributes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+            if (attrs && typeof attrs === "object" && typeof attrs.length === "number" && attrs.length > 0) {
+              const an = attrs.length > 256 ? 256 : attrs.length;
+              for (let ai = 0; ai < an; ai++) {
+                let attrNode: unknown;
+                try {
+                  attrNode = typeof attrs.item === "function" ? attrs.item(ai) : attrs[ai];
+                } catch {
+                  continue;
+                }
+                if (attrNode && typeof attrNode === "object") {
+                  _ReflectApply(_WeakSetAdd, baselineNodes, [attrNode as object]);
+                  try {
+                    recordHostCollection((attrNode as Record<string, unknown>).childNodes);
+                  } catch {
+                    /* ignore */
+                  }
+                }
+              }
+            }
+          } catch {
+            /* ignore */
+          }
+        } else {
+          // Non-element baseline nodes (DocumentType, Text, Comment, ProcessingInstruction) still
+          // expose a live cached `.childNodes` NodeList in Blink that cannot be made non-extensible.
+          try {
+            recordHostCollection(rec.childNodes);
           } catch {
             /* ignore */
           }
@@ -5155,20 +5255,36 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
             } catch {
               continue;
             }
-            if (child && typeof child === "object" && (child as Record<string, unknown>).nodeType === 1) {
-              walkEl(child, depth + 1);
+            if (child && typeof child === "object") {
+              walkNode(child, depth + 1);
             }
           }
         }
       };
-      for (const rootKey of ["documentElement", "head", "body"] as const) {
+      try {
+        const docCn = doc.childNodes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+        if (docCn && typeof docCn === "object" && typeof docCn.length === "number" && docCn.length > 0) {
+          const dn = docCn.length > 256 ? 256 : docCn.length;
+          for (let di = 0; di < dn; di++) {
+            try {
+              const child = typeof docCn.item === "function" ? docCn.item(di) : docCn[di];
+              walkNode(child, 0);
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+      for (const rootKey of ["doctype", "documentElement", "head", "body"] as const) {
         let rootNode: unknown;
         try {
           rootNode = doc[rootKey];
         } catch {
           continue;
         }
-        walkEl(rootNode, 0);
+        walkNode(rootNode, 0);
       }
     }
     const nav = target.navigator as Record<string, unknown> | undefined;

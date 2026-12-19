@@ -86,13 +86,16 @@ export function isLoopbackOrUnspecifiedIp(raw: string): boolean {
     if (w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && ((w[4] === 0 && (w[5] === 0xffff || w[5] === 0)) || (w[4] === 0xffff && w[5] === 0))) {
       return isV4LoopbackOrUnspec(v4From(w[6], w[7]));
     }
-    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    // NAT64 well-known (64:ff9b::/96) and RFC 8215 local-use (64:ff9b:1::/48, any prefix length)
     if (w[0] === 0x0064 && w[1] === 0xff9b && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0) {
       return isV4LoopbackOrUnspec(v4From(w[6], w[7]));
     }
     if (w[0] === 0x0064 && w[1] === 0xff9b && w[2] === 0x0001) {
-      return isV4LoopbackOrUnspec(v4From(w[6], w[7]));
+      return true;
     }
+    // 6to4 (2002::/16) and Teredo (2001:0000::/32, obfuscated client IPv4 in low 32 bits)
+    if (w[0] === 0x2002) return isV4LoopbackOrUnspec(v4From(w[1], w[2]));
+    if (w[0] === 0x2001 && w[1] === 0x0000) return isV4LoopbackOrUnspec(v4From(w[6] ^ 0xffff, w[7] ^ 0xffff));
     return false;
   }
   return false;

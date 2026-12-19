@@ -5414,3 +5414,72 @@ test("Pass 67: real Chromium blocks for (await/yield of /re/) dynamic import(), 
     await host.close();
   }
 });
+
+test("Pass 70: real Chromium enforces postfix ++/-- dynamic import() blocks and cross-epoch doctype/Text/Attr NodeList, CharacterData, and Document child isolation", async () => {
+  const host = await openRenderHost({ seed: 42, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    const baseline = await host.page.evaluate(() => ({
+      wsTextData: document.documentElement.childNodes[1]?.nodeType === 3 ? document.documentElement.childNodes[1].nodeValue : null,
+      docChildCount: document.childNodes.length,
+    }));
+
+    const epoch1 = (await invokeRender(host.page, "check", {
+      code: `
+        // 1. Postfix ++/-- after contextual await/yield/for-of must not smuggle dynamic import().
+        const sq = String.fromCharCode(39);
+        const q = String.fromCharCode(34);
+        for (const payload of [
+          'let await = 1; await++ / 1; import(' + q + 'data:text/javascript,' + q + '); 1 / 1',
+          'let yield = 1; yield++ / 1; import(' + q + 'data:text/javascript,' + q + '); 1 / 1',
+          'let await = 1; await++\\n{} / ' + sq + '/; import(' + q + 'data:text/javascript,' + q + '); /' + sq + ' /',
+          'let await = 1; await++\\nfunction f(){} / ' + sq + '/; import(' + q + 'data:text/javascript,' + q + '); /' + sq + ' /',
+          'async function f(of) { for (await of++ / 1; 0 && import(' + q + 'data:text/javascript,' + q + '); 1 / 1) {} }',
+        ]) {
+          let blocked = false;
+          try { Function(payload); } catch { blocked = true; }
+          if (!blocked) throw new Error('Function() allowed Pass 70 lexer bypass: ' + payload);
+        }
+
+        // 2. Baseline doctype/Text/Attr .childNodes must block non-configurable defines & scrub expandos.
+        const targets = [];
+        if (document.doctype) targets.push(['doctype.childNodes', document.doctype.childNodes]);
+        const wsText = document.documentElement.childNodes[1];
+        if (wsText && wsText.nodeType === 3) targets.push(['wsText.childNodes', wsText.childNodes]);
+        if (document.documentElement.attributes.length > 0) {
+          targets.push(['attr.childNodes', document.documentElement.attributes[0].childNodes]);
+        }
+        if (targets.length < 3) throw new Error('Expected doctype, wsText, and attr baseline targets');
+        for (const [name, nl] of targets) {
+          let blocked = false;
+          try { Object.defineProperty(nl, 'p70Locked', { value: 1, configurable: false }); } catch { blocked = true; }
+          if (!blocked) throw new Error('non-configurable define allowed on ' + name);
+          nl.p70Leak = 'epoch1';
+        }
+
+        // 3. Mutate baseline Text .data and append a Comment directly to document.
+        wsText.data = 'p70-mutated';
+        document.appendChild(document.createComment('p70-doc-comment'));
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(epoch1.ok, true, `Pass 70 Chromium epoch1 failed: ${epoch1.error ?? ""}`);
+
+    const postEpoch1 = await host.page.evaluate(() => ({
+      doctypeLeak: (document.doctype?.childNodes as unknown as Record<string, unknown> | undefined)?.p70Leak,
+      wsTextLeak: (document.documentElement.childNodes[1]?.childNodes as unknown as Record<string, unknown> | undefined)?.p70Leak,
+      attrLeak: (document.documentElement.attributes[0]?.childNodes as unknown as Record<string, unknown> | undefined)?.p70Leak,
+      wsTextData: document.documentElement.childNodes[1]?.nodeType === 3 ? document.documentElement.childNodes[1].nodeValue : null,
+      docChildCount: document.childNodes.length,
+    }));
+    assert.equal(postEpoch1.doctypeLeak, undefined, "doctype.childNodes expando must be scrubbed after eval");
+    assert.equal(postEpoch1.wsTextLeak, undefined, "baseline Text.childNodes expando must be scrubbed after eval");
+    assert.equal(postEpoch1.attrLeak, undefined, "baseline Attr.childNodes expando must be scrubbed after eval");
+    assert.equal(postEpoch1.wsTextData, baseline.wsTextData, "baseline Text.data must be restored after eval");
+    assert.equal(postEpoch1.docChildCount, baseline.docChildCount, "direct document Comment child must be pruned after eval");
+  } finally {
+    await host.close();
+  }
+});

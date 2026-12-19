@@ -2755,3 +2755,141 @@ test("Pass 69: Hydra locks o0..o3 own properties, resets s0/o0/stats/mouse slots
   assert.equal(run.status, 0, `Hydra Pass 69 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /HYDRA_PASS69_OK/);
 });
+
+test("Pass 70: Hydra assertSafeHydraSourceSrc rejects reparented native canvas/media prototype chains before Symbol.toStringTag or regl getters can run", () => {
+  const hardeningUrl = pathToFileURL(resolve("hydra/hardening.ts")).href;
+  const script = `
+    import assert from "node:assert/strict";
+
+    // Define native-like DOM globals BEFORE importing hydra/hardening.ts so its module-load
+    // captures exact native prototypes and WebIDL brand getters.
+    const canvasBrand = new WeakSet();
+    class FakeHTMLCanvasElement {
+      constructor(w = 16, h = 16) {
+        canvasBrand.add(this);
+        this._w = w;
+        this._h = h;
+      }
+      get width() {
+        if (!canvasBrand.has(this)) throw new TypeError("Illegal invocation");
+        return this._w;
+      }
+      get height() {
+        if (!canvasBrand.has(this)) throw new TypeError("Illegal invocation");
+        return this._h;
+      }
+      get [Symbol.toStringTag]() { return "HTMLCanvasElement"; }
+    }
+    globalThis.HTMLCanvasElement = FakeHTMLCanvasElement;
+
+    const { hardenHydraRuntime } = await import(${JSON.stringify(hardeningUrl)});
+
+    let texCalls = 0;
+    let subimageCalls = 0;
+    const makeFakeTex = () => {
+      const t = { width: 1, height: 1, resize() {}, subimage() { subimageCalls++; }, destroy() {} };
+      return t;
+    };
+    const fakeRegl = {
+      texture(opts) { texCalls++; return makeFakeTex(); },
+      framebuffer() { return { color: [makeFakeTex()], resize() {}, destroy() {} }; },
+      buffer() { return { subdata() {}, destroy() {} }; },
+    };
+    class FakeSource {
+      constructor(label) {
+        this.label = label;
+        this.regl = fakeRegl;
+        this.src = null;
+        this.tex = makeFakeTex();
+        this.dynamic = false;
+        this.width = 1;
+        this.height = 1;
+      }
+      init() {}
+      tick() {}
+      clear() {}
+    }
+    const sources = [0, 1, 2, 3].map((i) => new FakeSource("s" + i));
+    const outputs = [0, 1, 2, 3].map((i) => ({
+      id: i,
+      regl: fakeRegl,
+      fbo: fakeRegl.framebuffer(),
+      fbos: [fakeRegl.framebuffer(), fakeRegl.framebuffer()],
+      pingPongIndex: 0,
+      width: 64,
+      height: 64,
+      draw() {},
+      tick() {},
+      resize() {},
+      getCurrent() { return this.fbo; },
+      getTexture() { return this.fbo.color[0]; },
+    }));
+    const synth = {
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      render() {}, update: () => {}, afterUpdate: () => {},
+      width: 64, height: 64, mouse: { x: 0, y: 0 }, stats: { fps: 0 },
+    };
+    const hydra = {
+      synth, regl: fakeRegl,
+      generator: { glslTransforms: {}, defaultUniforms: {}, setFunction() {} },
+      o: outputs, s: sources, width: 64, height: 64,
+    };
+    hardenHydraRuntime(hydra, synth);
+
+    // 1. Reparented HTMLCanvasElement with a Symbol.toStringTag TOCTOU getter that attempts to
+    //    attach NDArray { data, shape, stride, offset } onto itself must be rejected BEFORE the
+    //    getter ever runs.
+    const c = new FakeHTMLCanvasElement(16, 16);
+    let tagGetterRan = 0;
+    const spoofProto = Object.create(FakeHTMLCanvasElement.prototype);
+    Object.defineProperty(spoofProto, Symbol.toStringTag, {
+      get() {
+        tagGetterRan++;
+        Object.defineProperties(this, {
+          data: { value: new Uint8Array(4), configurable: true },
+          shape: { value: [8192, 8192, 4], configurable: true },
+          stride: { value: [0, 0, 0], configurable: true },
+          offset: { value: 0, configurable: true },
+        });
+        return "HTMLCanvasElement";
+      },
+    });
+    Object.setPrototypeOf(c, spoofProto);
+
+    texCalls = 0;
+    assert.throws(() => synth.s0.init({ src: c }), TypeError);
+    assert.equal(tagGetterRan, 0, "prototype Symbol.toStringTag TOCTOU getter must never run");
+    assert.equal(texCalls, 0, "regl.texture must never be called for reparented canvas");
+
+    // 2. Reparented canvas with inherited regl option getters (copy/format) must also be rejected
+    //    on s0.src assignment and s0.tick().
+    const c2 = new FakeHTMLCanvasElement(16, 16);
+    const optProto = Object.create(FakeHTMLCanvasElement.prototype);
+    Object.defineProperty(optProto, "copy", { get() { return true; } });
+    Object.setPrototypeOf(c2, optProto);
+    assert.throws(() => { synth.s0.src = c2; }, TypeError);
+
+    // 3. Genuine un-reparented HTMLCanvasElement succeeds cleanly on init() and tick().
+    const genuine = new FakeHTMLCanvasElement(32, 32);
+    texCalls = 0;
+    subimageCalls = 0;
+    synth.s0.init({ src: genuine, dynamic: true });
+    assert.equal(texCalls, 1, "genuine HTMLCanvasElement must upload via regl.texture");
+    synth.s0.tick();
+    assert.equal(subimageCalls, 1, "genuine HTMLCanvasElement must subimage on tick()");
+
+    // 4. Genuine canvas with own offset/radius expando must be rejected.
+    const withOffset = new FakeHTMLCanvasElement(16, 16);
+    withOffset.offset = 0;
+    assert.throws(() => synth.s0.init({ src: withOffset }), TypeError);
+    const withRadius = new FakeHTMLCanvasElement(16, 16);
+    withRadius.radius = 4096;
+    assert.throws(() => synth.s0.init({ src: withRadius }), TypeError);
+
+    console.log("HYDRA_PASS70_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 70 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS70_OK/);
+});

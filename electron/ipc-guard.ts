@@ -56,6 +56,10 @@ export const MAX_BRIDGE_PROMPT_CHARS = 64_000;
 export const MAX_BRIDGE_ATTACHMENT_ID_CHARS = 64;
 export const MAX_BRIDGE_INLINE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const MAX_BRIDGE_TOTAL_INLINE_BYTES = 60 * 1024 * 1024;
+/** Maximum queued/active bridge `POST /generate` and MCP `omnisynth_generate` jobs across renderer consent/generation. */
+export const MAX_QUEUED_BRIDGE_GENERATES = 2;
+/** Maximum aggregate retained inline-attachment bytes across queued/active bridge generate jobs. */
+export const MAX_QUEUED_BRIDGE_INLINE_BYTES = 96 * 1024 * 1024;
 // 50 MiB of binary attachments expands to ~67 MiB of base64, fitting inside MAX_CHAT_REQUEST_BYTES (80 MiB) with framing.
 export const MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 // 80 MiB accommodates a 50 MiB base64 audio/image attachment (~67 MiB) plus messages and tool schemas.
@@ -126,6 +130,54 @@ export function createBridgeBodyBudget(maxConcurrent = 16, maxInflightBytes = 96
         release();
         active = Math.max(0, active - 1);
       }
+    },
+  };
+}
+
+export interface BridgeGenerateBudget {
+  readonly maxQueued: number;
+  readonly maxQueuedInlineBytes: number;
+  activeCount(): number;
+  queuedBytes(): number;
+  tryReserve(id: string, inlineBytes: number): { ok: true } | { ok: false; reason: "queue_full" | "memory_budget" };
+  release(id: string): void;
+  clear(): void;
+}
+
+/**
+ * Shared queue-depth and retained inline-attachment byte budget for bridge `generate` jobs.
+ * Reservations persist across `wait: false` ACK timeouts until the renderer actually replies
+ * (or the window closes/reloads), preventing unbounded consent-dialog floods and renderer OOM.
+ */
+export function createBridgeGenerateBudget(
+  maxQueued = MAX_QUEUED_BRIDGE_GENERATES,
+  maxQueuedInlineBytes = MAX_QUEUED_BRIDGE_INLINE_BYTES,
+): BridgeGenerateBudget {
+  const active = new Map<string, number>();
+  let queuedBytes = 0;
+  return {
+    maxQueued,
+    maxQueuedInlineBytes,
+    activeCount: () => active.size,
+    queuedBytes: () => queuedBytes,
+    tryReserve(id, inlineBytes) {
+      if (active.has(id)) return { ok: true };
+      const bytes = Number.isFinite(inlineBytes) && inlineBytes > 0 ? Math.ceil(inlineBytes) : 0;
+      if (active.size >= maxQueued) return { ok: false, reason: "queue_full" };
+      if (queuedBytes + bytes > maxQueuedInlineBytes) return { ok: false, reason: "memory_budget" };
+      active.set(id, bytes);
+      queuedBytes += bytes;
+      return { ok: true };
+    },
+    release(id) {
+      const bytes = active.get(id);
+      if (bytes === undefined) return;
+      active.delete(id);
+      queuedBytes = Math.max(0, queuedBytes - bytes);
+    },
+    clear() {
+      active.clear();
+      queuedBytes = 0;
     },
   };
 }

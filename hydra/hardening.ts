@@ -53,8 +53,21 @@ const _Number = Number;
 const _isFinite = Number.isFinite;
 const _SymbolToStringTag = Symbol.toStringTag;
 const _ObjectToString = Object.prototype.toString;
-// Capture native WebIDL brand-checked getters at module load so `Proxy` wrappers and
-// forged prototype chains cannot masquerade as real media/canvas/ImageData elements.
+// Capture native WebIDL prototypes and brand-checked getters at module load so `Proxy`
+// wrappers and reparented prototype chains (e.g. `Object.setPrototypeOf(canvas, fakeProto)`
+// with a `Symbol.toStringTag` or `regl` getter) cannot smuggle NDArray/option descriptors.
+const _htmlCanvasProto: object | null =
+  typeof HTMLCanvasElement === "function" ? HTMLCanvasElement.prototype : null;
+const _offscreenCanvasProto: object | null =
+  typeof OffscreenCanvas === "function" ? OffscreenCanvas.prototype : null;
+const _imageBitmapProto: object | null =
+  typeof ImageBitmap === "function" ? ImageBitmap.prototype : null;
+const _htmlImageProto: object | null =
+  typeof HTMLImageElement === "function" ? HTMLImageElement.prototype : null;
+const _htmlVideoProto: object | null =
+  typeof HTMLVideoElement === "function" ? HTMLVideoElement.prototype : null;
+const _imageDataProto: object | null =
+  typeof ImageData === "function" ? ImageData.prototype : null;
 const _htmlCanvasWidthGet =
   typeof HTMLCanvasElement === "function"
     ? _ObjectGetOwnPropertyDescriptor(HTMLCanvasElement.prototype, "width")?.get
@@ -1687,17 +1700,22 @@ export function hardenHydraRuntime(
     }
     const inBrowserDom = typeof HTMLCanvasElement === "function";
     if (inBrowserDom) {
-      // Check native WebIDL internal slots via captured prototype getters so `Proxy` traps
-      // (`has: () => false`, `getPrototypeOf: () => HTMLCanvasElement.prototype`) cannot
-      // smuggle NDArray `{ shape, stride, offset, data }` descriptors into regl's pre-GL pool.
-      const isNativeImageData = hasNativeBrand(srcVal, _imageDataDataGet);
+      // Require BOTH native WebIDL internal-slot branding AND exact native prototype identity
+      // so neither `Proxy` wrappers nor `Object.setPrototypeOf(canvas, customProto)` chains
+      // (which could carry a `Symbol.toStringTag` TOCTOU getter or inherited `regl` option/NDArray
+      // getters) can smuggle NDArray `{ shape, stride, offset, data }` descriptors into regl.
+      const proto = _ObjectGetPrototypeOf(srcVal) as object | null;
+      const isNativeImageData =
+        _imageDataProto !== null && proto === _imageDataProto && hasNativeBrand(srcVal, _imageDataDataGet);
       const isNativeMediaOrCanvas =
         !isNativeImageData &&
-        (hasNativeBrand(srcVal, _htmlCanvasWidthGet) ||
-          hasNativeBrand(srcVal, _offscreenCanvasWidthGet) ||
-          hasNativeBrand(srcVal, _imageBitmapWidthGet) ||
-          hasNativeBrand(srcVal, _htmlImageNaturalWidthGet) ||
-          hasNativeBrand(srcVal, _htmlVideoWidthGet));
+        ((_htmlCanvasProto !== null && proto === _htmlCanvasProto && hasNativeBrand(srcVal, _htmlCanvasWidthGet)) ||
+          (_offscreenCanvasProto !== null &&
+            proto === _offscreenCanvasProto &&
+            hasNativeBrand(srcVal, _offscreenCanvasWidthGet)) ||
+          (_imageBitmapProto !== null && proto === _imageBitmapProto && hasNativeBrand(srcVal, _imageBitmapWidthGet)) ||
+          (_htmlImageProto !== null && proto === _htmlImageProto && hasNativeBrand(srcVal, _htmlImageNaturalWidthGet)) ||
+          (_htmlVideoProto !== null && proto === _htmlVideoProto && hasNativeBrand(srcVal, _htmlVideoWidthGet)));
       if (!isNativeImageData && !isNativeMediaOrCanvas) {
         throw new _TypeError(`${label} must be a valid native media/canvas/ImageData element or bounded TypedArray.`);
       }
@@ -1740,11 +1758,17 @@ export function hardenHydraRuntime(
         _ObjectHasOwn(srcRec, "type") ||
         _ObjectHasOwn(srcRec, "format") ||
         _ObjectHasOwn(srcRec, "channels") ||
+        _ObjectHasOwn(srcRec, "radius") ||
+        _ObjectHasOwn(srcRec, "offset") ||
+        _ObjectHasOwn(srcRec, "x") ||
+        _ObjectHasOwn(srcRec, "y") ||
         "shape" in srcRec ||
         "stride" in srcRec ||
+        "offset" in srcRec ||
         "mipmap" in srcRec ||
         srcRec.shape !== undefined ||
         srcRec.stride !== undefined ||
+        srcRec.offset !== undefined ||
         srcRec.mipmap !== undefined ||
         (!isNativeImageData && ("data" in srcRec || srcRec.data !== undefined))
       ) {
@@ -1769,10 +1793,12 @@ export function hardenHydraRuntime(
         "data" in srcRec ||
         "shape" in srcRec ||
         "stride" in srcRec ||
+        "offset" in srcRec ||
         "mipmap" in srcRec ||
         srcRec.data !== undefined ||
         srcRec.shape !== undefined ||
         srcRec.stride !== undefined ||
+        srcRec.offset !== undefined ||
         srcRec.mipmap !== undefined
       ) {
         throw new _TypeError(`${label} does not allow NDArray/mipmap descriptors.`);

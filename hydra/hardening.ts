@@ -1218,6 +1218,10 @@ export function hardenHydraRuntime(
         };
         const onPointerBoundary = (ev: Event): void => {
           if (!isTrustedHydraEvent(ev)) return;
+          if (
+            (ev.type === "mouseover" || ev.type === "mouseout") &&
+            (ev as MouseEvent).relatedTarget !== null
+          ) return;
           updateMouseCoords(ev);
           trackedButtons = 0;
           updateMouseMods(ev);

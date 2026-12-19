@@ -497,6 +497,12 @@ function estimateWav(b: Uint8Array, maxSamples: number, targetSampleRate: number
     const isFact = match4(b, pos, 0x66, 0x61, 0x63, 0x74); // "fact"
     const isData = match4(b, pos, 0x64, 0x61, 0x74, 0x61); // "data"
 
+    let advanceSize = size;
+    if (isRf64 && !isData && size === 0xffffffff) {
+      // Non-`data` RF64 64-bit chunks (including `fact`/`fmt `/`ds64`/`JUNK`) require the ds64
+      // size table; fail closed before per-chunk branches rather than stopping scan early.
+      return { ok: false, reason: "unsupported RF64 64-bit non-data chunk" };
+    }
     if (isDs64 && size >= 24 && dataPos + 24 <= b.length) {
       rf64DataSize = u64le(b, dataPos + 8);
     } else if (isFmt) {
@@ -528,6 +534,7 @@ function estimateWav(b: Uint8Array, maxSamples: number, targetSampleRate: number
       const isStreamingData =
         size === 0 || (!isRf64 && size === 0xffffffff) || (isRf64 && size === 0xffffffff && rf64DataSize === 0);
       const effectiveSize = isStreamingData ? remainingBytes : isRf64 && size === 0xffffffff ? rf64DataSize : size;
+      advanceSize = effectiveSize;
       declaredDataBytes += effectiveSize;
       const sliceBytes = _MathMin(effectiveSize, remainingBytes);
       actualDataBytes += sliceBytes;
@@ -537,9 +544,9 @@ function estimateWav(b: Uint8Array, maxSamples: number, targetSampleRate: number
       if (isStreamingData) break;
     }
 
-    const step = size + (size & 1);
+    const step = advanceSize + (advanceSize % 2);
     const next = dataPos + step;
-    if (next <= pos || next > b.length) break;
+    if (!_isFinite(next) || next <= pos || next > b.length) break;
     pos = next;
   }
 
@@ -1970,7 +1977,9 @@ function parseAc3FrameHeader(
     const acmod = (b[pos + 6] >> 5) & 0x07;
     // Conservatively include LFE (+1, capped at 6) without parsing variable-length mix levels.
     const channels = _MathMin(6, AC3_ACMOD_CHANNELS[acmod] + 1);
-    return { frameSize, sampleRate: AC3_SAMPLE_RATES[fscod], channels, samplesPerFrame: 1536 };
+    // ATSC A/52 Annex D / FFmpeg low-sample-rate AC-3 halves (bsid 9) or quarters (bsid 10) fscod rate.
+    const srShift = bsid > 8 ? bsid - 8 : 0;
+    return { frameSize, sampleRate: AC3_SAMPLE_RATES[fscod] >> srShift, channels, samplesPerFrame: 1536 };
   }
   if (bsid <= 16) {
     // Enhanced AC-3 (E-AC-3)

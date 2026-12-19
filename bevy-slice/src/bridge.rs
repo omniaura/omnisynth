@@ -685,10 +685,12 @@ impl Bridge {
         let auth = Arc::new(token.clone());
         let active = Arc::new(AtomicUsize::new(0));
         const UNAUTH_EVICT_GRACE: Duration = Duration::from_millis(200);
+        const UNAUTH_HEADER_IDLE_TIMEOUT: Duration = Duration::from_millis(200);
         struct PendingConn {
             stream: TcpStream,
             bytes: Vec<u8>,
             accepted_at: Instant,
+            last_progress: Instant,
             deadline: Instant,
             probed: bool,
         }
@@ -699,23 +701,27 @@ impl Bridge {
                 let mut accepted = 0;
                 while accepted < MAX_ACCEPTS_PER_TICK && !stop.load(Ordering::Acquire) {
                     let accept_now = Instant::now();
-                    // When at the pending queue cap, only evict an already-probed idle (0-byte)
-                    // socket past its grace window (or past deadline). Never evict fresh sockets
-                    // or sockets actively delivering headers under an unauthenticated connect flood.
+                    // When at the pending queue cap, evict an already-probed stalled socket
+                    // (preferring 0-byte idle sockets, then partial-header sockets stalled past
+                    // `UNAUTH_EVICT_GRACE`, then any socket past its total deadline). Never evict
+                    // freshly accepted or actively writing sockets under an unauthenticated flood.
                     let victim_idx = if pending.len() >= MAX_PENDING_UNAUTH_CONNECTIONS {
-                        let idle_victim = pending.iter().position(|c| {
+                        let idle_empty_victim = pending.iter().position(|c| {
                             c.probed
                                 && c.bytes.is_empty()
                                 && (accept_now.saturating_duration_since(c.accepted_at)
                                     >= UNAUTH_EVICT_GRACE
                                     || accept_now > c.deadline)
                         });
-                        let expired_victim = idle_victim.or_else(|| {
-                            pending
-                                .iter()
-                                .position(|c| c.probed && accept_now > c.deadline)
+                        let stalled_partial_victim = idle_empty_victim.or_else(|| {
+                            pending.iter().position(|c| {
+                                c.probed
+                                    && (accept_now.saturating_duration_since(c.last_progress)
+                                        >= UNAUTH_EVICT_GRACE
+                                        || accept_now > c.deadline)
+                            })
                         });
-                        let Some(idx) = expired_victim else {
+                        let Some(idx) = stalled_partial_victim else {
                             break;
                         };
                         Some(idx)
@@ -746,6 +752,7 @@ impl Bridge {
                                 stream,
                                 bytes: Vec::with_capacity(512),
                                 accepted_at,
+                                last_progress: accepted_at,
                                 deadline: accepted_at + UNAUTH_HEADER_TIMEOUT,
                                 probed: false,
                             });
@@ -780,6 +787,7 @@ impl Bridge {
                             }
                             Ok(n) => {
                                 read_progressed = true;
+                                conn.last_progress = now;
                                 conn.bytes.extend_from_slice(&chunk[..n]);
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -863,7 +871,11 @@ impl Bridge {
                         respond(conn.stream, 413, json!({"error":"HTTP headers too large"}));
                     } else if eof {
                         respond(conn.stream, 400, json!({"error":"Incomplete HTTP request"}));
-                    } else if read_err || now > conn.deadline {
+                    } else if read_err
+                        || now > conn.deadline
+                        || now.saturating_duration_since(conn.last_progress)
+                            > UNAUTH_HEADER_IDLE_TIMEOUT
+                    {
                         respond(
                             conn.stream,
                             408,
@@ -1358,6 +1370,56 @@ mod tests {
 
         let flood = flooder.join().unwrap();
         drop(flood);
+        drop(bridge);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unauth_partial_header_slowloris_flood_does_not_starve_authenticated_client() {
+        let mut suffix = [0_u8; 8];
+        getrandom::fill(&mut suffix).unwrap();
+        let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let base = std::env::temp_dir().join(format!(
+            "omnisynth-bevy-partial-slowloris-{}-{hex}",
+            std::process::id()
+        ));
+        let dir = base.join("profile");
+        let (_engine, control) = crate::engine::Engine::new(48000);
+        let bridge = Bridge::start(control, &dir).unwrap();
+        let discovery: Value =
+            serde_json::from_str(&fs::read_to_string(&bridge.path).unwrap()).unwrap();
+        let port = discovery["port"].as_u64().unwrap() as u16;
+        let token = discovery["token"].as_str().unwrap().to_string();
+
+        // Fill the pending queue past MAX_PENDING_UNAUTH_CONNECTIONS with 1-byte stalled partial headers.
+        let mut stalled = Vec::with_capacity(140);
+        for _ in 0..140 {
+            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+                let _ = s.write_all(b"G");
+                stalled.push(s);
+            }
+        }
+        // Wait slightly past UNAUTH_EVICT_GRACE (200ms) so stalled 1-byte connections become evictable/timed out.
+        thread::sleep(Duration::from_millis(240));
+
+        // Authenticated client must be accepted and served promptly with HTTP 200 rather than starved.
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req = format!(
+            "GET /state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        let mut buf = [0_u8; 1024];
+        let n = client.read(&mut buf).unwrap();
+        let resp = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 200 "),
+            "authenticated client was starved by 1-byte partial-header Slowloris flood: {resp}"
+        );
+
+        drop(stalled);
         drop(bridge);
         let _ = fs::remove_dir_all(&base);
     }

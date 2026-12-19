@@ -805,12 +805,17 @@ function admitLiveVoiceTrigger(t: unknown, safeVal: unknown, soundName: string, 
     const n = _Number(raw);
     return _isFinite(n) && n >= 0 ? _MathMin(MAX_STRUDEL_VOICE_DURATION_SECONDS, n) : fb;
   };
-  const dur = numOpt("duration", 0.5);
+  // When `value.duration` is omitted inside `onTrigger`, hap duration is unknown; default
+  // conservatively to `MAX_STRUDEL_VOICE_DURATION_SECONDS` (relying on `onDone()` to remove
+  // finished slots promptly) and include positive `nudge` so sustained/nudged voices are never
+  // prematurely evicted from `trackedLiveVoices` before they finish playing.
+  const dur = numOpt("duration", MAX_STRUDEL_VOICE_DURATION_SECONDS);
   const envSpan = numOpt("attack", 0) + numOpt("hold", 0) + numOpt("decay", 0);
   const rel = numOpt("release", 0.1) + numOpt("FXrelease", 0);
+  const posNudge = numOpt("nudge", 0);
   const slot: TrackedLiveVoiceSlot = {
     epoch: evalEpoch,
-    endTime: startT + _MathMax(dur, envSpan) + rel + 0.05,
+    endTime: startT + posNudge + _MathMax(dur, envSpan) + rel + 0.05,
     handle: null,
     stolen: false,
   };

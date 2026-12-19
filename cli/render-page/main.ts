@@ -58,6 +58,7 @@ import {
   lockdownStrudelPatternPrototype,
   lockdownStrudelScope,
   materializeGuardedStrudelHaps,
+  sealFunctionObject,
   resetStrudelSoundMapToBaseline,
   sanitizeStrudelHapValue,
   wrapStrudelAliasBank,
@@ -1835,7 +1836,9 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
         const rawNudge = value.nudge !== undefined && value.nudge !== null ? _Number(value.nudge) : 0;
         const posNudge = _isFinite(rawNudge) && rawNudge > 0 ? _MathMin(2, rawNudge) : 0;
         let sampleSliceSpan = 0;
-        if (value.clip == null && value.loop == null && value.release == null) {
+        const hasActiveClip = typeof value.clip === "number" && _isFinite(value.clip) && value.clip > 0;
+        const hasActiveLoop = Boolean(value.loop);
+        if (!hasActiveClip && !hasActiveLoop && value.release == null) {
           const src = handle?.nodes?.source?.[0];
           const bufDur = src?.buffer?.duration;
           const rate = src?.playbackRate?.value;
@@ -2239,39 +2242,41 @@ function invoke(token: string, method: string, args: unknown[] = []): unknown {
   return _ReflectApply(fn, undefined, _ArrayIsArray(args) ? args : []);
 }
 
-const api = _ObjectFreeze(
-  nullProto({
-    init: initHost,
-    invoke,
-    check: (opts: Parameters<typeof check>[0]) => {
-      assertUnsealedAndIdle();
-      return internalApi.check(opts);
-    },
-    renderStrudel: (opts: Parameters<typeof renderStrudel>[0]) => {
-      assertUnsealedAndIdle();
-      return internalApi.renderStrudel(opts);
-    },
-    renderTone: (opts: Parameters<typeof renderTone>[0]) => {
-      assertUnsealedAndIdle();
-      return internalApi.renderTone(opts);
-    },
-    listSounds: (opts: Parameters<typeof listSounds>[0]) => {
-      assertUnsealedAndIdle();
-      return internalApi.listSounds(opts);
-    },
-    chunk: (id: string, channel: number, start: number, length: number) => {
-      assertUnsealedAndIdle();
-      return internalApi.chunk(id, channel, start, length);
-    },
-    release: (id: string) => {
-      assertUnsealedAndIdle();
-      return internalApi.release(id);
-    },
-    toneInstruments: () => {
-      assertUnsealedAndIdle();
-      return internalApi.toneInstruments();
-    },
-  }),
-);
+const apiObj = nullProto({
+  init: initHost,
+  invoke,
+  check: (opts: Parameters<typeof check>[0]) => {
+    assertUnsealedAndIdle();
+    return internalApi.check(opts);
+  },
+  renderStrudel: (opts: Parameters<typeof renderStrudel>[0]) => {
+    assertUnsealedAndIdle();
+    return internalApi.renderStrudel(opts);
+  },
+  renderTone: (opts: Parameters<typeof renderTone>[0]) => {
+    assertUnsealedAndIdle();
+    return internalApi.renderTone(opts);
+  },
+  listSounds: (opts: Parameters<typeof listSounds>[0]) => {
+    assertUnsealedAndIdle();
+    return internalApi.listSounds(opts);
+  },
+  chunk: (id: string, channel: number, start: number, length: number) => {
+    assertUnsealedAndIdle();
+    return internalApi.chunk(id, channel, start, length);
+  },
+  release: (id: string) => {
+    assertUnsealedAndIdle();
+    return internalApi.release(id);
+  },
+  toneInstruments: () => {
+    assertUnsealedAndIdle();
+    return internalApi.toneInstruments();
+  },
+});
+for (const k of _ObjectKeys(apiObj)) {
+  sealFunctionObject((apiObj as Record<string, unknown>)[k]);
+}
+const api = _ObjectFreeze(apiObj);
 _ObjectDefineProperty(window, "omnisynthRender", { value: api, writable: false, configurable: false, enumerable: true });
 document.title = "omnisynth-render-ready";

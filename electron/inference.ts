@@ -3,7 +3,7 @@ import { errorMessage } from "../shared/errors";
 import { readBoundedResponseText } from "../shared/http";
 import type { ChatRequest, ChatResponse, ModelInfo, ProviderId } from "../shared/ipc";
 import { redactSecrets } from "../shared/redact";
-import { buildBoundedChatBody } from "./ipc-guard";
+import { buildBoundedChatBody, isBlockedLoopbackPortUrl } from "./ipc-guard";
 import { resolveProvider } from "./providers";
 
 /**
@@ -58,7 +58,11 @@ async function readRedactedResponseText(res: Response, maxBytes: number, secret?
   }
 }
 
-export async function chat(req: ChatRequest): Promise<ChatResponse> {
+export interface InferenceRequestOptions {
+  blockedPorts?: ReadonlyArray<number | null | undefined>;
+}
+
+export async function chat(req: ChatRequest, opts?: InferenceRequestOptions): Promise<ChatResponse> {
   const { body, serialized } = buildBoundedChatBody(req);
   const controller = new AbortController();
   const inflightKey: string | symbol = req.requestId || Symbol("anon-chat");
@@ -69,6 +73,9 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
   let provider: Awaited<ReturnType<typeof resolveProvider>>;
   try {
     provider = await resolveProvider(req.provider);
+    if (opts?.blockedPorts?.length && isBlockedLoopbackPortUrl(provider.baseUrl, opts.blockedPorts)) {
+      throw new Error("Inference provider URL cannot target OmniSynth's own local bridge or QA debugging port.");
+    }
   } catch (error) {
     if (inflight.get(inflightKey) === controller) inflight.delete(inflightKey);
     throw error;
@@ -120,8 +127,11 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
   }
 }
 
-export async function listModels(providerId: ProviderId): Promise<ModelInfo[]> {
+export async function listModels(providerId: ProviderId, opts?: InferenceRequestOptions): Promise<ModelInfo[]> {
   const provider = await resolveProvider(providerId);
+  if (opts?.blockedPorts?.length && isBlockedLoopbackPortUrl(provider.baseUrl, opts.blockedPorts)) {
+    throw new Error("Inference provider URL cannot target OmniSynth's own local bridge or QA debugging port.");
+  }
   let res: Response;
   try {
     res = await fetch(`${provider.baseUrl}/models`, {

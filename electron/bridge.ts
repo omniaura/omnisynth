@@ -674,7 +674,7 @@ export class Bridge {
             const text = r.ok ? JSON.stringify(r.result) : `Error: ${r.error}`;
             return reply({ content: [{ type: "text", text }], isError: !r.ok });
           } finally {
-            if (prepared.grantId) this.attachmentGrants.delete(prepared.grantId);
+            if (prepared.grantId) this.deleteAttachmentGrant(prepared.grantId);
           }
         }
         const r = await this.callRenderer({ kind: "tool", name, args }, 60_000);

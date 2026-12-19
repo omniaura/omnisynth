@@ -2568,3 +2568,74 @@ test("Pass 67: Hydra rejects shadowed own data/options on ImageData, snapshots I
   assert.match(hydraMainSrc, /function cleanupSketchState\(\): void/);
   assert.match(hydraMainSrc, /catch \(error\) \{\s*activeEvalId = null;[\s\S]*?cleanupSketchState\(\);/);
 });
+
+test("Pass 68: Hydra seals persistent method functions, accessors, and function .prototype/.name/.length against cross-epoch smuggling", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const hydraHardeningUrl = pathToFileURL(join(ROOT, "hydra/hardening.ts")).href;
+  const genFactoryUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href;
+  const outputUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href;
+  const sourceUrl = pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import GeneratorFactory from ${JSON.stringify(genFactoryUrl)};
+    import Output from ${JSON.stringify(outputUrl)};
+    import HydraSource from ${JSON.stringify(sourceUrl)};
+    import { hardenHydraRuntime } from ${JSON.stringify(hydraHardeningUrl)};
+
+    const fakeRegl = Object.assign(() => () => {}, {
+      framebuffer: () => ({ destroy() {}, color: [{ destroy() {}, subimage() {} }] }),
+      buffer: () => ({ destroy() {}, subdata() {} }),
+      texture: () => ({ width: 1, height: 1, destroy() {}, subimage() {} }),
+      clear: () => {},
+      prop: () => () => 0,
+    });
+    const outputs = [0, 1, 2, 3].map((i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
+    const sources = [0, 1, 2, 3].map((i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const synth = { o: outputs, s: sources, o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3], s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3], width: 64, height: 64, time: 0, speed: 1, bpm: 30, mouse: { x: 0, y: 0 }, stats: { fps: 60 }, setResolution() {}, render() {}, hush() {}, update() {} };
+    const gen = new GeneratorFactory(outputs[0], (ev) => { synth[ev.method] = ev.synth.generators[ev.method]; });
+    Object.assign(synth, gen.generators);
+    synth.setFunction = (opts) => gen.setFunction(opts);
+    const hydra = { synth, regl: fakeRegl, generator: gen, o: outputs, s: sources, width: 64, height: 64, setResolution() {}, tick() {} };
+
+    hardenHydraRuntime(hydra, synth);
+
+    // Persistent functions and their .name / .length / .prototype must all be sealed.
+    for (const [label, fn] of [
+      ["s0.regl.texture", synth.s0.regl.texture],
+      ["s0.regl.clear", synth.s0.regl.clear],
+      ["synth.setFunction", synth.setFunction],
+      ["o0.tick", synth.o0.tick],
+      ["s0.init", synth.s0.init],
+      ["synth.osc", synth.osc],
+    ]) {
+      assert.equal(typeof fn, "function", label + " must exist");
+      assert.equal(Object.isExtensible(fn), false, label + " must be non-extensible");
+      assert.throws(() => Object.defineProperty(fn, "name", { value: "smuggled", configurable: false }), TypeError, label + ".name must be locked");
+      if (fn.prototype && typeof fn.prototype === "object") {
+        assert.equal(Object.isExtensible(fn.prototype), false, label + ".prototype must be non-extensible");
+        assert.throws(() => Object.defineProperty(fn.prototype, "leak", { value: 1, configurable: false }), TypeError, label + ".prototype must reject expandos");
+      }
+    }
+
+    // Custom setFunction() must still work cleanly on activeSourceClass.prototype.
+    synth.setFunction({
+      name: "p68Custom",
+      type: "color",
+      inputs: [],
+      glsl: "return _c0;",
+    });
+    assert.equal(typeof synth.osc().p68Custom, "function");
+
+    console.log("HYDRA_PASS68_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 68 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS68_OK/);
+
+  // Verify hydra/main.ts seals audioNoop, audio getters, fftView getters, and sealHydraSingleton functions/accessors.
+  const hydraMainSrc = read("hydra/main.ts");
+  assert.match(hydraMainSrc, /sealFunctionObject\(audioNoop\)/);
+  assert.match(hydraMainSrc, /sealFunctionObject\(audioLevelGetter\)/);
+  assert.match(hydraMainSrc, /sealFunctionObject\(bandGetter\)/);
+  assert.match(hydraMainSrc, /if \("value" in desc && typeof desc\.value === "function"\) sealFunctionObject\(desc\.value\)/);
+});

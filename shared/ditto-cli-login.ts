@@ -41,7 +41,17 @@ export function readHeydittoCliConfig(): HeydittoCliConfig | undefined {
     if (total > MAX_CLI_CONFIG_BYTES) return undefined;
     const parsed: unknown = JSON.parse(buf.subarray(0, total).toString("utf-8"));
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    return parsed as HeydittoCliConfig;
+    const rec = parsed as Record<string, unknown>;
+    const out: HeydittoCliConfig = {};
+    if (Object.hasOwn(rec, "apiKey") && typeof rec.apiKey === "string") {
+      const trimmedKey = rec.apiKey.trim();
+      if (trimmedKey) out.apiKey = trimmedKey;
+    }
+    if (Object.hasOwn(rec, "defaultEndpoint") && typeof rec.defaultEndpoint === "string") {
+      const trimmedEndpoint = rec.defaultEndpoint.trim();
+      if (trimmedEndpoint) out.defaultEndpoint = trimmedEndpoint;
+    }
+    return out;
   } catch {
     return undefined;
   } finally {

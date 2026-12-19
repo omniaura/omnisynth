@@ -4261,36 +4261,45 @@ export function inspectEncodedImageDimensions(
     return { ok: false, isSvg: true, reason: "SVG/XML image payloads are not allowed" };
   }
 
+  const inspectPngExifOrientation = (
+    data: Uint8Array,
+    chunkStart: number,
+    chunkEnd: number,
+  ): { swappedOrientation: boolean; maybeRotated: boolean } => {
+    // Bounded walk for PNG `eXIf` chunks so EXIF 90°/270° orientation swaps are accounted for.
+    let swappedOrientation = false;
+    let sawNormalOrientation = false;
+    let maybeRotated = false;
+    let pos = chunkStart;
+    let chunks = 0;
+    while (pos + 12 <= chunkEnd && chunks < 4096) {
+      chunks++;
+      const chunkLen = imgU32be(data, pos);
+      const bodyStart = pos + 8;
+      const bodyEnd = bodyStart + chunkLen;
+      if (bodyEnd + 4 > chunkEnd) break;
+      if (imgMatch4(data, pos + 4, 0x65, 0x58, 0x49, 0x66)) {
+        // `eXIf` chunk
+        const exifRes = inspectTiffOrientation(data, bodyStart, bodyEnd);
+        if (exifRes === "swapped") swappedOrientation = true;
+        else if (exifRes === "normal") sawNormalOrientation = true;
+        else maybeRotated = true;
+      } else if (imgMatch4(data, pos + 4, 0x49, 0x45, 0x4e, 0x44)) {
+        break; // IEND
+      }
+      pos = bodyEnd + 4;
+    }
+    if (chunks >= 4096 && pos + 12 <= chunkEnd) maybeRotated = true;
+    if (swappedOrientation && sawNormalOrientation) maybeRotated = true;
+    return { swappedOrientation, maybeRotated };
+  };
+
   // PNG
   if (isPngSignatureAt(bytes, 0)) {
     const width = imgU32be(bytes, 16);
     const height = imgU32be(bytes, 20);
     if (width < 1 || height < 1) return { ok: false, reason: "invalid PNG dimensions" };
-    // Bounded walk for PNG `eXIf` chunks so EXIF 90°/270° orientation swaps are accounted for.
-    let swappedOrientation = false;
-    let sawNormalOrientation = false;
-    let maybeRotated = false;
-    let pos = 8;
-    let chunks = 0;
-    while (pos + 12 <= bytes.length && chunks < 4096) {
-      chunks++;
-      const chunkLen = imgU32be(bytes, pos);
-      const bodyStart = pos + 8;
-      const bodyEnd = bodyStart + chunkLen;
-      if (bodyEnd + 4 > bytes.length) break;
-      if (imgMatch4(bytes, pos + 4, 0x65, 0x58, 0x49, 0x66)) {
-        // `eXIf` chunk
-        const exifRes = inspectTiffOrientation(bytes, bodyStart, bodyEnd);
-        if (exifRes === "swapped") swappedOrientation = true;
-        else if (exifRes === "normal") sawNormalOrientation = true;
-        else maybeRotated = true;
-      } else if (imgMatch4(bytes, pos + 4, 0x49, 0x45, 0x4e, 0x44)) {
-        break; // IEND
-      }
-      pos = bodyEnd + 4;
-    }
-    if (chunks >= 4096 && pos + 12 <= bytes.length) maybeRotated = true;
-    if (swappedOrientation && sawNormalOrientation) maybeRotated = true;
+    const { swappedOrientation, maybeRotated } = inspectPngExifOrientation(bytes, 8, bytes.length);
     return {
       ok: true,
       width,
@@ -4563,12 +4572,15 @@ export function inspectEncodedImageDimensions(
     let maxW = 0;
     let maxH = 0;
     let aspectUncertain = count > 1;
+    let swappedOrientation = false;
+    let maybeRotated = false;
     for (let i = 0; i < count; i++) {
       const off = 6 + i * 16;
       const ew = bytes[off] === 0 ? 256 : bytes[off];
       const eh = bytes[off + 1] === 0 ? 256 : bytes[off + 1];
       maxW = _MathMax(maxW, ew);
       maxH = _MathMax(maxH, eh);
+      const bytesInRes = imgU32le(bytes, off + 8);
       const imgOff = imgU32le(bytes, off + 12);
       if (imgOff + 12 <= bytes.length) {
         if (isPngSignatureAt(bytes, imgOff)) {
@@ -4577,6 +4589,11 @@ export function inspectEncodedImageDimensions(
           if (pw !== ew || ph !== eh) aspectUncertain = true;
           maxW = _MathMax(maxW, pw);
           maxH = _MathMax(maxH, ph);
+          const pngEnd = bytesInRes > 0 ? _MathMin(bytes.length, imgOff + bytesInRes) : bytes.length;
+          const pngExif = inspectPngExifOrientation(bytes, imgOff + 8, pngEnd);
+          if (pngExif.swappedOrientation) swappedOrientation = true;
+          if (pngExif.maybeRotated) maybeRotated = true;
+          if (pngExif.swappedOrientation || pngExif.maybeRotated) maybeRotated = true;
         } else if (imgU32le(bytes, imgOff) >= 40) {
           const bw = imgI32le(bytes, imgOff + 4);
           const bh = _MathFloor(_MathAbs(imgI32le(bytes, imgOff + 8)) / 2);
@@ -4599,6 +4616,8 @@ export function inspectEncodedImageDimensions(
       height: maxH,
       format: "ico",
       ...(aspectUncertain ? { aspectUncertain: true } : {}),
+      ...(swappedOrientation ? { swappedOrientation: true } : {}),
+      ...(maybeRotated ? { maybeRotated: true } : {}),
     };
   }
 
@@ -5680,6 +5699,8 @@ export function extractCssDataUrls(cssText: string): string[] {
     (code >= 0x61 && code <= 0x7a) ||
     code === 0x5f ||
     code === 0x2d ||
+    // CSS Syntax Level 3 §3.3 replaces U+0000 with U+FFFD (non-ASCII ident code point) before tokenization.
+    code === 0x00 ||
     code >= 0x80;
   const readCssEscape = (idx: number): { next: number; ch: string } => {
     let p = idx + 1;
@@ -5687,6 +5708,9 @@ export function extractCssDataUrls(cssText: string): string[] {
     const c1 = _ReflectApply(_StringCharCodeAt, cssText, [p]) as number;
     if (c1 === 0x0a || c1 === 0x0c || c1 === 0x0d) {
       return { next: idx + 1, ch: "\\" };
+    }
+    if (c1 === 0x00) {
+      return { next: p + 1, ch: "\ufffd" };
     }
     if (isHexDigit(c1)) {
       const hexStart = p;
@@ -6000,6 +6024,8 @@ function stripCssComments(cssText: string): string {
     (code >= 0x61 && code <= 0x7a) ||
     code === 0x5f ||
     code === 0x2d ||
+    // CSS Syntax Level 3 §3.3 replaces U+0000 with U+FFFD (non-ASCII ident code point) before tokenization.
+    code === 0x00 ||
     code >= 0x80;
   const readCssEscape = (idx: number): { next: number; ch: string } => {
     let p = idx + 1;
@@ -6007,6 +6033,9 @@ function stripCssComments(cssText: string): string {
     const c1 = _ReflectApply(_StringCharCodeAt, cssText, [p]) as number;
     if (c1 === 0x0a || c1 === 0x0c || c1 === 0x0d) {
       return { next: idx + 1, ch: "\\" };
+    }
+    if (c1 === 0x00) {
+      return { next: p + 1, ch: "\ufffd" };
     }
     if (isHexDigit(c1)) {
       const hexStart = p;
@@ -12475,7 +12504,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     "sepia",
   ]);
   const CANVAS_DYNAMIC_CSS_FN_RE =
-    /\b(?:var|calc|calc-size|min|max|clamp|env|attr|url|abs|sign|round|mod|rem|pow|sqrt|hypot|log|exp|sin|cos|tan|asin|acos|atan|atan2)\s*\(/i;
+    /\b(?:var|calc|calc-size|min|max|clamp|env|attr|url|abs|sign|round|mod|rem|pow|sqrt|hypot|log|exp|sin|cos|tan|asin|acos|atan|atan2|if|progress|sibling-index|sibling-count|random)\s*\(/i;
   const ALLOWED_CANVAS_COLOR_FNS = new _Set<string>([
     "rgb",
     "rgba",
@@ -12763,6 +12792,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         i++;
       }
       const token = _ReflectApply(_StringSlice, raw, [start, i]) as string;
+      // Reject any functional notation (`(...)`) in the unquoted font shorthand preamble so
+      // CSS Values 5 / future functions (e.g. `if(...)`, `progress(...)`) cannot smuggle unbounded sizes.
+      if (
+        (_ReflectApply(_StringIndexOf, token, ["("]) as number) >= 0 ||
+        (_ReflectApply(_StringIndexOf, token, [")"]) as number) >= 0
+      ) {
+        throw new _RangeError(`${label}.font must not contain CSS functions in the font shorthand preamble.`);
+      }
       // Split `<font-size>/<line-height>` shorthand on `/`.
       const slashIdx = _ReflectApply(_StringIndexOf, token, ["/"]) as number;
       const sizePart = slashIdx >= 0 ? (_ReflectApply(_StringSlice, token, [0, slashIdx]) as string) : token;

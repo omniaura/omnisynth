@@ -66,6 +66,38 @@ function parseIpv6Words(ip: string): number[] | null {
   return [...left, ...new Array<number>(missing).fill(0), ...right];
 }
 
+/** True when an IPv4 or IPv6 literal is loopback or unspecified (including IPv4-mapped/translated/compatible and NAT64). */
+export function isLoopbackOrUnspecifiedIp(raw: string): boolean {
+  const ip = raw.trim().replace(/^\[|\]$/g, "");
+  const bare = ip.includes("%") ? ip.slice(0, ip.indexOf("%")) : ip;
+  const kind = isIP(bare);
+  const isV4LoopbackOrUnspec = ([a]: [number, number, number, number]): boolean => a === 127 || a === 0;
+  if (kind === 4) {
+    const v4 = parseIpv4(bare);
+    return v4 !== null && isV4LoopbackOrUnspec(v4);
+  }
+  if (kind === 6) {
+    const w = parseIpv6Words(ip);
+    if (!w) return false;
+    if (w.every((x) => x === 0)) return true; // ::
+    if (w.slice(0, 7).every((x) => x === 0) && w[7] === 1) return true; // ::1
+    const v4From = (hi: number, lo: number): [number, number, number, number] => [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff];
+    // IPv4-mapped (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96), IPv4-compatible (::/96)
+    if (w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && ((w[4] === 0 && (w[5] === 0xffff || w[5] === 0)) || (w[4] === 0xffff && w[5] === 0))) {
+      return isV4LoopbackOrUnspec(v4From(w[6], w[7]));
+    }
+    // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+    if (w[0] === 0x0064 && w[1] === 0xff9b && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0) {
+      return isV4LoopbackOrUnspec(v4From(w[6], w[7]));
+    }
+    if (w[0] === 0x0064 && w[1] === 0xff9b && w[2] === 0x0001) {
+      return isV4LoopbackOrUnspec(v4From(w[6], w[7]));
+    }
+    return false;
+  }
+  return false;
+}
+
 /** True when an IPv4 or IPv6 literal is loopback, private, link-local, unique-local, multicast or reserved (including IPv4-mapped/NAT64/6to4 IPv6). */
 export function isInternalIp(raw: string): boolean {
   const ip = raw.trim().replace(/^\[|\]$/g, "");

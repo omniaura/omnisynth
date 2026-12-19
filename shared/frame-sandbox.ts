@@ -2818,6 +2818,26 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   } catch { /* ignore */ }
   const capturedPerformance =
     target.performance && typeof target.performance === "object" ? (target.performance as Record<string, unknown>) : null;
+  let capturedVisualViewport: Record<string, unknown> | null = null;
+  let capturedDocumentFonts: Record<string, unknown> | null = null;
+  let capturedWindowControlsOverlay: Record<string, unknown> | null = null;
+  try {
+    if (target.visualViewport && typeof target.visualViewport === "object") {
+      capturedVisualViewport = target.visualViewport as Record<string, unknown>;
+    }
+  } catch { /* ignore */ }
+  try {
+    const docRef = target.document as Record<string, unknown> | undefined;
+    if (docRef && typeof docRef === "object" && docRef.fonts && typeof docRef.fonts === "object") {
+      capturedDocumentFonts = docRef.fonts as Record<string, unknown>;
+    }
+  } catch { /* ignore */ }
+  try {
+    const nav = target.navigator as Record<string, unknown> | undefined;
+    if (nav && typeof nav === "object" && nav.windowControlsOverlay && typeof nav.windowControlsOverlay === "object") {
+      capturedWindowControlsOverlay = nav.windowControlsOverlay as Record<string, unknown>;
+    }
+  } catch { /* ignore */ }
   const perfProto =
     typeof target.Performance === "function"
       ? ((target.Performance as { prototype?: Record<string, unknown> }).prototype ?? null)
@@ -3557,28 +3577,87 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           recordInlineAccessor(host, { prop, get: origGet, set: origSet });
         }
         if (desc.configurable === false) continue;
+        const sealInlineFn = (fn: (...a: unknown[]) => unknown) => {
+          try {
+            const pDesc = _ObjectGetOwnPropertyDescriptor(fn, "prototype");
+            if (pDesc && "value" in pDesc && pDesc.value && typeof pDesc.value === "object") {
+              const fnP = pDesc.value as object;
+              const pKeys = _ReflectOwnKeys(fnP);
+              for (let pi = 0; pi < pKeys.length; pi++) {
+                const pd = _ObjectGetOwnPropertyDescriptor(fnP, pKeys[pi]);
+                if (pd && "value" in pd && (pd.configurable !== false || pd.writable !== false)) {
+                  try {
+                    _ObjectDefineProperty(fnP, pKeys[pi], {
+                      value: pd.value,
+                      writable: false,
+                      configurable: false,
+                      enumerable: pd.enumerable ?? false,
+                    });
+                  } catch {
+                    /* ignore */
+                  }
+                }
+              }
+              if (_ObjectIsExtensible(fnP)) _ObjectPreventExtensions(fnP);
+              if (pDesc.writable !== false || pDesc.configurable !== false) {
+                try {
+                  _ObjectDefineProperty(fn, "prototype", {
+                    value: fnP,
+                    writable: false,
+                    configurable: false,
+                    enumerable: pDesc.enumerable ?? false,
+                  });
+                } catch {
+                  /* ignore */
+                }
+              }
+            }
+            const fKeys = _ReflectOwnKeys(fn);
+            for (let fi = 0; fi < fKeys.length; fi++) {
+              const fd = _ObjectGetOwnPropertyDescriptor(fn, fKeys[fi]);
+              if (fd && "value" in fd && (fd.configurable !== false || fd.writable !== false)) {
+                try {
+                  _ObjectDefineProperty(fn, fKeys[fi], {
+                    value: fd.value,
+                    writable: false,
+                    configurable: false,
+                    enumerable: fd.enumerable ?? false,
+                  });
+                } catch {
+                  /* ignore */
+                }
+              }
+            }
+            if (_ObjectIsExtensible(fn)) _ObjectPreventExtensions(fn);
+          } catch {
+            /* ignore */
+          }
+          return fn;
+        };
         try {
+          if (typeof origGet === "function") sealInlineFn(origGet as (...a: unknown[]) => unknown);
+          const wrappedSet = sealInlineFn(function (this: unknown, value: unknown) {
+            if (!active) {
+              return _ReflectApply(origSet, this, [value]);
+            }
+            if (value != null && (inEpochReset || (allowUntrustedRegistration && !allowUntrustedRegistration()))) {
+              throw new _Error(`${label} cannot assign ${prop} while a stopped evaluation is settling.`);
+            }
+            if (typeof value === "function") {
+              const ownerEpoch = epoch;
+              const wrapped = sealInlineFn(function (this: unknown, ...args: unknown[]) {
+                if (ownerEpoch !== epoch) return;
+                return _ReflectApply(value as (...a: unknown[]) => unknown, this, args);
+              });
+              return _ReflectApply(origSet, this, [wrapped]);
+            }
+            return _ReflectApply(origSet, this, [value]);
+          });
           _ObjectDefineProperty(host, prop, {
             configurable: false,
             enumerable: desc.enumerable ?? true,
             get: origGet,
-            set(this: unknown, value: unknown) {
-              if (!active) {
-                return _ReflectApply(origSet, this, [value]);
-              }
-              if (value != null && (inEpochReset || (allowUntrustedRegistration && !allowUntrustedRegistration()))) {
-                throw new _Error(`${label} cannot assign ${prop} while a stopped evaluation is settling.`);
-              }
-              if (typeof value === "function") {
-                const ownerEpoch = epoch;
-                const wrapped = function (this: unknown, ...args: unknown[]) {
-                  if (ownerEpoch !== epoch) return;
-                  return _ReflectApply(value as (...a: unknown[]) => unknown, this, args);
-                };
-                return _ReflectApply(origSet, this, [wrapped]);
-              }
-              return _ReflectApply(origSet, this, [value]);
-            },
+            set: wrappedSet,
           });
         } catch {
           /* ignore non-redefinable host property */
@@ -3593,31 +3672,78 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
             },
           });
         }
+        const sealSlotFn = (fn: (...a: unknown[]) => unknown) => {
+          try {
+            const fKeys = _ReflectOwnKeys(fn);
+            for (let fi = 0; fi < fKeys.length; fi++) {
+              const fd = _ObjectGetOwnPropertyDescriptor(fn, fKeys[fi]);
+              if (fd && "value" in fd && (fd.configurable !== false || fd.writable !== false)) {
+                try {
+                  _ObjectDefineProperty(fn, fKeys[fi], {
+                    value: fd.value,
+                    writable: false,
+                    configurable: false,
+                    enumerable: fd.enumerable ?? false,
+                  });
+                } catch {
+                  /* ignore */
+                }
+              }
+            }
+            const pDesc = _ObjectGetOwnPropertyDescriptor(fn, "prototype");
+            if (pDesc && "value" in pDesc && pDesc.value && typeof pDesc.value === "object") {
+              const fnP = pDesc.value as object;
+              const pKeys = _ReflectOwnKeys(fnP);
+              for (let pi = 0; pi < pKeys.length; pi++) {
+                const pd = _ObjectGetOwnPropertyDescriptor(fnP, pKeys[pi]);
+                if (pd && "value" in pd && (pd.configurable !== false || pd.writable !== false)) {
+                  try {
+                    _ObjectDefineProperty(fnP, pKeys[pi], {
+                      value: pd.value,
+                      writable: false,
+                      configurable: false,
+                      enumerable: pd.enumerable ?? false,
+                    });
+                  } catch {
+                    /* ignore */
+                  }
+                }
+              }
+              if (_ObjectIsExtensible(fnP)) _ObjectPreventExtensions(fnP);
+            }
+            if (_ObjectIsExtensible(fn)) _ObjectPreventExtensions(fn);
+          } catch {
+            /* ignore */
+          }
+          return fn;
+        };
         try {
+          const slotGet = sealSlotFn(function () {
+            return slot;
+          });
+          const slotSet = sealSlotFn(function (value: unknown) {
+            if (!active) {
+              slot = value;
+              return;
+            }
+            if (value != null && (inEpochReset || (allowUntrustedRegistration && !allowUntrustedRegistration()))) {
+              throw new _Error(`${label} cannot assign ${prop} while a stopped evaluation is settling.`);
+            }
+            if (typeof value === "function") {
+              const ownerEpoch = epoch;
+              slot = sealSlotFn(function (this: unknown, ...args: unknown[]) {
+                if (ownerEpoch !== epoch) return;
+                return _ReflectApply(value as (...a: unknown[]) => unknown, this, args);
+              });
+            } else {
+              slot = value;
+            }
+          });
           _ObjectDefineProperty(host, prop, {
             configurable: false,
             enumerable: desc.enumerable ?? true,
-            get() {
-              return slot;
-            },
-            set(value: unknown) {
-              if (!active) {
-                slot = value;
-                return;
-              }
-              if (value != null && (inEpochReset || (allowUntrustedRegistration && !allowUntrustedRegistration()))) {
-                throw new _Error(`${label} cannot assign ${prop} while a stopped evaluation is settling.`);
-              }
-              if (typeof value === "function") {
-                const ownerEpoch = epoch;
-                slot = function (this: unknown, ...args: unknown[]) {
-                  if (ownerEpoch !== epoch) return;
-                  return _ReflectApply(value as (...a: unknown[]) => unknown, this, args);
-                };
-              } else {
-                slot = value;
-              }
-            },
+            get: slotGet,
+            set: slotSet,
           });
         } catch {
           /* ignore */
@@ -3928,6 +4054,10 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       liveBodyElObj,
       capturedScreenOrientation,
       capturedNavConnection,
+      capturedPerformance,
+      capturedVisualViewport,
+      capturedDocumentFonts,
+      capturedWindowControlsOverlay,
     ]) {
       if (!host || (_ReflectApply(_WeakSetHas, seenHosts, [host]) as boolean)) continue;
       _ReflectApply(_WeakSetAdd, seenHosts, [host]);

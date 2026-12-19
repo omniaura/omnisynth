@@ -99,6 +99,8 @@ import {
 } from "../../shared/audio-budget.ts";
 import {
   BLOCKED_NAVIGATOR_GETTERS,
+  BLOCKED_SANDBOX_INSERTION_TAGS,
+  BLOCKED_SANDBOX_TAGS,
   DEFAULT_BLOCKED_GLOBALS,
   installUntrustedFrameSandbox,
   isBlockedSandboxSvgTag,
@@ -1615,10 +1617,10 @@ test("Pass 13: desktop connection-pinned HTTPS, devtools isolation, inline attac
 
 test("Pass 14: shared sandbox tag checks, cumulative graphics/WebGL budgets, ADTS AAC pre-decode estimation, and main-renderer analyzeAudio bounds", async () => {
   // 1. isBlockedSandboxTag handles case-insensitivity and XML namespace prefixes while allowing safe tags.
-  for (const blocked of ["iframe", "IFRAME", "xhtml:iframe", "frame", "OBJECT", "svg:embed", "portal", "fencedframe"]) {
+  for (const blocked of ["iframe", "IFRAME", "xhtml:iframe", "frame", "OBJECT", "svg:embed", "portal", "fencedframe", "audio", "VIDEO", "xhtml:video"]) {
     assert.equal(isBlockedSandboxTag(blocked), true, `expected ${blocked} to be blocked`);
   }
-  for (const allowed of ["canvas", "div", "span", "svg:path", "video"]) {
+  for (const allowed of ["canvas", "div", "span", "svg:path"]) {
     assert.equal(isBlockedSandboxTag(allowed), false, `expected ${allowed} to be allowed`);
   }
 
@@ -20804,4 +20806,180 @@ test("Pass 68: RF64 0xffffffff chunk step, AC-3 bsid 9/10 sample rate, CSS NUL p
   assert.match(rendererBridgeSrc, /const activeStrudelEvals = new Set<Promise<unknown>>\(\);/);
   assert.match(rendererBridgeSrc, /await engine\.init\(\);\s*\/\/ Re-check after awaiting `engine\.init\(\)`[\s\S]*?externalGeneratePending > 0 \|\| store\.running\(\) !== "idle"/);
   assert.match(rendererBridgeSrc, /while \(activeStrudelEvals\.size > 0\)/);
+});
+
+test("Pass 69: <audio>/<video> sandbox lockdown, GIF 0x00 padding/truncated-block fail-closed, AudioWorkletNode channelCount/Mode accounting, float16 8 BPP accounting, and CLI PRNG claim + probe materialization", async () => {
+  // 1. <audio> and <video> are blocked in both shared/frame-sandbox.ts and cli/browser.ts.
+  assert.equal(BLOCKED_SANDBOX_TAGS.has("audio"), true, "BLOCKED_SANDBOX_TAGS must include audio");
+  assert.equal(BLOCKED_SANDBOX_TAGS.has("video"), true, "BLOCKED_SANDBOX_TAGS must include video");
+  assert.equal(BLOCKED_SANDBOX_INSERTION_TAGS.has("audio"), true, "BLOCKED_SANDBOX_INSERTION_TAGS must include audio");
+  assert.equal(BLOCKED_SANDBOX_INSERTION_TAGS.has("video"), true, "BLOCKED_SANDBOX_INSERTION_TAGS must include video");
+  const cliInit = initScript(1337);
+  assert.match(cliInit, /BLOCKED_TAGS = new Set\(\[[^\]]*"audio"[^\]]*"video"/);
+  assert.match(cliInit, /BLOCKED_INSERT_TAGS = new Set\(\[[^\]]*"audio"[^\]]*"video"/);
+  assert.match(cliInit, /BLOCKED_SEL = "[^"]*audio,video[^"]*AUDIO,VIDEO/);
+
+  // 2. GIF inter-block 0x00 padding bytes must not short-circuit block walking; unexpected/truncated blocks must fail closed.
+  const gifWithPad = new Uint8Array([
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0, 0, 0,
+    0x00, 0x00, // inter-block NUL padding skipped by Skia/Wuffs
+    0x2c, 0, 0, 0, 0, 0x00, 0x40, 0x00, 0x40, 0x00,
+    0x02, 0x02, 0x4c, 0x01, 0x00, 0x3b,
+  ]);
+  const padInsp = inspectEncodedImageDimensions(gifWithPad);
+  assert.deepEqual(padInsp, { ok: true, width: 16384, height: 16384, format: "gif", aspectUncertain: true });
+
+  // Unexpected GIF block introducer must fail closed rather than breaking out with 1x1 dimensions.
+  const gifBadIntro = new Uint8Array([
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0, 0, 0,
+    0xfe,
+    0x2c, 0, 0, 0, 0, 0x00, 0x40, 0x00, 0x40, 0x00,
+    0x02, 0x00, 0x3b,
+  ]);
+  assert.equal(inspectEncodedImageDimensions(gifBadIntro).ok, false, "unexpected GIF block introducer must fail closed");
+
+  // Truncated GIF image descriptor and truncated sub-block must fail closed.
+  const gifTruncDesc = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0, 0, 0, 0x2c, 0, 0, 0]);
+  assert.equal(inspectEncodedImageDimensions(gifTruncDesc).ok, false, "truncated GIF descriptor must fail closed");
+  const gifTruncSub = new Uint8Array([
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0, 0, 0,
+    0x2c, 0, 0, 0, 0, 4, 0, 4, 0, 0, 0x02, 0x10, 0x01, 0x02,
+  ]);
+  assert.equal(inspectEncodedImageDimensions(gifTruncSub).ok, false, "truncated GIF sub-block must fail closed");
+
+  // 3. Isolated subprocess runtime tests for:
+  //    a) AudioWorkletNode default channelCountMode="clamped-max", explicit "max" 32-ch billing, and post-construction setters
+  //    b) float16 (8 BPP) accounting across transferToImageBitmap, createPattern, createImageBitmap, and transferFromImageBitmap
+  //    c) <audio>/<video> setAttribute("src", ...) defense-in-depth rejection
+  const audioBudgetUrl = pathToFileURL(join(process.cwd(), "shared", "audio-budget.ts")).href;
+  const gfxBudgetUrl = pathToFileURL(join(process.cwd(), "shared", "graphics-budget.ts")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import { installAudioAllocationGuards, AUDIO_WORKLET_NODE_SAMPLES_PER_CHANNEL } from ${JSON.stringify(audioBudgetUrl)};
+    import { installGraphicsAllocationGuards } from ${JSON.stringify(gfxBudgetUrl)};
+
+    // A. AudioWorkletNode channelCount / channelCountMode budget accounting.
+    class FakeAudioNode {
+      _cc = 2;
+      _ccm = "max";
+      get channelCount() { return this._cc; }
+      set channelCount(v) { this._cc = v; }
+      get channelCountMode() { return this._ccm; }
+      set channelCountMode(v) { this._ccm = v; }
+    }
+    class FakeAudioWorkletNode extends FakeAudioNode {
+      constructor(_ctx, _name, opts) {
+        super();
+        if (opts && opts.channelCount !== undefined) this._cc = opts.channelCount;
+        if (opts && opts.channelCountMode !== undefined) this._ccm = opts.channelCountMode;
+      }
+    }
+    globalThis.AudioNode = FakeAudioNode;
+    globalThis.AudioWorkletNode = FakeAudioWorkletNode;
+    const audioBudget = installAudioAllocationGuards({ maxSamples: 10_000_000 });
+    const wn1 = new globalThis.AudioWorkletNode({}, "proc", { numberOfInputs: 32, numberOfOutputs: 32, channelCount: 1 });
+    assert.equal(wn1.channelCountMode, "clamped-max", "omitted channelCountMode must clamp to clamped-max");
+    assert.equal(audioBudget.liveSamples(), (32 + 32) * AUDIO_WORKLET_NODE_SAMPLES_PER_CHANNEL);
+    wn1.channelCount = 16;
+    assert.equal(audioBudget.liveSamples(), (32 * 16 + 32 * 16) * AUDIO_WORKLET_NODE_SAMPLES_PER_CHANNEL);
+    wn1.channelCountMode = "max";
+    assert.equal(audioBudget.liveSamples(), (32 * 32 + 32 * 32) * AUDIO_WORKLET_NODE_SAMPLES_PER_CHANNEL);
+    // Exceeding cumulative budget via channelCountMode="max" or channelCount=32 must throw and keep previous state.
+    const wn2 = new globalThis.AudioWorkletNode({}, "proc", { numberOfInputs: 32, numberOfOutputs: 32, channelCount: 1 });
+    assert.throws(() => { wn2.channelCountMode = "max"; }, /budget/i);
+    assert.equal(wn2.channelCountMode, "clamped-max");
+
+    // B. float16 (8 BPP) accounting across transferToImageBitmap, createPattern, createImageBitmap, and transferFromImageBitmap.
+    class FakeImageBitmap {
+      constructor(w, h) { this._w = w; this._h = h; }
+      get width() { return this._w; }
+      get height() { return this._h; }
+      close() {}
+    }
+    class FakeImageData {
+      constructor(w, h, opts) {
+        this._w = w; this._h = h;
+        this._pf = opts?.pixelFormat ?? "rgba-unorm8";
+      }
+      get width() { return this._w; }
+      get height() { return this._h; }
+      get pixelFormat() { return this._pf; }
+    }
+    class Fake2dCtx {
+      createPattern(_src, _rep) { return {}; }
+    }
+    class FakeBitmapCtx {
+      transferFromImageBitmap(_bm) {}
+    }
+    class FakeOffscreenCanvas {
+      constructor(w, h) { this._w = w; this._h = h; }
+      get width() { return this._w; }
+      get height() { return this._h; }
+      set width(v) { this._w = v; }
+      set height(v) { this._h = v; }
+      getContext(id, _opts) { return id === "bitmaprenderer" ? new FakeBitmapCtx() : new Fake2dCtx(); }
+      transferToImageBitmap() { return new FakeImageBitmap(this._w, this._h); }
+    }
+    class FakeElement {
+      constructor(localName) { this._localName = localName; }
+      get localName() { return this._localName; }
+      setAttribute() {}
+    }
+    class FakeHTMLCanvasElement extends FakeElement {
+      constructor() { super("canvas"); this._w = 1; this._h = 1; }
+      get width() { return this._w; }
+      get height() { return this._h; }
+      set width(v) { this._w = v; }
+      set height(v) { this._h = v; }
+    }
+    globalThis.Element = FakeElement;
+    globalThis.HTMLCanvasElement = FakeHTMLCanvasElement;
+    globalThis.ImageBitmap = FakeImageBitmap;
+    globalThis.ImageData = FakeImageData;
+    globalThis.OffscreenCanvasRenderingContext2D = Fake2dCtx;
+    globalThis.ImageBitmapRenderingContext = FakeBitmapCtx;
+    globalThis.OffscreenCanvas = FakeOffscreenCanvas;
+    globalThis.createImageBitmap = async (src) => new FakeImageBitmap(src.width, src.height);
+
+    const gg = installGraphicsAllocationGuards({ maxDim: 4096, maxGraphicsBytes: 600 * 1024 * 1024 });
+    const oc = new globalThis.OffscreenCanvas(4096, 4096);
+    const ctx2d = oc.getContext("2d", { pixelFormat: "float16" });
+    const f16Size = 4096 * 4096 * 8;
+    assert.equal(gg.graphics.liveBytes(), f16Size, "float16 OffscreenCanvas must bill 8 BPP");
+    const bm1 = oc.transferToImageBitmap();
+    assert.equal(gg.graphics.liveBytes(), f16Size * 2, "transferToImageBitmap from float16 canvas must bill 8 BPP");
+    const pat = ctx2d.createPattern(oc, "repeat");
+    assert.ok(pat);
+    assert.equal(gg.graphics.liveBytes(), f16Size * 3, "createPattern from float16 canvas must bill 8 BPP");
+    const bm2 = await globalThis.createImageBitmap(bm1);
+    assert.equal(gg.graphics.liveBytes(), f16Size * 4, "createImageBitmap from float16 ImageBitmap must bill 8 BPP");
+    const bctx = new FakeBitmapCtx();
+    bctx.transferFromImageBitmap(bm2);
+    assert.equal(gg.graphics.liveBytes(), f16Size * 4, "transferFromImageBitmap of float16 ImageBitmap must retain 8 BPP billing");
+    const f16Data = new globalThis.ImageData(1024, 1024, { pixelFormat: "rgba-float16" });
+    const beforeIdBm = gg.graphics.liveBytes();
+    const bm3 = await globalThis.createImageBitmap(f16Data);
+    assert.equal(gg.graphics.liveBytes() - beforeIdBm, 1024 * 1024 * 8, "createImageBitmap from rgba-float16 ImageData must bill 8 BPP");
+    bm1.close();
+    bm3.close();
+
+    // C. <audio>/<video> setAttribute("src", ...) defense-in-depth rejection.
+    const fakeVideo = new FakeElement("video");
+    const fakeAudio = new FakeElement("audio");
+    assert.throws(() => fakeVideo.setAttribute("src", "blob:null/123"), /audio.*video/i);
+    assert.throws(() => fakeAudio.setAttribute("src", "data:audio/wav;base64,AAAA"), /audio.*video/i);
+    assert.throws(() => fakeVideo.setAttribute("poster", "blob:null/123"), /audio.*video/i);
+
+    console.log("PASS69_UNIT_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
+  assert.equal(run.status, 0, `Pass 69 unit subprocess failed:\n${run.stderr}`);
+  assert.equal(run.stdout.trim(), "PASS69_UNIT_OK");
+
+  // 4. CLI render-page claims __omnisynthClaimReseed once (never exposing globalThis.__omnisynthReseed)
+  //    and routes onsetHapsBounded probe slices through materializeGuardedStrudelHaps.
+  const renderPageSrc = readFileSync(join(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /window\.__omnisynthClaimReseed/);
+  assert.doesNotMatch(renderPageSrc, /window\.__omnisynthReseed/);
+  assert.match(renderPageSrc, /const probeMat = materializeGuardedStrudelHaps\(probe,/);
 });

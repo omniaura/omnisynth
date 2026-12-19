@@ -3153,13 +3153,12 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       });
 
       const input = document.createElement("input");
-      const video = document.createElement("video");
       const link = document.createElement("link");
       const source = document.createElement("source");
       const domSinksBlocked =
         mustThrow(() => { input.src = hugeUrl; }) &&
-        mustThrow(() => { video.poster = hugeUrl; }) &&
-        mustThrow(() => { video.setAttribute("poster", hugeUrl); }) &&
+        mustThrow(() => { document.createElement("video"); }) &&
+        mustThrow(() => { document.createElement("audio"); }) &&
         mustThrow(() => { link.href = hugeUrl; }) &&
         mustThrow(() => { link.imageSrcset = `${hugeUrl} 1x`; }) &&
         mustThrow(() => { link.setAttribute("imagesrcset", `${hugeUrl} 1x`); }) &&
@@ -3212,7 +3211,12 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         typeof (globalThis as { Animation?: unknown }).Animation === "undefined" &&
         typeof (globalThis as { CSSAnimation?: unknown }).CSSAnimation === "undefined" &&
         typeof (globalThis as { CSSTransition?: unknown }).CSSTransition === "undefined";
-      const mediaRemoteDisabled = (document.createElement("video") as unknown as { remote?: unknown }).remote === undefined;
+      const mediaRemoteDesc =
+        typeof HTMLMediaElement !== "undefined" ? Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "remote") : undefined;
+      const mediaRemoteDisabled =
+        mustThrow(() => { document.createElement("video"); }) &&
+        mustThrow(() => { document.createElement("audio"); }) &&
+        Boolean(mediaRemoteDesc && mediaRemoteDesc.configurable === false && mediaRemoteDesc.get?.() === undefined);
       const kfCtorBlocked = mustThrow(() => {
         new KeyframeEffect(animEl, [{ backgroundImage: `url("${hugeUrl}")` }], { duration: 10 });
       });

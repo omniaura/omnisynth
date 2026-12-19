@@ -4535,6 +4535,26 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
 
   type DelayMeta = { maxDelayTime: number; sampleRate: number; channelCount: number; channelCountMode: string };
   const delayMeta = new _WeakMap<object, DelayMeta>();
+  type WorkletMeta = {
+    numIn: number;
+    numOut: number;
+    outChTotal: number | null;
+    channelCount: number;
+    channelCountMode: string;
+  };
+  const workletMeta = new _WeakMap<object, WorkletMeta>();
+  const computeAudioWorkletSamples = (
+    numIn: number,
+    numOut: number,
+    outChTotal: number | null,
+    channelCount: number,
+    channelCountMode: string,
+  ): number => {
+    const clampedCh = _isFinite(channelCount) && channelCount > 0 ? _MathMin(32, _MathFloor(channelCount)) : 2;
+    const busCh = channelCountMode === "max" ? 32 : clampedCh;
+    const totalChannels = _MathMax(1, numIn * busCh + (outChTotal !== null ? outChTotal : numOut * busCh));
+    return computeAudioSampleCount(totalChannels, AUDIO_WORKLET_NODE_SAMPLES_PER_CHANNEL);
+  };
   let origAudioNodeChannelCountSet: ((value: unknown) => void) | undefined;
   let origAudioNodeChannelCountModeSet: ((value: unknown) => void) | undefined;
 
@@ -4552,18 +4572,22 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         },
         set(this: AudioNode, value: unknown) {
           const meta = _ReflectApply(_WeakMapGet, delayMeta, [this]) as DelayMeta | undefined;
-          if (!meta) {
+          const wMeta = !meta ? (_ReflectApply(_WeakMapGet, workletMeta, [this]) as WorkletMeta | undefined) : undefined;
+          if (!meta && !wMeta) {
             _ReflectApply(origSet, this, [value]);
             return;
           }
           const rawCc = _Number(value);
           // Per WebIDL, AudioNode.channelCount is `unsigned long` (ToUint32).
           const cc = _isFinite(rawCc) ? rawCc >>> 0 : rawCc;
-          const nextSamples = computeDelaySamples(meta.maxDelayTime, meta.sampleRate, cc, meta.channelCountMode);
-          const update = budget.prepareObjectUpdate(this, nextSamples, "DelayNode");
+          const nextSamples = meta
+            ? computeDelaySamples(meta.maxDelayTime, meta.sampleRate, cc, meta.channelCountMode)
+            : computeAudioWorkletSamples(wMeta!.numIn, wMeta!.numOut, wMeta!.outChTotal, cc, wMeta!.channelCountMode);
+          const update = budget.prepareObjectUpdate(this, nextSamples, meta ? "DelayNode" : "AudioWorkletNode");
           try {
             _ReflectApply(origSet, this, [cc]);
-            meta.channelCount = cc;
+            if (meta) meta.channelCount = cc;
+            else wMeta!.channelCount = cc;
             update.commit();
           } catch (err) {
             update.rollback();
@@ -4585,7 +4609,8 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         },
         set(this: AudioNode, value: unknown) {
           const meta = _ReflectApply(_WeakMapGet, delayMeta, [this]) as DelayMeta | undefined;
-          if (!meta) {
+          const wMeta = !meta ? (_ReflectApply(_WeakMapGet, workletMeta, [this]) as WorkletMeta | undefined) : undefined;
+          if (!meta && !wMeta) {
             _ReflectApply(origModeSet, this, [value]);
             return;
           }
@@ -4596,13 +4621,16 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             _ReflectApply(origModeSet, this, [mode]);
             return;
           }
-          const nextSamples = computeDelaySamples(meta.maxDelayTime, meta.sampleRate, meta.channelCount, mode);
-          const update = budget.prepareObjectUpdate(this, nextSamples, "DelayNode");
+          const nextSamples = meta
+            ? computeDelaySamples(meta.maxDelayTime, meta.sampleRate, meta.channelCount, mode)
+            : computeAudioWorkletSamples(wMeta!.numIn, wMeta!.numOut, wMeta!.outChTotal, wMeta!.channelCount, mode);
+          const update = budget.prepareObjectUpdate(this, nextSamples, meta ? "DelayNode" : "AudioWorkletNode");
           try {
             _ReflectApply(origModeSet, this, [mode]);
             const actualMode = _String(_ReflectApply(origModeGet, this, []));
             if (actualMode === mode) {
-              meta.channelCountMode = actualMode;
+              if (meta) meta.channelCountMode = actualMode;
+              else wMeta!.channelCountMode = actualMode;
               update.commit();
             } else {
               update.rollback();
@@ -6074,9 +6102,16 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         let numOut = 1;
         let outChTotal: number | null = null;
         let chCount: number | undefined;
+        let mode = "clamped-max";
         let fwd: unknown[];
         const rawOpts = argArray[2];
-        if (argArray.length >= 3 && isWebIdlObject(rawOpts)) {
+        if (argArray.length < 3 || rawOpts === undefined || rawOpts === null) {
+          const clean = _ObjectCreate(null) as Record<string, unknown>;
+          clean.channelCount = 2;
+          clean.channelCountMode = "clamped-max";
+          chCount = 2;
+          fwd = [ctx, name, clean];
+        } else if (isWebIdlObject(rawOpts)) {
           const rec = rawOpts as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
           if (rec.numberOfInputs !== undefined) {
@@ -6123,17 +6158,29 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             );
           }
           chCount = sanitizeAudioNodeOptions(rec, clean);
+          if (clean.channelCountMode !== undefined) {
+            mode = clean.channelCountMode as string;
+          } else {
+            clean.channelCountMode = "clamped-max";
+          }
+          if (clean.channelCount === undefined && mode === "clamped-max") {
+            clean.channelCount = 2;
+            chCount = 2;
+          }
           fwd = [ctx, name, clean];
         } else {
-          fwd = argArray.length >= 3 ? [ctx, name, rawOpts] : [ctx, name];
+          fwd = [ctx, name, rawOpts];
         }
-        const busCh = chCount !== undefined && _isFinite(chCount) && chCount > 0 ? _MathMin(32, _MathFloor(chCount)) : 2;
-        const totalChannels = _MathMax(1, numIn * busCh + (outChTotal !== null ? outChTotal : numOut * busCh));
-        const samples = computeAudioSampleCount(totalChannels, AUDIO_WORKLET_NODE_SAMPLES_PER_CHANNEL);
+        const effectiveCh = chCount !== undefined && _isFinite(chCount) && chCount > 0 ? _MathMin(32, _MathFloor(chCount)) : 2;
+        const samples = computeAudioWorkletSamples(numIn, numOut, outChTotal, effectiveCh, mode);
         const rollback = budget.reserve(samples, "AudioWorkletNode");
         try {
           const node = _ReflectConstruct(target, fwd, nt) as AudioWorkletNode;
           budget.commitObject(node, samples, rollback);
+          _ReflectApply(_WeakMapSet, workletMeta, [
+            node,
+            { numIn, numOut, outChTotal, channelCount: effectiveCh, channelCountMode: mode },
+          ]);
           if (onWorkletNodeCreated) {
             try {
               onWorkletNodeCreated(name, node);

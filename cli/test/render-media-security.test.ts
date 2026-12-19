@@ -672,16 +672,24 @@ test("Tone song helpers, loadInput, checkStrudel isolation, and stale stem clean
   await checkStrudel('s("sbd")', { host: sharedHost });
   assert.equal(freshCalls, 2, "checkStrudel must call host.fresh() before evaluating untrusted Strudel code");
 
-  // initScript locks globalThis.__omnisynthReseed non-writable and non-configurable.
+  // initScript exposes a one-time claimable frozen PRNG reseed handoff (`__omnisynthClaimReseed`),
+  // deletes it on first claim, returns null thereafter, and never leaves a persistent global handle.
   const ctx: { globalThis: Record<string, unknown>; Math: { imul: typeof Math.imul; random?: () => number } } = {
     globalThis: {},
     Math: { imul: Math.imul },
   };
   new Function("globalThis", "Math", initScript(42))(ctx.globalThis, ctx.Math);
-  const reseedDesc = Object.getOwnPropertyDescriptor(ctx.globalThis, "__omnisynthReseed");
-  assert.equal(reseedDesc?.writable, false);
-  assert.equal(reseedDesc?.configurable, false);
-  assert.equal(typeof reseedDesc?.value, "function");
+  assert.equal("__omnisynthReseed" in ctx.globalThis, false);
+  const claimDesc = Object.getOwnPropertyDescriptor(ctx.globalThis, "__omnisynthClaimReseed");
+  assert.equal(claimDesc?.writable, false);
+  assert.equal(claimDesc?.configurable, true);
+  assert.equal(typeof claimDesc?.value, "function");
+  assert.equal(Object.isExtensible(claimDesc?.value), false);
+  const claimedReseed = (claimDesc!.value as () => unknown)();
+  assert.equal(typeof claimedReseed, "function");
+  assert.equal(Object.isExtensible(claimedReseed), false);
+  assert.equal("__omnisynthClaimReseed" in ctx.globalThis, false);
+  assert.equal((claimDesc!.value as () => unknown)(), null);
 
   // Render page locks window.omnisynthRender, seals it behind a per-page host capability token and non-re-entrant lock,
   // caps stored results & aggregate frames, uses Map/hasOwn for sound & pattern tables, and enforces check/chunk bounds.
@@ -2563,11 +2571,13 @@ test("Pass 44: Hydra blocks s0.init NDArray/mipmap/cyclic-array OOM, GLSL builti
     assert.throws(() => synth.setFunction({ name: "heavyFn", type: "src", glsl: "return vec4(" + heavyNoise + ", 0.0, 0.0, 1.0);" }), /operation cost exceeds limit/);
     synth.setFunction({ name: "mildFn", type: "src", glsl: "return vec4(_noise(vec3(st, 0.0)), 0.0, 0.0, 1.0);" });
 
-    // 4. synth.mouse facade prevents mouse.enabled = false from detaching listeners and freezes mods.
+    // 4. synth.mouse facade detaches untrusted hydra-synth mouse listeners at init, prevents
+    //    mouse.enabled = false from detaching the host replacement, and freezes mods.
+    assert.equal(listenersDetached, true, "hardenHydraRuntime must detach untrusted hydra-synth mouse listeners");
     synth.mouse.enabled = false;
-    assert.equal(listenersDetached, false, "mouse.enabled = false must not detach host listeners");
-    assert.equal(synth.mouse.x, 42);
-    assert.equal(synth.mouse.y, 84);
+    assert.equal(synth.mouse.enabled, true, "mouse.enabled = false must not disable host mouse facade");
+    assert.equal(synth.mouse.x, 0);
+    assert.equal(synth.mouse.y, 0);
     assert.equal(Object.isFrozen(synth.mouse.mods), true);
     assert.equal("element" in synth.mouse, false);
     console.log("HYDRA_PASS44_OK");

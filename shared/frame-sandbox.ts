@@ -187,6 +187,8 @@ export const BLOCKED_SANDBOX_TAGS: ReadonlySet<string> = new Set([
   "script",
   "meta",
   "base",
+  "audio",
+  "video",
 ]);
 
 export const BLOCKED_SANDBOX_SVG_TAGS: ReadonlySet<string> = new Set([
@@ -225,7 +227,7 @@ export const BLOCKED_SANDBOX_INSERTION_TAGS: ReadonlySet<string> = new Set([
 ]);
 
 const BLOCKED_TAG_SELECTOR =
-  "iframe,frame,object,embed,portal,fencedframe,script,meta,base,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,SCRIPT,META,BASE,LINK";
+  "iframe,frame,object,embed,portal,fencedframe,script,meta,base,audio,video,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,SCRIPT,META,BASE,AUDIO,VIDEO,LINK";
 
 export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "RTCPeerConnection",

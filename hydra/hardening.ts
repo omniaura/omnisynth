@@ -103,6 +103,54 @@ const _imageDataWidthGet =
   typeof ImageData === "function"
     ? _ObjectGetOwnPropertyDescriptor(ImageData.prototype, "width")?.get
     : undefined;
+const _EventTargetAddListener =
+  typeof EventTarget !== "undefined" ? EventTarget.prototype.addEventListener : undefined;
+const _EventIsTrustedGet = (() => {
+  if (typeof Event === "undefined") return undefined;
+  const protoGet = _ObjectGetOwnPropertyDescriptor(Event.prototype, "isTrusted")?.get;
+  if (typeof protoGet === "function") return protoGet;
+  try {
+    const instGet = _ObjectGetOwnPropertyDescriptor(new Event("x"), "isTrusted")?.get;
+    if (typeof instGet === "function") return instGet;
+  } catch {
+    /* fail closed if Event cannot be instantiated */
+  }
+  return undefined;
+})();
+const isTrustedHydraEvent = (ev: Event): boolean => {
+  if (typeof _EventIsTrustedGet !== "function") return false;
+  try {
+    return _ReflectApply(_EventIsTrustedGet, ev, []) === true;
+  } catch {
+    return false;
+  }
+};
+const _MouseEventPageXGet =
+  typeof MouseEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MouseEvent.prototype, "pageX")?.get : undefined;
+const _MouseEventPageYGet =
+  typeof MouseEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MouseEvent.prototype, "pageY")?.get : undefined;
+const _MouseEventClientXGet =
+  typeof MouseEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MouseEvent.prototype, "clientX")?.get : undefined;
+const _MouseEventClientYGet =
+  typeof MouseEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MouseEvent.prototype, "clientY")?.get : undefined;
+const _MouseEventButtonsGet =
+  typeof MouseEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MouseEvent.prototype, "buttons")?.get : undefined;
+const _MouseEventAltKeyGet =
+  typeof MouseEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MouseEvent.prototype, "altKey")?.get : undefined;
+const _MouseEventShiftKeyGet =
+  typeof MouseEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MouseEvent.prototype, "shiftKey")?.get : undefined;
+const _MouseEventCtrlKeyGet =
+  typeof MouseEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MouseEvent.prototype, "ctrlKey")?.get : undefined;
+const _MouseEventMetaKeyGet =
+  typeof MouseEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(MouseEvent.prototype, "metaKey")?.get : undefined;
+const _KeyboardEventAltKeyGet =
+  typeof KeyboardEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(KeyboardEvent.prototype, "altKey")?.get : undefined;
+const _KeyboardEventShiftKeyGet =
+  typeof KeyboardEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(KeyboardEvent.prototype, "shiftKey")?.get : undefined;
+const _KeyboardEventCtrlKeyGet =
+  typeof KeyboardEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(KeyboardEvent.prototype, "ctrlKey")?.get : undefined;
+const _KeyboardEventMetaKeyGet =
+  typeof KeyboardEvent !== "undefined" ? _ObjectGetOwnPropertyDescriptor(KeyboardEvent.prototype, "metaKey")?.get : undefined;
 const _imageDataHeightGet =
   typeof ImageData === "function"
     ? _ObjectGetOwnPropertyDescriptor(ImageData.prototype, "height")?.get
@@ -1030,9 +1078,13 @@ export function hardenHydraRuntime(
 
   // Lock `synth.stats` behind a private slot so sketches cannot define a persistent
   // `stats.fps` getter/setter that executes on every HydraRenderer.tick() across resetSketch().
+  let resetStatsFps = () => {};
   const statsObj = synth.stats;
   if (statsObj && typeof statsObj === "object") {
     let statsFps = typeof (statsObj as { fps?: unknown }).fps === "number" ? (statsObj as { fps: number }).fps : 0;
+    resetStatsFps = () => {
+      statsFps = 0;
+    };
     const fpsDesc = _ObjectGetOwnPropertyDescriptor(statsObj, "fps");
     if (!fpsDesc || fpsDesc.configurable !== false) {
       _ObjectDefineProperty(statsObj, "fps", {
@@ -1053,10 +1105,10 @@ export function hardenHydraRuntime(
 
   // Lock `synth.mouse` (`x`, `y`, `enabled`, `element`, `mods`) so untrusted sketches cannot
   // install persistent getters/setters, disable Hydra's mouse listeners across resets, mutate
-  // `mouse.mods`, or hijack `mouse.element`.
+  // `mouse.mods`, hijack `mouse.element`, or poison cross-epoch state via untrusted synthetic events.
+  let resetMouseState = () => {};
   const mouseObj = synth.mouse;
   if (mouseObj && typeof mouseObj === "object") {
-    const mouseRec = mouseObj as Record<string, unknown>;
     // Keep the host-owned mods object mutable; the facade below returns frozen snapshots.
     const enabledDesc = _ObjectGetOwnPropertyDescriptor(mouseObj, "enabled");
     const hasNonConfigurableEnabledSetter = Boolean(
@@ -1097,38 +1149,124 @@ export function hardenHydraRuntime(
     }
     _ObjectPreventExtensions(mouseObj);
     if (hasNonConfigurableEnabledSetter) {
-      // `hydra-synth`'s `mouse.js` defines `enabled` as a non-configurable accessor whose setter
-      // detaches DOM mouse/key listeners permanently (`mouse.enabled = false`). Replace `synth.mouse`
-      // with a locked read-only facade backed by `mouseObj` so live `x`/`y`/`buttons`/`mods` stay
-      // readable while `enabled` and `element` cannot be tampered with across sketches.
-      const xDesc = _ObjectGetOwnPropertyDescriptor(mouseObj, "x");
-      const yDesc = _ObjectGetOwnPropertyDescriptor(mouseObj, "y");
-      const buttonsDesc = _ObjectGetOwnPropertyDescriptor(mouseObj, "buttons");
-      const modsDesc = _ObjectGetOwnPropertyDescriptor(mouseObj, "mods");
+      // `hydra-synth`'s `mouse.js` attaches raw `window` listeners without checking `ev.isTrusted`
+      // and defines `enabled` as a non-configurable accessor whose setter detaches them. Detach
+      // those untrusted listeners immediately and replace `synth.mouse` with a locked read-only
+      // facade backed by host-owned listeners that ignore untrusted synthetic events and reset
+      // cleanly on `resetSketch()`.
+      try {
+        _ReflectApply(enabledDesc!.set!, mouseObj, [false]);
+      } catch {
+        /* ignore if listener detachment fails */
+      }
+      let trackedX = 0;
+      let trackedY = 0;
+      let trackedButtons = 0;
+      let trackedShift = false;
+      let trackedControl = false;
+      let trackedAlt = false;
+      let trackedMeta = false;
+      resetMouseState = () => {
+        trackedX = 0;
+        trackedY = 0;
+        trackedButtons = 0;
+        trackedShift = false;
+        trackedControl = false;
+        trackedAlt = false;
+        trackedMeta = false;
+      };
+      if (typeof window !== "undefined" && _EventTargetAddListener) {
+        const readNumGetter = (fn: ((this: unknown) => unknown) | undefined, ev: Event): number | undefined => {
+          if (!fn) return undefined;
+          try {
+            const v = _Number(_ReflectApply(fn, ev, []));
+            return _isFinite(v) ? v : undefined;
+          } catch {
+            return undefined;
+          }
+        };
+        const readBoolGetter = (fn: ((this: unknown) => unknown) | undefined, ev: Event): boolean | undefined => {
+          if (!fn) return undefined;
+          try {
+            return Boolean(_ReflectApply(fn, ev, []));
+          } catch {
+            return undefined;
+          }
+        };
+        const updateMouseMods = (ev: Event): void => {
+          const alt = readBoolGetter(_MouseEventAltKeyGet, ev);
+          if (alt !== undefined) trackedAlt = alt;
+          const shift = readBoolGetter(_MouseEventShiftKeyGet, ev);
+          if (shift !== undefined) trackedShift = shift;
+          const ctrl = readBoolGetter(_MouseEventCtrlKeyGet, ev);
+          if (ctrl !== undefined) trackedControl = ctrl;
+          const meta = readBoolGetter(_MouseEventMetaKeyGet, ev);
+          if (meta !== undefined) trackedMeta = meta;
+        };
+        const updateMouseCoords = (ev: Event): void => {
+          const px = readNumGetter(_MouseEventPageXGet, ev) ?? readNumGetter(_MouseEventClientXGet, ev);
+          const py = readNumGetter(_MouseEventPageYGet, ev) ?? readNumGetter(_MouseEventClientYGet, ev);
+          if (px !== undefined) trackedX = px;
+          if (py !== undefined) trackedY = py;
+        };
+        const onPointerMoveOrButton = (ev: Event): void => {
+          if (!isTrustedHydraEvent(ev)) return;
+          updateMouseCoords(ev);
+          const btns = readNumGetter(_MouseEventButtonsGet, ev);
+          if (btns !== undefined) trackedButtons = btns | 0;
+          updateMouseMods(ev);
+        };
+        const onPointerBoundary = (ev: Event): void => {
+          if (!isTrustedHydraEvent(ev)) return;
+          if (
+            (ev.type === "mouseover" || ev.type === "mouseout") &&
+            (ev as MouseEvent).relatedTarget !== null
+          ) return;
+          updateMouseCoords(ev);
+          trackedButtons = 0;
+          updateMouseMods(ev);
+        };
+        const onKeyMods = (ev: Event): void => {
+          if (!isTrustedHydraEvent(ev)) return;
+          const alt = readBoolGetter(_KeyboardEventAltKeyGet, ev);
+          if (alt !== undefined) trackedAlt = alt;
+          const shift = readBoolGetter(_KeyboardEventShiftKeyGet, ev);
+          if (shift !== undefined) trackedShift = shift;
+          const ctrl = readBoolGetter(_KeyboardEventCtrlKeyGet, ev);
+          if (ctrl !== undefined) trackedControl = ctrl;
+          const meta = readBoolGetter(_KeyboardEventMetaKeyGet, ev);
+          if (meta !== undefined) trackedMeta = meta;
+        };
+        const onBlur = (ev: Event): void => {
+          if (!isTrustedHydraEvent(ev)) return;
+          resetMouseState();
+        };
+        for (const t of ["mousemove", "mousedown", "mouseup"] as const) {
+          _ReflectApply(_EventTargetAddListener, window, [t, onPointerMoveOrButton]);
+        }
+        for (const t of ["mouseleave", "mouseenter", "mouseout", "mouseover"] as const) {
+          _ReflectApply(_EventTargetAddListener, window, [t, onPointerBoundary]);
+        }
+        for (const t of ["keyup", "keydown", "keypress"] as const) {
+          _ReflectApply(_EventTargetAddListener, window, [t, onKeyMods]);
+        }
+        _ReflectApply(_EventTargetAddListener, window, ["blur", onBlur]);
+      }
       const safeMouse: Record<string, unknown> = {};
       _ObjectDefineProperty(safeMouse, "x", {
         configurable: false,
         enumerable: true,
-        get: () => {
-          const v = xDesc?.get ? _ReflectApply(xDesc.get, mouseObj, []) : mouseRec.x;
-          return typeof v === "number" && _isFinite(v) ? v : 0;
-        },
+        get: () => trackedX,
       });
       _ObjectDefineProperty(safeMouse, "y", {
         configurable: false,
         enumerable: true,
-        get: () => {
-          const v = yDesc?.get ? _ReflectApply(yDesc.get, mouseObj, []) : mouseRec.y;
-          return typeof v === "number" && _isFinite(v) ? v : 0;
-        },
+        get: () => trackedY,
       });
       _ObjectDefineProperty(safeMouse, "buttons", {
         configurable: false,
         enumerable: true,
-        get: () => {
-          const v = buttonsDesc?.get ? _ReflectApply(buttonsDesc.get, mouseObj, []) : mouseRec.buttons;
-          return typeof v === "number" && _isFinite(v) ? v : 0;
-        },
+        get: () => trackedButtons,
       });
       _ObjectDefineProperty(safeMouse, "enabled", {
         configurable: false,
@@ -1141,18 +1279,13 @@ export function hardenHydraRuntime(
       _ObjectDefineProperty(safeMouse, "mods", {
         configurable: false,
         enumerable: true,
-        get: () => {
-          const m = (modsDesc?.get ? _ReflectApply(modsDesc.get, mouseObj, []) : mouseRec.mods) as
-            | Record<string, unknown>
-            | null
-            | undefined;
-          return _ObjectFreeze({
-            shift: Boolean(m?.shift),
-            control: Boolean(m?.control),
-            alt: Boolean(m?.alt),
-            meta: Boolean(m?.meta),
-          });
-        },
+        get: () =>
+          _ObjectFreeze({
+            shift: trackedShift,
+            control: trackedControl,
+            alt: trackedAlt,
+            meta: trackedMeta,
+          }),
       });
       _ObjectPreventExtensions(safeMouse);
       const synthMouseDesc = _ObjectGetOwnPropertyDescriptor(synth, "mouse");
@@ -1165,6 +1298,10 @@ export function hardenHydraRuntime(
         });
       }
     } else {
+      resetMouseState = () => {
+        mouseX = 0;
+        mouseY = 0;
+      };
       lockExistingMethod(synth, "mouse");
     }
   }
@@ -3490,24 +3627,49 @@ export function hardenHydraRuntime(
   sealObjectFunctions(activeGenerators);
   sealObjectFunctions(synth.mouse);
   sealObjectFunctions(synth.stats);
-  for (let i = 0; i < 4; i++) {
-    const srcObj = synth[`s${i}`];
-    if (srcObj && typeof srcObj === "object") {
-      sealObjectFunctions(srcObj);
+  // Seal the closed-over easing function singletons returned by `Array.prototype.ease(name)`
+  // (installed by Hydra's `ArrayUtils.init()`) so sketches cannot attach cross-epoch expandos
+  // to `[].ease("linear")._ease` or its `.prototype` object.
+  const arrayEaseFn = (Array.prototype as unknown as { ease?: unknown }).ease;
+  if (typeof arrayEaseFn === "function") {
+    sealPersistentFn(arrayEaseFn);
+    for (const easeName of [
+      "linear",
+      "easeInQuad",
+      "easeOutQuad",
+      "easeInOutQuad",
+      "easeInCubic",
+      "easeOutCubic",
+      "easeInOutCubic",
+      "easeInQuart",
+      "easeOutQuart",
+      "easeInOutQuart",
+      "easeInQuint",
+      "easeOutQuint",
+      "easeInOutQuint",
+      "sin",
+    ] as const) {
       try {
-        if (_ObjectIsExtensible(srcObj)) _ObjectPreventExtensions(srcObj);
+        const probe: unknown[] & { _ease?: unknown } = [];
+        _ReflectApply(arrayEaseFn as (this: unknown, name: string) => unknown, probe, [easeName]);
+        if (typeof probe._ease === "function") {
+          sealPersistentFn(probe._ease);
+        }
       } catch {
         /* ignore */
       }
     }
+  }
+  for (let i = 0; i < 4; i++) {
+    const srcObj = synth[`s${i}`];
+    if (srcObj && typeof srcObj === "object") {
+      lockAllOwnProps(srcObj);
+      sealObjectFunctions(srcObj);
+    }
     const outObj = synth[`o${i}`];
     if (outObj && typeof outObj === "object") {
+      lockAllOwnProps(outObj);
       sealObjectFunctions(outObj);
-      try {
-        if (_ObjectIsExtensible(outObj)) _ObjectPreventExtensions(outObj);
-      } catch {
-        /* ignore */
-      }
     }
   }
 
@@ -3606,6 +3768,8 @@ export function hardenHydraRuntime(
     synthSpeed = 1;
     synthBpm = 30;
     synthFps = undefined;
+    resetStatsFps();
+    resetMouseState();
     currentFunctionsSlot = [];
     if (generatorRec && typeof generatorRec === "object") {
       try {
@@ -3623,6 +3787,8 @@ export function hardenHydraRuntime(
       if (srcObj && typeof srcObj === "object") {
         _ReflectApply(_WeakMapSet, sourceSrcMap, [srcObj, null]);
         _ReflectApply(_WeakMapSet, sourceDynamicMap, [srcObj, true]);
+        _ReflectApply(_WeakMapSet, sourceWidthMap, [srcObj, synthWidth]);
+        _ReflectApply(_WeakMapSet, sourceHeightMap, [srcObj, synthHeight]);
         // Replace `sN.canvases` with a brand-new null-prototype dictionary instead of deleting
         // keys in place so non-configurable attacker properties cannot throw or persist.
         _ReflectApply(_WeakMapSet, sourceCanvasesMap, [srcObj, _ObjectCreate(null) as Record<string, unknown>]);
@@ -3640,6 +3806,7 @@ export function hardenHydraRuntime(
     for (let i = 0; i < 4; i++) {
       const outObj = synth[`o${i}`];
       if (!outObj || typeof outObj !== "object") continue;
+      _ReflectApply(_WeakMapSet, outputPingPong, [outObj, 0]);
       _ReflectApply(_WeakMapSet, outputDrawFns, [outObj, () => {}]);
       if (origSolid) {
         inHostResetSketch = true;

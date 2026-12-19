@@ -4331,8 +4331,9 @@ export function inspectEncodedImageDimensions(
         blocks++;
         const intro = bytes[pos++];
         if (intro === 0x3b) break; // trailer
+        if (intro === 0x00) continue; // Skia/Wuffs skips inter-block NUL padding bytes
         if (intro === 0x2c) {
-          if (pos + 9 > bytes.length) break;
+          if (pos + 9 > bytes.length) return { ok: false, reason: "truncated GIF image descriptor" };
           const left = imgU16le(bytes, pos);
           const top = imgU16le(bytes, pos + 2);
           const fw = imgU16le(bytes, pos + 4);
@@ -4342,23 +4343,25 @@ export function inspectEncodedImageDimensions(
           maxH = _MathMax(maxH, top + fh);
           pos += 9;
           if ((lctPacked & 0x80) !== 0) pos += 3 * (1 << ((lctPacked & 0x07) + 1));
-          if (pos >= bytes.length) break;
+          if (pos >= bytes.length) return { ok: false, reason: "truncated GIF image data" };
           pos++; // LZW min code size
           while (pos < bytes.length) {
             const subLen = bytes[pos++];
             if (subLen === 0) break;
+            if (pos + subLen > bytes.length) return { ok: false, reason: "truncated GIF image sub-block" };
             pos += subLen;
           }
         } else if (intro === 0x21) {
-          if (pos >= bytes.length) break;
+          if (pos >= bytes.length) return { ok: false, reason: "truncated GIF extension block" };
           pos++; // extension label
           while (pos < bytes.length) {
             const subLen = bytes[pos++];
             if (subLen === 0) break;
+            if (pos + subLen > bytes.length) return { ok: false, reason: "truncated GIF extension sub-block" };
             pos += subLen;
           }
         } else {
-          break;
+          return { ok: false, reason: "unexpected GIF block introducer" };
         }
       }
       if (blocks >= 4096 && pos < bytes.length) {
@@ -7521,6 +7524,23 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       },
     });
   };
+  const imageBitmapBpp = new _WeakMap<object, number>();
+  const readSourceColorBpp = (source: unknown): number => {
+    if (!source || typeof source !== "object") return 4;
+    const canvasInfo = _ReflectApply(_WeakMapGet, canvasContextInfo, [source]) as CanvasBackingInfo | undefined;
+    if (canvasInfo) return canvasInfo.colorBpp;
+    const bmBpp = _ReflectApply(_WeakMapGet, imageBitmapBpp, [source]) as number | undefined;
+    if (bmBpp !== undefined) return bmBpp;
+    if (origImageDataPixelFormatGet) {
+      try {
+        if (_ReflectApply(origImageDataPixelFormatGet, source, []) === "rgba-float16") return 8;
+      } catch {
+        /* not an ImageData instance */
+      }
+    }
+    return 4;
+  };
+
   const capContextCreatePattern = (proto: object | undefined) => {
     if (!proto) return;
     const desc = _ObjectGetOwnPropertyDescriptor(proto, "createPattern");
@@ -7541,7 +7561,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           pushArr(coercedArgs, rep);
         }
         const srcDims = coercedArgs.length >= 1 ? assertSourceAreaWithinLimit(coercedArgs[0], "createPattern") : null;
-        const bytes = srcDims ? srcDims[0] * srcDims[1] * 4 : 0;
+        const bpp = coercedArgs.length >= 1 ? readSourceColorBpp(coercedArgs[0]) : 4;
+        const bytes = srcDims ? srcDims[0] * srcDims[1] * bpp : 0;
         const rollback = graphicsBudget.reserve(bytes, "createPattern");
         try {
           const pattern = _ReflectApply(orig, this, coercedArgs);
@@ -7585,7 +7606,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           if (!dims) {
             return _ReflectApply(origTransferFrom, this, [bitmap]);
           }
-          const bytes = dims[0] * dims[1] * 4;
+          const bpp = readSourceColorBpp(bitmap);
+          const bytes = dims[0] * dims[1] * bpp;
           const prevCtxBytes = graphicsBudget.objectBytes(this);
           const srcTrackedBytes = graphicsBudget.objectBytes(bitmap as object);
           const extra = _MathMax(0, bytes - prevCtxBytes - srcTrackedBytes);
@@ -7617,11 +7639,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         value(this: OffscreenCanvas) {
           const w = _Number(_ReflectApply(origOffscreenWidthGet, this, []));
           const h = _Number(_ReflectApply(origOffscreenHeightGet, this, []));
-          const bytes = _isFinite(w) && _isFinite(h) && w > 0 && h > 0 ? w * h * 4 : 0;
+          const bpp = readSourceColorBpp(this);
+          const bytes = _isFinite(w) && _isFinite(h) && w > 0 && h > 0 ? w * h * bpp : 0;
           const rollback = graphicsBudget.reserve(bytes, "transferToImageBitmap");
           let bm: ImageBitmap | undefined;
           try {
             bm = _ReflectApply(origTransfer, this, []) as ImageBitmap;
+            if (bm && typeof bm === "object") _ReflectApply(_WeakMapSet, imageBitmapBpp, [bm, bpp]);
             graphicsBudget.commit(bm, bytes, rollback);
             return bm;
           } catch (err) {
@@ -7781,6 +7805,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       srcDims: [number, number] | null,
       bitmapOptions?: ImageBitmapOptions,
       allowSwapOrientation = false,
+      bpp = 4,
     ): number => {
       const rw = bitmapOptions?.resizeWidth;
       const rh = bitmapOptions?.resizeHeight;
@@ -7799,10 +7824,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           : 0;
         w = _MathMax(wNormal, wSwapped);
       }
-      return w > 0 && h > 0 ? _MathMin(w, maxDim) * _MathMin(h, maxDim) * 4 : 0;
+      return w > 0 && h > 0 ? _MathMin(w, maxDim) * _MathMin(h, maxDim) * bpp : 0;
     };
 
-    const runBudgetedBitmap = (callArgs: unknown[], estBytes: number, ownerEpoch: number): Promise<ImageBitmap> => {
+    const runBudgetedBitmap = (callArgs: unknown[], estBytes: number, ownerEpoch: number, bpp = 4): Promise<ImageBitmap> => {
       if (asyncEpoch && !isAsyncEpochCurrent(ownerEpoch)) {
         return new _Promise<ImageBitmap>(() => {});
       }
@@ -7829,9 +7854,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               `createImageBitmap output dimensions (${actualDims[0]}x${actualDims[1]}) exceed maximum ${maxDim}.`,
             );
           }
-          const actualBytes = actualDims ? actualDims[0] * actualDims[1] * 4 : estBytes;
+          const actualBytes = actualDims ? actualDims[0] * actualDims[1] * bpp : estBytes;
           try {
             const actualRollback = graphicsBudget.reserve(actualBytes, "createImageBitmap");
+            if (bm && typeof bm === "object") _ReflectApply(_WeakMapSet, imageBitmapBpp, [bm, bpp]);
             graphicsBudget.commit(bm, actualBytes, actualRollback);
           } catch (err) {
             closeBitmapSafe(bm);
@@ -8015,11 +8041,22 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           _isFinite(sw) && _isFinite(sh) && sw !== 0 && sh !== 0 ? [_MathAbs(sw), _MathAbs(sh)] : null;
         const rawOptsSnap = args.length >= 6 && args[5] !== undefined ? snapshotRawBitmapOptions(args[5]) : undefined;
         assertSourceAreaWithinLimit(image, "createImageBitmap");
+        const srcBpp = readSourceColorBpp(image);
         if (args.length >= 6 && args[5] !== undefined) {
           const cleanOpts = sanitizeBitmapOptions(rawOptsSnap, cropDims);
-          return runBudgetedBitmap([image, sx, sy, sw, sh, cleanOpts], estimateOutputBytes(cropDims, cleanOpts), ownerEpoch);
+          return runBudgetedBitmap(
+            [image, sx, sy, sw, sh, cleanOpts],
+            estimateOutputBytes(cropDims, cleanOpts, false, srcBpp),
+            ownerEpoch,
+            srcBpp,
+          );
         }
-        return runBudgetedBitmap([image, sx, sy, sw, sh], estimateOutputBytes(cropDims), ownerEpoch);
+        return runBudgetedBitmap(
+          [image, sx, sy, sw, sh],
+          estimateOutputBytes(cropDims, undefined, false, srcBpp),
+          ownerEpoch,
+          srcBpp,
+        );
       }
       if (args.length === 2 && args[1] !== undefined) {
         const image = args[0];
@@ -8029,6 +8066,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         const rawOptsSnap = snapshotRawBitmapOptions(args[1]);
         const srcDims = readBitmapSourceDims(image);
         assertSourceAreaWithinLimit(image, "createImageBitmap", srcDims);
+        const srcBpp = readSourceColorBpp(image);
         const bitmapOptions = sanitizeBitmapOptions(rawOptsSnap, srcDims);
         const hasResize = bitmapOptions?.resizeWidth !== undefined || bitmapOptions?.resizeHeight !== undefined;
         if (srcDims) {
@@ -8040,12 +8078,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             "createImageBitmap requires explicit resizeWidth and resizeHeight when source dimensions are unavailable.",
           );
         }
-        return runBudgetedBitmap([image, bitmapOptions], estimateOutputBytes(srcDims, bitmapOptions), ownerEpoch);
+        return runBudgetedBitmap(
+          [image, bitmapOptions],
+          estimateOutputBytes(srcDims, bitmapOptions, false, srcBpp),
+          ownerEpoch,
+          srcBpp,
+        );
       }
       if (args.length === 1 || (args.length === 2 && args[1] === undefined)) {
         const image = args[0];
         const srcDims = readBitmapSourceDims(image);
         assertSourceAreaWithinLimit(image, "createImageBitmap", srcDims);
+        const srcBpp = readSourceColorBpp(image);
         if (srcDims) {
           if (srcDims[0] > maxDim || srcDims[1] > maxDim) {
             throw new _RangeError(`createImageBitmap source must not exceed ${maxDim}.`);
@@ -8055,7 +8099,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             "createImageBitmap requires explicit resizeWidth and resizeHeight when source dimensions are unavailable.",
           );
         }
-        return runBudgetedBitmap(args, estimateOutputBytes(srcDims), ownerEpoch);
+        return runBudgetedBitmap(args, estimateOutputBytes(srcDims, undefined, false, srcBpp), ownerEpoch, srcBpp);
       }
       return gateEpochPromise(_ReflectApply(origCreateImageBitmap, this, args) as Promise<ImageBitmap>, ownerEpoch);
     };
@@ -10651,6 +10695,19 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       return false;
     }
   };
+  const isNativeMediaElement = (el: unknown): boolean => {
+    if (!origElementLocalNameGet || !el || typeof el !== "object") return false;
+    try {
+      const local = _ReflectApply(
+        _StringToLowerCase,
+        _String(_ReflectApply(origElementLocalNameGet, el, [])),
+        [],
+      ) as string;
+      return local === "audio" || local === "video";
+    } catch {
+      return false;
+    }
+  };
   const validateElementAttrValue = (el: unknown, attrName: string, rawVal: unknown): string | null => {
     if (isNativeMetaOrBaseElement(el)) {
       throw new _Error("Mutating <meta> or <base> attributes is disabled in untrusted frames.");
@@ -10658,6 +10715,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const lower = _ReflectApply(_StringToLowerCase, attrName, []) as string;
     const colonIdx = _ReflectApply(_StringLastIndexOf, lower, [":"]) as number;
     const localLower = colonIdx >= 0 ? (_ReflectApply(_StringSlice, lower, [colonIdx + 1]) as string) : lower;
+    if (isNativeMediaElement(el) && (localLower === "src" || localLower === "poster")) {
+      throw new _Error("Mutating <audio> or <video> media attributes is disabled in untrusted frames.");
+    }
     if (
       localLower === "style" ||
       localLower === "mask" ||

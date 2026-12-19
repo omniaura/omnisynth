@@ -182,10 +182,15 @@ export function serve(headScript?: string, opts: { allowHttpOrigins?: string[] }
  * every AudioWorklet module (each OfflineAudioContext gets a fresh worklet
  * scope, so worklet randomness restarts from the seed per render).
  */
-const PRNG = (seed: number) => `(()=>{let s=${seed >>> 0}||0x9e3779b9;const r=()=>{s=(s+0x6D2B79F5)|0;let t=Math.imul(s^(s>>>15),1|s);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296;};Math.random=r;if(!Object.prototype.hasOwnProperty.call(globalThis,"__omnisynthReseed")){Object.defineProperty(globalThis,"__omnisynthReseed",{value:(n)=>{s=(n>>>0)||0x9e3779b9;},writable:false,configurable:false,enumerable:false});}})();`;
+const PRNG = (seed: number, exposeClaim = false) =>
+  `(()=>{let s=${seed >>> 0}||0x9e3779b9;const r=Object.freeze(()=>{s=(s+0x6D2B79F5)|0;let t=Math.imul(s^(s>>>15),1|s);t=(t+Math.imul(t^(t>>>7),61|t))^t;return((t^(t>>>14))>>>0)/4294967296;});Math.random=r;${
+    exposeClaim
+      ? `if(!Object.prototype.hasOwnProperty.call(globalThis,"__omnisynthClaimReseed")){let claimed=false;const reseed=Object.freeze((n)=>{s=(n>>>0)||0x9e3779b9;});const claim=Object.freeze(()=>{if(claimed)return null;claimed=true;try{Reflect.deleteProperty(globalThis,"__omnisynthClaimReseed");}catch{}return reseed;});Object.defineProperty(globalThis,"__omnisynthClaimReseed",{value:claim,writable:false,configurable:true,enumerable:false});}`
+      : ""
+  }})();`;
 
 export function initScript(seed: number): string {
-  return `${PRNG(seed)}
+  return `${PRNG(seed, true)}
 (() => {
   const _defineProperty = Object.defineProperty;
   const _getOwnProp = Object.getOwnPropertyDescriptor;
@@ -560,11 +565,11 @@ export function initScript(seed: number): string {
   }
   // Block child-frame creation (about:blank iframes regain unpatched realms), DOM insertion of <link>
   // resource hints (dns-prefetch/preconnect bypass CSP and route() interception), and raw HTML injection APIs.
-  const BLOCKED_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe", "script", "meta", "base"]);
+  const BLOCKED_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe", "script", "meta", "base", "audio", "video"]);
   const BLOCKED_SVG_TAGS = new Set(["use", "filter", "foreignobject", "pattern", "mask", "marker", "clippath", "view", "set", "animate", "animatetransform", "animatemotion", "animatecolor"]);
   const SVG_NS_URI = "http://www.w3.org/2000/svg";
-  const BLOCKED_INSERT_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe", "script", "meta", "base", "link"]);
-  const BLOCKED_SEL = "iframe,frame,object,embed,portal,fencedframe,script,meta,base,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,SCRIPT,META,BASE,LINK";
+  const BLOCKED_INSERT_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe", "script", "meta", "base", "audio", "video", "link"]);
+  const BLOCKED_SEL = "iframe,frame,object,embed,portal,fencedframe,script,meta,base,audio,video,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,SCRIPT,META,BASE,AUDIO,VIDEO,LINK";
   const isBlockedTag = (name) => {
     const lower = _reflectApply(_toLower, name, []);
     const colon = _reflectApply(_lastIndexOf, lower, [":"]);

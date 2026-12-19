@@ -100,6 +100,12 @@ export function getSecret(key: string): string | undefined {
   }
 }
 
+export function hasRawSecretEntry(key: string): boolean {
+  if (UNSAFE_SECRET_KEYS.has(key)) return false;
+  const raw = readRaw();
+  return Boolean(raw && Object.hasOwn(raw, key));
+}
+
 export function setSecret(key: string, value: string): void {
   updateSecrets({ set: { [key]: value } });
 }

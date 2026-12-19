@@ -319,12 +319,15 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
       throw error;
     }
     switch (result.status) {
-      case "ok":
+      case "ok": {
         if (!result.accessToken) throw new Error("login succeeded but no key was returned");
         // Signed out (or a newer login started) while this one was polling: drop the result.
         if (generation !== loginGeneration) throw new Error("login was cancelled");
-        await revokeStoredKey();
-        if (generation !== loginGeneration) throw new Error("login was cancelled");
+        // Snapshot the previous endpoint key BEFORE overwriting secrets and advance `loginGeneration`
+        // atomically with the commit so any `mintKey()` started during polling under the prior account
+        // sees a mismatched generation, revokes its newly minted key, and cannot overwrite the new session.
+        const pendingRevocation = snapshotStoredKeyRevocation();
+        loginGeneration++;
         updateSecrets({
           del: [
             SECRET_ENDPOINT_KEY,
@@ -338,7 +341,9 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
             [SECRET_ACCOUNT_API_ORIGIN]: dittoApiBase(),
           },
         });
+        await revokeKeySnapshot(pendingRevocation);
         return;
+      }
       case "slow_down":
         interval = Math.min(60_000, interval + 5000);
         wait = interval;
@@ -354,31 +359,56 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
   throw new Error("timed out waiting for browser approval");
 }
 
-/** Revoke the stored endpoint key on the server (best effort; needs the account key for the same API origin). */
-async function revokeStoredKey(): Promise<void> {
+interface StoredKeyRevocationSnapshot {
+  keyId: string;
+  rawEndpoint: string;
+  storedApiBase: string;
+  session: ReturnType<typeof readDittoSession>;
+}
+
+/** Snapshot the currently stored endpoint key metadata synchronously prior to clearing secrets. */
+function snapshotStoredKeyRevocation(): StoredKeyRevocationSnapshot | null {
   const keyId = getSecret(SECRET_ENDPOINT_KEY_ID);
-  const raw = getSecret(SECRET_ENDPOINT);
+  const rawEndpoint = getSecret(SECRET_ENDPOINT);
   const storedApiBase = getSecret(SECRET_ENDPOINT_API_ORIGIN) || DEFAULT_DITTO_API_ORIGIN;
-  if (!keyId || !raw) return;
+  if (!keyId || !rawEndpoint) return null;
   try {
     const session = readDittoSession();
+    return { keyId, rawEndpoint, storedApiBase, session };
+  } catch (error) {
+    console.warn("[omnisynth] could not snapshot the previous endpoint key for revocation:", errorMessage(error));
+    return null;
+  }
+}
+
+/** Revoke a snapshotted endpoint key on the server (best effort; needs the account key for the same API origin). */
+async function revokeKeySnapshot(snapshot: StoredKeyRevocationSnapshot | null): Promise<void> {
+  if (!snapshot) return;
+  const { keyId, rawEndpoint, storedApiBase, session } = snapshot;
+  try {
     const activeApiBase = session.apiBaseUrl ?? dittoApiBase();
     if (storedApiBase !== activeApiBase) {
       console.warn("[omnisynth] skipping previous endpoint key revocation: active Ditto API base differs from the issuing base");
       return;
     }
-    const endpoint = JSON.parse(raw) as DittoEndpoint;
+    const endpoint = JSON.parse(rawEndpoint) as DittoEndpoint;
     const safeEndpointId = assertSafePathSegment(endpoint.id, "endpoint ID");
     const safeKeyId = assertSafePathSegment(keyId, "endpoint key ID");
-    await api(`/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys/${encodeURIComponent(safeKeyId)}`, { method: "DELETE", session });
+    await api(`/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys/${encodeURIComponent(safeKeyId)}`, {
+      method: "DELETE",
+      session,
+    });
   } catch (error) {
     console.warn("[omnisynth] could not revoke the previous endpoint key:", errorMessage(error));
   }
 }
 
 export async function logout(): Promise<void> {
+  // Bump generation and wipe local credentials synchronously BEFORE awaiting the remote
+  // DELETE revocation so no concurrent `mintKey()` can read the old account key, capture
+  // the post-logout generation, and resurrect a live endpoint key after logout completes.
   loginGeneration++;
-  await revokeStoredKey();
+  const pendingRevocation = snapshotStoredKeyRevocation();
   updateSecrets({
     del: [
       SECRET_ACCOUNT_KEY,
@@ -390,6 +420,7 @@ export async function logout(): Promise<void> {
       SECRET_ENDPOINT_ROUTER_ORIGIN,
     ],
   });
+  await revokeKeySnapshot(pendingRevocation);
 }
 
 interface EndpointRecord {

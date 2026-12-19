@@ -6,7 +6,7 @@ import { execFile } from "node:child_process";
 import type { ProviderId, ProviderInfo } from "../shared/ipc";
 import { readBoundedResponseJson } from "../shared/http";
 import { buildLoginEnvCommand, buildSafeLoginShellEnv, isQaCredentialsIsolated, isValidProviderId, mergeLoginEnv, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveClaudeCodeGateway, resolveCodexEnvKeyName, resolveSafeLoginShell, resolveTrustedUserHome, validateCustomBaseUrl } from "./ipc-guard";
-import { getSecret } from "./secrets";
+import { getSecret, hasRawSecretEntry, setSecret } from "./secrets";
 import { dittoRouterBaseUrl, hasMatchingEndpointKey, readDittoSession, routerKey } from "./ditto";
 
 export const OPENROUTER_URL = "https://openrouter.ai/api/v1";
@@ -403,7 +403,35 @@ export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider>
     }
     case "ollama":
       return { baseUrl: info.baseUrl, apiKey: "ollama" };
-    case "custom":
-      return { baseUrl: info.baseUrl, apiKey: getSecret("custom.key") };
+    case "custom": {
+      const rawKeyBaseUrl = getSecret("custom.keyBaseUrl");
+      if (rawKeyBaseUrl !== undefined) {
+        let boundBaseUrl: string | null = null;
+        try {
+          boundBaseUrl = validateCustomBaseUrl(rawKeyBaseUrl);
+        } catch {
+          boundBaseUrl = null;
+        }
+        // Fail closed when `custom.keyBaseUrl` exists and does not match the active custom base URL.
+        const apiKey = boundBaseUrl === info.baseUrl ? getSecret("custom.key") : undefined;
+        return { baseUrl: info.baseUrl, apiKey };
+      }
+      // If `custom.keyBaseUrl` exists on disk as an undecryptable entry, fail closed.
+      if (hasRawSecretEntry("custom.keyBaseUrl")) {
+        return { baseUrl: info.baseUrl, apiKey: undefined };
+      }
+      // One-time legacy compatibility migration: pre-upgrade installs stored `custom.key` alongside
+      // a valid `custom.baseUrl` before `custom.keyBaseUrl` existed. Bind it to `info.baseUrl` once
+      // so existing keyed custom endpoints keep working while future base-URL changes remain isolated.
+      const legacyKey = getSecret("custom.key");
+      if (legacyKey) {
+        try {
+          setSecret("custom.keyBaseUrl", info.baseUrl);
+        } catch {
+          /* best-effort migration; safeStorage/disk may be unavailable */
+        }
+      }
+      return { baseUrl: info.baseUrl, apiKey: legacyKey };
+    }
   }
 }

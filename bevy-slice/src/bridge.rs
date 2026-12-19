@@ -346,12 +346,18 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
-/// Reject symlinked ancestor components along `path` (permitting macOS top-level OS links
-/// `/tmp`, `/var`, and `/etc` so `std::env::temp_dir()` works on macOS).
+/// Reject parent-directory traversal (`..`) and symlinked ancestor components along `path`
+/// (permitting macOS top-level OS links `/tmp`, `/var`, and `/etc` so `std::env::temp_dir()` works on macOS).
 pub(crate) fn reject_symlink_ancestors(path: &Path) -> std::io::Result<()> {
     let normalized = normalize_lexical_path(path);
     let mut cur = PathBuf::new();
     for component in normalized.components() {
+        if matches!(component, std::path::Component::ParentDir) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing parent-directory traversal in path",
+            ));
+        }
         cur.push(component.as_os_str());
         if cur == normalized {
             break;
@@ -398,13 +404,51 @@ fn create_private_dir(directory: &Path) -> std::io::Result<()> {
         ));
     }
     let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
+    builder.recursive(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(&normalized)?;
+    // Create missing segments one component at a time while checking `symlink_metadata()`
+    // at every step so recursive creation can never follow an existing or raced symlink.
+    let mut cur = PathBuf::new();
+    for component in normalized.components() {
+        cur.push(component.as_os_str());
+        if matches!(
+            component,
+            std::path::Component::RootDir | std::path::Component::Prefix(_)
+        ) {
+            continue;
+        }
+        if cfg!(target_os = "macos") && matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc")) {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "Refusing symlink or non-directory bridge data path",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => match builder.create(&cur) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&cur)?;
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Refusing symlink or non-directory bridge data path",
+                        ));
+                    }
+                }
+                Err(e) => return Err(e),
+            },
+            Err(err) => return Err(err),
+        }
+    }
     reject_symlink_ancestors(&normalized)?;
     let meta = fs::symlink_metadata(&normalized)?;
     if !meta.file_type().is_dir() {
@@ -694,6 +738,8 @@ impl Bridge {
         struct PendingConn {
             stream: TcpStream,
             bytes: Vec<u8>,
+            header_scan_offset: usize,
+            header_end_pos: Option<usize>,
             accepted_at: Instant,
             last_progress: Instant,
             deadline: Instant,
@@ -703,13 +749,15 @@ impl Bridge {
             let mut pending: VecDeque<PendingConn> = VecDeque::new();
             while !stop.load(Ordering::Acquire) {
                 let mut read_progressed = false;
+                let mut completed_or_dispatched = false;
                 let mut accepted = 0;
                 while accepted < MAX_ACCEPTS_PER_TICK && !stop.load(Ordering::Acquire) {
                     let accept_now = Instant::now();
-                    // When at the pending queue cap, evict an already-probed stalled socket
-                    // (preferring 0-byte idle sockets, then partial-header sockets stalled past
-                    // `UNAUTH_EVICT_GRACE`, then any socket past its total deadline). Never evict
-                    // freshly accepted or actively writing sockets under an unauthenticated flood.
+                    // When at the pending queue cap, evict an already-probed incomplete socket:
+                    // 1. 0-byte idle socket past `UNAUTH_EVICT_GRACE` (or deadline),
+                    // 2. partial-header socket stalled past `UNAUTH_EVICT_GRACE` (or deadline),
+                    // 3. oldest drip-feeding incomplete socket past `UNAUTH_EVICT_GRACE` since accept
+                    //    so 1-byte-per-100ms Slowloris trickles cannot hold the queue for the full deadline.
                     let victim_idx = if pending.len() >= MAX_PENDING_UNAUTH_CONNECTIONS {
                         let idle_empty_victim = pending.iter().position(|c| {
                             c.probed
@@ -726,7 +774,14 @@ impl Bridge {
                                         || accept_now > c.deadline)
                             })
                         });
-                        let Some(idx) = stalled_partial_victim else {
+                        let drip_victim = stalled_partial_victim.or_else(|| {
+                            pending.iter().position(|c| {
+                                c.probed
+                                    && accept_now.saturating_duration_since(c.accepted_at)
+                                        >= UNAUTH_EVICT_GRACE
+                            })
+                        });
+                        let Some(idx) = drip_victim else {
                             break;
                         };
                         Some(idx)
@@ -756,6 +811,8 @@ impl Bridge {
                             pending.push_back(PendingConn {
                                 stream,
                                 bytes: Vec::with_capacity(512),
+                                header_scan_offset: 0,
+                                header_end_pos: None,
                                 accepted_at,
                                 last_progress: accepted_at,
                                 deadline: accepted_at + UNAUTH_HEADER_TIMEOUT,
@@ -778,9 +835,7 @@ impl Bridge {
                     let mut eof = false;
                     let mut read_err = false;
                     loop {
-                        if conn.bytes.len() >= 8192
-                            || conn.bytes.windows(4).any(|w| w == b"\r\n\r\n")
-                        {
+                        if conn.bytes.len() >= 8192 || conn.header_end_pos.is_some() {
                             break;
                         }
                         let mut chunk = [0_u8; 1024];
@@ -794,6 +849,14 @@ impl Bridge {
                                 read_progressed = true;
                                 conn.last_progress = now;
                                 conn.bytes.extend_from_slice(&chunk[..n]);
+                                if let Some(rel) = conn.bytes[conn.header_scan_offset..]
+                                    .windows(4)
+                                    .position(|w| w == b"\r\n\r\n")
+                                {
+                                    conn.header_end_pos = Some(conn.header_scan_offset + rel);
+                                    break;
+                                }
+                                conn.header_scan_offset = conn.bytes.len().saturating_sub(3);
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                             Err(_) => {
@@ -802,8 +865,9 @@ impl Bridge {
                             }
                         }
                     }
-                    if let Some(pos) = conn.bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if let Some(pos) = conn.header_end_pos {
                         read_progressed = true;
+                        completed_or_dispatched = true;
                         let end = pos + 4;
                         let head = match parse_http_head(&conn.bytes[..end]) {
                             Ok(h) => h,
@@ -891,10 +955,12 @@ impl Bridge {
                     }
                 }
                 pending = next_pending;
-                if !read_progressed
+                if !completed_or_dispatched
                     && (accepted == 0 || pending.len() >= MAX_PENDING_UNAUTH_CONNECTIONS)
                 {
-                    thread::sleep(Duration::from_millis(5));
+                    // Pace the nonblocking loop even when staggered 1-byte drips set `read_progressed`
+                    // so unauthenticated trickle traffic cannot pin the bridge thread at 100% CPU.
+                    thread::sleep(Duration::from_millis(if read_progressed { 2 } else { 5 }));
                 }
             }
             for conn in pending {
@@ -1457,5 +1523,104 @@ mod tests {
             parse_http_head(ok_raw.as_bytes()).unwrap().content_length,
             2
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_private_dir_rejects_parent_dir_traversal_through_symlink() {
+        use std::os::unix::fs::symlink;
+        let mut suffix = [0_u8; 8];
+        getrandom::fill(&mut suffix).unwrap();
+        let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let base = std::env::temp_dir().join(format!(
+            "omnisynth-bevy-dotdot-symlink-{}-{hex}",
+            std::process::id()
+        ));
+        let victim = base.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        let link = base.join("link");
+        symlink(&victim, &link).unwrap();
+
+        let traversal = base
+            .join("nonexistent")
+            .join("..")
+            .join("link")
+            .join("created");
+        let err = create_private_dir(&traversal).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            !base.join("nonexistent").exists(),
+            "nonexistent sibling directory must not be created before rejecting '..'"
+        );
+        assert!(
+            !victim.join("created").exists(),
+            "directory must not be created inside symlink target via '..' traversal"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unauth_drip_feed_slowloris_does_not_starve_authenticated_client() {
+        let mut suffix = [0_u8; 8];
+        getrandom::fill(&mut suffix).unwrap();
+        let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let base = std::env::temp_dir().join(format!(
+            "omnisynth-bevy-drip-slowloris-{}-{hex}",
+            std::process::id()
+        ));
+        let dir = base.join("profile");
+        let (_engine, control) = crate::engine::Engine::new(48000);
+        let bridge = Bridge::start(control, &dir).unwrap();
+        let discovery: Value =
+            serde_json::from_str(&fs::read_to_string(&bridge.path).unwrap()).unwrap();
+        let port = discovery["port"].as_u64().unwrap() as u16;
+        let token = discovery["token"].as_str().unwrap().to_string();
+
+        // Fill the pending queue past MAX_PENDING_UNAUTH_CONNECTIONS and continuously drip
+        // 1 byte every 80ms (faster than the 200ms idle grace) to try to prevent eviction.
+        let mut drippers = Vec::with_capacity(136);
+        for _ in 0..136 {
+            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+                let _ = s.write_all(b"G");
+                drippers.push(s);
+            }
+        }
+        let drip_stop = Arc::new(AtomicBool::new(false));
+        let drip_flag = drip_stop.clone();
+        let dripper_thread = thread::spawn(move || {
+            while !drip_flag.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(80));
+                for s in &mut drippers {
+                    let _ = s.write_all(b"E");
+                }
+            }
+            drippers
+        });
+
+        // Wait just past UNAUTH_EVICT_GRACE (200ms) while drip-feeding is still active (< 500ms deadline).
+        thread::sleep(Duration::from_millis(240));
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req = format!(
+            "GET /state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        let mut buf = [0_u8; 1024];
+        let n = client.read(&mut buf).unwrap();
+        let resp = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 200 "),
+            "authenticated client was starved by drip-feed Slowloris: {resp}"
+        );
+
+        drip_stop.store(true, Ordering::Relaxed);
+        let drippers = dripper_thread.join().unwrap();
+        drop(drippers);
+        drop(bridge);
+        let _ = fs::remove_dir_all(&base);
     }
 }

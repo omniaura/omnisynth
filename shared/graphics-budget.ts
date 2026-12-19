@@ -1561,7 +1561,7 @@ function scanSvgPathData(
 }
 const SVG_CSS_DISALLOWED_SIZE_PROP_RE =
   /(?:^|[;{}\s)/])(?:width|height|min-width|min-height|block-size|inline-size|min-block-size|min-inline-size|-webkit-logical-width|-webkit-logical-height|-webkit-min-logical-width|-webkit-min-logical-height|-webkit-max-logical-width|-webkit-max-logical-height|aspect-ratio|contain-intrinsic-size|contain-intrinsic-width|contain-intrinsic-height|contain-intrinsic-block-size|contain-intrinsic-inline-size|font-size|font-size-adjust|font|zoom|filter|backdrop-filter|-webkit-filter|-webkit-backdrop-filter|text-shadow|box-shadow|-webkit-box-shadow|transform|-webkit-transform|scale|translate|rotate|offset|offset-path|offset-distance|offset-position|offset-anchor|baseline-shift|r|rx|ry|cx|cy|x|y|d|stroke-width|stroke-miterlimit|letter-spacing|word-spacing)\s*:/i;
-const SVG_CSS_URL_FUNC_RE = /\burl\s*\(/i;
+const SVG_CSS_URL_FUNC_RE = /(?:^|[^a-z0-9_-])url\s*\(/i;
 const SVG_LOCAL_URL_REF_RE = /url\(\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^)\s'"]+))(?:\s*\)|\s*$)/gi;
 const MAX_SVG_PATTERN_ELEMENTS = 16;
 const MAX_SVG_MASK_ELEMENTS = 16;
@@ -3147,6 +3147,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         if (maxHPx !== null) rootSvgMaxH = rootSvgMaxH === null ? maxHPx : _MathMax(rootSvgMaxH, maxHPx);
       }
       const rawViewBoxes = attrs.viewbox;
+      let sawValidViewBox = false;
       if (rawViewBoxes) {
         for (let vi = 0; vi < rawViewBoxes.length; vi++) {
           const parsedVb = parseSvgNumbersStrict(rawViewBoxes[vi], 5);
@@ -3216,13 +3217,18 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             // Also record `<svg id="..." viewBox="...">` into `symbolViewBoxes` because SVG 2 §5.6
             // `<use width="..." height="..." href="#svgId">` overrides `<svg>` dimensions just like `<symbol>`.
             if (vbW > 0 && vbH > 0) {
+              sawValidViewBox = true;
               const effW = maxWPx ?? (openStack.length === 0 ? 300 : MAX_SURFACE_DIM);
               const effH = maxHPx ?? (openStack.length === 0 ? 150 : MAX_SURFACE_DIM);
               const vbMagScale = _MathMax(1, effW / vbW, effH / vbH);
               if (openStack.length === 0) {
                 rootSvgVbScale = _MathMax(rootSvgVbScale, vbMagScale);
-                const drawEffW = maxWPx ?? MAX_SURFACE_DIM;
-                const drawEffH = maxHPx ?? MAX_SURFACE_DIM;
+                // Enforce magnification against MAX_SURFACE_DIM for viewport-less axes and against
+                // at least the CSS replaced-element floor (300x150) for explicit small fixed viewports
+                // (e.g. `width="1" height="1" viewBox="0 0 1 1"` or `width="0.01"`) so tiny root
+                // viewports cannot bypass `MAX_SVG_TRANSFORM_SCALE` when scaled up on draw.
+                const drawEffW = maxWPx === null ? MAX_SURFACE_DIM : _MathMax(maxWPx, 300);
+                const drawEffH = maxHPx === null ? MAX_SURFACE_DIM : _MathMax(maxHPx, 150);
                 rootMaxDrawVbScale = _MathMax(rootMaxDrawVbScale, _MathMax(1, drawEffW / vbW, drawEffH / vbH));
               }
               nextCumScale *= vbMagScale;
@@ -3271,6 +3277,13 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
             }
           }
         }
+      }
+      if (!sawValidViewBox && openStack.length === 0) {
+        // Even without a `viewBox`, an explicit tiny root viewport (e.g. `width="1" height="1"`)
+        // is magnified when rendered into a larger container or canvas.
+        const noVbScaleW = maxWPx !== null && maxWPx > 0 ? _MathMax(1, 300 / maxWPx) : 1;
+        const noVbScaleH = maxHPx !== null && maxHPx > 0 ? _MathMax(1, 150 / maxHPx) : 1;
+        rootMaxDrawVbScale = _MathMax(rootMaxDrawVbScale, _MathMax(1, noVbScaleW, noVbScaleH));
       }
     } else if (localTag === "filter") {
       if (++filterCount > MAX_SVG_FILTERS) {
@@ -6204,6 +6217,9 @@ function stripCssComments(cssText: string): string {
     }
     if (ch === 0x2f && i + 1 < len && (_ReflectApply(_StringCharCodeAt, cssText, [i + 1]) as number) === 0x2a) {
       if (i > segStart) out += _ReflectApply(_StringSlice, cssText, [segStart, i]) as string;
+      // CSS Syntax Level 3 §4.3.2: comments separate adjacent tokens; emit ASCII space so
+      // `alpha/**/url(#m)`, `red/**/9999999px`, and `@import/**/url(...)` cannot fuse tokens.
+      out += " ";
       i += 2;
       while (i < len) {
         if (
@@ -7551,11 +7567,67 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return srcDims;
   };
 
+  const origImgSrcGetForDraw =
+    typeof HTMLImageElement !== "undefined"
+      ? _ObjectGetOwnPropertyDescriptor(HTMLImageElement.prototype, "src")?.get
+      : undefined;
+  const origImgCurrentSrcGetForDraw =
+    typeof HTMLImageElement !== "undefined"
+      ? _ObjectGetOwnPropertyDescriptor(HTMLImageElement.prototype, "currentSrc")?.get
+      : undefined;
+  const isSvgImageSourceForDraw = (source: unknown): boolean => {
+    if (!source || typeof source !== "object" || !origImgNatWidthGet) return false;
+    try {
+      _ReflectApply(origImgNatWidthGet, source, []);
+    } catch {
+      return false;
+    }
+    const urls: string[] = [];
+    if (origImgCurrentSrcGetForDraw) {
+      try {
+        const u = _ReflectApply(origImgCurrentSrcGetForDraw, source, []);
+        if (typeof u === "string" && u) pushArr(urls, u);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (origImgSrcGetForDraw) {
+      try {
+        const u = _ReflectApply(origImgSrcGetForDraw, source, []);
+        if (typeof u === "string" && u) pushArr(urls, u);
+      } catch {
+        /* ignore */
+      }
+    }
+    for (let i = 0; i < urls.length; i++) {
+      const lower = _ReflectApply(_StringToLowerCase, urls[i], []) as string;
+      if (
+        (_ReflectApply(_StringStartsWith, lower, ["data:image/svg+xml"]) as boolean) ||
+        (_ReflectApply(_StringIndexOf, lower, [".svg"]) as number) >= 0
+      ) {
+        return true;
+      }
+      if (_ReflectApply(_StringStartsWith, lower, ["blob:"]) as boolean) {
+        const ref = _ReflectApply(_MapGet, blobUrlMap, [urls[i]]) as WeakRef<Blob> | undefined;
+        const blob = ref?.deref();
+        if (blob) {
+          const rawMime = _blobTypeGet ? _ReflectApply(_blobTypeGet, blob, []) : "";
+          const mime = _ReflectApply(_StringToLowerCase, _String(rawMime ?? ""), []) as string;
+          if (!mime || isXmlMimeType(mime)) return true;
+        }
+      }
+    }
+    return false;
+  };
+
   const capContextDrawImage = (proto: object | undefined) => {
     if (!proto) return;
     const desc = _ObjectGetOwnPropertyDescriptor(proto, "drawImage");
     if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
     const orig = desc.value as (...args: unknown[]) => unknown;
+    const origGetTransform = _ObjectGetOwnPropertyDescriptor(proto, "getTransform")?.value as
+      | ((this: unknown) => { a?: number; b?: number; c?: number; d?: number })
+      | undefined;
     _ObjectDefineProperty(proto, "drawImage", {
       configurable: false,
       writable: false,
@@ -7569,7 +7641,55 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           for (let i = 1; i < args.length; i++) {
             pushArr(coerced, _Number(args[i]));
           }
-          assertSourceAreaWithinLimit(args[0], "drawImage");
+          const srcDims = assertSourceAreaWithinLimit(args[0], "drawImage");
+          if (srcDims && isSvgImageSourceForDraw(args[0])) {
+            let effSw = srcDims[0];
+            let effSh = srcDims[1];
+            let effDw = srcDims[0];
+            let effDh = srcDims[1];
+            if (coerced.length >= 9) {
+              effSw = _MathAbs(coerced[3] as number);
+              effSh = _MathAbs(coerced[4] as number);
+              effDw = _MathAbs(coerced[7] as number);
+              effDh = _MathAbs(coerced[8] as number);
+            } else if (coerced.length >= 5) {
+              effDw = _MathAbs(coerced[3] as number);
+              effDh = _MathAbs(coerced[4] as number);
+            }
+            let ctmScaleX = 1;
+            let ctmScaleY = 1;
+            if (typeof origGetTransform === "function") {
+              try {
+                const m = _ReflectApply(origGetTransform, this, []) as
+                  | { a?: number; b?: number; c?: number; d?: number }
+                  | undefined;
+                if (m && typeof m === "object") {
+                  const ma = _Number(m.a ?? 1);
+                  const mb = _Number(m.b ?? 0);
+                  const mc = _Number(m.c ?? 0);
+                  const md = _Number(m.d ?? 1);
+                  const sx = _MathSqrt(ma * ma + mb * mb);
+                  const sy = _MathSqrt(mc * mc + md * md);
+                  if (_isFinite(sx) && sx > 1) ctmScaleX = sx;
+                  if (_isFinite(sy) && sy > 1) ctmScaleY = sy;
+                }
+              } catch {
+                /* ignore non-canvas receiver */
+              }
+            }
+            const scaleX = effSw > 0 ? (effDw / effSw) * ctmScaleX : 0;
+            const scaleY = effSh > 0 ? (effDh / effSh) * ctmScaleY : 0;
+            if (
+              !_isFinite(scaleX) ||
+              !_isFinite(scaleY) ||
+              scaleX > MAX_SVG_TRANSFORM_SCALE ||
+              scaleY > MAX_SVG_TRANSFORM_SCALE
+            ) {
+              throw new _RangeError(
+                `drawImage SVG magnification scale exceeds safety limit (${MAX_SVG_TRANSFORM_SCALE}).`,
+              );
+            }
+          }
         }
         return _ReflectApply(orig, this, coerced);
       },
@@ -11621,7 +11741,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               // Disallow `@import` in reused frames so `CSSStyleSheet.prototype.replace()` cannot
               // trigger asynchronous same-origin stylesheet fetches across evaluation epochs.
               const strippedCss = stripCssComments(cssStr);
-              if (_ReflectApply(_RegExpExec, /@import\b/i, [strippedCss]) !== null || _ReflectApply(_StringIndexOf, cssStr, ["\\"]) >= 0) {
+              if (_ReflectApply(_RegExpExec, /@import(?![a-z0-9_-])/i, [strippedCss]) !== null || _ReflectApply(_StringIndexOf, cssStr, ["\\"]) >= 0) {
                 throw new _RangeError("CSSStyleSheet.replace @import rules and CSS escapes are disabled in reused frames.");
               }
               // Neutralize any own `.then` getter on the `CSSStyleSheet` instance BEFORE invoking
@@ -12784,6 +12904,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             flat += _StringFromCharCode(ch);
           }
         }
+        const CANVAS_SIMPLE_COLOR_RE = /^(?:#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})|[a-z]+)$/i;
         const lengths: number[] = [];
         let nonLenTokens = 0;
         let tPos = 0;
@@ -12803,6 +12924,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             }
             pushArr(lengths, px);
           } else {
+            // Reject compound tokens such as `red+9999999px`, `#000+9999999px`, or `red.5px`
+            // where CSS Syntax §4.3.1 splits `<ident>`/`<hash>` from a following `<dimension>`.
+            if (_ReflectApply(_RegExpExec, CANVAS_SIMPLE_COLOR_RE, [tok]) === null) {
+              throw new _RangeError(`${label}.filter drop-shadow() has invalid color or length token.`);
+            }
             nonLenTokens++;
           }
         }
@@ -12899,32 +13025,100 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     if (_ReflectApply(_RegExpExec, CANVAS_DYNAMIC_CSS_FN_RE, [raw]) !== null) {
       throw new _RangeError(`${label}.font must not contain dynamic CSS math/var functions.`);
     }
-    // Scan unquoted preamble tokens (font-style / weight / size [/ line-height]) before family list.
+    // Tokenize unquoted CSS preamble (font-style / weight / size [/ line-height]) per CSS Syntax §4.3
+    // before the quoted or comma-delimited family list so adjacent tokens without whitespace
+    // (e.g. `bold+999999px`, `italic+99999in`, `normal+100000em`, `bold.5in`, `700+99999px`) cannot bypass validation.
+    const isFontIdentChar = (c: number): boolean =>
+      (c >= 0x61 && c <= 0x7a) ||
+      (c >= 0x41 && c <= 0x5a) ||
+      (c >= 0x30 && c <= 0x39) ||
+      c === 0x5f ||
+      c === 0x2d ||
+      c >= 0x80;
+    const isFontDigit = (c: number): boolean => c >= 0x30 && c <= 0x39;
     const len = raw.length;
     let i = 0;
+    let prevWasSizeToken = false;
+    let skipLineHeight = false;
     while (i < len) {
-      while (i < len && _ReflectApply(_StringCharCodeAt, raw, [i]) <= 32) i++;
+      while (i < len && (_ReflectApply(_StringCharCodeAt, raw, [i]) as number) <= 32) i++;
       if (i >= len) break;
-      const cc = _ReflectApply(_StringCharCodeAt, raw, [i]);
+      const cc = _ReflectApply(_StringCharCodeAt, raw, [i]) as number;
       if (cc === 34 /* " */ || cc === 39 /* ' */ || cc === 44 /* , */) break;
-      const start = i;
-      while (i < len) {
-        const ch = _ReflectApply(_StringCharCodeAt, raw, [i]);
-        if (ch <= 32 || ch === 34 || ch === 39 || ch === 44) break;
-        i++;
-      }
-      const token = _ReflectApply(_StringSlice, raw, [start, i]) as string;
-      // Reject any functional notation (`(...)`) in the unquoted font shorthand preamble so
-      // CSS Values 5 / future functions (e.g. `if(...)`, `progress(...)`) cannot smuggle unbounded sizes.
-      if (
-        (_ReflectApply(_StringIndexOf, token, ["("]) as number) >= 0 ||
-        (_ReflectApply(_StringIndexOf, token, [")"]) as number) >= 0
-      ) {
+      if (cc === 40 /* ( */ || cc === 41 /* ) */) {
         throw new _RangeError(`${label}.font must not contain CSS functions in the font shorthand preamble.`);
       }
-      // Split `<font-size>/<line-height>` shorthand on `/`.
-      const slashIdx = _ReflectApply(_StringIndexOf, token, ["/"]) as number;
-      const sizePart = slashIdx >= 0 ? (_ReflectApply(_StringSlice, token, [0, slashIdx]) as string) : token;
+      if (cc === 47 /* / */) {
+        i++;
+        if (prevWasSizeToken) {
+          skipLineHeight = true;
+          prevWasSizeToken = false;
+        }
+        continue;
+      }
+      const nextCc = i + 1 < len ? (_ReflectApply(_StringCharCodeAt, raw, [i + 1]) as number) : -1;
+      const next2Cc = i + 2 < len ? (_ReflectApply(_StringCharCodeAt, raw, [i + 2]) as number) : -1;
+      const startsNumber =
+        isFontDigit(cc) ||
+        (cc === 0x2e && isFontDigit(nextCc)) ||
+        ((cc === 0x2b || cc === 0x2d) && (isFontDigit(nextCc) || (nextCc === 0x2e && isFontDigit(next2Cc))));
+      const start = i;
+      if (startsNumber) {
+        if (cc === 0x2b || cc === 0x2d) i++;
+        while (i < len && isFontDigit(_ReflectApply(_StringCharCodeAt, raw, [i]) as number)) i++;
+        if (
+          i + 1 < len &&
+          (_ReflectApply(_StringCharCodeAt, raw, [i]) as number) === 0x2e &&
+          isFontDigit(_ReflectApply(_StringCharCodeAt, raw, [i + 1]) as number)
+        ) {
+          i++;
+          while (i < len && isFontDigit(_ReflectApply(_StringCharCodeAt, raw, [i]) as number)) i++;
+        }
+        if (i < len) {
+          const ec = _ReflectApply(_StringCharCodeAt, raw, [i]) as number;
+          if (ec === 0x65 || ec === 0x45) {
+            let ePos = i + 1;
+            if (ePos < len) {
+              const sc = _ReflectApply(_StringCharCodeAt, raw, [ePos]) as number;
+              if (sc === 0x2b || sc === 0x2d) ePos++;
+            }
+            if (ePos < len && isFontDigit(_ReflectApply(_StringCharCodeAt, raw, [ePos]) as number)) {
+              i = ePos;
+              while (i < len && isFontDigit(_ReflectApply(_StringCharCodeAt, raw, [i]) as number)) i++;
+            }
+          }
+        }
+        if (i < len) {
+          const uc = _ReflectApply(_StringCharCodeAt, raw, [i]) as number;
+          if (uc === 0x25 /* % */) {
+            i++;
+          } else if (
+            (uc >= 0x61 && uc <= 0x7a) ||
+            (uc >= 0x41 && uc <= 0x5a) ||
+            uc === 0x5f ||
+            uc >= 0x80 ||
+            (uc === 0x2d &&
+              i + 1 < len &&
+              !isFontDigit(_ReflectApply(_StringCharCodeAt, raw, [i + 1]) as number) &&
+              isFontIdentChar(_ReflectApply(_StringCharCodeAt, raw, [i + 1]) as number))
+          ) {
+            while (i < len && isFontIdentChar(_ReflectApply(_StringCharCodeAt, raw, [i]) as number)) i++;
+          }
+        }
+      } else if (isFontIdentChar(cc)) {
+        while (i < len && isFontIdentChar(_ReflectApply(_StringCharCodeAt, raw, [i]) as number)) i++;
+      } else {
+        i++;
+        prevWasSizeToken = false;
+        skipLineHeight = false;
+        continue;
+      }
+      const sizePart = _ReflectApply(_StringSlice, raw, [start, i]) as string;
+      if (skipLineHeight) {
+        skipLineHeight = false;
+        prevWasSizeToken = false;
+        continue;
+      }
       const sizeLower = _ReflectApply(_StringToLowerCase, sizePart, []) as string;
       if (
         sizeLower === "larger" ||
@@ -12936,8 +13130,24 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       ) {
         throw new _RangeError(`${label}.font relative size keyword "${sizeLower}" is not allowed.`);
       }
+      if (
+        sizeLower === "xx-small" ||
+        sizeLower === "x-small" ||
+        sizeLower === "small" ||
+        sizeLower === "medium" ||
+        sizeLower === "large" ||
+        sizeLower === "x-large" ||
+        sizeLower === "xx-large" ||
+        sizeLower === "xxx-large"
+      ) {
+        prevWasSizeToken = true;
+        continue;
+      }
       const m = _ReflectApply(_RegExpExec, CANVAS_FONT_SIZE_TOKEN_RE, [sizePart]) as RegExpExecArray | null;
-      if (!m) continue;
+      if (!m) {
+        prevWasSizeToken = false;
+        continue;
+      }
       const num = _Number(m[1]);
       const unit = _ReflectApply(_StringToLowerCase, m[2], []) as string;
       if (!_isFinite(num) || num < 0) {
@@ -12948,6 +13158,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (absPx > MAX_CANVAS_FONT_PX) {
           throw new _RangeError(`${label}.font size (${absPx}px) exceeds maximum ${MAX_CANVAS_FONT_PX}px.`);
         }
+        prevWasSizeToken = true;
         continue;
       }
       // Reject font-relative and percentage units (`em`, `rem`, `ex`, `ch`, `cap`, `ic`, `lh`, `rlh`,
@@ -12970,6 +13181,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (num > 100) {
           throw new _RangeError(`${label}.font viewport size (${sizePart}) exceeds maximum 100${unit}.`);
         }
+        prevWasSizeToken = true;
         continue;
       }
       throw new _RangeError(`${label}.font relative size unit "${unit}" is not allowed.`);

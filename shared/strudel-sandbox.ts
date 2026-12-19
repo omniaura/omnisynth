@@ -115,7 +115,12 @@ const _u8ByteLengthGet =
     : undefined;
 const _Set = Set;
 const _SetAdd = Set.prototype.add;
+const _SetDelete = Set.prototype.delete;
 const _SetHas = Set.prototype.has;
+const _SetValues = Set.prototype.values;
+const _SetIterNext = _ObjectGetPrototypeOf(new Set().values()).next;
+const _ObjectGetOwnPropertySymbols = Object.getOwnPropertySymbols;
+const _SymbolDescriptionGet = _ObjectGetOwnPropertyDescriptor(Symbol.prototype, "description")?.get;
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
 const _WeakMapSet = WeakMap.prototype.set;
@@ -153,6 +158,8 @@ export const MAX_STRUDEL_REVERSED_SAMPLE_TRIGGERS = 512;
 export const MAX_STRUDEL_FX_CHAIN = 16;
 /** Maximum modulator IDs (`lfo.__ids`, `env.__ids`, `bmod.__ids`) allowed per FX stage. */
 export const MAX_STRUDEL_MODULATORS_PER_FX = 8;
+/** Maximum bus modulators (`bmod`) allowed across a single hap (top-level + `FX[]`). */
+export const MAX_STRUDEL_HAP_BMODS = 2;
 /** Maximum sidechain ducking targets per hap (`duckorbit`). */
 export const MAX_STRUDEL_DUCK_TARGETS = 8;
 /** Maximum output channel routing entries per hap (`channels`). */
@@ -1594,6 +1601,7 @@ function sanitizeModulatorBlock(
   fxCount: number,
   modBudget?: { remaining: number },
   workletBudget?: { remaining: number },
+  bmodBudget?: { remaining: number },
 ): Record<string, unknown> | undefined {
   if (!raw || typeof raw !== "object" || _ArrayIsArray(raw)) return undefined;
   const rec = raw as Record<string, unknown>;
@@ -1603,10 +1611,11 @@ function sanitizeModulatorBlock(
   const cleanIds: Array<string | number> = [];
   const block: Record<string, unknown> = { __ids: cleanIds };
   const limit = _MathMin(rawIds.length, MAX_STRUDEL_MODULATORS_PER_FX);
-  const usesWorklet = modKind === "lfo" || modKind === "env";
+  const usesWorklet = modKind === "lfo" || modKind === "env" || modKind === "bmod";
   for (let i = 0; i < limit; i++) {
     if (modBudget && modBudget.remaining <= 0) break;
     if (usesWorklet && workletBudget && workletBudget.remaining <= 0) break;
+    if (modKind === "bmod" && bmodBudget && bmodBudget.remaining <= 0) break;
     const id = rawIds[i];
     if (typeof id !== "string" && (typeof id !== "number" || !_isFinite(id))) continue;
     const idKey = _String(id);
@@ -1664,6 +1673,7 @@ function sanitizeModulatorBlock(
     }
     if (modBudget) modBudget.remaining--;
     if (usesWorklet && workletBudget) workletBudget.remaining--;
+    if (modKind === "bmod" && bmodBudget) bmodBudget.remaining--;
     cleanIds[cleanIds.length] = id;
     block[idKey] = cleanParams;
   }
@@ -1943,6 +1953,7 @@ function sanitizeFxEntry(
   workletBudget?: { remaining: number },
   topIs24db = false,
   delayBudget?: { remaining: number },
+  bmodBudget?: { remaining: number },
 ): Record<string, unknown> | null {
   if (!raw || typeof raw !== "object" || _ArrayIsArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
@@ -1960,7 +1971,7 @@ function sanitizeFxEntry(
   }
   for (const modKey of ["lfo", "env", "bmod"] as const) {
     if (_ObjectHasOwn(entry, modKey)) {
-      const cleanMod = sanitizeModulatorBlock(entry[modKey], modKey, fxCount, modBudget, workletBudget);
+      const cleanMod = sanitizeModulatorBlock(entry[modKey], modKey, fxCount, modBudget, workletBudget, bmodBudget);
       if (cleanMod) entry[modKey] = cleanMod;
       else deleteAndShadow(entry, modKey);
     } else {
@@ -2313,6 +2324,7 @@ export function sanitizeStrudelHapValue(
     else deleteAndShadow(out, "ftype");
   }
   const topIs24db = _ObjectHasOwn(out, "ftype") && resolveSuperdoughFilterType(out.ftype) === "24db";
+  const hapBmodBudget = { remaining: MAX_STRUDEL_HAP_BMODS };
   if (_ObjectHasOwn(out, "FX")) {
     const rawFx = out.FX;
     if (_ArrayIsArray(rawFx)) {
@@ -2337,6 +2349,7 @@ export function sanitizeStrudelHapValue(
           hapWorkletBudget,
           topIs24db,
           delayBudget,
+          hapBmodBudget,
         );
         if (entry) cleanFx[cleanFx.length] = entry;
       }
@@ -2348,7 +2361,7 @@ export function sanitizeStrudelHapValue(
   }
   for (const modKey of ["lfo", "env", "bmod"] as const) {
     if (_ObjectHasOwn(out, modKey)) {
-      const cleanMod = sanitizeModulatorBlock(out[modKey], modKey, fxCount, hapModBudget, hapWorkletBudget);
+      const cleanMod = sanitizeModulatorBlock(out[modKey], modKey, fxCount, hapModBudget, hapWorkletBudget, hapBmodBudget);
       if (cleanMod) out[modKey] = cleanMod;
       else deleteAndShadow(out, modKey);
     }
@@ -5776,4 +5789,168 @@ export function createGlobalBaselineScrubber(opts?: {
       return clean;
     },
   };
+}
+
+/**
+ * Harden Superdough's `AudioNode` lifecycle BEFORE `lockWebAudioPrototypes()` seals
+ * `AudioNode.prototype.{connect,disconnect}`:
+ *
+ * 1. Track outgoing `busNode.connect(target)` edges created on Superdough bus nodes
+ *    (such as `connectBusModulator()`'s `signal.connect(shifted)`) and automatically call
+ *    `busNode.disconnect(target)` when `target.disconnect()` runs during voice teardown so
+ *    per-voice `GainNode` fan-out edges never leak permanently on persistent bus nodes.
+ * 2. Strip Superdough's private `Symbol("nodePoolKey")` tag inside `disconnect()` before
+ *    `releaseNodeToPool()` inspects `node[POOL_KEY]`, preventing stale `OfflineAudioContext`-bound
+ *    nodes from being reused across reused CLI render-page calls (`InvalidAccessError`) and
+ *    preventing unreset `BiquadFilterNode` state (`gain`/`detune`) and unbounded `WeakRef` pool
+ *    arrays from persisting across evaluation epochs.
+ */
+export function installSuperdoughAudioNodeLifecycleGuards(
+  target: Record<string, unknown> = globalThis as Record<string, unknown>,
+): {
+  trackBusController: (controller: unknown) => void;
+  registerBusNode: (node: unknown) => void;
+} {
+  const busNodes = new _WeakSet<object>();
+  const incomingBusSenders = new _WeakMap<object, Set<object>>();
+  const wrappedControllers = new _WeakSet<object>();
+  const wrappedProtos = new _WeakSet<object>();
+
+  const registerBusNode = (node: unknown): void => {
+    if (node && typeof node === "object") {
+      _ReflectApply(_WeakSetAdd, busNodes, [node]);
+    }
+  };
+
+  const audioNodeCtor = target.AudioNode;
+  const audioNodeProto =
+    typeof audioNodeCtor === "function" ? (audioNodeCtor as { prototype?: object }).prototype : undefined;
+
+  if (audioNodeProto && typeof audioNodeProto === "object") {
+    const connectDesc = _ObjectGetOwnPropertyDescriptor(audioNodeProto, "connect");
+    const disconnectDesc = _ObjectGetOwnPropertyDescriptor(audioNodeProto, "disconnect");
+    const origConnect = typeof connectDesc?.value === "function" ? (connectDesc.value as (...args: unknown[]) => unknown) : null;
+    const origDisconnect =
+      typeof disconnectDesc?.value === "function" ? (disconnectDesc.value as (...args: unknown[]) => unknown) : null;
+
+    if (origConnect && connectDesc?.configurable !== false) {
+      _ObjectDefineProperty(audioNodeProto, "connect", {
+        configurable: true,
+        writable: true,
+        enumerable: connectDesc?.enumerable ?? true,
+        value: function connect(this: unknown, ...args: unknown[]) {
+          const result = _ReflectApply(origConnect, this, args);
+          if (this && typeof this === "object" && (_ReflectApply(_WeakSetHas, busNodes, [this]) as boolean)) {
+            const dest = args[0];
+            if (
+              dest &&
+              typeof dest === "object" &&
+              (typeof audioNodeCtor !== "function" || dest instanceof (audioNodeCtor as new (...a: unknown[]) => object))
+            ) {
+              let senders = _ReflectApply(_WeakMapGet, incomingBusSenders, [dest]) as Set<object> | undefined;
+              if (!senders) {
+                senders = new _Set<object>();
+                _ReflectApply(_WeakMapSet, incomingBusSenders, [dest, senders]);
+              }
+              _ReflectApply(_SetAdd, senders, [this]);
+            }
+          }
+          return result;
+        },
+      });
+    }
+
+    if (origDisconnect && disconnectDesc?.configurable !== false) {
+      _ObjectDefineProperty(audioNodeProto, "disconnect", {
+        configurable: true,
+        writable: true,
+        enumerable: disconnectDesc?.enumerable ?? true,
+        value: function disconnect(this: unknown, ...args: unknown[]) {
+          const result = _ReflectApply(origDisconnect, this, args);
+          if (!this || typeof this !== "object") return result;
+          if (args.length === 0) {
+            const senders = _ReflectApply(_WeakMapGet, incomingBusSenders, [this]) as Set<object> | undefined;
+            if (senders) {
+              _ReflectApply(_WeakMapDelete, incomingBusSenders, [this]);
+              const iter = _ReflectApply(_SetValues, senders, []) as IterableIterator<object>;
+              for (;;) {
+                const step = _ReflectApply(_SetIterNext, iter, []) as IteratorResult<object>;
+                if (step.done) break;
+                try {
+                  _ReflectApply(origDisconnect, step.value, [this]);
+                } catch {
+                  /* ignore already-disconnected edge */
+                }
+              }
+            }
+            // Strip Superdough's `Symbol("nodePoolKey")` marker before `releaseNodeToPool()`
+            // pushes this node into its module-global `nodePools` Map.
+            try {
+              const syms = _ObjectGetOwnPropertySymbols(this);
+              for (let i = 0; i < syms.length; i++) {
+                const sym = syms[i];
+                const symDesc = _SymbolDescriptionGet ? _ReflectApply(_SymbolDescriptionGet, sym, []) : sym.description;
+                if (symDesc === "nodePoolKey") {
+                  _ReflectDeleteProperty(this, sym);
+                }
+              }
+            } catch {
+              /* ignore non-extensible or exotic node */
+            }
+          } else if (_ReflectApply(_WeakSetHas, busNodes, [this]) as boolean) {
+            const dest = args[0];
+            if (dest && typeof dest === "object") {
+              const senders = _ReflectApply(_WeakMapGet, incomingBusSenders, [dest]) as Set<object> | undefined;
+              if (senders) {
+                _ReflectApply(_SetDelete, senders, [this]);
+              }
+            }
+          }
+          return result;
+        },
+      });
+    }
+  }
+
+  const wrapGetBusOn = (obj: object): void => {
+    const desc = _ObjectGetOwnPropertyDescriptor(obj, "getBus");
+    if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+    const origGetBus = desc.value as (...args: unknown[]) => unknown;
+    _ObjectDefineProperty(obj, "getBus", {
+      configurable: desc.configurable,
+      writable: desc.writable,
+      enumerable: desc.enumerable,
+      value: function getBus(this: unknown, ...args: unknown[]) {
+        const busNode = _ReflectApply(origGetBus, this, args);
+        registerBusNode(busNode);
+        return busNode;
+      },
+    });
+  };
+
+  const trackBusController = (controller: unknown): void => {
+    if (!controller || typeof controller !== "object") return;
+    const rec = controller as { buses?: Record<string, unknown> };
+    if (rec.buses && typeof rec.buses === "object") {
+      const busKeys = _ObjectKeys(rec.buses);
+      for (let i = 0; i < busKeys.length; i++) {
+        registerBusNode(rec.buses[busKeys[i]]);
+      }
+    }
+    const proto = _ObjectGetPrototypeOf(controller) as object | null;
+    if (proto && proto !== Object.prototype && !(_ReflectApply(_WeakSetHas, wrappedProtos, [proto]) as boolean)) {
+      if (_ObjectGetOwnPropertyDescriptor(proto, "getBus")) {
+        _ReflectApply(_WeakSetAdd, wrappedProtos, [proto]);
+        wrapGetBusOn(proto);
+      }
+    }
+    if (!(_ReflectApply(_WeakSetHas, wrappedControllers, [controller]) as boolean)) {
+      _ReflectApply(_WeakSetAdd, wrappedControllers, [controller]);
+      if (_ObjectGetOwnPropertyDescriptor(controller, "getBus")) {
+        wrapGetBusOn(controller);
+      }
+    }
+  };
+
+  return { trackBusController, registerBusNode };
 }

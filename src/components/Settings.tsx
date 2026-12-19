@@ -98,12 +98,16 @@ function DittoCard() {
   }
 
   async function signOut(): Promise<void> {
+    if (!b) return;
     setErr(null);
+    setBusy("Signing out…");
     try {
-      await b?.ditto.logout();
+      await b.ditto.logout();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
       return;
+    } finally {
+      setBusy(null);
     }
     await refreshAfter(setErr, refetch, refreshProviders);
   }

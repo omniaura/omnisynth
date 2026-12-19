@@ -540,12 +540,37 @@ function registerIpc(): void {
     assertMainFrame(e);
     if (!isAllowedSecretProvider(provider)) throw new Error(`provider "${String(provider)}" cannot store a key via IPC`);
     if (typeof key !== "string" || key.length > MAX_SECRET_VALUE_CHARS) throw new Error(`API key must be a string up to ${MAX_SECRET_VALUE_CHARS} characters`);
-    setSecret(provider === "custom" ? "custom.key" : provider, key.trim());
+    if (provider === "custom") {
+      const rawBaseUrl = getSecret("custom.baseUrl");
+      let boundBaseUrl: string | null = null;
+      if (rawBaseUrl) {
+        try {
+          boundBaseUrl = validateCustomBaseUrl(rawBaseUrl);
+        } catch {
+          boundBaseUrl = null;
+        }
+      }
+      if (!boundBaseUrl) {
+        throw new Error("Configure a valid custom provider base URL before setting a custom API key.");
+      }
+      updateSecrets({
+        set: {
+          "custom.key": key.trim(),
+          "custom.keyBaseUrl": boundBaseUrl,
+        },
+      });
+      return;
+    }
+    setSecret(provider, key.trim());
   });
   ipcMain.handle(IPC.providersClearKey, (e, provider: ProviderId) => {
     assertMainFrame(e);
     if (!isAllowedSecretProvider(provider)) throw new Error(`provider "${String(provider)}" cannot clear a key via IPC`);
-    deleteSecret(provider === "custom" ? "custom.key" : provider);
+    if (provider === "custom") {
+      updateSecrets({ del: ["custom.key", "custom.keyBaseUrl"] });
+      return;
+    }
+    deleteSecret(provider);
   });
   ipcMain.handle(IPC.providersSetCustom, (e, baseUrl: string, model: string) => {
     assertMainFrame(e);
@@ -558,22 +583,23 @@ function registerIpc(): void {
     }
     if (typeof model !== "string" || model.length > MAX_IPC_IDENTIFIER_CHARS) throw new Error(`custom model must be a string up to ${MAX_IPC_IDENTIFIER_CHARS} characters`);
     const prevBaseUrl = getSecret("custom.baseUrl");
-    let clearCustomKey = false;
+    let prevNormalized: string | null = null;
     if (prevBaseUrl) {
-      let prevNormalized: string | null = null;
       try {
         prevNormalized = validateCustomBaseUrl(prevBaseUrl);
       } catch {
         prevNormalized = null;
       }
-      // Clear stored custom API key on any base URL change (origin or path) so multi-tenant
-      // proxy path redirection cannot reuse credentials issued for another path or origin.
-      if (prevNormalized !== validatedUrl) {
-        clearCustomKey = true;
-      }
+    }
+    // Clear stored custom API key whenever the previous base URL is missing, undecryptable,
+    // invalid, or differs from `validatedUrl` so multi-tenant proxy path redirection or
+    // partial keychain migration cannot send a stale key to a different origin/path.
+    let clearCustomKey = false;
+    if (prevNormalized !== validatedUrl) {
+      clearCustomKey = true;
     }
     updateSecrets({
-      del: clearCustomKey ? ["custom.key"] : [],
+      del: clearCustomKey ? ["custom.key", "custom.keyBaseUrl"] : [],
       set: {
         "custom.baseUrl": validatedUrl,
         "custom.model": model.trim(),

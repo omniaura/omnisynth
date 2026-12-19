@@ -1,4 +1,4 @@
-import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById, resetGlobalEffects as rawResetGlobalEffects, reset_timelines } from "@strudel/web";
+import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById, getSuperdoughAudioController, resetGlobalEffects as rawResetGlobalEffects, reset_timelines } from "@strudel/web";
 import { createLiveCycleOnsetTracker, installAudioAllocationGuards, lockWebAudioPrototypes } from "../shared/audio-budget.ts";
 import {
   REUSED_FRAME_BLOCKED_OBSERVERS,
@@ -21,6 +21,7 @@ import {
   countStrudelPeriodicWaveHarmonics,
   createGlobalBaselineScrubber,
   hardenSuperdoughSoundMap,
+  installSuperdoughAudioNodeLifecycleGuards,
   lockSandboxBuiltins,
   lockdownStrudelScope,
   materializeGuardedStrudelHaps,
@@ -449,8 +450,11 @@ const scopedListeners = installScopedEventListeners({
     }
   },
 });
+// Harden Superdough bus-modulator fan-out teardown and disable cross-epoch nodePools retention
+// BEFORE lockWebAudioPrototypes() seals AudioNode.prototype.{connect,disconnect}.
+const superdoughNodeLifecycle = installSuperdoughAudioNodeLifecycleGuards();
 // Seal Web Audio constructors, prototypes, and EventTarget listener hooks after all host
-// wrappers (`installAudioAllocationGuards`, `createReverb`, `scopedListeners`) are installed.
+// wrappers (`installAudioAllocationGuards`, `createReverb`, `scopedListeners`, `superdoughNodeLifecycle`) are installed.
 lockWebAudioPrototypes();
 
 const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420"]);
@@ -989,6 +993,11 @@ function resetGlobalEffects(): void {
   try {
     rawResetGlobalEffects();
   } finally {
+    try {
+      superdoughNodeLifecycle.trackBusController(getSuperdoughAudioController());
+    } catch {
+      /* AudioController may not be initialized yet */
+    }
     stopAndClearDjfNodes();
   }
 }
@@ -1159,6 +1168,7 @@ function installEvalTimers(): void {
           if (isSettling) {
             scopedListeners.resetEpoch();
             closeUntrustedAudioContexts();
+            graphicsGuards.revokeTrackedBlobUrls();
             evalReverbGenerations = 0;
             // Also prune any effects created by immediate async promise continuations resumed by `cb`.
             _ReflectApply(_PromiseThen, _PromiseResolve(), [
@@ -1166,6 +1176,7 @@ function installEvalTimers(): void {
                 if (settlingEvalEpoch === ownerEpoch && activeEvalTicket === null) {
                   scopedListeners.resetEpoch();
                   closeUntrustedAudioContexts();
+                  graphicsGuards.revokeTrackedBlobUrls();
                   evalReverbGenerations = 0;
                 }
               },
@@ -1288,6 +1299,11 @@ const initialization = initializationRaw.then(async (repl) => {
   }
   if (!bootstrapPattern) {
     throw new _Error("Strudel REPL lockdown bootstrap failed.");
+  }
+  try {
+    superdoughNodeLifecycle.trackBusController(getSuperdoughAudioController());
+  } catch {
+    /* AudioController may initialize lazily on first trigger */
   }
   const rawSoundMap = (globalThis as Record<string, unknown>).soundMap;
   if (rawSoundMap && typeof rawSoundMap === "object") {

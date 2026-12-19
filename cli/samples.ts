@@ -350,9 +350,10 @@ export function readNegative(url: string): { status: number; at: string } | null
     const raw = readRegularNoFollow(negativePath(url), MAX_CACHE_META_BYTES);
     if (!raw) return null;
     const n = JSON.parse(raw.toString("utf8")) as { status?: unknown; at?: unknown };
-    if (!n || typeof n !== "object" || typeof n.status !== "number" || !Number.isInteger(n.status) || typeof n.at !== "string") return null;
+    if (!n || typeof n !== "object" || (n.status !== 404 && n.status !== 410) || typeof n.at !== "string") return null;
     if (!NEGATIVE_ISO_AT_RE.test(n.at)) return null;
-    return Date.now() - Date.parse(n.at) < NEGATIVE_TTL_MS ? { status: n.status, at: n.at } : null;
+    const age = Date.now() - Date.parse(n.at);
+    return Number.isFinite(age) && age >= 0 && age < NEGATIVE_TTL_MS ? { status: n.status, at: n.at } : null;
   } catch {
     return null;
   }

@@ -569,7 +569,7 @@ const runFrameLoop = (now: number) => {
         id: failedId,
         ok: false,
         error: err instanceof _Error ? err.message : _String(err),
-        resetRequired: needsFrameReset() || undefined,
+        resetRequired: needsFrameReset() || globalScrubCorrupted || undefined,
       });
     }
   }
@@ -716,14 +716,38 @@ function clearSketchTimers(): void {
   scopedTimers.resetEpoch();
 }
 
+function cleanupSketchState(): void {
+  try {
+    clearSketchTimers();
+  } catch {
+    globalScrubCorrupted = true;
+  }
+  try {
+    resetSketch();
+  } catch {
+    globalScrubCorrupted = true;
+  }
+  try {
+    restoreHydraSurface();
+  } catch {
+    globalScrubCorrupted = true;
+  }
+  try {
+    scrubUntrustedGlobals();
+  } catch {
+    globalScrubCorrupted = true;
+  }
+  try {
+    graphicsGuards.revokeTrackedBlobUrls();
+  } catch {
+    globalScrubCorrupted = true;
+  }
+}
+
 function evaluate(code: string): void {
   // Clear prior sketch timers, listeners, Blob URLs, DOM/style/resolution mutations, added globals, and outputs first
   // so a stale chain never keeps rendering under (or instead of) the new sketch.
-  clearSketchTimers();
-  resetSketch();
-  restoreHydraSurface();
-  scrubUntrustedGlobals();
-  graphicsGuards.revokeTrackedBlobUrls();
+  cleanupSketchState();
   if (globalScrubCorrupted) {
     throw new _Error("Hydra sandbox globals could not be restored; frame reset required.");
   }
@@ -777,6 +801,9 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       post({ type: "result", id: data.id, ok: true, resetRequired: needsFrameReset() || globalScrubCorrupted || undefined });
     } catch (error) {
       activeEvalId = null;
+      // Tear down any timers, rAF loops, GPU outputs/sources, DOM mutations, Blob URLs, and
+      // globals installed before the sketch threw so a failed evaluation leaves no live side effects.
+      cleanupSketchState();
       post({
         type: "result",
         id: data.id,

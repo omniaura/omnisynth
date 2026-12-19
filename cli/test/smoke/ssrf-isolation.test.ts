@@ -5332,3 +5332,81 @@ test("Pass 66: real Chromium render host blocks await-brace/let-literal dynamic 
     await host.close();
   }
 });
+
+test("Pass 67: real Chromium blocks for (await/yield of /re/) dynamic import(), PerformanceMark/mark/measure ImageBitmap clones, Canvas2D relative font amplification, and live DOM collection / ancestorOrigins cross-epoch leaks", async () => {
+  const host = await openRenderHost({ seed: 42, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    const epoch1 = (await invokeRender(host.page, "check", {
+      code: `
+        // 1. for (await/yield ... of /re/) dynamic import() lexer bypasses must be blocked.
+        const q = String.fromCharCode(34);
+        for (const payload of [
+          '"use strict"; function f(){ let await; for (await of /' + q + '/.test("x")?[1]:[]) return import("data:text/javascript,export const x=1"); // ' + q + ' )\\n}',
+          '"use strict"; function f(){ for (let await of /' + q + '/.test("x")?[1]:[]) return import("data:text/javascript,export const x=1"); // ' + q + ' )\\n}',
+          '"use strict"; function f(){ const await = {}; for (await.x of /' + q + '/.test("x")?[1]:[]) return import("data:text/javascript,export const x=1"); // ' + q + ' )\\n}',
+          'function f(){ var yield; for (yield of /' + q + '/.test("x")?[1]:[]) return import("data:text/javascript,export const x=1"); // ' + q + ' )\\n}',
+          'async function f(of){ for (await of / 1; false;) {} import("data:text/javascript,export const x=1") / 1; }',
+        ]) {
+          let blocked = false;
+          try { Function(payload); } catch (e) { blocked = /Dynamic import\\(\\)/i.test(String(e)); }
+          if (!blocked) throw new Error('Function() allowed Pass 67 lexer bypass: ' + payload);
+        }
+
+        // 2. PerformanceMark / performance.mark / performance.measure must not structured-clone ImageBitmap or ImageData.
+        const imgData = new ImageData(4, 4);
+        const bmp = await createImageBitmap(imgData);
+        let pmBmpBlocked = false;
+        try { new PerformanceMark('p67', { detail: bmp }); } catch { pmBmpBlocked = true; }
+        if (!pmBmpBlocked) throw new Error('new PerformanceMark cloned ImageBitmap outside graphicsBudget');
+        let markBmpBlocked = false;
+        try { performance.mark('p67m', { detail: { bmp } }); } catch { markBmpBlocked = true; }
+        if (!markBmpBlocked) throw new Error('performance.mark cloned ImageBitmap outside graphicsBudget');
+        let measureImgBlocked = false;
+        try { performance.measure('p67ms', { detail: [imgData] }); } catch { measureImgBlocked = true; }
+        if (!measureImgBlocked) throw new Error('performance.measure cloned ImageData outside graphicsBudget');
+        bmp.close();
+
+        // 3. Canvas2D relative font units & keywords must be blocked even on a huge-fontSize canvas.
+        const cv = document.createElement('canvas');
+        cv.width = 4; cv.height = 4;
+        cv.style.fontSize = '100000px';
+        document.body.appendChild(cv);
+        const ctx = cv.getContext('2d');
+        for (const badFont of ['32em sans-serif', '32rem sans-serif', '3200% sans-serif', 'larger sans-serif', 'inherit']) {
+          let blocked = false;
+          try { ctx.font = badFont; } catch { blocked = true; }
+          if (!blocked) throw new Error('Canvas2D allowed relative font: ' + badFont);
+        }
+        cv.remove();
+
+        // 4. Cached live Blink DOM collections and location.ancestorOrigins must reject non-configurable defines
+        //    and scrub configurable expandos across epochs.
+        const col = document.getElementsByTagName('body');
+        let colLockBlocked = false;
+        try { Object.defineProperty(col, 'p67Locked', { value: 1, configurable: false }); } catch { colLockBlocked = true; }
+        if (!colLockBlocked) throw new Error('non-configurable define on getElementsByTagName collection was not blocked');
+        col.p67Leak = 'epoch1';
+
+        const ao = location.ancestorOrigins;
+        let aoLockBlocked = false;
+        try { Object.defineProperty(ao, 'p67Locked', { value: 1, configurable: false }); } catch { aoLockBlocked = true; }
+        if (!aoLockBlocked) throw new Error('non-configurable define on location.ancestorOrigins was not blocked');
+        ao.p67Leak = 'epoch1';
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(epoch1.ok, true, `Pass 67 Chromium epoch1 failed: ${epoch1.error ?? ""}`);
+
+    const postEpoch1 = await host.page.evaluate(() => ({
+      colLeak: (document.getElementsByTagName("body") as unknown as Record<string, unknown>).p67Leak,
+      aoLeak: (location.ancestorOrigins as unknown as Record<string, unknown>).p67Leak,
+    }));
+    assert.equal(postEpoch1.colLeak, undefined, "cached getElementsByTagName expando must be scrubbed after eval");
+    assert.equal(postEpoch1.aoLeak, undefined, "location.ancestorOrigins expando must be scrubbed after eval");
+  } finally {
+    await host.close();
+  }
+});

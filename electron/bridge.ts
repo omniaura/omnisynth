@@ -108,7 +108,8 @@ export class Bridge {
   private server: Server | null = null;
   private info: BridgeInfo | null = null;
   private pending = new Map<string, { resolve: (r: RendererReply) => void; timer: ReturnType<typeof setTimeout> }>();
-  private attachmentGrants = new Map<string, { lexicalPaths: string[]; expiresAt: number }>();
+  private attachmentGrants = new Map<string, { lexicalPaths: string[]; expiresAt: number; callId?: string }>();
+  private callGrants = new Map<string, string>();
   private bodyBudget = createBridgeBodyBudget(MAX_CONCURRENT_BODY_READS, MAX_INFLIGHT_BODY_BYTES);
   private windowProvider: () => BrowserWindow | null;
   private readAttachments: (entries: FileIdentity[], reverify?: (entry: FileIdentity) => void) => Attachment[];
@@ -152,19 +153,31 @@ export class Bridge {
     };
   }
 
+  private deleteAttachmentGrant(grantId: string): void {
+    const entry = this.attachmentGrants.get(grantId);
+    if (entry?.callId) this.callGrants.delete(entry.callId);
+    this.attachmentGrants.delete(grantId);
+  }
+
+  private pruneExpiredAttachmentGrants(now = Date.now()): void {
+    for (const [id, entry] of this.attachmentGrants) {
+      if (entry.expiresAt < now) {
+        if (entry.callId) this.callGrants.delete(entry.callId);
+        this.attachmentGrants.delete(id);
+      }
+    }
+  }
+
   /** Consume a one-time generate attachment grant and read its paths after user consent. */
   consumeAttachmentGrant(grantId: string): Attachment[] {
     if (this.blockFilePathAttachments) {
-      this.attachmentGrants.delete(grantId);
+      this.deleteAttachmentGrant(grantId);
       return [];
     }
-    const now = Date.now();
-    for (const [id, entry] of this.attachmentGrants) {
-      if (entry.expiresAt < now) this.attachmentGrants.delete(id);
-    }
+    this.pruneExpiredAttachmentGrants();
     const grant = this.attachmentGrants.get(grantId);
     if (!grant) return [];
-    this.attachmentGrants.delete(grantId);
+    this.deleteAttachmentGrant(grantId);
     // Resolve, validate, and pin `(dev, ino)` ONLY AFTER user consent so pre-consent bridge/MCP
     // requests never touch the filesystem or trigger macOS TCC prompts on unconsented paths.
     // Refuse user-controlled symlink redirection away from the consented lexical path, then
@@ -253,6 +266,7 @@ export class Bridge {
     this.server = null;
     this.info = null;
     this.attachmentGrants.clear();
+    this.callGrants.clear();
     for (const [id, p] of this.pending) {
       clearTimeout(p.timer);
       p.resolve({ id, ok: false, error: "bridge is shutting down" });
@@ -263,6 +277,12 @@ export class Bridge {
   /** Renderer replies arrive here (wired from main.ts via ipcMain.on). */
   onReply(reply: RendererReply): void {
     if (!reply || typeof reply !== "object" || typeof reply.id !== "string") return;
+    // Revoke any attachment grant tied to this call ID even if the 5s wait:false ACK timer already
+    // removed `reply.id` from `this.pending` (e.g. user clicked Cancel on a slow consent dialog).
+    const linkedGrantId = this.callGrants.get(reply.id);
+    if (linkedGrantId) {
+      this.deleteAttachmentGrant(linkedGrantId);
+    }
     const p = this.pending.get(reply.id);
     if (!p) return;
     clearTimeout(p.timer);
@@ -277,6 +297,16 @@ export class Bridge {
       return Promise.resolve({ id: "", ok: false, error: "too many concurrent bridge requests" });
     }
     const id = randomBytes(8).toString("hex");
+    if (call.kind === "generate" && call.args && typeof call.args === "object") {
+      const grantId = (call.args as { attachmentGrantId?: unknown }).attachmentGrantId;
+      if (typeof grantId === "string" && grantId) {
+        const grant = this.attachmentGrants.get(grantId);
+        if (grant) {
+          grant.callId = id;
+          this.callGrants.set(id, grantId);
+        }
+      }
+    }
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -391,10 +421,11 @@ export class Bridge {
         );
         if (!wait) {
           // Do not delete the grant on the 5-second wait:false ACK timeout — the renderer job
-          // is still awaiting user consent and will consume the one-time grant (or let TTL expire).
+          // is still awaiting user consent and will either consume it via IPC or revoke it in
+          // `onReply()` when consent is declined or generation finishes.
           void call.then((r) => {
             if (prepared.grantId && !r.error?.startsWith("timed out after")) {
-              this.attachmentGrants.delete(prepared.grantId);
+              this.deleteAttachmentGrant(prepared.grantId);
             }
           });
           return json(res, 202, { ok: true, accepted: true });
@@ -403,7 +434,7 @@ export class Bridge {
           const r = await call;
           return json(res, r.ok ? 200 : /not open|timed out|shutting down/.test(r.error ?? "") ? 503 : 500, { ok: r.ok, ...(typeof r.result === "object" && r.result ? (r.result as object) : {}), error: r.error });
         } finally {
-          if (prepared.grantId) this.attachmentGrants.delete(prepared.grantId);
+          if (prepared.grantId) this.deleteAttachmentGrant(prepared.grantId);
         }
       }
       if (url.pathname === "/mcp" && req.method === "POST") {
@@ -549,9 +580,7 @@ export class Bridge {
     }
     if (!paths.length) return { inline, paths: [] };
     const now = Date.now();
-    for (const [id, entry] of this.attachmentGrants) {
-      if (entry.expiresAt < now) this.attachmentGrants.delete(id);
-    }
+    this.pruneExpiredAttachmentGrants(now);
     if (this.attachmentGrants.size >= MAX_ATTACHMENT_GRANTS) {
       throw new BridgeAttachmentBlockedError("too many pending attachment grants; complete or cancel existing requests first");
     }

@@ -58,13 +58,28 @@ fn is_valid_http_header_name(name: &str) -> bool {
         })
 }
 
+fn is_valid_http_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+}
+
+fn is_valid_http_request_target(target: &str) -> bool {
+    !target.is_empty() && target.bytes().all(|b| b > 0x20 && b < 0x7f)
+}
+
 fn parse_http_head(head_bytes: &[u8]) -> Result<ParsedHead, u16> {
     let Ok(head) = std::str::from_utf8(head_bytes) else {
         return Err(400);
     };
     let mut lines = head.split("\r\n");
-    let first: Vec<_> = lines.next().unwrap_or("").split_whitespace().collect();
-    if first.len() != 3 || first[2] != "HTTP/1.1" {
+    let first_line = lines.next().unwrap_or("");
+    let first: Vec<_> = first_line.split(' ').collect();
+    if first.len() != 3
+        || !is_valid_http_header_name(first[0])
+        || !is_valid_http_request_target(first[1])
+        || first[2] != "HTTP/1.1"
+    {
         return Err(400);
     }
     let method = first[0].to_string();
@@ -74,11 +89,12 @@ fn parse_http_head(head_bytes: &[u8]) -> Result<ParsedHead, u16> {
         let Some((key, value)) = line.split_once(':') else {
             return Err(400);
         };
-        if !is_valid_http_header_name(key) {
+        if !is_valid_http_header_name(key) || !is_valid_http_header_value(value) {
             return Err(400);
         }
+        let trimmed = value.trim_matches(|c| c == ' ' || c == '\t');
         if headers
-            .insert(key.to_ascii_lowercase(), value.trim().to_string())
+            .insert(key.to_ascii_lowercase(), trimmed.to_string())
             .is_some()
         {
             return Err(400);
@@ -403,6 +419,14 @@ fn create_private_dir(directory: &Path) -> std::io::Result<()> {
         opts.custom_flags(0x20000 | 0x10000); // O_NOFOLLOW | O_DIRECTORY
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         opts.custom_flags(0x8000 | 0x4000); // O_NOFOLLOW | O_DIRECTORY
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )))]
+        compile_error!("Unsupported Unix target: define O_NOFOLLOW | O_DIRECTORY flags explicitly");
         let dir_file = opts.open(&normalized)?;
         let fd_meta = dir_file.metadata()?;
         if !fd_meta.file_type().is_dir()
@@ -455,6 +479,17 @@ fn read_bridge_discovery_bounded(path: &Path) -> Option<String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(0x8000 | 0x0800); // O_NOFOLLOW | O_NONBLOCK
     }
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ))
+    ))]
+    compile_error!("Unsupported Unix target: define O_NOFOLLOW | O_NONBLOCK flags explicitly");
     let file = options.open(path).ok()?;
     let fd_meta = file.metadata().ok()?;
     if !fd_meta.file_type().is_file() || fd_meta.len() > MAX_BRIDGE_DISCOVERY_BYTES {
@@ -649,29 +684,47 @@ impl Bridge {
         let gate = shutdown_gate.clone();
         let auth = Arc::new(token.clone());
         let active = Arc::new(AtomicUsize::new(0));
+        const UNAUTH_EVICT_GRACE: Duration = Duration::from_millis(200);
         struct PendingConn {
             stream: TcpStream,
             bytes: Vec<u8>,
+            accepted_at: Instant,
             deadline: Instant,
             probed: bool,
         }
         let thread = thread::spawn(move || {
             let mut pending: VecDeque<PendingConn> = VecDeque::new();
             while !stop.load(Ordering::Acquire) {
-                let mut progressed = false;
+                let mut read_progressed = false;
                 let mut accepted = 0;
                 while accepted < MAX_ACCEPTS_PER_TICK && !stop.load(Ordering::Acquire) {
-                    // Never evict a newly accepted socket that has not yet had a nonblocking
-                    // read pass; wait until the read phase below drains ready connections.
-                    if pending.len() >= MAX_PENDING_UNAUTH_CONNECTIONS
-                        && !pending.front().is_some_and(|c| c.probed)
-                    {
-                        break;
-                    }
+                    let accept_now = Instant::now();
+                    // When at the pending queue cap, only evict an already-probed idle (0-byte)
+                    // socket past its grace window (or past deadline). Never evict fresh sockets
+                    // or sockets actively delivering headers under an unauthenticated connect flood.
+                    let victim_idx = if pending.len() >= MAX_PENDING_UNAUTH_CONNECTIONS {
+                        let idle_victim = pending.iter().position(|c| {
+                            c.probed
+                                && c.bytes.is_empty()
+                                && (accept_now.saturating_duration_since(c.accepted_at)
+                                    >= UNAUTH_EVICT_GRACE
+                                    || accept_now > c.deadline)
+                        });
+                        let expired_victim = idle_victim.or_else(|| {
+                            pending
+                                .iter()
+                                .position(|c| c.probed && accept_now > c.deadline)
+                        });
+                        let Some(idx) = expired_victim else {
+                            break;
+                        };
+                        Some(idx)
+                    } else {
+                        None
+                    };
                     match listener.accept() {
                         Ok((stream, _)) => {
                             accepted += 1;
-                            progressed = true;
                             if stream.set_nonblocking(true).is_err()
                                 || stream
                                     .set_write_timeout(Some(Duration::from_millis(200)))
@@ -679,19 +732,21 @@ impl Bridge {
                             {
                                 continue;
                             }
-                            if pending.len() >= MAX_PENDING_UNAUTH_CONNECTIONS
-                                && let Some(oldest) = pending.pop_front()
+                            if let Some(idx) = victim_idx
+                                && let Some(evicted) = pending.remove(idx)
                             {
                                 respond(
-                                    oldest.stream,
+                                    evicted.stream,
                                     503,
                                     json!({"error":"Bridge busy: too many pending connections"}),
                                 );
                             }
+                            let accepted_at = Instant::now();
                             pending.push_back(PendingConn {
                                 stream,
                                 bytes: Vec::with_capacity(512),
-                                deadline: Instant::now() + UNAUTH_HEADER_TIMEOUT,
+                                accepted_at,
+                                deadline: accepted_at + UNAUTH_HEADER_TIMEOUT,
                                 probed: false,
                             });
                         }
@@ -724,7 +779,7 @@ impl Bridge {
                                 break;
                             }
                             Ok(n) => {
-                                progressed = true;
+                                read_progressed = true;
                                 conn.bytes.extend_from_slice(&chunk[..n]);
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -735,7 +790,7 @@ impl Bridge {
                         }
                     }
                     if let Some(pos) = conn.bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                        progressed = true;
+                        read_progressed = true;
                         let end = pos + 4;
                         let head = match parse_http_head(&conn.bytes[..end]) {
                             Ok(h) => h,
@@ -819,7 +874,9 @@ impl Bridge {
                     }
                 }
                 pending = next_pending;
-                if !progressed {
+                if !read_progressed
+                    && (accepted == 0 || pending.len() >= MAX_PENDING_UNAUTH_CONNECTIONS)
+                {
                     thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -1234,6 +1291,74 @@ mod tests {
         flood_stop.store(true, Ordering::Relaxed);
         let _ = flooder.join();
         drop(flood);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn delayed_write_authenticated_client_survives_connect_flood_and_strict_http_head() {
+        // Strict HTTP head parsing: reject bare LF/control bytes in header values and non-SP whitespace in request line.
+        assert!(parse_http_head(b"GET /state HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n").is_ok());
+        assert_eq!(
+            parse_http_head(b"GET\t/state HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n").err(),
+            Some(400)
+        );
+        assert_eq!(
+            parse_http_head(b"GET /state HTTP/1.1\r\nX-Test: a\nb\r\n\r\n").err(),
+            Some(400)
+        );
+        assert_eq!(
+            parse_http_head(b"GET /state HTTP/1.1\r\nX-Test: a\x00b\r\n\r\n").err(),
+            Some(400)
+        );
+
+        let mut suffix = [0_u8; 8];
+        getrandom::fill(&mut suffix).unwrap();
+        let hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        let base = std::env::temp_dir().join(format!(
+            "omnisynth-bevy-delayed-flood-{}-{hex}",
+            std::process::id()
+        ));
+        let dir = base.join("profile");
+        let (_engine, control) = crate::engine::Engine::new(48000);
+        let bridge = Bridge::start(control, &dir).unwrap();
+        let discovery: Value =
+            serde_json::from_str(&fs::read_to_string(&bridge.path).unwrap()).unwrap();
+        let port = discovery["port"].as_u64().unwrap() as u16;
+        let token = discovery["token"].as_str().unwrap().to_string();
+
+        // Connect an authenticated client WITHOUT writing headers yet, then launch a concurrent
+        // connect flood while the client waits 15ms before sending headers (well within the 200ms
+        // grace window).
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let flooder = thread::spawn(move || {
+            let mut flood = Vec::with_capacity(150);
+            for _ in 0..150 {
+                if let Ok(s) = TcpStream::connect(("127.0.0.1", port)) {
+                    flood.push(s);
+                }
+            }
+            flood
+        });
+        thread::sleep(Duration::from_millis(15));
+        let req = format!(
+            "GET /state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).unwrap();
+
+        let mut buf = [0_u8; 1024];
+        let n = client.read(&mut buf).unwrap();
+        let resp = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 200 "),
+            "delayed-write authenticated client was evicted during grace window by connect flood: {resp}"
+        );
+
+        let flood = flooder.join().unwrap();
+        drop(flood);
+        drop(bridge);
         let _ = fs::remove_dir_all(&base);
     }
 }

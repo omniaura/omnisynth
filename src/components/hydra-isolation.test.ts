@@ -2901,3 +2901,93 @@ test("Pass 71: Hydra runFrameLoop error catch delegates to fault-isolated cleanu
   assert.match(loopMatch[1], /cleanupSketchState\(\);/, "runFrameLoop catch must call cleanupSketchState()");
   assert.doesNotMatch(loopMatch[1], /clearSketchTimers\(\);/, "runFrameLoop catch must not invoke bare teardown steps");
 });
+
+test("Pass 72: Hydra bounds dynamic TypedArray/ImageData 60 Hz source.tick() uploads and reuses staging buffers", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const script = `
+    import assert from "node:assert/strict";
+    import { hardenHydraRuntime } from ${JSON.stringify(pathToFileURL(join(ROOT, "hydra/hardening.ts")).href)};
+    import Output from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href)};
+    import HydraSource from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href)};
+    import GeneratorFactory from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href)};
+
+    const uploadedBufs = [];
+    let subimageCalls = 0;
+    const fakeRegl = Object.assign(() => () => {}, {
+      buffer: () => Object.assign(() => {}, { destroy() {}, subdata() {} }),
+      texture: () => Object.assign(() => {}, {
+        destroy() {},
+        subimage(src) { subimageCalls++; if (src && src.buffer) uploadedBufs.push(src.buffer); },
+        resize() {},
+        width: 64,
+        height: 64,
+      }),
+      framebuffer: (opts) => Object.assign(() => {}, { color: [opts.color], destroy() {}, use() {}, resize() {} }),
+      prop: (k) => ({ __prop: k }),
+      clear() {},
+      frame() { return { cancel() {} }; },
+      destroy() {},
+      on() {},
+    });
+    const fakeCanvas = { width: 64, height: 64 };
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const synth = {
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      render() {}, hush() {}, update: () => {}, afterUpdate: () => {},
+    };
+    const gen = new GeneratorFactory({
+      defaultOutput: outputs[0],
+      defaultUniforms: outputs[0].uniforms,
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    hydraObj.generator = gen;
+    hydraObj.synth = synth;
+    synth.setFunction = gen.setFunction.bind(gen);
+    hardenHydraRuntime(hydraObj, synth);
+
+    // 1. TypedArray source.init() without explicit dynamic defaults to dynamic = false so 60 Hz tick() does not re-upload 16 MiB/frame.
+    const bigBuf = new Uint8Array(16 * 1024 * 1024);
+    synth.s0.init({ src: bigBuf }, { width: 2048, height: 2048 });
+    assert.equal(synth.s0.dynamic, false, "TypedArray source.init() must default dynamic to false");
+    subimageCalls = 0;
+    synth.s0.tick();
+    assert.equal(subimageCalls, 0, "static TypedArray source must not re-upload on tick()");
+
+    // 2. Opting into dynamic: true for an oversized (>4 MiB) TypedArray must throw RangeError on init() and on .dynamic = true.
+    assert.throws(() => { synth.s0.dynamic = true; }, RangeError, "enabling dynamic on 16 MiB TypedArray must throw");
+    assert.throws(
+      () => synth.s1.init({ src: new Uint8Array(5 * 1024 * 1024), dynamic: true }, { width: 1024, height: 1024 }),
+      RangeError,
+      "dynamic TypedArray > 4 MiB must be rejected",
+    );
+
+    // 3. Aggregate dynamic TypedArray bytes across s0..s3 must stay <= 8 MiB.
+    const med = new Uint8Array(3 * 1024 * 1024);
+    synth.s0.init({ src: med, dynamic: true }, { width: 512, height: 512 });
+    synth.s1.init({ src: med, dynamic: true }, { width: 512, height: 512 });
+    assert.throws(
+      () => synth.s2.init({ src: med, dynamic: true }, { width: 512, height: 512 }),
+      RangeError,
+      "3 x 3 MiB dynamic TypedArrays (9 MiB > 8 MiB) must be rejected",
+    );
+
+    // 4. Small dynamic TypedArray ticks cleanly and reuses its private staging ArrayBuffer across ticks.
+    const small = new Uint8Array(64 * 1024);
+    synth.s0.init({ src: small, dynamic: true }, { width: 128, height: 128 });
+    uploadedBufs.length = 0;
+    synth.s0.tick();
+    synth.s0.tick();
+    assert.equal(uploadedBufs.length, 2);
+    assert.equal(uploadedBufs[0], uploadedBufs[1], "source.tick() must reuse its staging ArrayBuffer across frames");
+    assert.notEqual(uploadedBufs[0], small.buffer, "staging buffer must remain isolated from user buffer");
+
+    console.log("HYDRA_PASS72_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 72 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS72_OK/);
+});

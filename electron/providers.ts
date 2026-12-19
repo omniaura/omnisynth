@@ -403,7 +403,19 @@ export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider>
     }
     case "ollama":
       return { baseUrl: info.baseUrl, apiKey: "ollama" };
-    case "custom":
-      return { baseUrl: info.baseUrl, apiKey: getSecret("custom.key") };
+    case "custom": {
+      const rawKeyBaseUrl = getSecret("custom.keyBaseUrl");
+      let boundBaseUrl: string | null = null;
+      if (rawKeyBaseUrl) {
+        try {
+          boundBaseUrl = validateCustomBaseUrl(rawKeyBaseUrl);
+        } catch {
+          boundBaseUrl = null;
+        }
+      }
+      // Only attach `custom.key` when its recorded `custom.keyBaseUrl` matches the active custom base URL.
+      const apiKey = boundBaseUrl === info.baseUrl ? getSecret("custom.key") : undefined;
+      return { baseUrl: info.baseUrl, apiKey };
+    }
   }
 }

@@ -2984,3 +2984,203 @@ test("Pass 71: SVG <feImage href='#nestedSvg'>, AudioWorkletNode parameterData T
   assert.equal(run.status, 0, `Pass 71 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /PASS71_CHILD_OK/);
 });
+
+test("Pass 72: CSS comment token-fusion, Canvas2D font/drop-shadow adjacent-token tokenizer, SVG viewport/drawImage scale, Strudel bmod/nodePools lifecycle, and settling Blob URL cleanup", async () => {
+  // 1. SVG <style> comment token-fusion (`alpha/**/url(#m0)`) must be rejected.
+  const commentFusionMaskSvg = new TextEncoder().encode(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><style>.c0{mask:alpha/**/url(#m0)}</style><defs><mask id="m0"><rect width="256" height="256" fill="white"/></mask></defs><rect class="c0" width="256" height="256" fill="red"/></svg>`,
+  );
+  assert.equal(
+    inspectSvgPayload(commentFusionMaskSvg).ok,
+    false,
+    "SVG <style> alpha/**/url(#m0) comment token-fusion must be rejected",
+  );
+
+  // 2. SVG explicit tiny fixed root viewport with scale-sensitive effects (with and without viewBox) must be rejected.
+  for (const [label, svg] of [
+    [
+      "width=1 height=1 viewBox=0 0 1 1 + filter",
+      `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" viewBox="0 0 1 1"><defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="1" height="1"><feGaussianBlur stdDeviation="64"/></filter></defs><rect width="1" height="1" fill="red" filter="url(#f)"/></svg>`,
+    ],
+    [
+      "width=0.01 height=0.01 viewBox=0 0 0.01 0.01 + filter",
+      `<svg xmlns="http://www.w3.org/2000/svg" width="0.01" height="0.01" viewBox="0 0 0.01 0.01"><defs><filter id="f"><feGaussianBlur stdDeviation="8"/></filter></defs><rect width="0.01" height="0.01" filter="url(#f)"/></svg>`,
+    ],
+    [
+      "width=1 height=1 (no viewBox) + filter",
+      `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><defs><filter id="f"><feGaussianBlur stdDeviation="8"/></filter></defs><rect width="1" height="1" filter="url(#f)"/></svg>`,
+    ],
+  ] as const) {
+    assert.equal(
+      inspectSvgPayload(new TextEncoder().encode(svg)).ok,
+      false,
+      `tiny fixed root SVG (${label}) must be rejected`,
+    );
+  }
+  // Pure vector tiny SVG icon (no filters/masks/patterns/markers) remains allowed.
+  assert.equal(
+    inspectSvgPayload(
+      new TextEncoder().encode(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>`),
+    ).ok,
+    true,
+    "pure vector small SVG icon without scale-sensitive effects must remain allowed",
+  );
+
+  // 3. Strudel sanitizeStrudelHapValue caps bmod to MAX_STRUDEL_HAP_BMODS (2) and charges workletBudget.
+  const { MAX_STRUDEL_HAP_BMODS, sanitizeStrudelHapValue } = await import("../../shared/strudel-sandbox.ts");
+  assert.equal(MAX_STRUDEL_HAP_BMODS, 2);
+  const bmodEntries: Record<string, unknown> = { __ids: Array.from({ length: 16 }, (_, i) => `b${i}`) };
+  for (let i = 0; i < 16; i++) bmodEntries[`b${i}`] = { control: "gain", bus: 0 };
+  const sanitizedBmodHap = sanitizeStrudelHapValue({ s: "sine", bmod: bmodEntries });
+  const cleanBmod = sanitizedBmodHap.bmod as { __ids: string[] };
+  assert.equal(cleanBmod.__ids.length, MAX_STRUDEL_HAP_BMODS, "bmod per hap must be capped at MAX_STRUDEL_HAP_BMODS");
+
+  // 4. strudel/main.ts settling-eval setTimeout cleanup revokes tracked Blob URLs synchronously and in microtask.
+  const strudelMainSrc = readFileSync(resolve(import.meta.dirname, "../../strudel/main.ts"), "utf8");
+  const settlingBlock = strudelMainSrc.match(/if \(isSettling\) \{([\s\S]*?)evalReverbGenerations = 0;\s*\}\s*\},\s*\]\);/);
+  assert.ok(settlingBlock, "strudel/main.ts settling-eval cleanup block must exist");
+  const blobRevokeMatches = settlingBlock[1].match(/graphicsGuards\.revokeTrackedBlobUrls\(\);/g) ?? [];
+  assert.equal(
+    blobRevokeMatches.length,
+    2,
+    "strudel/main.ts settling-eval cleanup must call graphicsGuards.revokeTrackedBlobUrls() in both sync finally and microtask",
+  );
+
+  // 5. Child-process runtime tests for Canvas2D filter/font tokenizers, CSSStyleSheet.replace @import/**/,
+  //    drawImage SVG magnification, and installSuperdoughAudioNodeLifecycleGuards (bus disconnect & nodePools strip).
+  const repoRoot = resolve(import.meta.dirname, "../..");
+  const childScript = `
+    import assert from "node:assert/strict";
+    import { installGraphicsAllocationGuards } from ${JSON.stringify(join(repoRoot, "shared/graphics-budget.ts"))};
+    import { installSuperdoughAudioNodeLifecycleGuards } from ${JSON.stringify(join(repoRoot, "shared/strudel-sandbox.ts"))};
+
+    class FakeCanvasRenderingContext2D {
+      constructor() {
+        this._filter = "none";
+        this._font = "10px sans-serif";
+        this._scaleX = 1;
+        this._scaleY = 1;
+        this.draws = 0;
+      }
+      get filter() { return this._filter; }
+      set filter(v) { this._filter = v; }
+      get font() { return this._font; }
+      set font(v) { this._font = v; }
+      getTransform() { return { a: this._scaleX, b: 0, c: 0, d: this._scaleY }; }
+      drawImage() { this.draws++; }
+    }
+    class FakeHTMLImageElement {
+      constructor(src, nw, nh) { this._src = src; this._nw = nw; this._nh = nh; }
+      get src() { return this._src; }
+      get currentSrc() { return this._src; }
+      get naturalWidth() { return this._nw; }
+      get naturalHeight() { return this._nh; }
+    }
+    class FakeCSSStyleSheet {
+      async replace(css) { return this; }
+    }
+
+    globalThis.CanvasRenderingContext2D = FakeCanvasRenderingContext2D;
+    globalThis.HTMLImageElement = FakeHTMLImageElement;
+    globalThis.CSSStyleSheet = FakeCSSStyleSheet;
+
+    installGraphicsAllocationGuards({
+      asyncEpoch: { getEpoch: () => 1, isActive: () => true },
+    });
+
+    const ctx = new FakeCanvasRenderingContext2D();
+    // A. Canvas2D drop-shadow comment-fusion and adjacent-token bypasses must throw RangeError.
+    for (const badFilter of [
+      "drop-shadow(red/**/9999999px 0px 1024px)",
+      "drop-shadow(red+9999999px 0px 1024px)",
+      "drop-shadow(#000+9999999px 0px 1024px)",
+      "drop-shadow(red.5px 0px 1024px)",
+    ]) {
+      assert.throws(() => { ctx.filter = badFilter; }, RangeError, "must reject filter: " + badFilter);
+    }
+    for (const okFilter of [
+      "drop-shadow(red 4px 4px 8px)",
+      "drop-shadow(#00ffaa 2px 2px 4px)",
+      "drop-shadow(rgba(0, 0, 0, 0.5) 2px 2px 4px)",
+    ]) {
+      ctx.filter = okFilter;
+      assert.equal(ctx.filter, okFilter);
+    }
+
+    // B. Canvas2D ctx.font adjacent-token bypasses must throw RangeError while benign shorthands pass.
+    for (const badFont of [
+      "bold+999999px sans-serif",
+      "italic+99999in sans-serif",
+      "normal+100000em sans-serif",
+      "bold.5em sans-serif",
+      "700+99999px sans-serif",
+    ]) {
+      assert.throws(() => { ctx.font = badFont; }, RangeError, "must reject font: " + badFont);
+    }
+    for (const okFont of [
+      "bold 16px sans-serif",
+      "italic 14px/1.5 sans-serif",
+      '12px/150% "Helvetica Neue", sans-serif',
+      "700 24px/2em monospace",
+    ]) {
+      ctx.font = okFont;
+      assert.equal(ctx.font, okFont);
+    }
+
+    // C. Reused-frame CSSStyleSheet.prototype.replace must reject @import/**/url(...).
+    const sheet = new FakeCSSStyleSheet();
+    await assert.rejects(
+      () => sheet.replace('@import/**/url("https://example.com/a.css");'),
+      RangeError,
+      "CSSStyleSheet.replace must reject @import/**/url(...)",
+    );
+
+    // D. drawImage must reject >64x magnification of SVG-backed HTMLImageElement (both direct and via CTM).
+    const svgImg = new FakeHTMLImageElement("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32'/>", 32, 32);
+    assert.throws(() => ctx.drawImage(svgImg, 0, 0, 4096, 4096), RangeError, "128x SVG drawImage must throw");
+    ctx._scaleX = 100;
+    assert.throws(() => ctx.drawImage(svgImg, 0, 0, 32, 32), RangeError, "100x CTM SVG drawImage must throw");
+    ctx._scaleX = 1;
+    ctx.drawImage(svgImg, 0, 0, 64, 64);
+    assert.equal(ctx.draws, 1, "2x SVG drawImage must pass");
+
+    // E. installSuperdoughAudioNodeLifecycleGuards disconnects bus->target edges on target.disconnect()
+    //    and strips Symbol('nodePoolKey') before releaseNodeToPool() inspects it.
+    class FakeAudioNode {
+      constructor(name) {
+        this.name = name;
+        this.connectedTo = new Set();
+      }
+      connect(dest) {
+        this.connectedTo.add(dest);
+        return dest;
+      }
+      disconnect(dest) {
+        if (dest !== undefined) this.connectedTo.delete(dest);
+        else this.connectedTo.clear();
+      }
+    }
+    const audioGlobal = { AudioNode: FakeAudioNode };
+    const lifecycle = installSuperdoughAudioNodeLifecycleGuards(audioGlobal);
+    const bus0 = new FakeAudioNode("bus0");
+    const controller = { buses: {}, getBus(idx) { this.buses[idx] ??= bus0; return this.buses[idx]; } };
+    lifecycle.trackBusController(controller);
+    const busRef = controller.getBus(0);
+    const shifted = new FakeAudioNode("shifted");
+    const POOL_KEY = Symbol("nodePoolKey");
+    shifted[POOL_KEY] = "filter";
+    busRef.connect(shifted);
+    assert.equal(busRef.connectedTo.has(shifted), true);
+    shifted.disconnect();
+    assert.equal(busRef.connectedTo.has(shifted), false, "shifted.disconnect() must automatically disconnect busRef -> shifted");
+    assert.equal(shifted[POOL_KEY], undefined, "disconnect() must strip Symbol('nodePoolKey') before nodePools retention");
+
+    console.log("PASS72_CHILD_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", childScript], {
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.equal(run.status, 0, `Pass 72 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /PASS72_CHILD_OK/);
+});

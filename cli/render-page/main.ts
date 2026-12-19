@@ -54,6 +54,7 @@ import {
   captureStrudelSoundMapBaseline,
   createGlobalBaselineScrubber,
   hardenSuperdoughSoundMap,
+  installSuperdoughAudioNodeLifecycleGuards,
   lockSandboxBuiltins,
   lockdownStrudelPatternPrototype,
   lockdownStrudelScope,
@@ -1578,8 +1579,11 @@ scopedListeners = installScopedEventListeners({
   },
 });
 scopedAddEventListener = EventTarget.prototype.addEventListener;
+// Harden Superdough bus-modulator fan-out teardown and disable cross-context nodePools reuse
+// BEFORE lockWebAudioPrototypes() seals AudioNode.prototype.{connect,disconnect}.
+const superdoughNodeLifecycle = installSuperdoughAudioNodeLifecycleGuards();
 // Seal Web Audio constructors, prototypes, and EventTarget listener hooks after all host
-// wrappers (`installAudioAllocationGuards`, `onended`/`addEventListener`, `createReverb`) are installed.
+// wrappers (`installAudioAllocationGuards`, `onended`/`addEventListener`, `createReverb`, `superdoughNodeLifecycle`) are installed.
 lockWebAudioPrototypes();
 
 async function impulseResponsesReady(timeoutMs = 30000): Promise<void> {
@@ -1753,6 +1757,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
     }
   }
   const controller = (webaudio as unknown as { getSuperdoughAudioController?: () => { getOrbit: (n: number, channels: number[]) => unknown } }).getSuperdoughAudioController?.();
+  superdoughNodeLifecycle.trackBusController(controller);
   const sortedOrbits: number[] = [];
   const orbitIter = _ReflectApply(_SetValues, orbitNums, []) as IterableIterator<number>;
   for (;;) {

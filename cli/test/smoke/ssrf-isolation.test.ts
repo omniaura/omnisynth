@@ -5597,3 +5597,71 @@ test("Pass 71 (Chromium): CSS NUL-byte <style> blob:#fragment/@import bypass, Wo
     await host.close();
   }
 });
+
+test("Pass 72 (Chromium): CSS comment token-fusion, Canvas2D font/drop-shadow adjacent tokens, and reused-page Superdough nodePools isolation", async () => {
+  const host = await openRenderHost({ seed: 72, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    const checkRes = (await invokeRender(host.page, "check", {
+      code: `
+        const c = new OffscreenCanvas(64, 64);
+        const ctx = c.getContext('2d');
+        for (const badFilter of [
+          'drop-shadow(red/**/9999999px 0px 1024px)',
+          'drop-shadow(red+9999999px 0px 1024px)',
+          'drop-shadow(#000+9999999px 0px 1024px)',
+        ]) {
+          let blocked = false;
+          try { ctx.filter = badFilter; } catch (e) { blocked = e instanceof RangeError; }
+          if (!blocked) throw new Error('filter bypass not blocked: ' + badFilter);
+        }
+        for (const badFont of [
+          'bold+999999px sans-serif',
+          'italic+99999in sans-serif',
+          'normal+100000em sans-serif',
+          '700+99999px sans-serif',
+        ]) {
+          let blocked = false;
+          try { ctx.font = badFont; } catch (e) { blocked = e instanceof RangeError; }
+          if (!blocked) throw new Error('font bypass not blocked: ' + badFont);
+        }
+        ctx.font = 'bold 16px/1.5 sans-serif';
+        const sheet = new CSSStyleSheet();
+        let importBlocked = false;
+        try {
+          await sheet.replace('@import/**/url("https://example.com/a.css");');
+        } catch (e) {
+          importBlocked = e instanceof RangeError;
+        }
+        if (!importBlocked) throw new Error('CSSStyleSheet.replace @import/**/ bypass not blocked');
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(checkRes.ok, true, `Pass 72 Chromium CSS/Canvas2D check failed: ${checkRes.error ?? ""}`);
+
+    // Reused render page: two consecutive renders using BiquadFilterNode (.lpf) must both succeed
+    // with zero skipped voices (proving Superdough nodePools no longer reuses stale OfflineAudioContext filters).
+    const r1 = (await invokeRender(host.page, "renderStrudel", {
+      id: "p72-1",
+      code: `s("sine").lpf(800)`,
+      seconds: 0.25,
+      sampleRate: 24000,
+      seed: 72,
+    })) as { ok: boolean; error?: string | null; skippedVoices?: number };
+    assert.equal(r1.ok, true, `Pass 72 reused-page render 1 failed: ${r1.error ?? ""}`);
+    assert.equal(r1.skippedVoices ?? 0, 0, "render 1 must not skip voices");
+
+    const r2 = (await invokeRender(host.page, "renderStrudel", {
+      id: "p72-2",
+      code: `s("sine").lpf(800)`,
+      seconds: 0.25,
+      sampleRate: 24000,
+      seed: 72,
+    })) as { ok: boolean; error?: string | null; skippedVoices?: number };
+    assert.equal(r2.ok, true, `Pass 72 reused-page render 2 failed: ${r2.error ?? ""}`);
+    assert.equal(r2.skippedVoices ?? 0, 0, "render 2 on reused page must not hit InvalidAccessError from stale nodePools filters");
+  } finally {
+    await host.close();
+  }
+});

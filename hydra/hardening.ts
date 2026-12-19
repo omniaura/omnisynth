@@ -37,6 +37,7 @@ const _MathMin = Math.min;
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
 const _WeakMapSet = WeakMap.prototype.set;
+const _WeakMapDelete = WeakMap.prototype.delete;
 const _WeakSet = WeakSet;
 const _WeakSetAdd = WeakSet.prototype.add;
 const _WeakSetHas = WeakSet.prototype.has;
@@ -550,6 +551,10 @@ const ALLOWED_HYDRA_SOURCE_INIT_PARAMS = new _Set<string>([
 ]);
 const MAX_HYDRA_SOURCE_DIM = 4096;
 const MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES = 64 * 1024 * 1024;
+/** Maximum byte size for a single dynamic (`dynamic: true`) TypedArray/ImageData source re-uploaded at 60 Hz. */
+const MAX_HYDRA_DYNAMIC_SOURCE_BYTES = 4 * 1024 * 1024;
+/** Maximum aggregate byte size across all dynamic (`dynamic: true`) TypedArray/ImageData sources (`s0..s3`) per frame. */
+const MAX_HYDRA_DYNAMIC_TOTAL_BYTES = 8 * 1024 * 1024;
 
 function assertSafeHydraGlsl(
   glsl: unknown,
@@ -1589,6 +1594,7 @@ export function hardenHydraRuntime(
   const sourceHeightMap = new _WeakMap<object, number>();
   const sourceCanvasesMap = new _WeakMap<object, Record<string, unknown>>();
   const sourceTextureCreators = new _WeakMap<object, (o: unknown) => unknown>();
+  const sourceStagingBufMap = new _WeakMap<object, ArrayBuffer>();
   const hardenedSources = new _WeakSet<object>();
   for (let i = 0; i < 4; i++) {
     const s = synth[`s${i}`];
@@ -1627,6 +1633,7 @@ export function hardenHydraRuntime(
         hostOutputResourceDepth = savedDepth;
       }
       _ReflectApply(_WeakMapSet, sourceSrcMap, [this, null]);
+      _ReflectApply(_WeakMapDelete, sourceStagingBufMap, [this]);
       const mkTex = (_ReflectApply(_WeakMapGet, sourceTextureCreators, [this]) as ((o: unknown) => unknown) | undefined) ?? capturedReglTexture;
       if (mkTex) {
         const prevTex = _ReflectApply(_WeakMapGet, sourceTexMap, [this]);
@@ -1805,7 +1812,55 @@ export function hardenHydraRuntime(
       }
     }
   };
-  const snapshotHydraTypedArray = (view: ArrayBufferView, label: string): ArrayBufferView => {
+  const readHydraRawCpuSourceBytes = (srcVal: unknown): number => {
+    if (!srcVal || typeof srcVal !== "object") return 0;
+    if (_imageDataDataGet && hasNativeBrand(srcVal, _imageDataDataGet)) {
+      const pixels = _ReflectApply(_imageDataDataGet, srcVal, []) as ArrayBufferView | undefined;
+      if (pixels && _isArrayBufferView(pixels) && _typedArrayByteLengthGet) {
+        const bl = _ReflectApply(_typedArrayByteLengthGet, pixels, []) as number;
+        return _isFinite(bl) && bl > 0 ? bl : 0;
+      }
+      return 0;
+    }
+    if (_isArrayBufferView(srcVal) && _typedArrayByteLengthGet) {
+      const bl = _ReflectApply(_typedArrayByteLengthGet, srcVal, []) as number;
+      return _isFinite(bl) && bl > 0 ? bl : 0;
+    }
+    return 0;
+  };
+  const assertHydraDynamicSourceBudget = (
+    targetSrcObj: object,
+    candidateSrc: unknown,
+    candidateDynamic: boolean,
+    label: string,
+  ): void => {
+    if (!candidateDynamic) return;
+    const candidateBytes = readHydraRawCpuSourceBytes(candidateSrc);
+    if (candidateBytes <= 0) return;
+    if (candidateBytes > MAX_HYDRA_DYNAMIC_SOURCE_BYTES) {
+      throw new _RangeError(
+        `${label} dynamic TypedArray/ImageData exceeds maximum per-frame upload limit (${MAX_HYDRA_DYNAMIC_SOURCE_BYTES} bytes).`,
+      );
+    }
+    let totalBytes = candidateBytes;
+    for (let si = 0; si < 4; si++) {
+      const other = synth[`s${si}`];
+      if (!other || typeof other !== "object" || other === targetSrcObj) continue;
+      if ((_ReflectApply(_WeakMapGet, sourceDynamicMap, [other]) as boolean | undefined) !== true) continue;
+      totalBytes += readHydraRawCpuSourceBytes(_ReflectApply(_WeakMapGet, sourceSrcMap, [other]));
+      if (totalBytes > MAX_HYDRA_DYNAMIC_TOTAL_BYTES) {
+        throw new _RangeError(
+          `${label} aggregate dynamic TypedArray/ImageData sources exceed per-frame upload limit (${MAX_HYDRA_DYNAMIC_TOTAL_BYTES} bytes).`,
+        );
+      }
+    }
+  };
+  const snapshotHydraTypedArray = (
+    view: ArrayBufferView,
+    label: string,
+    maxBytes = MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES,
+    stagingOwner?: object,
+  ): ArrayBufferView => {
     const proto = _ObjectGetPrototypeOf(view) as object | null;
     const ctor = proto
       ? (_ReflectApply(_MapGet, _REGL_TYPED_ARRAY_CTORS, [proto]) as ReglTypedArrayCtor | undefined)
@@ -1816,13 +1871,25 @@ export function hardenHydraRuntime(
     const byteLength = _ReflectApply(_typedArrayByteLengthGet, view, []) as number;
     const byteOffset = _ReflectApply(_typedArrayByteOffsetGet, view, []) as number;
     const buffer = _ReflectApply(_typedArrayBufferGet, view, []) as ArrayBufferLike;
-    if (!_isFinite(byteLength) || byteLength < 0 || byteLength > MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES) {
+    if (!_isFinite(byteLength) || byteLength < 0 || byteLength > maxBytes) {
       throw new _RangeError(`${label} TypedArray exceeds maximum texture byte limit.`);
     }
-    // Copy into a fresh private fixed-length ArrayBuffer so neither `Object.setPrototypeOf`
+    // Copy into a private fixed-length ArrayBuffer so neither `Object.setPrototypeOf`
     // NDArray forgery nor `ResizableArrayBuffer.prototype.resize` TOCTOU can mutate `data`
-    // between validation and regl texture upload.
-    const copyBuf = new _ArrayBuffer(byteLength);
+    // between validation and regl texture upload. Reuse a per-source staging buffer during
+    // 60 Hz `source.tick()` uploads to avoid per-frame heap churn.
+    let copyBuf: ArrayBuffer;
+    if (stagingOwner) {
+      const existing = _ReflectApply(_WeakMapGet, sourceStagingBufMap, [stagingOwner]) as ArrayBuffer | undefined;
+      if (existing && existing.byteLength === byteLength) {
+        copyBuf = existing;
+      } else {
+        copyBuf = new _ArrayBuffer(byteLength);
+        _ReflectApply(_WeakMapSet, sourceStagingBufMap, [stagingOwner, copyBuf]);
+      }
+    } else {
+      copyBuf = new _ArrayBuffer(byteLength);
+    }
     if (byteLength > 0) {
       const dst = new _Uint8Array(copyBuf);
       const srcBytes = new _Uint8Array(buffer, byteOffset, byteLength);
@@ -1833,6 +1900,8 @@ export function hardenHydraRuntime(
   const snapshotHydraImageData = (
     srcVal: object,
     label: string,
+    maxBytes = MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES,
+    stagingOwner?: object,
   ): { data: ArrayBufferView; width: number; height: number } | null => {
     if (!_imageDataDataGet || !hasNativeBrand(srcVal, _imageDataDataGet)) return null;
     const pixels = _ReflectApply(_imageDataDataGet, srcVal, []) as Uint8ClampedArray | undefined;
@@ -1852,7 +1921,7 @@ export function hardenHydraRuntime(
       throw new _RangeError(`${label} ImageData dimensions exceed maximum texture limit (${MAX_HYDRA_SOURCE_DIM}).`);
     }
     return {
-      data: snapshotHydraTypedArray(pixels, label),
+      data: snapshotHydraTypedArray(pixels, label, maxBytes, stagingOwner),
       width: _MathFloor(w),
       height: _MathFloor(h),
     };
@@ -1964,16 +2033,27 @@ export function hardenHydraRuntime(
             }
             if (hasSrc) {
               assertSafeHydraSourceSrc(srcVal, "Hydra source.init() src");
+              const isRawCpuSrc = readHydraRawCpuSourceBytes(srcVal) > 0;
+              // Default `dynamic` to `false` for raw TypedArray/ImageData sources unless explicitly opted in
+              // so static pixel uploads do not re-copy and re-upload huge textures at 60 Hz inside the host loop.
+              const effectiveDynamic = hasDynamic
+                ? Boolean(dynamicVal)
+                : isRawCpuSrc
+                  ? false
+                  : Boolean(_ReflectApply(_WeakMapGet, sourceDynamicMap, [this]) ?? true);
+              assertHydraDynamicSourceBudget(this, srcVal, effectiveDynamic, "Hydra source.init() src");
+              const snapLimit = effectiveDynamic ? MAX_HYDRA_DYNAMIC_SOURCE_BYTES : MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES;
               const imgSnap =
                 srcVal && typeof srcVal === "object"
-                  ? snapshotHydraImageData(srcVal, "Hydra source.init() src")
+                  ? snapshotHydraImageData(srcVal, "Hydra source.init() src", snapLimit)
                   : null;
               const uploadSrc = imgSnap
                 ? imgSnap.data
                 : srcVal && typeof srcVal === "object" && _isArrayBufferView(srcVal)
-                  ? snapshotHydraTypedArray(srcVal, "Hydra source.init() src")
+                  ? snapshotHydraTypedArray(srcVal, "Hydra source.init() src", snapLimit)
                   : srcVal;
               _ReflectApply(_WeakMapSet, sourceSrcMap, [this, srcVal]);
+              _ReflectApply(_WeakMapSet, sourceDynamicMap, [this, effectiveDynamic]);
               const mkTex = (_ReflectApply(_WeakMapGet, sourceTextureCreators, [this]) as ((o: unknown) => unknown) | undefined) ?? capturedReglTexture;
               if (mkTex) {
                 const prevTex = _ReflectApply(_WeakMapGet, sourceTexMap, [this]);
@@ -1985,8 +2065,9 @@ export function hardenHydraRuntime(
                 _ReflectApply(_WeakMapSet, sourceTexMap, [this, nextTex]);
                 if (prevTex && prevTex !== nextTex) destroySourceTexture(prevTex);
               }
-            }
-            if (hasDynamic) {
+            } else if (hasDynamic) {
+              const curSrc = _ReflectApply(_WeakMapGet, sourceSrcMap, [this]);
+              assertHydraDynamicSourceBudget(this, curSrc, Boolean(dynamicVal), "Hydra source.init() dynamic");
               _ReflectApply(_WeakMapSet, sourceDynamicMap, [this, Boolean(dynamicVal)]);
             }
             return undefined;
@@ -2020,11 +2101,12 @@ export function hardenHydraRuntime(
               tex.resize(dims.w, dims.h ?? tex.height);
             }
             if (typeof tex.subimage === "function") {
-              const imgSnap = snapshotHydraImageData(src, "Hydra source.tick() src");
+              assertHydraDynamicSourceBudget(this, src, true, "Hydra source.tick() src");
+              const imgSnap = snapshotHydraImageData(src, "Hydra source.tick() src", MAX_HYDRA_DYNAMIC_SOURCE_BYTES, this);
               const uploadSrc = imgSnap
                 ? imgSnap.data
                 : _isArrayBufferView(src)
-                  ? snapshotHydraTypedArray(src, "Hydra source.tick() src")
+                  ? snapshotHydraTypedArray(src, "Hydra source.tick() src", MAX_HYDRA_DYNAMIC_SOURCE_BYTES, this)
                   : src;
               tex.subimage(uploadSrc);
             }
@@ -2181,8 +2263,26 @@ export function hardenHydraRuntime(
       });
     }
     for (const [field, map, coerce] of [
-      ["src", sourceSrcMap, (v: unknown) => { assertSafeHydraSourceSrc(v, "Hydra source.src"); return v; }],
-      ["dynamic", sourceDynamicMap, (v: unknown) => Boolean(v)],
+      [
+        "src",
+        sourceSrcMap,
+        (self: object, v: unknown) => {
+          assertSafeHydraSourceSrc(v, "Hydra source.src");
+          const dyn = (_ReflectApply(_WeakMapGet, sourceDynamicMap, [self]) as boolean | undefined) === true;
+          assertHydraDynamicSourceBudget(self, v, dyn, "Hydra source.src");
+          return v;
+        },
+      ],
+      [
+        "dynamic",
+        sourceDynamicMap,
+        (self: object, v: unknown) => {
+          const nextDyn = Boolean(v);
+          const curSrc = _ReflectApply(_WeakMapGet, sourceSrcMap, [self]);
+          assertHydraDynamicSourceBudget(self, curSrc, nextDyn, "Hydra source.dynamic");
+          return nextDyn;
+        },
+      ],
     ] as const) {
       const d = _ObjectGetOwnPropertyDescriptor(srcObj, field);
       if (!d || d.configurable !== false) {
@@ -2193,7 +2293,7 @@ export function hardenHydraRuntime(
             return _ReflectApply(_WeakMapGet, map, [this]);
           },
           set(this: object, v: unknown) {
-            _ReflectApply(_WeakMapSet, map, [this, coerce(v)]);
+            _ReflectApply(_WeakMapSet, map, [this, coerce(this, v)]);
           },
         });
       }
@@ -3813,6 +3913,7 @@ export function hardenHydraRuntime(
       if (srcObj && typeof srcObj === "object") {
         _ReflectApply(_WeakMapSet, sourceSrcMap, [srcObj, null]);
         _ReflectApply(_WeakMapSet, sourceDynamicMap, [srcObj, true]);
+        _ReflectApply(_WeakMapDelete, sourceStagingBufMap, [srcObj]);
         _ReflectApply(_WeakMapSet, sourceWidthMap, [srcObj, synthWidth]);
         _ReflectApply(_WeakMapSet, sourceHeightMap, [srcObj, synthHeight]);
         // Replace `sN.canvases` with a brand-new null-prototype dictionary instead of deleting

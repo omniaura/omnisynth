@@ -10031,7 +10031,7 @@ test("Pass 39: worklet escaped-await lexer, raw-FLAC/ADTS & MP4 zero-delta elst 
 
   const mainSrc = readFileSync(resolve(process.cwd(), "electron/main.ts"), "utf8");
   assert.match(mainSrc, /appendSwitch\("host-resolver-rules", "MAP \* ~NOTFOUND, EXCLUDE 127\.0\.0\.1"\)/);
-  assert.match(mainSrc, /if \(prevNormalized !== validatedUrl\) \{\s*clearCustomKey = true;[\s\S]*?del: clearCustomKey \? \["custom\.key"\] : \[\]/);
+  assert.match(mainSrc, /if \(prevNormalized !== validatedUrl\) \{\s*clearCustomKey = true;[\s\S]*?del: clearCustomKey \? \["custom\.key", "custom\.keyBaseUrl"\] : \[\]/);
 
   const home = "/Users/testuser";
   const attachOpts = {
@@ -21270,4 +21270,75 @@ test("Pass 70: postfix ++/-- worklet lexer bypass, bridge generate queue/memory 
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
   assert.equal(run.status, 0, `Pass 70 frame subprocess failed:\n${run.stderr}`);
   assert.equal(run.stdout.trim(), "PASS70_FRAME_OK");
+});
+
+test("Pass 72: Ditto logout/deviceLogin synchronous credential wipe before async revocation, custom.keyBaseUrl binding, and broadened macOS ~/Library attachment denylist", () => {
+  // 1. Ditto logout() and deviceLogin() commit must snapshot revocation metadata, advance loginGeneration,
+  //    and wipe/commit secrets synchronously BEFORE awaiting remote DELETE revocation.
+  const dittoSrc = readFileSync(resolve(process.cwd(), "electron/ditto.ts"), "utf8");
+  const logoutMatch = dittoSrc.match(/export async function logout\(\): Promise<void> \{([\s\S]*?)\n\}/);
+  assert.ok(logoutMatch, "logout() must exist in electron/ditto.ts");
+  const logoutBody = logoutMatch[1];
+  const delIdx = logoutBody.indexOf("updateSecrets(");
+  const revokeIdx = logoutBody.indexOf("await revokeKeySnapshot(");
+  assert.ok(delIdx >= 0 && revokeIdx > delIdx, "logout() must delete secrets synchronously before awaiting remote revocation");
+
+  const loginOkMatch = dittoSrc.match(/case "ok": \{([\s\S]*?)return;\s*\}/);
+  assert.ok(loginOkMatch, "deviceLogin ok branch must exist in electron/ditto.ts");
+  const loginOkBody = loginOkMatch[1];
+  const genBumpIdx = loginOkBody.indexOf("loginGeneration++;");
+  const commitIdx = loginOkBody.indexOf("updateSecrets(");
+  const loginRevokeIdx = loginOkBody.indexOf("await revokeKeySnapshot(");
+  assert.ok(
+    genBumpIdx >= 0 && commitIdx > genBumpIdx && loginRevokeIdx > commitIdx,
+    "deviceLogin() must advance loginGeneration and commit new account key synchronously before awaiting previous key revocation",
+  );
+
+  // Settings.tsx signOut() must set busy state so concurrent endpoint actions are disabled while signing out.
+  const settingsSrc = readFileSync(resolve(process.cwd(), "src/components/Settings.tsx"), "utf8");
+  const signOutMatch = settingsSrc.match(/async function signOut\(\): Promise<void> \{([\s\S]*?)\n  \}/);
+  assert.ok(signOutMatch, "signOut() must exist in Settings.tsx");
+  assert.match(signOutMatch[1], /setBusy\("Signing out/);
+  assert.match(signOutMatch[1], /finally\s*\{\s*setBusy\(null\);/);
+
+  // 2. custom.key is origin/path-bound via custom.keyBaseUrl and purged even when custom.baseUrl is missing/undecryptable.
+  const mainSrc = readFileSync(resolve(process.cwd(), "electron/main.ts"), "utf8");
+  const providersSrc = readFileSync(resolve(process.cwd(), "electron/providers.ts"), "utf8");
+  assert.match(mainSrc, /"custom\.keyBaseUrl": boundBaseUrl/);
+  assert.match(mainSrc, /del:\s*\["custom\.key", "custom\.keyBaseUrl"\]/);
+  const prevBaseBlock = mainSrc.match(/if \(prevBaseUrl\) \{([\s\S]*?)\n    \}/);
+  assert.ok(prevBaseBlock, "prevBaseUrl normalization block must exist");
+  assert.doesNotMatch(
+    prevBaseBlock[1],
+    /clearCustomKey/,
+    "providersSetCustom must not gate clearCustomKey inside if (prevBaseUrl)",
+  );
+  assert.match(providersSrc, /getSecret\("custom\.keyBaseUrl"\)/);
+  assert.match(providersSrc, /boundBaseUrl === info\.baseUrl \? getSecret\("custom\.key"\) : undefined/);
+
+  // 3. Broadened macOS ~/Library attachment denylist blocks Containers, Preferences, Caches, Accounts, HTTPStorages, WebKit, Logs, and unlisted Application Support apps.
+  const home = "/Users/testuser";
+  const attachOpts = {
+    home,
+    resolveReal: (p: string) => p,
+    isRegularFile: () => true,
+  };
+  for (const blocked of [
+    `${home}/Library/Containers/com.example.app/Data/tokens.json`,
+    `${home}/Library/Preferences/com.example.plist.txt`,
+    `${home}/Library/Caches/com.example.app/session.json`,
+    `${home}/Library/Accounts/accounts.txt`,
+    `${home}/Library/HTTPStorages/com.example/cookies.txt`,
+    `${home}/Library/WebKit/WebsiteData/local.json`,
+    `${home}/Library/Logs/app.txt`,
+    `${home}/Library/Application Support/Discord/Local Storage/token.txt`,
+    `${home}/Library/Application Support/Postman/config.json`,
+  ]) {
+    assert.equal(resolveAllowedBridgeAttachmentPath(blocked, attachOpts).ok, false, `must block ${blocked}`);
+  }
+  assert.equal(
+    resolveAllowedBridgeAttachmentPath(`${home}/Music/stems/notes.txt`, attachOpts).ok,
+    true,
+    "ordinary ~/Music files must remain allowed",
+  );
 });

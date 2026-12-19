@@ -15,12 +15,6 @@ export interface HeydittoCliConfig {
 const MAX_CLI_CONFIG_BYTES = 64 * 1024;
 
 function trustedUserHome(): string {
-  try {
-    const info = userInfo();
-    if (info && typeof info.homedir === "string" && info.homedir.trim()) return info.homedir;
-  } catch {
-    /* fallback to os.homedir() */
-  }
   return homedir();
 }
 

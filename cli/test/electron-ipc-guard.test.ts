@@ -21594,6 +21594,13 @@ test("Pass 73: SVG blob/whitespace drawImage/createPattern/createImageBitmap sca
     globalThis.Performance = MockPerformance;
     Object.defineProperty(globalThis, "performance", { value: perf, configurable: true, writable: true });
 
+    // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+    // installUntrustedFrameSandbox() deletes globalThis.WebAssembly.
+    if (typeof fetch === "function") {
+      try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 50));
+
     installUntrustedFrameSandbox({ label: "test frame" });
     assert.throws(() => perf.measureUserAgentSpecificMemory(), /disabled/i);
 

@@ -8,7 +8,7 @@
  */
 import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { clampFiniteSample, round } from "./dsp.ts";
+import { clampFiniteSample, integratedLoudness, round } from "./dsp.ts";
 import { sanitizeCliText } from "../shared/sanitize.ts";
 import { bandSurvival, phoneLinear, phoneProfile, type BandSurvival } from "./phone.ts";
 import {
@@ -325,7 +325,7 @@ function classify(
   const shares = bandShares(spec);
   const flat = spec.flatness ?? spectralFrames([m], sampleRate, { flatness: true, skipBands: true }).flatness ?? 0;
   const c = centroid(spec);
-  const lufs = loudnessStats(channels, sampleRate).integratedLufs;
+  const lufs = round(integratedLoudness(channels, sampleRate));
   const low = shares.sub + shares.low;
   const decay = medianDecayMs(m, sampleRate);
   let role: StemRole["role"];
@@ -635,34 +635,54 @@ function maskingRuns(stems: StemSpec[], grid: WindowGrid, roleByName?: Map<strin
   const den = new Float64Array(nA * nT);
   const pa = new Float64Array(nA * nT);
   const pb = new Float64Array(nA * nT);
-  // Retain bounded top-K runs (overall + finding-eligible) so 64-stem × fine-grid inputs
-  // never materialize millions of discarded MaskingRun objects or blow up sorting CPU.
+  // Retain bounded top-K runs (overall + finding-eligible) using a tracked floor so
+  // 64-stem × fine-grid inputs short-circuit dominated runs before allocating objects/strings.
   type RankedRun = { run: MaskingRun; rank: number };
-  let topAll: RankedRun[] = [];
-  let topEligible: RankedRun[] = [];
-  const pushBounded = (bucket: RankedRun[], cap: number, item: RankedRun): RankedRun[] => {
-    bucket.push(item);
-    if (bucket.length >= cap * 2) {
-      bucket.sort((x, y) => y.rank - x.rank);
-      return bucket.slice(0, cap);
+  type TopBucket = { items: RankedRun[]; cap: number; floor: number };
+  const topAll: TopBucket = { items: [], cap: MAX_MASKING_RUNS_ALL, floor: -Infinity };
+  const topEligible: TopBucket = { items: [], cap: MAX_MASKING_RUNS_ELIGIBLE, floor: -Infinity };
+  const pushBounded = (bucket: TopBucket, item: RankedRun): void => {
+    if (bucket.items.length >= bucket.cap && item.rank <= bucket.floor) return;
+    bucket.items.push(item);
+    if (bucket.items.length >= bucket.cap * 2) {
+      bucket.items.sort((x, y) => y.rank - x.rank);
+      bucket.items.length = bucket.cap;
+      bucket.floor = bucket.items[bucket.cap - 1].rank;
+    } else if (bucket.items.length === bucket.cap) {
+      bucket.items.sort((x, y) => y.rank - x.rank);
+      bucket.floor = bucket.items[bucket.cap - 1].rank;
     }
-    return bucket;
   };
-  const bandOfThird = THIRD_OCTAVES.map((c) => BANDS.findIndex((b) => c >= b.lo && c < b.hi));
+  const bandOfThird = new Int8Array(nT);
+  const thirdLo = new Float64Array(nT);
+  const thirdHi = new Float64Array(nT);
+  for (let k = 0; k < nT; k++) {
+    const c = THIRD_OCTAVES[k];
+    bandOfThird[k] = BANDS.findIndex((b) => c >= b.lo && c < b.hi);
+    const [lo, hi] = thirdOctaveEdges(c);
+    thirdLo[k] = lo;
+    thirdHi[k] = hi;
+  }
   const bandThirds: number[][] = [];
   for (let bi = 1; bi <= 4; bi++) {
     const ks: number[] = [];
     for (let k = 0; k < nT; k++) if (bandOfThird[k] === bi) ks.push(k);
     bandThirds.push(ks);
   }
-  const flagged = new Array<boolean>(nW);
-  const bandsHit = new Array<string[] | undefined>(nW);
+  const mixBandIds = [BANDS[1].id, BANDS[2].id, BANDS[3].id, BANDS[4].id];
+  // Per-active-window 4-bit band mask + hoisted per-run scratch buffers (zero per-pair nW scans or per-run heap churn).
+  const denseMask = new Uint8Array(nA);
+  const per = new Float64Array(nT);
+  const dsum = new Float64Array(nT);
+  const strongKs = new Int32Array(nT);
   for (let i = 0; i < stems.length; i++) {
+    const roleA = roleByName?.get(stems[i].name)?.role;
     for (let j = i + 1; j < stems.length; j++) {
       const A = stems[i].spec.third;
       const B = stems[j].spec.third;
       const sA = sqrtStems[i];
       const sB = sqrtStems[j];
+      const weight = maskingPairWeight(roleA, roleByName?.get(stems[j].name)?.role);
       num.fill(0);
       den.fill(0);
       pa.fill(0);
@@ -684,130 +704,153 @@ function maskingRuns(stems: StemSpec[], grid: WindowGrid, roleByName?: Map<strin
           pb[idx] += bRow[k];
         }
       }
-      // A cell counts when both stems are a real part of the sound there.
-      // Equivalent to powDb(tot) >= winFloorDb[w] and powDb(pa + pb) >= powDb(tot) - 20.
-      const cell = (d: number, k: number) => {
-        const idx = d * nT + k;
-        const tot = total[idx];
-        const dv = den[idx];
-        if (tot <= 0 || dv <= 0) return 0;
-        if (tot < winFloorLin[d]) return 0;
-        if (pa[idx] + pb[idx] < tot * 1e-2) return 0;
-        return num[idx] / dv;
-      };
       // Flag active windows where any of the mix bands 60 Hz–5 kHz has >= OVERLAP_FLAG overlap.
-      flagged.fill(false);
-      bandsHit.fill(undefined);
       let anyFlagged = false;
       for (let d = 0; d < nA; d++) {
-        let hit: string[] | undefined;
+        const dBase = d * nT;
+        const floorLin = winFloorLin[d];
+        let mask = 0;
         for (let bIdx = 0; bIdx < 4; bIdx++) {
           const ks = bandThirds[bIdx];
           let n = 0;
           let dvSum = 0;
           for (let q = 0; q < ks.length; q++) {
-            const k = ks[q];
-            const dv = den[d * nT + k];
+            const idx = dBase + ks[q];
+            const dv = den[idx];
             if (dv <= 0) continue;
-            n += cell(d, k) * dv;
+            const tot = total[idx];
+            if (tot > 0 && tot >= floorLin && pa[idx] + pb[idx] >= tot * 1e-2) {
+              n += num[idx];
+            }
             dvSum += dv;
           }
           if (dvSum > 0 && n / dvSum >= OVERLAP_FLAG) {
-            if (!hit) hit = [];
-            hit.push(BANDS[bIdx + 1].id);
+            mask |= 1 << bIdx;
           }
         }
-        if (hit) {
-          const w = activeWins[d];
-          flagged[w] = true;
-          bandsHit[w] = hit;
-          anyFlagged = true;
-        }
+        denseMask[d] = mask;
+        if (mask !== 0) anyFlagged = true;
       }
       if (!anyFlagged) continue;
-      for (const [from, to] of runs(flagged)) {
+      // Walk contiguous flagged runs directly in dense active-window index space (O(nA), not O(nW)).
+      let dStart = 0;
+      while (dStart < nA) {
+        if (denseMask[dStart] === 0) {
+          dStart++;
+          continue;
+        }
+        let dEnd = dStart;
+        let runBandMask = denseMask[dStart];
+        while (dEnd + 1 < nA && denseMask[dEnd + 1] !== 0 && activeWins[dEnd + 1] === activeWins[dEnd] + 1) {
+          dEnd++;
+          runBandMask |= denseMask[dEnd];
+        }
+        const from = activeWins[dStart];
+        const to = activeWins[dEnd];
         // Over the run: overlap per third octave, then the contiguous range of strong cells.
-        const per = new Float64Array(nT);
-        const dsum = new Float64Array(nT);
-        let ea = 0;
-        let eb = 0;
-        for (let w = from; w <= to; w++) {
-          const d = winToDense[w];
-          if (d < 0) continue;
+        per.fill(0);
+        dsum.fill(0);
+        for (let d = dStart; d <= dEnd; d++) {
+          const dBase = d * nT;
+          const floorLin = winFloorLin[d];
           for (let k = 0; k < nT; k++) {
-            const dv = den[d * nT + k];
+            const idx = dBase + k;
+            const dv = den[idx];
             if (dv <= 0) continue;
-            per[k] += cell(d, k) * dv;
+            const tot = total[idx];
+            if (tot > 0 && tot >= floorLin && pa[idx] + pb[idx] >= tot * 1e-2) {
+              per[k] += num[idx];
+            }
             dsum[k] += dv;
           }
         }
-        const strong = THIRD_OCTAVES.map((_, k) => dsum[k] > 0 && per[k] / dsum[k] >= OVERLAP_FLAG - 0.05 && bandOfThird[k] >= 1 && bandOfThird[k] <= 4);
-        const ks = strong.map((s, k) => (s ? k : -1)).filter((k) => k >= 0);
-        if (!ks.length) continue;
-        // Largest contiguous block (allow one gap).
-        let best: [number, number] = [ks[0], ks[0]];
-        let cur: [number, number] = [ks[0], ks[0]];
-        for (let q = 1; q < ks.length; q++) {
-          if (ks[q] - cur[1] <= 2) cur[1] = ks[q];
-          else cur = [ks[q], ks[q]];
-          if (cur[1] - cur[0] > best[1] - best[0]) best = [cur[0], cur[1]];
-        }
-        let n = 0;
-        let dvSum = 0;
-        for (let k = best[0]; k <= best[1]; k++) {
-          n += per[k];
-          dvSum += dsum[k];
-          for (let w = from; w <= to; w++) {
-            const d = winToDense[w];
-            if (d < 0) continue;
-            const idx = d * nT + k;
-            ea += pa[idx];
-            eb += pb[idx];
+        let ksLen = 0;
+        for (let k = 0; k < nT; k++) {
+          if (bandOfThird[k] >= 1 && bandOfThird[k] <= 4 && dsum[k] > 0 && per[k] / dsum[k] >= OVERLAP_FLAG - 0.05) {
+            strongKs[ksLen++] = k;
           }
         }
-        const loHz = thirdOctaveEdges(THIRD_OCTAVES[best[0]])[0];
-        const hiHz = thirdOctaveEdges(THIRD_OCTAVES[best[1]])[1];
-        const runBands = new Set<string>();
-        for (let w = from; w <= to; w++) {
-          const bh = bandsHit[w];
-          if (bh) for (const b of bh) runBands.add(b);
+        if (ksLen > 0) {
+          // Largest contiguous block (allow one gap).
+          let best0 = strongKs[0];
+          let best1 = strongKs[0];
+          let cur0 = strongKs[0];
+          let cur1 = strongKs[0];
+          for (let q = 1; q < ksLen; q++) {
+            const kq = strongKs[q];
+            if (kq - cur1 <= 2) cur1 = kq;
+            else {
+              cur0 = kq;
+              cur1 = kq;
+            }
+            if (cur1 - cur0 > best1 - best0) {
+              best0 = cur0;
+              best1 = cur1;
+            }
+          }
+          let n = 0;
+          let dvSum = 0;
+          for (let k = best0; k <= best1; k++) {
+            n += per[k];
+            dvSum += dsum[k];
+          }
+          const loHz = Math.round(thirdLo[best0]);
+          const hiHz = Math.round(thirdHi[best1]);
+          const overlap = round(dvSum > 0 ? n / dvSum : 0, 2);
+          const rank = weight * overlap * Math.min(8, to - from + 1) * Math.log2(Math.max(2, hiHz / Math.max(1, loHz)));
+          const isEligible = weight === 1 || overlap >= 0.5;
+          const keepInAll = topAll.items.length < topAll.cap || rank > topAll.floor;
+          const keepInEligible = isEligible && (topEligible.items.length < topEligible.cap || rank > topEligible.floor);
+          if (keepInAll || keepInEligible) {
+            let ea = 0;
+            let eb = 0;
+            for (let k = best0; k <= best1; k++) {
+              for (let d = dStart; d <= dEnd; d++) {
+                const idx = d * nT + k;
+                ea += pa[idx];
+                eb += pb[idx];
+              }
+            }
+            const bands: string[] = [];
+            for (let bIdx = 0; bIdx < 4; bIdx++) {
+              if (runBandMask & (1 << bIdx)) bands.push(mixBandIds[bIdx]);
+            }
+            const run: MaskingRun = {
+              a: stems[i].name,
+              b: stems[j].name,
+              from,
+              to,
+              where: spanLabel(grid, from, to),
+              start: grid.windows[from].start,
+              end: grid.windows[to].end,
+              loHz,
+              hiHz,
+              overlap,
+              louder: ea >= eb ? stems[i].name : stems[j].name,
+              bands,
+            };
+            const item: RankedRun = { run, rank };
+            if (keepInAll) pushBounded(topAll, item);
+            if (keepInEligible) pushBounded(topEligible, item);
+          }
         }
-        const run: MaskingRun = {
-          a: stems[i].name,
-          b: stems[j].name,
-          from,
-          to,
-          where: spanLabel(grid, from, to),
-          start: grid.windows[from].start,
-          end: grid.windows[to].end,
-          loHz: Math.round(loHz),
-          hiHz: Math.round(hiHz),
-          overlap: round(dvSum > 0 ? n / dvSum : 0, 2),
-          louder: ea >= eb ? stems[i].name : stems[j].name,
-          bands: [...runBands],
-        };
-        const weight = maskingPairWeight(roleByName?.get(run.a)?.role, roleByName?.get(run.b)?.role);
-        const item: RankedRun = { run, rank: maskingRunRank(run, weight) };
-        topAll = pushBounded(topAll, MAX_MASKING_RUNS_ALL, item);
-        if (weight === 1 || run.overlap >= 0.5) {
-          topEligible = pushBounded(topEligible, MAX_MASKING_RUNS_ELIGIBLE, item);
-        }
+        dStart = dEnd + 1;
       }
     }
   }
-  topAll.sort((x, y) => y.rank - x.rank);
-  if (topAll.length > MAX_MASKING_RUNS_ALL) topAll = topAll.slice(0, MAX_MASKING_RUNS_ALL);
-  topEligible.sort((x, y) => y.rank - x.rank);
-  if (topEligible.length > MAX_MASKING_RUNS_ELIGIBLE) topEligible = topEligible.slice(0, MAX_MASKING_RUNS_ELIGIBLE);
+  topAll.items.sort((x, y) => y.rank - x.rank);
+  if (topAll.items.length > MAX_MASKING_RUNS_ALL) topAll.items.length = MAX_MASKING_RUNS_ALL;
+  topEligible.items.sort((x, y) => y.rank - x.rank);
+  if (topEligible.items.length > MAX_MASKING_RUNS_ELIGIBLE) topEligible.items.length = MAX_MASKING_RUNS_ELIGIBLE;
   const seen = new Set<MaskingRun>();
   const merged: RankedRun[] = [];
-  for (const item of topAll) {
+  for (const item of topAll.items) {
     if (!seen.has(item.run)) {
       seen.add(item.run);
       merged.push(item);
     }
   }
-  for (const item of topEligible) {
+  for (const item of topEligible.items) {
     if (!seen.has(item.run)) {
       seen.add(item.run);
       merged.push(item);
@@ -1012,7 +1055,7 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
       const out = new Float32Array(c.length);
       for (const st of stems) {
         const src = st.channels[ch] ?? st.channels[0];
-        for (let i = 0; i < src.length && i < out.length; i++) {
+        for (let i = 0; i < src.length && i < out.length; i += 4) {
           out[i] = clampFiniteSample(out[i] + clampFiniteSample(src[i]));
         }
       }
@@ -1278,11 +1321,19 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
     const lowKept = lowShare > 0 ? (surv.bands[0].kept * surv.bands[0].inputShare + surv.bands[1].kept * surv.bands[1].inputShare) / lowShare : 1;
     phone = { profile: p.id, bands: surv.bands, energyKept: surv.totalKept };
     if (stems.length) {
-      phone.stems = stems.map((s) => {
-        const before = spectralFrames([mono(s.channels)], sr);
-        const after = spectralFrames([mono(phoneLinear(s.channels, sr, p))], sr);
-        const e = (x: SpectralFrames) => x.band.reduce((a, f) => a + f.reduce((q, v) => q + v, 0), 0);
-        const kept = e(before) > 0 ? e(after) / e(before) : 0;
+      const bandEnergy = (x: SpectralFrames) => {
+        let sum = 0;
+        for (let f = 0; f < x.band.length; f++) {
+          const row = x.band[f];
+          for (let k = 0; k < row.length; k++) sum += row[k];
+        }
+        return sum;
+      };
+      phone.stems = stems.map((s, idx) => {
+        const before = stemSpecs[idx].spec;
+        const after = spectralFrames(phoneLinear([mono(s.channels)], sr, p), sr);
+        const beforeE = bandEnergy(before);
+        const kept = beforeE > 0 ? bandEnergy(after) / beforeE : 0;
         return { name: s.name, kept: round(kept, 2), lostPct: Math.round(Math.max(0, 1 - kept) * 100) };
       });
     }

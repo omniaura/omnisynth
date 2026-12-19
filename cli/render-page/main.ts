@@ -702,12 +702,24 @@ function init(): Promise<void> {
       typeof (core as unknown as { reset_timelines?: () => void }).reset_timelines === "function"
         ? (core as unknown as { reset_timelines: () => void }).reset_timelines
         : null;
+    const _resetVoicings =
+      typeof (tonal as unknown as { resetVoicings?: () => void }).resetVoicings === "function"
+        ? (tonal as unknown as { resetVoicings: () => void }).resetVoicings
+        : null;
     resetCoreTimelines = () => {
-      if (!_resetTimelines) return;
-      try {
-        _ReflectApply(_resetTimelines, undefined, []);
-      } catch {
-        /* ignore */
+      if (_resetTimelines) {
+        try {
+          _ReflectApply(_resetTimelines, undefined, []);
+        } catch {
+          /* ignore */
+        }
+      }
+      if (_resetVoicings) {
+        try {
+          _ReflectApply(_resetVoicings, undefined, []);
+        } catch {
+          /* ignore */
+        }
       }
     };
     webaudio.registerSynthSounds();
@@ -1139,7 +1151,12 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
           sounds.set(name, stat);
         }
         if (stat) stat.events++;
-        if (c < 32 && fontChecks.size < 48 && entry?.data?.type === "soundfont") {
+        if (
+          c < 32 &&
+          fontChecks.size < 48 &&
+          entry?.data?.type === "soundfont" &&
+          (value.note === undefined || typeof value.note === "string" || typeof value.note === "number")
+        ) {
           const note = value.note ?? value.freq ?? value.n;
           const key = `${name}|${String(note)}|${String(value.n ?? 0)}`;
           if (!fontChecks.has(key)) fontChecks.set(key, { name, note: value.note ?? (value.freq ? undefined : "c3"), n: _Number(value.n ?? 0) || 0 });
@@ -1874,6 +1891,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   } finally {
     evalActive = false;
     activeRenderContext = null;
+    activeVoiceHandleCapture = null;
     _ReflectApply(_SetClear, awaitingIR, []);
   }
 }

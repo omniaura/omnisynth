@@ -41,12 +41,21 @@ const MAX_EVAL_REVERB_GENERATIONS = 16;
 const MAX_CONVOLVER_REVERB_GENERATIONS = 6;
 let evalReverbGenerations = 0;
 const _resetTimelines = typeof reset_timelines === "function" ? reset_timelines : null;
+let _resetVoicings: (() => void) | null = null;
 const resetStrudelTimelines = (): void => {
-  if (!_resetTimelines) return;
-  try {
-    _ReflectApply(_resetTimelines, undefined, []);
-  } catch {
-    /* ignore */
+  if (_resetTimelines) {
+    try {
+      _ReflectApply(_resetTimelines, undefined, []);
+    } catch {
+      /* ignore */
+    }
+  }
+  if (_resetVoicings) {
+    try {
+      _ReflectApply(_resetVoicings, undefined, []);
+    } catch {
+      /* ignore */
+    }
   }
 };
 const BAND_RANGES: ReadonlyArray<readonly [number, number]> = [[1, 6], [6, 24], [24, 80], [80, 200]];
@@ -1383,6 +1392,12 @@ const initialization = initializationRaw.then(async (repl) => {
     };
     (globalThis as Record<string, unknown>)[fnName] = wrappedFn;
     scopeOverrides[fnName] = wrappedFn;
+  }
+  // Capture `@strudel/tonal`'s `resetVoicings` before `lockdownStrudelScope()` blocks it so
+  // `voicings()` (`lastVoicing`) state resets cleanly between evaluations/stops.
+  const rawResetVoicings = (globalThis as Record<string, unknown>).resetVoicings;
+  if (typeof rawResetVoicings === "function") {
+    _resetVoicings = rawResetVoicings as () => void;
   }
   // Lock down REPL/scheduler/context/worklet/superdough/soundfont globals on BOTH globalThis and
   // @strudel/core's strudelScope mirror, seal Pattern/State/Hap/TimeSpan/Fraction prototypes, and

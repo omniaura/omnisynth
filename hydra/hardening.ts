@@ -58,32 +58,77 @@ const _htmlCanvasWidthGet =
   typeof HTMLCanvasElement === "function"
     ? _ObjectGetOwnPropertyDescriptor(HTMLCanvasElement.prototype, "width")?.get
     : undefined;
+const _htmlCanvasHeightGet =
+  typeof HTMLCanvasElement === "function"
+    ? _ObjectGetOwnPropertyDescriptor(HTMLCanvasElement.prototype, "height")?.get
+    : undefined;
 const _offscreenCanvasWidthGet =
   typeof OffscreenCanvas === "function"
     ? _ObjectGetOwnPropertyDescriptor(OffscreenCanvas.prototype, "width")?.get
+    : undefined;
+const _offscreenCanvasHeightGet =
+  typeof OffscreenCanvas === "function"
+    ? _ObjectGetOwnPropertyDescriptor(OffscreenCanvas.prototype, "height")?.get
     : undefined;
 const _imageBitmapWidthGet =
   typeof ImageBitmap === "function"
     ? _ObjectGetOwnPropertyDescriptor(ImageBitmap.prototype, "width")?.get
     : undefined;
+const _imageBitmapHeightGet =
+  typeof ImageBitmap === "function"
+    ? _ObjectGetOwnPropertyDescriptor(ImageBitmap.prototype, "height")?.get
+    : undefined;
 const _htmlImageNaturalWidthGet =
   typeof HTMLImageElement === "function"
     ? _ObjectGetOwnPropertyDescriptor(HTMLImageElement.prototype, "naturalWidth")?.get
+    : undefined;
+const _htmlImageNaturalHeightGet =
+  typeof HTMLImageElement === "function"
+    ? _ObjectGetOwnPropertyDescriptor(HTMLImageElement.prototype, "naturalHeight")?.get
     : undefined;
 const _htmlVideoWidthGet =
   typeof HTMLVideoElement === "function"
     ? _ObjectGetOwnPropertyDescriptor(HTMLVideoElement.prototype, "videoWidth")?.get
     : undefined;
+const _htmlVideoHeightGet =
+  typeof HTMLVideoElement === "function"
+    ? _ObjectGetOwnPropertyDescriptor(HTMLVideoElement.prototype, "videoHeight")?.get
+    : undefined;
 const _imageDataDataGet =
   typeof ImageData === "function"
     ? _ObjectGetOwnPropertyDescriptor(ImageData.prototype, "data")?.get
     : undefined;
+const _imageDataWidthGet =
+  typeof ImageData === "function"
+    ? _ObjectGetOwnPropertyDescriptor(ImageData.prototype, "width")?.get
+    : undefined;
+const _imageDataHeightGet =
+  typeof ImageData === "function"
+    ? _ObjectGetOwnPropertyDescriptor(ImageData.prototype, "height")?.get
+    : undefined;
+const _ArrayBuffer = ArrayBuffer;
+const _Uint8Array = Uint8Array;
+const _u8Set = Uint8Array.prototype.set;
 const _typedArrayProto = _ObjectGetPrototypeOf(Uint8Array.prototype) as object;
 const _typedArrayByteLengthGet = _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "byteLength")?.get;
+const _typedArrayByteOffsetGet = _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "byteOffset")?.get;
+const _typedArrayBufferGet = _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "buffer")?.get;
 // Exact 9 legacy TypedArray prototypes recognized by regl/lib/util/is-typed-array.js.
 // DataView, BigInt64Array, BigUint64Array, Float16Array, subclasses, and reparented views
 // fail regl's isTypedArray() and fall through to isNDArrayLike(), which would allocate
 // unbounded pre-GL pool memory if expando shape/stride/data properties are attached.
+type ReglTypedArrayCtor = new (buffer: ArrayBuffer) => ArrayBufferView;
+const _REGL_TYPED_ARRAY_CTORS = new _Map<object, ReglTypedArrayCtor>([
+  [Uint8Array.prototype, Uint8Array],
+  [Uint16Array.prototype, Uint16Array],
+  [Uint32Array.prototype, Uint32Array],
+  [Int8Array.prototype, Int8Array],
+  [Int16Array.prototype, Int16Array],
+  [Int32Array.prototype, Int32Array],
+  [Float32Array.prototype, Float32Array],
+  [Float64Array.prototype, Float64Array],
+  [Uint8ClampedArray.prototype, Uint8ClampedArray],
+]);
 const _REGL_TYPED_ARRAY_PROTOS = new _Set<object>([
   Uint8Array.prototype,
   Uint16Array.prototype,
@@ -1441,6 +1486,72 @@ export function hardenHydraRuntime(
       }
     }
   };
+  const snapshotHydraTypedArray = (view: ArrayBufferView, label: string): ArrayBufferView => {
+    const proto = _ObjectGetPrototypeOf(view) as object | null;
+    const ctor = proto
+      ? (_ReflectApply(_MapGet, _REGL_TYPED_ARRAY_CTORS, [proto]) as ReglTypedArrayCtor | undefined)
+      : undefined;
+    if (!ctor || !_typedArrayByteLengthGet || !_typedArrayByteOffsetGet || !_typedArrayBufferGet) {
+      throw new _TypeError(`${label} requires a standard TypedArray view.`);
+    }
+    const byteLength = _ReflectApply(_typedArrayByteLengthGet, view, []) as number;
+    const byteOffset = _ReflectApply(_typedArrayByteOffsetGet, view, []) as number;
+    const buffer = _ReflectApply(_typedArrayBufferGet, view, []) as ArrayBufferLike;
+    if (!_isFinite(byteLength) || byteLength < 0 || byteLength > MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES) {
+      throw new _RangeError(`${label} TypedArray exceeds maximum texture byte limit.`);
+    }
+    // Copy into a fresh private fixed-length ArrayBuffer so neither `Object.setPrototypeOf`
+    // NDArray forgery nor `ResizableArrayBuffer.prototype.resize` TOCTOU can mutate `data`
+    // between validation and regl texture upload.
+    const copyBuf = new _ArrayBuffer(byteLength);
+    if (byteLength > 0) {
+      const dst = new _Uint8Array(copyBuf);
+      const srcBytes = new _Uint8Array(buffer, byteOffset, byteLength);
+      _ReflectApply(_u8Set, dst, [srcBytes]);
+    }
+    return new ctor(copyBuf);
+  };
+  const readNativeHydraSourceDims = (src: object): { w: number | null; h: number | null } => {
+    const clampDim = (raw: unknown): number | null => {
+      const n = _Number(raw);
+      if (!_isFinite(n) || n <= 0) return null;
+      return _MathMax(1, _MathMin(MAX_HYDRA_SOURCE_DIM, _MathFloor(n)));
+    };
+    if (_isArrayBufferView(src)) return { w: null, h: null };
+    const inBrowserDom = typeof HTMLCanvasElement === "function";
+    if (inBrowserDom) {
+      const pairs: Array<[((this: unknown) => unknown) | undefined, ((this: unknown) => unknown) | undefined]> = [
+        [_htmlVideoWidthGet, _htmlVideoHeightGet],
+        [_htmlCanvasWidthGet, _htmlCanvasHeightGet],
+        [_offscreenCanvasWidthGet, _offscreenCanvasHeightGet],
+        [_imageBitmapWidthGet, _imageBitmapHeightGet],
+        [_htmlImageNaturalWidthGet, _htmlImageNaturalHeightGet],
+        [_imageDataWidthGet, _imageDataHeightGet],
+      ];
+      for (let pi = 0; pi < pairs.length; pi++) {
+        const [wGet, hGet] = pairs[pi];
+        if (!wGet) continue;
+        try {
+          const wVal = _ReflectApply(wGet, src, []);
+          const hVal = hGet ? _ReflectApply(hGet, src, []) : undefined;
+          return { w: clampDim(wVal), h: clampDim(hVal) };
+        } catch {
+          /* not this native WebIDL brand */
+        }
+      }
+      return { w: null, h: null };
+    }
+    // Non-DOM unit-test fallback: only read plain own data descriptors so attacker getters on
+    // `src` can never execute between `assertSafeHydraSourceSrc()` and `tex.subimage()`.
+    const readOwnDataNum = (key: string): number | null => {
+      const d = _ObjectGetOwnPropertyDescriptor(src, key);
+      if (!d || !("value" in d)) return null;
+      return clampDim(d.value);
+    };
+    const vw = readOwnDataNum("videoWidth");
+    if (vw !== null) return { w: vw, h: readOwnDataNum("videoHeight") };
+    return { w: readOwnDataNum("width"), h: readOwnDataNum("height") };
+  };
   if (sourceProto && sourceProto !== Object.prototype) {
     const srcGetTexDesc = _ObjectGetOwnPropertyDescriptor(sourceProto, "getTexture");
     if (srcGetTexDesc && typeof srcGetTexDesc.value === "function" && srcGetTexDesc.configurable !== false) {
@@ -1477,9 +1588,9 @@ export function hardenHydraRuntime(
             const srcVal = hasSrc ? optsRec.src : undefined;
             const hasDynamic = "dynamic" in optsRec;
             const dynamicVal = hasDynamic ? Boolean(optsRec.dynamic) : undefined;
-            if (hasSrc) {
-              assertSafeHydraSourceSrc(srcVal, "Hydra source.init() src");
-            }
+            // Sanitize and coerce `params` BEFORE validating `srcVal` so user getters on
+            // `params` cannot mutate `srcVal` (e.g. `Object.setPrototypeOf` NDArray forgery
+            // or `ResizableArrayBuffer.resize`) between `assertSafeHydraSourceSrc()` and `mkTex()`.
             const cleanParams: Record<string, unknown> = {};
             if (params !== undefined && params !== null) {
               if (typeof params !== "object" || _isArray(params)) {
@@ -1506,11 +1617,16 @@ export function hardenHydraRuntime(
               }
             }
             if (hasSrc) {
+              assertSafeHydraSourceSrc(srcVal, "Hydra source.init() src");
+              const uploadSrc =
+                srcVal && typeof srcVal === "object" && _isArrayBufferView(srcVal)
+                  ? snapshotHydraTypedArray(srcVal, "Hydra source.init() src")
+                  : srcVal;
               _ReflectApply(_WeakMapSet, sourceSrcMap, [this, srcVal]);
               const mkTex = (_ReflectApply(_WeakMapGet, sourceTextureCreators, [this]) as ((o: unknown) => unknown) | undefined) ?? capturedReglTexture;
               if (mkTex) {
                 const prevTex = _ReflectApply(_WeakMapGet, sourceTexMap, [this]);
-                const nextTex = mkTex({ data: srcVal, ...cleanParams });
+                const nextTex = mkTex({ data: uploadSrc, ...cleanParams });
                 lockSourceTexture(nextTex);
                 _ReflectApply(_WeakMapSet, sourceTexMap, [this, nextTex]);
                 if (prevTex && prevTex !== nextTex) destroySourceTexture(prevTex);
@@ -1536,10 +1652,7 @@ export function hardenHydraRuntime(
           const savedDepth = hostOutputResourceDepth;
           hostOutputResourceDepth = 0;
           try {
-            const src = _ReflectApply(_WeakMapGet, sourceSrcMap, [this]) as
-              | { videoWidth?: unknown; videoHeight?: unknown; width?: unknown; height?: unknown }
-              | null
-              | undefined;
+            const src = _ReflectApply(_WeakMapGet, sourceSrcMap, [this]) as object | null | undefined;
             const dyn = _ReflectApply(_WeakMapGet, sourceDynamicMap, [this]) as boolean | undefined;
             if (!src || dyn !== true) return;
             assertSafeHydraSourceSrc(src, "Hydra source.tick() src");
@@ -1548,26 +1661,15 @@ export function hardenHydraRuntime(
               | null
               | undefined;
             if (!tex || (typeof tex !== "object" && typeof tex !== "function")) return;
-            const clampSrcDim = (raw: unknown): number | null => {
-              const n = _Number(raw);
-              if (!_isFinite(n) || n <= 0) return null;
-              return _MathMax(1, _MathMin(MAX_HYDRA_SOURCE_DIM, _MathFloor(n)));
-            };
-            const vw = clampSrcDim(src.videoWidth);
-            if (vw !== null) {
-              const vh = clampSrcDim(src.videoHeight);
-              if ((vw !== tex.width || (vh !== null && vh !== tex.height)) && typeof tex.resize === "function") {
-                tex.resize(vw, vh ?? tex.height);
-              }
-            } else {
-              const w = clampSrcDim(src.width);
-              const h = clampSrcDim(src.height);
-              if (w !== null && (w !== tex.width || (h !== null && h !== tex.height)) && typeof tex.resize === "function") {
-                tex.resize(w, h ?? tex.height);
-              }
+            const dims = readNativeHydraSourceDims(src);
+            if (dims.w !== null && (dims.w !== tex.width || (dims.h !== null && dims.h !== tex.height)) && typeof tex.resize === "function") {
+              tex.resize(dims.w, dims.h ?? tex.height);
             }
             if (typeof tex.subimage === "function") {
-              tex.subimage(src);
+              const uploadSrc = _isArrayBufferView(src)
+                ? snapshotHydraTypedArray(src, "Hydra source.tick() src")
+                : src;
+              tex.subimage(uploadSrc);
             }
           } finally {
             hostOutputResourceDepth = savedDepth;

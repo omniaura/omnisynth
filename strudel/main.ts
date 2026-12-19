@@ -1725,10 +1725,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       try { resetGlobalEffects(); } catch { /* ignore */ }
       resetStrudelTimelines();
       playing = false;
-      if (audioBudget.liveSamples() >= _MathFloor(audioBudget.maxSamples * 0.5)) {
-        frameStopped = true;
-        throw new PatternSafetyError("Strudel audio budget is near capacity; frame reset required.");
-      }
+      const preEvalBudgetHigh = audioBudget.liveSamples() >= _MathFloor(audioBudget.maxSamples * 0.85);
       lastRejectedCps = null;
       const prevTempoOverride = tempoOverride;
       tempoOverride = undefined;
@@ -1789,6 +1786,14 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
         ])) as Pattern | undefined;
       } catch (err) {
         abortFailedEval();
+        if (
+          preEvalBudgetHigh &&
+          (_ReflectApply(_StringIndexOf, err instanceof _Error ? err.message : _String(err), [
+            "Web Audio memory budget exceeded",
+          ]) as number) >= 0
+        ) {
+          throw new PatternSafetyError("Strudel audio budget exhausted by prior evaluation; frame reset required.");
+        }
         throw err;
       } finally {
         if (evalTimer !== undefined) _clearTimeout(evalTimer);
@@ -1855,7 +1860,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
     // so normal superseded/stopped evaluations keep the existing frame intact while poisoned or
     // never-settling realms are never reused.
     const audioBudgetExhausted =
-      audioBudget.liveSamples() >= _MathFloor(audioBudget.maxSamples * 0.5) ||
+      audioBudget.liveSamples() >= _MathFloor(audioBudget.maxSamples * 0.85) ||
       (_ReflectApply(_StringIndexOf, failure, ["Web Audio memory budget exceeded"]) as number) >= 0;
     const resetRequired =
       (value instanceof PatternSafetyError && evalInFlight > 0) || globalScrubCorrupted || audioBudgetExhausted

@@ -4535,7 +4535,7 @@ test("Pass 73: generalized stoppable worklets, worklet voice stop()/disconnect()
   // 5. strudel/main.ts and src/engine/strudel.ts wire audio-budget resetRequired recovery.
   const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
   assert.match(strudelMainSrc, /const audioBudget = installAudioAllocationGuards\(/);
-  assert.match(strudelMainSrc, /audioBudget\.liveSamples\(\) >= _MathFloor\(audioBudget\.maxSamples \* 0\.5\)/);
+  assert.match(strudelMainSrc, /audioBudget\.liveSamples\(\) >= _MathFloor\(audioBudget\.maxSamples \* 0\.85\)/);
   const parentStrudelSrc = readFileSync(resolve(process.cwd(), "src", "engine", "strudel.ts"), "utf8");
   assert.match(parentStrudelSrc, /flagged\.message\.includes\("frame reset required"\)/);
 });

@@ -1451,7 +1451,11 @@ mod tests {
                 "Content-Length '{too_big}' must return 413 Payload Too Large"
             );
         }
-        let ok_raw = "POST /api/pattern HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 2\r\n\r\n";
-        assert_eq!(parse_http_head(ok_raw.as_bytes()).unwrap().content_length, 2);
+        let ok_raw =
+            "POST /api/pattern HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 2\r\n\r\n";
+        assert_eq!(
+            parse_http_head(ok_raw.as_bytes()).unwrap().content_length,
+            2
+        );
     }
 }

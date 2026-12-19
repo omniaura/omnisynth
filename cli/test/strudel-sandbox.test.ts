@@ -4203,3 +4203,177 @@ test("Pass 66: await-brace & sloppy-let-literal dynamic import() lexer fixes, mo
   assert.equal(legacyAnchors.leak, undefined, "document.anchors expando must be scrubbed");
   assert.equal(scrubber.scrub(), true, "global baseline scrubber must stay clean");
 });
+
+test("Pass 68: Fraction ftype worklet budget, falsy loop/clip sample caps, built-in/helper function sealing, and live/offline voice tracking", () => {
+  // 1. Fraction objects on `ftype` (both top-level and FX[]) must be unwrapped before `applyHapWorkletBudget()`
+  //    so a single hap cannot bypass `MAX_STRUDEL_HAP_WORKLETS` (16) and spawn 96+ ladder worklets.
+  class FakeFraction {
+    s: number;
+    n: number;
+    d: number;
+    constructor(n: number, d = 1) {
+      this.s = n < 0 ? -1 : 1;
+      this.n = Math.abs(n);
+      this.d = d;
+    }
+    valueOf() {
+      return this.s * (this.n / this.d);
+    }
+  }
+  const FakeFractionFactory = Object.assign((n: number) => new FakeFraction(n), { _original: FakeFraction });
+  const scopeTarget: Record<string, unknown> = { Fraction: FakeFractionFactory };
+  lockdownStrudelScope({ target: scopeTarget, sealPatternProto: true });
+
+  const fxStages = Array.from({ length: 16 }, () => ({
+    ftype: FakeFractionFactory(1), // ladder -> 2 worklets per filter (6 per stage = 96 total if unbudgeted)
+    lpf: 800,
+    hpf: 200,
+    bpf: 400,
+  }));
+  const cleanHap = sanitizeStrudelHapValue({
+    s: "sine",
+    ftype: FakeFractionFactory(2), // 24db
+    lpf: 800,
+    hpf: 200,
+    bpf: 400,
+    lprate: 1,
+    hprate: 1,
+    bprate: 1,
+    FX: fxStages,
+  });
+  assert.ok(cleanHap.ftype === 2 || cleanHap.ftype === "12db", "top-level Fraction ftype must normalize to primitive");
+  const cleanFx = cleanHap.FX as Array<Record<string, unknown>>;
+  assert.ok(Array.isArray(cleanFx) && cleanFx.length === 16);
+  assert.equal(cleanFx[0].ftype, 1, "first within-budget FX Fraction ftype must normalize to primitive 1");
+  let totalFilterWorklets = 0;
+  let downgradedStages = 0;
+  for (const st of cleanFx) {
+    assert.ok(st.ftype === 1 || st.ftype === "12db", "FX Fraction ftype must normalize or downgrade to 12db");
+    if (st.ftype === "12db") {
+      downgradedStages++;
+      continue;
+    }
+    for (const fk of ["lpf", "hpf", "bpf"] as const) {
+      if (st[fk] !== undefined) totalFilterWorklets += 2; // ladder = 2 worklets per filter
+    }
+  }
+  assert.ok(downgradedStages > 0, "over-budget Fraction ladder FX stages must be downgraded to 12db");
+  if (cleanHap.ftype === 2) {
+    for (const [fk, lk] of [
+      ["lpf", "lprate"],
+      ["hpf", "hprate"],
+      ["bpf", "bprate"],
+    ] as const) {
+      if (cleanHap[fk] !== undefined && cleanHap[lk] !== undefined) totalFilterWorklets += 2; // 24db filter-LFO worklets
+    }
+  }
+  assert.equal(cleanHap.bprate, undefined, "over-budget top-level 24db filter LFO must be stripped");
+  assert.ok(
+    totalFilterWorklets <= 16,
+    `Fraction ftype bypass allowed ${totalFilterWorklets} filter worklets (> 16 budget)`,
+  );
+
+  // 2. Falsy `loop` / `clip` values (`loop: false`, `loop: 0`, `clip: false`, `clip: ""`, `clip: 0`) must be
+  //    deleted & shadowed so `capSampleHandleStop()` still caps long samples, and unclamped `clip` is bounded.
+  for (const badVal of [
+    { s: "longsamp", speed: 0.05, loop: false },
+    { s: "longsamp", speed: 0.05, loop: 0 },
+    { s: "longsamp", speed: 0.05, clip: false },
+    { s: "longsamp", speed: 0.05, clip: "" },
+    { s: "longsamp", speed: 0.05, clip: 0 },
+  ]) {
+    const clean = sanitizeStrudelHapValue(badVal);
+    assert.equal(clean.loop, undefined, `falsy loop must be stripped for ${JSON.stringify(badVal)}`);
+    assert.equal(clean.clip, undefined, `falsy clip must be stripped for ${JSON.stringify(badVal)}`);
+  }
+  assert.equal(sanitizeStrudelHapValue({ s: "longsamp", clip: 1e9 }).clip, 1024, "huge clip must be clamped");
+  assert.equal(sanitizeStrudelHapValue({ s: "longsamp", loop: true }).loop, true, "truthy loop preserved");
+  assert.equal(sanitizeStrudelHapValue({ s: "longsamp", clip: 0.5 }).clip, 0.5, "positive clip preserved");
+
+  // Verify `hardenSuperdoughSoundMap()` actually invokes `handle.stop()` on a long sample even when `loop: false` / `clip: false`.
+  let stoppedAt: number | null = null;
+  const fakeSoundMap = {
+    value: {
+      longsamp: {
+        data: { type: "sample", samples: ["https://example.com/long.wav"] },
+        onTrigger(_t: number, _val: Record<string, unknown>) {
+          return {
+            nodes: { source: [{ buffer: { duration: 10 }, playbackRate: { value: 0.05 } }] },
+            stop(endTime: number) {
+              stoppedAt = endTime;
+            },
+          };
+        },
+      },
+    } as Record<string, { data?: Record<string, unknown>; onTrigger: (t: number, val: Record<string, unknown>) => unknown }>,
+    get() {
+      return this.value;
+    },
+    set(next: Record<string, unknown>) {
+      this.value = next as typeof this.value;
+    },
+    setKey(k: string, v: unknown) {
+      this.value[k] = v as (typeof this.value)[string];
+    },
+  };
+  hardenSuperdoughSoundMap(fakeSoundMap);
+  fakeSoundMap.get().longsamp.onTrigger(1, { s: "longsamp", speed: 0.05, loop: false, clip: false });
+  assert.ok(stoppedAt !== null && stoppedAt <= 1 + 60 + 0.05, `expected sample handle to be stopped <= 61.05s, got ${stoppedAt}`);
+
+  // 3. `lockSandboxBuiltins()` and `lockdownStrudelScope()` must seal built-in methods, accessor functions,
+  //    and helper functions including `.name`, `.length`, and non-arrow `.prototype` against cross-epoch expandos.
+  const realm = vm.createContext({});
+  const rGlobal = vm.runInContext(
+    `
+      function helperFn() {}
+      class MockPat { s() { return this; } }
+      this.helperFn = helperFn;
+      this.Pattern = MockPat;
+      this.strudelScope = { helperFn, Pattern: MockPat };
+      this;
+    `,
+    realm,
+  ) as Record<string, unknown>;
+  lockdownStrudelScope({
+    target: rGlobal,
+    patternProto: (rGlobal.Pattern as { prototype: Record<string, unknown> }).prototype,
+    sealPatternProto: true,
+    lockScopeGlobals: true,
+  });
+  lockSandboxBuiltins({ target: rGlobal });
+
+  const rMathSin = (rGlobal.Math as { sin: (...a: number[]) => number }).sin;
+  const rArrPush = (rGlobal.Array as { prototype: { push: (...a: unknown[]) => number } }).prototype.push;
+  const rObjThenDesc = Object.getOwnPropertyDescriptor((rGlobal.Object as { prototype: object }).prototype, "then");
+  const rPatS = (rGlobal.Pattern as { prototype: { s: () => unknown } }).prototype.s;
+  const rHelper = rGlobal.helperFn as (() => void) & { prototype: Record<string, unknown> };
+
+  assert.equal(Object.isExtensible(rMathSin), false, "Math.sin must be non-extensible");
+  assert.equal(Object.isExtensible(rArrPush), false, "Array.prototype.push must be non-extensible");
+  assert.equal(Object.isExtensible(rObjThenDesc?.get), false, "Object.prototype.then getter must be non-extensible");
+  assert.equal(Object.isExtensible(rObjThenDesc?.set), false, "Object.prototype.then setter must be non-extensible");
+  assert.equal(Object.isExtensible(rPatS), false, "Pattern.prototype.s must be non-extensible");
+  assert.equal(Object.isExtensible(rHelper), false, "strudelScope helperFn must be non-extensible");
+  assert.equal(Object.isExtensible(rHelper.prototype), false, "strudelScope helperFn.prototype must be non-extensible");
+  assert.throws(
+    () => Object.defineProperty(rHelper, "name", { value: "smuggled", configurable: false }),
+    TypeError,
+    "helperFn.name must be locked non-configurable",
+  );
+  assert.throws(
+    () => Object.defineProperty(rHelper.prototype, "leak", { value: 1, configurable: false }),
+    TypeError,
+    "helperFn.prototype must reject cross-epoch expandos",
+  );
+
+  // 4. Verify live Strudel voice admission defaults unknown duration conservatively & accounts positive nudge,
+  //    and CLI render-page checks truthy loop / positive clip + seals window.omnisynthRender methods.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /const dur = numOpt\("duration", MAX_STRUDEL_VOICE_DURATION_SECONDS\);/);
+  assert.match(strudelMainSrc, /const posNudge = numOpt\("nudge", 0\);/);
+  assert.match(strudelMainSrc, /endTime: startT \+ posNudge \+/);
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /const hasActiveClip = typeof value\.clip === "number" && _isFinite\(value\.clip\) && value\.clip > 0;/);
+  assert.match(renderPageSrc, /const hasActiveLoop = Boolean\(value\.loop\);/);
+  assert.match(renderPageSrc, /sealFunctionObject\(\(apiObj as Record<string, unknown>\)\[k\]\)/);
+});

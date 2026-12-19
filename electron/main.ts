@@ -11,7 +11,7 @@ import { IPC } from "../shared/ipc";
 import { detectProviders } from "./providers";
 import { cancelChat, chat, listModels } from "./inference";
 import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints, logout, readDittoSession, routerKey, useEndpoint } from "./ditto";
-import { deleteSecret, getSecret, setSecret } from "./secrets";
+import { deleteSecret, getSecret, setSecret, updateSecrets } from "./secrets";
 import { Bridge } from "./bridge";
 import {
   buildBudgetedHttpsResponse,
@@ -376,7 +376,8 @@ function createWindow(): void {
         packagedQaBlocked: isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort }),
       })
     ) {
-      void shell.openExternal(url);
+      const safeUrl = normalizeSafeExternalUrl(url);
+      if (safeUrl) void shell.openExternal(safeUrl);
     }
     return { action: "deny" };
   });
@@ -549,6 +550,7 @@ function registerIpc(): void {
     }
     if (typeof model !== "string" || model.length > MAX_IPC_IDENTIFIER_CHARS) throw new Error(`custom model must be a string up to ${MAX_IPC_IDENTIFIER_CHARS} characters`);
     const prevBaseUrl = getSecret("custom.baseUrl");
+    let clearCustomKey = false;
     if (prevBaseUrl) {
       let prevNormalized: string | null = null;
       try {
@@ -559,19 +561,25 @@ function registerIpc(): void {
       // Clear stored custom API key on any base URL change (origin or path) so multi-tenant
       // proxy path redirection cannot reuse credentials issued for another path or origin.
       if (prevNormalized !== validatedUrl) {
-        deleteSecret("custom.key");
+        clearCustomKey = true;
       }
     }
-    setSecret("custom.baseUrl", validatedUrl);
-    setSecret("custom.model", model.trim());
+    updateSecrets({
+      del: clearCustomKey ? ["custom.key"] : [],
+      set: {
+        "custom.baseUrl": validatedUrl,
+        "custom.model": model.trim(),
+      },
+    });
   });
 
   ipcMain.handle(IPC.inferenceChat, (e, req: ChatRequest) => {
     assertMainFrame(e);
     if (!req || typeof req !== "object" || !isValidProviderId(req.provider)) throw new Error("invalid inference provider");
+    const blockedPorts = [bridge.current?.port, qaPort ? Number(qaPort) : null];
     if (
       req.provider === "custom" &&
-      isBlockedLoopbackPortUrl(getSecret("custom.baseUrl"), [bridge.current?.port, qaPort ? Number(qaPort) : null])
+      isBlockedLoopbackPortUrl(getSecret("custom.baseUrl"), blockedPorts)
     ) {
       throw new Error("Custom provider URL cannot target OmniSynth's own local bridge or QA debugging port.");
     }
@@ -582,7 +590,7 @@ function registerIpc(): void {
     }
     if (typeof req.model !== "string" || !req.model.trim()) throw new Error("invalid inference model");
     if (!Array.isArray(req.messages)) throw new Error("invalid inference messages");
-    return chat(req);
+    return chat(req, { blockedPorts });
   });
   ipcMain.handle(IPC.inferenceCancel, (e, id: string) => {
     assertMainFrame(e);
@@ -592,9 +600,10 @@ function registerIpc(): void {
   ipcMain.handle(IPC.inferenceModels, (e, provider: ProviderId) => {
     assertMainFrame(e);
     if (!isValidProviderId(provider)) throw new Error("invalid inference provider");
+    const blockedPorts = [bridge.current?.port, qaPort ? Number(qaPort) : null];
     if (
       provider === "custom" &&
-      isBlockedLoopbackPortUrl(getSecret("custom.baseUrl"), [bridge.current?.port, qaPort ? Number(qaPort) : null])
+      isBlockedLoopbackPortUrl(getSecret("custom.baseUrl"), blockedPorts)
     ) {
       throw new Error("Custom provider URL cannot target OmniSynth's own local bridge or QA debugging port.");
     }
@@ -603,7 +612,7 @@ function registerIpc(): void {
         throw new Error("External inference model listing is disabled in packaged QA sessions.");
       }
     }
-    return listModels(provider);
+    return listModels(provider, { blockedPorts });
   });
 
   ipcMain.handle(IPC.dittoStatus, (e) => {
@@ -622,6 +631,13 @@ function registerIpc(): void {
       routerBase = dittoRouterBase();
     } catch {
       routerBase = undefined;
+    }
+    const blockedPorts = [bridge.current?.port, qaPort ? Number(qaPort) : null];
+    if (
+      (opts.requireApi !== false && isBlockedLoopbackPortUrl(apiBase, blockedPorts)) ||
+      (opts.requireRouter && isBlockedLoopbackPortUrl(routerBase, blockedPorts))
+    ) {
+      throw new Error("Ditto service URL cannot target OmniSynth's own local bridge or QA debugging port.");
     }
     if (
       !isPackagedQaDittoAllowed({
@@ -644,6 +660,9 @@ function registerIpc(): void {
       routerBase = dittoRouterBase();
     } catch {
       routerBase = undefined;
+    }
+    if (isBlockedLoopbackPortUrl(routerBase, [bridge.current?.port, qaPort ? Number(qaPort) : null])) {
+      return null;
     }
     if (
       !isPackagedQaDittoAllowed({

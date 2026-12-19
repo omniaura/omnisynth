@@ -39,6 +39,7 @@ import {
   DEFAULT_FETCH_MAX_QUEUED,
   isInternalHost,
   isInternalIp,
+  isLoopbackOrUnspecifiedIp,
   maxWireBytesForEncoding,
   parseResponseContentEncoding,
   readBoundedIncomingBody,
@@ -2810,13 +2811,7 @@ export function isBlockedLoopbackPortUrl(
   const isLocalHost =
     host === "localhost" ||
     host.endsWith(".localhost") ||
-    host === "0.0.0.0" ||
-    host === "[::]" ||
-    host === "[::1]" ||
-    host === "[::ffff:0:0]" ||
-    /^127(?:\.\d{1,3}){3}$/.test(host) ||
-    /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host) ||
-    /^\[::7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(host);
+    isLoopbackOrUnspecifiedIp(host);
   if (!isLocalHost) return false;
   const effectivePort = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : u.protocol === "http:" ? 80 : NaN;
   if (!Number.isInteger(effectivePort) || effectivePort < 1 || effectivePort > 65535) return false;

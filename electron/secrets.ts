@@ -101,10 +101,47 @@ export function getSecret(key: string): string | undefined {
 }
 
 export function setSecret(key: string, value: string): void {
-  if (UNSAFE_SECRET_KEYS.has(key)) throw new Error("invalid secret key");
-  const stored = readRaw() ?? Object.create(null) as Record<string, string>;
+  updateSecrets({ set: { [key]: value } });
+}
+
+/**
+ * Atomically apply a batch of secret updates and deletions in a single `secrets.json`
+ * atomic rename so multi-key credential writes (such as an API key + its bound origin)
+ * never persist in a half-written state across crashes or write errors.
+ * When `set` is empty, removals operate on raw entries without touching the keychain so
+ * sign-out and clearing keys still work when the keychain is unavailable.
+ */
+export function updateSecrets(ops: { set?: Record<string, string>; del?: readonly string[] }): void {
+  const toSet = ops.set ? Object.entries(ops.set) : [];
+  const toDel = ops.del ?? [];
+  for (const [k] of toSet) {
+    if (UNSAFE_SECRET_KEYS.has(k)) throw new Error("invalid secret key");
+  }
+  if (toSet.length === 0) {
+    if (toDel.length === 0) return;
+    const raw = readRaw();
+    if (!raw) return;
+    let changed = false;
+    for (const k of toDel) {
+      if (UNSAFE_SECRET_KEYS.has(k)) continue;
+      if (Object.hasOwn(raw, k)) {
+        delete raw[k];
+        changed = true;
+      }
+    }
+    if (changed) writeRaw(raw);
+    return;
+  }
+  const stored = readRaw() ?? (Object.create(null) as Record<string, string>);
   const map = load();
-  map[key] = value;
+  for (const k of toDel) {
+    if (UNSAFE_SECRET_KEYS.has(k)) continue;
+    delete map[k];
+    delete stored[k];
+  }
+  for (const [k, v] of toSet) {
+    map[k] = v;
+  }
   save(map, stored);
 }
 
@@ -113,9 +150,5 @@ export function setSecret(key: string, value: string): void {
  * sign-out and "clear key" work even when the keychain is unavailable.
  */
 export function deleteSecret(key: string): void {
-  if (UNSAFE_SECRET_KEYS.has(key)) return;
-  const raw = readRaw();
-  if (!raw || !Object.hasOwn(raw, key)) return;
-  delete raw[key];
-  writeRaw(raw);
+  updateSecrets({ del: [key] });
 }

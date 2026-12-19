@@ -1,7 +1,7 @@
 import type { CreditSnapshot, DittoDeviceCode, DittoEndpoint, DittoStatus } from "../shared/ipc";
 import { clampDeviceLoginTiming, isPrivateOmnisynthEndpoint, isQaCredentialsIsolated, selectPrivateOmnisynthEndpoint, validateCustomBaseUrl, validateDeviceVerificationUrl, validateDittoExternalUrl } from "./ipc-guard";
 import { which } from "./providers";
-import { deleteSecret, getSecret, setSecret } from "./secrets";
+import { getSecret, updateSecrets } from "./secrets";
 import { detectDittoDesktop } from "./ditto-desktop";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig, type HeydittoCliConfig } from "../shared/ditto-cli-login";
 import { errorMessage } from "../shared/errors";
@@ -325,13 +325,19 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
         if (generation !== loginGeneration) throw new Error("login was cancelled");
         await revokeStoredKey();
         if (generation !== loginGeneration) throw new Error("login was cancelled");
-        deleteSecret(SECRET_ENDPOINT_KEY);
-        deleteSecret(SECRET_ENDPOINT_KEY_ID);
-        deleteSecret(SECRET_ENDPOINT);
-        deleteSecret(SECRET_ENDPOINT_API_ORIGIN);
-        deleteSecret(SECRET_ENDPOINT_ROUTER_ORIGIN);
-        setSecret(SECRET_ACCOUNT_KEY, result.accessToken);
-        setSecret(SECRET_ACCOUNT_API_ORIGIN, dittoApiBase());
+        updateSecrets({
+          del: [
+            SECRET_ENDPOINT_KEY,
+            SECRET_ENDPOINT_KEY_ID,
+            SECRET_ENDPOINT,
+            SECRET_ENDPOINT_API_ORIGIN,
+            SECRET_ENDPOINT_ROUTER_ORIGIN,
+          ],
+          set: {
+            [SECRET_ACCOUNT_KEY]: result.accessToken,
+            [SECRET_ACCOUNT_API_ORIGIN]: dittoApiBase(),
+          },
+        });
         return;
       case "slow_down":
         interval = Math.min(60_000, interval + 5000);
@@ -373,13 +379,17 @@ async function revokeStoredKey(): Promise<void> {
 export async function logout(): Promise<void> {
   loginGeneration++;
   await revokeStoredKey();
-  deleteSecret(SECRET_ACCOUNT_KEY);
-  deleteSecret(SECRET_ACCOUNT_API_ORIGIN);
-  deleteSecret(SECRET_ENDPOINT_KEY);
-  deleteSecret(SECRET_ENDPOINT_KEY_ID);
-  deleteSecret(SECRET_ENDPOINT);
-  deleteSecret(SECRET_ENDPOINT_API_ORIGIN);
-  deleteSecret(SECRET_ENDPOINT_ROUTER_ORIGIN);
+  updateSecrets({
+    del: [
+      SECRET_ACCOUNT_KEY,
+      SECRET_ACCOUNT_API_ORIGIN,
+      SECRET_ENDPOINT_KEY,
+      SECRET_ENDPOINT_KEY_ID,
+      SECRET_ENDPOINT,
+      SECRET_ENDPOINT_API_ORIGIN,
+      SECRET_ENDPOINT_ROUTER_ORIGIN,
+    ],
+  });
 }
 
 interface EndpointRecord {
@@ -428,48 +438,26 @@ async function mintKey(endpoint: DittoEndpoint): Promise<void> {
   const previousKeyId = getSecret(SECRET_ENDPOINT_KEY_ID);
   const previousEndpointRaw = getSecret(SECRET_ENDPOINT);
   const previousApiBase = getSecret(SECRET_ENDPOINT_API_ORIGIN) || DEFAULT_DITTO_API_ORIGIN;
-  let newKeyStored = false;
+  const safeNewKeyId = key.id ? assertSafePathSegment(key.id, "endpoint key ID") : undefined;
   try {
-    setSecret(SECRET_ENDPOINT_KEY, key.key);
-    newKeyStored = true;
-    setSecret(SECRET_ENDPOINT, JSON.stringify(endpoint));
-    setSecret(SECRET_ENDPOINT_API_ORIGIN, issuingApiBase);
-    setSecret(SECRET_ENDPOINT_ROUTER_ORIGIN, targetRouterBase);
-    if (key.id) setSecret(SECRET_ENDPOINT_KEY_ID, assertSafePathSegment(key.id, "endpoint key ID"));
-    else deleteSecret(SECRET_ENDPOINT_KEY_ID);
+    const toSet: Record<string, string> = {
+      [SECRET_ENDPOINT_KEY]: key.key,
+      [SECRET_ENDPOINT]: JSON.stringify(endpoint),
+      [SECRET_ENDPOINT_API_ORIGIN]: issuingApiBase,
+      [SECRET_ENDPOINT_ROUTER_ORIGIN]: targetRouterBase,
+    };
+    if (safeNewKeyId) toSet[SECRET_ENDPOINT_KEY_ID] = safeNewKeyId;
+    updateSecrets({
+      set: toSet,
+      del: safeNewKeyId ? [] : [SECRET_ENDPOINT_KEY_ID],
+    });
   } catch (error) {
-    // The first write may fail before replacing the working credential; revoke the new key first.
-    if (key.id) {
+    // Atomic commit failed before replacing the previous credential; revoke the newly minted key.
+    if (safeNewKeyId) {
       try {
-        const safeNewKeyId = assertSafePathSegment(key.id, "endpoint key ID");
         await api(`/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys/${encodeURIComponent(safeNewKeyId)}`, { method: "DELETE", session });
       } catch (revokeError: unknown) {
         console.warn("[omnisynth] could not revoke an endpoint key that failed to store:", errorMessage(revokeError));
-      }
-    }
-    if (newKeyStored && previousKeyId && previousEndpointRaw && previousApiBase === issuingApiBase) {
-      try {
-        const previousEndpoint = JSON.parse(previousEndpointRaw) as DittoEndpoint;
-        const safePrevEndpointId = assertSafePathSegment(previousEndpoint.id, "endpoint ID");
-        const safePrevKeyId = assertSafePathSegment(previousKeyId, "endpoint key ID");
-        await api(`/api/v5/inference/endpoints/${encodeURIComponent(safePrevEndpointId)}/keys/${encodeURIComponent(safePrevKeyId)}`, { method: "DELETE", session });
-      } catch (revokeError: unknown) {
-        console.warn("[omnisynth] could not revoke the previous endpoint key:", errorMessage(revokeError));
-      }
-    }
-    if (newKeyStored) {
-      for (const secret of [
-        SECRET_ENDPOINT_KEY,
-        SECRET_ENDPOINT_KEY_ID,
-        SECRET_ENDPOINT,
-        SECRET_ENDPOINT_API_ORIGIN,
-        SECRET_ENDPOINT_ROUTER_ORIGIN,
-      ] as const) {
-        try {
-          deleteSecret(secret);
-        } catch (cleanupError: unknown) {
-          console.warn("[omnisynth] could not clear a partially stored endpoint credential:", errorMessage(cleanupError));
-        }
       }
     }
     throw error;

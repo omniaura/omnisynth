@@ -20,7 +20,7 @@ import {
   installUntrustedFrameSandbox,
 } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards, MAX_SURFACE_DIM, sealWebglPrototypes } from "../shared/graphics-budget.ts";
-import { createGlobalBaselineScrubber, lockSandboxBuiltins } from "../shared/strudel-sandbox.ts";
+import { createGlobalBaselineScrubber, lockSandboxBuiltins, sealFunctionObject } from "../shared/strudel-sandbox.ts";
 import { assertNoDynamicImport, installDynamicImportGuard } from "../shared/worklet-guard.ts";
 import { BLOCKED_SYNTH_KEYS, hardenHydraRuntime } from "./hardening.ts";
 
@@ -363,30 +363,32 @@ let audioLevel = 0;
 const fftView: number[] = [0, 0, 0, 0];
 for (let i = 0; i < 4; i++) {
   const idx = i;
+  const bandGetter = () => fftBands[idx];
+  sealFunctionObject(bandGetter);
   _ObjectDefineProperty(fftView, idx, {
     configurable: false,
     enumerable: true,
-    get() {
-      return fftBands[idx];
-    },
+    get: bandGetter,
   });
 }
 _ObjectFreeze(fftView);
-const audioNoop = _ObjectPreventExtensions((_v?: number) => {});
-const audio = _ObjectFreeze({
-  get fft() {
-    return fftView;
-  },
-  get level() {
-    return audioLevel;
-  },
+const audioNoop = (_v?: number) => {};
+sealFunctionObject(audioNoop);
+const audioFftGetter = () => fftView;
+const audioLevelGetter = () => audioLevel;
+sealFunctionObject(audioFftGetter);
+sealFunctionObject(audioLevelGetter);
+const audio: Record<string, unknown> = {
   setBins: audioNoop,
   setSmooth: audioNoop,
   setCutoff: audioNoop,
   setScale: audioNoop,
   show: audioNoop,
   hide: audioNoop,
-});
+};
+_ObjectDefineProperty(audio, "fft", { configurable: false, enumerable: true, get: audioFftGetter });
+_ObjectDefineProperty(audio, "level", { configurable: false, enumerable: true, get: audioLevelGetter });
+_ObjectFreeze(audio);
 
 const synth = hydra.synth as unknown as HydraSynth;
 // Cap setResolution and exposed output/source/framebuffer resize methods (including shared prototypes,
@@ -398,13 +400,15 @@ const wrapMethodCapped = (target: object, method: "resize" | "setResolution", lo
   const desc = _ObjectGetOwnPropertyDescriptor(target, method);
   if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
   const orig = desc.value as (this: unknown, w: number, h: number) => unknown;
+  const wrappedMethod = function (this: unknown, w: unknown, h: unknown) {
+    return _ReflectApply(orig, this, [capDim(w, readCanvasWidth()), capDim(h, readCanvasHeight())]);
+  };
+  sealFunctionObject(wrappedMethod);
   _ObjectDefineProperty(target, method, {
     configurable: !lock,
     writable: false,
     enumerable: desc.enumerable ?? false,
-    value(this: unknown, w: unknown, h: unknown) {
-      return _ReflectApply(orig, this, [capDim(w, readCanvasWidth()), capDim(h, readCanvasHeight())]);
-    },
+    value: wrappedMethod,
   });
   if (!seen) {
     seen = new Set<string>();
@@ -610,7 +614,11 @@ const sealHydraSingleton = (obj: unknown): void => {
   const elKeys = _ReflectOwnKeys(obj);
   for (let i = 0; i < elKeys.length; i++) {
     const desc = _ObjectGetOwnPropertyDescriptor(obj, elKeys[i]);
-    if (!desc || desc.configurable === false) continue;
+    if (!desc) continue;
+    if ("value" in desc && typeof desc.value === "function") sealFunctionObject(desc.value);
+    if (typeof desc.get === "function") sealFunctionObject(desc.get);
+    if (typeof desc.set === "function") sealFunctionObject(desc.set);
+    if (desc.configurable === false) continue;
     try {
       if ("value" in desc) {
         _ObjectDefineProperty(obj, elKeys[i], {

@@ -15,6 +15,7 @@ const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ObjectHasOwn = Object.hasOwn;
 const _ReflectApply = Reflect.apply;
 const _ReflectDeleteProperty = Reflect.deleteProperty;
+const _ReflectOwnKeys = Reflect.ownKeys;
 const _FunctionBind = Function.prototype.bind;
 const _Set = Set;
 const _SetHas = Set.prototype.has;
@@ -698,13 +699,138 @@ export interface HardenedHydraRuntime {
   needsFrameReset: () => boolean;
 }
 
-const sealPersistentFn = (val: unknown): void => {
-  if (typeof val === "function") {
-    try {
-      if (_ObjectIsExtensible(val)) _ObjectPreventExtensions(val);
-    } catch {
-      /* ignore non-extensible or host function */
+const _ObjectProtoRef = Object.prototype;
+const _FunctionProtoRef = Function.prototype;
+const sealedHydraFns = new _WeakSet<object>();
+
+const sealPersistentFn = (val: unknown, skipProtos?: ReadonlySet<object>): void => {
+  if (typeof val !== "function") return;
+  if (_ReflectApply(_WeakSetHas, sealedHydraFns, [val])) return;
+  _ReflectApply(_WeakSetAdd, sealedHydraFns, [val]);
+  try {
+    const keys = _ReflectOwnKeys(val);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const d = _ObjectGetOwnPropertyDescriptor(val, k);
+      if (!d) continue;
+      if (k === "prototype" && "value" in d) {
+        const fnProto = d.value;
+        if (
+          fnProto &&
+          (typeof fnProto === "object" || typeof fnProto === "function") &&
+          fnProto !== _ObjectProtoRef &&
+          fnProto !== _FunctionProtoRef &&
+          !(skipProtos && _ReflectApply(_SetHas, skipProtos, [fnProto])) &&
+          !_ReflectApply(_WeakSetHas, sealedHydraFns, [fnProto])
+        ) {
+          _ReflectApply(_WeakSetAdd, sealedHydraFns, [fnProto]);
+          try {
+            const pKeys = _ReflectOwnKeys(fnProto);
+            for (let pi = 0; pi < pKeys.length; pi++) {
+              const pd = _ObjectGetOwnPropertyDescriptor(fnProto, pKeys[pi]);
+              if (!pd) continue;
+              if ("value" in pd) {
+                if (typeof pd.value === "function") sealPersistentFn(pd.value, skipProtos);
+                if (pd.configurable !== false || pd.writable !== false) {
+                  try {
+                    _ObjectDefineProperty(fnProto, pKeys[pi], {
+                      value: pd.value,
+                      writable: false,
+                      configurable: false,
+                      enumerable: pd.enumerable ?? false,
+                    });
+                  } catch {
+                    /* ignore */
+                  }
+                }
+              } else {
+                if (typeof pd.get === "function") sealPersistentFn(pd.get, skipProtos);
+                if (typeof pd.set === "function") sealPersistentFn(pd.set, skipProtos);
+                if (pd.configurable !== false) {
+                  try {
+                    _ObjectDefineProperty(fnProto, pKeys[pi], {
+                      get: pd.get,
+                      set: pd.set,
+                      configurable: false,
+                      enumerable: pd.enumerable ?? false,
+                    });
+                  } catch {
+                    /* ignore */
+                  }
+                }
+              }
+            }
+            if (_ObjectIsExtensible(fnProto)) _ObjectPreventExtensions(fnProto);
+          } catch {
+            /* ignore */
+          }
+        }
+        if (d.writable !== false || d.configurable !== false) {
+          try {
+            _ObjectDefineProperty(val, "prototype", {
+              value: fnProto,
+              writable: false,
+              configurable: false,
+              enumerable: d.enumerable ?? false,
+            });
+          } catch {
+            /* ignore */
+          }
+        }
+        continue;
+      }
+      if ("value" in d) {
+        if (typeof d.value === "function") sealPersistentFn(d.value, skipProtos);
+        if (d.configurable !== false || d.writable !== false) {
+          try {
+            _ObjectDefineProperty(val, k, {
+              value: d.value,
+              writable: false,
+              configurable: false,
+              enumerable: d.enumerable ?? false,
+            });
+          } catch {
+            /* ignore */
+          }
+        }
+      } else {
+        if (typeof d.get === "function") sealPersistentFn(d.get, skipProtos);
+        if (typeof d.set === "function") sealPersistentFn(d.set, skipProtos);
+        if (d.configurable !== false) {
+          try {
+            _ObjectDefineProperty(val, k, {
+              get: d.get,
+              set: d.set,
+              configurable: false,
+              enumerable: d.enumerable ?? false,
+            });
+          } catch {
+            /* ignore */
+          }
+        }
+      }
     }
+    if (_ObjectIsExtensible(val)) _ObjectPreventExtensions(val);
+  } catch {
+    /* ignore non-extensible or host function */
+  }
+};
+
+const sealObjectFunctions = (
+  target: unknown,
+  skipKeys?: ReadonlySet<PropertyKey>,
+  skipProtos?: ReadonlySet<object>,
+): void => {
+  if (!target || (typeof target !== "object" && typeof target !== "function")) return;
+  const keys = _ReflectOwnKeys(target);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (skipKeys && _ReflectApply(_SetHas, skipKeys, [k])) continue;
+    const desc = _ObjectGetOwnPropertyDescriptor(target, k);
+    if (!desc) continue;
+    if ("value" in desc && typeof desc.value === "function") sealPersistentFn(desc.value, skipProtos);
+    if (typeof desc.get === "function") sealPersistentFn(desc.get, skipProtos);
+    if (typeof desc.set === "function") sealPersistentFn(desc.set, skipProtos);
   }
 };
 
@@ -728,11 +854,15 @@ const lockDisabledMethod = (target: object | null | undefined, method: string): 
   });
 };
 
-const lockExistingMethod = (target: object | null | undefined, method: string): void => {
+const lockExistingMethod = (
+  target: object | null | undefined,
+  method: string,
+  skipProtos?: ReadonlySet<object>,
+): void => {
   if (!target || (typeof target !== "object" && typeof target !== "function")) return;
   const desc = _ObjectGetOwnPropertyDescriptor(target, method);
   if (!desc || !("value" in desc)) return;
-  sealPersistentFn(desc.value);
+  sealPersistentFn(desc.value, skipProtos);
   if (desc.configurable === false) return;
   _ObjectDefineProperty(target, method, {
     value: desc.value,
@@ -1794,11 +1924,15 @@ export function hardenHydraRuntime(
           lockSourceTexture(tex);
           return tex;
         };
+        sealPersistentFn(gatedSrcTexture);
+        const boundClear =
+          srcOrigRegl && typeof (srcOrigRegl as { clear?: unknown }).clear === "function"
+            ? _ReflectApply(_FunctionBind, (srcOrigRegl as { clear: (...a: unknown[]) => unknown }).clear, [srcOrigRegl])
+            : undefined;
+        if (boundClear) sealPersistentFn(boundClear);
         const restrictedSrcRegl = _ObjectFreeze({
           texture: gatedSrcTexture,
-          ...(srcOrigRegl && typeof (srcOrigRegl as { clear?: unknown }).clear === "function"
-            ? { clear: _ReflectApply(_FunctionBind, (srcOrigRegl as { clear: (...a: unknown[]) => unknown }).clear, [srcOrigRegl]) }
-            : {}),
+          ...(boundClear ? { clear: boundClear } : {}),
         });
         _ObjectDefineProperty(srcObj, "regl", {
           value: restrictedSrcRegl,
@@ -2793,9 +2927,10 @@ export function hardenHydraRuntime(
   }
   const initialSourceProtoKeys = new _Set<string>();
   const builtinSourceProtoDescs: Array<readonly [string, PropertyDescriptor]> = [];
+  const dynamicSourceProtos = activeSourceClassProto ? new _Set<object>([activeSourceClassProto]) : undefined;
   if (activeSourceClassProto && activeSourceClassProto !== Object.prototype) {
     for (const key of _ObjectGetOwnPropertyNames(activeSourceClassProto)) {
-      lockExistingMethod(activeSourceClassProto, key);
+      lockExistingMethod(activeSourceClassProto, key, dynamicSourceProtos);
       _ReflectApply(_SetAdd, initialSourceProtoKeys, [key]);
       if (key !== "constructor") {
         const d = _ObjectGetOwnPropertyDescriptor(activeSourceClassProto, key);
@@ -3343,9 +3478,22 @@ export function hardenHydraRuntime(
   };
   lockAllOwnProps(outputProto);
   lockAllOwnProps(sourceProto);
+  sealObjectFunctions(outputProto);
+  sealObjectFunctions(sourceProto);
+  sealObjectFunctions(synth);
+  sealObjectFunctions(hydra);
+  sealObjectFunctions(generatorRec, new _Set<PropertyKey>(["sourceClass"]), dynamicSourceProtos);
+  const genRecProto = generatorRec && typeof generatorRec === "object" ? _ObjectGetPrototypeOf(generatorRec) : null;
+  if (genRecProto && genRecProto !== _ObjectProtoRef) sealObjectFunctions(genRecProto, undefined, dynamicSourceProtos);
+  sealObjectFunctions(glslSourceProto, undefined, dynamicSourceProtos);
+  sealObjectFunctions(activeSourceClassProto, new _Set<PropertyKey>(["constructor"]), dynamicSourceProtos);
+  sealObjectFunctions(activeGenerators);
+  sealObjectFunctions(synth.mouse);
+  sealObjectFunctions(synth.stats);
   for (let i = 0; i < 4; i++) {
     const srcObj = synth[`s${i}`];
     if (srcObj && typeof srcObj === "object") {
+      sealObjectFunctions(srcObj);
       try {
         if (_ObjectIsExtensible(srcObj)) _ObjectPreventExtensions(srcObj);
       } catch {
@@ -3354,6 +3502,7 @@ export function hardenHydraRuntime(
     }
     const outObj = synth[`o${i}`];
     if (outObj && typeof outObj === "object") {
+      sealObjectFunctions(outObj);
       try {
         if (_ObjectIsExtensible(outObj)) _ObjectPreventExtensions(outObj);
       } catch {

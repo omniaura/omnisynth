@@ -20,6 +20,7 @@ const _URIError = URIError;
 const _EvalError = EvalError;
 const _AggregateError = typeof AggregateError === "function" ? AggregateError : undefined;
 const _isFinite = Number.isFinite;
+const _isNaN = Number.isNaN;
 const _isInteger = Number.isInteger;
 const _ArrayIsArray = Array.isArray;
 const _MathAbs = Math.abs;
@@ -236,6 +237,9 @@ const SHADOWED_STRUDEL_CONTROL_KEYS: readonly string[] = [
   "speed",
   "begin",
   "end",
+  "loop",
+  "clip",
+  "ftype",
   "loopBegin",
   "loopEnd",
   "nudge",
@@ -663,16 +667,148 @@ const LOCKED_STRUDEL_PATTERN_METHODS: readonly string[] = [
   "withQuery",
 ];
 
+const _ObjectProtoRef = Object.prototype;
+const _FunctionProtoRef = Function.prototype;
+const sealedFunctionsSeen = new _WeakSet<object>();
+
+/**
+ * Recursively seal a persistent function object (built-in method, accessor getter/setter, or
+ * sandbox helper) by locking all own configurable properties (`name`, `length`, etc.), locking
+ * any non-arrow own `prototype` object (`writable: false`, own properties locked, non-extensible),
+ * and calling `Object.preventExtensions()` so untrusted code cannot smuggle cross-epoch state
+ * onto method functions or their `.prototype` / `.name` / `.length` descriptors.
+ */
+export function sealFunctionObject(
+  fn: unknown,
+  seen: WeakSet<object> = sealedFunctionsSeen,
+  skipProtos?: Set<object>,
+): void {
+  if (typeof fn !== "function") return;
+  if (_ReflectApply(_WeakSetHas, seen, [fn])) return;
+  _ReflectApply(_WeakSetAdd, seen, [fn]);
+  try {
+    const keys = _ReflectOwnKeys(fn);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const desc = _ObjectGetOwnPropertyDescriptor(fn, key);
+      if (!desc) continue;
+      if (key === "prototype" && "value" in desc) {
+        const fnProto = desc.value;
+        if (
+          fnProto &&
+          (typeof fnProto === "object" || typeof fnProto === "function") &&
+          fnProto !== _ObjectProtoRef &&
+          fnProto !== _FunctionProtoRef &&
+          !(skipProtos && _ReflectApply(_SetHas, skipProtos, [fnProto])) &&
+          !_ReflectApply(_WeakSetHas, seen, [fnProto])
+        ) {
+          _ReflectApply(_WeakSetAdd, seen, [fnProto]);
+          try {
+            const pKeys = _ReflectOwnKeys(fnProto);
+            for (let pi = 0; pi < pKeys.length; pi++) {
+              const pk = pKeys[pi];
+              const pd = _ObjectGetOwnPropertyDescriptor(fnProto, pk);
+              if (!pd) continue;
+              if ("value" in pd) {
+                if (typeof pd.value === "function") sealFunctionObject(pd.value, seen, skipProtos);
+                if (pd.configurable !== false || pd.writable !== false) {
+                  try {
+                    _ObjectDefineProperty(fnProto, pk, {
+                      value: pd.value,
+                      writable: false,
+                      configurable: false,
+                      enumerable: pd.enumerable ?? false,
+                    });
+                  } catch {
+                    /* ignore */
+                  }
+                }
+              } else {
+                if (typeof pd.get === "function") sealFunctionObject(pd.get, seen, skipProtos);
+                if (typeof pd.set === "function") sealFunctionObject(pd.set, seen, skipProtos);
+                if (pd.configurable !== false) {
+                  try {
+                    _ObjectDefineProperty(fnProto, pk, {
+                      get: pd.get,
+                      set: pd.set,
+                      configurable: false,
+                      enumerable: pd.enumerable ?? false,
+                    });
+                  } catch {
+                    /* ignore */
+                  }
+                }
+              }
+            }
+            if (_ObjectIsExtensible(fnProto)) _ObjectPreventExtensions(fnProto);
+          } catch {
+            /* ignore exotic prototype */
+          }
+        }
+        if (desc.writable !== false || desc.configurable !== false) {
+          try {
+            _ObjectDefineProperty(fn, "prototype", {
+              value: fnProto,
+              writable: false,
+              configurable: false,
+              enumerable: desc.enumerable ?? false,
+            });
+          } catch {
+            /* ignore */
+          }
+        }
+        continue;
+      }
+      if ("value" in desc) {
+        if (typeof desc.value === "function") sealFunctionObject(desc.value, seen, skipProtos);
+        if (desc.configurable !== false || desc.writable !== false) {
+          try {
+            _ObjectDefineProperty(fn, key, {
+              value: desc.value,
+              writable: false,
+              configurable: false,
+              enumerable: desc.enumerable ?? false,
+            });
+          } catch {
+            /* ignore non-redefinable function property */
+          }
+        }
+      } else {
+        if (typeof desc.get === "function") sealFunctionObject(desc.get, seen, skipProtos);
+        if (typeof desc.set === "function") sealFunctionObject(desc.set, seen, skipProtos);
+        if (desc.configurable !== false) {
+          try {
+            _ObjectDefineProperty(fn, key, {
+              get: desc.get,
+              set: desc.set,
+              configurable: false,
+              enumerable: desc.enumerable ?? false,
+            });
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+    if (_ObjectIsExtensible(fn)) _ObjectPreventExtensions(fn);
+  } catch {
+    /* ignore non-extensible or exotic function */
+  }
+}
+
 const blockedPatternNoop = function (this: unknown) {
   return this;
 };
+sealFunctionObject(blockedPatternNoop);
 
 const silentUndefinedGetter = function (): undefined {
   return undefined;
 };
+sealFunctionObject(silentUndefinedGetter);
 const silentNoopSetter = function (_value: unknown): void {
   /* intentionally ignored */
 };
+sealFunctionObject(silentNoopSetter);
 
 /**
  * Globals that `@strudel/web`'s `repl.evaluate()` or Superdough internals (`reverbGen.mjs`)
@@ -738,15 +874,19 @@ export interface StrudelLockdownOptions {
 
 function lockReadOnlySilentWrite(target: Record<string, unknown>, name: string): void {
   const existing = _ObjectGetOwnPropertyDescriptor(target, name);
-  if (!existing || existing.configurable === false) return;
+  if (!existing) return;
+  if ("value" in existing && typeof existing.value === "function") sealFunctionObject(existing.value);
+  if (typeof existing.get === "function") sealFunctionObject(existing.get);
+  if (typeof existing.set === "function") sealFunctionObject(existing.set);
+  if (existing.configurable === false) return;
   if ("value" in existing) {
     const fixed = existing.value;
+    const getter = () => fixed;
+    sealFunctionObject(getter);
     _ObjectDefineProperty(target, name, {
       configurable: false,
       enumerable: existing.enumerable ?? false,
-      get() {
-        return fixed;
-      },
+      get: getter,
       set: silentNoopSetter,
     });
   } else {
@@ -767,11 +907,16 @@ function sealPrototypeObject(
   instanceOverrideKeys?: Set<string>,
 ): void {
   if (!proto || (typeof proto !== "object" && typeof proto !== "function")) return;
+  const skipSelf = new _Set<object>([proto]);
   const keys = _ReflectOwnKeys(proto);
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
     const desc = _ObjectGetOwnPropertyDescriptor(proto, key);
-    if (!desc || desc.configurable === false) continue;
+    if (!desc) continue;
+    if ("value" in desc && typeof desc.value === "function") sealFunctionObject(desc.value, sealedFunctionsSeen, skipSelf);
+    if (typeof desc.get === "function") sealFunctionObject(desc.get, sealedFunctionsSeen, skipSelf);
+    if (typeof desc.set === "function") sealFunctionObject(desc.set, sealedFunctionsSeen, skipSelf);
+    if (desc.configurable === false) continue;
     if (typeof key === "string" && silentWriteKeys && _ReflectApply(_SetHas, silentWriteKeys, [key])) {
       lockReadOnlySilentWrite(proto as Record<string, unknown>, key);
       continue;
@@ -779,23 +924,25 @@ function sealPrototypeObject(
     if ("value" in desc) {
       if (typeof key === "string" && instanceOverrideKeys && _ReflectApply(_SetHas, instanceOverrideKeys, [key])) {
         const defaultVal = desc.value;
+        const getter = () => defaultVal;
+        const setter = function (this: unknown, nextVal: unknown) {
+          if (this === proto || !this || (typeof this !== "object" && typeof this !== "function")) {
+            throw new _TypeError(`Cannot modify sealed prototype property '${key}'.`);
+          }
+          _ObjectDefineProperty(this, key, {
+            value: nextVal,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        };
+        sealFunctionObject(getter);
+        sealFunctionObject(setter);
         _ObjectDefineProperty(proto, key, {
           configurable: false,
           enumerable: desc.enumerable ?? false,
-          get() {
-            return defaultVal;
-          },
-          set(this: unknown, nextVal: unknown) {
-            if (this === proto || !this || (typeof this !== "object" && typeof this !== "function")) {
-              throw new _TypeError(`Cannot modify sealed prototype property '${key}'.`);
-            }
-            _ObjectDefineProperty(this, key, {
-              value: nextVal,
-              writable: true,
-              enumerable: true,
-              configurable: true,
-            });
-          },
+          get: getter,
+          set: setter,
         });
         continue;
       }
@@ -844,7 +991,11 @@ export function lockdownStrudelPatternPrototype(
   for (let i = 0; i < LOCKED_STRUDEL_PATTERN_METHODS.length; i++) {
     const method = LOCKED_STRUDEL_PATTERN_METHODS[i];
     const existing = _ObjectGetOwnPropertyDescriptor(patternProto, method);
-    if (!existing || existing.configurable === false) continue;
+    if (!existing) continue;
+    if ("value" in existing && typeof existing.value === "function") sealFunctionObject(existing.value);
+    if (typeof existing.get === "function") sealFunctionObject(existing.get);
+    if (typeof existing.set === "function") sealFunctionObject(existing.set);
+    if (existing.configurable === false) continue;
     if ("value" in existing) {
       _ObjectDefineProperty(patternProto, method, {
         configurable: false,
@@ -974,12 +1125,11 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
         if (d.value && typeof d.value === "object") {
           deepFreezePlainObject(d.value, depth + 1);
         } else if (typeof d.value === "function") {
-          try {
-            if (_ObjectIsExtensible(d.value)) _ObjectPreventExtensions(d.value);
-          } catch {
-            /* ignore non-extensible function */
-          }
+          sealFunctionObject(d.value);
         }
+      } else if (d) {
+        if (typeof d.get === "function") sealFunctionObject(d.get);
+        if (typeof d.set === "function") sealFunctionObject(d.set);
       }
     }
     try {
@@ -1016,6 +1166,17 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
   }
 
   if (opts.lockScopeGlobals && scopeRec) {
+    const deferredCoreProtos = new _Set<object>();
+    if (opts.patternProto) _ReflectApply(_SetAdd, deferredCoreProtos, [opts.patternProto]);
+    for (const coreCtorName of ["Pattern", "State", "Hap", "TimeSpan", "Fraction"] as const) {
+      const ctor = target[coreCtorName] as { prototype?: unknown; _original?: { prototype?: unknown } } | undefined;
+      if (ctor?.prototype && typeof ctor.prototype === "object") {
+        _ReflectApply(_SetAdd, deferredCoreProtos, [ctor.prototype]);
+      }
+      if (ctor?._original?.prototype && typeof ctor._original.prototype === "object") {
+        _ReflectApply(_SetAdd, deferredCoreProtos, [ctor._original.prototype]);
+      }
+    }
     const scopeKeys = _ReflectOwnKeys(scopeRec);
     for (let i = 0; i < scopeKeys.length; i++) {
       const key = scopeKeys[i];
@@ -1061,10 +1222,12 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
                   const md = _ObjectGetOwnPropertyDescriptor(patObj, metaKey);
                   if (md && md.configurable === false) continue;
                   const initialMeta = md && "value" in md ? md.value : undefined;
+                  const metaGetter = () => initialMeta;
+                  sealFunctionObject(metaGetter);
                   _ObjectDefineProperty(patObj, metaKey, {
                     configurable: false,
                     enumerable: false,
-                    get: () => initialMeta,
+                    get: metaGetter,
                     set: silentNoopSetter,
                   });
                 }
@@ -1073,11 +1236,7 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
                 /* ignore */
               }
             } else if (typeof desc.value === "function") {
-              try {
-                if (_ObjectIsExtensible(desc.value)) _ObjectPreventExtensions(desc.value);
-              } catch {
-                /* ignore non-extensible or host function */
-              }
+              sealFunctionObject(desc.value, sealedFunctionsSeen, deferredCoreProtos);
             } else if (desc.value && typeof desc.value === "object") {
               // Deep-freeze plain objects/arrays exported into `strudelScope` (such as
               // `plyWith`, `plyForEach`, `euclidLegato`, `euclidLegatoRot`) so Epoch 1
@@ -1603,8 +1762,22 @@ const MAX_STRUDEL_HAP_MODULATORS = 16;
 const MAX_STRUDEL_HAP_WORKLETS = 16;
 
 const SUPERDOUGH_FILTER_TYPES = ["12db", "ladder", "24db"] as const;
+function normalizeSuperdoughFtypeValue(raw: unknown): number | string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw === "number") {
+    return _isFinite(raw) ? raw : undefined;
+  }
+  if (typeof raw === "string") {
+    return raw.length <= MAX_STRUDEL_HAP_STRING_LENGTH ? raw : undefined;
+  }
+  if (typeof raw === "object") {
+    return extractSafeFractionNumber(raw);
+  }
+  return undefined;
+}
 function resolveSuperdoughFilterType(raw: unknown): string {
-  const v = raw ?? 0;
+  const norm = normalizeSuperdoughFtypeValue(raw);
+  const v = norm ?? 0;
   if (typeof v === "number") {
     if (!_isFinite(v)) return "12db";
     const idx = _MathFloor(((v % 3) + 3) % 3);
@@ -1793,6 +1966,13 @@ function sanitizeFxEntry(
     } else {
       shadowUndefined(entry, modKey);
     }
+  }
+  if (_ObjectHasOwn(entry, "ftype")) {
+    const normFtype = normalizeSuperdoughFtypeValue(entry.ftype);
+    if (normFtype !== undefined) entry.ftype = normFtype;
+    else deleteAndShadow(entry, "ftype");
+  } else {
+    shadowUndefined(entry, "ftype");
   }
   if (workletBudget) {
     applyHapWorkletBudget(entry, workletBudget, topIs24db);
@@ -2127,6 +2307,11 @@ export function sanitizeStrudelHapValue(
     if (hapWorkletBudget.remaining > 0) hapWorkletBudget.remaining--;
     else deleteAndShadow(out, "djf");
   }
+  if (_ObjectHasOwn(out, "ftype")) {
+    const normFtype = normalizeSuperdoughFtypeValue(out.ftype);
+    if (normFtype !== undefined) out.ftype = normFtype;
+    else deleteAndShadow(out, "ftype");
+  }
   const topIs24db = _ObjectHasOwn(out, "ftype") && resolveSuperdoughFilterType(out.ftype) === "24db";
   if (_ObjectHasOwn(out, "FX")) {
     const rawFx = out.FX;
@@ -2397,6 +2582,49 @@ export function sanitizeStrudelHapValue(
     const susKey = `fmsustain${sfx}`;
     if (_ObjectHasOwn(out, susKey) && out[susKey] !== undefined) {
       out[susKey] = clampFinite(out[susKey], 0, 1, 1);
+    }
+  }
+  // Normalize `loop` and `clip` so falsy/non-positive values (`loop: false`, `loop: 0`,
+  // `clip: false`, `clip: ""`) cannot skip `capSampleHandleStop()` or offline polyphony
+  // tracking while Superdough still plays the full scaled sample buffer.
+  if (_ObjectHasOwn(out, "loop")) {
+    const rawLoop = out.loop;
+    const loopNum =
+      typeof rawLoop === "number"
+        ? rawLoop
+        : typeof rawLoop === "object" && rawLoop !== null
+          ? extractSafeFractionNumber(rawLoop)
+          : undefined;
+    if (loopNum !== undefined) {
+      if (_isFinite(loopNum) && loopNum > 0) out.loop = _MathMin(MAX_STRUDEL_HAP_DURATION_CYCLES, loopNum);
+      else deleteAndShadow(out, "loop");
+    } else if (typeof rawLoop === "boolean") {
+      if (rawLoop) out.loop = true;
+      else deleteAndShadow(out, "loop");
+    } else if (typeof rawLoop === "string") {
+      const trimmedLoop = _ReflectApply(_StringTrim, rawLoop, []) as string;
+      const parsedLoop = trimmedLoop ? _Number(trimmedLoop) : NaN;
+      if (_isFinite(parsedLoop) && parsedLoop > 0) out.loop = _MathMin(MAX_STRUDEL_HAP_DURATION_CYCLES, parsedLoop);
+      else if (trimmedLoop && _isNaN(parsedLoop) && trimmedLoop !== "0" && trimmedLoop !== "false") out.loop = true;
+      else deleteAndShadow(out, "loop");
+    } else {
+      deleteAndShadow(out, "loop");
+    }
+  }
+  if (_ObjectHasOwn(out, "clip")) {
+    const rawClip = out.clip;
+    const clipNum =
+      typeof rawClip === "number"
+        ? rawClip
+        : typeof rawClip === "string"
+          ? (_ReflectApply(_StringTrim, rawClip, []) ? _Number(rawClip) : NaN)
+          : typeof rawClip === "object" && rawClip !== null
+            ? extractSafeFractionNumber(rawClip)
+            : NaN;
+    if (typeof clipNum === "number" && _isFinite(clipNum) && clipNum > 0) {
+      out.clip = _MathMin(MAX_STRUDEL_HAP_DURATION_CYCLES, clipNum);
+    } else {
+      deleteAndShadow(out, "clip");
     }
   }
   // Strip any remaining non-primitive objects/Proxies/functions (which could fire untrusted
@@ -2889,7 +3117,9 @@ function sanitizeSoundMapEntry(
       const capSampleHandleStop = (h: unknown, t: unknown, safeVal: unknown): void => {
         if (!isSampleEntry || !h || typeof h !== "object" || !safeVal || typeof safeVal !== "object") return;
         const valRec = safeVal as Record<string, unknown>;
-        if (valRec.clip != null || valRec.loop != null || valRec.release != null) return;
+        const hasActiveClip = typeof valRec.clip === "number" && _isFinite(valRec.clip) && valRec.clip > 0;
+        const hasActiveLoop = Boolean(valRec.loop);
+        if (hasActiveClip || hasActiveLoop || valRec.release != null) return;
         const handleRec = h as {
           stop?: (endTime: number) => void;
           nodes?: { source?: Array<{ buffer?: { duration?: number } | null; playbackRate?: { value?: number } }> };
@@ -4438,9 +4668,19 @@ const SUBPROTO_OVERRIDE_SAFE_KEYS = new _Set<PropertyKey>([
   "toLocaleString",
 ]);
 
-function lockBuiltinDescriptor(target: object, key: PropertyKey): void {
+function lockBuiltinDescriptor(
+  target: object,
+  key: PropertyKey,
+  opts?: { sealFunctions?: boolean; skipProtos?: Set<object> },
+): void {
   const desc = _ObjectGetOwnPropertyDescriptor(target, key);
-  if (!desc || desc.configurable === false) return;
+  if (!desc) return;
+  if (opts?.sealFunctions !== false) {
+    if ("value" in desc && typeof desc.value === "function") sealFunctionObject(desc.value, sealedFunctionsSeen, opts?.skipProtos);
+    if (typeof desc.get === "function") sealFunctionObject(desc.get, sealedFunctionsSeen, opts?.skipProtos);
+    if (typeof desc.set === "function") sealFunctionObject(desc.set, sealedFunctionsSeen, opts?.skipProtos);
+  }
+  if (desc.configurable === false) return;
   if ("value" in desc) {
     _ObjectDefineProperty(target, key, {
       value: desc.value,
@@ -4460,33 +4700,39 @@ function lockBuiltinDescriptor(target: object, key: PropertyKey): void {
 
 function lockOverrideSafeDescriptor(proto: object, key: PropertyKey, lockedProtos: Set<object>): void {
   const desc = _ObjectGetOwnPropertyDescriptor(proto, key);
-  if (!desc || desc.configurable === false) return;
+  if (!desc) return;
+  if ("value" in desc && typeof desc.value === "function") sealFunctionObject(desc.value, sealedFunctionsSeen, lockedProtos);
+  if (typeof desc.get === "function") sealFunctionObject(desc.get, sealedFunctionsSeen, lockedProtos);
+  if (typeof desc.set === "function") sealFunctionObject(desc.set, sealedFunctionsSeen, lockedProtos);
+  if (desc.configurable === false) return;
   if (!("value" in desc)) {
-    lockBuiltinDescriptor(proto, key);
+    lockBuiltinDescriptor(proto, key, { skipProtos: lockedProtos });
     return;
   }
   const orig = desc.value;
+  const getter = () => orig;
+  const setter = function (this: unknown, value: unknown) {
+    if (
+      this === null ||
+      (typeof this !== "object" && typeof this !== "function") ||
+      _ReflectApply(_SetHas, lockedProtos, [this])
+    ) {
+      throw new _TypeError(`Cannot assign to read-only property '${_String(key)}'.`);
+    }
+    _ObjectDefineProperty(this, key, {
+      value,
+      writable: true,
+      configurable: true,
+      enumerable: true,
+    });
+  };
+  sealFunctionObject(getter);
+  sealFunctionObject(setter);
   _ObjectDefineProperty(proto, key, {
     configurable: false,
     enumerable: desc.enumerable ?? false,
-    get() {
-      return orig;
-    },
-    set(this: unknown, value: unknown) {
-      if (
-        this === null ||
-        (typeof this !== "object" && typeof this !== "function") ||
-        _ReflectApply(_SetHas, lockedProtos, [this])
-      ) {
-        throw new _TypeError(`Cannot assign to read-only property '${_String(key)}'.`);
-      }
-      _ObjectDefineProperty(this, key, {
-        value,
-        writable: true,
-        configurable: true,
-        enumerable: true,
-      });
-    },
+    get: getter,
+    set: setter,
   });
 }
 
@@ -4557,7 +4803,7 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     const name = SANDBOX_LOCKED_BUILTINS[i];
     const val = target[name];
     if (val == null || (typeof val !== "function" && typeof val !== "object")) continue;
-    lockBuiltinDescriptor(target, name);
+    lockBuiltinDescriptor(target, name, { sealFunctions: false });
     addCtor(val as object);
     // Seal shared intrinsic parent constructors such as %TypedArray% (prototype of Uint8Array).
     const ctorParent = _ObjectGetPrototypeOf(val);
@@ -4794,27 +5040,29 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     if (!p) continue;
     const thenDesc = _ObjectGetOwnPropertyDescriptor(p, "then");
     if ((!thenDesc && _ObjectIsExtensible(p)) || (thenDesc && thenDesc.configurable !== false)) {
+      const thenGetter = () => undefined;
+      const thenSetter = function (this: unknown, value: unknown) {
+        if (
+          this === null ||
+          (typeof this !== "object" && typeof this !== "function") ||
+          _ReflectApply(_SetHas, lockedProtos, [this])
+        ) {
+          throw new _TypeError("Cannot assign to read-only property 'then'.");
+        }
+        _ObjectDefineProperty(this, "then", {
+          value,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        });
+      };
+      sealFunctionObject(thenGetter);
+      sealFunctionObject(thenSetter);
       _ObjectDefineProperty(p, "then", {
         configurable: false,
         enumerable: false,
-        get() {
-          return undefined;
-        },
-        set(this: unknown, value: unknown) {
-          if (
-            this === null ||
-            (typeof this !== "object" && typeof this !== "function") ||
-            _ReflectApply(_SetHas, lockedProtos, [this])
-          ) {
-            throw new _TypeError("Cannot assign to read-only property 'then'.");
-          }
-          _ObjectDefineProperty(this, "then", {
-            value,
-            writable: true,
-            configurable: true,
-            enumerable: true,
-          });
-        },
+        get: thenGetter,
+        set: thenSetter,
       });
     }
   }
@@ -4832,7 +5080,7 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       if (overrideSafe && _ReflectApply(_SetHas, overrideSafe, [k])) {
         lockOverrideSafeDescriptor(proto, k, lockedProtos);
       } else {
-        lockBuiltinDescriptor(proto, k);
+        lockBuiltinDescriptor(proto, k, { skipProtos: lockedProtos });
       }
     }
     try {
@@ -5365,7 +5613,7 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
   for (const ctor of ctorsToSeal) {
     const keys = _ReflectOwnKeys(ctor);
     for (let j = 0; j < keys.length; j++) {
-      lockBuiltinDescriptor(ctor, keys[j]);
+      lockBuiltinDescriptor(ctor, keys[j], { skipProtos: lockedProtos });
     }
     try {
       if (_ObjectIsExtensible(ctor)) _ObjectPreventExtensions(ctor);

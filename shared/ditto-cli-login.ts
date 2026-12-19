@@ -1,5 +1,5 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { validateServiceBaseUrl } from "./http.ts";
 
@@ -14,8 +14,18 @@ export interface HeydittoCliConfig {
 
 const MAX_CLI_CONFIG_BYTES = 64 * 1024;
 
+function trustedUserHome(): string {
+  try {
+    const info = userInfo();
+    if (info && typeof info.homedir === "string" && info.homedir.trim()) return info.homedir;
+  } catch {
+    /* fallback to os.homedir() */
+  }
+  return homedir();
+}
+
 export function heydittoConfigDir(): string {
-  return process.env.DITTO_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "heyditto", "cli");
+  return process.env.DITTO_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(trustedUserHome(), ".config"), "heyditto", "cli");
 }
 
 export function readHeydittoCliConfig(): HeydittoCliConfig | undefined {
@@ -41,7 +51,17 @@ export function readHeydittoCliConfig(): HeydittoCliConfig | undefined {
     if (total > MAX_CLI_CONFIG_BYTES) return undefined;
     const parsed: unknown = JSON.parse(buf.subarray(0, total).toString("utf-8"));
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    return parsed as HeydittoCliConfig;
+    const rec = parsed as Record<string, unknown>;
+    const out: HeydittoCliConfig = {};
+    if (Object.hasOwn(rec, "apiKey") && typeof rec.apiKey === "string") {
+      const trimmedKey = rec.apiKey.trim();
+      if (trimmedKey) out.apiKey = trimmedKey;
+    }
+    if (Object.hasOwn(rec, "defaultEndpoint") && typeof rec.defaultEndpoint === "string") {
+      const trimmedEndpoint = rec.defaultEndpoint.trim();
+      if (trimmedEndpoint) out.defaultEndpoint = trimmedEndpoint;
+    }
+    return out;
   } catch {
     return undefined;
   } finally {

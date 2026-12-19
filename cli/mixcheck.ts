@@ -6,8 +6,8 @@
  * All numbers are deterministic. Thresholds are heuristics tuned on rendered
  * Strudel mixes; they flag what to look at, they are not a verdict.
  */
-import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { clampFiniteSample, integratedLoudness, round } from "./dsp.ts";
 import { sanitizeCliText } from "../shared/sanitize.ts";
 import { bandSurvival, phoneLinear, phoneProfile, type BandSurvival } from "./phone.ts";
@@ -1564,6 +1564,31 @@ export function stemPaths(values: string[], mixPath: string, labels: Record<stri
     }
     return join(realpathSync(cur), ...trailing.reverse());
   };
+  const assertNoEscapingSymlinkUnder = (target: string, root: string, label: string): void => {
+    if (!inside(target, root)) throw new Error(`${label} escapes stems directory`);
+    const rel = relative(root, target);
+    const parts = rel.split(/[\\/]+/).filter(Boolean);
+    let cur = root;
+    for (const part of parts) {
+      cur = join(cur, part);
+      let lst: ReturnType<typeof lstatSync>;
+      try {
+        lst = lstatSync(cur);
+      } catch {
+        // Non-existent trailing segment (no symlink at or below this point).
+        break;
+      }
+      if (lst.isSymbolicLink()) {
+        // Reject dangling symlinks (whose target could be created outside `root` before read)
+        // as well as live symlinks resolving outside `root`.
+        if (!existsSync(cur)) throw new Error(`${label} escapes stems directory`);
+        const realSeg = realpathSync(cur);
+        if (realSeg !== root && !inside(realSeg, root)) {
+          throw new Error(`${label} escapes stems directory`);
+        }
+      }
+    }
+  };
   const seenReadPaths = new Set<string>();
   const pushStem = (name: string, path: string, readPath: string, sourceLabel?: string) => {
     if (seenReadPaths.has(readPath)) {
@@ -1596,6 +1621,7 @@ export function stemPaths(values: string[], mixPath: string, labels: Record<stri
           if (typeof st?.file !== "string" || !st.file.trim()) throw new Error(`${manifest}: stem entry is missing a file path`);
           const declaredPath = resolve(abs, st.file);
           const candidate = resolve(realDir, st.file);
+          assertNoEscapingSymlinkUnder(candidate, realDir, `${manifest}: stem path "${st.file}"`);
           const exists = existsSync(candidate);
           const checkedPath = canonicalPathOrAncestor(candidate);
           if (!inside(checkedPath, realDir)) throw new Error(`${manifest}: stem path "${st.file}" escapes stems directory`);

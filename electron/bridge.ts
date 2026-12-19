@@ -13,6 +13,7 @@ import {
   BridgeBodyTooLargeError,
   computeInlineAttachmentBytes,
   createBridgeBodyBudget,
+  createBridgeGenerateBudget,
   type FileIdentity,
   isAllowedBridgeHost,
   isSameConsentedAttachmentPath,
@@ -20,6 +21,8 @@ import {
   MAX_BRIDGE_INLINE_ATTACHMENT_BYTES,
   MAX_BRIDGE_PROMPT_CHARS,
   MAX_BRIDGE_TOTAL_INLINE_BYTES,
+  MAX_QUEUED_BRIDGE_GENERATES,
+  MAX_QUEUED_BRIDGE_INLINE_BYTES,
   parseQaPort,
   readRegularFileBounded,
   resolveAllowedBridgeAttachmentPath,
@@ -111,6 +114,7 @@ export class Bridge {
   private attachmentGrants = new Map<string, { lexicalPaths: string[]; expiresAt: number; callId?: string }>();
   private callGrants = new Map<string, string>();
   private bodyBudget = createBridgeBodyBudget(MAX_CONCURRENT_BODY_READS, MAX_INFLIGHT_BODY_BYTES);
+  private generateBudget = createBridgeGenerateBudget(MAX_QUEUED_BRIDGE_GENERATES, MAX_QUEUED_BRIDGE_INLINE_BYTES);
   private windowProvider: () => BrowserWindow | null;
   private readAttachments: (entries: FileIdentity[], reverify?: (entry: FileIdentity) => void) => Attachment[];
   private dataDir: string | undefined;
@@ -267,6 +271,7 @@ export class Bridge {
     this.info = null;
     this.attachmentGrants.clear();
     this.callGrants.clear();
+    this.generateBudget.clear();
     for (const [id, p] of this.pending) {
       clearTimeout(p.timer);
       p.resolve({ id, ok: false, error: "bridge is shutting down" });
@@ -274,11 +279,25 @@ export class Bridge {
     this.pending.clear();
   }
 
+  /** Clear renderer-bound pending calls, attachment grants, and queued generate budgets on window close/reload. */
+  resetRendererState(): void {
+    this.attachmentGrants.clear();
+    this.callGrants.clear();
+    this.generateBudget.clear();
+    for (const [id, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.resolve({ id, ok: false, error: "OmniSynth window is not open" });
+    }
+    this.pending.clear();
+  }
+
   /** Renderer replies arrive here (wired from main.ts via ipcMain.on). */
   onReply(reply: RendererReply): void {
     if (!reply || typeof reply !== "object" || typeof reply.id !== "string") return;
-    // Revoke any attachment grant tied to this call ID even if the 5s wait:false ACK timer already
-    // removed `reply.id` from `this.pending` (e.g. user clicked Cancel on a slow consent dialog).
+    // Release queued generate slot/memory reservation and revoke any attachment grant tied to
+    // this call ID even if the 5s wait:false ACK timer already removed `reply.id` from `this.pending`
+    // (e.g. user clicked Cancel on a slow consent dialog or finished generation later).
+    this.generateBudget.release(reply.id);
     const linkedGrantId = this.callGrants.get(reply.id);
     if (linkedGrantId) {
       this.deleteAttachmentGrant(linkedGrantId);
@@ -290,13 +309,17 @@ export class Bridge {
     p.resolve(reply);
   }
 
-  private callRenderer(call: Omit<RendererCall, "id">, timeoutMs: number): Promise<RendererReply> {
+  private dispatchRendererCall(
+    call: Omit<RendererCall, "id">,
+    timeoutMs: number,
+    explicitId?: string,
+  ): { ok: true; id: string; promise: Promise<RendererReply> } | { ok: false; status: 429 | 503; error: string } {
     const win = this.windowProvider();
-    if (!win || win.isDestroyed()) return Promise.resolve({ id: "", ok: false, error: "OmniSynth window is not open" });
+    if (!win || win.isDestroyed()) return { ok: false, status: 503, error: "OmniSynth window is not open" };
     if (this.pending.size >= MAX_PENDING_BRIDGE_CALLS) {
-      return Promise.resolve({ id: "", ok: false, error: "too many concurrent bridge requests" });
+      return { ok: false, status: 429, error: "too many concurrent bridge requests" };
     }
-    const id = randomBytes(8).toString("hex");
+    const id = explicitId ?? randomBytes(8).toString("hex");
     if (call.kind === "generate" && call.args && typeof call.args === "object") {
       const grantId = (call.args as { attachmentGrantId?: unknown }).attachmentGrantId;
       if (typeof grantId === "string" && grantId) {
@@ -307,7 +330,7 @@ export class Bridge {
         }
       }
     }
-    return new Promise((resolve) => {
+    const promise = new Promise<RendererReply>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         resolve({ id, ok: false, error: `timed out after ${Math.round(timeoutMs / 1000)}s` });
@@ -315,6 +338,13 @@ export class Bridge {
       this.pending.set(id, { resolve, timer });
       win.webContents.send(IPC.bridgeCall, { id, ...call } satisfies RendererCall);
     });
+    return { ok: true, id, promise };
+  }
+
+  private callRenderer(call: Omit<RendererCall, "id">, timeoutMs: number): Promise<RendererReply> {
+    const dispatched = this.dispatchRendererCall(call, timeoutMs);
+    if (!dispatched.ok) return Promise.resolve({ id: "", ok: false, error: dispatched.error });
+    return dispatched.promise;
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse, token: string): Promise<void> {
@@ -403,9 +433,24 @@ export class Bridge {
         }
         const win = this.windowProvider();
         if (!win || win.isDestroyed() || win.webContents.isLoading()) return json(res, 503, { ok: false, error: "OmniSynth window is not ready" });
+        if (this.pending.size >= MAX_PENDING_BRIDGE_CALLS) {
+          return json(res, 429, { ok: false, error: "too many concurrent bridge requests" });
+        }
         const prepared = this.prepareAttachments(body.attachments);
+        const callId = randomBytes(8).toString("hex");
+        const reserved = this.generateBudget.tryReserve(callId, prepared.retainedInlineBytes);
+        if (!reserved.ok) {
+          if (prepared.grantId) this.deleteAttachmentGrant(prepared.grantId);
+          return json(res, 429, {
+            ok: false,
+            error:
+              reserved.reason === "memory_budget"
+                ? "too many queued inline attachment bytes; complete or cancel existing requests first"
+                : "too many pending generate requests; complete or cancel existing requests first",
+          });
+        }
         const wait = body.wait !== false;
-        const call = this.callRenderer(
+        const dispatched = this.dispatchRendererCall(
           {
             kind: "generate",
             args: {
@@ -418,22 +463,30 @@ export class Bridge {
             },
           },
           wait ? 15 * 60_000 : 5000,
+          callId,
         );
+        if (!dispatched.ok) {
+          this.generateBudget.release(callId);
+          if (prepared.grantId) this.deleteAttachmentGrant(prepared.grantId);
+          return json(res, dispatched.status, { ok: false, error: dispatched.error });
+        }
         if (!wait) {
-          // Do not delete the grant on the 5-second wait:false ACK timeout — the renderer job
-          // is still awaiting user consent and will either consume it via IPC or revoke it in
-          // `onReply()` when consent is declined or generation finishes.
-          void call.then((r) => {
-            if (prepared.grantId && !r.error?.startsWith("timed out after")) {
-              this.deleteAttachmentGrant(prepared.grantId);
+          // Do not release the generate slot or delete the grant on the 5-second wait:false ACK
+          // timeout — the renderer job is still awaiting user consent/generation and will release
+          // both in `onReply()` when consent is declined or generation finishes (or on window reset).
+          void dispatched.promise.then((r) => {
+            if (!r.error?.startsWith("timed out after")) {
+              this.generateBudget.release(callId);
+              if (prepared.grantId) this.deleteAttachmentGrant(prepared.grantId);
             }
           });
           return json(res, 202, { ok: true, accepted: true });
         }
         try {
-          const r = await call;
+          const r = await dispatched.promise;
           return json(res, r.ok ? 200 : /not open|timed out|shutting down/.test(r.error ?? "") ? 503 : 500, { ok: r.ok, ...(typeof r.result === "object" && r.result ? (r.result as object) : {}), error: r.error });
         } finally {
+          this.generateBudget.release(callId);
           if (prepared.grantId) this.deleteAttachmentGrant(prepared.grantId);
         }
       }
@@ -494,13 +547,14 @@ export class Bridge {
    * Validate file-path attachments against sensitive/credential locations and
    * defer disk reads behind a one-time grant until the user approves consent.
    */
-  private prepareAttachments(list: GenerateRequest["attachments"]): { inline: Attachment[]; paths: string[]; grantId?: string } {
-    if (!Array.isArray(list) || !list.length) return { inline: [], paths: [] };
+  private prepareAttachments(list: GenerateRequest["attachments"]): { inline: Attachment[]; paths: string[]; grantId?: string; retainedInlineBytes: number } {
+    if (!Array.isArray(list) || !list.length) return { inline: [], paths: [], retainedInlineBytes: 0 };
     const rawPaths = list
       .filter((a): a is { path: string } => typeof a === "object" && a !== null && typeof (a as { path?: unknown }).path === "string" && !("data" in a))
       .map((a) => a.path);
     const inline: Attachment[] = [];
     let totalInlineBytes = 0;
+    let retainedInlineBytes = 0;
     for (const item of list) {
       if (typeof item !== "object" || item === null || !("data" in item) || typeof item.data !== "string") continue;
       if (inline.length >= MAX_INLINE_ATTACHMENTS) {
@@ -546,6 +600,7 @@ export class Bridge {
           `inline attachments exceed total limit of ${Math.round(MAX_BRIDGE_TOTAL_INLINE_BYTES / (1024 * 1024))} MiB`,
         );
       }
+      retainedInlineBytes += Buffer.byteLength(normalizedData, "utf8");
       const rawId = typeof item.id === "string" && item.id.trim() ? item.id.trim().slice(0, MAX_BRIDGE_ATTACHMENT_ID_CHARS) : randomBytes(6).toString("hex");
       inline.push({
         id: rawId,
@@ -578,7 +633,7 @@ export class Bridge {
         paths.push(check.lexicalPath);
       }
     }
-    if (!paths.length) return { inline, paths: [] };
+    if (!paths.length) return { inline, paths: [], retainedInlineBytes };
     const now = Date.now();
     this.pruneExpiredAttachmentGrants(now);
     if (this.attachmentGrants.size >= MAX_ATTACHMENT_GRANTS) {
@@ -586,7 +641,7 @@ export class Bridge {
     }
     const grantId = randomBytes(16).toString("hex");
     this.attachmentGrants.set(grantId, { lexicalPaths: paths, expiresAt: now + ATTACHMENT_GRANT_TTL_MS });
-    return { inline, paths, grantId };
+    return { inline, paths, grantId, retainedInlineBytes };
   }
 
   /** Minimal MCP server: initialize, ping, tools/list, tools/call. */
@@ -656,8 +711,17 @@ export class Bridge {
           } catch (err) {
             return reply({ content: [{ type: "text", text: `Error: ${errorMessage(err)}` }], isError: true });
           }
+          const callId = randomBytes(8).toString("hex");
+          const reserved = this.generateBudget.tryReserve(callId, prepared.retainedInlineBytes);
+          if (!reserved.ok) {
+            if (prepared.grantId) this.deleteAttachmentGrant(prepared.grantId);
+            return reply({
+              content: [{ type: "text", text: "Error: too many pending generate requests; complete or cancel existing requests first" }],
+              isError: true,
+            });
+          }
           try {
-            const r = await this.callRenderer(
+            const dispatched = this.dispatchRendererCall(
               {
                 kind: "generate",
                 args: {
@@ -670,10 +734,17 @@ export class Bridge {
                 },
               },
               15 * 60_000,
+              callId,
             );
+            if (!dispatched.ok) {
+              this.generateBudget.release(callId);
+              return reply({ content: [{ type: "text", text: `Error: ${dispatched.error}` }], isError: true });
+            }
+            const r = await dispatched.promise;
             const text = r.ok ? JSON.stringify(r.result) : `Error: ${r.error}`;
             return reply({ content: [{ type: "text", text }], isError: !r.ok });
           } finally {
+            this.generateBudget.release(callId);
             if (prepared.grantId) this.deleteAttachmentGrant(prepared.grantId);
           }
         }

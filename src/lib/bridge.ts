@@ -102,6 +102,8 @@ async function generate(args: BridgeGenerateArgs, via: "bridge" | "deep link"): 
 
 /** Maximum concurrent/queued external `omnisynth://generate` deep-link requests in the renderer. */
 export const MAX_QUEUED_DEEP_LINK_GENERATES = 1;
+/** Maximum concurrent/queued bridge `generate` requests in the renderer (matches main-process cap). */
+export const MAX_QUEUED_BRIDGE_GENERATES = 2;
 
 /** Guard against unbounded deep-link consent dialog queueing on the shared bridge queue. */
 export function createDeepLinkQueueGuard(maxQueued = MAX_QUEUED_DEEP_LINK_GENERATES) {
@@ -133,6 +135,7 @@ export function installBridgeHandlers(): () => void {
   const b = desktopBridge();
   if (!b) return () => {};
   const deepLinkGuard = createDeepLinkQueueGuard();
+  const bridgeGenerateGuard = createDeepLinkQueueGuard(MAX_QUEUED_BRIDGE_GENERATES);
   const offCall = b.bridge.onCall(async (call: BridgeCall) => {
     switch (call.kind) {
       case "tools":
@@ -184,8 +187,12 @@ export function installBridgeHandlers(): () => void {
         if ("attachments" in args && args.attachments !== undefined && !Array.isArray(args.attachments)) {
           throw new Error("generate attachments must be an array");
         }
+        const release = bridgeGenerateGuard.tryAcquire();
+        if (!release) {
+          throw new Error("Another generation request is already queued in OmniSynth.");
+        }
         // Serialize external generates on the bridge queue so concurrent bridge/deep-link jobs never race consent or engine.clear().
-        return serialize(() => generate(args as BridgeGenerateArgs, "bridge"));
+        return serialize(() => generate(args as BridgeGenerateArgs, "bridge")).finally(release);
       }
       default:
         throw new Error(`unknown bridge call ${(call as { kind: string }).kind}`);

@@ -289,6 +289,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     recordAmbiguousDiv: number[] | null = null,
     forceBlockBraceOffsets: Record<number, true> | null = null,
     recordAmbiguousBrace: number[] | null = null,
+    forcePostfixUpdateOffsets: Record<number, true> | null = null,
+    recordAmbiguousPostfixUpdate: number[] | null = null,
   ): WorkletModuleAnalysis => {
     phaseOut.phase = "lex";
     const len = source.length;
@@ -309,6 +311,60 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         else if (rc === 93) inCls = false;
         else if (rc === 47 && !inCls) return true;
         k++;
+      }
+      return false;
+    };
+
+    const hasAmbiguousPostfixFollow = (pos: number): boolean => {
+      let k = pos;
+      let nl = false;
+      while (k < len) {
+        const nc = ch(k);
+        if (isWs(nc)) {
+          if (isLineTerm(nc)) nl = true;
+          k++;
+          continue;
+        }
+        if (nc === 47 && k + 1 < len) {
+          const nc2 = ch(k + 1);
+          if (nc2 === 47) {
+            k += 2;
+            while (k < len && !isLineTerm(ch(k))) k++;
+            continue;
+          }
+          if (nc2 === 42) {
+            k += 2;
+            while (k < len) {
+              const bc = ch(k);
+              if (isLineTerm(bc)) nl = true;
+              if (bc === 42 && k + 1 < len && ch(k + 1) === 47) {
+                k += 2;
+                break;
+              }
+              k++;
+            }
+            continue;
+          }
+          return true;
+        }
+        if (nc === 47) return true;
+        if (nc === 60 && k + 3 < len && ch(k + 1) === 33 && ch(k + 2) === 45 && ch(k + 3) === 45) {
+          k += 4;
+          while (k < len && !isLineTerm(ch(k))) k++;
+          continue;
+        }
+        if (nl) {
+          if (nc === 123 || nc === 92) return true;
+          if (isIdentStart(nc)) {
+            const wStart = k;
+            let wEnd = k + 1;
+            while (wEnd < len && isIdentPart(ch(wEnd))) wEnd++;
+            if (wEnd < len && ch(wEnd) === 92) return true;
+            const w = sub(wStart, wEnd);
+            return w === "function" || w === "class" || w === "async" || w === "let" || w === "var";
+          }
+        }
+        return false;
       }
       return false;
     };
@@ -1351,7 +1407,21 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         }
         if (curDepth === 0) moduleDeclState = 0;
         // Postfix `++`/`--` has [no LineTerminator here], so `++`/`--` after a newline is always prefix.
-        const isPrefixUpdate = exprAllowed || sawLineTerm;
+        // Same-line `++`/`--` immediately after contextual `await`, `yield`, or `for (await|yield of`
+        // can parse as either prefix (`await ++x`, `for (await of ++x)`) or postfix (`await++ / 1`,
+        // `await++\n{} /re/`, `for (await of++ / 1; ...)`). Only dual-verify when the following token
+        // can actually diverge lexically (`/` or newline-preceded `{`/declaration keyword) so benign
+        // modules with >16 `await ++x` expressions are never rejected by the ambiguity budget.
+        const isAmbiguousPrefixUpdate =
+          !sawLineTerm &&
+          (prevWasAmbiguousForOf ||
+            (prevKind === "ident" && !prevWasMemberIdent && (prevValue === "await" || prevValue === "yield"))) &&
+          hasAmbiguousPostfixFollow(i);
+        const forcedPostfixUpdate = forcePostfixUpdateOffsets !== null && Boolean(forcePostfixUpdateOffsets[start]);
+        if (isAmbiguousPrefixUpdate && !forcedPostfixUpdate && recordAmbiguousPostfixUpdate !== null) {
+          setArrElem(recordAmbiguousPostfixUpdate, recordAmbiguousPostfixUpdate.length, start);
+        }
+        const isPrefixUpdate = !forcedPostfixUpdate && (exprAllowed || sawLineTerm);
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
           if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
             // Postfix ++/-- on the same line keeps varDeclCanEnd; prefix ++/-- does not end initializer.
@@ -1684,6 +1754,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     const ambiguous: number[] = [];
     const ambiguousDiv: number[] = [];
     const ambiguousBrace: number[] = [];
+    const ambiguousPostfix: number[] = [];
     const primaryPhase: { phase: "lex" | "walk" } = { phase: "lex" };
     const primaryImportExport: Record<number, true> = _ObjectCreate(null);
     const primary = runPass(
@@ -1696,14 +1767,28 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       ambiguousDiv,
       null,
       ambiguousBrace,
+      null,
+      ambiguousPostfix,
     );
-    if (ambiguous.length === 0 && ambiguousDiv.length === 0 && ambiguousBrace.length === 0) return primary;
-    if (ambiguous.length > 16 || ambiguousDiv.length > 16 || ambiguousBrace.length > 16) {
+    if (
+      ambiguous.length === 0 &&
+      ambiguousDiv.length === 0 &&
+      ambiguousBrace.length === 0 &&
+      ambiguousPostfix.length === 0
+    ) {
+      return primary;
+    }
+    if (
+      ambiguous.length > 16 ||
+      ambiguousDiv.length > 16 ||
+      ambiguousBrace.length > 16 ||
+      ambiguousPostfix.length > 16
+    ) {
       throw new _Error("Too many ambiguous newline division/RegExp tokens in worklet module.");
     }
     const MAX_VERIFY_PASSES = 32;
     const seenOffsetKeys: Record<string, true> = _ObjectCreate(null);
-    const queue: Array<{ regex: number[]; div: number[]; blockBrace: number[] }> = [];
+    const queue: Array<{ regex: number[]; div: number[]; blockBrace: number[]; postfixUpdate: number[] }> = [];
     let qHead = 0;
     const sortUnique = (list: number[]): number[] => {
       // Insertion-sort small offset list (<= 16 entries) without relying on Array.prototype.sort.
@@ -1728,12 +1813,25 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       }
       return sorted;
     };
-    const enqueue = (regexList: number[], divList: number[], braceList: number[]) => {
+    const enqueue = (regexList: number[], divList: number[], braceList: number[], postfixList: number[]) => {
       const sortedRegex = sortUnique(regexList);
       const sortedDiv = sortUnique(divList);
       const sortedBrace = sortUnique(braceList);
-      if (sortedRegex.length === 0 && sortedDiv.length === 0 && sortedBrace.length === 0) return;
-      if (sortedRegex.length > 16 || sortedDiv.length > 16 || sortedBrace.length > 16) {
+      const sortedPostfix = sortUnique(postfixList);
+      if (
+        sortedRegex.length === 0 &&
+        sortedDiv.length === 0 &&
+        sortedBrace.length === 0 &&
+        sortedPostfix.length === 0
+      ) {
+        return;
+      }
+      if (
+        sortedRegex.length > 16 ||
+        sortedDiv.length > 16 ||
+        sortedBrace.length > 16 ||
+        sortedPostfix.length > 16
+      ) {
         throw new _Error("Too many ambiguous newline division/RegExp tokens in worklet module.");
       }
       let key = "r:";
@@ -1748,17 +1846,28 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       for (let k = 0; k < sortedBrace.length; k++) {
         key += (k > 0 ? "," : "") + _String(sortedBrace[k]);
       }
+      key += "|p:";
+      for (let k = 0; k < sortedPostfix.length; k++) {
+        key += (k > 0 ? "," : "") + _String(sortedPostfix[k]);
+      }
       if (seenOffsetKeys[key]) return;
       seenOffsetKeys[key] = true;
-      setArrElem(queue, queue.length, { regex: sortedRegex, div: sortedDiv, blockBrace: sortedBrace });
+      setArrElem(queue, queue.length, {
+        regex: sortedRegex,
+        div: sortedDiv,
+        blockBrace: sortedBrace,
+        postfixUpdate: sortedPostfix,
+      });
     };
 
-    if (ambiguous.length > 1) enqueue(ambiguous, [], []);
-    for (let k = 0; k < ambiguous.length; k++) enqueue([ambiguous[k]], [], []);
-    if (ambiguousDiv.length > 1) enqueue([], ambiguousDiv, []);
-    for (let k = 0; k < ambiguousDiv.length; k++) enqueue([], [ambiguousDiv[k]], []);
-    if (ambiguousBrace.length > 1) enqueue([], [], ambiguousBrace);
-    for (let k = 0; k < ambiguousBrace.length; k++) enqueue([], [], [ambiguousBrace[k]]);
+    if (ambiguous.length > 1) enqueue(ambiguous, [], [], []);
+    for (let k = 0; k < ambiguous.length; k++) enqueue([ambiguous[k]], [], [], []);
+    if (ambiguousDiv.length > 1) enqueue([], ambiguousDiv, [], []);
+    for (let k = 0; k < ambiguousDiv.length; k++) enqueue([], [ambiguousDiv[k]], [], []);
+    if (ambiguousBrace.length > 1) enqueue([], [], ambiguousBrace, []);
+    for (let k = 0; k < ambiguousBrace.length; k++) enqueue([], [], [ambiguousBrace[k]], []);
+    if (ambiguousPostfix.length > 1) enqueue([], [], [], ambiguousPostfix);
+    for (let k = 0; k < ambiguousPostfix.length; k++) enqueue([], [], [], [ambiguousPostfix[k]]);
 
     let passes = 0;
     while (qHead < queue.length) {
@@ -1778,10 +1887,16 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (blockBraceOffsets) {
         for (let k = 0; k < item.blockBrace.length; k++) blockBraceOffsets[item.blockBrace[k]] = true;
       }
+      const postfixUpdateOffsets: Record<number, true> | null =
+        item.postfixUpdate.length > 0 ? _ObjectCreate(null) : null;
+      if (postfixUpdateOffsets) {
+        for (let k = 0; k < item.postfixUpdate.length; k++) postfixUpdateOffsets[item.postfixUpdate[k]] = true;
+      }
       const altPhase: { phase: "lex" | "walk" } = { phase: "lex" };
       const discovered: number[] = [];
       const discoveredDiv: number[] = [];
       const discoveredBrace: number[] = [];
+      const discoveredPostfix: number[] = [];
       const altImportExport: Record<number, true> = _ObjectCreate(null);
       const appendOne = (base: number[], extra: number): number[] => {
         const out: number[] = [];
@@ -1790,16 +1905,28 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         return out;
       };
       const enqueueDiscovered = (): void => {
-        if (discovered.length === 0 && discoveredDiv.length === 0 && discoveredBrace.length === 0) return;
+        if (
+          discovered.length === 0 &&
+          discoveredDiv.length === 0 &&
+          discoveredBrace.length === 0 &&
+          discoveredPostfix.length === 0
+        ) {
+          return;
+        }
         const nextRegex: number[] = [];
         for (let k = 0; k < item.regex.length; k++) setArrElem(nextRegex, nextRegex.length, item.regex[k]);
         const nextDiv: number[] = [];
         for (let k = 0; k < item.div.length; k++) setArrElem(nextDiv, nextDiv.length, item.div[k]);
         const nextBrace: number[] = [];
         for (let k = 0; k < item.blockBrace.length; k++) setArrElem(nextBrace, nextBrace.length, item.blockBrace[k]);
+        const nextPostfix: number[] = [];
+        for (let k = 0; k < item.postfixUpdate.length; k++) {
+          setArrElem(nextPostfix, nextPostfix.length, item.postfixUpdate[k]);
+        }
         const addedRegex: number[] = [];
         const addedDiv: number[] = [];
         const addedBrace: number[] = [];
+        const addedPostfix: number[] = [];
         for (let k = 0; k < discovered.length; k++) {
           const off = discovered[k];
           if (!(regexOffsets && regexOffsets[off]) && !(divOffsets && divOffsets[off])) {
@@ -1821,12 +1948,33 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             setArrElem(addedBrace, addedBrace.length, off);
           }
         }
-        if (addedRegex.length > 0 || addedDiv.length > 0 || addedBrace.length > 0) {
-          enqueue(nextRegex, nextDiv, nextBrace);
-          if (addedRegex.length + addedDiv.length + addedBrace.length > 1) {
-            for (let k = 0; k < addedRegex.length; k++) enqueue(appendOne(item.regex, addedRegex[k]), item.div, item.blockBrace);
-            for (let k = 0; k < addedDiv.length; k++) enqueue(item.regex, appendOne(item.div, addedDiv[k]), item.blockBrace);
-            for (let k = 0; k < addedBrace.length; k++) enqueue(item.regex, item.div, appendOne(item.blockBrace, addedBrace[k]));
+        for (let k = 0; k < discoveredPostfix.length; k++) {
+          const off = discoveredPostfix[k];
+          if (!(postfixUpdateOffsets && postfixUpdateOffsets[off])) {
+            setArrElem(nextPostfix, nextPostfix.length, off);
+            setArrElem(addedPostfix, addedPostfix.length, off);
+          }
+        }
+        if (
+          addedRegex.length > 0 ||
+          addedDiv.length > 0 ||
+          addedBrace.length > 0 ||
+          addedPostfix.length > 0
+        ) {
+          enqueue(nextRegex, nextDiv, nextBrace, nextPostfix);
+          if (addedRegex.length + addedDiv.length + addedBrace.length + addedPostfix.length > 1) {
+            for (let k = 0; k < addedRegex.length; k++) {
+              enqueue(appendOne(item.regex, addedRegex[k]), item.div, item.blockBrace, item.postfixUpdate);
+            }
+            for (let k = 0; k < addedDiv.length; k++) {
+              enqueue(item.regex, appendOne(item.div, addedDiv[k]), item.blockBrace, item.postfixUpdate);
+            }
+            for (let k = 0; k < addedBrace.length; k++) {
+              enqueue(item.regex, item.div, appendOne(item.blockBrace, addedBrace[k]), item.postfixUpdate);
+            }
+            for (let k = 0; k < addedPostfix.length; k++) {
+              enqueue(item.regex, item.div, item.blockBrace, appendOne(item.postfixUpdate, addedPostfix[k]));
+            }
           }
         }
       };
@@ -1842,6 +1990,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           discoveredDiv,
           blockBraceOffsets,
           discoveredBrace,
+          postfixUpdateOffsets,
+          discoveredPostfix,
         );
       } catch (err) {
         if (altPhase.phase === "walk") throw err;

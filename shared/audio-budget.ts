@@ -498,6 +498,11 @@ function estimateWav(b: Uint8Array, maxSamples: number, targetSampleRate: number
     const isData = match4(b, pos, 0x64, 0x61, 0x74, 0x61); // "data"
 
     let advanceSize = size;
+    if (isRf64 && !isData && size === 0xffffffff) {
+      // Non-`data` RF64 64-bit chunks (including `fact`/`fmt `/`ds64`/`JUNK`) require the ds64
+      // size table; fail closed before per-chunk branches rather than stopping scan early.
+      return { ok: false, reason: "unsupported RF64 64-bit non-data chunk" };
+    }
     if (isDs64 && size >= 24 && dataPos + 24 <= b.length) {
       rf64DataSize = u64le(b, dataPos + 8);
     } else if (isFmt) {
@@ -537,9 +542,6 @@ function estimateWav(b: Uint8Array, maxSamples: number, targetSampleRate: number
         pushArr(dataSlices, { start: dataPos, end: dataPos + sliceBytes });
       }
       if (isStreamingData) break;
-    } else if (isRf64 && size === 0xffffffff) {
-      // Non-`data` RF64 64-bit chunks require the ds64 size table; fail closed rather than stopping early.
-      return { ok: false, reason: "unsupported RF64 64-bit non-data chunk" };
     }
 
     const step = advanceSize + (advanceSize % 2);

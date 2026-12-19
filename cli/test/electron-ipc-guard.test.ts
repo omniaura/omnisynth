@@ -20545,6 +20545,27 @@ test("Pass 68: RF64 0xffffffff chunk step, AC-3 bsid 9/10 sample rate, CSS NUL p
     writeAscii(badChunk, 72, "JUNK");
     writeU32LE(badChunk, 76, 0xffffffff);
     assert.equal(estimateEncodedAudioSamples(badChunk, 32_000_000, 48000).ok, false, "RF64 64-bit non-data chunk must fail closed");
+
+    // RF64 `fact` chunk with sentinel 0xffffffff must ALSO fail closed before the `isFact` branch.
+    const badFact = new Uint8Array(12 + 36 + 24 + 12 + 24);
+    writeAscii(badFact, 0, "RF64");
+    writeU32LE(badFact, 4, 0xffffffff);
+    writeAscii(badFact, 8, "WAVE");
+    writeAscii(badFact, 12, "ds64");
+    writeU32LE(badFact, 16, 28);
+    writeAscii(badFact, 48, "fmt ");
+    writeU32LE(badFact, 52, 16);
+    writeU16LE(badFact, 56, 1);
+    writeU16LE(badFact, 58, 1);
+    writeU32LE(badFact, 60, 48000);
+    writeU16LE(badFact, 68, 2);
+    writeU16LE(badFact, 70, 16);
+    writeAscii(badFact, 72, "fact");
+    writeU32LE(badFact, 76, 0xffffffff);
+    writeU32LE(badFact, 80, 1);
+    writeAscii(badFact, 84, "data");
+    writeU32LE(badFact, 88, 16);
+    assert.equal(estimateEncodedAudioSamples(badFact, 32_000_000, 48000).ok, false, "RF64 64-bit fact chunk sentinel must fail closed");
   }
 
   // 2. AC-3 low-sample-rate (bsid 9 -> >>1, bsid 10 -> >>2) resampling accounting in MP4.
@@ -20780,5 +20801,7 @@ test("Pass 68: RF64 0xffffffff chunk step, AC-3 bsid 9/10 sample rate, CSS NUL p
   assert.doesNotMatch(bridgeSrc, /if \(prepared\.grantId\) this\.attachmentGrants\.delete\(prepared\.grantId\)/);
   const rendererBridgeSrc = readFileSync(join(process.cwd(), "src", "lib", "bridge.ts"), "utf8");
   assert.match(rendererBridgeSrc, /let externalGeneratePending = 0;/);
-  assert.match(rendererBridgeSrc, /externalGeneratePending > 0 \|\| store\.running\(\) !== "idle"/);
+  assert.match(rendererBridgeSrc, /const activeStrudelEvals = new Set<Promise<unknown>>\(\);/);
+  assert.match(rendererBridgeSrc, /await engine\.init\(\);\s*\/\/ Re-check after awaiting `engine\.init\(\)`[\s\S]*?externalGeneratePending > 0 \|\| store\.running\(\) !== "idle"/);
+  assert.match(rendererBridgeSrc, /while \(activeStrudelEvals\.size > 0\)/);
 });

@@ -1,5 +1,5 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
-import { homedir, userInfo } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { validateServiceBaseUrl } from "./http.ts";
 
@@ -14,12 +14,8 @@ export interface HeydittoCliConfig {
 
 const MAX_CLI_CONFIG_BYTES = 64 * 1024;
 
-function trustedUserHome(): string {
-  return homedir();
-}
-
 export function heydittoConfigDir(): string {
-  return process.env.DITTO_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(trustedUserHome(), ".config"), "heyditto", "cli");
+  return process.env.DITTO_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "heyditto", "cli");
 }
 
 export function readHeydittoCliConfig(): HeydittoCliConfig | undefined {

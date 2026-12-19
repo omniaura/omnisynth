@@ -51,6 +51,7 @@ function consent(args: BridgeGenerateArgs, via: "bridge" | "deep link"): boolean
 }
 
 let externalGeneratePending = 0;
+const activeStrudelEvals = new Set<Promise<unknown>>();
 
 async function generate(args: BridgeGenerateArgs, via: "bridge" | "deep link"): Promise<{ summary: string; state: Record<string, unknown> }> {
   if (!args || typeof args !== "object" || typeof args.prompt !== "string") {
@@ -59,6 +60,11 @@ async function generate(args: BridgeGenerateArgs, via: "bridge" | "deep link"): 
   externalGeneratePending++;
   try {
     await engine.init();
+    // Wait for any already-running newest-wins `evaluate_strudel` calls to settle before
+    // checking song state, prompting consent, or resetting Strudel/engine state.
+    while (activeStrudelEvals.size > 0) {
+      await Promise.allSettled([...activeStrudelEvals]);
+    }
     if (store.running() !== "idle") throw new Error("OmniSynth is already generating; try again when the current run finishes.");
     if (!args.prompt.trim() && !(args.attachments?.length) && !(args.attachmentPaths?.length)) {
       throw new Error("A prompt or attachment is required.");
@@ -146,7 +152,21 @@ export function installBridgeHandlers(): () => void {
             throw new Error("OmniSynth is generating; tool calls are accepted when the current run finishes.");
           }
           await engine.init();
-          return executeTool(call.name ?? "", (call.args as Record<string, unknown>) ?? {}, toolContext);
+          // Re-check after awaiting `engine.init()` so a concurrent `generate()` that started
+          // during initialization is never overlapped by an unserialized `evaluate_strudel`.
+          if (externalGeneratePending > 0 || store.running() !== "idle") {
+            throw new Error("OmniSynth is generating; tool calls are accepted when the current run finishes.");
+          }
+          const execPromise = executeTool(call.name ?? "", (call.args as Record<string, unknown>) ?? {}, toolContext);
+          if (call.name === "evaluate_strudel") {
+            activeStrudelEvals.add(execPromise);
+            try {
+              return await execPromise;
+            } finally {
+              activeStrudelEvals.delete(execPromise);
+            }
+          }
+          return execPromise;
         };
         // evaluate_strudel is newest-wins by design (a later evaluation supersedes an
         // earlier one still running), so it must not wait behind it in the queue.

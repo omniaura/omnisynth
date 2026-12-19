@@ -1,0 +1,221 @@
+import { createSignal, For, Show } from "solid-js";
+import { Portal } from "solid-js/web";
+import type { Artifact, ArtifactSummary } from "@heyditto/sdk/artifacts";
+import { exportProject, importProject } from "../lib/songs";
+import { store } from "../stores/app";
+import { projectHistory } from "../lib/history";
+import { LOOP, PROJECT, names, loopSong, projectLoop, type Loop } from "../../shared/loops";
+import "./DittoFiles.css";
+
+export default function DittoFiles() {
+  let dialog!: HTMLDialogElement;
+  const app = window.omnisynth!;
+  const [busy, setBusy] = createSignal(false);
+  const [connected, setConnected] = createSignal(false);
+  const [pending, setPending] = createSignal(false);
+  const [message, setMessage] = createSignal("");
+  const [items, setItems] = createSignal<ArtifactSummary[]>([]);
+  const [link, setLink] = createSignal("");
+  const [preview, setPreview] = createSignal<Loop>();
+  const title = () => (store.songName().trim() || "Untitled").slice(0, 80);
+  async function refresh() {
+    const signed = Boolean(await app.artifacts({ action: "status" }));
+    setConnected(signed);
+    setItems(signed ? ((await app.artifacts({ action: "list" })) as ArtifactSummary[]) : []);
+  }
+  async function run(fn: () => Promise<void>) {
+    if (busy()) return;
+    setBusy(true);
+    setMessage("");
+    try {
+      await fn();
+    } catch (err) {
+      const text = err instanceof Error ? err.message : "Unable to complete the request.";
+      setMessage(text.includes("(403)") ? "Set a public handle in Ditto before sharing." : text);
+      if (!(await app.artifacts({ action: "status" }))) {
+        setConnected(false);
+        setItems([]);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+  async function open(id: string) {
+    if (!confirm("Replace the current song with a file from Ditto? You can undo this edit.")) return;
+    const file = (await app.artifacts({ action: "open", id })) as Artifact;
+    if (file.format !== PROJECT && file.format !== LOOP) throw Error("Unsupported file.");
+    const data: ReturnType<typeof exportProject> =
+      file.format === LOOP
+        ? loopSong(file.data, file.title)
+        : (file.data as unknown as ReturnType<typeof exportProject>);
+    if (data?.version !== 3 || !Array.isArray(data.tracks)) throw Error("Unsupported project.");
+    if (data.visuals || data.strudel?.code) {
+      if (!confirm("This private project contains code. Only load code you trust. Playback will stay stopped.")) return;
+      store.setVisualsOpen(false);
+    }
+    await importProject(data, file.title);
+    dialog.close();
+  }
+  async function save() {
+    const data = exportProject(title());
+    const saved = await app.artifacts({ action: "save", data, title: title() });
+    if (!saved) return;
+    setMessage("Saved a new private project in Ditto Files.");
+    await refresh();
+  }
+  async function publish() {
+    const result = (await app.artifacts({ action: "share", title: title(), data: preview() })) as
+      | ArtifactSummary
+      | undefined;
+    if (!result?.shareId) return;
+    setLink("https://share.omnisynth.music/s/" + result.shareId);
+    setPreview(undefined);
+    await refresh();
+  }
+  return (
+    <>
+      <button
+        class="btn-ghost"
+        onClick={() => {
+          setLink("");
+          setPreview(undefined);
+          dialog.showModal();
+          void run(refresh);
+        }}
+      >
+        Ditto Files
+      </button>
+      <Portal>
+        <dialog class="ditto-files" ref={dialog}>
+          <header>
+            <h2>Ditto Files</h2>
+            <button class="btn-ghost" onClick={() => dialog.close()}>
+              Close
+            </button>
+          </header>
+          <fieldset disabled={busy() || projectHistory.busy()}>
+            <Show
+              when={connected()}
+              fallback={
+                <>
+                  <p>Connect your personal files to save projects or share a loop. Producer chats stay on this Mac.</p>
+                  <button
+                    onClick={() =>
+                      void run(async () => {
+                        await app.artifacts({ action: "begin" });
+                        setPending(true);
+                      })
+                    }
+                  >
+                    Sign in with Ditto
+                  </button>
+                  <Show when={pending()}>
+                    <p>In your browser, copy the one-time sign-in response. Then return here.</p>
+                    <button
+                      onClick={() =>
+                        void run(async () => {
+                          await app.artifacts({ action: "connect" });
+                          setPending(false);
+                          await refresh();
+                        })
+                      }
+                    >
+                      Paste response and connect
+                    </button>
+                  </Show>
+                </>
+              }
+            >
+              <p>
+                Save a new private copy of <strong>{title()}</strong>, or make a separate one-bar remix.
+              </p>
+              <button onClick={() => void run(save)}>Save to Ditto</button>
+              <button
+                onClick={() =>
+                  void run(async () => {
+                    setPreview(projectLoop(exportProject(title())));
+                    setLink("");
+                  })
+                }
+              >
+                Share a loop…
+              </button>
+              <Show when={preview()}>
+                {(loop) => (
+                  <section>
+                    <h3>Glasshouse · {loop().bpm} BPM</h3>
+                    <p>
+                      First bar of the audible base patterns, mapped to the web kit. Pitches, patches, effects,
+                      arrangement and code stay private.
+                    </p>
+                    <For each={names}>
+                      {(name) => (
+                        <div class="steps">
+                          <span>{name}</span>
+                          <code>{loop().rows[name].replaceAll("1", "●").replaceAll("0", "·")}</code>
+                        </div>
+                      )}
+                    </For>
+                    <button onClick={() => void run(publish)}>Create remix link</button>
+                  </section>
+                )}
+              </Show>
+              <Show when={link()}>
+                <p>
+                  <button onClick={() => void app.shell.openExternal(link())}>Play in browser</button>{" "}
+                  <input aria-label="Share link" readOnly value={link()} onFocus={(e) => e.currentTarget.select()} />
+                </p>
+              </Show>
+              <header>
+                <h3>My files</h3>
+                <button onClick={() => void run(refresh)}>Refresh</button>
+              </header>
+              <For each={items()} fallback={<p>Your saved projects and loops will appear here.</p>}>
+                {(item) => (
+                  <div class="entry">
+                    <button onClick={() => void run(() => open(item.id))}>
+                      {item.title} · {item.format === LOOP ? "Loop" : "Project"}
+                    </button>
+                    <Show when={item.shareId}>
+                      {(key) => (
+                        <>
+                          <button onClick={() => setLink("https://share.omnisynth.music/s/" + key())}>Link</button>
+                          <button
+                            onClick={() =>
+                              void run(async () => {
+                                if (await app.artifacts({ action: "revoke", id: key() })) {
+                                  setLink("");
+                                  setMessage("Link revoked.");
+                                  await refresh();
+                                }
+                              })
+                            }
+                          >
+                            Revoke
+                          </button>
+                        </>
+                      )}
+                    </Show>
+                  </div>
+                )}
+              </For>
+              <button
+                onClick={() =>
+                  void run(async () => {
+                    await app.artifacts({ action: "logout" });
+                    setLink("");
+                    setPreview(undefined);
+                    await refresh();
+                  })
+                }
+              >
+                Sign out of Files
+              </button>
+            </Show>
+          </fieldset>
+          <p role="status">{busy() ? "Connecting…" : message()}</p>
+        </dialog>
+      </Portal>
+    </>
+  );
+}

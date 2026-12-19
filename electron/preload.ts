@@ -15,6 +15,7 @@ ipcRenderer.on(IPC.bridgeGenerateRequest, (_e: unknown, args: BridgeGenerateArgs
 });
 
 const bridge: OmniSynthBridge = {
+  artifacts: (request) => ipcRenderer.invoke(IPC.artifacts, request),
   updates: {
     subscribe(listener) {
       const changed = (_event: unknown, label: string) => listener(label);

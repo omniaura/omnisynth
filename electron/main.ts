@@ -12,6 +12,7 @@ import { detectProviders } from "./providers";
 import { cancelChat, chat, listModels } from "./inference";
 import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints, logout, readDittoSession, routerKey, useEndpoint } from "./ditto";
 import { deleteSecret, getSecret, setSecret } from "./secrets";
+import { runArtifactRequest } from "./artifacts";
 import { Bridge } from "./bridge";
 import {
   buildBudgetedHttpsResponse,
@@ -606,6 +607,10 @@ function registerIpc(): void {
     return listModels(provider);
   });
 
+  ipcMain.handle(IPC.artifacts, (e, request) => {
+    assertMainFrame(e);
+    return runArtifactRequest(request);
+  });
   ipcMain.handle(IPC.dittoStatus, (e) => {
     assertMainFrame(e);
     return dittoStatus();

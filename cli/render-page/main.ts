@@ -67,7 +67,7 @@ import {
 
 declare global {
   interface Window {
-    __omnisynthReseed?: (seed: number) => void;
+    __omnisynthClaimReseed?: () => ((seed: number) => void) | null;
     __omnisynthClaimWorkletControl?: () => WorkletGuardController | null;
     omnisynthRender: typeof api;
   }
@@ -195,7 +195,9 @@ const _Uint8Array = Uint8Array;
 const _f32Subarray = Float32Array.prototype.subarray;
 const _f32Slice = Float32Array.prototype.slice;
 const _u8Subarray = Uint8Array.prototype.subarray;
-const _reseed = window.__omnisynthReseed;
+const _reseed: ((seed: number) => void) | undefined =
+  typeof window.__omnisynthClaimReseed === "function" ? (window.__omnisynthClaimReseed() ?? undefined) : undefined;
+if (_reseed) sealFunctionObject(_reseed);
 const _workletControl: WorkletGuardController | null =
   typeof window.__omnisynthClaimWorkletControl === "function" ? window.__omnisynthClaimWorkletControl() : null;
 const trustedRenderWorklets = new _WeakSet<object>();
@@ -1029,17 +1031,19 @@ function onsetHapsBounded(pattern: StrudelPattern, begin: number, end: number, c
         const probe = pattern.queryArc(c, c + PROBE_SLICE_CYCLES, { _cps: cpsValue });
         if (activeBudgetError) throw activeBudgetError;
         if (!_ArrayIsArray(probe)) throw new EventCapError(maxHaps);
-        // Bound raw overlapping haps generously (above onset cap) while keeping sustained chords safe.
-        if (probe.length > _MathMax(perSliceProbeCap * 2, 16384)) throw new EventCapError(maxHaps);
-        let probeOnsets = 0;
-        for (let i = 0; i < probe.length; i++) {
-          const hap = probe[i];
-          if (hap && typeof hap.hasOnset === "function" && hap.hasOnset()) {
-            probeOnsets++;
-            if (out.length + probeOnsets > maxHaps) throw new EventCapError(maxHaps);
-          }
+        // Materialize probe slice via single-pass bounded snapshot so Proxy `.length` TOCTOU
+        // or hostile `hasOnset` getters cannot bypass per-slice probe caps.
+        const probeCap = _MathMin(perSliceProbeCap, _MathMax(0, maxHaps - out.length));
+        const probeMat = materializeGuardedStrudelHaps(probe, {
+          maxHaps: probeCap,
+          maxRawHaps: _MathMax(perSliceProbeCap * 2, 16384),
+          onlyOnsets: true,
+          hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+        });
+        if (!probeMat.ok) {
+          if (probeMat.reason === "limit") throw new EventCapError(maxHaps);
+          throw new _Error(probeMat.message);
         }
-        if (probeOnsets > perSliceProbeCap) throw new EventCapError(maxHaps);
       }
       const raw = pattern.queryArc(c, next, { _cps: cpsValue });
       if (activeBudgetError) throw activeBudgetError;

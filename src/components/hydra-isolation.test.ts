@@ -4,6 +4,7 @@
 // check (window.omnisynth undefined inside the frame) is in
 // scripts/conversation-smoke.mjs, run by Package QA on the packaged app.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -2638,4 +2639,119 @@ test("Pass 68: Hydra seals persistent method functions, accessors, and function 
   assert.match(hydraMainSrc, /sealFunctionObject\(audioLevelGetter\)/);
   assert.match(hydraMainSrc, /sealFunctionObject\(bandGetter\)/);
   assert.match(hydraMainSrc, /if \("value" in desc && typeof desc\.value === "function"\) sealFunctionObject\(desc\.value\)/);
+});
+
+test("Pass 69: Hydra locks o0..o3 own properties, resets s0/o0/stats/mouse slots, seals Array.prototype.ease singletons, and detaches untrusted mouse listeners", () => {
+  const genFactoryUrl = pathToFileURL(resolve(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href;
+  const outputUrl = pathToFileURL(resolve(ROOT, "node_modules/hydra-synth/src/output.js")).href;
+  const sourceUrl = pathToFileURL(resolve(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href;
+  const arrayUtilsUrl = pathToFileURL(resolve(ROOT, "node_modules/hydra-synth/src/lib/array-utils.js")).href;
+  const hydraHardeningUrl = pathToFileURL(resolve(ROOT, "hydra/hardening.ts")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import GeneratorFactory from ${JSON.stringify(genFactoryUrl)};
+    import Output from ${JSON.stringify(outputUrl)};
+    import HydraSource from ${JSON.stringify(sourceUrl)};
+    import ArrayUtils from ${JSON.stringify(arrayUtilsUrl)};
+    import { hardenHydraRuntime } from ${JSON.stringify(hydraHardeningUrl)};
+
+    ArrayUtils.init();
+
+    // Use a genuine EventTarget as window so real EventTarget.prototype.addEventListener
+    // and Event.prototype.isTrusted === false are exercised end-to-end.
+    const fakeWindow = new EventTarget();
+    globalThis.window = fakeWindow;
+
+    let mouseDetached = false;
+    let fakeMouseX = 0;
+    const rawMouse = {
+      get x() { return fakeMouseX; },
+      get y() { return 0; },
+      get buttons() { return 0; },
+      get mods() { return { shift: false, control: false, alt: false, meta: false }; },
+    };
+    Object.defineProperty(rawMouse, "enabled", {
+      configurable: false,
+      enumerable: true,
+      get() { return !mouseDetached; },
+      set(v) { if (!v) mouseDetached = true; },
+    });
+
+    const fakeRegl = Object.assign(() => () => {}, {
+      framebuffer: () => ({ destroy() {}, color: [{ destroy() {}, subimage() {} }] }),
+      buffer: () => ({ destroy() {}, subdata() {} }),
+      texture: () => ({ width: 1, height: 1, destroy() {}, subimage() {} }),
+      clear: () => {},
+      prop: () => () => 0,
+    });
+    const outputs = [0, 1, 2, 3].map((i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
+    const sources = [0, 1, 2, 3].map((i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const synth = {
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      width: 64, height: 64, time: 0, speed: 1, bpm: 30,
+      mouse: rawMouse, stats: { fps: 60 },
+      setResolution() {}, render() {}, hush() {}, update() {},
+    };
+    const gen = new GeneratorFactory(outputs[0], (ev) => { synth[ev.method] = ev.synth.generators[ev.method]; });
+    Object.assign(synth, gen.generators);
+    synth.setFunction = (opts) => gen.setFunction(opts);
+    const hydra = { synth, regl: fakeRegl, generator: gen, o: outputs, s: sources, width: 64, height: 64, setResolution() {}, tick() {} };
+
+    const { resetSketch } = hardenHydraRuntime(hydra, synth);
+
+    // 1. o0..o3 own properties (label, transformIndex, fragHeader, fragBody, frag) must be locked non-writable & non-configurable.
+    for (const prop of ["label", "transformIndex", "fragHeader", "fragBody", "frag"]) {
+      const desc = Object.getOwnPropertyDescriptor(synth.o0, prop);
+      assert.ok(desc, "o0." + prop + " must exist");
+      assert.equal(desc.configurable, false, "o0." + prop + " must be non-configurable");
+      assert.equal(desc.writable, false, "o0." + prop + " must be non-writable");
+      assert.throws(() => { synth.o0[prop] = "smuggled"; }, TypeError);
+    }
+
+    // 2. s0.{width,height}, o0.pingPongIndex, and stats.fps must reset across resetSketch().
+    synth.s0.width = 9999;
+    synth.s0.height = 8888;
+    synth.o0.pingPongIndex = 1;
+    synth.stats.fps = 777;
+    resetSketch();
+    assert.equal(synth.s0.width, 64, "s0.width must reset to synth width on resetSketch()");
+    assert.equal(synth.s0.height, 64, "s0.height must reset to synth height on resetSketch()");
+    assert.equal(synth.o0.pingPongIndex, 0, "o0.pingPongIndex must reset to 0 on resetSketch()");
+    assert.equal(synth.stats.fps, 0, "stats.fps must reset to 0 on resetSketch()");
+
+    // 3. Array.prototype.ease built-in easing singletons and their prototypes must be sealed.
+    for (const name of ["linear", "easeInQuad", "easeOutCubic", "easeInOutQuint", "sin"]) {
+      const fn = [].ease(name)._ease;
+      assert.equal(typeof fn, "function", "ease(" + name + ") must return function");
+      assert.equal(Object.isExtensible(fn), false, "ease(" + name + ") singleton must be non-extensible");
+      assert.throws(() => { fn.leaked = 1; }, TypeError);
+      if (fn.prototype && typeof fn.prototype === "object") {
+        assert.equal(Object.isExtensible(fn.prototype), false, "ease(" + name + ").prototype must be non-extensible");
+        assert.throws(() => { fn.prototype.leaked = 1; }, TypeError);
+      }
+    }
+
+    // 4. Untrusted mouse.js listeners must be detached and synthetic window events must not poison synth.mouse.
+    assert.equal(mouseDetached, true, "hardenHydraRuntime must detach hydra-synth untrusted mouse listeners");
+    fakeMouseX = 1337;
+    assert.equal(synth.mouse.x, 0, "synth.mouse must not read poisoned state from detached rawMouse");
+    const synthEv = new Event("mousemove");
+    Object.defineProperties(synthEv, {
+      pageX: { value: 4242 },
+      pageY: { value: 1337 },
+      buttons: { value: 3 },
+      shiftKey: { value: true },
+    });
+    fakeWindow.dispatchEvent(synthEv);
+    assert.equal(synth.mouse.x, 0, "synthetic untrusted mousemove must not update synth.mouse.x");
+    assert.equal(synth.mouse.buttons, 0, "synthetic untrusted mousemove must not update synth.mouse.buttons");
+    assert.equal(synth.mouse.mods.shift, false, "synthetic untrusted mousemove must not update synth.mouse.mods");
+
+    console.log("HYDRA_PASS69_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 69 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS69_OK/);
 });

@@ -4954,6 +4954,8 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
         "forms",
         "embeds",
         "plugins",
+        "anchors",
+        "applets",
         "all",
         "styleSheets",
         "adoptedStyleSheets",
@@ -4977,7 +4979,16 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
         _ReflectApply(_WeakSetAdd, seenEls, [node as object]);
         count++;
         const rec = node as Record<string, unknown>;
-        for (const ek of ["children", "childNodes", "attributes", "classList", "part", "style", "attributeStyleMap"] as const) {
+        for (const ek of [
+          "children",
+          "childNodes",
+          "attributes",
+          "classList",
+          "part",
+          "dataset",
+          "style",
+          "attributeStyleMap",
+        ] as const) {
           try {
             recordHostCollection(rec[ek]);
           } catch {
@@ -5022,7 +5033,20 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
     if (nav && typeof nav === "object") {
       for (const nk of ["plugins", "mimeTypes"] as const) {
         try {
-          recordHostCollection(nav[nk]);
+          const coll = nav[nk];
+          recordHostCollection(coll);
+          if (coll && typeof coll === "object") {
+            const list = coll as { length?: number; item?: (i: number) => unknown; [i: number]: unknown };
+            const count = typeof list.length === "number" && list.length > 0 ? (list.length > 256 ? 256 : list.length) : 0;
+            for (let li = 0; li < count; li++) {
+              try {
+                const entry = typeof list.item === "function" ? list.item(li) : list[li];
+                recordHostCollection(entry);
+              } catch {
+                /* ignore */
+              }
+            }
+          }
         } catch {
           /* ignore */
         }
@@ -5207,42 +5231,61 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
   );
 
   wrapMethod(targetObject, "seal", function seal(obj: unknown) {
-    if (enabled && (obj === target || isBlockedProtoTarget(obj))) {
-      throw new _TypeError(`Sealing globalThis or its prototypes is disabled in ${label}.`);
+    if (enabled && (obj === target || isBlockedProtoTarget(obj) || isGuardedHostCollection(obj))) {
+      throw new _TypeError(`Sealing globalThis, its prototypes, or host singletons is disabled in ${label}.`);
     }
     return _ReflectApply(origSeal, targetObject, [obj]);
   });
 
   wrapMethod(targetObject, "freeze", function freeze(obj: unknown) {
-    if (enabled && (obj === target || isBlockedProtoTarget(obj))) {
-      throw new _TypeError(`Freezing globalThis or its prototypes is disabled in ${label}.`);
+    if (enabled && (obj === target || isBlockedProtoTarget(obj) || isGuardedHostCollection(obj))) {
+      throw new _TypeError(`Freezing globalThis, its prototypes, or host singletons is disabled in ${label}.`);
     }
     return _ReflectApply(origFreeze, targetObject, [obj]);
   });
 
   wrapMethod(targetObject, "preventExtensions", function preventExtensions(obj: unknown) {
-    if (enabled && (obj === target || isBlockedProtoTarget(obj))) {
-      throw new _TypeError(`Preventing extensions on globalThis or its prototypes is disabled in ${label}.`);
+    if (enabled && (obj === target || isBlockedProtoTarget(obj) || isGuardedHostCollection(obj))) {
+      throw new _TypeError(`Preventing extensions on globalThis, its prototypes, or host singletons is disabled in ${label}.`);
     }
     return _ReflectApply(origPreventExtensions, targetObject, [obj]);
   });
 
   wrapMethod(targetReflect, "preventExtensions", function preventExtensions(obj: object) {
-    if (enabled && (obj === target || isBlockedProtoTarget(obj))) return false;
+    if (enabled && (obj === target || isBlockedProtoTarget(obj) || isGuardedHostCollection(obj))) return false;
     return _ReflectApply(origReflectPreventExtensions, targetReflect, [obj]);
   });
 
   wrapMethod(targetObject, "setPrototypeOf", function setPrototypeOf(obj: unknown, proto: object | null) {
-    if (enabled && (obj === target || isBlockedProtoTarget(obj))) {
-      throw new _TypeError(`Changing the prototype of globalThis or its prototypes is disabled in ${label}.`);
+    if (enabled && (obj === target || isBlockedProtoTarget(obj) || isGuardedHostCollection(obj))) {
+      throw new _TypeError(`Changing the prototype of globalThis, its prototypes, or host singletons is disabled in ${label}.`);
     }
     return _ReflectApply(origSetPrototypeOf, targetObject, [obj, proto]);
   });
 
   wrapMethod(targetReflect, "setPrototypeOf", function setPrototypeOf(obj: object, proto: object | null) {
-    if (enabled && (obj === target || isBlockedProtoTarget(obj))) return false;
+    if (enabled && (obj === target || isBlockedProtoTarget(obj) || isGuardedHostCollection(obj))) return false;
     return _ReflectApply(origReflectSetPrototypeOf, targetReflect, [obj, proto]);
   });
+
+  const protoAccessorDesc = _ObjectGetOwnPropertyDescriptor(targetObjectProto, "__proto__");
+  if (protoAccessorDesc && protoAccessorDesc.configurable !== false && typeof protoAccessorDesc.set === "function") {
+    const origProtoGet = protoAccessorDesc.get;
+    const origProtoSet = protoAccessorDesc.set;
+    _ObjectDefineProperty(targetObjectProto, "__proto__", {
+      configurable: true,
+      enumerable: protoAccessorDesc.enumerable ?? false,
+      get: origProtoGet,
+      set(this: unknown, proto: object | null) {
+        if (enabled && (this === target || isBlockedProtoTarget(this) || isGuardedHostCollection(this))) {
+          throw new _TypeError(
+            `Changing the prototype of globalThis, its prototypes, or host singletons is disabled in ${label}.`,
+          );
+        }
+        return _ReflectApply(origProtoSet, this, [proto]);
+      },
+    });
+  }
 
   // Also block `Reflect.set`, `Object.assign`, and `Object.prototype.__defineGetter__`/`__defineSetter__`
   // from installing own (including Symbol) properties or getters onto `WindowProperties` / global prototypes.

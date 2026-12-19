@@ -5189,3 +5189,146 @@ test("Pass 65: real Chromium render host reparents derived Function constructors
     await host.close();
   }
 });
+
+test("Pass 66: real Chromium render host blocks await-brace/let-literal dynamic import(), EXIF-rotated createImageBitmap imageOrientation:'none', Canvas2D setLineDash/font/gradient DoS, mouseX/voicings persistence, and host-collection prototype mutation", async () => {
+  const host = await openRenderHost({ seed: 42, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+
+    // Build a real 256x1 PNG with eXIf Orientation=6 (90° CW -> Chromium decodes as 1x256) and valid IDAT.
+    const { deflateSync } = await import("node:zlib");
+    const rawRow = Buffer.alloc(1 + 256 * 3, 0);
+    const idatData = Array.from(deflateSync(rawRow));
+
+    // Epoch 1: verify guards + EXIF-rotated createImageBitmap imageOrientation:'none' + voicings() + dataset/anchors expandos.
+    const epoch1 = (await invokeRender(host.page, "check", {
+      code: `
+        // 1. await\\n{ L: {} /"... } and sloppy let\\ntrue\\n/ dynamic import() bypasses must be blocked.
+        const q = String.fromCharCode(34);
+        for (const payload of [
+          'function f(await) {\\n  await\\n  {\\n    L: {} /' + q + '/.test("x"); import("data:text/javascript,1") // ' + q + '\\n  }\\n}',
+          'var let = 10;\\nlet\\ntrue\\n/ (1, import("data:text\\\\x2fjavascript,1")) / 2',
+        ]) {
+          let blocked = false;
+          try { Function(payload); } catch (e) { blocked = /Dynamic import\\(\\)/i.test(String(e)); }
+          if (!blocked) throw new Error('Function() allowed Pass 66 lexer bypass: ' + payload);
+        }
+
+        // 2. mouseX/mouseY/mousex/mousey must be blocked.
+        for (const mk of ['mouseX', 'mouseY', 'mousex', 'mousey']) {
+          if (globalThis[mk] !== undefined) throw new Error(mk + ' was not blocked');
+        }
+
+        // 3. Unenumerated platform constructors/prototypes must be sealed, and host collections must block setPrototypeOf/__proto__.
+        for (const p of [HTMLDivElement.prototype, SVGSVGElement.prototype, HTMLScriptElement.prototype]) {
+          if (Object.isExtensible(p)) throw new Error('platform prototype still extensible');
+        }
+        let protoBlocked = false;
+        try { Object.setPrototypeOf(document.body.style, { leak: 1 }); } catch { protoBlocked = true; }
+        if (!protoBlocked) throw new Error('Object.setPrototypeOf(document.body.style) was not blocked');
+        let dunderBlocked = false;
+        try { document.body.style.__proto__ = { leak: 1 }; } catch { dunderBlocked = true; }
+        if (!dunderBlocked) throw new Error('document.body.style.__proto__ mutation was not blocked');
+        let datasetLockedBlocked = false;
+        try { Object.defineProperty(document.body.dataset, Symbol.for('p66Locked'), { value: 1, configurable: false }); } catch { datasetLockedBlocked = true; }
+        if (!datasetLockedBlocked) throw new Error('non-configurable Symbol define on dataset was not blocked');
+        document.body.dataset[Symbol.for('p66Sym')] = 'epoch1';
+        document.anchors.__p66Leak = 'epoch1';
+
+        // 4. Canvas2D setLineDash, font size, and CanvasGradient.addColorStop bounds.
+        const cv = document.createElement('canvas');
+        cv.width = 4; cv.height = 4;
+        const ctx = cv.getContext('2d');
+        let dashBlocked = false;
+        try { ctx.setLineDash(new Array(200).fill(1)); } catch { dashBlocked = true; }
+        if (!dashBlocked) throw new Error('oversized setLineDash was not blocked');
+        let fontBlocked = false;
+        try { ctx.font = '100000px sans-serif'; } catch { fontBlocked = true; }
+        if (!fontBlocked) throw new Error('oversized ctx.font was not blocked');
+        const grad = ctx.createLinearGradient(0, 0, 4, 4);
+        for (let i = 0; i < 256; i++) grad.addColorStop(i / 255, '#000');
+        let stopBlocked = false;
+        try { grad.addColorStop(1, '#fff'); } catch { stopBlocked = true; }
+        if (!stopBlocked) throw new Error('CanvasGradient >256 stops was not blocked');
+
+        // 5. Real Chromium createImageBitmap(blob, { imageOrientation: "none", resizeWidth: 4096 })
+        //    must respect EXIF Orientation=6 and clamp to 16x4096 instead of 4096x1048576.
+        const crc32 = (buf) => {
+          let c = 0xffffffff;
+          for (let i = 0; i < buf.length; i++) {
+            c ^= buf[i];
+            for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+          }
+          return (c ^ 0xffffffff) >>> 0;
+        };
+        const pngChunk = (type, data) => {
+          const out = new Uint8Array(12 + data.length);
+          const dv = new DataView(out.buffer);
+          dv.setUint32(0, data.length);
+          for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+          out.set(data, 8);
+          dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+          return out;
+        };
+        const ihdr = new Uint8Array(13);
+        new DataView(ihdr.buffer).setUint32(0, 256);
+        new DataView(ihdr.buffer).setUint32(4, 1);
+        ihdr[8] = 8; ihdr[9] = 2;
+        const exif = new Uint8Array(26);
+        const edv = new DataView(exif.buffer);
+        exif[0] = 0x49; exif[1] = 0x49;
+        edv.setUint16(2, 42, true); edv.setUint32(4, 8, true); edv.setUint16(8, 1, true);
+        edv.setUint16(10, 0x0112, true); edv.setUint16(12, 3, true); edv.setUint32(14, 1, true); edv.setUint16(18, 6, true);
+        const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+        const parts = [sig, pngChunk('IHDR', ihdr), pngChunk('eXIf', exif), pngChunk('IDAT', new Uint8Array(${JSON.stringify(idatData)})), pngChunk('IEND', new Uint8Array(0))];
+        const pngBytes = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
+        let off = 0;
+        for (const p of parts) { pngBytes.set(p, off); off += p.length; }
+        const bm = await createImageBitmap(new Blob([pngBytes], { type: 'image/png' }), { imageOrientation: 'none', resizeWidth: 4096 });
+        if (bm.width !== 16 || bm.height !== 4096) throw new Error('unexpected EXIF-rotated bitmap dims: ' + bm.width + 'x' + bm.height);
+        bm.close();
+
+        // 6. Mutate voicings() state in Epoch 1 with D7 (low voicing F#3,B3,C4,E4) so an unreset
+        //    Epoch 2 calling G7 would pick the low voicing (F3,A3,B3,E4) instead of default high (B3,E4,F4,A4).
+        voicings('lefthand', pure('D7')).queryArc(0, 1);
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(epoch1.ok, true, `Pass 66 Chromium epoch1 failed: ${epoch1.error ?? ""}`);
+
+    // Verify dataset Symbol expando and document.anchors expando were scrubbed.
+    const postEpoch1 = await host.page.evaluate(() => ({
+      datasetSym: (document.body.dataset as unknown as Record<PropertyKey, unknown>)[Symbol.for("p66Sym")],
+      anchorsLeak: (document.anchors as unknown as Record<string, unknown>).__p66Leak,
+    }));
+    assert.equal(postEpoch1.datasetSym, undefined, "dataset Symbol expando must be scrubbed after eval");
+    assert.equal(postEpoch1.anchorsLeak, undefined, "document.anchors expando must be scrubbed after eval");
+
+    // Epoch 2: verify resetVoicings() reset lastVoicing so G7 voices to its unshifted default
+    // (B3,E4,F4,A4) rather than inheriting Epoch 1's D7 voice-leading (F3,A3,B3,E4), and verify
+    // note(note("c3")).s("gm_piano") reports "not a note: \"object\"" cleanly without crashing fontChecks.
+    const voicingCheck = (await invokeRender(host.page, "check", {
+      code: `
+        const firstG7 = voicings('lefthand', pure('G7')).queryArc(0, 1).map((h) => String(h.value)).join(',');
+        voicings('lefthand', pure('D7')).queryArc(0, 1);
+        const afterD7 = voicings('lefthand', pure('G7')).queryArc(0, 1).map((h) => String(h.value)).join(',');
+        if (!firstG7 || firstG7 === afterD7) {
+          throw new Error('voicings() lastVoicing did not reset between epochs: first=' + firstG7 + ' afterD7=' + afterD7);
+        }
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(voicingCheck.ok, true, `Pass 66 voicings reset check failed: ${voicingCheck.error ?? ""}`);
+    const nestedNoteCheck = (await invokeRender(host.page, "check", {
+      code: `note(note("c3")).s("gm_piano")`,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(nestedNoteCheck.ok, false);
+    assert.match(nestedNoteCheck.error ?? "", /not a note: "object"/, "nested note object on soundfont must report clean diagnostic without String(nullProto) TypeError");
+  } finally {
+    await host.close();
+  }
+});

@@ -20089,3 +20089,147 @@ test("Pass 65: blocks PannerNode newTarget HRTF re-entrancy, OCULUS_multiview DE
     assert.equal(run.stdout.trim(), "MULTIVIEW_CLIP_OK");
   }
 });
+
+test("Pass 66: createImageBitmap imageOrientation:'none' EXIF rotation enforcement, Canvas2D setLineDash/save/font & CanvasGradient.addColorStop bounds", () => {
+  const graphicsUrl = pathToFileURL(resolve(process.cwd(), "shared/graphics-budget.ts")).href;
+  const script = `
+    import assert from "node:assert/strict";
+
+    function crc32(buf) {
+      let c = 0xffffffff;
+      for (let i = 0; i < buf.length; i++) {
+        c ^= buf[i];
+        for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+      }
+      return (c ^ 0xffffffff) >>> 0;
+    }
+    function pngChunk(type, data) {
+      const out = new Uint8Array(12 + data.length);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(0, data.length);
+      for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+      out.set(data, 8);
+      dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+      return out;
+    }
+    // Valid 256x1 PNG with eXIf Orientation=6 (90° CW -> Chromium decodes as 1x256).
+    const ihdr = new Uint8Array(13);
+    new DataView(ihdr.buffer).setUint32(0, 256);
+    new DataView(ihdr.buffer).setUint32(4, 1);
+    ihdr[8] = 8; ihdr[9] = 2;
+    const exif = new Uint8Array(26);
+    const edv = new DataView(exif.buffer);
+    exif[0] = 0x49; exif[1] = 0x49;
+    edv.setUint16(2, 42, true);
+    edv.setUint32(4, 8, true);
+    edv.setUint16(8, 1, true);
+    edv.setUint16(10, 0x0112, true);
+    edv.setUint16(12, 3, true);
+    edv.setUint32(14, 1, true);
+    edv.setUint16(18, 6, true);
+    const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+    const c1 = pngChunk("IHDR", ihdr), c2 = pngChunk("eXIf", exif), c3 = pngChunk("IEND", new Uint8Array(0));
+    const pngBytes = new Uint8Array(sig.length + c1.length + c2.length + c3.length);
+    pngBytes.set(sig, 0); pngBytes.set(c1, sig.length); pngBytes.set(c2, sig.length + c1.length); pngBytes.set(c3, sig.length + c1.length + c2.length);
+
+    const seenBitmapOpts = [];
+    class FakeImageBitmap {
+      constructor(w, h) { this.width = w; this.height = h; }
+      close() {}
+    }
+    globalThis.ImageBitmap = FakeImageBitmap;
+    globalThis.createImageBitmap = async (_src, opts) => {
+      seenBitmapOpts.push(opts ? { ...opts } : undefined);
+      return new FakeImageBitmap(opts?.resizeWidth ?? 1, opts?.resizeHeight ?? 256);
+    };
+
+    class FakeCanvasGradient {
+      constructor() { this._stops = []; }
+      addColorStop(offset, color) { this._stops.push([offset, color]); }
+    }
+    class FakeCanvas2D {
+      constructor() { this._dash = []; this._font = "10px sans-serif"; }
+      beginPath() {}
+      clip() {}
+      save() {}
+      restore() {}
+      reset() {}
+      setLineDash(segs) { this._dash = [...segs]; }
+      get font() { return this._font; }
+      set font(v) { this._font = v; }
+    }
+    class FakeCanvas {
+      constructor(w = 1, h = 1) { this._w = w; this._h = h; this._ctx = null; }
+      get width() { return this._w; }
+      set width(v) { this._w = v; }
+      get height() { return this._h; }
+      set height(v) { this._h = v; }
+      getContext(id) { if (id === "2d") { this._ctx ??= new FakeCanvas2D(); return this._ctx; } return null; }
+    }
+    globalThis.CanvasGradient = FakeCanvasGradient;
+    globalThis.CanvasRenderingContext2D = FakeCanvas2D;
+    globalThis.OffscreenCanvasRenderingContext2D = class FakeOffscreen2D extends FakeCanvas2D {};
+    globalThis.HTMLCanvasElement = FakeCanvas;
+
+    const { installGraphicsAllocationGuards } = await import(${JSON.stringify(graphicsUrl)});
+    const budgets = installGraphicsAllocationGuards({
+      maxDim: 4096,
+      maxLiveGraphicsBytes: 64 * 1024 * 1024,
+      maxLiveWebglBytes: 128 * 1024 * 1024,
+    });
+
+    // (a) createImageBitmap(blob, { imageOrientation: "none", resizeWidth: 4096 }) must respect EXIF Orientation=6
+    //     (1x256 oriented source) and clamp resizeWidth/resizeHeight to 16x4096 BEFORE invoking native createImageBitmap
+    //     (rather than forwarding unclamped resizeWidth: 4096 which would allocate 4096x1048576 = 16 GiB in Chromium).
+    const blob = new Blob([pngBytes], { type: "image/png" });
+    const clampedBm = await globalThis.createImageBitmap(blob, { imageOrientation: "none", resizeWidth: 4096 });
+    assert.equal(seenBitmapOpts.length, 1);
+    assert.equal(seenBitmapOpts[0].resizeWidth, 16, "EXIF-rotated 256x1 -> 1x256 with imageOrientation:'none' must clamp resizeWidth to 16");
+    assert.equal(seenBitmapOpts[0].resizeHeight, 4096, "EXIF-rotated 256x1 -> 1x256 with imageOrientation:'none' must set resizeHeight to 4096");
+    assert.equal(clampedBm.width, 16);
+    assert.equal(clampedBm.height, 4096);
+    clampedBm.close();
+
+    // Explicit safe resizeWidth + resizeHeight still works.
+    const okBm = await globalThis.createImageBitmap(blob, { imageOrientation: "none", resizeWidth: 64, resizeHeight: 64 });
+    assert.equal(okBm.width, 64);
+    assert.equal(seenBitmapOpts.length, 2);
+    okBm.close();
+
+    // (b) Canvas2D setLineDash segment cap + save/restore/reset budget tracking + 512 save-stack cap.
+    const cv = new FakeCanvas(1, 1);
+    const ctx = cv.getContext("2d");
+    assert.throws(
+      () => ctx.setLineDash(new Float64Array(65).fill(1)),
+      /setLineDash exceeds maximum segment count/i,
+    );
+    ctx.setLineDash([5, 3, 2]); // odd -> 6 doubles (48 bytes)
+    const afterDash = budgets.graphics.liveBytes();
+    assert.ok(afterDash > 4, "setLineDash must charge retained dash bytes");
+    for (let i = 0; i < 511; i++) ctx.save();
+    assert.throws(() => ctx.save(), /exceeds maximum state stack depth \\(512\\)/i);
+    const atMaxStack = budgets.graphics.liveBytes();
+    assert.ok(atMaxStack > afterDash, "save() must charge stacked state + dash copies");
+    ctx.reset();
+    assert.equal(budgets.graphics.liveBytes(), 4, "reset() must release stacked state + dash bytes");
+
+    // (c) Canvas2D font size cap.
+    ctx.font = "bold 14px/1.2 sans-serif";
+    assert.equal(ctx.font, "bold 14px/1.2 sans-serif");
+    ctx.font = "italic 24pt Georgia";
+    assert.equal(ctx.font, "italic 24pt Georgia");
+    assert.throws(() => { ctx.font = "100000px sans-serif"; }, /font size.*exceeds maximum/i);
+    assert.throws(() => { ctx.font = "50em sans-serif"; }, /font relative size.*exceeds maximum/i);
+    assert.throws(() => { ctx.font = "calc(1000px) sans-serif"; }, /dynamic CSS/i);
+
+    // (d) CanvasGradient.prototype.addColorStop stop count cap.
+    const grad = new FakeCanvasGradient();
+    for (let i = 0; i < 256; i++) grad.addColorStop(i / 255, "#000");
+    assert.throws(() => grad.addColorStop(1, "#fff"), /addColorStop exceeds maximum stop count/i);
+
+    console.log("PASS66_GRAPHICS_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15000 });
+  assert.equal(run.status, 0, `Pass 66 graphics subprocess failed:\n${run.stderr}`);
+  assert.equal(run.stdout.trim(), "PASS66_GRAPHICS_OK");
+});

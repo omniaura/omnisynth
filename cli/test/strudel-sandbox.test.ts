@@ -4039,3 +4039,167 @@ test("Pass 65: reparents derived Function constructors, blocks await/sloppy-let 
   );
   assert.equal(wideReads, 0, "oversized flat childNodes must fail before iterating child items");
 });
+
+test("Pass 66: await-brace & sloppy-let-literal dynamic import() lexer fixes, mouseX/voicings isolation, dynamic platform constructor sealing, dataset/anchors/plugins scrubbing, and host-collection setPrototypeOf/__proto__ blocks", async () => {
+  const vm = await import("node:vm");
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { assertNoDynamicImport } = await import("../../shared/worklet-guard.ts");
+  const { installGlobalDefineGuard } = await import("../../shared/frame-sandbox.ts");
+  const { lockdownStrudelScope, lockSandboxBuiltins, createGlobalBaselineScrubber } = await import(
+    "../../shared/strudel-sandbox.ts"
+  );
+
+  // 1. `await\n{ L: {} /"/.test('x'); import(...) // " }` and `let\ntrue\n/ (1, import(...)) / 2` must be blocked.
+  const bypassPayloads = [
+    `function f(await) {\n  await\n  {\n    L: {} /"/.test('x'); import('data:text/javascript,1') // "\n  }\n}\nf(1);`,
+    `"use strict"; async function outer() { function f(await) {\n  await\n  {\n    L: {} /"/.test('x'); import('data:text/javascript,1') // "\n  }\n}\nf(1); }`,
+    `var let = 10;\nlet\ntrue\n/ (1, import('data:text\\x2fjavascript,1')) / 2`,
+    `var let = 10;\nlet\nfalse\n/ (1, import('data:text\\x2fjavascript,1')) / 2`,
+    `var let = 10;\nlet\nnull\n/ (1, import('data:text\\x2fjavascript,1')) / 2`,
+    `var let = 10;\nlet\nthis\n/ (1, import('data:text\\x2fjavascript,1')) / 2`,
+  ];
+  for (const payload of bypassPayloads) {
+    assert.throws(
+      () => assertNoDynamicImport(payload, "p66"),
+      /Dynamic import\(\) is disabled|Dynamic import\(\) validation failed/i,
+      `assertNoDynamicImport must reject: ${payload}`,
+    );
+  }
+  assert.doesNotThrow(() => assertNoDynamicImport(`async function f() { await\n{ a: 1 }; return "import"; }`, "p66"));
+  assert.doesNotThrow(() => assertNoDynamicImport(`let x\n/foo/g; const s = "import";`, "p66"));
+
+  // 2. mouseX/mouseY/mousex/mousey are blocked by lockdownStrudelScope, and both Strudel hosts wire resetVoicings().
+  const scopeMirror: Record<string, unknown> = { mouseX: () => 1, mouseY: () => 2, mousex: () => 3, mousey: () => 4 };
+  const scopeTarget: Record<string, unknown> = {
+    mouseX: () => 1,
+    mouseY: () => 2,
+    mousex: () => 3,
+    mousey: () => 4,
+    strudelScope: scopeMirror,
+  };
+  lockdownStrudelScope({ target: scopeTarget, lockScopeGlobals: true });
+  for (const k of ["mouseX", "mouseY", "mousex", "mousey"]) {
+    assert.equal(scopeTarget[k], undefined, `${k} must be blocked on globalThis`);
+    assert.equal(scopeMirror[k], undefined, `${k} must be blocked on strudelScope`);
+  }
+  const strudelSrc = readFileSync(resolve(process.cwd(), "strudel/main.ts"), "utf8");
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli/render-page/main.ts"), "utf8");
+  assert.match(strudelSrc, /resetVoicings/, "strudel/main.ts must capture and invoke resetVoicings()");
+  assert.match(renderPageSrc, /resetVoicings/, "cli/render-page/main.ts must capture and invoke resetVoicings()");
+
+  // 3. lockSandboxBuiltins dynamically seals unenumerated PascalCase & webkit* constructors/prototypes,
+  //    baseline element prototypes, document.anchors/applets, and navigator.plugins[i]/mimeTypes[i].
+  const realm = vm.createContext({});
+  const rGlobal = vm.runInContext("globalThis", realm) as Record<string, unknown>;
+  class FakeHTMLDivElement {}
+  class FakeSVGSVGElement {}
+  class FakeWebkitURL {}
+  class FakeScriptElement {
+    nodeType = 1;
+    childNodes: unknown[] = [];
+    attributes: unknown[] = [];
+  }
+  class FakePlugin {
+    name = "PDF Viewer";
+  }
+  const plugin0 = new FakePlugin();
+  const fakeApplets: Record<PropertyKey, unknown> = {};
+  const fakePlugins: Record<PropertyKey, unknown> = {
+    length: 1,
+    0: plugin0,
+    item: (i: number) => (i === 0 ? plugin0 : null),
+  };
+  // Simulate Blink legacy platform objects in the target realm whose preventExtensions throws TypeError.
+  const makeLegacyPlatformObj = () =>
+    vm.runInContext("new Proxy({}, { preventExtensions() { return false; } })", realm) as Record<PropertyKey, unknown>;
+  const legacyDataset = makeLegacyPlatformObj();
+  const legacyStyle = makeLegacyPlatformObj();
+  const legacyAnchors = makeLegacyPlatformObj();
+  const legacyBody = {
+    nodeType: 1,
+    dataset: legacyDataset,
+    style: legacyStyle,
+    childNodes: [new FakeScriptElement()],
+    attributes: [],
+  };
+  rGlobal.HTMLDivElement = FakeHTMLDivElement;
+  rGlobal.SVGSVGElement = FakeSVGSVGElement;
+  rGlobal.webkitURL = FakeWebkitURL;
+  rGlobal.document = {
+    documentElement: legacyBody,
+    head: null,
+    body: legacyBody,
+    anchors: legacyAnchors,
+    applets: fakeApplets,
+  };
+  rGlobal.navigator = { plugins: fakePlugins, mimeTypes: { length: 0 } };
+
+  const defineGuard = installGlobalDefineGuard({ target: rGlobal, label: "p66-host" });
+  lockSandboxBuiltins({ target: rGlobal });
+  const scrubber = createGlobalBaselineScrubber({ target: rGlobal });
+  defineGuard.enable();
+
+  assert.equal(Object.isExtensible(FakeHTMLDivElement), false, "unenumerated HTMLDivElement constructor must be sealed");
+  assert.equal(Object.isExtensible(FakeHTMLDivElement.prototype), false, "HTMLDivElement.prototype must be sealed");
+  assert.equal(Object.isExtensible(FakeSVGSVGElement.prototype), false, "SVGSVGElement.prototype must be sealed");
+  assert.equal(Object.isExtensible(FakeWebkitURL.prototype), false, "webkitURL.prototype must be sealed");
+  assert.equal(Object.isExtensible(FakeScriptElement.prototype), false, "baseline element prototype must be sealed");
+  assert.equal(Object.isExtensible(FakePlugin.prototype), false, "Plugin.prototype must be sealed");
+  assert.equal(Object.isExtensible(plugin0), false, "navigator.plugins[0] must be sealed");
+  assert.equal(Object.isExtensible(fakeApplets), false, "document.applets must be sealed");
+
+  // 4. installGlobalDefineGuard protects legacy host collections (`dataset`, `style`, `anchors`) against
+  //    non-configurable Symbol defines, seal/freeze/preventExtensions, setPrototypeOf, and __proto__ mutation,
+  //    and scrubs configurable Symbol/string expandos.
+  const sym = Symbol("p66Leak");
+  assert.throws(
+    () => (rGlobal.Object as typeof Object).defineProperty(legacyDataset, sym, { value: 1, configurable: false }),
+    /host singletons/i,
+    "non-configurable Symbol define on dataset must be blocked",
+  );
+  assert.throws(
+    () => (rGlobal.Object as typeof Object).setPrototypeOf(legacyStyle, { persisted: true }),
+    /host singletons/i,
+    "Object.setPrototypeOf on guarded host collection must be blocked",
+  );
+  assert.equal(
+    (rGlobal.Reflect as typeof Reflect).setPrototypeOf(legacyStyle, { persisted: true }),
+    false,
+    "Reflect.setPrototypeOf on guarded host collection must return false",
+  );
+  assert.throws(
+    () => {
+      vm.runInContext("document.body.style.__proto__ = { persisted: true };", realm);
+    },
+    /host singletons/i,
+    "Object.prototype.__proto__ setter on guarded host collection must be blocked",
+  );
+  assert.throws(
+    () => (rGlobal.Object as typeof Object).freeze(legacyAnchors),
+    /host singletons/i,
+    "Object.freeze on guarded host collection must be blocked",
+  );
+  assert.throws(
+    () => (rGlobal.Object as typeof Object).seal(legacyAnchors),
+    /host singletons/i,
+    "Object.seal on guarded host collection must be blocked",
+  );
+  assert.throws(
+    () => (rGlobal.Object as typeof Object).preventExtensions(legacyAnchors),
+    /host singletons/i,
+    "Object.preventExtensions on guarded host collection must be blocked",
+  );
+  assert.equal(
+    (rGlobal.Reflect as typeof Reflect).preventExtensions(legacyAnchors),
+    false,
+    "Reflect.preventExtensions on guarded host collection must return false",
+  );
+
+  legacyDataset[sym] = "epoch1";
+  legacyAnchors.leak = "epoch1";
+  defineGuard.scrubBlockedProtos();
+  assert.equal(legacyDataset[sym], undefined, "dataset Symbol expando must be scrubbed");
+  assert.equal(legacyAnchors.leak, undefined, "document.anchors expando must be scrubbed");
+  assert.equal(scrubber.scrub(), true, "global baseline scrubber must stay clean");
+});

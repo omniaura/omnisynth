@@ -7680,16 +7680,15 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             : [immutableBlob, sx, sy, sw, sh];
           return runBudgetedBitmap(callArgs, estimateOutputBytes(cropDims, cropCleanOpts), ownerEpoch);
         }
-        const snapOrientation =
-          rawOptsSnap && typeof rawOptsSnap === "object"
-            ? (rawOptsSnap as Record<string, unknown>).imageOrientation
-            : undefined;
-        const appliesOrientation = snapOrientation !== "none";
+        // In Chromium (WHATWG HTML PR #7318 / Blink `ImageBitmap::ParseOptions`),
+        // `imageOrientation: "none"` is a deprecated alias for `"from-image"` and still
+        // applies EXIF / AVIF `irot` / `tkhd` 90°/270° rotation (it only skips flipY).
+        // Every valid WebIDL `ImageOrientation` value respects image orientation.
         const effectiveSrcDims: [number, number] =
-          appliesOrientation && inspected.swappedOrientation && !inspected.maybeRotated
+          inspected.swappedOrientation && !inspected.maybeRotated
             ? [inspected.height, inspected.width]
             : srcDims;
-        const allowSwapOrientation = appliesOrientation && Boolean(inspected.maybeRotated);
+        const allowSwapOrientation = Boolean(inspected.maybeRotated);
         // When `inspected.aspectUncertain` is true (e.g. GIF sub-frames larger than logical screen,
         // multi-entry ICO, multi-box WebP/JPEG/AVIF, or AVIF `clap` crop), `[width, height]` is only
         // a worst-case bounding box rather than the exact decoded aspect ratio; pass `null` to
@@ -11654,15 +11653,27 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
   const trackedPath2Ds = new _WeakSet<object>();
   let isNativePath2DObject = (_v: unknown): _v is Path2D => false;
-  type CanvasClipState = { retainer: object; stack: number[]; totalSegs: number };
+  type CanvasClipState = {
+    retainer: object;
+    stack: number[];
+    dashStack: number[];
+    totalSegs: number;
+    totalDashBytes: number;
+  };
   const ctxClipStates = new _WeakMap<object, CanvasClipState>();
-  const MAX_CANVAS_CLIP_STACK_DEPTH = 4096;
+  const MAX_CANVAS_CLIP_STACK_DEPTH = 512;
+  const MAX_CANVAS_LINE_DASH_SEGMENTS = 64;
+  const CANVAS_STATE_SAVE_BYTES = 1024;
+  const ctxRetainedBytes = (st: CanvasClipState): number =>
+    pathBudgetBlocks(st.totalSegs) + st.totalDashBytes + _MathMax(0, st.stack.length - 1) * CANVAS_STATE_SAVE_BYTES;
   const getCtxClipState = (ctx: object): CanvasClipState => {
     let st = _ReflectApply(_WeakMapGet, ctxClipStates, [ctx]) as CanvasClipState | undefined;
     if (!st) {
       const stack: number[] = [];
       pushArr(stack, 0);
-      st = { retainer: _ObjectCreate(null) as object, stack, totalSegs: 0 };
+      const dashStack: number[] = [];
+      pushArr(dashStack, 0);
+      st = { retainer: _ObjectCreate(null) as object, stack, dashStack, totalSegs: 0, totalDashBytes: 0 };
       _ReflectApply(_WeakMapSet, ctxClipStates, [ctx, st]);
     }
     return st;
@@ -11673,7 +11684,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     graphicsBudget.releaseObject(st.retainer);
     st.stack.length = 0;
     pushArr(st.stack, 0);
+    st.dashStack.length = 0;
+    pushArr(st.dashStack, 0);
     st.totalSegs = 0;
+    st.totalDashBytes = 0;
   };
   onCanvas2dReset = (ctx: object): void => {
     _ReflectApply(_WeakMapSet, pathSegmentCounts, [ctx, 0]);
@@ -11742,13 +11756,82 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                 `${labelPrefix}.clip exceeds maximum retained clip path segments (${MAX_PATH2D_SEGMENTS}).`,
               );
             }
-            const nextBytes = pathBudgetBlocks(nextTotal);
+            const nextBytes =
+              pathBudgetBlocks(nextTotal) +
+              st.totalDashBytes +
+              _MathMax(0, st.stack.length - 1) * CANVAS_STATE_SAVE_BYTES;
             const update = graphicsBudget.prepareObjectUpdate(st.retainer, nextBytes, `${labelPrefix}.clip`);
             try {
               const res = _ReflectApply(origClip, this, fwd);
               update.commit();
               st.stack[st.stack.length - 1] = (st.stack[st.stack.length - 1] ?? 0) + segCost;
               st.totalSegs = nextTotal;
+              return res;
+            } catch (err) {
+              update.rollback();
+              throw err;
+            }
+          },
+        });
+      }
+      const dashDesc = _ObjectGetOwnPropertyDescriptor(proto, "setLineDash");
+      if (dashDesc && typeof dashDesc.value === "function" && dashDesc.configurable !== false) {
+        const origSetLineDash = dashDesc.value as (segments: number[]) => void;
+        _ObjectDefineProperty(proto, "setLineDash", {
+          configurable: false,
+          writable: false,
+          enumerable: dashDesc.enumerable ?? true,
+          value(this: unknown) {
+            if (!this || typeof this !== "object" || arguments.length < 1) {
+              return _ReflectApply(origSetLineDash, this, arguments);
+            }
+            const rawSegments = arguments[0];
+            if (rawSegments == null || (typeof rawSegments !== "object" && typeof rawSegments !== "function")) {
+              return _ReflectApply(origSetLineDash, this, arguments);
+            }
+            const iterFn = (rawSegments as Record<PropertyKey, unknown>)[_SymbolIterator];
+            if (typeof iterFn !== "function") {
+              return _ReflectApply(origSetLineDash, this, arguments);
+            }
+            const iter = _ReflectApply(iterFn as () => Iterator<unknown>, rawSegments, []);
+            if (!iter || typeof iter.next !== "function") {
+              return _ReflectApply(origSetLineDash, this, arguments);
+            }
+            const clean: number[] = [];
+            let allValid = true;
+            for (;;) {
+              const step = _ReflectApply(iter.next, iter, []) as IteratorResult<unknown>;
+              if (step.done) break;
+              if (clean.length >= MAX_CANVAS_LINE_DASH_SEGMENTS) {
+                throw new _RangeError(
+                  `${labelPrefix}.setLineDash exceeds maximum segment count (${MAX_CANVAS_LINE_DASH_SEGMENTS}).`,
+                );
+              }
+              const val = _Number(step.value);
+              if (!_isFinite(val) || val < 0) allValid = false;
+              pushArr(clean, val);
+            }
+            if (!allValid) {
+              // Per HTML Canvas spec, non-finite or negative segments are ignored without changing state.
+              return _ReflectApply(origSetLineDash, this, [clean]);
+            }
+            const st = getCtxClipState(this);
+            const topIdx = st.dashStack.length - 1;
+            const prevDashBytes = st.dashStack[topIdx] ?? 0;
+            // Per HTML Canvas §4.12.5.1.11, odd-length dash lists are doubled in native storage.
+            const storedLen = clean.length === 0 ? 0 : clean.length % 2 === 1 ? clean.length * 2 : clean.length;
+            const nextDashBytes = storedLen * 8;
+            const nextTotalDash = _MathMax(0, st.totalDashBytes - prevDashBytes + nextDashBytes);
+            const nextBytes =
+              pathBudgetBlocks(st.totalSegs) +
+              nextTotalDash +
+              _MathMax(0, st.stack.length - 1) * CANVAS_STATE_SAVE_BYTES;
+            const update = graphicsBudget.prepareObjectUpdate(st.retainer, nextBytes, `${labelPrefix}.setLineDash`);
+            try {
+              const res = _ReflectApply(origSetLineDash, this, [clean]);
+              update.commit();
+              setArrElem(st.dashStack, topIdx, nextDashBytes);
+              st.totalDashBytes = nextTotalDash;
               return res;
             } catch (err) {
               update.rollback();
@@ -11774,9 +11857,22 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                 `${labelPrefix}.save exceeds maximum state stack depth (${MAX_CANVAS_CLIP_STACK_DEPTH}).`,
               );
             }
-            const res = _ReflectApply(origSave, this, []);
-            pushArr(st.stack, 0);
-            return res;
+            const curDash = st.dashStack[st.dashStack.length - 1] ?? 0;
+            const nextTotalDash = st.totalDashBytes + curDash;
+            const nextBytes =
+              pathBudgetBlocks(st.totalSegs) + nextTotalDash + st.stack.length * CANVAS_STATE_SAVE_BYTES;
+            const update = graphicsBudget.prepareObjectUpdate(st.retainer, nextBytes, `${labelPrefix}.save`);
+            try {
+              const res = _ReflectApply(origSave, this, []);
+              update.commit();
+              pushArr(st.stack, 0);
+              pushArr(st.dashStack, curDash);
+              st.totalDashBytes = nextTotalDash;
+              return res;
+            } catch (err) {
+              update.rollback();
+              throw err;
+            }
           },
         });
       }
@@ -11794,13 +11890,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               if (st && st.stack.length > 1) {
                 const popped = st.stack[st.stack.length - 1] ?? 0;
                 st.stack.length -= 1;
+                const poppedDash = st.dashStack[st.dashStack.length - 1] ?? 0;
+                if (st.dashStack.length > 1) st.dashStack.length -= 1;
                 st.totalSegs = _MathMax(0, st.totalSegs - popped);
-                if (st.totalSegs === 0) {
+                st.totalDashBytes = _MathMax(0, st.totalDashBytes - poppedDash);
+                const retained = ctxRetainedBytes(st);
+                if (retained === 0) {
                   graphicsBudget.releaseObject(st.retainer);
                 } else {
                   const shrink = graphicsBudget.prepareObjectUpdate(
                     st.retainer,
-                    pathBudgetBlocks(st.totalSegs),
+                    retained,
                     `${labelPrefix}.restore`,
                   );
                   shrink.commit();
@@ -12230,7 +12330,157 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         },
       });
     }
+    const fontDesc = _ObjectGetOwnPropertyDescriptor(proto, "font");
+    if (fontDesc && fontDesc.configurable !== false && typeof fontDesc.set === "function") {
+      const origFontGet = fontDesc.get;
+      const origFontSet = fontDesc.set;
+      _ObjectDefineProperty(proto, "font", {
+        configurable: false,
+        enumerable: fontDesc.enumerable ?? true,
+        get(this: unknown) {
+          return typeof origFontGet === "function" ? _ReflectApply(origFontGet, this, []) : undefined;
+        },
+        set(this: unknown, value: unknown) {
+          const valStr = value == null ? "" : _String(value);
+          assertSafeCanvas2dFontValue(valStr, label);
+          _ReflectApply(origFontSet, this, [valStr]);
+        },
+      });
+    }
   };
+  const MAX_CANVAS_FONT_CHARS = 512;
+  const MAX_CANVAS_FONT_PX = 512;
+  const CANVAS_FONT_SIZE_TOKEN_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-z%]+)$/i;
+  const assertSafeCanvas2dFontValue = (raw: string, label: string): void => {
+    if (raw.length > MAX_CANVAS_FONT_CHARS) {
+      throw new _RangeError(`${label}.font exceeds maximum length (${MAX_CANVAS_FONT_CHARS} chars).`);
+    }
+    if (_ReflectApply(_StringIndexOf, raw, ["\\"]) >= 0) {
+      throw new _RangeError(`${label}.font must not contain CSS backslash escapes.`);
+    }
+    if (_ReflectApply(_StringIndexOf, raw, ["/*"]) >= 0) {
+      throw new _RangeError(`${label}.font must not contain CSS comments.`);
+    }
+    if (_ReflectApply(_RegExpExec, CANVAS_DYNAMIC_CSS_FN_RE, [raw]) !== null) {
+      throw new _RangeError(`${label}.font must not contain dynamic CSS math/var functions.`);
+    }
+    // Scan unquoted preamble tokens (font-style / weight / size [/ line-height]) before family list.
+    const len = raw.length;
+    let i = 0;
+    while (i < len) {
+      while (i < len && _ReflectApply(_StringCharCodeAt, raw, [i]) <= 32) i++;
+      if (i >= len) break;
+      const cc = _ReflectApply(_StringCharCodeAt, raw, [i]);
+      if (cc === 34 /* " */ || cc === 39 /* ' */ || cc === 44 /* , */) break;
+      const start = i;
+      while (i < len) {
+        const ch = _ReflectApply(_StringCharCodeAt, raw, [i]);
+        if (ch <= 32 || ch === 34 || ch === 39 || ch === 44) break;
+        i++;
+      }
+      const token = _ReflectApply(_StringSlice, raw, [start, i]) as string;
+      // Split `<font-size>/<line-height>` shorthand on `/`.
+      const slashIdx = _ReflectApply(_StringIndexOf, token, ["/"]) as number;
+      const sizePart = slashIdx >= 0 ? (_ReflectApply(_StringSlice, token, [0, slashIdx]) as string) : token;
+      const m = _ReflectApply(_RegExpExec, CANVAS_FONT_SIZE_TOKEN_RE, [sizePart]) as RegExpExecArray | null;
+      if (!m) continue;
+      const num = _Number(m[1]);
+      const unit = _ReflectApply(_StringToLowerCase, m[2], []) as string;
+      if (!_isFinite(num) || num < 0) {
+        throw new _RangeError(`${label}.font contains an invalid font size.`);
+      }
+      const absPx = parseCanvasAbsLengthPx(sizePart);
+      if (absPx !== null) {
+        if (absPx > MAX_CANVAS_FONT_PX) {
+          throw new _RangeError(`${label}.font size (${absPx}px) exceeds maximum ${MAX_CANVAS_FONT_PX}px.`);
+        }
+        continue;
+      }
+      if (
+        unit === "em" ||
+        unit === "rem" ||
+        unit === "ex" ||
+        unit === "ch" ||
+        unit === "cap" ||
+        unit === "ic" ||
+        unit === "lh" ||
+        unit === "rlh"
+      ) {
+        if (num > 32) {
+          throw new _RangeError(`${label}.font relative size (${sizePart}) exceeds maximum 32${unit}.`);
+        }
+        continue;
+      }
+      if (unit === "%") {
+        if (num > 3200) {
+          throw new _RangeError(`${label}.font percentage size (${sizePart}) exceeds maximum 3200%.`);
+        }
+        continue;
+      }
+      if (
+        unit === "vw" ||
+        unit === "vh" ||
+        unit === "vi" ||
+        unit === "vb" ||
+        unit === "vmin" ||
+        unit === "vmax" ||
+        unit === "svw" ||
+        unit === "svh" ||
+        unit === "lvw" ||
+        unit === "lvh" ||
+        unit === "dvw" ||
+        unit === "dvh"
+      ) {
+        if (num > 100) {
+          throw new _RangeError(`${label}.font viewport size (${sizePart}) exceeds maximum 100${unit}.`);
+        }
+        continue;
+      }
+      throw new _RangeError(`${label}.font size unit "${unit}" is not allowed.`);
+    }
+  };
+  const MAX_CANVAS_GRADIENT_STOPS = 256;
+  const CANVAS_GRADIENT_STOP_BYTES = 32;
+  const gradientStopCounts = new _WeakMap<object, number>();
+  if (typeof CanvasGradient !== "undefined" && CanvasGradient.prototype) {
+    const addStopDesc = _ObjectGetOwnPropertyDescriptor(CanvasGradient.prototype, "addColorStop");
+    if (addStopDesc && typeof addStopDesc.value === "function" && addStopDesc.configurable !== false) {
+      const origAddColorStop = addStopDesc.value as (offset: number, color: string) => void;
+      _ObjectDefineProperty(CanvasGradient.prototype, "addColorStop", {
+        configurable: false,
+        writable: false,
+        enumerable: addStopDesc.enumerable ?? true,
+        value(this: unknown) {
+          if (!this || typeof this !== "object") {
+            return _ReflectApply(origAddColorStop, this, arguments);
+          }
+          const offset = _Number(arguments[0]);
+          const color = _String(arguments[1]);
+          const prevCount = (_ReflectApply(_WeakMapGet, gradientStopCounts, [this]) as number | undefined) ?? 0;
+          if (prevCount >= MAX_CANVAS_GRADIENT_STOPS) {
+            throw new _RangeError(
+              `CanvasGradient.addColorStop exceeds maximum stop count (${MAX_CANVAS_GRADIENT_STOPS}).`,
+            );
+          }
+          const nextCount = prevCount + 1;
+          const update = graphicsBudget.prepareObjectUpdate(
+            this,
+            nextCount * CANVAS_GRADIENT_STOP_BYTES,
+            "CanvasGradient.addColorStop",
+          );
+          try {
+            const res = _ReflectApply(origAddColorStop, this, [offset, color]);
+            update.commit();
+            _ReflectApply(_WeakMapSet, gradientStopCounts, [this, nextCount]);
+            return res;
+          } catch (err) {
+            update.rollback();
+            throw err;
+          }
+        },
+      });
+    }
+  }
   if (typeof CanvasRenderingContext2D !== "undefined") {
     wrapPathBuilderMethods(CanvasRenderingContext2D.prototype, "CanvasRenderingContext2D", true);
     wrapCanvas2dFilter(CanvasRenderingContext2D.prototype, "CanvasRenderingContext2D");

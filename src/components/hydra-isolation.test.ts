@@ -2353,3 +2353,106 @@ test("Pass 55: Hydra assertSafeHydraSourceSrc blocks Proxy and expando Symbol.to
   assert.equal(run.status, 0, `Hydra Pass 55 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /HYDRA_PASS55_OK/);
 });
+
+test("Pass 66: HydraSource init() params getter and tick() own-getter TOCTOU cannot forge NDArray or mutate TypedArray before regl upload", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const script = `
+    import assert from "node:assert/strict";
+    import { hardenHydraRuntime } from ${JSON.stringify(pathToFileURL(join(ROOT, "hydra/hardening.ts")).href)};
+    import Output from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/output.js")).href)};
+    import HydraSource from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href)};
+    import GeneratorFactory from ${JSON.stringify(pathToFileURL(join(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href)};
+
+    const uploadedInit = [];
+    const uploadedSub = [];
+    const fakeRegl = Object.assign(() => () => {}, {
+      buffer: () => Object.assign(() => {}, { destroy() {}, subdata() {} }),
+      texture: (opts) => {
+        if (opts && "data" in opts) uploadedInit.push(opts.data);
+        return Object.assign(() => {}, {
+          destroy() {},
+          subimage(d) { uploadedSub.push(d); },
+          resize() {},
+          width: 64,
+          height: 64,
+        });
+      },
+      framebuffer: (opts) => Object.assign(() => {}, { color: [opts.color], destroy() {}, use() {}, resize() {} }),
+      prop: (k) => ({ __prop: k }),
+      clear() {},
+      frame() { return { cancel() {} }; },
+      destroy() {},
+      on() {},
+    });
+    const fakeCanvas = { width: 64, height: 64 };
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const synth = {
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      render() {}, hush() {}, update: () => {}, afterUpdate: () => {},
+    };
+    const gen = new GeneratorFactory({
+      defaultOutput: outputs[0],
+      defaultUniforms: outputs[0].uniforms,
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    hydraObj.generator = gen;
+    hydraObj.synth = synth;
+    synth.setFunction = gen.setFunction.bind(gen);
+    hardenHydraRuntime(hydraObj, synth);
+
+    // Vector A: params.width getter reparents ta and attaches NDArray shape before assertSafeHydraSourceSrc.
+    const taA = new Uint8Array([1, 2, 3, 4]);
+    assert.throws(
+      () =>
+        synth.s0.init(
+          { src: taA },
+          {
+            get width() {
+              Object.setPrototypeOf(taA, Object.prototype);
+              taA.data = new Uint8Array(4);
+              taA.shape = [16384, 16384, 4];
+              taA.stride = [0, 0, 1];
+              taA.offset = 0;
+              return 1;
+            },
+          },
+        ),
+      /TypedArray|NDArray/i,
+    );
+    assert.equal(uploadedInit.length, 0, "init() must reject mutated src before calling regl.texture()");
+
+    // Vector B: own videoWidth getter on a dynamic TypedArray must never execute during tick(),
+    // and regl.texture / tex.subimage must receive fresh private fixed-ArrayBuffer copies.
+    const rab = new ArrayBuffer(4, { maxByteLength: 1024 * 1024 });
+    const taB = new Uint8Array(rab);
+    taB.set([9, 8, 7, 6]);
+    synth.s1.init({ src: taB, dynamic: true }, { width: 1, height: 1 });
+    assert.equal(uploadedInit.length, 1);
+    assert.notEqual(uploadedInit[0], taB, "init() must pass a private TypedArray snapshot to regl.texture()");
+    assert.equal(uploadedInit[0].buffer.resizable, false, "snapshot must use a fixed-length ArrayBuffer");
+    let tickGetterRan = false;
+    Object.defineProperty(taB, "videoWidth", {
+      get() {
+        tickGetterRan = true;
+        Object.setPrototypeOf(taB, Object.prototype);
+        taB.shape = [16384, 16384, 4];
+        return 1;
+      },
+    });
+    synth.s1.tick();
+    assert.equal(tickGetterRan, false, "tick() must never invoke untrusted videoWidth getters on src");
+    assert.equal(uploadedSub.length, 1);
+    assert.notEqual(uploadedSub[0], taB, "tick() must pass a private TypedArray snapshot to tex.subimage()");
+    assert.equal(uploadedSub[0].buffer.resizable, false);
+    assert.deepEqual(Array.from(uploadedSub[0]), [9, 8, 7, 6]);
+
+    console.log("HYDRA_PASS66_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 66 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS66_OK/);
+});

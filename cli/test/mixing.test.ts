@@ -414,3 +414,31 @@ test("fifth review round: positive filter shorthands, mono stems upmix in master
   assert.equal(monoStem.length, 2);
   assert.ok(Math.abs(monoStem[1][sr] - mix[1][sr]) < 1e-3);
 });
+
+test("Pass 66: mixcheck maskingRuns stays fast and bounded on low-sample-rate fine-grid multi-stem inputs", () => {
+  const lowSr = 4000;
+  const dur = 30;
+  const n = lowSr * dur;
+  const buf = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    buf[i] = 0.25 * Math.sin((2 * Math.PI * 300 * i) / lowSr) + 0.25 * Math.sin((2 * Math.PI * 1000 * i) / lowSr);
+  }
+  const stems = Array.from({ length: 32 }, (_, idx) => ({
+    name: `s${idx}`,
+    path: `s${idx}.wav`,
+    channels: [buf],
+    sampleRate: lowSr,
+  }));
+  const mixInput = { name: "mix", path: "mix.wav", channels: [buf, buf], sampleRate: lowSr };
+  const tFine = performance.now();
+  const fine = mixcheck(mixInput, { stems, windowSec: 0.05, target: "headphones" });
+  const fineMs = performance.now() - tFine;
+  const tCoarse = performance.now();
+  const coarse = mixcheck(mixInput, { stems, windowSec: 4.0, target: "headphones" });
+  const coarseMs = performance.now() - tCoarse;
+  assert.equal(fine.ok, true);
+  assert.equal(coarse.ok, true);
+  assert.ok(Array.isArray(fine.masking) && fine.masking.length > 0 && fine.masking.length <= 192);
+  // Fine-grid (hopSec > windowSec) overhead over coarse-grid must stay small (no O(nW * pairs) / millions-of-runs blowup).
+  assert.ok(fineMs - coarseMs < 2000, `fine-grid maskingRuns overhead too high: fine=${Math.round(fineMs)}ms coarse=${Math.round(coarseMs)}ms`);
+});

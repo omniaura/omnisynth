@@ -597,12 +597,16 @@ export const BLOCKED_STRUDEL_GLOBALS: readonly string[] = [
   "createParams",
   // Superdough reverbGen leaks a BiquadFilterNode (and its OfflineAudioContext) onto window.filterNode
   "filterNode",
-  // `@strudel/core` keyboard state helpers maintain a private module-level key map (`rt`) that
-  // is never cleared on epoch reset and attaches window keydown/keyup listeners only once.
+  // `@strudel/core` keyboard and mouse state helpers maintain private module-level maps/floats
+  // that are never cleared on epoch reset and attach permanent document/window listeners once.
   "getCurrentKeyboardState",
   "keyDown",
   "_keyDown",
   "whenKey",
+  "mouseX",
+  "mouseY",
+  "mousex",
+  "mousey",
   // Internal Superdough helper returning shared distortion algorithm function singletons
   "getDistortionAlgorithm",
 ];
@@ -4574,6 +4578,47 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     }
   }
 
+  // Dynamically sweep remaining PascalCase / `webkit*` platform constructors exposed on `target`
+  // (e.g. `HTMLDivElement`, `HTMLScriptElement`, `HTMLTitleElement`, `SVGSVGElement`, `Plugin`,
+  // `MimeType`, `PerformanceEntry`, `CSSMediaRule`, `WheelEvent`, etc.) using own data descriptors
+  // (never invoking getters) so unenumerated Chromium Web API constructors/prototypes cannot retain
+  // non-configurable cross-epoch expandos.
+  const allOwnNames = _ObjectGetOwnPropertyNames(target);
+  for (let i = 0; i < allOwnNames.length; i++) {
+    const name = allOwnNames[i];
+    if (!name) continue;
+    const first = name[0];
+    const isPlatformCtorName =
+      (first >= "A" && first <= "Z") || (_ReflectApply(_StringStartsWith, name, ["webkit"]) as boolean);
+    if (!isPlatformCtorName) continue;
+    const desc = _ObjectGetOwnPropertyDescriptor(target, name);
+    if (!desc || !("value" in desc) || typeof desc.value !== "function") continue;
+    const val = desc.value as object;
+    const protoDesc = _ObjectGetOwnPropertyDescriptor(val, "prototype");
+    if (
+      !protoDesc ||
+      !("value" in protoDesc) ||
+      !protoDesc.value ||
+      (typeof protoDesc.value !== "object" && typeof protoDesc.value !== "function")
+    ) {
+      continue;
+    }
+    addCtor(val);
+    let ctorParent = _ObjectGetPrototypeOf(val);
+    let ctorDepth = 0;
+    while (
+      ctorParent &&
+      typeof ctorParent === "function" &&
+      ctorParent !== functionProto &&
+      ctorParent !== objectProto &&
+      ++ctorDepth <= 32
+    ) {
+      addCtor(ctorParent);
+      ctorParent = _ObjectGetPrototypeOf(ctorParent);
+    }
+    addProtoChain(protoDesc.value);
+  }
+
   // Seal native JS error intrinsics captured at module load (and probe native `%SyntaxError%` in
   // foreign/VM targets) so libraries like `@strudel/mini` that overwrite `globalThis.SyntaxError`
   // with Peggy's parser `SyntaxError` before `lockSandboxBuiltins()` cannot leave native
@@ -5003,6 +5048,14 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     } catch { /* ignore */ }
     try { sealHostSingleton(rec.children); } catch { /* ignore */ }
     try { sealHostSingleton(rec.childNodes); } catch { /* ignore */ }
+    try {
+      let curElProto = _ObjectGetPrototypeOf(el) as object | null;
+      let elProtoDepth = 0;
+      while (curElProto && curElProto !== objectProto && ++elProtoDepth <= 32) {
+        sealHostSingleton(curElProto);
+        curElProto = _ObjectGetPrototypeOf(curElProto) as object | null;
+      }
+    } catch { /* ignore */ }
     sealHostSingleton(el);
   };
   let sealedDomCount = 0;
@@ -5119,6 +5172,8 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       "forms",
       "embeds",
       "plugins",
+      "anchors",
+      "applets",
       "all",
       "featurePolicy",
       "permissionsPolicy",
@@ -5242,6 +5297,24 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
         if (sub && typeof sub === "object") {
           const subProto = _ObjectGetPrototypeOf(sub) as object | null;
           if (subProto && subProto !== objectProto) sealHostSingleton(subProto);
+          if (navSubKey === "plugins" || navSubKey === "mimeTypes") {
+            const list = sub as { length?: number; item?: (i: number) => unknown; [i: number]: unknown };
+            const count = typeof list.length === "number" && list.length > 0 ? _MathMin(list.length, 256) : 0;
+            for (let li = 0; li < count; li++) {
+              try {
+                const entry = typeof list.item === "function" ? list.item(li) : list[li];
+                if (entry && typeof entry === "object") {
+                  let entryProto = _ObjectGetPrototypeOf(entry) as object | null;
+                  let epDepth = 0;
+                  while (entryProto && entryProto !== objectProto && ++epDepth <= 16) {
+                    sealHostSingleton(entryProto);
+                    entryProto = _ObjectGetPrototypeOf(entryProto) as object | null;
+                  }
+                  sealHostSingleton(entry);
+                }
+              } catch { /* ignore */ }
+            }
+          }
           sealHostSingleton(sub);
         }
       } catch { /* ignore */ }

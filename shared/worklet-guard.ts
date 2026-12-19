@@ -180,6 +180,52 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     BLOCK_AFTER_PAREN_KEYWORDS[kw] = true;
   }
 
+  // ECMAScript reserved words and literals that can NEVER be a `BindingIdentifier` in
+  // `let <BindingIdentifier>` or `var <BindingIdentifier>`. In sloppy mode, `let\ntrue\n/ ...`
+  // terminates `let` via ASI and parses `true / ...` as division rather than an uninitialized
+  // declaration followed by a RegExp literal.
+  const NON_BINDING_KEYWORDS = _ObjectCreate(null) as Record<string, true>;
+  for (const kw of [
+    "true",
+    "false",
+    "null",
+    "this",
+    "super",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "new",
+    "return",
+    "switch",
+    "throw",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+  ]) {
+    NON_BINDING_KEYWORDS[kw] = true;
+  }
+
   const EXPR_PUNCT = _ObjectCreate(null) as Record<string, true>;
   for (const p of [
     "(",
@@ -241,6 +287,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     importExportStartsOut?: Record<number, true>,
     forceDivisionOffsets: Record<number, true> | null = null,
     recordAmbiguousDiv: number[] | null = null,
+    forceBlockBraceOffsets: Record<number, true> | null = null,
+    recordAmbiguousBrace: number[] | null = null,
   ): WorkletModuleAnalysis => {
     phaseOut.phase = "lex";
     const len = source.length;
@@ -945,8 +993,13 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         }
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
           if (varDeclState === 1 && !prevWasMember) {
-            varDeclState = 2;
-            varDeclCanEnd = true;
+            if (NON_BINDING_KEYWORDS[word]) {
+              varDeclState = 0;
+              varDeclCanEnd = false;
+            } else {
+              varDeclState = 2;
+              varDeclCanEnd = true;
+            }
           } else if (varDeclState === 3) {
             if (sawLineTerm && varDeclCanEnd && !prevWasMember && word !== "in" && word !== "instanceof") {
               varDeclState = 0;
@@ -1035,9 +1088,13 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
                   : prevValue === "${" || Boolean(OBJ_PUNCT[prevValue]))) ||
           (prevKind === "ident" && prevWasObjKw && !(prevWasAsiExprKw && sawLineTerm));
         const isAwaitNlObjBrace = prevKind === "ident" && prevWasAwait && sawLineTerm;
+        const forcedBlockBrace = forceBlockBraceOffsets !== null && Boolean(forceBlockBraceOffsets[start]);
+        if (isAwaitNlObjBrace && !forcedBlockBrace && recordAmbiguousBrace !== null) {
+          setArrElem(recordAmbiguousBrace, recordAmbiguousBrace.length, start);
+        }
         let braceKind = "block";
         let isAmbiguousClose = false;
-        if (isObjBrace) {
+        if (isObjBrace && !forcedBlockBrace) {
           braceKind = "expr";
           isAmbiguousClose = isAwaitNlObjBrace;
         } else if (prevParenWasFnExpr) {
@@ -1600,16 +1657,27 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
   return function analyzeWorkletModule(source: string): WorkletModuleAnalysis {
     const ambiguous: number[] = [];
     const ambiguousDiv: number[] = [];
+    const ambiguousBrace: number[] = [];
     const primaryPhase: { phase: "lex" | "walk" } = { phase: "lex" };
     const primaryImportExport: Record<number, true> = _ObjectCreate(null);
-    const primary = runPass(source, null, ambiguous, primaryPhase, primaryImportExport, null, ambiguousDiv);
-    if (ambiguous.length === 0 && ambiguousDiv.length === 0) return primary;
-    if (ambiguous.length > 16 || ambiguousDiv.length > 16) {
+    const primary = runPass(
+      source,
+      null,
+      ambiguous,
+      primaryPhase,
+      primaryImportExport,
+      null,
+      ambiguousDiv,
+      null,
+      ambiguousBrace,
+    );
+    if (ambiguous.length === 0 && ambiguousDiv.length === 0 && ambiguousBrace.length === 0) return primary;
+    if (ambiguous.length > 16 || ambiguousDiv.length > 16 || ambiguousBrace.length > 16) {
       throw new _Error("Too many ambiguous newline division/RegExp tokens in worklet module.");
     }
     const MAX_VERIFY_PASSES = 32;
     const seenOffsetKeys: Record<string, true> = _ObjectCreate(null);
-    const queue: Array<{ regex: number[]; div: number[] }> = [];
+    const queue: Array<{ regex: number[]; div: number[]; blockBrace: number[] }> = [];
     let qHead = 0;
     const sortUnique = (list: number[]): number[] => {
       // Insertion-sort small offset list (<= 16 entries) without relying on Array.prototype.sort.
@@ -1634,11 +1702,12 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       }
       return sorted;
     };
-    const enqueue = (regexList: number[], divList: number[]) => {
+    const enqueue = (regexList: number[], divList: number[], braceList: number[]) => {
       const sortedRegex = sortUnique(regexList);
       const sortedDiv = sortUnique(divList);
-      if (sortedRegex.length === 0 && sortedDiv.length === 0) return;
-      if (sortedRegex.length > 16 || sortedDiv.length > 16) {
+      const sortedBrace = sortUnique(braceList);
+      if (sortedRegex.length === 0 && sortedDiv.length === 0 && sortedBrace.length === 0) return;
+      if (sortedRegex.length > 16 || sortedDiv.length > 16 || sortedBrace.length > 16) {
         throw new _Error("Too many ambiguous newline division/RegExp tokens in worklet module.");
       }
       let key = "r:";
@@ -1649,15 +1718,21 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       for (let k = 0; k < sortedDiv.length; k++) {
         key += (k > 0 ? "," : "") + _String(sortedDiv[k]);
       }
+      key += "|b:";
+      for (let k = 0; k < sortedBrace.length; k++) {
+        key += (k > 0 ? "," : "") + _String(sortedBrace[k]);
+      }
       if (seenOffsetKeys[key]) return;
       seenOffsetKeys[key] = true;
-      setArrElem(queue, queue.length, { regex: sortedRegex, div: sortedDiv });
+      setArrElem(queue, queue.length, { regex: sortedRegex, div: sortedDiv, blockBrace: sortedBrace });
     };
 
-    if (ambiguous.length > 1) enqueue(ambiguous, []);
-    for (let k = 0; k < ambiguous.length; k++) enqueue([ambiguous[k]], []);
-    if (ambiguousDiv.length > 1) enqueue([], ambiguousDiv);
-    for (let k = 0; k < ambiguousDiv.length; k++) enqueue([], [ambiguousDiv[k]]);
+    if (ambiguous.length > 1) enqueue(ambiguous, [], []);
+    for (let k = 0; k < ambiguous.length; k++) enqueue([ambiguous[k]], [], []);
+    if (ambiguousDiv.length > 1) enqueue([], ambiguousDiv, []);
+    for (let k = 0; k < ambiguousDiv.length; k++) enqueue([], [ambiguousDiv[k]], []);
+    if (ambiguousBrace.length > 1) enqueue([], [], ambiguousBrace);
+    for (let k = 0; k < ambiguousBrace.length; k++) enqueue([], [], [ambiguousBrace[k]]);
 
     let passes = 0;
     while (qHead < queue.length) {
@@ -1673,9 +1748,14 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (divOffsets) {
         for (let k = 0; k < item.div.length; k++) divOffsets[item.div[k]] = true;
       }
+      const blockBraceOffsets: Record<number, true> | null = item.blockBrace.length > 0 ? _ObjectCreate(null) : null;
+      if (blockBraceOffsets) {
+        for (let k = 0; k < item.blockBrace.length; k++) blockBraceOffsets[item.blockBrace[k]] = true;
+      }
       const altPhase: { phase: "lex" | "walk" } = { phase: "lex" };
       const discovered: number[] = [];
       const discoveredDiv: number[] = [];
+      const discoveredBrace: number[] = [];
       const altImportExport: Record<number, true> = _ObjectCreate(null);
       const appendOne = (base: number[], extra: number): number[] => {
         const out: number[] = [];
@@ -1684,13 +1764,16 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         return out;
       };
       const enqueueDiscovered = (): void => {
-        if (discovered.length === 0 && discoveredDiv.length === 0) return;
+        if (discovered.length === 0 && discoveredDiv.length === 0 && discoveredBrace.length === 0) return;
         const nextRegex: number[] = [];
         for (let k = 0; k < item.regex.length; k++) setArrElem(nextRegex, nextRegex.length, item.regex[k]);
         const nextDiv: number[] = [];
         for (let k = 0; k < item.div.length; k++) setArrElem(nextDiv, nextDiv.length, item.div[k]);
+        const nextBrace: number[] = [];
+        for (let k = 0; k < item.blockBrace.length; k++) setArrElem(nextBrace, nextBrace.length, item.blockBrace[k]);
         const addedRegex: number[] = [];
         const addedDiv: number[] = [];
+        const addedBrace: number[] = [];
         for (let k = 0; k < discovered.length; k++) {
           const off = discovered[k];
           if (!(regexOffsets && regexOffsets[off]) && !(divOffsets && divOffsets[off])) {
@@ -1705,17 +1788,35 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             setArrElem(addedDiv, addedDiv.length, off);
           }
         }
-        if (addedRegex.length > 0 || addedDiv.length > 0) {
-          enqueue(nextRegex, nextDiv);
-          if (addedRegex.length + addedDiv.length > 1) {
-            for (let k = 0; k < addedRegex.length; k++) enqueue(appendOne(item.regex, addedRegex[k]), item.div);
-            for (let k = 0; k < addedDiv.length; k++) enqueue(item.regex, appendOne(item.div, addedDiv[k]));
+        for (let k = 0; k < discoveredBrace.length; k++) {
+          const off = discoveredBrace[k];
+          if (!(blockBraceOffsets && blockBraceOffsets[off])) {
+            setArrElem(nextBrace, nextBrace.length, off);
+            setArrElem(addedBrace, addedBrace.length, off);
+          }
+        }
+        if (addedRegex.length > 0 || addedDiv.length > 0 || addedBrace.length > 0) {
+          enqueue(nextRegex, nextDiv, nextBrace);
+          if (addedRegex.length + addedDiv.length + addedBrace.length > 1) {
+            for (let k = 0; k < addedRegex.length; k++) enqueue(appendOne(item.regex, addedRegex[k]), item.div, item.blockBrace);
+            for (let k = 0; k < addedDiv.length; k++) enqueue(item.regex, appendOne(item.div, addedDiv[k]), item.blockBrace);
+            for (let k = 0; k < addedBrace.length; k++) enqueue(item.regex, item.div, appendOne(item.blockBrace, addedBrace[k]));
           }
         }
       };
       let alt: WorkletModuleAnalysis;
       try {
-        alt = runPass(source, regexOffsets, discovered, altPhase, altImportExport, divOffsets, discoveredDiv);
+        alt = runPass(
+          source,
+          regexOffsets,
+          discovered,
+          altPhase,
+          altImportExport,
+          divOffsets,
+          discoveredDiv,
+          blockBraceOffsets,
+          discoveredBrace,
+        );
       } catch (err) {
         if (altPhase.phase === "walk") throw err;
         // Fail closed if forcing an alternate `/` parse revealed any `import`/`export` token absent
@@ -1725,7 +1826,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             throw new _Error("Ambiguous newline division/RegExp literal in worklet module.");
           }
         }
-        // If forcing these offsets uncovered additional ambiguous `/` tokens (regex or division)
+        // If forcing these offsets uncovered additional ambiguous `/` or `await\n{` tokens
         // previously hidden inside a fake comment/string/regex, iteratively verify with them too.
         enqueueDiscovered();
         continue;
@@ -1733,7 +1834,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (!analysesEqual(primary, alt)) {
         throw new _Error("Ambiguous newline division/RegExp literal in worklet module.");
       }
-      // Even when the alternate pass succeeded cleanly, enqueue any newly revealed ambiguous `/`
+      // Even when the alternate pass succeeded cleanly, enqueue any newly revealed ambiguous
       // offsets so chained ambiguous tokens cannot mask a hidden static/dynamic import.
       enqueueDiscovered();
     }

@@ -4489,6 +4489,31 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     return _MathCeil(maxDelayTime * sampleRate) * ch;
   };
 
+  const sealSafeSequence = <T extends ArrayLike<number>>(seq: T, count: number): T => {
+    _ObjectDefineProperty(seq, _SymbolIterator, {
+      configurable: false,
+      writable: false,
+      enumerable: false,
+      value() {
+        let idx = 0;
+        const iter = _ObjectCreate(null) as { next: () => { value: number | undefined; done: boolean } };
+        iter.next = () => {
+          const res = _ObjectCreate(null) as { value: number | undefined; done: boolean };
+          if (idx < count) {
+            res.value = seq[idx++];
+            res.done = false;
+          } else {
+            res.value = undefined;
+            res.done = true;
+          }
+          return res;
+        };
+        return iter;
+      },
+    });
+    return seq;
+  };
+
   const sanitizeFloat32Sequence = (value: unknown, maxLen: number, label: string): unknown => {
     if (value === undefined || !_Float32Array) return value;
     const taLen = readTypedArrayLength(value);
@@ -4499,7 +4524,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       const copy = new _Float32Array(taLen);
       const src = value as ArrayLike<number>;
       for (let i = 0; i < taLen; i++) copy[i] = _Number(src[i]);
-      return copy;
+      return sealSafeSequence(copy, taLen);
     }
     if (_ArrayIsArray(value)) {
       // Read `.length` once so a Proxy/getter array cannot pass the cap check on the first read
@@ -4511,7 +4536,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       const len = rawLen >>> 0;
       const copy = new _Float32Array(len);
       for (let i = 0; i < len; i++) copy[i] = _Number(value[i]);
-      return copy;
+      return sealSafeSequence(copy, len);
     }
     if (isWebIdlObject(value)) {
       const iterFn = (value as Record<PropertyKey, unknown>)[_SymbolIterator];
@@ -4534,7 +4559,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         }
         const out = new _Float32Array(count);
         for (let i = 0; i < count; i++) out[i] = buf[i];
-        return out;
+        return sealSafeSequence(out, count);
       }
     }
     return value;
@@ -4553,7 +4578,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       const copy = new _Float64Array(taLen);
       const src = value as ArrayLike<number>;
       for (let i = 0; i < taLen; i++) copy[i] = _Number(src[i]);
-      return copy;
+      return sealSafeSequence(copy, taLen);
     }
     if (_ArrayIsArray(value)) {
       const rawLen = _Number(value.length);
@@ -4563,7 +4588,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       const len = rawLen >>> 0;
       const copy = new _Float64Array(len);
       for (let i = 0; i < len; i++) copy[i] = _Number(value[i]);
-      return copy;
+      return sealSafeSequence(copy, len);
     }
     if (isWebIdlObject(value)) {
       const iterFn = (value as Record<PropertyKey, unknown>)[_SymbolIterator];
@@ -4586,7 +4611,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         }
         const out = new _Float64Array(count);
         for (let i = 0; i < count; i++) out[i] = buf[i];
-        return out;
+        return sealSafeSequence(out, count);
       }
     }
     return value;
@@ -6145,7 +6170,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         }
         const src = raw as ArrayLike<number>;
         for (let i = 0; i < taLen; i++) pushCount(src[i]);
-        return { list, total };
+        return { list: sealSafeSequence(list, list.length), total };
       }
       if (_ArrayIsArray(raw)) {
         const rawLen = _Number(raw.length);
@@ -6156,7 +6181,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         }
         const len = rawLen >>> 0;
         for (let i = 0; i < len; i++) pushCount(raw[i]);
-        return { list, total };
+        return { list: sealSafeSequence(list, list.length), total };
       }
       if (isWebIdlObject(raw)) {
         const iterFn = (raw as Record<PropertyKey, unknown>)[_SymbolIterator];
@@ -6177,7 +6202,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             }
             pushCount(step.value);
           }
-          return { list, total };
+          return { list: sealSafeSequence(list, list.length), total };
         }
       }
       throw new _TypeError("AudioWorkletNode outputChannelCount must be an iterable of channel counts.");

@@ -669,7 +669,7 @@ function registerIpc(): void {
     const blockedPorts = [bridge.current?.port, qaPort ? Number(qaPort) : null];
     if (
       (opts.requireApi !== false && isBlockedLoopbackPortUrl(apiBase, blockedPorts)) ||
-      (opts.requireRouter && isBlockedLoopbackPortUrl(routerBase, blockedPorts))
+      (opts.requireRouter !== false && isBlockedLoopbackPortUrl(routerBase, blockedPorts))
     ) {
       throw new Error("Ditto service URL cannot target OmniSynth's own local bridge or QA debugging port.");
     }

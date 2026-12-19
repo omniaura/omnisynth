@@ -176,8 +176,8 @@ export const MIN_STRUDEL_CPS = 1 / 60;
 export const MAX_STRUDEL_RELEASE_SECONDS = 60;
 /** Maximum voice duration (seconds) allowed per hap (`duration`) and per rendered voice. */
 export const MAX_STRUDEL_VOICE_DURATION_SECONDS = 60;
-/** Maximum unison voices allowed per hap (`unison`, matching Superdough `supersaw`). */
-export const MAX_STRUDEL_UNISON = 100;
+/** Maximum unison voices allowed per hap (`unison`, bounded well below Superdough's 100-voice CPU cliff). */
+export const MAX_STRUDEL_UNISON = 16;
 /** Maximum `fft` exponent allowed per hap (`2 ** (fft + 5)`, max 4096). */
 export const MAX_STRUDEL_FFT = 7;
 /** Maximum inline keys allowed in a single `samples(map)` call. */
@@ -3025,6 +3025,11 @@ function sanitizeSoundMapEntry(
   const isZzfxEntry = Boolean(_ReflectApply(_SetHas, ZZFX_SOUNDS, [lower]));
   const isSoundfontEntry = entryType === "soundfont";
   const isOneEntry = lower === "one";
+  const isWorkletSynthEntry =
+    lower === "supersaw" ||
+    lower === "pulse" ||
+    entryType === "wavetable" ||
+    (_ReflectApply(_StringStartsWith, lower, ["wt_"]) as boolean);
   const needsTriggerWrap =
     entry &&
     typeof entry === "object" &&
@@ -3033,14 +3038,86 @@ function sanitizeSoundMapEntry(
       isZzfxEntry ||
       isSoundfontEntry ||
       isOneEntry ||
+      isWorkletSynthEntry ||
       lower === "bus" ||
-      _ReflectApply(_SetHas, SYNTH_PARTIAL_SOUNDS, [lower]) ||
-      entryType === "wavetable" ||
-      (_ReflectApply(_StringStartsWith, lower, ["wt_"]) as boolean));
+      _ReflectApply(_SetHas, SYNTH_PARTIAL_SOUNDS, [lower]));
   if (needsTriggerWrap) {
     const rec = entry as { onTrigger?: (...args: unknown[]) => unknown; data?: unknown };
     const orig = rec.onTrigger;
     if (typeof orig === "function" && !_ReflectApply(_WeakSetHas, wrappedSoundTriggers, [orig])) {
+      // Superdough's worklet-backed synths (`supersaw`, `pulse`, `wt_*`) return
+      // `stop: (time) => timeoutNode.stop(time)` without updating their AudioWorkletNodes' `end`
+      // AudioParam. Clamp `end` on every worklet node inside `handle.nodes` when `stop(endTime)`
+      // is invoked so stolen/stopped voices terminate promptly instead of running for up to 90.5 s.
+      const patchWorkletSourceStop = (h: unknown): void => {
+        if (!isWorkletSynthEntry || !h || typeof h !== "object") return;
+        const handleRec = h as {
+          stop?: (endTime: number) => void;
+          nodes?: Record<string, unknown>;
+        };
+        const nodesMap = handleRec.nodes;
+        if (!nodesMap || typeof nodesMap !== "object") return;
+        const workletNodes: Array<{
+          parameters?: {
+            get?: (k: string) =>
+              | {
+                  value?: number;
+                  cancelScheduledValues?: (t: number) => void;
+                  setValueAtTime?: (v: number, t: number) => void;
+                }
+              | undefined;
+          };
+        }> = [];
+        const collectNodes = (item: unknown, depth: number): void => {
+          if (!item || typeof item !== "object" || depth > 4) return;
+          if (_ArrayIsArray(item)) {
+            for (let i = 0; i < item.length; i++) collectNodes(item[i], depth + 1);
+            return;
+          }
+          const params = (item as { parameters?: { get?: unknown } }).parameters;
+          if (params && typeof params.get === "function") {
+            workletNodes[workletNodes.length] = item as (typeof workletNodes)[number];
+          }
+        };
+        const keys = _ObjectKeys(nodesMap);
+        for (let ki = 0; ki < keys.length; ki++) {
+          collectNodes(nodesMap[keys[ki]], 0);
+        }
+        if (workletNodes.length === 0) return;
+        const origStop = typeof handleRec.stop === "function" ? handleRec.stop : undefined;
+        handleRec.stop = (endTime: number) => {
+          const safeEnd = _Number(endTime);
+          if (_isFinite(safeEnd) && safeEnd >= 0) {
+            for (let wi = 0; wi < workletNodes.length; wi++) {
+              try {
+                const endParam = workletNodes[wi].parameters?.get?.("end");
+                if (endParam && typeof endParam === "object") {
+                  try {
+                    endParam.cancelScheduledValues?.(0);
+                  } catch {
+                    /* ignore */
+                  }
+                  try {
+                    endParam.setValueAtTime?.(safeEnd, 0);
+                  } catch {
+                    /* ignore */
+                  }
+                  try {
+                    endParam.value = safeEnd;
+                  } catch {
+                    /* ignore */
+                  }
+                }
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+          if (origStop) {
+            return _ReflectApply(origStop, handleRec, [endTime]);
+          }
+        };
+      };
       // Superdough's ZZFX (`zzfx.mjs:94`) and `@strudel/soundfonts` (`fontloader.mjs:174`)
       // return a no-op `stop: () => {}`, leaving stolen voices running until natural completion.
       // Attach a real source-stopping `stop(endTime)` wrapper so voice stealing stops them cleanly.
@@ -3210,6 +3287,7 @@ function sanitizeSoundMapEntry(
                 finishAdmission();
                 return h;
               }
+              patchWorkletSourceStop(h);
               patchNoopSourceStop(h);
               patchOneSourceEnded(h, wrappedOnEnded);
               capSampleHandleStop(h, t, safeVal);
@@ -3227,6 +3305,7 @@ function sanitizeSoundMapEntry(
           finishAdmission();
           return res;
         }
+        patchWorkletSourceStop(res);
         patchNoopSourceStop(res);
         patchOneSourceEnded(res, wrappedOnEnded);
         capSampleHandleStop(res, t, safeVal);
@@ -5807,6 +5886,9 @@ export function createGlobalBaselineScrubber(opts?: {
  */
 export function installSuperdoughAudioNodeLifecycleGuards(
   target: Record<string, unknown> = globalThis as Record<string, unknown>,
+  opts?: {
+    onWorkletDisconnected?: (node: AudioWorkletNode) => void;
+  },
 ): {
   trackBusController: (controller: unknown) => void;
   registerBusNode: (node: unknown) => void;
@@ -5825,6 +5907,197 @@ export function installSuperdoughAudioNodeLifecycleGuards(
   const audioNodeCtor = target.AudioNode;
   const audioNodeProto =
     typeof audioNodeCtor === "function" ? (audioNodeCtor as { prototype?: object }).prototype : undefined;
+  const audioNodeContextGet =
+    audioNodeProto && typeof audioNodeProto === "object"
+      ? _ObjectGetOwnPropertyDescriptor(audioNodeProto, "context")?.get
+      : undefined;
+  const baseAudioCtxProto =
+    typeof target.BaseAudioContext === "function"
+      ? (target.BaseAudioContext as { prototype?: object }).prototype
+      : undefined;
+  const ctxCurrentTimeGet =
+    baseAudioCtxProto && typeof baseAudioCtxProto === "object"
+      ? _ObjectGetOwnPropertyDescriptor(baseAudioCtxProto, "currentTime")?.get
+      : undefined;
+  const workletNodeCtor = target.AudioWorkletNode;
+  const workletNodeProto =
+    typeof workletNodeCtor === "function" ? (workletNodeCtor as { prototype?: object }).prototype : undefined;
+  const workletPortGet =
+    workletNodeProto && typeof workletNodeProto === "object"
+      ? _ObjectGetOwnPropertyDescriptor(workletNodeProto, "port")?.get
+      : undefined;
+  const workletParamsGet =
+    workletNodeProto && typeof workletNodeProto === "object"
+      ? _ObjectGetOwnPropertyDescriptor(workletNodeProto, "parameters")?.get
+      : undefined;
+  const messagePortProto =
+    typeof target.MessagePort === "function" ? (target.MessagePort as { prototype?: object }).prototype : undefined;
+  const messagePortPost =
+    messagePortProto && typeof messagePortProto === "object"
+      ? (_ObjectGetOwnPropertyDescriptor(messagePortProto, "postMessage")?.value as
+          | ((this: unknown, msg: unknown) => void)
+          | undefined)
+      : undefined;
+  const audioParamMapProto =
+    typeof target.AudioParamMap === "function"
+      ? (target.AudioParamMap as { prototype?: object }).prototype
+      : undefined;
+  const audioParamMapGet =
+    audioParamMapProto && typeof audioParamMapProto === "object"
+      ? (_ObjectGetOwnPropertyDescriptor(audioParamMapProto, "get")?.value as
+          | ((this: unknown, key: string) => unknown)
+          | undefined)
+      : undefined;
+  const audioParamProto =
+    typeof target.AudioParam === "function" ? (target.AudioParam as { prototype?: object }).prototype : undefined;
+  const audioParamCancel =
+    audioParamProto && typeof audioParamProto === "object"
+      ? (_ObjectGetOwnPropertyDescriptor(audioParamProto, "cancelScheduledValues")?.value as
+          | ((this: unknown, t: number) => unknown)
+          | undefined)
+      : undefined;
+  const audioParamSetAt =
+    audioParamProto && typeof audioParamProto === "object"
+      ? (_ObjectGetOwnPropertyDescriptor(audioParamProto, "setValueAtTime")?.value as
+          | ((this: unknown, v: number, t: number) => unknown)
+          | undefined)
+      : undefined;
+  const audioParamValueSet =
+    audioParamProto && typeof audioParamProto === "object"
+      ? _ObjectGetOwnPropertyDescriptor(audioParamProto, "value")?.set
+      : undefined;
+  const bufferSourceCtor = target.AudioBufferSourceNode;
+  const bufferSourceProto =
+    typeof bufferSourceCtor === "function" ? (bufferSourceCtor as { prototype?: object }).prototype : undefined;
+  const bufferSourceBufferDesc =
+    bufferSourceProto && typeof bufferSourceProto === "object"
+      ? _ObjectGetOwnPropertyDescriptor(bufferSourceProto, "buffer")
+      : undefined;
+  const bufferSourceBufferGet = bufferSourceBufferDesc?.get;
+  const bufferSourceBufferSet = bufferSourceBufferDesc?.set;
+
+  const stopDisconnectedWorklet = (node: object): void => {
+    let port: unknown = undefined;
+    let params: unknown = undefined;
+    let isWorklet = false;
+    if (workletPortGet) {
+      try {
+        port = _ReflectApply(workletPortGet, node, []);
+        isWorklet = true;
+      } catch {
+        isWorklet = false;
+      }
+      if (isWorklet && workletParamsGet) {
+        try {
+          params = _ReflectApply(workletParamsGet, node, []);
+        } catch {
+          params = undefined;
+        }
+      }
+    } else if (
+      typeof workletNodeCtor === "function" &&
+      node instanceof (workletNodeCtor as new (...a: unknown[]) => object)
+    ) {
+      isWorklet = true;
+      port = (node as { port?: unknown }).port;
+      params = (node as { parameters?: unknown }).parameters;
+    }
+    if (!isWorklet) return;
+    if (params && typeof params === "object") {
+      try {
+        let now = 0;
+        if (audioNodeContextGet) {
+          const ctx = _ReflectApply(audioNodeContextGet, node, []) as { currentTime?: number } | undefined;
+          if (ctx && typeof ctx === "object") {
+            const rawNow = ctxCurrentTimeGet
+              ? _Number(_ReflectApply(ctxCurrentTimeGet, ctx, []))
+              : _Number(ctx.currentTime);
+            if (_isFinite(rawNow) && rawNow >= 0) now = rawNow;
+          }
+        }
+        let endParam: unknown = undefined;
+        if (audioParamMapGet) {
+          try {
+            endParam = _ReflectApply(audioParamMapGet, params, ["end"]);
+          } catch {
+            endParam = undefined;
+          }
+        }
+        if (endParam === undefined && typeof (params as { get?: (k: string) => unknown }).get === "function") {
+          endParam = (params as { get: (k: string) => unknown }).get("end");
+        }
+        if (endParam && typeof endParam === "object") {
+          try {
+            if (audioParamCancel) _ReflectApply(audioParamCancel, endParam, [0]);
+            else if (
+              typeof (endParam as { cancelScheduledValues?: (t: number) => void }).cancelScheduledValues === "function"
+            ) {
+              (endParam as { cancelScheduledValues: (t: number) => void }).cancelScheduledValues(0);
+            }
+          } catch {
+            /* ignore */
+          }
+          try {
+            if (audioParamSetAt) _ReflectApply(audioParamSetAt, endParam, [now, 0]);
+            else if (
+              typeof (endParam as { setValueAtTime?: (v: number, t: number) => void }).setValueAtTime === "function"
+            ) {
+              (endParam as { setValueAtTime: (v: number, t: number) => void }).setValueAtTime(now, 0);
+            }
+          } catch {
+            /* ignore */
+          }
+          try {
+            if (audioParamValueSet) _ReflectApply(audioParamValueSet, endParam, [now]);
+            else (endParam as { value: number }).value = now;
+          } catch {
+            /* ignore */
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    if (port && typeof port === "object") {
+      try {
+        if (messagePortPost) _ReflectApply(messagePortPost, port, ["__omnisynth_stop__"]);
+        else if (typeof (port as { postMessage?: (m: unknown) => void }).postMessage === "function") {
+          (port as { postMessage: (m: unknown) => void }).postMessage("__omnisynth_stop__");
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    if (opts?.onWorkletDisconnected) {
+      try {
+        opts.onWorkletDisconnected(node as AudioWorkletNode);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  const detachDisconnectedBufferSource = (node: object): void => {
+    if (bufferSourceBufferGet && bufferSourceBufferSet) {
+      try {
+        const current = _ReflectApply(bufferSourceBufferGet, node, []);
+        if (current !== null && current !== undefined) {
+          _ReflectApply(bufferSourceBufferSet, node, [null]);
+        }
+      } catch {
+        /* not an AudioBufferSourceNode or runtime rejected null reset */
+      }
+    } else if (
+      typeof bufferSourceCtor === "function" &&
+      node instanceof (bufferSourceCtor as new (...a: unknown[]) => object)
+    ) {
+      try {
+        (node as { buffer: unknown }).buffer = null;
+      } catch {
+        /* ignore */
+      }
+    }
+  };
 
   if (audioNodeProto && typeof audioNodeProto === "object") {
     const connectDesc = _ObjectGetOwnPropertyDescriptor(audioNodeProto, "connect");
@@ -5897,6 +6170,8 @@ export function installSuperdoughAudioNodeLifecycleGuards(
             } catch {
               /* ignore non-extensible or exotic node */
             }
+            stopDisconnectedWorklet(this);
+            detachDisconnectedBufferSource(this);
           } else if (_ReflectApply(_WeakSetHas, busNodes, [this]) as boolean) {
             const dest = args[0];
             if (dest && typeof dest === "object") {

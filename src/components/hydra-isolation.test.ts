@@ -2027,11 +2027,15 @@ test("Pass 45: Hydra blocks setFunction redefinition shader explosion, prices bu
     assert.throws(() => { synth.s0.src = new Uint8Array(65 * 1024 * 1024); }, /maximum texture byte limit/i);
     assert.equal(subimageCalls.length, 0);
 
-    // 4. s0.tick() clamps oversized source dimensions to MAX_HYDRA_SOURCE_DIM (4096).
-    synth.s0.src = { width: 99999, height: 88888 };
+    // 4. s0.tick() clamps oversized source dimensions to MAX_HYDRA_SOURCE_DIM (4096) while
+    //    rejecting dynamic sources whose pixel footprint exceeds MAX_HYDRA_DYNAMIC_SOURCE_BYTES (4 MiB).
+    assert.throws(() => {
+      synth.s0.src = { width: 99999, height: 88888 };
+    }, /dynamic source exceeds maximum per-frame upload limit/i);
+    synth.s0.src = { width: 99999, height: 1 };
     synth.s0.dynamic = true;
     synth.s0.tick();
-    assert.deepEqual(resizeCalls[resizeCalls.length - 1], [4096, 4096]);
+    assert.deepEqual(resizeCalls[resizeCalls.length - 1], [4096, 1]);
 
     resetSketch();
     console.log("HYDRA_PASS45_OK");
@@ -2998,4 +3002,121 @@ test("Pass 72: Hydra bounds dynamic TypedArray/ImageData 60 Hz source.tick() upl
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
   assert.equal(run.status, 0, `Hydra Pass 72 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /HYDRA_PASS72_OK/);
+});
+
+test("Pass 73: Hydra bounds dynamic canvas/media sources across init/initCanvas/src/dynamic/tick and blocks mipmaps on dynamic textures", () => {
+  const hydraHardeningUrl = pathToFileURL(resolve(ROOT, "hydra/hardening.ts")).href;
+  const hydraSourceUrl = pathToFileURL(resolve(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href;
+  const outputUrl = pathToFileURL(resolve(ROOT, "node_modules/hydra-synth/src/output.js")).href;
+  const genFactoryUrl = pathToFileURL(resolve(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import { hardenHydraRuntime } from ${JSON.stringify(hydraHardeningUrl)};
+    import HydraSource from ${JSON.stringify(hydraSourceUrl)};
+    import Output from ${JSON.stringify(outputUrl)};
+    import GeneratorFactory from ${JSON.stringify(genFactoryUrl)};
+
+    const resizeCalls = [];
+    let subimageCalls = 0;
+    const fakeRegl = Object.assign(() => () => {}, {
+      buffer: () => Object.assign(() => {}, { destroy() {}, subdata() {} }),
+      texture: () => Object.assign(() => {}, {
+        destroy() {},
+        subimage() { subimageCalls++; },
+        resize(w, h) { resizeCalls.push([w, h]); },
+        width: 64,
+        height: 64,
+      }),
+      framebuffer: (opts) => Object.assign(() => {}, { color: [opts.color], destroy() {}, use() {}, resize() {} }),
+      prop: (k) => ({ __prop: k }),
+      clear() {},
+      frame() { return { cancel() {} }; },
+      destroy() {},
+      on() {},
+    });
+    const fakeCanvas = { width: 64, height: 64 };
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const synth = {
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      render() {}, hush() {}, update: () => {}, afterUpdate: () => {},
+    };
+    const gen = new GeneratorFactory({
+      defaultOutput: outputs[0],
+      defaultUniforms: outputs[0].uniforms,
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    hydraObj.generator = gen;
+    hydraObj.synth = synth;
+    synth.setFunction = gen.setFunction.bind(gen);
+    const { resetSketch } = hardenHydraRuntime(hydraObj, synth);
+
+    // 1. Oversized dynamic canvas (>4 MiB, e.g. 2048x2048 = 16 MiB) rejected on init(), initCanvas(), and dynamic=true,
+    //    while static dynamic:false canvas of 2048x2048 remains allowed.
+    const bigCanvas = { width: 2048, height: 2048 };
+    assert.throws(
+      () => synth.s0.init({ src: bigCanvas, dynamic: true }),
+      /dynamic source exceeds maximum per-frame upload limit/i,
+    );
+    assert.throws(
+      () => synth.s0.init({ src: bigCanvas }),
+      /dynamic source exceeds maximum per-frame upload limit/i,
+      "canvas defaults to dynamic:true so 2048x2048 must be rejected unless dynamic:false",
+    );
+    assert.throws(
+      () => synth.s0.initCanvas(4096, 4096),
+      /dynamic source exceeds maximum per-frame upload limit/i,
+      "initCanvas(4096, 4096) must be rejected before creating backing canvas",
+    );
+    synth.s0.init({ src: bigCanvas, dynamic: false });
+    assert.equal(synth.s0.dynamic, false);
+    assert.throws(() => { synth.s0.dynamic = true; }, /dynamic source exceeds maximum per-frame upload limit/i);
+
+    // 2. Aggregate dynamic canvas bytes across s0..s3 must stay <= 8 MiB (2 x 1024x1024 = 8 MiB ok, 3rd rejected).
+    resetSketch();
+    const medCanvas1 = { width: 1024, height: 1024 };
+    const medCanvas2 = { width: 1024, height: 1024 };
+    const medCanvas3 = { width: 512, height: 512 };
+    synth.s0.init({ src: medCanvas1, dynamic: true });
+    synth.s1.init({ src: medCanvas2, dynamic: true });
+    assert.throws(
+      () => synth.s2.init({ src: medCanvas3, dynamic: true }),
+      /aggregate dynamic sources exceed per-frame upload limit/i,
+    );
+
+    // 3. Resizing a dynamic canvas past 4 MiB before tick() must throw BEFORE tex.resize() runs.
+    resetSketch();
+    const growCanvas = { width: 64, height: 64 };
+    synth.s0.init({ src: growCanvas, dynamic: true });
+    growCanvas.width = 4096;
+    growCanvas.height = 4096;
+    resizeCalls.length = 0;
+    subimageCalls = 0;
+    assert.throws(() => synth.s0.tick(), /dynamic source exceeds maximum per-frame upload limit/i);
+    assert.equal(resizeCalls.length, 0, "tick() must reject oversized resized canvas BEFORE tex.resize()");
+    assert.equal(subimageCalls, 0, "tick() must not call tex.subimage() for oversized resized canvas");
+
+    // 4. Mipmap minification is rejected on dynamic sources both in init() and when toggling dynamic = true.
+    resetSketch();
+    const smallCanvas = { width: 256, height: 256 };
+    assert.throws(
+      () => synth.s0.init({ src: smallCanvas, dynamic: true }, { min: "mipmap" }),
+      /mipmap/i,
+      "dynamic mipmap texture in init() must be rejected",
+    );
+    synth.s0.init({ src: smallCanvas, dynamic: false }, { min: "linear mipmap linear" });
+    assert.throws(
+      () => { synth.s0.dynamic = true; },
+      /mipmap/i,
+      "toggling dynamic = true on mipmap texture must be rejected",
+    );
+
+    console.log("HYDRA_PASS73_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 73 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS73_OK/);
 });

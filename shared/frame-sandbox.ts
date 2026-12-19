@@ -382,6 +382,23 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "AbsoluteOrientationSensor",
   "RelativeOrientationSensor",
   "AmbientLightSensor",
+  // Shape detection, image capture, digital goods, WebNN, and Chromium Built-in AI surfaces
+  "FaceDetector",
+  "TextDetector",
+  "ImageCapture",
+  "getDigitalGoodsService",
+  "ML",
+  "MLContext",
+  "MLGraphBuilder",
+  "MLTensor",
+  "ai",
+  "LanguageModel",
+  "Translator",
+  "Summarizer",
+  "Writer",
+  "Rewriter",
+  "LanguageDetector",
+  "Proofreader",
 ];
 
 /**
@@ -469,6 +486,10 @@ export const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
   "updateAdInterestGroups",
   "registerProtocolHandler",
   "unregisterProtocolHandler",
+  // WebNN, Built-in AI, and Sub-Apps browser-IPC surfaces
+  "ml",
+  "ai",
+  "subApps",
 ];
 
 export function isBlockedSandboxTag(name: string): boolean {
@@ -959,6 +980,19 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         enumerable: midiDesc.enumerable ?? true,
         value() {
           throw new _Error(`Web MIDI is disabled in ${label}.`);
+        },
+      });
+    }
+  }
+  if (typeof Performance !== "undefined") {
+    const memDesc = _ObjectGetOwnPropertyDescriptor(Performance.prototype, "measureUserAgentSpecificMemory");
+    if (memDesc && memDesc.configurable !== false) {
+      _ObjectDefineProperty(Performance.prototype, "measureUserAgentSpecificMemory", {
+        configurable: false,
+        writable: false,
+        enumerable: memDesc.enumerable ?? true,
+        value() {
+          throw new _Error(`Performance.measureUserAgentSpecificMemory is disabled in ${label}.`);
         },
       });
     }
@@ -2927,6 +2961,13 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           typeof _ObjectGetOwnPropertyDescriptor(capturedPerformance, "clearResourceTimings")?.value === "function"
         ? (_ObjectGetOwnPropertyDescriptor(capturedPerformance, "clearResourceTimings")!.value as (this: unknown) => void)
         : undefined);
+  const origPerfSetResourceTimingBufferSize =
+    (perfProto && typeof _ObjectGetOwnPropertyDescriptor(perfProto, "setResourceTimingBufferSize")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(perfProto, "setResourceTimingBufferSize")!.value as (this: unknown, maxSize: number) => void)
+      : capturedPerformance &&
+          typeof _ObjectGetOwnPropertyDescriptor(capturedPerformance, "setResourceTimingBufferSize")?.value === "function"
+        ? (_ObjectGetOwnPropertyDescriptor(capturedPerformance, "setResourceTimingBufferSize")!.value as (this: unknown, maxSize: number) => void)
+        : undefined);
   const winProtoForName =
     typeof target.Window === "function"
       ? ((target.Window as { prototype?: Record<string, unknown> }).prototype ?? null)
@@ -4502,6 +4543,9 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       }
       if (origPerfClearResourceTimings) {
         try { _ReflectApply(origPerfClearResourceTimings, capturedPerformance, []); } catch { /* ignore */ }
+      }
+      if (origPerfSetResourceTimingBufferSize) {
+        try { _ReflectApply(origPerfSetResourceTimingBufferSize, capturedPerformance, [250]); } catch { /* ignore */ }
       }
     }
     if (capturedCssHighlights && origCssHighlightsClear) {

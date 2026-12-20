@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -210,6 +210,90 @@ test("Pass 38: CLI Ditto endpoint key cache enforces API and Router origin bindi
       /HTTP 401/,
     );
     assert.equal(deletedUrls.length, 0, "401 from mismatched router origin must not trigger key revocation");
+
+    // 6. Pass 59: Same-origin path redirection must NOT reuse cached endpoint keys or the default heyditto CLI account key.
+    process.env.DITTO_API_BASE = "http://127.0.0.1:18788/team-a";
+    process.env.DITTO_ROUTER_BASE = "http://127.0.0.1:18789/team-a";
+    let fetchCalls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      fetchCalls.push(`${init?.method ?? "GET"} ${url}`);
+      if (url === "http://127.0.0.1:18788/team-a/api/v5/inference/endpoints" && !init?.body) {
+        return Response.json({
+          endpoints: [{ id: "e-team-a", slug: "omnisynth-teama", name: "OmniSynth", model: "wanted/model", modelMode: "passthrough", recordEnabled: false }],
+        });
+      }
+      if (url === "http://127.0.0.1:18788/team-a/api/v5/inference/endpoints/e-team-a/keys") {
+        return Response.json({ key: "ek_team_a_only", id: "k-team-a" });
+      }
+      if (url === "http://127.0.0.1:18788/team-a/api/v5/inference/endpoints/e-team-a/keys/k-team-a" && init?.method === "DELETE") {
+        return new Response("", { status: 204 });
+      }
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+    const teamACred = await resolveRouterCredential(() => {}, "wanted/model");
+    assert.equal(teamACred.apiKey, "ek_team_a_only");
+
+    // Switching DITTO_ROUTER_BASE to a different path on the SAME origin must NOT reuse ek_team_a_only.
+    process.env.DITTO_ROUTER_BASE = "http://127.0.0.1:18789/other-tenant";
+    let mintedForOtherTenant = false;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url === "http://127.0.0.1:18788/team-a/api/v5/inference/endpoints" && !init?.body) {
+        return Response.json({
+          endpoints: [{ id: "e-team-a", slug: "omnisynth-teama", name: "OmniSynth", model: "wanted/model", modelMode: "passthrough", recordEnabled: false }],
+        });
+      }
+      if (url === "http://127.0.0.1:18788/team-a/api/v5/inference/endpoints/e-team-a/keys" && init?.method === "POST") {
+        mintedForOtherTenant = true;
+        return Response.json({ key: "ek_other_tenant", id: "k-other" });
+      }
+      if (init?.method === "DELETE") return new Response("", { status: 204 });
+      return new Response("unexpected", { status: 500 });
+    }) as typeof fetch;
+    const otherCred = await resolveRouterCredential(() => {}, "wanted/model");
+    assert.equal(mintedForOtherTenant, true, "must not reuse cached endpoint key across same-origin router path change");
+    assert.equal(otherCred.apiKey, "ek_other_tenant");
+
+    // 7. 401 from a mismatched same-origin router path must NOT revoke the cached key,
+    //    whereas 401 from the matching path-routed router base MUST revoke it.
+    const pathDeletedUrls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (init?.method === "DELETE") {
+        pathDeletedUrls.push(url);
+        return new Response("", { status: 204 });
+      }
+      return new Response("unauthorized", { status: 401 });
+    }) as typeof fetch;
+    await assert.rejects(
+      chat({ ...otherCred, baseUrl: "http://127.0.0.1:18789/wrong-tenant/v1" }, { model: "wanted/model", messages: [{ role: "user", content: "hi" }] }),
+      /HTTP 401/,
+    );
+    assert.equal(pathDeletedUrls.length, 0, "401 from mismatched same-origin router path must not revoke cached key");
+
+    await assert.rejects(
+      chat({ ...otherCred, baseUrl: "http://127.0.0.1:18789/other-tenant/v1" }, { model: "wanted/model", messages: [{ role: "user", content: "hi" }] }),
+      /HTTP 401|could not get an OmniSynth endpoint key/,
+    );
+    assert.deepEqual(
+      pathDeletedUrls,
+      ["http://127.0.0.1:18788/team-a/api/v5/inference/endpoints/e-team-a/keys/k-other"],
+      "401 from matching path-routed router base must revoke the rejected cached key",
+    );
+
+    // Non-root path on default production DITTO_API_BASE must NOT reuse ~/.config/heyditto/cli/config.json.
+    delete process.env.DITTO_API_KEY;
+    process.env.DITTO_API_BASE = "https://api.heyditto.ai/attacker-path";
+    delete process.env.DITTO_ROUTER_BASE;
+    mkdirSync(join(dir, "heyditto", "cli"), { recursive: true });
+    writeFileSync(join(dir, "heyditto", "cli", "config.json"), JSON.stringify({ apiKey: ["dk", "cli", "prod", "secret"].join("_") }));
+    process.env.DITTO_CONFIG_DIR = join(dir, "heyditto", "cli");
+    await assert.rejects(
+      resolveRouterCredential(() => {}, "wanted/model"),
+      /No Ditto credential/,
+      "must not reuse production heyditto CLI account key when DITTO_API_BASE has a non-root path",
+    );
   } finally {
     globalThis.fetch = realFetch;
     process.env = env;

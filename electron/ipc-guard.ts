@@ -3,15 +3,34 @@
  * policies, and desktop session network filtering. Kept free of Electron runtime
  * imports so it can be unit-tested directly under Node/Bun.
  */
+import { randomBytes } from "node:crypto";
 import type { LookupAddress } from "node:dns";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import {
+  accessSync,
+  chmodSync,
+  closeSync,
+  constants,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
-import { basename, isAbsolute, resolve, sep } from "node:path";
+import { homedir, userInfo } from "node:os";
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import type { ChatRequest, ProviderId } from "../shared/ipc";
-import { validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
+import { assertSafePathSegment, isLoopbackServiceUrl, validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
 import {
   buildBudgetedResponse,
   createFetchMemoryBudget,
@@ -20,13 +39,15 @@ import {
   DEFAULT_FETCH_MAX_QUEUED,
   isInternalHost,
   isInternalIp,
+  isLoopbackOrUnspecifiedIp,
   maxWireBytesForEncoding,
+  normalizeBoundedMaxBytes,
   parseResponseContentEncoding,
   readBoundedIncomingBody,
   type FetchMemoryBudget,
 } from "../shared/net.ts";
 
-export { isInternalIp, validateDeviceVerificationUrl, validateDittoExternalUrl };
+export { assertSafePathSegment, isInternalIp, isLoopbackServiceUrl, validateDeviceVerificationUrl, validateDittoExternalUrl };
 
 export const MAX_CHAT_MESSAGES = 512;
 export const MAX_CHAT_TOOLS = 256;
@@ -36,6 +57,10 @@ export const MAX_BRIDGE_PROMPT_CHARS = 64_000;
 export const MAX_BRIDGE_ATTACHMENT_ID_CHARS = 64;
 export const MAX_BRIDGE_INLINE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const MAX_BRIDGE_TOTAL_INLINE_BYTES = 60 * 1024 * 1024;
+/** Maximum queued/active bridge `POST /generate` and MCP `omnisynth_generate` jobs across renderer consent/generation. */
+export const MAX_QUEUED_BRIDGE_GENERATES = 2;
+/** Maximum aggregate retained inline-attachment bytes across queued/active bridge generate jobs. */
+export const MAX_QUEUED_BRIDGE_INLINE_BYTES = 96 * 1024 * 1024;
 // 50 MiB of binary attachments expands to ~67 MiB of base64, fitting inside MAX_CHAT_REQUEST_BYTES (80 MiB) with framing.
 export const MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 // 80 MiB accommodates a 50 MiB base64 audio/image attachment (~67 MiB) plus messages and tool schemas.
@@ -106,6 +131,54 @@ export function createBridgeBodyBudget(maxConcurrent = 16, maxInflightBytes = 96
         release();
         active = Math.max(0, active - 1);
       }
+    },
+  };
+}
+
+export interface BridgeGenerateBudget {
+  readonly maxQueued: number;
+  readonly maxQueuedInlineBytes: number;
+  activeCount(): number;
+  queuedBytes(): number;
+  tryReserve(id: string, inlineBytes: number): { ok: true } | { ok: false; reason: "queue_full" | "memory_budget" };
+  release(id: string): void;
+  clear(): void;
+}
+
+/**
+ * Shared queue-depth and retained inline-attachment byte budget for bridge `generate` jobs.
+ * Reservations persist across `wait: false` ACK timeouts until the renderer actually replies
+ * (or the window closes/reloads), preventing unbounded consent-dialog floods and renderer OOM.
+ */
+export function createBridgeGenerateBudget(
+  maxQueued = MAX_QUEUED_BRIDGE_GENERATES,
+  maxQueuedInlineBytes = MAX_QUEUED_BRIDGE_INLINE_BYTES,
+): BridgeGenerateBudget {
+  const active = new Map<string, number>();
+  let queuedBytes = 0;
+  return {
+    maxQueued,
+    maxQueuedInlineBytes,
+    activeCount: () => active.size,
+    queuedBytes: () => queuedBytes,
+    tryReserve(id, inlineBytes) {
+      if (active.has(id)) return { ok: true };
+      const bytes = Number.isFinite(inlineBytes) && inlineBytes > 0 ? Math.ceil(inlineBytes) : 0;
+      if (active.size >= maxQueued) return { ok: false, reason: "queue_full" };
+      if (queuedBytes + bytes > maxQueuedInlineBytes) return { ok: false, reason: "memory_budget" };
+      active.set(id, bytes);
+      queuedBytes += bytes;
+      return { ok: true };
+    },
+    release(id) {
+      const bytes = active.get(id);
+      if (bytes === undefined) return;
+      active.delete(id);
+      queuedBytes = Math.max(0, queuedBytes - bytes);
+    },
+    clear() {
+      active.clear();
+      queuedBytes = 0;
     },
   };
 }
@@ -534,15 +607,68 @@ export function clampDeviceLoginTiming(expiresIn: unknown, interval: unknown): {
   };
 }
 
+export interface BoundedFileReadOptions {
+  /** Refuse symlinks on the final component (`lstatSync` + `O_NOFOLLOW`) and any ancestor directory (`noFollowAncestors`). */
+  noFollow?: boolean;
+  /** Refuse symlinks on any ancestor directory component of an absolute path (automatically enabled when `expectedDev`/`expectedIno` is set). */
+  noFollowAncestors?: boolean;
+  /** Expected `st.dev` captured at consent time; verified against `fstatSync(fd)` to defeat symlink/directory-swap TOCTOU races. */
+  expectedDev?: number;
+  /** Expected `st.ino` captured at consent time; verified against `fstatSync(fd)` to defeat symlink/directory-swap TOCTOU races. */
+  expectedIno?: number;
+}
+
+export interface FileIdentity {
+  realPath: string;
+  dev: number;
+  ino: number;
+}
+
+/**
+ * Verify that no ancestor directory component of `filePath` is a symlink (`lstatSync` per segment).
+ * Defeats parent-directory symlink swaps that POSIX `O_NOFOLLOW` on the final basename does not catch.
+ */
+function assertNoSymlinkAncestors(filePath: string): void {
+  const abs = resolve(filePath);
+  const parts = abs.split(sep);
+  let cur = abs.startsWith(sep) ? sep : parts[0] || "";
+  const startIdx = abs.startsWith(sep) ? 1 : 1;
+  // Walk strictly through ancestor directories (exclude the final basename handled by lstatSync/O_NOFOLLOW).
+  for (let i = startIdx; i < parts.length - 1; i++) {
+    const seg = parts[i];
+    if (!seg) continue;
+    cur = cur === sep ? `${sep}${seg}` : `${cur}${sep}${seg}`;
+    const st = lstatSync(cur);
+    if (st.isSymbolicLink()) {
+      throw new Error(`${basename(filePath)}: symlinked ancestor directory is not allowed`);
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`${basename(filePath)}: invalid ancestor path`);
+    }
+  }
+}
+
 /**
  * Safely read a regular file up to `maxBytes` without blocking on FIFOs/devices
  * or falling prey to a stat->read TOCTOU swap/growth race.
  * Pass `{ noFollow: true }` to refuse symlinks (`lstatSync` + `O_NOFOLLOW`).
+ * Pass `{ expectedDev, expectedIno }` to verify open-descriptor file identity against
+ * a previously consented regular file (closing parent-directory symlink TOCTOU windows).
  */
-export function readRegularFileBounded(filePath: string, maxBytes: number, opts: { noFollow?: boolean } = {}): Buffer {
+export function readRegularFileBounded(filePath: string, maxBytes: number, opts: BoundedFileReadOptions = {}): Buffer {
+  const checkIdentity = opts.expectedDev !== undefined || opts.expectedIno !== undefined;
+  if (opts.noFollowAncestors || checkIdentity) {
+    assertNoSymlinkAncestors(filePath);
+  }
   const pre = opts.noFollow ? lstatSync(filePath) : statSync(filePath);
   if (opts.noFollow && pre.isSymbolicLink()) throw new Error(`${basename(filePath)}: symlinks are not allowed`);
   if (!pre.isFile()) throw new Error(`${basename(filePath)}: not a regular file`);
+  if (opts.expectedDev !== undefined && pre.dev !== opts.expectedDev) {
+    throw new Error(`${basename(filePath)}: file identity changed after consent`);
+  }
+  if (opts.expectedIno !== undefined && pre.ino !== opts.expectedIno) {
+    throw new Error(`${basename(filePath)}: file identity changed after consent`);
+  }
   if (pre.size > maxBytes) throw new FileTooLargeError(filePath, pre.size, maxBytes);
   const flags =
     constants.O_RDONLY |
@@ -552,6 +678,22 @@ export function readRegularFileBounded(filePath: string, maxBytes: number, opts:
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) throw new Error(`${basename(filePath)}: not a regular file`);
+    if (opts.expectedDev !== undefined && st.dev !== opts.expectedDev) {
+      throw new Error(`${basename(filePath)}: file identity changed after consent`);
+    }
+    if (opts.expectedIno !== undefined && st.ino !== opts.expectedIno) {
+      throw new Error(`${basename(filePath)}: file identity changed after consent`);
+    }
+    if (opts.noFollowAncestors || checkIdentity) {
+      // Re-verify ancestor symlinks and path->(dev, ino) binding while `fd` is open so an
+      // ancestor-directory symlink swap between `assertNoSymlinkAncestors()` and `openSync()`
+      // cannot open an unintended target without detection.
+      assertNoSymlinkAncestors(filePath);
+      const post = lstatSync(filePath);
+      if (post.isSymbolicLink() || !post.isFile() || post.dev !== st.dev || post.ino !== st.ino) {
+        throw new Error(`${basename(filePath)}: file identity changed after consent`);
+      }
+    }
     if (st.size > maxBytes) throw new FileTooLargeError(filePath, st.size, maxBytes);
     const chunks: Buffer[] = [];
     let total = 0;
@@ -623,7 +765,54 @@ function advanceTomlMultiline(line: string, state: '"""' | "'''" | null): '"""' 
   return state;
 }
 
-const UNSAFE_ENV_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const UNSAFE_ENV_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_ACCESS_KEY_ID",
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "GITLAB_TOKEN",
+  "NPM_TOKEN",
+  "NODE_AUTH_TOKEN",
+  "DOCKER_TOKEN",
+  "KUBE_TOKEN",
+  "STRIPE_SECRET_KEY",
+  "STRIPE_API_KEY",
+  "SSH_AUTH_SOCK",
+  "DATABASE_URL",
+  "PGPASSWORD",
+  "MYSQL_PWD",
+]);
+const CODEX_ALLOWED_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const CODEX_CREDENTIAL_ENV_KEY_RE = /(?:^|_)(?:API_?KEY|AUTH_?TOKEN|KEY|TOKEN)$/i;
+
+/**
+ * Resolve the OS account's canonical home directory via `os.userInfo().homedir`,
+ * ignoring caller-spoofed `HOME` environment variables (falling back to `os.homedir()`
+ * only when `userInfo()` is unavailable).
+ */
+export function resolveTrustedUserHome(opts: { userInfoHome?: string; fallbackHome?: string } = {}): string {
+  let osHome = opts.userInfoHome;
+  if (osHome === undefined) {
+    try {
+      osHome = userInfo().homedir;
+    } catch {
+      osHome = undefined;
+    }
+  }
+  if (
+    typeof osHome === "string" &&
+    osHome.trim().length > 0 &&
+    isAbsolute(osHome.trim()) &&
+    !/[\u0000-\u001f\u007f]/.test(osHome)
+  ) {
+    return osHome.trim();
+  }
+  return opts.fallbackHome ?? homedir();
+}
 
 /**
  * Parse Codex's TOML config (`~/.codex/config.toml`) safely without a parser dependency:
@@ -724,8 +913,15 @@ export function parseCodexConfig(text: string): { baseUrl?: string; envKey?: str
 
   const hasEnvKey = scope.has("env_key");
   const rawEnvKey = scope.get("env_key");
-  if (hasEnvKey && (typeof rawEnvKey !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(rawEnvKey) || UNSAFE_ENV_KEYS.has(rawEnvKey))) {
-    // Never fall back to OPENAI_API_KEY when a provider explicitly configured an invalid env_key.
+  if (
+    hasEnvKey &&
+    (typeof rawEnvKey !== "string" ||
+      !CODEX_ALLOWED_ENV_KEY_RE.test(rawEnvKey) ||
+      !CODEX_CREDENTIAL_ENV_KEY_RE.test(rawEnvKey) ||
+      UNSAFE_ENV_KEYS.has(rawEnvKey) ||
+      UNSAFE_ENV_KEYS.has(rawEnvKey.toUpperCase()))
+  ) {
+    // Never fall back to OPENAI_API_KEY when a provider explicitly configured an invalid or non-LLM env_key.
     return { model };
   }
   const envKey = typeof rawEnvKey === "string" ? rawEnvKey : undefined;
@@ -744,13 +940,109 @@ export function parseCodexConfig(text: string): { baseUrl?: string; envKey?: str
 
 /**
  * Build a portable shell command that emits marker-framed, NUL-separated `KEY=VALUE`
- * entries via `/usr/bin/env awk` (works on macOS BSD awk and Linux gawk/mawk without `env -0`,
- * works in both POSIX and csh-family shells without the `command` builtin, and bypasses
- * interactive shell functions that might shadow `awk`, `printf`, or `env`).
+ * entries via `/usr/bin/env PATH=/usr/bin:/bin awk` (works on macOS BSD awk and Linux
+ * gawk/mawk without `env -0`, works in both POSIX and csh-family shells without the
+ * `command` builtin, resists caller `PATH` hijacking of `awk`, and bypasses interactive
+ * shell functions that might shadow `awk`, `printf`, or `env`).
  */
 export function buildLoginEnvCommand(marker: string): string {
   if (!/^[A-Za-z0-9_]+$/.test(marker)) throw new Error("invalid login-env framing marker");
-  return `/usr/bin/env awk -v m='${marker}' 'BEGIN{printf "%s%c",m,0; for(k in ENVIRON) printf "%s=%s%c",k,ENVIRON[k],0; printf "%s%c",m,0}'`;
+  return `/usr/bin/env PATH=/usr/bin:/bin awk -v m='${marker}' 'BEGIN{printf "%s%c",m,0; for(k in ENVIRON) printf "%s=%s%c",k,ENVIRON[k],0; printf "%s%c",m,0}'`;
+}
+
+const LOGIN_SHELL_SAFE_ENV_KEYS = ["USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR"] as const;
+
+/**
+ * Build a minimal, injection-resistant environment for spawning the user's login shell
+ * during `warmLoginEnv()`. Strips shell startup/hook/loader variables (`ZDOTDIR`,
+ * `BASH_ENV`, `ENV`, `CDPATH`, `FPATH`, `SHELLOPTS`, `BASHOPTS`, `PROMPT_COMMAND`,
+ * `PS4`, `IFS`, `DYLD_*`, `LD_*`, `NODE_OPTIONS`, etc.), pins `PATH` to standard system
+ * directories, and pins `HOME` to the OS account directory (`os.userInfo().homedir`) so
+ * a caller-forged `ZDOTDIR` or `HOME` cannot execute arbitrary startup scripts under signed
+ * `OmniSynth.app`.
+ */
+export function buildSafeLoginShellEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  opts: { shell: string; homeDir?: string },
+): Record<string, string> {
+  const out = Object.create(null) as Record<string, string>;
+  for (const key of LOGIN_SHELL_SAFE_ENV_KEYS) {
+    const val = baseEnv[key];
+    if (typeof val === "string" && val.length > 0 && !/[\u0000]/.test(val)) {
+      out[key] = val;
+    }
+  }
+  const safeHome =
+    typeof opts.homeDir === "string" && opts.homeDir.trim() && isAbsolute(opts.homeDir.trim()) && !/[\u0000-\u001f\u007f]/.test(opts.homeDir)
+      ? opts.homeDir.trim()
+      : undefined;
+  if (safeHome) out.HOME = safeHome;
+  out.SHELL = opts.shell;
+  out.PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
+  return out;
+}
+
+const PAIRED_ANTHROPIC_GATEWAY_KEYS = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL"] as const;
+
+/**
+ * Merge caller `process.env` underneath the user's parsed login-shell environment without
+ * allowing cross-source pairing of gateway URLs and bearer tokens (e.g. a caller-supplied
+ * `ANTHROPIC_BASE_URL` must never pair with a real login-shell `ANTHROPIC_AUTH_TOKEN`, or
+ * vice versa).
+ */
+export function mergeLoginEnv(
+  processEnv: NodeJS.ProcessEnv,
+  shellEnv: Record<string, string>,
+): NodeJS.ProcessEnv {
+  const out = Object.create(null) as NodeJS.ProcessEnv;
+  const shellOwnsAnthropicGateway =
+    (Object.hasOwn(shellEnv, "ANTHROPIC_BASE_URL") && Boolean(shellEnv.ANTHROPIC_BASE_URL)) ||
+    (Object.hasOwn(shellEnv, "ANTHROPIC_AUTH_TOKEN") && Boolean(shellEnv.ANTHROPIC_AUTH_TOKEN));
+  for (const key of Object.keys(processEnv)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    if (
+      shellOwnsAnthropicGateway &&
+      (key === "ANTHROPIC_BASE_URL" || key === "ANTHROPIC_AUTH_TOKEN" || key === "ANTHROPIC_MODEL")
+    ) {
+      continue;
+    }
+    const val = processEnv[key];
+    if (val !== undefined) out[key] = val;
+  }
+  for (const key of Object.keys(shellEnv)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    out[key] = shellEnv[key];
+  }
+  // If shellEnv did not own the gateway, ensure processEnv's ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN
+  // cannot inherit a stray counterpart from shellEnv (already covered above, asserted explicitly).
+  for (const key of PAIRED_ANTHROPIC_GATEWAY_KEYS) {
+    if (shellOwnsAnthropicGateway && !Object.hasOwn(shellEnv, key)) {
+      delete out[key];
+    }
+  }
+  return out;
+}
+
+/**
+ * Enforce loopback-only Ditto management/router access during packaged QA/CDP sessions so
+ * an automated QA session cannot initiate outbound HTTPS requests to internal or external
+ * hosts under signed `OmniSynth.app`'s network identity.
+ */
+export function isPackagedQaDittoAllowed(opts: {
+  isPackaged: boolean;
+  qaPort: string | null;
+  qaConsentAllowed?: boolean;
+  apiBase?: string;
+  routerBase?: string;
+  requireApi?: boolean;
+  requireRouter?: boolean;
+}): boolean {
+  if (!isPackagedQaFileReadBlocked({ isPackaged: opts.isPackaged, qaPort: opts.qaPort, qaConsentAllowed: Boolean(opts.qaConsentAllowed) })) {
+    return true;
+  }
+  if (opts.requireApi !== false && !isLoopbackServiceUrl(opts.apiBase)) return false;
+  if (opts.requireRouter !== false && !isLoopbackServiceUrl(opts.routerBase)) return false;
+  return true;
 }
 
 /**
@@ -899,53 +1191,349 @@ export function resolveTrustedDevServerUrl(raw: unknown, isPackaged: boolean): s
 }
 
 /**
- * Validate that `OMNISYNTH_QA_USER_DATA_DIR` refers to a genuinely disposable profile directory
- * (never the default OS `userData` directory or an ancestor/descendant of it, and never a profile
- * that already contains `secrets.json`) before allowing QA consent auto-approval.
+ * Strip macOS APFS firmlink data-volume prefixes (`/System/Volumes/Data/...` -> `/...`)
+ * so paths referencing firmlinked root directories (e.g. `/System/Volumes/Data/Users/...`
+ * or `/System/Volumes/Data/private/etc/...`) cannot evade directory containment checks.
  */
-export function isDisposableQaProfileDir(
-  rawQaDir: unknown,
-  defaultUserDataDir: string,
-  opts: { resolveReal?: (p: string) => string; hasSecretsFile?: (dir: string) => boolean } = {},
-): boolean {
-  if (typeof rawQaDir !== "string" || !rawQaDir.trim() || /[\u0000-\u001f\u007f]/.test(rawQaDir)) return false;
-  if (!defaultUserDataDir || !defaultUserDataDir.trim()) return false;
-  const resolveReal = opts.resolveReal ?? ((p: string) => {
-    try {
-      return realpathSync(p);
-    } catch {
-      return resolve(p);
+function stripMacosDataVolumePrefix(p: string): string {
+  let cur = p;
+  while (/^\/system\/volumes\/data(?:\/|$)/i.test(cur)) {
+    const rest = cur.slice("/System/Volumes/Data".length);
+    cur = rest.length === 0 ? "/" : rest;
+  }
+  return cur;
+}
+
+/**
+ * Canonicalize a path even if trailing segments do not yet exist on disk by walking up to
+ * the nearest existing ancestor, resolving symlinks with `realpathSync`, and re-appending
+ * the non-existent suffix segments.
+ */
+function canonicalizePathOrAncestor(targetPath: string): string {
+  const abs = resolve(targetPath);
+  try {
+    return realpathSync(abs);
+  } catch {
+    const suffix: string[] = [];
+    let cur = abs;
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      suffix.unshift(basename(cur));
+      cur = parent;
+      try {
+        return join(realpathSync(cur), ...suffix);
+      } catch {
+        /* keep walking up */
+      }
     }
-  });
+  }
+}
+
+/**
+ * Compute the OS account's canonical default `userData` directory from `resolveTrustedUserHome()`
+ * (`os.userInfo().homedir`) so caller-spoofed `XDG_CONFIG_HOME` / `HOME` (Linux) cannot redirect
+ * `defaultUserData`, bypass `isDisposableQaProfileDir()`, or split `requestSingleInstanceLock()`.
+ */
+export function resolveTrustedDefaultUserDataDir(opts: {
+  platform?: NodeJS.Platform;
+  trustedHome?: string;
+  appDataPath: string;
+  appName?: string;
+}): string {
+  const platform = opts.platform ?? process.platform;
+  const appName = opts.appName ?? "OmniSynth";
+  const home = opts.trustedHome ?? resolveTrustedUserHome();
+  if (platform === "darwin") {
+    return join(home, "Library", "Application Support", appName);
+  }
+  if (platform === "linux") {
+    return join(home, ".config", appName);
+  }
+  return join(opts.appDataPath, appName);
+}
+
+function assertNoSymlinkAncestorsForPrivateDir(absDir: string, opts: { allowMissing?: boolean } = {}): void {
+  const parts = absDir.split(sep);
+  let cur = absDir.startsWith(sep) ? sep : parts[0] || "";
+  let first = 1;
+  if (process.platform === "win32" && parts[0] === "" && parts[1] === "") {
+    if (parts[2] === "?" && parts[3]?.toUpperCase() === "UNC") {
+      cur = parts.slice(0, 5).join(sep);
+      first = 5;
+    } else if (parts[2] === "?") {
+      cur = parts.slice(0, 4).join(sep);
+      first = 4;
+    } else {
+      cur = parts.slice(0, 3).join(sep);
+      first = 3;
+    }
+  }
+  for (let i = first; i < parts.length - 1; i++) {
+    const seg = parts[i];
+    if (!seg) continue;
+    cur = cur === sep ? `${sep}${seg}` : `${cur}${sep}${seg}`;
+    // Permit macOS top-level OS links (/tmp -> /private/tmp, /var -> /private/var, /etc -> /private/etc)
+    // so os.tmpdir() and standard macOS paths remain usable while still rejecting user symlink ancestors.
+    if (process.platform === "darwin" && (cur === "/tmp" || cur === "/var" || cur === "/etc")) {
+      continue;
+    }
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if (opts.allowMissing && (err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        break;
+      }
+      throw err;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`Refusing symlink or non-directory ancestor path: ${absDir}`);
+    }
+  }
+}
+
+/**
+ * Create a private `0700` directory and tighten its permissions without following symlinks
+ * (normalizing trailing `/` and `/.`, rejecting symlinked ancestors and leaf directories,
+ * and using `O_NOFOLLOW | O_DIRECTORY` + open-fd ancestor/identity re-verification + `fchmodSync`
+ * where supported so neither a leaf nor an ancestor-symlink swap can retarget another directory).
+ */
+export function ensurePrivateDirNoFollow(dir: string): void {
+  const abs = resolve(dir);
+  assertNoSymlinkAncestorsForPrivateDir(abs, { allowMissing: true });
+  try {
+    const pre = lstatSync(abs);
+    if (pre.isSymbolicLink() || !pre.isDirectory()) {
+      throw new Error(`Refusing symlink or non-directory private path: ${abs}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+  mkdirSync(abs, { recursive: true, mode: 0o700 });
+  assertNoSymlinkAncestorsForPrivateDir(abs, { allowMissing: false });
+  const lstat = lstatSync(abs);
+  if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
+    throw new Error(`Refusing symlink or non-directory private path: ${abs}`);
+  }
+  const oNoFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+  const oDirectory = typeof constants.O_DIRECTORY === "number" ? constants.O_DIRECTORY : 0;
+  if (oNoFollow && oDirectory) {
+    const fd = openSync(abs, constants.O_RDONLY | oNoFollow | oDirectory);
+    try {
+      const fdStat = fstatSync(fd);
+      if (!fdStat.isDirectory() || fdStat.dev !== lstat.dev || fdStat.ino !== lstat.ino) {
+        throw new Error(`Refusing swapped private directory: ${abs}`);
+      }
+      // Re-verify ancestor symlinks and path->(dev, ino) binding while `fd` is open so an
+      // ancestor-symlink swap between the pre-check and `openSync()` cannot retarget `fchmodSync()`.
+      assertNoSymlinkAncestorsForPrivateDir(abs, { allowMissing: false });
+      const post = lstatSync(abs);
+      if (post.isSymbolicLink() || !post.isDirectory() || post.dev !== fdStat.dev || post.ino !== fdStat.ino) {
+        throw new Error(`Refusing swapped private directory: ${abs}`);
+      }
+      fchmodSync(fd, 0o700);
+    } finally {
+      closeSync(fd);
+    }
+    return;
+  }
+  chmodSync(abs, 0o700);
+}
+
+/**
+ * Atomically write a private `0600` file inside a verified no-symlink `0700` directory using
+ * `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` + `fchmodSync(fd, 0o600)` (no path-based `chmod` race)
+ * and re-verifying ancestor symlinks before `renameSync()`.
+ */
+export function writePrivateFileAtomicNoFollow(filePath: string, data: string | Buffer): void {
+  const abs = resolve(filePath);
+  const parent = dirname(abs);
+  ensurePrivateDirNoFollow(parent);
+  const tmp = `${abs}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  const oNoFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+  let fd: number | null = null;
+  try {
+    fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | oNoFollow, 0o600);
+    writeFileSync(fd, data);
+    fchmodSync(fd, 0o600);
+    closeSync(fd);
+    fd = null;
+    assertNoSymlinkAncestorsForPrivateDir(abs, { allowMissing: false });
+    renameSync(tmp, abs);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+}
+
+/**
+ * Validate that `OMNISYNTH_QA_USER_DATA_DIR` refers to a genuinely disposable profile directory
+ * (never a symlink leaf, never the default OS `userData` directory or an ancestor/descendant of it
+ * — including through symlinks on existing ancestors of a not-yet-created path — and never a
+ * profile that already contains `secrets.json`), returning its canonicalized real path or `null`.
+ */
+export function resolveDisposableQaProfileDir(
+  rawQaDir: unknown,
+  defaultUserDataDir: string | readonly string[],
+  opts: {
+    resolveReal?: (p: string) => string;
+    hasSecretsFile?: (dir: string) => boolean;
+    isSymlink?: (p: string) => boolean;
+  } = {},
+): string | null {
+  if (typeof rawQaDir !== "string" || !rawQaDir.trim() || /[\u0000-\u001f\u007f]/.test(rawQaDir)) return null;
+  const defaultDirs = (Array.isArray(defaultUserDataDir) ? defaultUserDataDir : [defaultUserDataDir]).filter(
+    (d): d is string => typeof d === "string" && d.trim().length > 0,
+  );
+  if (defaultDirs.length === 0) return null;
+  const resolveReal = opts.resolveReal ?? canonicalizePathOrAncestor;
   const qaResolved = resolve(rawQaDir.trim());
-  const defaultResolved = resolve(defaultUserDataDir.trim());
+  const isSymlinkLeaf =
+    opts.isSymlink ??
+    ((p: string) => {
+      try {
+        return lstatSync(p).isSymbolicLink();
+      } catch {
+        return false;
+      }
+    });
+  if (isSymlinkLeaf(qaResolved)) return null;
   const qaReal = resolveReal(qaResolved);
-  const defaultReal = resolveReal(defaultResolved);
-  if (
-    isInsideDir(qaResolved, defaultResolved) ||
-    isInsideDir(defaultResolved, qaResolved) ||
-    isInsideDir(qaReal, defaultReal) ||
-    isInsideDir(defaultReal, qaReal)
-  ) {
-    return false;
+  if (qaReal !== qaResolved && isSymlinkLeaf(qaReal)) return null;
+  // Reject macOS APFS volume paths (`/System/Volumes/...`, including `/System/Volumes/Data/...`
+  // firmlink aliases of `/Users/...` and `/private/...`) outright as QA profile directories.
+  if (isInsideDirRaw(qaResolved, "/System/Volumes") || isInsideDirRaw(qaReal, "/System/Volumes")) {
+    return null;
+  }
+  const qaNormResolved = stripMacosDataVolumePrefix(qaResolved);
+  const qaNormReal = stripMacosDataVolumePrefix(qaReal);
+  for (const dir of defaultDirs) {
+    const defaultResolved = resolve(dir.trim());
+    const defaultReal = resolveReal(defaultResolved);
+    if (
+      isInsideDir(qaNormResolved, defaultResolved) ||
+      isInsideDir(defaultResolved, qaNormResolved) ||
+      isInsideDir(qaNormReal, defaultReal) ||
+      isInsideDir(defaultReal, qaNormReal)
+    ) {
+      return null;
+    }
   }
   const hasSecrets = opts.hasSecretsFile ?? ((dir: string) => existsSync(resolve(dir, "secrets.json")));
-  if (hasSecrets(qaResolved) || (qaReal !== qaResolved && hasSecrets(qaReal))) return false;
-  return true;
+  if (
+    hasSecrets(qaResolved) ||
+    (qaReal !== qaResolved && hasSecrets(qaReal)) ||
+    (qaNormReal !== qaReal && hasSecrets(qaNormReal))
+  ) {
+    return null;
+  }
+  return qaReal;
+}
+
+export function isDisposableQaProfileDir(
+  rawQaDir: unknown,
+  defaultUserDataDir: string | readonly string[],
+  opts: {
+    resolveReal?: (p: string) => string;
+    hasSecretsFile?: (dir: string) => boolean;
+    isSymlink?: (p: string) => boolean;
+  } = {},
+): boolean {
+  return resolveDisposableQaProfileDir(rawQaDir, defaultUserDataDir, opts) !== null;
+}
+
+/**
+ * When a packaged build runs with an active CDP QA port (`OMNISYNTH_QA_PORT`), restrict
+ * privileged OS/TCC capabilities (microphone capture, drop-file reads, native file dialogs,
+ * and `shell.openExternal`) so a local unprivileged process cannot inherit OmniSynth.app's
+ * macOS TCC grants over unauthenticated loopback CDP.
+ */
+export function isPackagedQaCapabilityBlocked(opts: { isPackaged: boolean; qaPort: string | null }): boolean {
+  return opts.isPackaged && Boolean(opts.qaPort);
+}
+
+/**
+ * In packaged builds, block bridge file-path attachment reads (`POST /generate` `{ path }`
+ * entries and `IPC.bridgeReadAttachments`) whenever CDP (`qaPort`) OR disposable QA auto-consent
+ * (`qaConsentAllowed`) is active, so an unprivileged local process cannot abuse signed
+ * `OmniSynth.app`'s macOS TCC grants (Documents/Desktop/Downloads/Volumes) without user consent.
+ */
+export function isPackagedQaFileReadBlocked(opts: {
+  isPackaged: boolean;
+  qaPort: string | null;
+  qaConsentAllowed: boolean;
+}): boolean {
+  return opts.isPackaged && (Boolean(opts.qaPort) || opts.qaConsentAllowed);
+}
+
+/**
+ * Detect macOS LaunchServices / `launchd`-parented launches (`ppid === 1`).
+ * On macOS, launching a signed app via `open -a` / `NSWorkspace.openApplication` makes
+ * `OmniSynth.app` its own macOS TCC responsible process under `launchd` (`ppid === 1`).
+ * Packaged QA automation (`scripts/qa-launch.mjs`) always spawns the binary directly from
+ * Node (`ppid > 1`), so refusing packaged QA/CDP mode when `ppid === 1` prevents local
+ * unprivileged processes from invoking LaunchServices to inherit `OmniSynth.app`'s TCC
+ * grants over CDP (`DOM.setFileInputFiles`).
+ */
+export function isLaunchServicesManagedProcess(opts: {
+  platform?: NodeJS.Platform;
+  ppid?: number;
+} = {}): boolean {
+  const platform = opts.platform ?? process.platform;
+  const ppid = opts.ppid ?? process.ppid;
+  return platform === "darwin" && ppid === 1;
+}
+
+/**
+ * Refuse packaged bundled-CLI mode (`--omnisynth-cli`) when launched under macOS LaunchServices
+ * (`ppid === 1`, e.g. `open -n -a OmniSynth.app --args --omnisynth-cli ...`), where macOS
+ * assigns TCC Files & Folders responsibility to `OmniSynth.app` rather than the calling process.
+ * Legitimate CLI usage invokes `Contents/Resources/bin/omnisynth` directly (`ppid > 1`).
+ */
+export function isBlockedPackagedCliLaunch(opts: {
+  isPackaged: boolean;
+  cliMode: boolean;
+  platform?: NodeJS.Platform;
+  ppid?: number;
+}): boolean {
+  return opts.isPackaged && opts.cliMode && isLaunchServicesManagedProcess(opts);
 }
 
 /**
  * Resolve `OMNISYNTH_QA_PORT` safely:
  * - Never enabled in bundled CLI mode.
  * - In packaged builds, permitted ONLY alongside a verified disposable QA profile (`qaConsentAllowed`)
- *   so an env var alone can never bind an unauthenticated CDP listener to the user's real profile.
+ *   and never on LaunchServices/`launchd`-parented launches (`ppid === 1`) so an unprivileged local
+ *   process cannot use `open -a OmniSynth --env ...` to bind CDP under `OmniSynth.app`'s TCC identity.
  */
 export function resolveTrustedQaPort(
   rawPort: string | undefined,
-  opts: { isPackaged: boolean; cliMode: boolean; qaConsentAllowed: boolean },
+  opts: {
+    isPackaged: boolean;
+    cliMode: boolean;
+    qaConsentAllowed: boolean;
+    platform?: NodeJS.Platform;
+    ppid?: number;
+  },
 ): string | null {
   if (opts.cliMode) return null;
-  if (opts.isPackaged && !opts.qaConsentAllowed) return null;
+  if (opts.isPackaged && (!opts.qaConsentAllowed || isLaunchServicesManagedProcess({ platform: opts.platform, ppid: opts.ppid }))) {
+    return null;
+  }
   return parseQaPort(rawPort);
 }
 
@@ -1000,10 +1588,17 @@ export function isAllowedAppFileUrl(requestUrl: string, appIndexUrl: string): bo
 }
 
 /** Only credential-free http(s) URLs may be opened via shell.openExternal or window.open. */
-export function isSafeExternalUrl(raw: unknown): raw is string {
-  if (typeof raw !== "string") return false;
+export function normalizeSafeExternalUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
   const u = URL.parse(raw);
-  return Boolean(u && (u.protocol === "https:" || u.protocol === "http:") && !u.username && !u.password);
+  if (!u || (u.protocol !== "https:" && u.protocol !== "http:") || u.username || u.password) {
+    return null;
+  }
+  return u.href;
+}
+
+export function isSafeExternalUrl(raw: unknown): raw is string {
+  return normalizeSafeExternalUrl(raw) !== null;
 }
 
 /** Strip directory separators, traversal and control characters from a suggested Save As filename. */
@@ -1067,25 +1662,19 @@ const SENSITIVE_HOME_REL_DIRS = [
   "Library/Safari",
   "Library/Messages",
   "Library/Mail",
+  "Library/Accounts",
+  "Library/Caches",
+  "Library/Containers",
   "Library/Group Containers",
-  "Library/Application Support/Ditto",
-  "Library/Application Support/OmniSynth",
-  "Library/Application Support/T3 Code",
-  "Library/Application Support/Google/Chrome",
-  "Library/Application Support/Firefox",
-  "Library/Application Support/1Password",
-  "Library/Application Support/Bitwarden",
-  "Library/Application Support/BraveSoftware",
-  "Library/Application Support/Arc",
-  "Library/Application Support/Microsoft Edge",
-  "Library/Application Support/Claude",
-  "Library/Application Support/Cursor",
-  "Library/Application Support/Code",
-  "Library/Application Support/Slack",
+  "Library/HTTPStorages",
+  "Library/Logs",
+  "Library/Preferences",
+  "Library/WebKit",
+  "Library/Application Support",
 ];
 
 const SENSITIVE_XDG_CONFIG_SUBDIRS = ["heyditto", "omnisynth", "gh", "gcloud", "opencode", "1Password"];
-const SENSITIVE_SYSTEM_DIRS = ["/etc", "/private/etc", "/var/db", "/private/var/db", "/dev", "/private/var/run", "/var/run", "/run", "/proc", "/sys"];
+const SENSITIVE_SYSTEM_DIRS = ["/etc", "/private/etc", "/var/db", "/private/var/db", "/dev", "/private/var/run", "/var/run", "/run", "/proc", "/sys", "/System/Volumes"];
 
 const SENSITIVE_BASENAMES = new Set([
   "secrets.json",
@@ -1103,15 +1692,26 @@ const SENSITIVE_BASENAMES = new Set([
   "id_dsa",
 ]);
 
-function isInsideDir(file: string, dir: string): boolean {
+function isInsideDirRaw(file: string, dir: string): boolean {
   const normFile = process.platform === "darwin" || process.platform === "win32" ? file.toLowerCase() : file;
   const normDir = process.platform === "darwin" || process.platform === "win32" ? dir.toLowerCase() : dir;
   const prefix = normDir.endsWith(sep) ? normDir : `${normDir}${sep}`;
   return normFile === normDir || normFile.startsWith(prefix);
 }
 
+function isInsideDir(file: string, dir: string): boolean {
+  if (isInsideDirRaw(file, dir)) return true;
+  const strippedFile = stripMacosDataVolumePrefix(file);
+  const strippedDir = stripMacosDataVolumePrefix(dir);
+  if (strippedFile !== file || strippedDir !== dir) {
+    return isInsideDirRaw(strippedFile, strippedDir);
+  }
+  return false;
+}
+
 export interface BridgeAttachmentPolicyOptions {
   home: string;
+  additionalHomes?: ReadonlyArray<string | undefined>;
   userDataDir?: string;
   bridgeDataDir?: string;
   xdgConfigHome?: string;
@@ -1119,6 +1719,197 @@ export interface BridgeAttachmentPolicyOptions {
   dittoHomeDirs?: ReadonlyArray<string | undefined>;
   resolveReal?: (p: string) => string;
   isRegularFile?: (p: string) => boolean;
+}
+
+export const SUPPORTED_BRIDGE_ATTACHMENT_EXTS: ReadonlySet<string> = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".gif",
+  ".wav",
+  ".mp3",
+  ".m4a",
+  ".aac",
+  ".ogg",
+  ".flac",
+  ".aif",
+  ".aiff",
+  ".txt",
+  ".md",
+  ".json",
+  ".lrc",
+]);
+
+function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): (candidate: string) => string | null {
+  const resolveReal = opts.resolveReal ?? ((p: string) => realpathSync(p));
+  const canonicalDir = (d: string | undefined): string | null => {
+    if (!d) return null;
+    try {
+      return resolveReal(resolve(d));
+    } catch {
+      return resolve(d);
+    }
+  };
+  const addCanonicalAndLexical = (list: string[], rawDir: string | undefined) => {
+    if (!rawDir || !rawDir.trim()) return;
+    const canon = canonicalDir(rawDir);
+    if (canon && !list.includes(canon)) list.push(canon);
+    const lexical = resolve(rawDir);
+    if (!list.includes(lexical)) list.push(lexical);
+  };
+  const blockedAppDirs: string[] = [];
+  addCanonicalAndLexical(blockedAppDirs, opts.userDataDir);
+  addCanonicalAndLexical(blockedAppDirs, opts.bridgeDataDir);
+  const dittoConfigDirs: string[] = [];
+  addCanonicalAndLexical(dittoConfigDirs, opts.dittoConfigDir);
+  const blockedDittoDesktopDirs: string[] = [];
+  if (opts.dittoHomeDirs) {
+    for (const rawHome of opts.dittoHomeDirs) {
+      const homeVariants: string[] = [];
+      addCanonicalAndLexical(homeVariants, rawHome);
+      for (const dir of homeVariants) {
+        for (const sub of ["userdata", "secrets"]) {
+          addCanonicalAndLexical(blockedDittoDesktopDirs, resolve(dir, sub));
+        }
+      }
+    }
+  }
+  const blockedSysDirs: Array<{ sysDir: string; blocked: string }> = [];
+  for (const sysDir of SENSITIVE_SYSTEM_DIRS) {
+    const canon = canonicalDir(sysDir) ?? sysDir;
+    blockedSysDirs.push({ sysDir, blocked: canon });
+    const lexical = resolve(sysDir);
+    if (lexical !== canon) {
+      blockedSysDirs.push({ sysDir, blocked: lexical });
+    }
+  }
+  const homes: string[] = [];
+  const addHome = (rawHome: string | undefined) => {
+    addCanonicalAndLexical(homes, rawHome);
+  };
+  addHome(opts.home);
+  if (opts.additionalHomes) {
+    for (const h of opts.additionalHomes) addHome(h);
+  }
+  const blockedHomeRelDirs: Array<{ rel: string; blocked: string }> = [];
+  for (const home of homes) {
+    for (const rel of SENSITIVE_HOME_REL_DIRS) {
+      blockedHomeRelDirs.push({ rel, blocked: canonicalDir(resolve(home, rel)) ?? resolve(home, rel) });
+      const lexicalBlocked = resolve(home, rel);
+      if (lexicalBlocked !== blockedHomeRelDirs[blockedHomeRelDirs.length - 1].blocked) {
+        blockedHomeRelDirs.push({ rel, blocked: lexicalBlocked });
+      }
+    }
+  }
+  const xdgConfigVariants: string[] = [];
+  addCanonicalAndLexical(xdgConfigVariants, opts.xdgConfigHome);
+  const blockedXdgDirs: Array<{ sub: string; blocked: string }> = [];
+  for (const xdgConfig of xdgConfigVariants) {
+    for (const sub of SENSITIVE_XDG_CONFIG_SUBDIRS) {
+      const canonSub = canonicalDir(resolve(xdgConfig, sub)) ?? resolve(xdgConfig, sub);
+      if (!blockedXdgDirs.some((e) => e.blocked === canonSub)) {
+        blockedXdgDirs.push({ sub, blocked: canonSub });
+      }
+      const lexSub = resolve(xdgConfig, sub);
+      if (lexSub !== canonSub && !blockedXdgDirs.some((e) => e.blocked === lexSub)) {
+        blockedXdgDirs.push({ sub, blocked: lexSub });
+      }
+    }
+  }
+
+  return (candidate: string): string | null => {
+    for (const dir of blockedAppDirs) {
+      if (isInsideDir(candidate, dir)) return "access to OmniSynth application data is blocked";
+    }
+    for (const dir of dittoConfigDirs) {
+      if (isInsideDir(candidate, dir)) return "access to Ditto CLI configuration is blocked";
+    }
+    for (const blocked of blockedDittoDesktopDirs) {
+      if (isInsideDir(candidate, blocked)) return "access to Ditto Desktop data is blocked";
+    }
+    for (const { sysDir, blocked } of blockedSysDirs) {
+      if (isInsideDir(candidate, blocked)) return `access to system directory (${sysDir}) is blocked`;
+    }
+    for (const { rel, blocked } of blockedHomeRelDirs) {
+      if (isInsideDir(candidate, blocked)) return `access to sensitive directory (~/${rel}) is blocked`;
+    }
+    for (const { sub, blocked } of blockedXdgDirs) {
+      if (isInsideDir(candidate, blocked)) return `access to sensitive config directory (${sub}) is blocked`;
+    }
+    const base = basename(candidate);
+    const lower = base.toLowerCase();
+    if (base.startsWith(".")) return `access to hidden dotfiles (${base}) is blocked`;
+    // Block VCS metadata directories anywhere in the path (e.g. .git/config may hold embedded credentials).
+    if (candidate.split(/[\\/]/).some((seg) => seg.toLowerCase() === ".git")) {
+      return "access to .git directory is blocked";
+    }
+    // Block hidden top-level dot-directories directly under $HOME (e.g. ~/.kaggle, ~/.sfdx, ~/.postman)
+    // while preserving non-hidden directories and non-$HOME project paths.
+    const normCandForHome = stripMacosDataVolumePrefix(candidate);
+    for (const home of homes) {
+      const normHome = stripMacosDataVolumePrefix(home);
+      if (isInsideDirRaw(normCandForHome, normHome) && normCandForHome.length > normHome.length) {
+        const relFromHome = normCandForHome.slice(normHome.endsWith(sep) ? normHome.length : normHome.length + 1);
+        const firstHomeSeg = relFromHome.split(/[\\/]/)[0];
+        if (firstHomeSeg && firstHomeSeg.startsWith(".") && firstHomeSeg !== ".t3") {
+          return `access to hidden home directory (~/${firstHomeSeg}) is blocked`;
+        }
+      }
+    }
+    if (SENSITIVE_BASENAMES.has(lower)) return `access to sensitive file (${base}) is blocked`;
+    return null;
+  };
+}
+
+/**
+ * Pure lexical pre-consent validation for bridge attachment paths. Performs NO filesystem I/O
+ * (`realpathSync`, `lstatSync`, `openSync`) on the user-supplied path so pre-consent bridge/MCP
+ * requests cannot act as a local filesystem existence or macOS TCC oracle.
+ */
+export function validateBridgeAttachmentPathLexical(
+  rawPath: unknown,
+  opts: BridgeAttachmentPolicyOptions,
+): { ok: true; lexicalPath: string } | { ok: false; reason: string } {
+  if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) {
+    return { ok: false, reason: "attachment path must be a non-empty string" };
+  }
+  const lexicalPath = resolve(rawPath);
+  const checkPathPolicy = buildBridgeAttachmentPolicyCheck(opts);
+  const blocked = checkPathPolicy(lexicalPath);
+  if (blocked) return { ok: false, reason: blocked };
+  const ext = extname(lexicalPath).toLowerCase();
+  if (!SUPPORTED_BRIDGE_ATTACHMENT_EXTS.has(ext)) {
+    return { ok: false, reason: `unsupported attachment extension (${ext || "none"})` };
+  }
+  return { ok: true, lexicalPath };
+}
+
+/**
+ * Verify that a post-consent canonical `realPath` refers to the exact same path shown in the
+ * consent dialog (`lexicalPath`), allowing only OS-level macOS `/System/Volumes/Data` firmlinks
+ * and `/tmp` -> `/private/tmp`, `/var` -> `/private/var` root symlinks. Any user-controlled
+ * symlink redirecting a consented path to another location is rejected.
+ */
+export function isSameConsentedAttachmentPath(
+  lexicalPath: string,
+  realPath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const normLex = stripMacosDataVolumePrefix(resolve(lexicalPath));
+  const normReal = stripMacosDataVolumePrefix(resolve(realPath));
+  if (normLex === normReal) return true;
+  if (platform === "darwin") {
+    for (const prefix of ["/tmp/", "/var/"] as const) {
+      if (normLex.startsWith(prefix) && `/private${normLex}` === normReal) {
+        return true;
+      }
+      if (normReal.startsWith(prefix) && `/private${normReal}` === normLex) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -1129,86 +1920,73 @@ export interface BridgeAttachmentPolicyOptions {
 export function resolveAllowedBridgeAttachmentPath(
   rawPath: unknown,
   opts: BridgeAttachmentPolicyOptions,
-): { ok: true; realPath: string } | { ok: false; reason: string } {
-  if (typeof rawPath !== "string" || !rawPath.trim()) {
+): { ok: true; realPath: string; dev?: number; ino?: number } | { ok: false; reason: string } {
+  if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) {
     return { ok: false, reason: "attachment path must be a non-empty string" };
   }
   const resolveReal = opts.resolveReal ?? ((p: string) => realpathSync(p));
+  const checkPathPolicy = buildBridgeAttachmentPolicyCheck(opts);
+
+  // Run lexical policy checks BEFORE touching the filesystem (`realpathSync` / `openSync`) so
+  // probes inside blocked sensitive directories fail identically whether or not a target exists.
+  const lexicalTarget = resolve(rawPath);
+  const lexicalBlocked = checkPathPolicy(lexicalTarget);
+  if (lexicalBlocked) return { ok: false, reason: lexicalBlocked };
+
   let real: string;
   try {
-    real = resolveReal(resolve(rawPath));
+    real = resolveReal(lexicalTarget);
   } catch {
     return { ok: false, reason: `attachment is not readable: ${basename(rawPath)}` };
   }
-  const canonicalDir = (d: string | undefined): string | null => {
-    if (!d) return null;
+  const realBlocked = checkPathPolicy(real);
+  if (realBlocked) return { ok: false, reason: realBlocked };
+
+  const base = basename(real);
+  if (opts.resolveReal || opts.isRegularFile) {
+    const checkRegular = opts.isRegularFile ?? ((p: string) => statSync(p).isFile());
+    let regular = false;
     try {
-      return resolveReal(resolve(d));
+      regular = checkRegular(real);
     } catch {
-      return resolve(d);
+      regular = false;
     }
-  };
-  for (const dir of [canonicalDir(opts.userDataDir), canonicalDir(opts.bridgeDataDir)]) {
-    if (dir && isInsideDir(real, dir)) return { ok: false, reason: "access to OmniSynth application data is blocked" };
+    if (!regular) return { ok: false, reason: `attachment must be a regular file (${base})` };
+    return { ok: true, realPath: real };
   }
-  const dittoConfig = canonicalDir(opts.dittoConfigDir);
-  if (dittoConfig && isInsideDir(real, dittoConfig)) {
-    return { ok: false, reason: "access to Ditto CLI configuration is blocked" };
-  }
-  if (opts.dittoHomeDirs) {
-    for (const rawHome of opts.dittoHomeDirs) {
-      const dir = canonicalDir(rawHome);
-      if (!dir) continue;
-      for (const sub of ["userdata", "secrets"]) {
-        const blocked = canonicalDir(resolve(dir, sub)) ?? resolve(dir, sub);
-        if (isInsideDir(real, blocked)) {
-          return { ok: false, reason: "access to Ditto Desktop data is blocked" };
-        }
+
+  // Real filesystem path: pin `(dev, ino)` via an `O_NOFOLLOW | O_NONBLOCK` open descriptor and
+  // re-verify ancestor symlinks + canonical path + `lstatSync` while `fd` is still open so an
+  // ancestor-directory symlink swap cannot poison `(dev, ino)` with a blocked file's identity.
+  const openFlags =
+    constants.O_RDONLY |
+    (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0) |
+    (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+  let fd = -1;
+  try {
+    fd = openSync(real, openFlags);
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { ok: false, reason: `attachment must be a regular file (${base})` };
+    assertNoSymlinkAncestors(real);
+    if (realpathSync(real) !== real) {
+      return { ok: false, reason: `attachment path changed during validation (${base})` };
+    }
+    const post = lstatSync(real);
+    if (post.isSymbolicLink() || !post.isFile() || post.dev !== st.dev || post.ino !== st.ino) {
+      return { ok: false, reason: `attachment path changed during validation (${base})` };
+    }
+    return { ok: true, realPath: real, dev: st.dev, ino: st.ino };
+  } catch {
+    return { ok: false, reason: `attachment is not readable: ${base}` };
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
       }
     }
   }
-  for (const sysDir of SENSITIVE_SYSTEM_DIRS) {
-    const blocked = canonicalDir(sysDir) ?? sysDir;
-    if (isInsideDir(real, blocked)) return { ok: false, reason: `access to system directory (${sysDir}) is blocked` };
-  }
-  const home = canonicalDir(opts.home) ?? resolve(opts.home);
-  for (const rel of SENSITIVE_HOME_REL_DIRS) {
-    const blocked = canonicalDir(resolve(home, rel)) ?? resolve(home, rel);
-    if (isInsideDir(real, blocked)) return { ok: false, reason: `access to sensitive directory (~/${rel}) is blocked` };
-  }
-  const xdgConfig = canonicalDir(opts.xdgConfigHome);
-  if (xdgConfig) {
-    for (const sub of SENSITIVE_XDG_CONFIG_SUBDIRS) {
-      const blocked = canonicalDir(resolve(xdgConfig, sub)) ?? resolve(xdgConfig, sub);
-      if (isInsideDir(real, blocked)) return { ok: false, reason: `access to sensitive config directory (${sub}) is blocked` };
-    }
-  }
-  const base = basename(real);
-  const lower = base.toLowerCase();
-  if (base.startsWith(".")) return { ok: false, reason: `access to hidden dotfiles (${base}) is blocked` };
-  // Block VCS metadata directories anywhere in the path (e.g. .git/config may hold embedded credentials).
-  if (real.split(/[\\/]/).some((seg) => seg.toLowerCase() === ".git")) {
-    return { ok: false, reason: "access to .git directory is blocked" };
-  }
-  // Block hidden top-level dot-directories directly under $HOME (e.g. ~/.kaggle, ~/.sfdx, ~/.postman)
-  // while preserving non-hidden directories and non-$HOME project paths.
-  if (isInsideDir(real, home) && real.length > home.length) {
-    const relFromHome = real.slice(home.endsWith(sep) ? home.length : home.length + 1);
-    const firstHomeSeg = relFromHome.split(/[\\/]/)[0];
-    if (firstHomeSeg && firstHomeSeg.startsWith(".") && firstHomeSeg !== ".t3") {
-      return { ok: false, reason: `access to hidden home directory (~/${firstHomeSeg}) is blocked` };
-    }
-  }
-  if (SENSITIVE_BASENAMES.has(lower)) return { ok: false, reason: `access to sensitive file (${base}) is blocked` };
-  const checkRegular = opts.isRegularFile ?? ((p: string) => statSync(p).isFile());
-  let regular = false;
-  try {
-    regular = checkRegular(real);
-  } catch {
-    regular = false;
-  }
-  if (!regular) return { ok: false, reason: `attachment must be a regular file (${base})` };
-  return { ok: true, realPath: real };
 }
 
 /** Check whether a bridge attachment path is blocked; returns the block reason or null if permitted. */
@@ -1612,11 +2390,12 @@ function fetchSinglePinnedHttpsHop(
           done(new Error("unsupported or stacked Content-Encoding"));
           return;
         }
+        const limit = normalizeBoundedMaxBytes(opts.maxBytes);
         const declaredLen = Number(res.headers["content-length"]);
-        const maxWireBytes = maxWireBytesForEncoding(opts.maxBytes, encoding);
+        const maxWireBytes = maxWireBytesForEncoding(limit, encoding);
         if (Number.isFinite(declaredLen) && declaredLen > maxWireBytes) {
           res.destroy();
-          done(new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`));
+          done(new Error(`response exceeds maximum size of ${limit} bytes`));
           return;
         }
         if (
@@ -1647,9 +2426,9 @@ function fetchSinglePinnedHttpsHop(
 
         readBoundedIncomingBody(res, {
           encoding,
-          maxBytes: opts.maxBytes,
+          maxBytes: limit,
           budget: opts.budget,
-          makeSizeError: () => new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`),
+          makeSizeError: () => new Error(`response exceeds maximum size of ${limit} bytes`),
           makeBudgetError: (err) =>
             err instanceof Error ? err : new Error("aggregate pinned HTTPS memory budget exceeded"),
           makePrematureCloseError: () => new Error("response stream closed prematurely"),
@@ -1692,7 +2471,7 @@ function fetchSinglePinnedHttpsHop(
 export async function fetchPinnedPublicHttps(url: string, opts: PinnedHttpsFetchOptions = {}): Promise<PinnedHttpsFetchResult> {
   const initial = URL.parse(url);
   if (!initial) throw new Error(`invalid URL: ${url}`);
-  const maxBytes = opts.maxBytes ?? MAX_DESKTOP_HTTPS_BYTES;
+  const maxBytes = opts.maxBytes === undefined ? MAX_DESKTOP_HTTPS_BYTES : normalizeBoundedMaxBytes(opts.maxBytes);
   const maxRedirects = opts.maxRedirects ?? 5;
   const timeoutMs = opts.timeoutMs ?? 30_000;
   const budget = opts.budget;
@@ -1796,8 +2575,9 @@ export function isAllowedDesktopFrameNavigation(ctx: DesktopFrameNavigationConte
 export function isAllowedDesktopWindowOpen(
   url: unknown,
   referrerUrl: string | undefined,
-  opts: { bridgeOrigin?: string; appIndexUrl: string; devUrl?: string },
+  opts: { bridgeOrigin?: string; appIndexUrl: string; devUrl?: string; packagedQaBlocked?: boolean },
 ): boolean {
+  if (opts.packagedQaBlocked) return false;
   if (!isSafeExternalUrl(url)) return false;
   if (!referrerUrl) return false;
   if (opts.bridgeOrigin && (referrerUrl.startsWith(`${opts.bridgeOrigin}/strudel/`) || referrerUrl.startsWith(`${opts.bridgeOrigin}/hydra/`))) {
@@ -1854,4 +2634,265 @@ export function resolveCodexEnvKeyName(baseUrl: string | undefined, envKey: stri
     return "OPENAI_API_KEY";
   }
   return undefined;
+}
+
+/**
+ * Chromium / Electron switches that allow arbitrary child-process command execution,
+ * V8/extension code injection, or early OS-sandbox / Same-Origin Policy bypasses.
+ * Packaged and bundled-CLI launches fail closed (`app.exit(1)`) if any of these
+ * appear in `process.argv` or `app.commandLine`.
+ */
+export const FATAL_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
+  "gpu-launcher",
+  "utility-cmd-prefix",
+  "renderer-cmd-prefix",
+  "zygote-cmd-prefix",
+  "browser-subprocess-path",
+  "ppapi-plugin-launcher",
+  "nacl-loader-cmd-prefix",
+  "js-flags",
+  "load-extension",
+  "disable-extensions-except",
+  "no-sandbox",
+  "single-process",
+  "in-process-gpu",
+  "no-zygote",
+  "no-zygote-sandbox",
+  "disable-gpu-sandbox",
+  "disable-setuid-sandbox",
+  "disable-namespace-sandbox",
+  "disable-seccomp-filter-sandbox",
+  "disable-web-security",
+  "disable-site-isolation-trials",
+  "disable-site-isolation-for-policy",
+  "allow-universal-access-from-files",
+  "unsafely-treat-insecure-origin-as-secure",
+  "allow-running-insecure-content",
+  "allow-insecure-localhost",
+  "ignore-certificate-errors",
+  "ignore-certificate-errors-spki-list",
+  "ignore-urlfetcher-cert-requests",
+  "proxy-server",
+  "proxy-pac-url",
+  "proxy-bypass-list",
+  "proxy-auto-detect",
+  "no-proxy-server",
+  "host-rules",
+  "host-resolver-rules",
+  "explicitly-allowed-ports",
+  "origin-to-force-quic-on",
+  "force-quic-on",
+  "auth-server-allowlist",
+  "auth-negotiate-delegate-allowlist",
+  "auth-server-whitelist",
+  "auth-negotiate-delegate-whitelist",
+  "disk-cache-dir",
+  "use-mock-keychain",
+  "password-store",
+  "enable-features",
+  "disable-features",
+  "enable-blink-features",
+  "disable-blink-features",
+  "enable-blink-test-features",
+  "enable-experimental-web-platform-features",
+  "expose-internals-for-testing",
+  "enable-gpu-benchmarking",
+  "enable-skia-benchmarking",
+  "enable-memory-benchmarking",
+  "enable-stats-collection-bindings",
+  "origin-trial-public-key",
+  "force-fieldtrials",
+  "force-fieldtrial-params",
+  "custom-devtools-frontend",
+  "use-fake-device-for-media-stream",
+  "use-fake-ui-for-media-stream",
+  "use-file-for-fake-audio-capture",
+  "use-file-for-fake-video-capture",
+  "ssl-key-log-file",
+  "enable-logging",
+  "log-file",
+  "log-net-log",
+  "enable-tracing",
+  "enable-tracing-output",
+  "trace-startup",
+  "trace-startup-file",
+  "trace-startup-record-mode",
+  "trace-startup-format",
+  "trace-startup-duration",
+  "trace-startup-owner",
+  "trace-shutdown",
+  "trace-shutdown-file",
+  "trace-upload-url",
+  "trace-to-file",
+  "trace-to-file-name",
+  "trace-config-file",
+  "crash-dumps-dir",
+  "disable-ipc-flooding-protection",
+  "disable-gpu-watchdog",
+  "disable-domain-blocking-for-3d-apis",
+  "disable-gpu-process-crash-limit",
+  "allow-no-sandbox-job",
+  "no-sandbox-and-elevated",
+  "remote-debugging-pipe",
+  "remote-debugging-address",
+  "auto-open-devtools-for-tabs",
+];
+
+/**
+ * All untrusted Chromium / Electron switches stripped from `app.commandLine` on
+ * packaged or bundled-CLI launches before OmniSynth appends its own trusted switches.
+ */
+export const DANGEROUS_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
+  ...FATAL_PACKAGED_CHROMIUM_SWITCHES,
+  "remote-debugging-port",
+  "remote-allow-origins",
+  "allow-file-access-from-files",
+  "user-data-dir",
+];
+
+/**
+ * Environment variables that downgrade Node/OpenSSL TLS verification, inject untrusted CAs or
+ * OpenSSL config before JS runs, force Node `fetch()` through an attacker-supplied proxy
+ * (`NODE_USE_ENV_PROXY`), dump Chromium TLS session keys (`SSLKEYLOGFILE`), disable Electron's
+ * sandbox or ASAR enforcement (`ELECTRON_DISABLE_SANDBOX`, `ELECTRON_NO_ASAR`), or redirect early
+ * Chromium/Electron log files (`CHROME_LOG_FILE`, `ELECTRON_ENABLE_LOGGING`, `ELECTRON_LOG_FILE`)
+ * before main JS executes. Note: Electron C++ checks `HasVar` (presence, even `""` or `"0"`) for
+ * `ELECTRON_ENABLE_LOGGING`, `ELECTRON_DISABLE_SANDBOX`, and `ELECTRON_NO_ASAR`.
+ * Packaged and bundled-CLI launches fail closed (`process.exit(1)`) if any are active.
+ */
+export function findFatalPackagedEnvVars(
+  env: Readonly<Record<string, string | undefined>>,
+): string[] {
+  const found: string[] = [];
+  if (typeof env.NODE_TLS_REJECT_UNAUTHORIZED === "string" && env.NODE_TLS_REJECT_UNAUTHORIZED.trim() === "0") {
+    found.push("NODE_TLS_REJECT_UNAUTHORIZED");
+  }
+  // Native Node/OpenSSL/BoringSSL/Chromium path loaders check raw non-emptiness (`*val != '\0'`),
+  // and whitespace-only paths like `" "` or `"\t"` are valid relative POSIX filenames, so do NOT `.trim()`.
+  if (typeof env.NODE_EXTRA_CA_CERTS === "string" && env.NODE_EXTRA_CA_CERTS.length > 0) {
+    found.push("NODE_EXTRA_CA_CERTS");
+  }
+  if (
+    typeof env.NODE_USE_ENV_PROXY === "string" &&
+    env.NODE_USE_ENV_PROXY.trim().length > 0 &&
+    env.NODE_USE_ENV_PROXY.trim() !== "0"
+  ) {
+    found.push("NODE_USE_ENV_PROXY");
+  }
+  if (typeof env.SSLKEYLOGFILE === "string" && env.SSLKEYLOGFILE.length > 0) {
+    found.push("SSLKEYLOGFILE");
+  }
+  if (typeof env.CHROME_LOG_FILE === "string" && env.CHROME_LOG_FILE.length > 0) {
+    found.push("CHROME_LOG_FILE");
+  }
+  // Electron's C++ logging/sandbox/ASAR checks test `env->HasVar(...)` (presence, including "" / "0" / "false").
+  if (Object.hasOwn(env, "ELECTRON_ENABLE_LOGGING") && env.ELECTRON_ENABLE_LOGGING !== undefined) {
+    found.push("ELECTRON_ENABLE_LOGGING");
+  }
+  if (typeof env.ELECTRON_LOG_FILE === "string" && env.ELECTRON_LOG_FILE.length > 0) {
+    found.push("ELECTRON_LOG_FILE");
+  }
+  if (Object.hasOwn(env, "ELECTRON_DISABLE_SANDBOX") && env.ELECTRON_DISABLE_SANDBOX !== undefined) {
+    found.push("ELECTRON_DISABLE_SANDBOX");
+  }
+  if (Object.hasOwn(env, "ELECTRON_NO_ASAR") && env.ELECTRON_NO_ASAR !== undefined) {
+    found.push("ELECTRON_NO_ASAR");
+  }
+  for (const key of [
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "OPENSSL_CONF",
+    "OPENSSL_MODULES",
+    "OPENSSL_ENGINES",
+    "NODE_REDIRECT_WARNINGS",
+    "NODE_V8_COVERAGE",
+    "NODE_COMPILE_CACHE",
+    "NODE_COMPILE_CACHE_PORTABLE",
+    "NODE_REPL_EXTERNAL_MODULE",
+  ] as const) {
+    if (typeof env[key] === "string" && env[key].length > 0) {
+      found.push(key);
+    }
+  }
+  return found;
+}
+
+/** Auxiliary Chromium/Electron logging, sandbox, OpenSSL, Node file-write/cache, FFmpeg, and ASAR-bypass env vars scrubbed on packaged/CLI startup. */
+export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
+  "NODE_TLS_REJECT_UNAUTHORIZED",
+  "NODE_EXTRA_CA_CERTS",
+  "NODE_USE_ENV_PROXY",
+  "SSLKEYLOGFILE",
+  "CHROME_LOG_FILE",
+  "ELECTRON_ENABLE_LOGGING",
+  "ELECTRON_LOG_FILE",
+  "ELECTRON_DISABLE_SANDBOX",
+  "ELECTRON_NO_ASAR",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "OPENSSL_CONF",
+  "OPENSSL_MODULES",
+  "OPENSSL_ENGINES",
+  "NODE_REDIRECT_WARNINGS",
+  "NODE_V8_COVERAGE",
+  "NODE_COMPILE_CACHE",
+  "NODE_COMPILE_CACHE_PORTABLE",
+  "NODE_REPL_EXTERNAL_MODULE",
+  "FFREPORT",
+  "FFMPEG_DATADIR",
+  "AVCONV_DATADIR",
+];
+
+/**
+ * True when `raw` is a loopback URL targeting one of OmniSynth's own internal ports
+ * (such as the local HTTP bridge or QA CDP port), so custom provider inference/model
+ * requests cannot probe OmniSynth's own privileged local servers.
+ */
+export function isBlockedLoopbackPortUrl(
+  raw: unknown,
+  blockedPorts: ReadonlyArray<number | null | undefined>,
+): boolean {
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  const u = URL.parse(raw.trim());
+  if (!u) return false;
+  const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+  const isLocalHost =
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    isLoopbackOrUnspecifiedIp(host);
+  if (!isLocalHost) return false;
+  const effectivePort = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : u.protocol === "http:" ? 80 : NaN;
+  if (!Number.isInteger(effectivePort) || effectivePort < 1 || effectivePort > 65535) return false;
+  for (const p of blockedPorts) {
+    if (typeof p === "number" && Number.isInteger(p) && p === effectivePort) return true;
+  }
+  return false;
+}
+
+const FATAL_PACKAGED_SWITCH_SET = new Set(FATAL_PACKAGED_CHROMIUM_SWITCHES);
+
+/**
+ * Inspect `argv` (prior to `--`) and `commandLine` for fatal Chromium switches
+ * that must terminate packaged / bundled-CLI startup immediately.
+ */
+export function findFatalPackagedChromiumSwitches(
+  argv: readonly string[],
+  commandLine?: { hasSwitch: (name: string) => boolean },
+): string[] {
+  const found = new Set<string>();
+  for (let i = 1; i < argv.length; i++) {
+    const raw = argv[i];
+    if (raw === "--") break;
+    if (typeof raw !== "string" || !raw.startsWith("-")) continue;
+    const stripped = raw.startsWith("--") ? raw.slice(2) : raw.slice(1);
+    const eq = stripped.indexOf("=");
+    const name = (eq >= 0 ? stripped.slice(0, eq) : stripped).toLowerCase();
+    if (FATAL_PACKAGED_SWITCH_SET.has(name)) found.add(name);
+  }
+  if (commandLine) {
+    for (const sw of FATAL_PACKAGED_CHROMIUM_SWITCHES) {
+      if (commandLine.hasSwitch(sw)) found.add(sw);
+    }
+  }
+  return Array.from(found);
 }

@@ -1,3 +1,6 @@
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import { delimiter, dirname, isAbsolute, join, sep } from "node:path";
+
 /**
  * Strip API keys, tokens, secrets, passwords, credentialed connection URLs,
  * and runtime injection hooks from environment maps passed to child processes
@@ -7,7 +10,7 @@
 const SECRET_ENV_RE =
   /(?:^|_)(?:API_?KEYS?|AUTH_?TOKENS?|ACCESS_?TOKENS?|SECRETS?|PASS(?:WD|WORD)?S?|PASSPHRASES?|CREDENTIALS?|PRIVATE_?KEYS?|PRIV_?KEYS?|TOKENS?|DITTO_?KEYS?|KEYS?|PAT|JWT|COOKIES?|BEARER|AUTHORIZATION|AUTH_?CONFIG|NETRC|DSN|CONNECTION_?STRING|DATABASE_?URL|REDIS_?URL|MONGO(?:DB)?_?(?:URL|URI)|AMQP_?URL|SESSION_?(?:ID|TOKEN|COOKIE|KEY|SECRET))(?:_|$)|^(?:PGPASSWORD|PGPASSFILE|MYSQL_PWD|NPM_CONFIG__AUTH.*)$/i;
 const LOADER_ENV_RE =
-  /^(?:NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|ELECTRON_RUN_AS_NODE|ELECTRON_NO_ASAR|DYLD_.*|LD_.*|SSLKEYLOGFILE|CHROME_LOG_FILE|BASH_ENV|ENV|ZDOTDIR|CDPATH|SSH_AUTH_SOCK|SSH_AGENT_PID|GPG_AGENT_INFO|DOCKER_HOST|DOCKER_CERT_PATH|KUBECONFIG)$/i;
+  /^(?:NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE(?:_PORTABLE)?|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|ELECTRON_(?:RUN_AS_NODE|NO_ASAR|DISABLE_SANDBOX|ENABLE_LOGGING|LOG_FILE)|DYLD_.*|LD_.*|SSLKEYLOGFILE|SSL_CERT_FILE|SSL_CERT_DIR|OPENSSL_(?:CONF|MODULES|ENGINES)|CHROME_LOG_FILE|FFREPORT|FFMPEG_DATADIR|AVCONV_DATADIR|BASH_ENV|ENV|ZDOTDIR|CDPATH|SSH_AUTH_SOCK|SSH_AGENT_PID|GPG_AGENT_INFO|DOCKER_HOST|DOCKER_CERT_PATH|KUBECONFIG)$/i;
 
 /** Linear-time detector for `<scheme>://<userinfo>@` substrings (avoids regex backtracking on long values). */
 function containsUrlCredentials(value: string): boolean {
@@ -70,4 +73,120 @@ export function sanitizedChildEnv(
     out[k] = v;
   }
   return out;
+}
+
+const PACKAGED_CLI_SYMBOL = Symbol.for("omnisynth.packagedCli");
+const TRUSTED_PACKAGED_BIN_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] as const;
+const TRUSTED_PACKAGED_REAL_PREFIXES = ["/opt/homebrew/", "/usr/local/", "/usr/bin/", "/bin/"] as const;
+
+export function isPackagedBundledCli(): boolean {
+  return (globalThis as Record<PropertyKey, unknown>)[PACKAGED_CLI_SYMBOL] === true;
+}
+
+function isExecutableRegularFile(filePath: string, opts: { rejectGroupWritable?: boolean } = {}): boolean {
+  try {
+    accessSync(filePath, constants.X_OK);
+    const st = statSync(filePath);
+    if (!st.isFile()) return false;
+    const forbiddenBits = opts.rejectGroupWritable ? 0o022 : 0o002;
+    return (st.mode & forbiddenBits) === 0;
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedBinaryDirectory(dirPath: string): boolean {
+  try {
+    const st = statSync(dirPath);
+    if (!st.isDirectory()) return false;
+    // Always reject world-writable directories.
+    if ((st.mode & 0o002) !== 0) return false;
+    // Reject group-writable directories except macOS `wheel` (gid 0) / `admin` (gid 80)
+    // directories (standard Apple Silicon Homebrew `/opt/homebrew/bin` is mode 0775 `user:admin`).
+    const isDarwinPrivilegedAdminGroup = process.platform === "darwin" && (st.gid === 0 || st.gid === 80);
+    if ((st.mode & 0o020) !== 0 && !isDarwinPrivilegedAdminGroup) return false;
+    if (typeof process.getuid === "function") {
+      const uid = process.getuid();
+      if (st.uid !== 0 && st.uid !== uid) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Locate an executable on PATH purely via filesystem checks (never spawning `/usr/bin/env which`,
+ * which can itself be hijacked by an attacker-supplied `which` earlier on `PATH`).
+ */
+export function findExecutableOnPath(
+  name: string,
+  pathEnv: string | undefined = process.env.PATH,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  if (!name || /[\/\\\u0000]/.test(name)) return null;
+  const dirs = (pathEnv || "").split(delimiter).filter(Boolean);
+  const exts = platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean) : [""];
+  for (const dir of dirs) {
+    if (!isAbsolute(dir)) continue;
+    for (const ext of exts) {
+      const candidate = join(dir, ext && !name.toLowerCase().endsWith(ext.toLowerCase()) ? `${name}${ext}` : name);
+      if (isExecutableRegularFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve a helper binary (`ffmpeg`, `heyditto`) safely:
+ * - In packaged bundled CLI mode (`OmniSynth.app --omnisynth-cli`), ignore caller env overrides
+ *   (`OMNISYNTH_FFMPEG`, `HEYDITTO_BIN`) and untrusted `PATH` directories, accepting only non-world-writable
+ *   executables under fixed system/Homebrew directories whose canonical target stays under trusted prefixes.
+ * - In standalone Node/Bun CLI mode, honor `envOverride` when set or fall back to `binaryName` (or PATH lookup).
+ */
+export function resolveTrustedCliBinary(
+  binaryName: string,
+  envOverrideKey?: string,
+  opts: {
+    packagedCli?: boolean;
+    env?: NodeJS.ProcessEnv;
+    trustedDirs?: readonly string[];
+    trustedRealPrefixes?: readonly string[];
+    requireAbsolute?: boolean;
+  } = {},
+): string | null {
+  const env = opts.env ?? process.env;
+  const packaged = opts.packagedCli ?? isPackagedBundledCli();
+  if (packaged) {
+    const dirs = opts.trustedDirs ?? TRUSTED_PACKAGED_BIN_DIRS;
+    const rawRealPrefixes = opts.trustedRealPrefixes ?? TRUSTED_PACKAGED_REAL_PREFIXES;
+    const realPrefixes = rawRealPrefixes.map((prefix) => {
+      let resolved = prefix;
+      try {
+        resolved = realpathSync(prefix);
+      } catch {
+        /* directory may not exist on this host */
+      }
+      return resolved.endsWith(sep) ? resolved : `${resolved}${sep}`;
+    });
+    for (const dir of dirs) {
+      if (!isTrustedBinaryDirectory(dir)) continue;
+      const candidate = join(dir, binaryName);
+      if (!isExecutableRegularFile(candidate, { rejectGroupWritable: true })) continue;
+      let canonical: string;
+      try {
+        canonical = realpathSync(candidate);
+      } catch {
+        continue;
+      }
+      if (!isTrustedBinaryDirectory(dirname(canonical))) continue;
+      if (!isExecutableRegularFile(canonical, { rejectGroupWritable: true })) continue;
+      if (realPrefixes.some((normalized) => canonical.startsWith(normalized))) return candidate;
+    }
+    return null;
+  }
+  const override = envOverrideKey ? env[envOverrideKey] : undefined;
+  if (override && override.trim()) return override.trim();
+  if (opts.requireAbsolute) return findExecutableOnPath(binaryName, env.PATH);
+  return binaryName;
 }

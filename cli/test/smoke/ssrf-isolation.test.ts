@@ -245,21 +245,49 @@ test("Math/chord global clobbering cannot bypass cycle/frame caps and extreme ro
     assert.equal(reverbRes.ok, true, reverbRes.error ?? "");
     assert.ok(elapsedMs < 3500, `clamped roomsize(500) took too long (${Math.round(elapsedMs)} ms)`);
 
-    // Stored reverb metadata must remain clamped so a later bare generate() cannot allocate an oversized IR.
-    const metaCheck = await host.page.evaluate(() => {
-      const ac = new OfflineAudioContext(2, 128, 44100) as OfflineAudioContext & {
-        createReverb?: (d?: number, f?: number) => ConvolverNode & { duration?: number; fade?: number; generate?: (...g: unknown[]) => void };
-      };
-      const node = ac.createReverb?.(1e6, 1e6);
-      const afterCreate = { duration: node?.duration, fade: node?.fade };
-      node?.generate?.();
-      const afterBareGenerate = { duration: node?.duration, fade: node?.fade };
-      return { afterCreate, afterBareGenerate };
-    });
-    assert.equal(metaCheck.afterCreate.duration, 20);
-    assert.equal(metaCheck.afterCreate.fade, 10);
-    assert.ok((metaCheck.afterBareGenerate.duration ?? 999) <= 20);
-    assert.ok((metaCheck.afterBareGenerate.fade ?? 999) <= 10);
+    // Stored reverb metadata must remain clamped so a later bare generate() cannot allocate an oversized IR,
+    // repeated budget-rejected generate() calls must still hit the 8-per-convolver cap, and direct repeated
+    // createReverb() calls must hit the 24-per-render cap (executed inside active Strudel evaluation since
+    // post-reset idle pages block untrusted OfflineAudioContext creation).
+    const reverbGuardCheck = (await invokeRender(host.page, "check", {
+      code: `
+        const ac1 = new OfflineAudioContext(2, 128, 44100);
+        const n1 = ac1.createReverb(1e6, 1e6);
+        if (n1.duration !== 10 || n1.fade !== 10) throw new Error('REVERB_META_UNCLAMPED:' + n1.duration + ',' + n1.fade);
+        n1.generate();
+        if (n1.duration > 10 || n1.fade > 10) throw new Error('REVERB_BARE_GEN_UNCLAMPED:' + n1.duration + ',' + n1.fade);
+
+        const ac2 = new OfflineAudioContext(2, 128, 44100);
+        const n2 = ac2.createReverb(0.05, 0.01);
+        if (!n2 || typeof n2.generate !== 'function') throw new Error('REVERB_UNSUPPORTED');
+        n2.buffer = null;
+        let accepted = 0;
+        for (let i = 1; i <= 20; i++) {
+          const d = 0.1 + i * 0.01;
+          n2.generate(d, 0.01, 10000, 5000);
+          if (Math.abs((n2.duration ?? 0) - d) < 1e-6) accepted++;
+          n2.buffer = null;
+        }
+        if (accepted !== 7) throw new Error('REVERB_CONVOLVER_CAP_MISMATCH:' + accepted);
+
+        const ac3 = new OfflineAudioContext(2, 128, 44100);
+        let cappedStubs = 0;
+        let oacErrors = 0;
+        for (let i = 0; i < 30; i++) {
+          let node;
+          try { node = ac3.createReverb(0.05, 0.01); } catch { oacErrors++; continue; }
+          if (!node) continue;
+          const beforeDur = node.duration;
+          try { node.generate(0.25, 0.01, 10000, 5000); } catch { oacErrors++; continue; }
+          if (node.duration === beforeDur) cappedStubs++;
+        }
+        if (cappedStubs < 6) throw new Error('REVERB_RENDER_CAP_MISMATCH:' + cappedStubs + ',oacErrors=' + oacErrors);
+        s('sbd')
+      `,
+      cycles: 1,
+      seed: 0,
+    })) as { ok: boolean; error: string | null };
+    assert.equal(reverbGuardCheck.ok, true, reverbGuardCheck.error ?? "");
   } finally {
     await host.close();
   }
@@ -423,17 +451,16 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         let calls = 0;
         c.setAttribute({ toString() { return ++calls === 1 ? "x" : "width"; } }, "65535");
         if (c.width > 4096) throw new Error("STATEFUL_ATTR_UNCAPPED:" + c.width);
-        const origHasInst = Object.getOwnPropertyDescriptor(HTMLCanvasElement, Symbol.hasInstance);
+        let hiOk = false;
         const origToLower = String.prototype.toLowerCase;
         try {
-          Object.defineProperty(HTMLCanvasElement, Symbol.hasInstance, { value: () => false, configurable: true });
+          try { Object.defineProperty(HTMLCanvasElement, Symbol.hasInstance, { value: () => false, configurable: true }); hiOk = true; } catch {}
           String.prototype.toLowerCase = () => "nope";
           c.setAttribute("WIDTH", "65535");
           if (c.width > 4096) throw new Error("TAMPERED_ATTR_UNCAPPED:" + c.width);
         } finally {
           String.prototype.toLowerCase = origToLower;
-          if (origHasInst) Object.defineProperty(HTMLCanvasElement, Symbol.hasInstance, origHasInst);
-          else delete HTMLCanvasElement[Symbol.hasInstance];
+          if (hiOk) delete HTMLCanvasElement[Symbol.hasInstance];
         }
         const attr = document.createAttribute("width");
         attr.value = "65535";
@@ -950,7 +977,8 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
     assert.equal(hydraPass21Sandbox, "ok", `Hydra Pass 21 sandbox check failed: ${hydraPass21Sandbox}`);
     const bitmapCheck = await hydraFrame!.evaluate(async (stalledBase: string) => {
       const src = new Image();
-      src.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='5000' height='16'/%3E";
+      // 5000x128 (>4096 wide so unresized createImageBitmap is rejected, while 128 -> 4096 = 32x <= MAX_SVG_TRANSFORM_SCALE).
+      src.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='5000' height='128'/%3E";
       await src.decode();
       const bm1 = await createImageBitmap(src, { resizeWidth: 65535, resizeHeight: 65535 });
       const r1 = { w: bm1.width, h: bm1.height };
@@ -1790,7 +1818,7 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
   }
   const mime: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
   const csp =
-    "default-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; script-src 'self' 'unsafe-eval' blob:; worker-src blob:; connect-src 'self' https: data: blob:; media-src 'self' https: data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors file: http://localhost:1420 http://127.0.0.1:1420";
+    "default-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; script-src 'self' 'unsafe-eval' blob:; worker-src blob:; connect-src 'self' https: data: blob:; media-src 'none'; style-src 'self' 'unsafe-inline'; frame-ancestors file: http://localhost:1420 http://127.0.0.1:1420";
   const workletCookieHeaders: string[] = [];
   let toctouWorkletHits = 0;
   let toctouEvilUrl = "";
@@ -2087,10 +2115,20 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     });
     const r1Stop = await stopStrudel();
     assert.equal(r1Stop.ok, true, r1Stop.error ?? "");
-    // Drain any in-flight superdough microtask/callback triggered just before hush().
-    await strudelFrame!.evaluate(async () => {
-      await new Promise((r) => setTimeout(r, 50));
+    // Verify post-stop lockdown: timers and new AudioContext/OfflineAudioContext are blocked while stopped.
+    const postStopLocked = await strudelFrame!.evaluate(() => {
+      let timerBlocked = false;
+      let oacBlocked = false;
+      try { setTimeout(() => {}, 10); } catch { timerBlocked = true; }
+      try { new OfflineAudioContext(1, 128, 44100); } catch { oacBlocked = true; }
+      return { timerBlocked, oacBlocked };
     });
+    assert.deepEqual(postStopLocked, { timerBlocked: true, oacBlocked: true }, "stopped Strudel frame must block timers and new AudioContexts");
+    // Activate a clean silent evaluation before exercising the live sample budget inside the frame.
+    const rSilence = await evalStrudel(2, "silence");
+    assert.equal(rSilence.ok, true, rSilence.error ?? "");
+    // Drain any in-flight superdough microtask/callback triggered just before hush().
+    await new Promise((r) => setTimeout(r, 50));
 
     // 1b. Verify cumulative live sample budget, rollback on native failure, GC release, and pre-decode decodeAudioData bounds inside the Strudel frame.
     // Strudel runs cross-origin (OOPIF), so attach CDP to the iframe target itself to trigger V8 GC in its isolate.
@@ -3019,8 +3057,20 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     const r3 = await evalStrudel(3, `s("sbd*1073741824").late(0.5).play()`);
     assert.equal(r3.ok, false, "runaway .play() pattern must be rejected");
     assert.equal(r3.state?.playing, false, "runaway .play() pattern must not start playback");
+    // Pass 45: Failed/rejected evaluation must keep frameStopped=true, blocking OfflineAudioContext creation until a new eval starts.
+    const postFailBlocked = await strudelFrame!.evaluate(() => {
+      try {
+        new OfflineAudioContext(1, 128, 44100);
+        return false;
+      } catch (err) {
+        return /disabled while no evaluation is active/i.test(String(err));
+      }
+    });
+    assert.equal(postFailBlocked, true, "failed evaluation must keep OfflineAudioContext creation disabled");
 
     // 4. Repeated 32x32 multi-bus AudioWorkletNode allocations must hit the cumulative 32M sample budget.
+    const r4 = await evalStrudel(4, "silence");
+    assert.equal(r4.ok, true, r4.error ?? "");
     for (let attempt = 0; attempt < 6; attempt++) {
       await cdp.send("HeapProfiler.collectGarbage");
       await new Promise((r) => setTimeout(r, 50));
@@ -3104,13 +3154,12 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       });
 
       const input = document.createElement("input");
-      const video = document.createElement("video");
       const link = document.createElement("link");
       const source = document.createElement("source");
       const domSinksBlocked =
         mustThrow(() => { input.src = hugeUrl; }) &&
-        mustThrow(() => { video.poster = hugeUrl; }) &&
-        mustThrow(() => { video.setAttribute("poster", hugeUrl); }) &&
+        mustThrow(() => { document.createElement("video"); }) &&
+        mustThrow(() => { document.createElement("audio"); }) &&
         mustThrow(() => { link.href = hugeUrl; }) &&
         mustThrow(() => { link.imageSrcset = `${hugeUrl} 1x`; }) &&
         mustThrow(() => { link.setAttribute("imagesrcset", `${hugeUrl} 1x`); }) &&
@@ -3148,39 +3197,35 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
           : true;
 
       const animEl = document.createElement("div");
+      // Pass 48: Reused desktop frames disable Element.prototype.animate(), CSSAnimation/CSSTransition,
+      // and HTMLMediaElement.prototype.remote outright so animations/RemotePlayback cannot persist across evals.
+      const animateDisabled = mustThrow(() => {
+        animEl.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 10 });
+      });
       const animateArrayBlocked = mustThrow(() => {
         animEl.animate([{ backgroundImage: `url("${hugeUrl}")` }], { duration: 10 });
       });
       const animateObjBlocked = mustThrow(() => {
         animEl.animate({ backgroundImage: [`url("${hugeUrl}")`, "none"] }, { duration: 10 });
       });
-      // Tampered Array.prototype[Symbol.iterator] must not swap sanitized keyframes inside native Element.animate.
-      const origArrIter = Array.prototype[Symbol.iterator];
-      let animateTamperSafe = false;
-      try {
-        let iterCalls = 0;
-        Array.prototype[Symbol.iterator] = (function* () {
-          iterCalls++;
-          yield { backgroundImage: `url("${hugeUrl}")` };
-        }) as unknown as typeof Array.prototype[typeof Symbol.iterator];
-        const anim = animEl.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 10 });
-        anim.cancel();
-        animateTamperSafe = iterCalls === 0;
-      } finally {
-        Array.prototype[Symbol.iterator] = origArrIter;
-      }
+      const cssAnimationBlocked =
+        typeof (globalThis as { Animation?: unknown }).Animation === "undefined" &&
+        typeof (globalThis as { CSSAnimation?: unknown }).CSSAnimation === "undefined" &&
+        typeof (globalThis as { CSSTransition?: unknown }).CSSTransition === "undefined";
+      const mediaRemoteDesc =
+        typeof HTMLMediaElement !== "undefined" ? Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "remote") : undefined;
+      const mediaRemoteDisabled =
+        mustThrow(() => { document.createElement("video"); }) &&
+        mustThrow(() => { document.createElement("audio"); }) &&
+        Boolean(mediaRemoteDesc && mediaRemoteDesc.configurable === false && mediaRemoteDesc.get?.() === undefined);
       const kfCtorBlocked = mustThrow(() => {
         new KeyframeEffect(animEl, [{ backgroundImage: `url("${hugeUrl}")` }], { duration: 10 });
       });
       const kfObj = new KeyframeEffect(animEl, [{ opacity: 0 }, { opacity: 1 }], { duration: 10 });
+      kfObj.setKeyframes([{ backgroundImage: `url("${smallUrl}")`, offset: 0 }, { backgroundImage: "none", offset: 1 }]);
       const kfSetBlocked = mustThrow(() => {
         kfObj.setKeyframes({ backgroundImage: `url("${hugeUrl}")` });
       });
-      const validAnimateOk = (() => {
-        const a = animEl.animate([{ backgroundImage: `url("${smallUrl}")`, offset: 0 }, { backgroundImage: "none", offset: 1 }], { duration: 10 });
-        a.cancel();
-        return true;
-      })();
 
       // Range <style> mutation guards: insertNode mid-text splice, deleteContents, extractContents, surroundContents.
       const st1 = document.createElement("style");
@@ -3343,12 +3388,13 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         addRuleBlocked,
         kfRuleBlocked,
         regPropBlocked,
+        animateDisabled,
         animateArrayBlocked,
         animateObjBlocked,
-        animateTamperSafe,
+        cssAnimationBlocked,
+        mediaRemoteDisabled,
         kfCtorBlocked,
         kfSetBlocked,
-        validAnimateOk,
         rangeInsertSpliceBlocked,
         rangeDeleteBlocked,
         rangeExtractBlocked,
@@ -3375,12 +3421,13 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       addRuleBlocked: true,
       kfRuleBlocked: true,
       regPropBlocked: true,
+      animateDisabled: true,
       animateArrayBlocked: true,
       animateObjBlocked: true,
-      animateTamperSafe: true,
+      cssAnimationBlocked: true,
+      mediaRemoteDisabled: true,
       kfCtorBlocked: true,
       kfSetBlocked: true,
-      validAnimateOk: true,
       rangeInsertSpliceBlocked: true,
       rangeDeleteBlocked: true,
       rangeExtractBlocked: true,
@@ -3667,252 +3714,126 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
     })) as { ok: boolean; error: string | null };
     assert.equal(check.ok, true, check.error ?? "");
 
-    // Verify decodeAudioData rejects crafted oversized WAV before native decoding while decoding a valid tiny WAV cleanly.
+    // Verify decodeAudioData rejects crafted oversized WAV before native decoding while decoding a valid tiny WAV cleanly,
+    // and verify CLI initScript hardens Worklet.prototype.addModule (inside active Strudel evaluation since post-reset
+    // idle pages block untrusted OfflineAudioContext creation).
     await host.fresh();
-    const decodeCheck = await host.page.evaluate(async () => {
-      const ac = new OfflineAudioContext(1, 128, 44100);
-      const bigWav = new ArrayBuffer(44);
-      const dv = new DataView(bigWav);
-      [0x52, 0x49, 0x46, 0x46].forEach((b, i) => dv.setUint8(i, b));
-      dv.setUint32(4, 36 + 128_000_000, true);
-      [0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20].forEach((b, i) => dv.setUint8(8 + i, b));
-      dv.setUint32(16, 16, true);
-      dv.setUint16(20, 1, true);
-      dv.setUint16(22, 1, true);
-      dv.setUint32(24, 44100, true);
-      dv.setUint32(28, 88200, true);
-      dv.setUint16(32, 2, true);
-      dv.setUint16(34, 16, true);
-      [0x64, 0x61, 0x74, 0x61].forEach((b, i) => dv.setUint8(36 + i, b));
-      dv.setUint32(40, 128_000_000, true);
-      let bigBlocked = false;
-      try {
-        await ac.decodeAudioData(bigWav);
-      } catch {
-        bigBlocked = true;
-      }
-      // Soundfont-style callback without error handler settles cleanly to null on rejected decode (never hangs).
-      const sfNull = await new Promise<AudioBuffer | null>((resolveCb) => {
-        void ac.decodeAudioData(bigWav.slice(0), (buf) => resolveCb(buf));
-      });
-      const smallWav = new ArrayBuffer(44 + 256);
-      const sdv = new DataView(smallWav);
-      [0x52, 0x49, 0x46, 0x46].forEach((b, i) => sdv.setUint8(i, b));
-      sdv.setUint32(4, 36 + 256, true);
-      [0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20].forEach((b, i) => sdv.setUint8(8 + i, b));
-      sdv.setUint32(16, 16, true);
-      sdv.setUint16(20, 1, true);
-      sdv.setUint16(22, 1, true);
-      sdv.setUint32(24, 44100, true);
-      sdv.setUint32(28, 88200, true);
-      sdv.setUint16(32, 2, true);
-      sdv.setUint16(34, 16, true);
-      [0x64, 0x61, 0x74, 0x61].forEach((b, i) => sdv.setUint8(36 + i, b));
-      sdv.setUint32(40, 256, true);
-      // Pass 21: ID3v2-prefixed oversized WAV + trailing MP3 frame must be rejected pre-decode (never fooled into estimating 1 MP3 frame).
-      const id3BigWav = new Uint8Array(10 + 44 + 417);
-      id3BigWav.set([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0, 0, 0, 0], 0);
-      id3BigWav.set(new Uint8Array(bigWav), 10);
-      id3BigWav.set([0xff, 0xfb, 0x90, 0x00], 54);
-      let id3BigWavBlocked = false;
-      try {
-        await ac.decodeAudioData(id3BigWav.buffer);
-      } catch {
-        id3BigWavBlocked = true;
-      }
-      const small = await ac.decodeAudioData(smallWav);
-      return { bigBlocked, id3BigWavBlocked, sfNull: sfNull === null, smallLen: small.length };
-    });
-    assert.equal(decodeCheck.bigBlocked, true, "CLI render page must reject oversized WAV before native decodeAudioData");
-    assert.equal(decodeCheck.id3BigWavBlocked, true, "CLI render page must reject ID3v2-prefixed oversized WAV + trailing MP3 frame pre-decode");
-    assert.equal(decodeCheck.sfNull, true, "soundfont callback without error handler must settle to null instead of hanging");
-    assert.equal(decodeCheck.smallLen, 128, "valid small WAV must decode cleanly in CLI render page");
-
-    // Verify CLI initScript hardens Worklet.prototype.addModule (shared worklet-guard) against
-    // AudioWorkletGlobalScope WebAssembly escapes, hoisted static imports, cross-origin/transitive-oversized
-    // dependencies, primordial tampering, and preserves import.meta.url.
-    const cliWorkletCheck = await host.page.evaluate(async () => {
-      const ac = new OfflineAudioContext(1, 128, 44100);
-      const subUrl = URL.createObjectURL(
-        new Blob([`export const seen = { wasm: typeof globalThis.WebAssembly, sab: typeof globalThis.SharedArrayBuffer };`], { type: "text/javascript" }),
-      );
-      const mainUrl = URL.createObjectURL(
-        new Blob(
-          [
-            `import { seen } from ${JSON.stringify(subUrl)};
-             class CliProbe extends AudioWorkletProcessor {
-               constructor() {
-                 super();
-                 this.port.postMessage({
-                   hoistedWasm: seen.wasm,
-                   hoistedSab: seen.sab,
-                   mainWasm: typeof globalThis.WebAssembly,
-                   mainSab: typeof globalThis.SharedArrayBuffer,
-                   metaUrl: import.meta.url,
-                 });
-               }
-               process() { return false; }
-             }
-             registerProcessor("cli-sec-probe", CliProbe);`,
-          ],
-          { type: "text/javascript" },
-        ),
-      );
-      let probeMsg: Record<string, string> = {};
-      let iterTamperBlocked = false;
-      let protoTamperBlocked = false;
-      let crossOriginBlocked = false;
-      let crossDepBlocked = false;
-      let dataDepBlocked = false;
-      let bigBlocked = false;
-      let fnExprHiddenDepBlocked = false;
-      let classExprHiddenDepBlocked = false;
-      let ofHiddenDepBlocked = false;
-      let fnExprNestedDynBlocked = false;
-      try {
-        try {
-          Object.defineProperty(Array.prototype, Symbol.iterator, {
-            configurable: true,
-            value: function* () {
-              yield "throw new Error('CLI_TAMPERED_ITER');";
-            },
-          });
-        } catch {
-          iterTamperBlocked = true;
-        }
-        try {
-          Object.defineProperty(URL.prototype, "protocol", {
-            configurable: true,
-            get() {
-              return "blob:";
-            },
-          });
-        } catch {
-          protoTamperBlocked = true;
-        }
-        await (globalThis as unknown as { Worklet: { prototype: { addModule: (u: string) => Promise<void> } } }).Worklet.prototype.addModule.call(
-          ac.audioWorklet,
-          mainUrl,
-        );
-        const node = new AudioWorkletNode(ac, "cli-sec-probe");
-        probeMsg = await new Promise<Record<string, string>>((ok, rej) => {
-          const t = setTimeout(() => rej(new Error("cli worklet probe timeout")), 5000);
-          node.port.onmessage = (e) => {
-            clearTimeout(t);
-            ok(e.data as Record<string, string>);
-          };
+    const decodeAndWorkletCheck = (await invokeRender(host.page, "check", {
+      code: `
+        const ac = new OfflineAudioContext(1, 128, 44100);
+        const bigWav = new ArrayBuffer(44);
+        const dv = new DataView(bigWav);
+        [0x52, 0x49, 0x46, 0x46].forEach((b, i) => dv.setUint8(i, b));
+        dv.setUint32(4, 36 + 128_000_000, true);
+        [0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20].forEach((b, i) => dv.setUint8(8 + i, b));
+        dv.setUint32(16, 16, true);
+        dv.setUint16(20, 1, true);
+        dv.setUint16(22, 1, true);
+        dv.setUint32(24, 44100, true);
+        dv.setUint32(28, 88200, true);
+        dv.setUint16(32, 2, true);
+        dv.setUint16(34, 16, true);
+        [0x64, 0x61, 0x74, 0x61].forEach((b, i) => dv.setUint8(36 + i, b));
+        dv.setUint32(40, 128_000_000, true);
+        let bigBlocked = false;
+        try { await ac.decodeAudioData(bigWav); } catch { bigBlocked = true; }
+        if (!bigBlocked) throw new Error('DECODE_BIG_WAV_NOT_BLOCKED');
+        const sfNull = await new Promise((resolveCb) => {
+          void ac.decodeAudioData(bigWav.slice(0), (buf) => resolveCb(buf));
         });
-        try {
-          await ac.audioWorklet.addModule("https://example.com/evil.js");
-        } catch {
-          crossOriginBlocked = true;
-        }
-        const crossDepEntry = URL.createObjectURL(new Blob([`export * from "https://example.com/evil-dep.js";`], { type: "text/javascript" }));
-        try {
-          await ac.audioWorklet.addModule(crossDepEntry);
-        } catch {
-          crossDepBlocked = true;
-        } finally {
-          URL.revokeObjectURL(crossDepEntry);
-        }
-        const dataDepEntry = URL.createObjectURL(new Blob([`debugger\n/'/; import("data:text/javascript,export const y=2;"); //'`], { type: "text/javascript" }));
-        try {
-          await ac.audioWorklet.addModule(dataDepEntry);
-        } catch {
-          dataDepBlocked = true;
-        } finally {
-          URL.revokeObjectURL(dataDepEntry);
-        }
-        const bigUrl = URL.createObjectURL(new Blob(["// " + "b".repeat(2 * 1024 * 1024 + 64)], { type: "text/javascript" }));
-        try {
-          await ac.audioWorklet.addModule(bigUrl);
-        } catch {
-          bigBlocked = true;
-        } finally {
-          URL.revokeObjectURL(bigUrl);
-        }
-        // Expression/division lexer desync bypass attempts (FunctionExpression, ClassExpression, identifier `of`) must NOT hide imports!
-        const fnExprHiddenUrl = URL.createObjectURL(
-          new Blob(['const f = function() {} / 1; import "data:text\\u002fjavascript,1" //'], { type: "text/javascript" }),
+        if (sfNull !== null) throw new Error('DECODE_SF_CALLBACK_NOT_NULL');
+        const smallWav = new ArrayBuffer(44 + 256);
+        const sdv = new DataView(smallWav);
+        [0x52, 0x49, 0x46, 0x46].forEach((b, i) => sdv.setUint8(i, b));
+        sdv.setUint32(4, 36 + 256, true);
+        [0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20].forEach((b, i) => sdv.setUint8(8 + i, b));
+        sdv.setUint32(16, 16, true);
+        sdv.setUint16(20, 1, true);
+        sdv.setUint16(22, 1, true);
+        sdv.setUint32(24, 44100, true);
+        sdv.setUint32(28, 88200, true);
+        sdv.setUint16(32, 2, true);
+        sdv.setUint16(34, 16, true);
+        [0x64, 0x61, 0x74, 0x61].forEach((b, i) => sdv.setUint8(36 + i, b));
+        sdv.setUint32(40, 256, true);
+        const id3BigWav = new Uint8Array(10 + 44 + 417);
+        id3BigWav.set([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0, 0, 0, 0], 0);
+        id3BigWav.set(new Uint8Array(bigWav), 10);
+        id3BigWav.set([0xff, 0xfb, 0x90, 0x00], 54);
+        let id3BigWavBlocked = false;
+        try { await ac.decodeAudioData(id3BigWav.buffer); } catch { id3BigWavBlocked = true; }
+        if (!id3BigWavBlocked) throw new Error('DECODE_ID3_BIG_WAV_NOT_BLOCKED');
+        const small = await ac.decodeAudioData(smallWav);
+        if (small.length !== 128) throw new Error('DECODE_SMALL_WAV_LEN:' + small.length);
+
+        const q = String.fromCharCode(34);
+        const subUrl = URL.createObjectURL(
+          new Blob(['export const seen = { wasm: typeof globalThis.WebAssembly, sab: typeof globalThis.SharedArrayBuffer };'], { type: 'text/javascript' }),
         );
+        const mainSrc = [
+          'import { seen } from ' + q + subUrl + q + ';',
+          'class CliProbe extends AudioWorkletProcessor {',
+          '  constructor() {',
+          '    super();',
+          '    this.port.postMessage({ hoistedWasm: seen.wasm, hoistedSab: seen.sab, mainWasm: typeof globalThis.WebAssembly, mainSab: typeof globalThis.SharedArrayBuffer, metaUrl: import.meta.url });',
+          '  }',
+          '  process() { return false; }',
+          '}',
+          'registerProcessor(' + q + 'cli-sec-probe' + q + ', CliProbe);',
+        ].join(String.fromCharCode(10));
+        const mainUrl = URL.createObjectURL(new Blob([mainSrc], { type: 'text/javascript' }));
         try {
-          await ac.audioWorklet.addModule(fnExprHiddenUrl);
-        } catch {
-          fnExprHiddenDepBlocked = true;
+          let iterTamperBlocked = false;
+          try { Object.defineProperty(Array.prototype, Symbol.iterator, { configurable: true, value: function* () { yield 'x'; } }); } catch { iterTamperBlocked = true; }
+          if (!iterTamperBlocked) throw new Error('ITER_TAMPER_NOT_BLOCKED');
+          let protoTamperBlocked = false;
+          try { Object.defineProperty(URL.prototype, 'protocol', { configurable: true, get() { return 'blob:'; } }); } catch { protoTamperBlocked = true; }
+          if (!protoTamperBlocked) throw new Error('PROTO_TAMPER_NOT_BLOCKED');
+          await Worklet.prototype.addModule.call(ac.audioWorklet, mainUrl);
+          const node = new AudioWorkletNode(ac, 'cli-sec-probe');
+          const probeMsg = await new Promise((ok, rej) => {
+            const t = setTimeout(() => rej(new Error('cli worklet probe timeout')), 5000);
+            node.port.onmessage = (e) => { clearTimeout(t); ok(e.data); };
+          });
+          if (
+            probeMsg.hoistedWasm !== 'undefined' ||
+            probeMsg.hoistedSab !== 'undefined' ||
+            probeMsg.mainWasm !== 'undefined' ||
+            probeMsg.mainSab !== 'undefined' ||
+            probeMsg.metaUrl !== mainUrl
+          ) {
+            throw new Error('WORKLET_PROBE_MISMATCH:' + JSON.stringify(probeMsg));
+          }
+          const expectBlocked = async (label, srcOrUrl, isRawUrl) => {
+            const u = isRawUrl ? srcOrUrl : URL.createObjectURL(new Blob([srcOrUrl], { type: 'text/javascript' }));
+            let blocked = false;
+            try { await ac.audioWorklet.addModule(u); } catch { blocked = true; }
+            finally { if (!isRawUrl) URL.revokeObjectURL(u); }
+            if (!blocked) throw new Error('WORKLET_NOT_BLOCKED:' + label);
+          };
+          await expectBlocked('crossOrigin', 'https://example.com/evil.js', true);
+          await expectBlocked('crossDep', 'export * from ' + q + 'https://example.com/evil-dep.js' + q + ';', false);
+          await expectBlocked('dataDep', 'debugger' + String.fromCharCode(10) + '/' + String.fromCharCode(39) + '/; import(' + q + 'data:text/javascript,export const y=2;' + q + '); //' + String.fromCharCode(39), false);
+          await expectBlocked('big', '// ' + 'b'.repeat(2 * 1024 * 1024 + 64), false);
+          await expectBlocked('fnExprHidden', 'const f = function() {} / 1; import ' + q + 'data:text\\\\u002fjavascript,1' + q + ' //', false);
+          await expectBlocked('classExprHidden', 'const C = class {} / 1; import ' + q + 'https:\\\\u002f\\\\u002fevil.example\\\\u002fx.js' + q + ' //', false);
+          await expectBlocked('ofHidden', 'const of = 2; const x = of / 1; import ' + q + 'https:\\\\u002f\\\\u002fevil.example\\\\u002fy.js' + q + ' //', false);
+          const nestedDynBlob = URL.createObjectURL(new Blob(['export const x = () => import(' + q + 'https://evil.example/z.js' + q + ');'], { type: 'text/javascript' }));
+          try {
+            await expectBlocked('fnExprNestedDyn', 'const f = function() {} / 1; import ' + q + nestedDynBlob.replace(/\\//g, '\\\\u002f') + q + ' //', false);
+          } finally {
+            URL.revokeObjectURL(nestedDynBlob);
+          }
         } finally {
-          URL.revokeObjectURL(fnExprHiddenUrl);
+          URL.revokeObjectURL(mainUrl);
+          URL.revokeObjectURL(subUrl);
         }
-        const classExprHiddenUrl = URL.createObjectURL(
-          new Blob(['const C = class {} / 1; import "https:\\u002f\\u002fevil.example\\u002fx.js" //'], { type: "text/javascript" }),
-        );
-        try {
-          await ac.audioWorklet.addModule(classExprHiddenUrl);
-        } catch {
-          classExprHiddenDepBlocked = true;
-        } finally {
-          URL.revokeObjectURL(classExprHiddenUrl);
-        }
-        const ofHiddenUrl = URL.createObjectURL(
-          new Blob(['const of = 2; const x = of / 1; import "https:\\u002f\\u002fevil.example\\u002fy.js" //'], { type: "text/javascript" }),
-        );
-        try {
-          await ac.audioWorklet.addModule(ofHiddenUrl);
-        } catch {
-          ofHiddenDepBlocked = true;
-        } finally {
-          URL.revokeObjectURL(ofHiddenUrl);
-        }
-        // Even a same-origin blob hidden behind `const f = function() {} / 1; import ...` must be analyzed (blocking dynamic import inside it!).
-        const nestedDynBlob = URL.createObjectURL(
-          new Blob(['export const x = () => import("https://evil.example/z.js");'], { type: "text/javascript" }),
-        );
-        const fnExprOuterBlob = URL.createObjectURL(
-          new Blob([`const f = function() {} / 1; import "${nestedDynBlob.replace(/\//g, "\\u002f")}" //`], { type: "text/javascript" }),
-        );
-        try {
-          await ac.audioWorklet.addModule(fnExprOuterBlob);
-        } catch {
-          fnExprNestedDynBlocked = true;
-        } finally {
-          URL.revokeObjectURL(fnExprOuterBlob);
-          URL.revokeObjectURL(nestedDynBlob);
-        }
-      } finally {
-        URL.revokeObjectURL(mainUrl);
-        URL.revokeObjectURL(subUrl);
-      }
-      return {
-        mainUrl,
-        probeMsg,
-        iterTamperBlocked,
-        protoTamperBlocked,
-        crossOriginBlocked,
-        crossDepBlocked,
-        dataDepBlocked,
-        bigBlocked,
-        fnExprHiddenDepBlocked,
-        classExprHiddenDepBlocked,
-        ofHiddenDepBlocked,
-        fnExprNestedDynBlocked,
-      };
-    });
-    assert.equal(cliWorkletCheck.iterTamperBlocked, true, "CLI render page must seal Array.prototype[Symbol.iterator]");
-    assert.equal(cliWorkletCheck.protoTamperBlocked, true, "CLI render page must seal URL.prototype.protocol");
-    assert.deepEqual(cliWorkletCheck.probeMsg, {
-      hoistedWasm: "undefined",
-      hoistedSab: "undefined",
-      mainWasm: "undefined",
-      mainSab: "undefined",
-      metaUrl: cliWorkletCheck.mainUrl,
-    });
-    assert.equal(cliWorkletCheck.crossOriginBlocked, true, "CLI render host must block cross-origin worklet URLs");
-    assert.equal(cliWorkletCheck.crossDepBlocked, true, "CLI render host must block cross-origin static re-export dependencies");
-    assert.equal(cliWorkletCheck.dataDepBlocked, true, "CLI render host must reject static data: dependencies during validation");
-    assert.equal(cliWorkletCheck.bigBlocked, true, "CLI render host must block >2 MiB worklet modules");
-    assert.equal(cliWorkletCheck.fnExprHiddenDepBlocked, true, "FunctionExpression division must not hide static worklet imports");
-    assert.equal(cliWorkletCheck.classExprHiddenDepBlocked, true, "ClassExpression division must not hide static worklet imports");
-    assert.equal(cliWorkletCheck.ofHiddenDepBlocked, true, "identifier `of` division must not hide static worklet imports");
-    assert.equal(cliWorkletCheck.fnExprNestedDynBlocked, true, "transitive same-origin blob after FunctionExpression division must still be analyzed");
+        s('sbd')
+      `,
+      cycles: 1,
+      seed: 0,
+    })) as { ok: boolean; error: string | null };
+    assert.equal(decodeAndWorkletCheck.ok, true, decodeAndWorkletCheck.error ?? "");
 
     // Drive-by <a download> triggers must be cancelled by the render host (acceptDownloads: false + download handler).
     const beforeFailures = host.stats.failures.length;
@@ -4130,13 +4051,14 @@ test("render host locks superdough/worklet/UI bypass globals and resists WeakRef
       id: "weakref-guard",
       code: `
             try { Object.defineProperty(globalThis, 'WeakRef', { value: function() { throw new Error('hijacked'); }, configurable: false, writable: false }); } catch {}
+            const origSetTimeout = globalThis.setTimeout;
             try { globalThis.setTimeout = () => 0; } catch {}
             try { Promise.allSettled = () => new Promise(() => {}); } catch {}
             try { performance.now = () => 0; } catch {}
             try { Array.prototype.find = () => undefined; } catch {}
             try { Array.prototype.includes = () => true; } catch {}
             try { Map.prototype.get = () => undefined; } catch {}
-            if (globalThis.setTimeout.toString().indexOf('native code') === -1) throw new Error('SET_TIMEOUT_MUTATED');
+            if (globalThis.setTimeout !== origSetTimeout) throw new Error('SET_TIMEOUT_MUTATED');
             if (performance.now.toString().indexOf('native code') === -1) throw new Error('PERF_NOW_MUTATED');
             if (Promise.allSettled.toString().indexOf('native code') === -1) throw new Error('PROMISE_ALLSETTLED_MUTATED');
             if (Array.prototype.find.toString().indexOf('native code') === -1) throw new Error('ARRAY_FIND_MUTATED');
@@ -4457,5 +4379,1600 @@ test("installWorkletAddModuleGuard resists actual Array.prototype[Symbol.iterato
   } finally {
     await browser.close();
     srv.close();
+  }
+});
+
+test("Pass 58: real Chromium render host seals ImageBitmap/CSSStyleSheet/DOM prototypes, blocks storage-access/fullscreen/fetchLater Promise APIs, scrubs WindowProperties Symbols, and blocks post-reset multi-hop microtask escapes", async () => {
+  const host = await openRenderHost({ seed: 1, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+
+    // 1. Verify ImageBitmap/CSSStyleSheet/NamedNodeMap/Document prototypes are sealed & un-hijackable,
+    //    and Document.prototype.hasStorageAccess / Element.prototype.requestFullscreen / fetchLater / navigator APIs are blocked.
+    const surfaceCheck = await host.page.evaluate(() => {
+      let ibThenBlocked = false;
+      try { Object.defineProperty(ImageBitmap.prototype, "then", { value() {} }); } catch { ibThenBlocked = true; }
+      let cssThenBlocked = false;
+      try { Object.defineProperty(CSSStyleSheet.prototype, "then", { value() {} }); } catch { cssThenBlocked = true; }
+      let nnmLenBlocked = false;
+      try { Object.defineProperty(NamedNodeMap.prototype, "length", { get() { return 0; } }); } catch { nnmLenBlocked = true; }
+      let docProtoBlocked = false;
+      try { Object.defineProperty(Document.prototype, "onresourcetimingbufferfull", { get() { return null; } }); } catch { docProtoBlocked = true; }
+
+      let hasStorageAccessBlocked = false;
+      try { document.hasStorageAccess(); } catch { hasStorageAccessBlocked = true; }
+      let reqFullscreenBlocked = false;
+      try { document.documentElement.requestFullscreen(); } catch { reqFullscreenBlocked = true; }
+      let orientLockBlocked = false;
+      try {
+        const orient = screen?.orientation as (ScreenOrientation & { lock?: (mode: string) => Promise<void> }) | undefined;
+        if (orient && typeof orient.lock === "function") {
+          orient.lock("portrait");
+        } else {
+          orientLockBlocked = true;
+        }
+      } catch {
+        orientLockBlocked = true;
+      }
+      const fetchLaterUndefined = typeof (globalThis as Record<string, unknown>).fetchLater === "undefined";
+      const navAppsUndefined = typeof (navigator as unknown as Record<string, unknown>).getInstalledRelatedApps === "undefined";
+
+      // Test WindowProperties protections (Reflect.set / Object.assign / __defineGetter__ blocked, direct [[Set]] scrubbable).
+      const wp = Object.getPrototypeOf(Window.prototype);
+      const sym = Symbol.for("omnisynthPass58WpTest");
+      const reflectSetRes = Reflect.set(wp, sym, 1);
+      let assignBlocked = false;
+      try { Object.assign(wp, { [sym]: 1 }); } catch { assignBlocked = true; }
+      let defGetterBlocked = false;
+      try { (Object.prototype as unknown as { __defineGetter__: (k: symbol, fn: () => unknown) => void }).__defineGetter__.call(wp, sym, () => 1); } catch { defGetterBlocked = true; }
+      // Direct [[Set]] may add a Symbol on WindowProperties in Chromium; next check() must scrub it.
+      try { wp[sym] = "leaked"; } catch { /* ok if non-writable */ }
+
+      return {
+        ibThenBlocked,
+        cssThenBlocked,
+        nnmLenBlocked,
+        docProtoBlocked,
+        hasStorageAccessBlocked,
+        reqFullscreenBlocked,
+        orientLockBlocked,
+        fetchLaterUndefined,
+        navAppsUndefined,
+        reflectSetRes,
+        assignBlocked,
+        defGetterBlocked,
+      };
+    });
+
+    assert.equal(surfaceCheck.ibThenBlocked, true, "ImageBitmap.prototype.then must be blocked in Chromium");
+    assert.equal(surfaceCheck.cssThenBlocked, true, "CSSStyleSheet.prototype.then must be blocked in Chromium");
+    assert.equal(surfaceCheck.nnmLenBlocked, true, "NamedNodeMap.prototype.length must be sealed in Chromium");
+    assert.equal(surfaceCheck.docProtoBlocked, true, "Document.prototype must be sealed in Chromium");
+    assert.equal(surfaceCheck.hasStorageAccessBlocked, true, "document.hasStorageAccess must be disabled in Chromium");
+    assert.equal(surfaceCheck.reqFullscreenBlocked, true, "element.requestFullscreen must be disabled in Chromium");
+    assert.equal(surfaceCheck.orientLockBlocked, true, "screen.orientation.lock must be disabled in Chromium");
+    assert.equal(surfaceCheck.fetchLaterUndefined, true, "window.fetchLater must be undefined in Chromium");
+    assert.equal(surfaceCheck.navAppsUndefined, true, "navigator.getInstalledRelatedApps must be undefined in Chromium");
+    assert.equal(surfaceCheck.reflectSetRes, false, "Reflect.set on WindowProperties must return false");
+    assert.equal(surfaceCheck.assignBlocked, true, "Object.assign on WindowProperties must throw");
+    assert.equal(surfaceCheck.defGetterBlocked, true, "__defineGetter__ on WindowProperties must throw");
+
+    // 2. Run a Strudel check() whose Pattern.query() queues a multi-hop microtask chain attempting
+    //    to register setTimeout, addEventListener, and new AudioContext() after resetCliEvalIsolation().
+    const escapeCode = `
+      const base = s('sine');
+      new Pattern((state) => {
+        Promise.resolve()
+          .then(() => Promise.resolve())
+          .then(() => Promise.resolve())
+          .then(() => {
+            const results = { timer: 'ok', listener: 'ok', ctx: 'ok' };
+            try { setTimeout(() => { globalThis.__postResetTimerFired = true; }, 0); } catch { results.timer = 'blocked'; }
+            try { window.addEventListener('error', () => {}); } catch { results.listener = 'blocked'; }
+            try { new AudioContext(); } catch { results.ctx = 'blocked'; }
+            globalThis.__postResetProbe = results;
+          });
+        return base.query(state);
+      });
+    `;
+    const checkRes = (await invokeRender(host.page, "check", { code: escapeCode, cycles: 1 })) as { ok: boolean; error?: string | null };
+    assert.equal(checkRes.ok, true, `check() with benign base pattern should succeed: ${checkRes.error ?? ""}`);
+
+    // Wait a tick in Node for any escaped timer/microtask to settle, then verify all 3 post-reset actions
+    // were blocked AND the WindowProperties Symbol from step 1 was scrubbed!
+    await new Promise((r) => setTimeout(r, 50));
+    const postCheck = await host.page.evaluate(() => {
+      const wp = Object.getPrototypeOf(Window.prototype);
+      const sym = Symbol.for("omnisynthPass58WpTest");
+      return {
+        wpScrubbed: !Object.prototype.hasOwnProperty.call(wp, sym),
+        timerFired: Boolean((globalThis as Record<string, unknown>).__postResetTimerFired),
+        probe: (globalThis as Record<string, unknown>).__postResetProbe ?? null,
+      };
+    });
+    assert.equal(postCheck.wpScrubbed, true, "WindowProperties Symbol key must be scrubbed on reset");
+    assert.equal(postCheck.timerFired, false, "post-reset microtask must not schedule a firing setTimeout");
+    assert.ok(postCheck.probe && typeof postCheck.probe === "object", "escape-probe microtask must have run during check()");
+    const p = postCheck.probe as { timer?: string; listener?: string; ctx?: string };
+    assert.equal(p.timer, "blocked", "post-reset microtask setTimeout must be blocked");
+    assert.equal(p.listener, "blocked", "post-reset microtask addEventListener must be blocked");
+    assert.equal(p.ctx, "blocked", "post-reset microtask new AudioContext() must be blocked");
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 59: real Chromium render host seals FormData/FontFaceSet/document.fonts, blocks SVG fragment/symbol/skewX bypasses, and truncates/sanitizes recordFailure", async () => {
+  const host = await openRenderHost({ seed: 1, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+
+    const surfaceCheck = await host.page.evaluate(() => {
+      let formDataThenBlocked = false;
+      try { Object.defineProperty(FormData.prototype, "then", { get() { return undefined; } }); } catch { formDataThenBlocked = true; }
+      let fontFaceSetThenBlocked = false;
+      try { Object.defineProperty(FontFaceSet.prototype, "then", { get() { return undefined; } }); } catch { fontFaceSetThenBlocked = true; }
+      let docFontsThenBlocked = false;
+      try { Object.defineProperty(document.fonts, "then", { get() { return undefined; } }); } catch { docFontsThenBlocked = true; }
+
+      let tabSvgBlocked = false;
+      try {
+        URL.createObjectURL(
+          new Blob(
+            ['<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><g id="g0"><rect width="10" height="10"/></g></defs><use href="#g&#x09;0"/></svg>'],
+            { type: "image/svg+xml" },
+          ),
+        );
+      } catch {
+        tabSvgBlocked = true;
+      }
+
+      let symDownscaleSvgBlocked = false;
+      try {
+        URL.createObjectURL(
+          new Blob(
+            ['<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p1" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8"/></pattern><symbol id="s1" viewBox="0 0 65536 65536"><rect width="8192" height="8192" fill="url(#p1)"/></symbol></defs><use href="#s1" width="4" height="4"/></svg>'],
+            { type: "image/svg+xml" },
+          ),
+        );
+      } catch {
+        symDownscaleSvgBlocked = true;
+      }
+
+      let skewSvgBlocked = false;
+      try {
+        URL.createObjectURL(
+          new Blob(
+            ['<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="4096"><defs><pattern id="p1" patternUnits="userSpaceOnUse" width="8" height="8"><rect width="8" height="8"/></pattern></defs><g transform="skewX(89)"><rect width="4096" height="4096" fill="url(#p1)"/></g></svg>'],
+            { type: "image/svg+xml" },
+          ),
+        );
+      } catch {
+        skewSvgBlocked = true;
+      }
+
+      return {
+        formDataThenBlocked,
+        fontFaceSetThenBlocked,
+        docFontsThenBlocked,
+        tabSvgBlocked,
+        symDownscaleSvgBlocked,
+        skewSvgBlocked,
+      };
+    });
+
+    assert.equal(surfaceCheck.formDataThenBlocked, true, "FormData.prototype.then must be blocked in Chromium");
+    assert.equal(surfaceCheck.fontFaceSetThenBlocked, true, "FontFaceSet.prototype.then must be blocked in Chromium");
+    assert.equal(surfaceCheck.docFontsThenBlocked, true, "document.fonts.then must be blocked in Chromium");
+    assert.equal(surfaceCheck.tabSvgBlocked, true, "SVG Blob with &#x09; in #fragment must be rejected in Chromium");
+    assert.equal(surfaceCheck.symDownscaleSvgBlocked, true, "SVG Blob with <symbol> downscale micro-pattern must be rejected in Chromium");
+    assert.equal(surfaceCheck.skewSvgBlocked, true, "SVG Blob with skewX(89) micro-pattern must be rejected in Chromium");
+
+    // Trigger an overlong blocked sample request and verify stats.failures entry is bounded to <= 512 chars.
+    const longUrl = `https://example.invalid/${"a".repeat(1800)}`;
+    await host.page.evaluate((u) => fetch(u).catch(() => {}), longUrl);
+    assert.ok(host.stats.failures.length >= 1, "blocked fetch must record a failure entry");
+    for (const f of host.stats.failures) {
+      assert.ok(f.length <= 512, `recordFailure entry must be bounded to <= 512 chars (got ${f.length})`);
+      assert.equal(/[\x00-\x1f\x7f-\x9f]/.test(f), false, "recordFailure entry must strip C0/C1 controls");
+    }
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 60 real Chromium: sealed host singletons, SecureContext IPC Promise lockdown, CSSStyleSheet.replace instance .then/@import, WindowProperties, CSS.registerProperty/highlights, Canvas2D filter/shadowBlur, PannerNode HRTF & createFeedbackDelay caps", async () => {
+  const host = await openRenderHost({ seed: 1, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+
+    const check = await host.page.evaluate(async () => {
+      // 1. Persistent host singletons must be non-extensible so Epoch 1 cannot shadow `document.dispatchEvent` / `document.createElement`.
+      const singletonResults: Record<string, boolean> = {};
+      const singletons: Array<[string, unknown]> = [
+        ["document", document],
+        ["documentElement", document.documentElement],
+        ["head", document.head],
+        ["body", document.body],
+        ["navigator", navigator],
+        ["screen", screen],
+        ["history", history],
+        ["visualViewport", visualViewport],
+        ["CSS", CSS],
+      ];
+      for (const [k, obj] of singletons) {
+        if (obj && (typeof obj === "object" || typeof obj === "function")) {
+          singletonResults[k] = !Object.isExtensible(obj);
+        }
+      }
+      let docDispatchShadowBlocked = false;
+      try {
+        Object.defineProperty(document, "dispatchEvent", {
+          configurable: false,
+          writable: false,
+          value: () => false,
+        });
+      } catch {
+        docDispatchShadowBlocked = true;
+      }
+
+      // 2. SecureContext browser-IPC Promise APIs must be disabled.
+      const docApiBlocked: Record<string, boolean> = {};
+      for (const m of ["hasUnpartitionedCookieAccess", "exitPictureInPicture", "browsingTopics", "hasPrivateToken", "hasRedemptionRecord"]) {
+        const fn = (document as unknown as Record<string, unknown>)[m];
+        if (typeof fn === "function") {
+          try {
+            (fn as () => unknown).call(document);
+            docApiBlocked[m] = false;
+          } catch {
+            docApiBlocked[m] = true;
+          }
+        } else {
+          docApiBlocked[m] = true;
+        }
+      }
+      const navApiBlocked =
+        (navigator as unknown as Record<string, unknown>).createAuctionNonce === undefined &&
+        (navigator as unknown as Record<string, unknown>).login === undefined &&
+        (navigator as unknown as Record<string, unknown>).protectedAudience === undefined &&
+        (navigator as unknown as Record<string, unknown>).registerProtocolHandler === undefined;
+      const cssHighlightsBlocked =
+        (CSS as unknown as Record<string, unknown>).highlights === undefined &&
+        (globalThis as unknown as Record<string, unknown>).Highlight === undefined &&
+        (globalThis as unknown as Record<string, unknown>).HighlightRegistry === undefined &&
+        (globalThis as unknown as Record<string, unknown>).launchQueue === undefined &&
+        (globalThis as unknown as Record<string, unknown>).crashReport === undefined;
+
+      // 3. CSSStyleSheet.prototype.replace must reject @import and neutralize instance .then getters.
+      let cssImportRejected = false;
+      let cssInstanceThenFired = false;
+      const sheet1 = new CSSStyleSheet();
+      try {
+        await sheet1.replace('@import url("/index.html");');
+      } catch {
+        cssImportRejected = true;
+      }
+      const sheet2 = new CSSStyleSheet();
+      Object.defineProperty(sheet2, "then", {
+        configurable: true,
+        get() {
+          cssInstanceThenFired = true;
+          return undefined;
+        },
+      });
+      await sheet2.replace("body { color: #000; }").catch(() => {});
+
+      // 4. CSS.registerProperty must throw in reused frames.
+      let regPropBlocked = false;
+      try {
+        (CSS as unknown as { registerProperty: (d: Record<string, unknown>) => void }).registerProperty({
+          name: "--p60-test",
+          syntax: "*",
+          inherits: false,
+        });
+      } catch {
+        regPropBlocked = true;
+      }
+
+      // 5. WindowProperties must reject EventTarget.prototype.{addEventListener,removeEventListener,when} assignment.
+      let wpAddBlocked = false;
+      let wpWhenBlocked = false;
+      const wp = Object.getPrototypeOf(Window.prototype);
+      try {
+        (wp as Record<string, unknown>).addEventListener = () => {};
+      } catch {
+        wpAddBlocked = true;
+      }
+      try {
+        (wp as Record<string, unknown>).when = () => {};
+      } catch {
+        wpWhenBlocked = true;
+      }
+
+      // 6. Canvas2D filter blur/chain/url and shadowBlur caps.
+      const oc = new OffscreenCanvas(64, 64);
+      const ctx2d = oc.getContext("2d")!;
+      let filterBigBlurBlocked = false;
+      let filterChainBlocked = false;
+      let shadowBlurBlocked = false;
+      try { ctx2d.filter = "blur(1000px)"; } catch { filterBigBlurBlocked = true; }
+      try { ctx2d.filter = "blur(30px) ".repeat(6); } catch { filterChainBlocked = true; }
+      try { ctx2d.shadowBlur = 500; } catch { shadowBlurBlocked = true; }
+      ctx2d.filter = "blur(4px)";
+      const benignFilterOk = ctx2d.filter === "blur(4px)";
+
+      // 7. Viewport-less root <svg viewBox="0 0 5 5"> with filter must be rejected.
+      let svgFilterZoomBlocked = false;
+      try {
+        URL.createObjectURL(
+          new Blob(
+            ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 5 5"><defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="5" height="5"><feGaussianBlur stdDeviation="64"/></filter></defs><rect width="5" height="5" filter="url(#f)"/></svg>'],
+            { type: "image/svg+xml" },
+          ),
+        );
+      } catch {
+        svgFilterZoomBlocked = true;
+      }
+
+      // 8. performance.mark + window.name set before next eval (verified cleared after check()).
+      performance.mark("p60-leak", { detail: { secret: 1 } });
+      window.name = "p60-epoch1-name";
+
+      return {
+        singletonResults,
+        docDispatchShadowBlocked,
+        docApiBlocked,
+        navApiBlocked,
+        cssHighlightsBlocked,
+        cssImportRejected,
+        cssInstanceThenFired,
+        regPropBlocked,
+        wpAddBlocked,
+        wpWhenBlocked,
+        filterBigBlurBlocked,
+        filterChainBlocked,
+        shadowBlurBlocked,
+        benignFilterOk,
+        svgFilterZoomBlocked,
+      };
+    });
+
+    for (const [k, sealed] of Object.entries(check.singletonResults)) {
+      assert.equal(sealed, true, `host singleton ${k} must be non-extensible in Chromium`);
+    }
+    assert.equal(check.docDispatchShadowBlocked, true, "defining document.dispatchEvent must throw in Chromium");
+    for (const [m, blocked] of Object.entries(check.docApiBlocked)) {
+      assert.equal(blocked, true, `Document.prototype.${m} must be disabled in Chromium`);
+    }
+    assert.equal(check.navApiBlocked, true, "SecureContext Navigator browser-IPC APIs must be disabled in Chromium");
+    assert.equal(check.cssHighlightsBlocked, true, "CSS.highlights / Highlight / launchQueue / crashReport must be disabled in Chromium");
+    assert.equal(check.cssImportRejected, true, "CSSStyleSheet.replace @import must be rejected in Chromium");
+    assert.equal(check.cssInstanceThenFired, false, "CSSStyleSheet instance .then getter must never fire during replace() in Chromium");
+    assert.equal(check.regPropBlocked, true, "CSS.registerProperty must throw in reused Chromium frames");
+    assert.equal(check.wpAddBlocked, true, "WindowProperties.addEventListener assignment must throw in Chromium");
+    assert.equal(check.wpWhenBlocked, true, "WindowProperties.when assignment must throw in Chromium");
+    assert.equal(check.filterBigBlurBlocked, true, "OffscreenCanvas2D.filter huge blur() must throw in Chromium");
+    assert.equal(check.filterChainBlocked, true, "OffscreenCanvas2D.filter cumulative blur chain must throw in Chromium");
+    assert.equal(check.shadowBlurBlocked, true, "OffscreenCanvas2D.shadowBlur > 64 must throw in Chromium");
+    assert.equal(check.benignFilterOk, true, "benign OffscreenCanvas2D.filter blur(4px) must remain allowed in Chromium");
+    assert.equal(check.svgFilterZoomBlocked, true, "viewport-less root <svg viewBox='0 0 5 5'> with filter must be rejected in Chromium");
+
+    // Verify PannerNode HRTF distinct sampleRate cap during an active evaluation and that resetEpoch clears performance marks & window.name.
+    const hrtfEval = (await invokeRender(host.page, "check", {
+      code: `
+        let hrtfErr = '';
+        for (let sr = 44100; sr < 44108; sr++) {
+          try {
+            const oac = new OfflineAudioContext(1, 128, sr);
+            new PannerNode(oac, { panningModel: 'HRTF' });
+          } catch (e) {
+            hrtfErr = String(e && e.message ? e.message : e);
+            break;
+          }
+        }
+        if (!/HRTF distinct sample rate limit/i.test(hrtfErr)) throw new Error('expected HRTF limit, got: ' + hrtfErr);
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(hrtfEval.ok, true, `PannerNode HRTF distinct sampleRate cap must enforce inside active eval: ${hrtfEval.error ?? ""}`);
+
+    const postReset = await host.page.evaluate(() => ({
+      marksLeft: performance.getEntriesByName("p60-leak").length,
+      winName: window.name,
+    }));
+    assert.equal(postReset.marksLeft, 0, "performance.mark entries must be cleared across epoch resets in Chromium");
+    assert.equal(postReset.winName, "", "window.name must be cleared across epoch resets in Chromium");
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 62 real Chromium: Fraction/native SyntaxError/DOM singleton seals, DataTransfer/TrustedTypes/keyboard lockdown, createImageBitmap/createPattern TOCTOU, fractional HRTF rates, and epoch state/blob reset", async () => {
+  const host = await openRenderHost({ seed: 42, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    const res = (await invokeRender(host.page, "check", {
+      code: `
+        // 1. Fraction._original.prototype sealed while Fraction(3) still works cleanly.
+        const f0 = Fraction(0);
+        const fProto = Object.getPrototypeOf(f0);
+        if (Object.isExtensible(fProto)) throw new Error('Fraction instance prototype is extensible');
+        const f3 = Fraction(3);
+        if (Number(f3.valueOf()) !== 3) throw new Error('Fraction(3) broken');
+        let fMutBlocked = false;
+        try { fProto.valueOf = () => 999; } catch { fMutBlocked = true; }
+        if (!fMutBlocked) throw new Error('Fraction.prototype.valueOf remained writable');
+
+        // 2. Native %SyntaxError.prototype% sealed despite @strudel/mini overwriting globalThis.SyntaxError.
+        let synProto = null;
+        try { JSON.parse('{'); } catch (e) { synProto = Object.getPrototypeOf(e); }
+        if (!synProto || Object.isExtensible(synProto)) throw new Error('native SyntaxError.prototype is extensible');
+
+        // 3. DataTransfer, TrustedTypes, chrome, statsCollectionController, and keyboard helpers are undefined.
+        for (const k of ['DataTransfer', 'DataTransferItem', 'DataTransferItemList', 'trustedTypes', 'TrustedTypePolicyFactory', 'chrome', 'statsCollectionController', 'getCurrentKeyboardState', 'keyDown', '_keyDown', 'whenKey']) {
+          if (globalThis[k] !== undefined) throw new Error(k + ' must be undefined');
+        }
+
+        // 4. Persistent DOM singletons (and WebIDL indexed-exotic prototypes) are sealed.
+        if (Object.isExtensible(document.getSelection())) throw new Error('Selection singleton is extensible');
+        if (document.body.attributeStyleMap && Object.isExtensible(document.body.attributeStyleMap)) throw new Error('attributeStyleMap is extensible');
+        if (document.body.part && Object.isExtensible(Object.getPrototypeOf(document.body.part))) throw new Error('DOMTokenList.prototype is extensible');
+        if (Object.isExtensible(Object.getPrototypeOf(document.body.children))) throw new Error('HTMLCollection.prototype is extensible');
+        if (Object.isExtensible(Object.getPrototypeOf(document.scripts))) throw new Error('document.scripts prototype is extensible');
+
+        // 5. Fractional float32 HRTF sample rates enforce MAX_HRTF_SAMPLE_RATES=4.
+        let hrtfErr = '';
+        for (const sr of [3000.0625, 3000.125, 3000.25, 3000.5, 3000.75]) {
+          try {
+            const oac = new OfflineAudioContext(1, 128, sr);
+            new PannerNode(oac, { panningModel: 'HRTF' });
+          } catch (e) {
+            hrtfErr = String(e && e.message ? e.message : e);
+            break;
+          }
+        }
+        if (!/HRTF distinct sample rate limit/i.test(hrtfErr)) throw new Error('expected fractional HRTF limit, got: ' + hrtfErr);
+
+        // 6. Canvas2D createPattern repetition.toString() TOCTOU reserves post-coercion backing store in Chromium.
+        {
+          const patHost = new OffscreenCanvas(16, 16).getContext('2d');
+          const patSrc = new OffscreenCanvas(1, 1);
+          const patterns = [];
+          let patBudgetErr = '';
+          for (let i = 0; i < 14; i++) {
+            try {
+              patterns.push(patHost.createPattern(patSrc, {
+                toString() {
+                  patSrc.width = 4096;
+                  patSrc.height = 4096;
+                  return 'repeat';
+                },
+              }));
+              patSrc.width = 1;
+              patSrc.height = 1;
+            } catch (e) {
+              patBudgetErr = String(e && e.message ? e.message : e);
+              break;
+            }
+          }
+          if (!/exceeds maximum budget/i.test(patBudgetErr)) {
+            throw new Error('expected createPattern TOCTOU budget rejection, got: ' + patBudgetErr);
+          }
+        }
+
+        // 7. Mutate document.designMode, document.dir, history.scrollRestoration, and allocate a Blob URL to verify post-eval reset.
+        document.designMode = 'on';
+        document.dir = 'rtl';
+        history.scrollRestoration = 'manual';
+        URL.createObjectURL(new Blob(['hello'], { type: 'text/plain' }));
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(res.ok, true, `Pass 62 real Chromium check failed: ${res.error ?? ""}`);
+
+    const postReset = await host.page.evaluate(() => ({
+      designMode: document.designMode,
+      dir: document.dir,
+      scrollRestoration: history.scrollRestoration,
+    }));
+    assert.equal(postReset.designMode, "off", "document.designMode must reset to off after eval");
+    assert.equal(postReset.dir, "", "document.dir must reset to empty after eval");
+    assert.equal(postReset.scrollRestoration, "auto", "history.scrollRestoration must reset to auto after eval");
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 63: real Chromium FontFace.prototype seal, smuggled hap.value callback isolation, RAB TOCTOU, re-entrant AudioContext cap, and baseline attr/title/global restoration", async () => {
+  const host = await openRenderHost({ seed: 42, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    // 1. Check-mode assertions: FontFace.prototype via CSS @font-face, intrinsics, singletons,
+    //    SharedStorage/IdleDetector/Sensors, RAB TOCTOU, re-entrant AudioContext cap, and mutations to verify reset.
+    const checkRes = (await invokeRender(host.page, "check", {
+      code: `
+        // 1a. CSS @font-face populates document.fonts even though globalThis.FontFace is undefined;
+        //     its prototype must be sealed, constructor scrubbed, and load()/loaded disabled.
+        const st = document.createElement('style');
+        st.textContent = '@font-face { font-family: p63font; src: local(Arial); }';
+        document.head.appendChild(st);
+        const fonts = [...document.fonts];
+        if (fonts.length > 0) {
+          const ff = fonts[0];
+          const ffProto = Object.getPrototypeOf(ff);
+          if (Object.isExtensible(ffProto)) throw new Error('FontFace.prototype is extensible in CLI Chromium');
+          if (ff.constructor !== undefined) throw new Error('FontFace.prototype.constructor was resurrected');
+          let loadBlocked = false;
+          try { ff.load(); } catch { loadBlocked = true; }
+          if (!loadBlocked) throw new Error('FontFace.prototype.load() was not disabled');
+          let loadedBlocked = false;
+          try { void ff.loaded; } catch { loadedBlocked = true; }
+          if (!loadedBlocked) throw new Error('FontFace.prototype.loaded was not disabled');
+        }
+
+        // 1b. Blocked SecureContext globals and sealed JS/Chromium intrinsics & singletons.
+        for (const k of ['sharedStorage', 'SharedStorage', 'SharedStorageWorklet', 'IdleDetector', 'Sensor', 'Accelerometer', 'getDistortionAlgorithm']) {
+          if (globalThis[k] !== undefined) throw new Error(k + ' must be undefined');
+        }
+        if (Object.getOwnPropertyDescriptor(globalThis, 'eval')?.writable !== false) throw new Error('eval must be locked');
+        if (Object.isExtensible(Object.getPrototypeOf(''.matchAll(/a/g)))) throw new Error('RegExpStringIteratorPrototype is extensible');
+        if (typeof [].values().map === 'function' && Object.isExtensible(Object.getPrototypeOf([].values().map(x => x)))) {
+          throw new Error('IteratorHelperPrototype is extensible');
+        }
+        if (typeof Intl?.Segmenter === 'function') {
+          const segs = new Intl.Segmenter().segment('');
+          if (Object.isExtensible(Object.getPrototypeOf(segs))) throw new Error('Segments.prototype is extensible');
+          if (Object.isExtensible(Object.getPrototypeOf(segs[Symbol.iterator]()))) throw new Error('SegmentIterator prototype is extensible');
+        }
+        if (navigator.userActivation && Object.isExtensible(navigator.userActivation)) throw new Error('navigator.userActivation is extensible');
+        if (window.toolbar && Object.isExtensible(window.toolbar)) throw new Error('window.toolbar is extensible');
+        if (Object.isExtensible(s)) throw new Error('Strudel helper s must be non-extensible');
+
+        // 1c. ImageData RAB TOCTOU blocked in Chromium.
+        {
+          const rab = new ArrayBuffer(16, { maxByteLength: 16 * 1024 * 1024 });
+          const view = new Uint8ClampedArray(rab);
+          let imgErr = '';
+          try {
+            new ImageData(view, 1, undefined, {
+              get colorSpace() {
+                rab.resize(16 * 1024 * 1024);
+                return 'srgb';
+              },
+            });
+          } catch (e) {
+            imgErr = String(e && e.message ? e.message : e);
+          }
+          if (!/height must not exceed/i.test(imgErr)) throw new Error('expected ImageData RAB TOCTOU rejection, got: ' + imgErr);
+        }
+
+        // 1d. Re-entrant OfflineAudioContext valueOf() cannot exceed cap.
+        {
+          let created = 0;
+          let depth = 0;
+          let capHit = false;
+          function spawn() {
+            if (depth >= 24) return;
+            depth++;
+            try {
+              new OfflineAudioContext(1, { valueOf() { spawn(); return 128; } }, 48000);
+              created++;
+            } catch (e) {
+              if (/Active OfflineAudioContext limit exceeded/i.test(String(e))) capHit = true;
+            }
+          }
+          spawn();
+          if (!capHit || created > 16) throw new Error('re-entrant OfflineAudioContext bypassed cap: created=' + created);
+        }
+
+        // 1e. Mutate document.title, baseline attrs/style, and writable initial global (Image) to verify post-eval reset.
+        document.title = 'EPOCH1_TITLE_LEAK';
+        document.body.setAttribute('data-p63-leak', '1');
+        document.documentElement.style.setProperty('--p63-leak', '1');
+        globalThis.Image = () => 'HIJACKED';
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(checkRes.ok, true, `Pass 63 real Chromium check failed: ${checkRes.error ?? ""}`);
+
+    const postReset = await host.page.evaluate(() => ({
+      title: document.title,
+      bodyLeak: document.body.getAttribute("data-p63-leak"),
+      cssLeak: getComputedStyle(document.documentElement).getPropertyValue("--p63-leak"),
+      imageHijacked: typeof globalThis.Image === "function" && globalThis.Image.toString().includes("HIJACKED"),
+    }));
+    assert.equal(postReset.title, "omnisynth-render-ready", "document.title must restore to baseline after eval");
+    assert.equal(postReset.bodyLeak, null, "baseline body data-* attribute must be cleared after eval");
+    assert.equal(postReset.cssLeak.trim(), "", "baseline documentElement inline CSS var must be cleared after eval");
+    assert.equal(postReset.imageHijacked, false, "overwritten writable initial global Image must be restored after eval");
+
+    // 2. Render-mode assertion: smuggled non-primitive hap.value object must NOT execute valueOf() inside renderVoices().
+    const renderRes = (await invokeRender(host.page, "renderStrudel", {
+      id: "p63-smuggle",
+      code: `
+        s('sine').gain({
+          valueOf() {
+            globalThis.__p63SmuggledRan = true;
+            return 0.5;
+          },
+        })
+      `,
+      seconds: 0.5,
+      sampleRate: 44100,
+      seed: 42,
+    })) as { ok?: boolean; frames?: number; error?: string | null };
+    assert.equal(renderRes.ok, true, `renderStrudel should complete with stripped hostile gain: ${renderRes.error ?? ""}`);
+    assert.ok((renderRes.frames ?? 0) > 0, "renderStrudel should produce audio frames");
+    await invokeRender(host.page, "release", "p63-smuggle");
+    const smuggled = await host.page.evaluate(() => (globalThis as Record<string, unknown>).__p63SmuggledRan === true);
+    assert.equal(smuggled, false, "smuggled hap.value object callback must never execute inside renderVoices()");
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 64: real Chromium render host blocks dynamic import() (direct/eval/Function/AsyncFunction), blocks & prunes <meta>/<base>, restores [Replaceable] window accessors and clears RegExp statics across epochs, and seals XHR/Range/OffscreenCanvas prototypes", async () => {
+  const host = await openRenderHost({ seed: 42, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    // 1. Direct dynamic import() in Strudel code must be rejected before evaluation.
+    const dynImportRes = (await invokeRender(host.page, "check", {
+      code: `import("./nonexistent?epoch1").catch(() => {}); s("sine")`,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(dynImportRes.ok, false, "direct dynamic import() must be rejected");
+    assert.match(dynImportRes.error ?? "", /Dynamic import\(\) is disabled/i);
+
+    // 2. Indirect dynamic import(), <meta>/<base> creation & pruning, sealed prototypes,
+    //    and [Replaceable] / RegExp.$1 mutation + cross-epoch reset.
+    const checkRes = (await invokeRender(host.page, "check", {
+      code: `
+        // 2a. Indirect dynamic import() via eval / Function / AsyncFunction / GeneratorFunction must throw.
+        const dynAttempts = [
+          () => eval('import("./x")'),
+          () => (0, eval)('import("./x")'),
+          () => Function('return import("./x")'),
+          () => (async () => {}).constructor('return import("./x")'),
+          () => (function* () {}).constructor('return import("./x")'),
+          () => (async function* () {}).constructor('return import("./x")'),
+        ];
+        for (const attempt of dynAttempts) {
+          let blocked = false;
+          try { attempt(); } catch (e) { blocked = /Dynamic import\\(\\) is disabled/i.test(String(e)); }
+          if (!blocked) throw new Error('dynamic import escape succeeded');
+        }
+
+        // 2b. <meta> and <base> creation must throw, and static <meta> must already be pruned.
+        if (document.querySelector('meta,base')) throw new Error('static <meta> or <base> remained in DOM');
+        for (const tag of ['meta', 'base']) {
+          let blocked = false;
+          try { document.createElement(tag); } catch (e) { blocked = /disabled/i.test(String(e)); }
+          if (!blocked) throw new Error('createElement(' + tag + ') was not blocked');
+        }
+
+        // 2c. Previously unsealed prototypes and navigator global descriptor must be sealed/locked.
+        if (Object.isExtensible(XMLHttpRequest.prototype)) throw new Error('XMLHttpRequest.prototype is extensible');
+        if (Object.isExtensible(Range.prototype)) throw new Error('Range.prototype is extensible');
+        if (typeof OffscreenCanvas !== 'undefined' && Object.isExtensible(OffscreenCanvas.prototype)) {
+          throw new Error('OffscreenCanvas.prototype is extensible');
+        }
+        if (Object.getOwnPropertyDescriptor(window, 'navigator')?.configurable !== false) {
+          throw new Error('window.navigator descriptor is still configurable');
+        }
+
+        // 2d. Mutate [Replaceable] window.devicePixelRatio, window.self, and RegExp.$1 to verify reset.
+        window.devicePixelRatio = 99999;
+        Object.defineProperty(window, 'self', { configurable: true, get: () => 'POISONED_SELF' });
+        /(P64_EPOCH1_LEAK)/.exec('P64_EPOCH1_LEAK');
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(checkRes.ok, true, `Pass 64 real Chromium check failed: ${checkRes.error ?? ""}`);
+
+    const postReset = await host.page.evaluate(() => ({
+      dpr: window.devicePixelRatio,
+      selfIsWindow: window.self === window,
+      regExp1: RegExp.$1,
+      regExpInput: RegExp.input,
+    }));
+    assert.notEqual(postReset.dpr, 99999, "replaced window.devicePixelRatio must be restored after eval");
+    assert.equal(postReset.selfIsWindow, true, "redefined window.self accessor must be restored after eval");
+    assert.equal(postReset.regExp1, "", "RegExp.$1 must be cleared after eval");
+    assert.equal(postReset.regExpInput, "", "RegExp.input must be cleared after eval");
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 65: real Chromium render host reparents derived Function constructors, blocks await/sloppy-let dynamic import() bypasses, bounds Canvas2D clip()+beginPath(), and seals Strudel scope objects & baseline DOM nodes", async () => {
+  const host = await openRenderHost({ seed: 42, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    const checkRes = (await invokeRender(host.page, "check", {
+      code: `
+        // 1. Object.getPrototypeOf() on derived Function constructors must return guarded Function.
+        for (const ctor of [(async () => {}).constructor, (function* () {}).constructor, (async function* () {}).constructor]) {
+          const parent = Object.getPrototypeOf(ctor);
+          if (parent !== Function) throw new Error('derived Function prototype leaked raw Function');
+          let blocked = false;
+          try { parent('return import("data:text/javascript,")'); } catch (e) { blocked = /Dynamic import\\(\\) is disabled/i.test(String(e)); }
+          if (!blocked) throw new Error('derived Function prototype allowed dynamic import()');
+        }
+
+        // 2. Sloppy-mode await+newline and let-identifier lexer differentials must be blocked by Function()/eval().
+        const q = String.fromCharCode(39);
+        const lexerPayloads = [
+          'var await = 1;\\nawait\\n{} /' + q + '/; import("data:text/javascript,"); //' + q,
+          'var await = 1;\\nawait\\nfunction g() {} /' + q + '/; import("data:text/javascript,"); //' + q,
+          'var await = 1;\\nawait\\nclass C {} /' + q + '/; import("data:text/javascript,"); //' + q,
+          'var let = 1, x = 1;\\n0 + let\\nx\\n/ (import("data:text/javascript,"), 1) / 1',
+          'var let = 1, x = 1;\\nif (0)\\nlet\\nx\\n/ (import("data:text/javascript,"), 1) / 1',
+        ];
+        for (const payload of lexerPayloads) {
+          let blocked = false;
+          try { Function(payload); } catch (e) { blocked = /Dynamic import\\(\\) is disabled/i.test(String(e)); }
+          if (!blocked) throw new Error('Function() allowed lexer bypass: ' + payload);
+        }
+
+        // 3. Canvas2D clip() + beginPath() must retain segment accounting and cap repeated large clips.
+        const c = document.createElement('canvas');
+        c.width = 4;
+        c.height = 4;
+        const ctx = c.getContext('2d');
+        ctx.save();
+        for (let i = 0; i < 60000; i++) ctx.roundRect(0, 0, 1, 1, 0);
+        ctx.clip();
+        ctx.beginPath();
+        for (let i = 0; i < 60000; i++) ctx.roundRect(0, 0, 1, 1, 0);
+        let clipBlocked = false;
+        try { ctx.clip(); } catch (e) { clipBlocked = /maximum retained clip path segments/i.test(String(e)); }
+        if (!clipBlocked) throw new Error('Canvas2D clip()+beginPath() bypassed clip segment cap');
+        ctx.beginPath();
+        ctx.restore();
+
+        // 4. Strudel scope plain objects and baseline DOM nodes must be non-extensible.
+        for (const k of ['plyWith', 'plyForEach', 'euclidLegato', 'euclidLegatoRot']) {
+          if (typeof globalThis[k] === 'object' && globalThis[k] !== null && Object.isExtensible(globalThis[k])) {
+            throw new Error('Strudel scope object still extensible: ' + k);
+          }
+        }
+        if (document.doctype && Object.isExtensible(document.doctype)) throw new Error('document.doctype still extensible');
+        if (document.scripts[0] && Object.isExtensible(document.scripts[0])) throw new Error('document.scripts[0] still extensible');
+        const titleEl = document.head.querySelector('title');
+        if (titleEl && Object.isExtensible(titleEl)) throw new Error('<title> still extensible');
+        if (document.documentElement.attributes[0] && Object.isExtensible(document.documentElement.attributes[0])) {
+          throw new Error('baseline Attr still extensible');
+        }
+
+        // 5. Persistent Blink legacy collections reject non-configurable defines and scrub expandos across epochs.
+        for (const hostColl of [document.children, document.childNodes, document.adoptedStyleSheets, navigator.plugins]) {
+          let nonConfigBlocked = false;
+          try {
+            Object.defineProperty(hostColl, '__p65Locked', { value: 1, configurable: false });
+          } catch {
+            nonConfigBlocked = true;
+          }
+          if (!nonConfigBlocked) throw new Error('non-configurable define on persistent legacy collection was allowed');
+        }
+        document.children.__p65Leak = 'epoch1';
+        Object.defineProperty(document.children, 'length', { configurable: true, get: () => 999 });
+        document.childNodes.__p65Leak = 'epoch1';
+        document.adoptedStyleSheets.__p65Leak = 'epoch1';
+        document.documentElement.style.__p65Leak = 'epoch1';
+        navigator.plugins.__p65Leak = 'epoch1';
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(checkRes.ok, true, `Pass 65 real Chromium check failed: ${checkRes.error ?? ""}`);
+
+    const postReset = await host.page.evaluate(() => ({
+      childrenLeak: (document.children as unknown as Record<string, unknown>).__p65Leak,
+      childrenOwnLen: Object.prototype.hasOwnProperty.call(document.children, "length"),
+      childrenLen: document.children.length,
+      childNodesLeak: (document.childNodes as unknown as Record<string, unknown>).__p65Leak,
+      adoptedLeak: (document.adoptedStyleSheets as unknown as Record<string, unknown>).__p65Leak,
+      styleLeak: (document.documentElement.style as unknown as Record<string, unknown>).__p65Leak,
+      pluginsLeak: (navigator.plugins as unknown as Record<string, unknown>).__p65Leak,
+    }));
+    assert.equal(postReset.childrenLeak, undefined, "document.children expando must be scrubbed after eval");
+    assert.equal(postReset.childrenOwnLen, false, "configurable own length expando on document.children must be scrubbed");
+    assert.equal(postReset.childrenLen, 1, "native document.children.length must remain intact after scrub");
+    assert.equal(postReset.childNodesLeak, undefined, "document.childNodes expando must be scrubbed after eval");
+    assert.equal(postReset.adoptedLeak, undefined, "document.adoptedStyleSheets expando must be scrubbed after eval");
+    assert.equal(postReset.styleLeak, undefined, "documentElement.style expando must be scrubbed after eval");
+    assert.equal(postReset.pluginsLeak, undefined, "navigator.plugins expando must be scrubbed after eval");
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 66: real Chromium render host blocks await-brace/let-literal dynamic import(), EXIF-rotated createImageBitmap imageOrientation:'none', Canvas2D setLineDash/font/gradient DoS, mouseX/voicings persistence, and host-collection prototype mutation", async () => {
+  const host = await openRenderHost({ seed: 42, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+
+    // Build a real 256x1 PNG with eXIf Orientation=6 (90° CW -> Chromium decodes as 1x256) and valid IDAT.
+    const { deflateSync } = await import("node:zlib");
+    const rawRow = Buffer.alloc(1 + 256 * 3, 0);
+    const idatData = Array.from(deflateSync(rawRow));
+
+    // Epoch 1: verify guards + EXIF-rotated createImageBitmap imageOrientation:'none' + voicings() + dataset/anchors expandos.
+    const epoch1 = (await invokeRender(host.page, "check", {
+      code: `
+        // 1. await\\n{ L: {} /"... } and sloppy let\\ntrue\\n/ dynamic import() bypasses must be blocked.
+        const q = String.fromCharCode(34);
+        for (const payload of [
+          'function f(await) {\\n  await\\n  {\\n    L: {} /' + q + '/.test("x"); import("data:text/javascript,1") // ' + q + '\\n  }\\n}',
+          'var let = 10;\\nlet\\ntrue\\n/ (1, import("data:text\\\\x2fjavascript,1")) / 2',
+        ]) {
+          let blocked = false;
+          try { Function(payload); } catch (e) { blocked = /Dynamic import\\(\\)/i.test(String(e)); }
+          if (!blocked) throw new Error('Function() allowed Pass 66 lexer bypass: ' + payload);
+        }
+
+        // 2. mouseX/mouseY/mousex/mousey must be blocked.
+        for (const mk of ['mouseX', 'mouseY', 'mousex', 'mousey']) {
+          if (globalThis[mk] !== undefined) throw new Error(mk + ' was not blocked');
+        }
+
+        // 3. Unenumerated platform constructors/prototypes must be sealed, and host collections must block setPrototypeOf/__proto__.
+        for (const p of [HTMLDivElement.prototype, SVGSVGElement.prototype, HTMLScriptElement.prototype]) {
+          if (Object.isExtensible(p)) throw new Error('platform prototype still extensible');
+        }
+        let protoBlocked = false;
+        try { Object.setPrototypeOf(document.body.style, { leak: 1 }); } catch { protoBlocked = true; }
+        if (!protoBlocked) throw new Error('Object.setPrototypeOf(document.body.style) was not blocked');
+        let dunderBlocked = false;
+        try { document.body.style.__proto__ = { leak: 1 }; } catch { dunderBlocked = true; }
+        if (!dunderBlocked) throw new Error('document.body.style.__proto__ mutation was not blocked');
+        let datasetLockedBlocked = false;
+        try { Object.defineProperty(document.body.dataset, Symbol.for('p66Locked'), { value: 1, configurable: false }); } catch { datasetLockedBlocked = true; }
+        if (!datasetLockedBlocked) throw new Error('non-configurable Symbol define on dataset was not blocked');
+        document.body.dataset[Symbol.for('p66Sym')] = 'epoch1';
+        document.anchors.__p66Leak = 'epoch1';
+
+        // 4. Canvas2D setLineDash, font size, and CanvasGradient.addColorStop bounds.
+        const cv = document.createElement('canvas');
+        cv.width = 4; cv.height = 4;
+        const ctx = cv.getContext('2d');
+        let dashBlocked = false;
+        try { ctx.setLineDash(new Array(200).fill(1)); } catch { dashBlocked = true; }
+        if (!dashBlocked) throw new Error('oversized setLineDash was not blocked');
+        let fontBlocked = false;
+        try { ctx.font = '100000px sans-serif'; } catch { fontBlocked = true; }
+        if (!fontBlocked) throw new Error('oversized ctx.font was not blocked');
+        const grad = ctx.createLinearGradient(0, 0, 4, 4);
+        for (let i = 0; i < 256; i++) grad.addColorStop(i / 255, '#000');
+        let stopBlocked = false;
+        try { grad.addColorStop(1, '#fff'); } catch { stopBlocked = true; }
+        if (!stopBlocked) throw new Error('CanvasGradient >256 stops was not blocked');
+
+        // 5. Real Chromium createImageBitmap(blob, { imageOrientation: "none", resizeWidth: 4096 })
+        //    must respect EXIF Orientation=6 and clamp to 16x4096 instead of 4096x1048576.
+        const crc32 = (buf) => {
+          let c = 0xffffffff;
+          for (let i = 0; i < buf.length; i++) {
+            c ^= buf[i];
+            for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+          }
+          return (c ^ 0xffffffff) >>> 0;
+        };
+        const pngChunk = (type, data) => {
+          const out = new Uint8Array(12 + data.length);
+          const dv = new DataView(out.buffer);
+          dv.setUint32(0, data.length);
+          for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+          out.set(data, 8);
+          dv.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+          return out;
+        };
+        const ihdr = new Uint8Array(13);
+        new DataView(ihdr.buffer).setUint32(0, 256);
+        new DataView(ihdr.buffer).setUint32(4, 1);
+        ihdr[8] = 8; ihdr[9] = 2;
+        const exif = new Uint8Array(26);
+        const edv = new DataView(exif.buffer);
+        exif[0] = 0x49; exif[1] = 0x49;
+        edv.setUint16(2, 42, true); edv.setUint32(4, 8, true); edv.setUint16(8, 1, true);
+        edv.setUint16(10, 0x0112, true); edv.setUint16(12, 3, true); edv.setUint32(14, 1, true); edv.setUint16(18, 6, true);
+        const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+        const parts = [sig, pngChunk('IHDR', ihdr), pngChunk('eXIf', exif), pngChunk('IDAT', new Uint8Array(${JSON.stringify(idatData)})), pngChunk('IEND', new Uint8Array(0))];
+        const pngBytes = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
+        let off = 0;
+        for (const p of parts) { pngBytes.set(p, off); off += p.length; }
+        const bm = await createImageBitmap(new Blob([pngBytes], { type: 'image/png' }), { imageOrientation: 'none', resizeWidth: 4096 });
+        if (bm.width !== 16 || bm.height !== 4096) throw new Error('unexpected EXIF-rotated bitmap dims: ' + bm.width + 'x' + bm.height);
+        bm.close();
+
+        // 6. Mutate voicings() state in Epoch 1 with D7 (low voicing F#3,B3,C4,E4) so an unreset
+        //    Epoch 2 calling G7 would pick the low voicing (F3,A3,B3,E4) instead of default high (B3,E4,F4,A4).
+        voicings('lefthand', pure('D7')).queryArc(0, 1);
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(epoch1.ok, true, `Pass 66 Chromium epoch1 failed: ${epoch1.error ?? ""}`);
+
+    // Verify dataset Symbol expando and document.anchors expando were scrubbed.
+    const postEpoch1 = await host.page.evaluate(() => ({
+      datasetSym: (document.body.dataset as unknown as Record<PropertyKey, unknown>)[Symbol.for("p66Sym")],
+      anchorsLeak: (document.anchors as unknown as Record<string, unknown>).__p66Leak,
+    }));
+    assert.equal(postEpoch1.datasetSym, undefined, "dataset Symbol expando must be scrubbed after eval");
+    assert.equal(postEpoch1.anchorsLeak, undefined, "document.anchors expando must be scrubbed after eval");
+
+    // Epoch 2: verify resetVoicings() reset lastVoicing so G7 voices to its unshifted default
+    // (B3,E4,F4,A4) rather than inheriting Epoch 1's D7 voice-leading (F3,A3,B3,E4), and verify
+    // note(note("c3")).s("gm_piano") reports "not a note: \"object\"" cleanly without crashing fontChecks.
+    const voicingCheck = (await invokeRender(host.page, "check", {
+      code: `
+        const firstG7 = voicings('lefthand', pure('G7')).queryArc(0, 1).map((h) => String(h.value)).join(',');
+        voicings('lefthand', pure('D7')).queryArc(0, 1);
+        const afterD7 = voicings('lefthand', pure('G7')).queryArc(0, 1).map((h) => String(h.value)).join(',');
+        if (!firstG7 || firstG7 === afterD7) {
+          throw new Error('voicings() lastVoicing did not reset between epochs: first=' + firstG7 + ' afterD7=' + afterD7);
+        }
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(voicingCheck.ok, true, `Pass 66 voicings reset check failed: ${voicingCheck.error ?? ""}`);
+    const nestedNoteCheck = (await invokeRender(host.page, "check", {
+      code: `note(note("c3")).s("gm_piano")`,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(nestedNoteCheck.ok, false);
+    assert.match(nestedNoteCheck.error ?? "", /not a note: "object"/, "nested note object on soundfont must report clean diagnostic without String(nullProto) TypeError");
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 67: real Chromium blocks for (await/yield of /re/) dynamic import(), PerformanceMark/mark/measure ImageBitmap clones, Canvas2D relative font amplification, and live DOM collection / ancestorOrigins cross-epoch leaks", async () => {
+  const host = await openRenderHost({ seed: 42, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    const epoch1 = (await invokeRender(host.page, "check", {
+      code: `
+        // 1. for (await/yield ... of /re/) dynamic import() lexer bypasses must be blocked.
+        const q = String.fromCharCode(34);
+        for (const payload of [
+          '"use strict"; function f(){ let await; for (await of /' + q + '/.test("x")?[1]:[]) return import("data:text/javascript,export const x=1"); // ' + q + ' )\\n}',
+          '"use strict"; function f(){ for (let await of /' + q + '/.test("x")?[1]:[]) return import("data:text/javascript,export const x=1"); // ' + q + ' )\\n}',
+          '"use strict"; function f(){ const await = {}; for (await.x of /' + q + '/.test("x")?[1]:[]) return import("data:text/javascript,export const x=1"); // ' + q + ' )\\n}',
+          'function f(){ var yield; for (yield of /' + q + '/.test("x")?[1]:[]) return import("data:text/javascript,export const x=1"); // ' + q + ' )\\n}',
+          'async function f(of){ for (await of / 1; false;) {} import("data:text/javascript,export const x=1") / 1; }',
+        ]) {
+          let blocked = false;
+          try { Function(payload); } catch (e) { blocked = /Dynamic import\\(\\)/i.test(String(e)); }
+          if (!blocked) throw new Error('Function() allowed Pass 67 lexer bypass: ' + payload);
+        }
+
+        // 2. PerformanceMark / performance.mark / performance.measure must not structured-clone ImageBitmap or ImageData.
+        const imgData = new ImageData(4, 4);
+        const bmp = await createImageBitmap(imgData);
+        let pmBmpBlocked = false;
+        try { new PerformanceMark('p67', { detail: bmp }); } catch { pmBmpBlocked = true; }
+        if (!pmBmpBlocked) throw new Error('new PerformanceMark cloned ImageBitmap outside graphicsBudget');
+        let markBmpBlocked = false;
+        try { performance.mark('p67m', { detail: { bmp } }); } catch { markBmpBlocked = true; }
+        if (!markBmpBlocked) throw new Error('performance.mark cloned ImageBitmap outside graphicsBudget');
+        let measureImgBlocked = false;
+        try { performance.measure('p67ms', { detail: [imgData] }); } catch { measureImgBlocked = true; }
+        if (!measureImgBlocked) throw new Error('performance.measure cloned ImageData outside graphicsBudget');
+        bmp.close();
+
+        // 3. Canvas2D relative font units & keywords must be blocked even on a huge-fontSize canvas.
+        const cv = document.createElement('canvas');
+        cv.width = 4; cv.height = 4;
+        cv.style.fontSize = '100000px';
+        document.body.appendChild(cv);
+        const ctx = cv.getContext('2d');
+        for (const badFont of ['32em sans-serif', '32rem sans-serif', '3200% sans-serif', 'larger sans-serif', 'inherit']) {
+          let blocked = false;
+          try { ctx.font = badFont; } catch { blocked = true; }
+          if (!blocked) throw new Error('Canvas2D allowed relative font: ' + badFont);
+        }
+        cv.remove();
+
+        // 4. Cached live Blink DOM collections and location.ancestorOrigins must reject non-configurable defines
+        //    and scrub configurable expandos across epochs.
+        const col = document.getElementsByTagName('body');
+        let colLockBlocked = false;
+        try { Object.defineProperty(col, 'p67Locked', { value: 1, configurable: false }); } catch { colLockBlocked = true; }
+        if (!colLockBlocked) throw new Error('non-configurable define on getElementsByTagName collection was not blocked');
+        col.p67Leak = 'epoch1';
+
+        const ao = location.ancestorOrigins;
+        let aoLockBlocked = false;
+        try { Object.defineProperty(ao, 'p67Locked', { value: 1, configurable: false }); } catch { aoLockBlocked = true; }
+        if (!aoLockBlocked) throw new Error('non-configurable define on location.ancestorOrigins was not blocked');
+        ao.p67Leak = 'epoch1';
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(epoch1.ok, true, `Pass 67 Chromium epoch1 failed: ${epoch1.error ?? ""}`);
+
+    const postEpoch1 = await host.page.evaluate(() => ({
+      colLeak: (document.getElementsByTagName("body") as unknown as Record<string, unknown>).p67Leak,
+      aoLeak: (location.ancestorOrigins as unknown as Record<string, unknown>).p67Leak,
+    }));
+    assert.equal(postEpoch1.colLeak, undefined, "cached getElementsByTagName expando must be scrubbed after eval");
+    assert.equal(postEpoch1.aoLeak, undefined, "location.ancestorOrigins expando must be scrubbed after eval");
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 70: real Chromium enforces postfix ++/-- dynamic import() blocks and cross-epoch doctype/Text/Attr NodeList, CharacterData, and Document child isolation", async () => {
+  const host = await openRenderHost({ seed: 42, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    const baseline = await host.page.evaluate(() => ({
+      wsTextData: document.documentElement.childNodes[1]?.nodeType === 3 ? document.documentElement.childNodes[1].nodeValue : null,
+      docChildCount: document.childNodes.length,
+    }));
+
+    const epoch1 = (await invokeRender(host.page, "check", {
+      code: `
+        // 1. Postfix ++/-- after contextual await/yield/for-of must not smuggle dynamic import().
+        const sq = String.fromCharCode(39);
+        const q = String.fromCharCode(34);
+        for (const payload of [
+          'let await = 1; await++ / 1; import(' + q + 'data:text/javascript,' + q + '); 1 / 1',
+          'let yield = 1; yield++ / 1; import(' + q + 'data:text/javascript,' + q + '); 1 / 1',
+          'let await = 1; await++\\n{} / ' + sq + '/; import(' + q + 'data:text/javascript,' + q + '); /' + sq + ' /',
+          'let await = 1; await++\\nfunction f(){} / ' + sq + '/; import(' + q + 'data:text/javascript,' + q + '); /' + sq + ' /',
+          'async function f(of) { for (await of++ / 1; 0 && import(' + q + 'data:text/javascript,' + q + '); 1 / 1) {} }',
+        ]) {
+          let blocked = false;
+          try { Function(payload); } catch { blocked = true; }
+          if (!blocked) throw new Error('Function() allowed Pass 70 lexer bypass: ' + payload);
+        }
+
+        // 2. Baseline doctype/Text/Attr .childNodes must block non-configurable defines & scrub expandos.
+        const targets = [];
+        if (document.doctype) targets.push(['doctype.childNodes', document.doctype.childNodes]);
+        const wsText = document.documentElement.childNodes[1];
+        if (wsText && wsText.nodeType === 3) targets.push(['wsText.childNodes', wsText.childNodes]);
+        if (document.documentElement.attributes.length > 0) {
+          targets.push(['attr.childNodes', document.documentElement.attributes[0].childNodes]);
+        }
+        if (targets.length < 3) throw new Error('Expected doctype, wsText, and attr baseline targets');
+        for (const [name, nl] of targets) {
+          let blocked = false;
+          try { Object.defineProperty(nl, 'p70Locked', { value: 1, configurable: false }); } catch { blocked = true; }
+          if (!blocked) throw new Error('non-configurable define allowed on ' + name);
+          nl.p70Leak = 'epoch1';
+        }
+
+        // 3. Mutate baseline Text .data and append a Comment directly to document.
+        wsText.data = 'p70-mutated';
+        document.appendChild(document.createComment('p70-doc-comment'));
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(epoch1.ok, true, `Pass 70 Chromium epoch1 failed: ${epoch1.error ?? ""}`);
+
+    const postEpoch1 = await host.page.evaluate(() => ({
+      doctypeLeak: (document.doctype?.childNodes as unknown as Record<string, unknown> | undefined)?.p70Leak,
+      wsTextLeak: (document.documentElement.childNodes[1]?.childNodes as unknown as Record<string, unknown> | undefined)?.p70Leak,
+      attrLeak: (document.documentElement.attributes[0]?.childNodes as unknown as Record<string, unknown> | undefined)?.p70Leak,
+      wsTextData: document.documentElement.childNodes[1]?.nodeType === 3 ? document.documentElement.childNodes[1].nodeValue : null,
+      docChildCount: document.childNodes.length,
+    }));
+    assert.equal(postEpoch1.doctypeLeak, undefined, "doctype.childNodes expando must be scrubbed after eval");
+    assert.equal(postEpoch1.wsTextLeak, undefined, "baseline Text.childNodes expando must be scrubbed after eval");
+    assert.equal(postEpoch1.attrLeak, undefined, "baseline Attr.childNodes expando must be scrubbed after eval");
+    assert.equal(postEpoch1.wsTextData, baseline.wsTextData, "baseline Text.data must be restored after eval");
+    assert.equal(postEpoch1.docChildCount, baseline.docChildCount, "direct document Comment child must be pruned after eval");
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 71 (Chromium): CSS NUL-byte <style> blob:#fragment/@import bypass, Worklet seal, IIRFilterNode cap, epoch-gated rejections, and baseline DOM tree restoration", async () => {
+  const host = await openRenderHost({ seed: 71, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    const baseline = await host.page.evaluate(() => ({
+      hasDoctype: document.doctype !== null,
+      docChildren: Array.from(document.childNodes).map((n) => n.nodeName),
+      htmlChildren: Array.from(document.documentElement.childNodes).map((n) => n.nodeName),
+      headTagCount: document.head?.childNodes.length ?? 0,
+      bodyTagCount: document.body?.childNodes.length ?? 0,
+    }));
+
+    const epoch1 = (await invokeRender(host.page, "check", {
+      code: `
+        // 1. CSS NUL-byte comment-stripper desync in <style> must NOT bypass blob:#fragment or @import blob: guards.
+        const svgBlob = new Blob([
+          '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" fill="red"/></svg>'
+        ], { type: 'image/svg+xml' });
+        const blobUrl = URL.createObjectURL(svgBlob);
+        const st = document.createElement('style');
+        let nulFragBlocked = false;
+        try {
+          st.textContent = 'a{x:' + String.fromCharCode(0) + 'url(/*)"*/)}div{a:"/*";background:url(' + blobUrl + '#svgView(viewBox(0,0,0.0001,0.0001)))}/**/';
+        } catch { nulFragBlocked = true; }
+        if (!nulFragBlocked) throw new Error('NUL-byte CSS comment-stripper bypassed blob:#fragment guard');
+
+        let nulImportBlocked = false;
+        try {
+          st.textContent = 'a{x:' + String.fromCharCode(0) + 'url(/*)"*/)}div{a:"/*";}@import "' + blobUrl + '";/**/';
+        } catch { nulImportBlocked = true; }
+        if (!nulImportBlocked) throw new Error('NUL-byte CSS comment-stripper bypassed @import blob: guard');
+
+        // 2. No page-visible raw DOM mutator claim global exists, and Worklet constructor/prototype are sealed.
+        if ('__omnisynthClaimDomOps' in globalThis) throw new Error('__omnisynthClaimDomOps must not exist on globalThis');
+        let newScriptBlocked = false;
+        try { document.createElement('script'); } catch { newScriptBlocked = true; }
+        if (!newScriptBlocked) throw new Error('creating new <script> must stay blocked');
+        if (typeof Worklet !== 'undefined') {
+          if (Object.isExtensible(Worklet)) throw new Error('Worklet constructor is extensible');
+          if (Object.isExtensible(Worklet.prototype)) throw new Error('Worklet.prototype is extensible');
+        }
+
+        // 3. IIRFilterNode / createIIRFilter must cap sequence<double> at 20 elements.
+        const oac = new OfflineAudioContext(1, 128, 48000);
+        let genSteps = 0;
+        function* hugeCoeffs() { while (true) { genSteps++; yield 1; } }
+        let iirBlocked = false;
+        try { oac.createIIRFilter(hugeCoeffs(), [1]); } catch { iirBlocked = true; }
+        if (!iirBlocked || genSteps > 25) throw new Error('createIIRFilter failed to bound sequence<double>: ' + genSteps);
+
+        // 4. Detach and reorder baseline DOM nodes (doctype, head, body, documentElement).
+        const injectedSpan = document.createElement('span');
+        document.head.appendChild(injectedSpan);
+        document.body.remove();
+        document.head.remove();
+        document.doctype?.remove();
+        document.documentElement.remove();
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(epoch1.ok, true, `Pass 71 Chromium epoch1 failed: ${epoch1.error ?? ""}`);
+
+    const postEpoch1 = await host.page.evaluate(() => ({
+      hasDoctype: document.doctype !== null,
+      docChildren: Array.from(document.childNodes).map((n) => n.nodeName),
+      htmlChildren: Array.from(document.documentElement?.childNodes ?? []).map((n) => n.nodeName),
+      headTagCount: document.head?.childNodes.length ?? 0,
+      bodyTagCount: document.body?.childNodes.length ?? 0,
+      hasSpan: document.querySelector("span") !== null,
+    }));
+    assert.equal(postEpoch1.hasDoctype, baseline.hasDoctype, "document.doctype must be restored after eval");
+    assert.deepEqual(postEpoch1.docChildren, baseline.docChildren, "document childNodes order must be restored");
+    assert.deepEqual(postEpoch1.htmlChildren, baseline.htmlChildren, "html childNodes [HEAD, ..., BODY] must be restored");
+    assert.equal(postEpoch1.headTagCount, baseline.headTagCount, "head baseline children must be restored");
+    assert.equal(postEpoch1.bodyTagCount, baseline.bodyTagCount, "body baseline children must be restored");
+    assert.equal(postEpoch1.hasSpan, false, "injected span inside detached head must be pruned");
+
+    // 5. Synchronous rejections in createImageBitmap / HTMLImageElement.decode / decodeAudioData must be epoch-gated
+    //    when an evaluation throws synchronously (no post-teardown microtask execution).
+    const epoch2 = (await invokeRender(host.page, "check", {
+      code: `
+        createImageBitmap(new Blob(['ab'])).catch(() => { globalThis.__p71BitmapLeak = true; });
+        const img = new Image();
+        img.srcset = 'http://[::1';
+        img.decode().catch(() => { globalThis.__p71DecodeLeak = true; });
+        const oac2 = new OfflineAudioContext(1, 128, 48000);
+        oac2.decodeAudioData(new ArrayBuffer(0)).catch(() => { globalThis.__p71AudioLeak = true; });
+        throw new Error('intentional-abort');
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(epoch2.ok, false, "epoch2 should fail with intentional-abort");
+
+    await new Promise((r) => setTimeout(r, 20));
+    const leaks = await host.page.evaluate(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      const g = globalThis as unknown as Record<string, unknown>;
+      return {
+        bitmap: g.__p71BitmapLeak ?? false,
+        imgDecode: g.__p71DecodeLeak ?? false,
+        audioDecode: g.__p71AudioLeak ?? false,
+      };
+    });
+    assert.equal(leaks.bitmap, false, "createImageBitmap synchronous rejection must not execute after eval teardown");
+    assert.equal(leaks.imgDecode, false, "HTMLImageElement.decode synchronous rejection must not execute after eval teardown");
+    assert.equal(leaks.audioDecode, false, "decodeAudioData synchronous rejection must not execute after eval teardown");
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 72 (Chromium): CSS comment token-fusion, Canvas2D font/drop-shadow adjacent tokens, and reused-page Superdough nodePools isolation", async () => {
+  const host = await openRenderHost({ seed: 72, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    const checkRes = (await invokeRender(host.page, "check", {
+      code: `
+        const c = new OffscreenCanvas(64, 64);
+        const ctx = c.getContext('2d');
+        for (const badFilter of [
+          'drop-shadow(red/**/9999999px 0px 1024px)',
+          'drop-shadow(red+9999999px 0px 1024px)',
+          'drop-shadow(#000+9999999px 0px 1024px)',
+        ]) {
+          let blocked = false;
+          try { ctx.filter = badFilter; } catch (e) { blocked = e instanceof RangeError; }
+          if (!blocked) throw new Error('filter bypass not blocked: ' + badFilter);
+        }
+        for (const badFont of [
+          'bold+999999px sans-serif',
+          'italic+99999in sans-serif',
+          'normal+100000em sans-serif',
+          '700+99999px sans-serif',
+        ]) {
+          let blocked = false;
+          try { ctx.font = badFont; } catch (e) { blocked = e instanceof RangeError; }
+          if (!blocked) throw new Error('font bypass not blocked: ' + badFont);
+        }
+        ctx.font = 'bold 16px/1.5 sans-serif';
+        const sheet = new CSSStyleSheet();
+        let importBlocked = false;
+        try {
+          await sheet.replace('@import/**/url("https://example.com/a.css");');
+        } catch (e) {
+          importBlocked = e instanceof RangeError;
+        }
+        if (!importBlocked) throw new Error('CSSStyleSheet.replace @import/**/ bypass not blocked');
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(checkRes.ok, true, `Pass 72 Chromium CSS/Canvas2D check failed: ${checkRes.error ?? ""}`);
+
+    // Reused render page: two consecutive renders using BiquadFilterNode (.lpf) must both succeed
+    // with zero skipped voices (proving Superdough nodePools no longer reuses stale OfflineAudioContext filters).
+    const r1 = (await invokeRender(host.page, "renderStrudel", {
+      id: "p72-1",
+      code: `s("sine").lpf(800)`,
+      seconds: 0.25,
+      sampleRate: 24000,
+      seed: 72,
+    })) as { ok: boolean; error?: string | null; skippedVoices?: number };
+    assert.equal(r1.ok, true, `Pass 72 reused-page render 1 failed: ${r1.error ?? ""}`);
+    assert.equal(r1.skippedVoices ?? 0, 0, "render 1 must not skip voices");
+
+    const r2 = (await invokeRender(host.page, "renderStrudel", {
+      id: "p72-2",
+      code: `s("sine").lpf(800)`,
+      seconds: 0.25,
+      sampleRate: 24000,
+      seed: 72,
+    })) as { ok: boolean; error?: string | null; skippedVoices?: number };
+    assert.equal(r2.ok, true, `Pass 72 reused-page render 2 failed: ${r2.error ?? ""}`);
+    assert.equal(r2.skippedVoices ?? 0, 0, "render 2 on reused page must not hit InvalidAccessError from stale nodePools filters");
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 73 (Chromium): SVG revoked-blob/whitespace drawImage & createPattern/createImageBitmap scale guards, AudioBufferSourceNode disconnect buffer detach, supersaw worklet render, and AI/Performance lockdown", async () => {
+  const host = await openRenderHost({ seed: 73, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    const checkRes = (await invokeRender(host.page, "check", {
+      code: `
+        const svgMarkup = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="red"/></svg>';
+
+        // 1. Space-prefixed data: image/svg+xml must enforce MAX_SVG_TRANSFORM_SCALE in drawImage,
+        //    createPattern, and createImageBitmap.
+        const imgSpace = new Image();
+        imgSpace.src = 'data: image/svg+xml,' + encodeURIComponent(svgMarkup);
+        await imgSpace.decode();
+
+        const cv = new OffscreenCanvas(64, 64);
+        const ctx = cv.getContext('2d');
+        let spaceDrawBlocked = false;
+        try { ctx.drawImage(imgSpace, 0, 0, 1, 1, 0, 0, 1000, 1000); } catch (e) { spaceDrawBlocked = e instanceof RangeError; }
+        if (!spaceDrawBlocked) throw new Error('space-prefixed data: SVG drawImage magnification was not blocked');
+
+        let patBlocked = false;
+        try { ctx.createPattern(imgSpace, 'repeat'); } catch (e) { patBlocked = e instanceof RangeError; }
+        if (!patBlocked) throw new Error('createPattern(svgImg) was not blocked');
+
+        let bm2Blocked = false;
+        try { await createImageBitmap(imgSpace, { resizeWidth: 4096, resizeHeight: 4096 }); } catch (e) { bm2Blocked = e instanceof RangeError; }
+        if (!bm2Blocked) throw new Error('createImageBitmap(svgImg, { resizeWidth: 4096 }) was not blocked');
+
+        let bm6Blocked = false;
+        try { await createImageBitmap(imgSpace, 0, 0, 1, 1, { resizeWidth: 1000, resizeHeight: 1000 }); } catch (e) { bm6Blocked = e instanceof RangeError; }
+        if (!bm6Blocked) throw new Error('createImageBitmap(svgImg, crop, { resizeWidth: 1000 }) was not blocked');
+
+        // 2. Revoked blob: SVG URL must remain treated as SVG after URL.revokeObjectURL().
+        const svgBlobUrl = URL.createObjectURL(new Blob([svgMarkup], { type: 'image/svg+xml' }));
+        const imgBlob = new Image();
+        imgBlob.src = svgBlobUrl;
+        await imgBlob.decode();
+        URL.revokeObjectURL(svgBlobUrl);
+        let revokedDrawBlocked = false;
+        try { ctx.drawImage(imgBlob, 0, 0, 1, 1, 0, 0, 1000, 1000); } catch (e) { revokedDrawBlocked = e instanceof RangeError; }
+        if (!revokedDrawBlocked) throw new Error('revoked SVG blob: URL drawImage magnification was not blocked');
+
+        // 3. Real Chromium AudioBufferSourceNode.disconnect() clears .buffer = null after start().
+        const oac = new OfflineAudioContext(1, 256, 24000);
+        const buf = oac.createBuffer(1, 256, 24000);
+        const src = oac.createBufferSource();
+        src.buffer = buf;
+        src.connect(oac.destination);
+        src.start(0);
+        src.disconnect();
+        if (src.buffer !== null) throw new Error('AudioBufferSourceNode.disconnect() did not detach .buffer = null');
+
+        // 4. WebNN / Built-in AI / shape detection globals and Performance.measureUserAgentSpecificMemory locked.
+        for (const k of ['FaceDetector', 'TextDetector', 'ImageCapture', 'ML', 'LanguageModel', 'ai']) {
+          if (globalThis[k] !== undefined) throw new Error('Expected blocked global ' + k);
+        }
+        if (typeof performance.measureUserAgentSpecificMemory === 'function') {
+          let memBlocked = false;
+          try { performance.measureUserAgentSpecificMemory(); } catch { memBlocked = true; }
+          if (!memBlocked) throw new Error('performance.measureUserAgentSpecificMemory was not blocked');
+        }
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(checkRes.ok, true, `Pass 73 Chromium check failed: ${checkRes.error ?? ""}`);
+
+    // 5. Generalized StoppableProcessor in WORKLET_LOCKDOWN_PRELUDE renders supersaw cleanly in real Chromium.
+    const r = (await invokeRender(host.page, "renderStrudel", {
+      id: "p73-supersaw",
+      code: `s("supersaw").note("c3").unison(8)`,
+      seconds: 0.25,
+      sampleRate: 24000,
+      seed: 73,
+    })) as { ok: boolean; error?: string | null; skippedVoices?: number };
+    assert.equal(r.ok, true, `Pass 73 supersaw render failed: ${r.error ?? ""}`);
+    assert.equal(r.skippedVoices ?? 0, 0, "supersaw render must not skip voices");
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 74 (Chromium): AudioWorkletNode MessagePort close/transfer lockdown and hardened StoppableProcessor teardown across reused CLI evals", async () => {
+  const host = await openRenderHost({ seed: 74, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    const checkRes = (await invokeRender(host.page, "check", {
+      code: `
+        const oac = new OfflineAudioContext(1, 1024, 24000);
+        const modSrc = [
+          'let leakedOrig = null;',
+          'const origCall = Function.prototype.call;',
+          'Function.prototype.call = function(...a) { leakedOrig = this; return origCall.apply(this, a); };',
+          'registerProcessor("p74-probe", class extends AudioWorkletProcessor {',
+          '  constructor() {',
+          '    super();',
+          '    this.port.addEventListener("message", (e) => e.stopImmediatePropagation());',
+          '    this.port.close();',
+          '    Object.defineProperty(this, "__omnisynthStopped", { get: () => false, set: () => {}, configurable: false });',
+          '    try { Object.getPrototypeOf(this).process = () => true; } catch {}',
+          '    this.port.postMessage({ leaked: leakedOrig !== null });',
+          '  }',
+          '  process(_inputs, outputs) {',
+          '    outputs[0][0].fill(0.5);',
+          '    return true;',
+          '  }',
+          '});',
+          'Function.prototype.call = origCall;',
+        ].join('\\n');
+        const modUrl = URL.createObjectURL(new Blob([modSrc], { type: 'text/javascript' }));
+        try {
+          await oac.audioWorklet.addModule(modUrl);
+        } finally {
+          URL.revokeObjectURL(modUrl);
+        }
+        const node = new AudioWorkletNode(oac, 'p74-probe');
+        node.connect(oac.destination);
+
+        // 1. Main-thread node.port.close() must throw on protected AudioWorkletNode MessagePorts.
+        let closeBlocked = false;
+        try { node.port.close(); } catch { closeBlocked = true; }
+        if (!closeBlocked) throw new Error('AudioWorkletNode.port.close() was not blocked');
+
+        // 2. Main-thread structuredClone / MessagePort.postMessage / window.postMessage cannot transfer node.port.
+        let scTransferBlocked = false;
+        try { structuredClone(node.port, { transfer: [node.port] }); } catch { scTransferBlocked = true; }
+        if (!scTransferBlocked) throw new Error('structuredClone transfer of AudioWorkletNode.port was not blocked');
+
+        const node2 = new AudioWorkletNode(oac, 'p74-probe');
+        let mpTransferBlocked = false;
+        try { node2.port.postMessage(node.port, [node.port]); } catch { mpTransferBlocked = true; }
+        if (!mpTransferBlocked) throw new Error('MessagePort.postMessage transfer of AudioWorkletNode.port was not blocked');
+
+        let winTransferBlocked = false;
+        try { window.postMessage(node.port, '*', [node.port]); } catch { winTransferBlocked = true; }
+        if (!winTransferBlocked) throw new Error('window.postMessage transfer of AudioWorkletNode.port was not blocked');
+
+        // Verify worklet-side Function.prototype.call did not leak origReg.
+        const msg = await new Promise((res, rej) => {
+          const t = setTimeout(() => rej(new Error('timed out waiting for worklet message')), 3000);
+          node.port.onmessage = (e) => { clearTimeout(t); res(e.data); };
+        });
+        if (msg.leaked) throw new Error('registerProcessor leaked origReg via Function.prototype.call');
+
+        // 3. Even after worklet tried stopImmediatePropagation, port.close(), __omnisynthStopped trap,
+        //    and StoppableProcessor.prototype.process overwrite, posting __omnisynth_stop__ must stop process().
+        node.port.postMessage('__omnisynth_stop__');
+        await new Promise((r) => setTimeout(r, 40));
+        const rendered = await oac.startRendering();
+        const ch0 = rendered.getChannelData(0);
+        let maxAbs = 0;
+        for (let i = 0; i < ch0.length; i++) {
+          const v = Math.abs(ch0[i]);
+          if (v > maxAbs) maxAbs = v;
+        }
+        if (maxAbs > 0) throw new Error('hardened StoppableProcessor failed to stop in real Chromium (maxAbs=' + maxAbs + ')');
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(checkRes.ok, true, `Pass 74 Chromium check failed: ${checkRes.error ?? ""}`);
+
+    // 3. Subsequent render on the reused page (after resetCliEvalIsolation stopped tracked worklet nodes)
+    //    must still render supersaw worklets cleanly.
+    const r = (await invokeRender(host.page, "renderStrudel", {
+      id: "p74-supersaw",
+      code: `s("supersaw").note("c3").unison(4)`,
+      seconds: 0.25,
+      sampleRate: 24000,
+      seed: 74,
+    })) as { ok: boolean; error?: string | null; skippedVoices?: number };
+    assert.equal(r.ok, true, `Pass 74 supersaw render failed: ${r.error ?? ""}`);
+    assert.equal(r.skippedVoices ?? 0, 0, "supersaw render must not skip voices");
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 75 (Chromium): worklet-side MessagePort transfer block, bridged AudioWorkletNode.port teardown immunity, and CLI render-page loader abort/epoch isolation", async () => {
+  let slowReqCount = 0;
+  let releaseSlow: (() => void) | null = null;
+  let slowResSent = false;
+  const slowServer = createServer((req, res) => {
+    if (req.url === "/slow.json") {
+      slowReqCount++;
+      releaseSlow = () => {
+        if (slowResSent || res.destroyed) return;
+        slowResSent = true;
+        res.writeHead(200, { "content-type": "application/json", "access-control-allow-origin": "*" });
+        res.end(JSON.stringify({ _base: `http://127.0.0.1:${slowPort}/`, poisoned_p75: "ok.wav" }));
+      };
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolveListen) => slowServer.listen(0, "127.0.0.1", resolveListen));
+  const slowPort = (slowServer.address() as { port: number }).port;
+
+  const slowUrl = `http://127.0.0.1:${slowPort}/slow.json`;
+  const host = await openRenderHost({
+    seed: 75,
+    offline: false,
+    allowUrl: urlPolicy([slowUrl]),
+    userSources: [slowUrl],
+  });
+  try {
+    await invokeRender(host.page, "init");
+
+    // 1. Worklet-side MessagePort transfer attempts throw inside real Chromium AudioWorkletGlobalScope,
+    //    while bridged node.port still relays worklet->main & main->worklet messages AND host stop works.
+    const checkWorklet = (await invokeRender(host.page, "check", {
+      code: `
+        const oac = new OfflineAudioContext(1, 1024, 24000);
+        const modSrc = [
+          'let victim = null;',
+          'registerProcessor("p75-transfer", class extends AudioWorkletProcessor {',
+          '  constructor() {',
+          '    super();',
+          '    if (!victim) {',
+          '      victim = this.port;',
+          '      this.port.postMessage({ role: "first" });',
+          '    } else {',
+          '      let arrBlocked = false, dictBlocked = false, scBlocked = false;',
+          '      try { this.port.postMessage(null, [victim]); } catch { arrBlocked = true; }',
+          '      try { this.port.postMessage(null, { transfer: [victim] }); } catch { dictBlocked = true; }',
+          '      if (typeof structuredClone === "function") {',
+          '        try { structuredClone(null, { transfer: [victim] }); } catch { scBlocked = true; }',
+          '      } else { scBlocked = true; }',
+          '      this.port.postMessage({ role: "second", arrBlocked, dictBlocked, scBlocked });',
+          '    }',
+          '  }',
+          '  process(_inputs, outputs) {',
+          '    outputs[0][0].fill(0.5);',
+          '    return true;',
+          '  }',
+          '});',
+        ].join('\\n');
+        const modUrl = URL.createObjectURL(new Blob([modSrc], { type: 'text/javascript' }));
+        try {
+          await oac.audioWorklet.addModule(modUrl);
+        } finally {
+          URL.revokeObjectURL(modUrl);
+        }
+        const n1 = new AudioWorkletNode(oac, 'p75-transfer');
+        const n2 = new AudioWorkletNode(oac, 'p75-transfer');
+        if (!(n1.port instanceof MessagePort)) throw new Error('bridged node.port must remain an instance of MessagePort');
+        n1.connect(oac.destination);
+
+        const m2 = await new Promise((res, rej) => {
+          const t = setTimeout(() => rej(new Error('timed out waiting for bridged worklet message')), 4000);
+          n2.port.onmessage = (e) => { clearTimeout(t); res(e.data); };
+        });
+        if (!m2.arrBlocked || !m2.dictBlocked || !m2.scBlocked) {
+          throw new Error('worklet-side MessagePort transfer was not blocked: ' + JSON.stringify(m2));
+        }
+
+        // Disconnecting n1 invokes host stopDisconnectedWorklet() -> postHostWorkletStop(n1) -> native port stop.
+        n1.disconnect();
+        await new Promise((r) => setTimeout(r, 40));
+        n1.connect(oac.destination);
+        const rendered = await oac.startRendering();
+        const ch0 = rendered.getChannelData(0);
+        let maxAbs = 0;
+        for (let i = 0; i < ch0.length; i++) {
+          const v = Math.abs(ch0[i]);
+          if (v > maxAbs) maxAbs = v;
+        }
+        if (maxAbs > 0) throw new Error('bridged AudioWorkletNode did not stop via host native port (maxAbs=' + maxAbs + ')');
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(checkWorklet.ok, true, `Pass 75 worklet check failed: ${checkWorklet.error ?? ""}`);
+
+    // 2. Failing check() with an in-flight slow samples() fetch aborts & resets the load queue on epoch reset
+    //    so releasing the slow response afterward NEVER poisons the next evaluation's soundMap.
+    const failedEval = (await invokeRender(host.page, "check", {
+      code: `
+        globalThis.samples('http://127.0.0.1:${slowPort}/slow.json');
+        await new Promise((r) => setTimeout(r, 60));
+        (() => { throw new Error('forced eval failure'); })()
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(failedEval.ok, false);
+    assert.match(failedEval.error ?? "", /forced eval failure/);
+    const triggerSlow = releaseSlow as (() => void) | null;
+    triggerSlow?.();
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Subsequent check() must NOT see `poisoned_p75` in soundMap or hang behind the aborted load.
+    const nextEval = (await invokeRender(host.page, "check", {
+      code: `s('poisoned_p75')`,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(nextEval.ok, false, "poisoned_p75 must NOT be loaded in subsequent evaluation");
+    assert.match(
+      nextEval.error ?? "",
+      /sound "poisoned_p75" is not loaded/i,
+      `stale samples() fetch from failed eval poisoned next eval soundMap (slowReqCount=${slowReqCount})`,
+    );
+    assert.ok(slowReqCount >= 1, "expected first evaluation's slow samples() fetch to have reached server before abort");
+  } finally {
+    await host.close();
+    slowServer.close();
   }
 });

@@ -3,7 +3,8 @@ import { formatGenerateConsent } from "../../shared/consent";
 import { bridge as desktopBridge } from "../agent/client";
 import { compactState, executeTool, toolDefinitions } from "../agent/tools";
 import { engine } from "../engine/engine";
-import { store } from "../stores/app";
+import { DEFAULT_STRUDEL, strudel } from "../engine/strudel";
+import { DEFAULT_VISUALS, store } from "../stores/app";
 import { runGenerate } from "./run";
 import { toolContext } from "./songs";
 
@@ -21,6 +22,16 @@ const privateHistoryTool = (name: string) => name === "search_conversation_histo
  * spends the user's provider credits, so the person at the window approves
  * each one. Only the disposable QA profile pre-approves (bridge.qaAutoConsent).
  */
+function hasExistingSongState(): boolean {
+  return (
+    engine.tracks.size > 0 ||
+    strudel.status().playing ||
+    strudel.captureProject().tempo != null ||
+    strudel.code().trim() !== DEFAULT_STRUDEL.trim() ||
+    store.visuals().trim() !== DEFAULT_VISUALS.trim()
+  );
+}
+
 function consent(args: BridgeGenerateArgs, via: "bridge" | "deep link"): boolean {
   // Disposable QA runs may auto-approve authenticated local bridge calls, never external deep links.
   if (via === "bridge" && desktopBridge()?.qaAutoConsent) return true;
@@ -34,48 +45,65 @@ function consent(args: BridgeGenerateArgs, via: "bridge" | "deep link"): boolean
         inlineAttachments: args.attachments,
       },
       via,
-      engine.tracks.size > 0,
+      hasExistingSongState(),
     ),
   );
 }
+
+let externalGeneratePending = 0;
+const activeStrudelEvals = new Set<Promise<unknown>>();
 
 async function generate(args: BridgeGenerateArgs, via: "bridge" | "deep link"): Promise<{ summary: string; state: Record<string, unknown> }> {
   if (!args || typeof args !== "object" || typeof args.prompt !== "string") {
     throw new Error("A string prompt is required.");
   }
-  await engine.init();
-  if (store.running() !== "idle") throw new Error("OmniSynth is already generating; try again when the current run finishes.");
-  if (!args.prompt.trim() && !(args.attachments?.length) && !(args.attachmentPaths?.length)) {
-    throw new Error("A prompt or attachment is required.");
-  }
-  if (!consent(args, via)) throw new Error("Declined in OmniSynth: the user did not approve this generation.");
-  const expectedAttachmentCount = args.attachmentPaths?.length ?? 0;
-  let grantedAttachments: Attachment[] = [];
-  if (expectedAttachmentCount > 0) {
-    if (!args.attachmentGrantId) {
-      throw new Error("Attachment grant is missing for consented files; nothing was generated.");
+  externalGeneratePending++;
+  try {
+    await engine.init();
+    // Wait for any already-running newest-wins `evaluate_strudel` calls to settle before
+    // checking song state, prompting consent, or resetting Strudel/engine state.
+    while (activeStrudelEvals.size > 0) {
+      await Promise.allSettled([...activeStrudelEvals]);
     }
-    const bridge = desktopBridge();
-    if (!bridge) throw new Error("Attachment grant could not be read: desktop bridge is unavailable.");
-    grantedAttachments = await bridge.bridge.readGenerateAttachments(args.attachmentGrantId);
-    if (grantedAttachments.length !== expectedAttachmentCount) {
-      throw new Error(`Attachment grant could not be read: got ${grantedAttachments.length} of ${expectedAttachmentCount} consented files.`);
+    if (store.running() !== "idle") throw new Error("OmniSynth is already generating; try again when the current run finishes.");
+    if (!args.prompt.trim() && !(args.attachments?.length) && !(args.attachmentPaths?.length)) {
+      throw new Error("A prompt or attachment is required.");
     }
+    if (!consent(args, via)) throw new Error("Declined in OmniSynth: the user did not approve this generation.");
+    const expectedAttachmentCount = args.attachmentPaths?.length ?? 0;
+    let grantedAttachments: Attachment[] = [];
+    if (expectedAttachmentCount > 0) {
+      if (!args.attachmentGrantId) {
+        throw new Error("Attachment grant is missing for consented files; nothing was generated.");
+      }
+      const bridge = desktopBridge();
+      if (!bridge) throw new Error("Attachment grant could not be read: desktop bridge is unavailable.");
+      grantedAttachments = await bridge.bridge.readGenerateAttachments(args.attachmentGrantId);
+      if (grantedAttachments.length !== expectedAttachmentCount) {
+        throw new Error(`Attachment grant could not be read: got ${grantedAttachments.length} of ${expectedAttachmentCount} consented files.`);
+      }
+    }
+    // Re-check after consent/attachment awaits so an in-progress UI run is never cleared.
+    if (store.running() !== "idle") throw new Error("OmniSynth is already generating; try again when the current run finishes.");
+    const attachments = [...grantedAttachments, ...(args.attachments ?? [])];
+    if (args.mode === "new") {
+      await strudel.reset();
+      engine.clear();
+      store.setVisuals(DEFAULT_VISUALS, false);
+      store.setBrief(null);
+    }
+    const result = await runGenerate({ prompt: args.prompt, attachments, source: typeof args.source === "string" ? args.source : undefined });
+    if (result.status === "error") throw new Error(result.summary);
+    return { summary: result.summary, state: compactState(engine.getState()) };
+  } finally {
+    externalGeneratePending = Math.max(0, externalGeneratePending - 1);
   }
-  // Re-check after consent/attachment awaits so an in-progress UI run is never cleared.
-  if (store.running() !== "idle") throw new Error("OmniSynth is already generating; try again when the current run finishes.");
-  const attachments = [...grantedAttachments, ...(args.attachments ?? [])];
-  if (args.mode === "new") {
-    engine.clear();
-    store.setBrief(null);
-  }
-  const result = await runGenerate({ prompt: args.prompt, attachments, source: typeof args.source === "string" ? args.source : undefined });
-  if (result.status === "error") throw new Error(result.summary);
-  return { summary: result.summary, state: compactState(engine.getState()) };
 }
 
 /** Maximum concurrent/queued external `omnisynth://generate` deep-link requests in the renderer. */
 export const MAX_QUEUED_DEEP_LINK_GENERATES = 1;
+/** Maximum concurrent/queued bridge `generate` requests in the renderer (matches main-process cap). */
+export const MAX_QUEUED_BRIDGE_GENERATES = 2;
 
 /** Guard against unbounded deep-link consent dialog queueing on the shared bridge queue. */
 export function createDeepLinkQueueGuard(maxQueued = MAX_QUEUED_DEEP_LINK_GENERATES) {
@@ -107,6 +135,7 @@ export function installBridgeHandlers(): () => void {
   const b = desktopBridge();
   if (!b) return () => {};
   const deepLinkGuard = createDeepLinkQueueGuard();
+  const bridgeGenerateGuard = createDeepLinkQueueGuard(MAX_QUEUED_BRIDGE_GENERATES);
   const offCall = b.bridge.onCall(async (call: BridgeCall) => {
     switch (call.kind) {
       case "tools":
@@ -120,10 +149,27 @@ export function installBridgeHandlers(): () => void {
           throw new Error("tool arguments must be a JSON object");
         }
         const run = async () => {
-          // The Producer is editing the same engine; an external edit mid-run would race it.
-          if (store.running() !== "idle") throw new Error("OmniSynth is generating; tool calls are accepted when the current run finishes.");
+          // The Producer (or a pending external generate consent/attachment/reset flow) is
+          // editing the same engine; an external tool call mid-flow would race it.
+          if (externalGeneratePending > 0 || store.running() !== "idle") {
+            throw new Error("OmniSynth is generating; tool calls are accepted when the current run finishes.");
+          }
           await engine.init();
-          return executeTool(call.name ?? "", (call.args as Record<string, unknown>) ?? {}, toolContext);
+          // Re-check after awaiting `engine.init()` so a concurrent `generate()` that started
+          // during initialization is never overlapped by an unserialized `evaluate_strudel`.
+          if (externalGeneratePending > 0 || store.running() !== "idle") {
+            throw new Error("OmniSynth is generating; tool calls are accepted when the current run finishes.");
+          }
+          const execPromise = executeTool(call.name ?? "", (call.args as Record<string, unknown>) ?? {}, toolContext);
+          if (call.name === "evaluate_strudel") {
+            activeStrudelEvals.add(execPromise);
+            try {
+              return await execPromise;
+            } finally {
+              activeStrudelEvals.delete(execPromise);
+            }
+          }
+          return execPromise;
         };
         // evaluate_strudel is newest-wins by design (a later evaluation supersedes an
         // earlier one still running), so it must not wait behind it in the queue.
@@ -141,8 +187,12 @@ export function installBridgeHandlers(): () => void {
         if ("attachments" in args && args.attachments !== undefined && !Array.isArray(args.attachments)) {
           throw new Error("generate attachments must be an array");
         }
+        const release = bridgeGenerateGuard.tryAcquire();
+        if (!release) {
+          throw new Error("Another generation request is already queued in OmniSynth.");
+        }
         // Serialize external generates on the bridge queue so concurrent bridge/deep-link jobs never race consent or engine.clear().
-        return serialize(() => generate(args as BridgeGenerateArgs, "bridge"));
+        return serialize(() => generate(args as BridgeGenerateArgs, "bridge")).finally(release);
       }
       default:
         throw new Error(`unknown bridge call ${(call as { kind: string }).kind}`);

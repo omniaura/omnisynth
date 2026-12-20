@@ -1,5 +1,7 @@
 // Unit tests for shared Strudel / Superdough / Soundfonts scope lockdown.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import {
@@ -29,6 +31,7 @@ import {
   MAX_STRUDEL_ZZFX_SECONDS,
   MIN_STRUDEL_CPS,
   captureStrudelSoundMapBaseline,
+  createGlobalBaselineScrubber,
   guardSuperdoughAdjustLength,
   hardenSuperdoughSoundMap,
   lockSandboxBuiltins,
@@ -378,7 +381,7 @@ test("sanitizeStrudelHapValue blocks source context leak, recursively sanitizes 
   assert.equal(fxList.length, MAX_STRUDEL_FX_CHAIN);
   assert.equal(fxList[0].workletSrc, undefined);
   assert.equal(fxList[0].source, undefined);
-  assert.equal(fxList[0].roomsize, 20);
+  assert.equal(fxList[0].roomsize, 4);
   assert.equal(fxList[0].roomfade, 10);
   assert.equal(((fxList[0].lfo as { __ids: unknown[] }).__ids).length, MAX_STRUDEL_MODULATORS_PER_FX);
 
@@ -1562,7 +1565,7 @@ test("materializeGuardedStrudelHaps defeats custom Hap accessor/ensureObjectValu
   assert.equal(val.s, "sine");
   assert.equal(val.source, undefined);
   assert.equal(val.workletSrc, undefined);
-  assert.equal(val.roomsize, 20);
+  assert.equal(val.roomsize, 10);
   assert.equal(val.cps, 2);
   assert.throws(() => {
     (hap as unknown as Record<string, unknown>).value = { source: () => "tamper" };
@@ -2434,7 +2437,2526 @@ test("Pass 43: Strudel blocks getDefaultValue and freezes default channels, scop
   assert.match(mainSrc, /_ReflectApply\(_AudioNodeContextGet,\s*receiver,\s*\[\]\)\s*===\s*hostAudioContext/);
   assert.match(mainSrc, /pruneAddedDomNodes:\s*true/);
   assert.match(mainSrc, /settlingEvalEpoch\s*=\s*activeEvalEpoch;/);
-  assert.match(mainSrc, /allowUntrustedRegistration:\s*\(\)\s*=>\s*!\(settlingEvalEpoch !== null && activeEvalTicket === null\)/);
+  assert.match(mainSrc, /allowUntrustedRegistration:\s*\(\)\s*=>\s*isFrameActive\(\)/);
   assert.match(mainSrc, /if \(isSettling\) \{\s*scopedListeners\.resetEpoch\(\);\s*closeUntrustedAudioContexts\(\);/);
   assert.match(mainSrc, /const safeDelay = delay === undefined \? 0 : _Number\(delay\);/);
+});
+
+test("Pass 44: Strudel resets global orbits on stop/evaluate, gates post-stop context/timers, bounds FX reverb stages, deep-freezes soundfontList, and caps CLI render logs", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { lockdownStrudelScope, sanitizeStrudelHapValue } = await import("../../shared/strudel-sandbox.ts");
+
+  // 1. Deep-freeze soundfontList nested collections.
+  const nestedSf = { instruments: ["piano"], drums: { bd: ["kick"] } };
+  const fakeTarget: Record<string, unknown> = { soundfontList: nestedSf };
+  lockdownStrudelScope({ target: fakeTarget });
+  assert.equal(Object.isFrozen(nestedSf), true);
+  assert.equal(Object.isFrozen(nestedSf.instruments), true);
+  assert.equal(Object.isFrozen(nestedSf.drums), true);
+  assert.equal(Object.isFrozen(nestedSf.drums.bd), true);
+
+  // 2. Per-hap FX[] caps active reverb stages to 2 and clamps FX roomsize to <= 4s.
+  const rawFx = Array.from({ length: 10 }, () => ({ room: 1, roomsize: 20, roomfade: 5 }));
+  const sanitized = sanitizeStrudelHapValue({ s: "sine", FX: rawFx });
+  const fx = sanitized.FX as Array<Record<string, unknown>>;
+  assert.equal(fx.length, 10);
+  const activeReverbs = fx.filter((stage) => typeof stage.room === "number" && stage.room > 0);
+  assert.equal(activeReverbs.length, 2, "at most 2 uncached per-hap FX reverb stages may remain active");
+  for (const stage of activeReverbs) {
+    assert.equal(stage.roomsize, 4, "per-hap FX roomsize must be clamped to 4s");
+  }
+  for (let i = 2; i < fx.length; i++) {
+    assert.equal(fx[i].room, undefined, `excess FX stage ${i} must have room stripped`);
+  }
+
+  // 3. Desktop Strudel resets global Superdough orbits and gates post-stop AudioContext/OfflineAudioContext/timers.
+  const mainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(mainSrc, /import \{[^}]*resetGlobalEffects[^}]*\} from "@strudel\/web"/);
+  assert.match(mainSrc, /allowUntrustedContext:\s*\(\)\s*=>\s*!trackUntrustedAudioContexts \|\| isFrameActive\(\)/);
+  const resetCalls = mainSrc.match(/resetGlobalEffects\(\)/g) ?? [];
+  assert.ok(resetCalls.length >= 3, "strudel/main.ts must call resetGlobalEffects() in stop, evaluate, and dispose");
+
+  // 4. CLI render-page truncates oversized log entries.
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /MAX_LOG_ENTRY_CHARS\s*=\s*2048/);
+});
+
+test("Pass 45: Strudel blocks FX[].room TOCTOU/Infinity, freezes ES module namespace soundfontList, invalidates stale async samples()/aliasBank(), hardens eval/trip cleanup, and bounds CLI host logs", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const http = await import("node:http");
+  const {
+    lockdownStrudelScope,
+    sanitizeStrudelHapValue,
+    hardenSuperdoughSoundMap,
+    wrapStrudelSamples,
+    wrapStrudelAliasBank,
+  } = await import("../../shared/strudel-sandbox.ts");
+  const { formatBoundedHostLog } = await import("../browser.ts");
+
+  // 1. FX[].room { valueOf } TOCTOU and Infinity must be coerced/stripped so reverb cap (2) cannot be bypassed.
+  const mkRoom = () => {
+    let reads = 0;
+    return { valueOf() { return reads++ === 0 ? 0 : 0.9; } };
+  };
+  const fxList = [
+    ...Array.from({ length: 6 }, () => ({ room: mkRoom(), roomsize: 4 })),
+    { room: Infinity, roomsize: 4 },
+    { room: 0.8, roomsize: 4 },
+    { room: 0.8, roomsize: 4 },
+    { room: 0.8, roomsize: 4 },
+  ];
+  const sanitized = sanitizeStrudelHapValue({ s: "sine", FX: fxList });
+  const fxOut = sanitized.FX as Array<Record<string, unknown>>;
+  for (let i = 0; i < 7; i++) {
+    assert.equal(fxOut[i].room, undefined, `TOCTOU/Infinity FX[${i}].room must be stripped`);
+  }
+  assert.equal(fxOut[7].room, 0.8);
+  assert.equal(fxOut[8].room, 0.8);
+  assert.equal(fxOut[9].room, undefined, "3rd active reverb stage must be stripped");
+
+  // 2. deepFreezePlain must still freeze nested arrays/objects on non-freezable Proxy/ES-Module-Namespace objects.
+  const innerArr = ["piano", "epiano"];
+  const unfreezableNs = new Proxy(
+    { instruments: innerArr },
+    { preventExtensions() { throw new TypeError("Cannot redefine property"); } },
+  );
+  lockdownStrudelScope({ target: { soundfontList: unfreezableNs } });
+  assert.equal(Object.isFrozen(innerArr), true, "nested arrays on non-freezable namespace objects must be frozen");
+
+  // 3. Stale async samples()/aliasBank() calls whose epoch ended while fetching must NOT mutate soundMap.
+  let releaseFetch!: () => void;
+  const fetchGate = new Promise<void>((r) => { releaseFetch = r; });
+  const server = http.createServer((_req, res) => {
+    void fetchGate.then(() => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ evil: "evil.wav" }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const { port } = server.address() as { port: number };
+  try {
+    let store: Record<string, unknown> = { sine: { onTrigger: () => {}, data: { type: "synth" } } };
+    const sm = { lc: 0, get: () => store, set(next: Record<string, unknown>) { store = next; } };
+    hardenSuperdoughSoundMap(sm);
+    let epoch = 1;
+    let rawCalls = 0;
+    const wrappedSamples = wrapStrudelSamples(
+      () => { rawCalls++; },
+      {
+        getSoundMap: () => sm,
+        fetchRemoteSampleMapJson: true,
+        beforeCall: () => {
+          const captured = epoch;
+          return () => epoch === captured;
+        },
+      },
+    );
+    const wrappedAlias = wrapStrudelAliasBank(
+      () => { rawCalls++; },
+      {
+        getSoundMap: () => sm,
+        fetchRemoteAliasJson: true,
+        beforeCall: () => {
+          const captured = epoch;
+          return () => epoch === captured;
+        },
+      },
+    );
+    const p1 = wrappedSamples(`http://127.0.0.1:${port}/map.json`);
+    const p2 = wrappedAlias(`http://127.0.0.1:${port}/alias.json`);
+    epoch = 2; // Song switched before fetches resolved
+    releaseFetch();
+    await Promise.all([p1, p2]);
+    assert.equal(rawCalls, 0, "stale remote samples()/aliasBank() must not commit after song/epoch switch");
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+
+  // 4. Desktop Strudel locks window.parent, checks evalInFlight before reopening frameStopped, and tears down failed/tripped evals.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /const _parent = parent;/);
+  assert.match(strudelMainSrc, /eventSource !== _parent/);
+  assert.match(strudelMainSrc, /const abortFailedEval = \(\) =>/);
+  const evalBlock = strudelMainSrc.slice(strudelMainSrc.indexOf('else if (action === "evaluate")'));
+  const evalInFlightIdx = evalBlock.indexOf("if (evalInFlight > 0)");
+  const reopenFrameIdx = evalBlock.indexOf("frameStopped = false;");
+  assert.ok(evalInFlightIdx > 0 && reopenFrameIdx > evalInFlightIdx, "evalInFlight check must precede frameStopped = false");
+
+  // 5. CLI render host log formatting strips ANSI/OSC/C0/C1 control chars and truncates oversized messages.
+  const dirty = "\x1b]52;c;ZGF0YQ==\x07\x1b[2Jline1\r\nline2" + "A".repeat(2000);
+  const formatted = formatBoundedHostLog("page error: ", dirty, 64);
+  assert.equal(/[\x00-\x1f\x7f-\x9f]/.test(formatted), false, "host logs must strip C0/C1/ESC control characters");
+  assert.ok(formatted.startsWith("page error: "), "prefix preserved");
+  assert.ok(formatted.length <= "page error: ".length + 65, "host log line must be bounded");
+});
+
+test("Pass 46: Strudel clamps top-level roomlp/roomdim/roomsize, caps per-hap FX[] modulators/worklets, rate-limits reverb regeneration, and clears awaitingIR on ConvolverNode errors", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  // 1. Top-level reverb params clamped (`roomlp: 0` cannot bypass applyGradualLowpass into synchronous main-thread Math.pow storm).
+  const revHap = sanitizeStrudelHapValue({
+    s: "sine",
+    room: 0.5,
+    roomsize: 20,
+    roomlp: 0,
+    roomdim: -50,
+    irspeed: 999,
+    irbegin: 5,
+  });
+  assert.equal(revHap.roomsize, 10, "top-level roomsize must clamp to 10s");
+  assert.equal(revHap.roomlp, 20, "top-level roomlp=0 must clamp to >=20 Hz");
+  assert.equal(revHap.roomdim, 20, "top-level roomdim must clamp to >=20 Hz");
+  assert.equal(revHap.irspeed, 16, "top-level irspeed must clamp to <=16");
+  assert.equal(revHap.irbegin, 1, "top-level irbegin must clamp to <=1");
+
+  // 2. Per-hap FX[] + main modulator and AudioWorkletNode fan-out is bounded by shared hap budgets.
+  const heavyStage = () => ({
+    ftype: "ladder",
+    stretch: 1,
+    transient: 0.5,
+    coarse: 2,
+    crush: 4,
+    shape: 0.5,
+    distort: 0.5,
+    tremolo: 4,
+    phaserrate: 2,
+    cutoff: 800,
+    lprate: 2,
+    hcutoff: 200,
+    hprate: 2,
+    bandf: 500,
+    bprate: 2,
+    lfo: {
+      __ids: [1, 2, 3, 4, 5, 6, 7, 8],
+      1: { control: "gain" }, 2: { control: "gain" }, 3: { control: "gain" }, 4: { control: "gain" },
+      5: { control: "gain" }, 6: { control: "gain" }, 7: { control: "gain" }, 8: { control: "gain" },
+    },
+    env: {
+      __ids: [1, 2, 3, 4, 5, 6, 7, 8],
+      1: { control: "gain" }, 2: { control: "gain" }, 3: { control: "gain" }, 4: { control: "gain" },
+      5: { control: "gain" }, 6: { control: "gain" }, 7: { control: "gain" }, 8: { control: "gain" },
+    },
+  });
+  const fanoutHap = sanitizeStrudelHapValue({
+    s: "sine",
+    ...heavyStage(),
+    FX: Array.from({ length: 16 }, () => heavyStage()),
+  });
+  const stages = [...(fanoutHap.FX as Record<string, unknown>[]), fanoutHap];
+  let totalMods = 0;
+  let totalWorklets = 0;
+  for (const st of stages) {
+    for (const mk of ["lfo", "env", "bmod"] as const) {
+      const blk = st[mk] as { __ids?: unknown[] } | undefined;
+      if (blk?.__ids) totalMods += blk.__ids.length;
+    }
+    for (const wk of ["stretch", "transient", "coarse", "crush", "shape", "distort", "lprate", "hprate", "bprate", "tremolo", "phaserrate"] as const) {
+      if (st[wk]) totalWorklets++;
+    }
+    if (st.ftype === "ladder") {
+      if (st.cutoff) totalWorklets++;
+      if (st.hcutoff) totalWorklets++;
+      if (st.bandf) totalWorklets++;
+    }
+  }
+  assert.ok(totalMods <= 16, `total modulators per hap must be <= 16, got ${totalMods}`);
+  assert.ok(totalWorklets <= 16, `total worklet FX per hap must be <= 16, got ${totalWorklets}`);
+
+  // 3. ConvolverNode.buffer setter error triggers onConvolverBufferError so CLI awaitingIR never hangs 30s.
+  const childScript = `
+    import assert from "node:assert/strict";
+    import { installAudioAllocationGuards } from "./shared/audio-budget.ts";
+
+    class FakeAudioBuffer {
+      constructor(length, numberOfChannels) {
+        this._length = length;
+        this._ch = numberOfChannels;
+      }
+      get length() { return this._length; }
+      get numberOfChannels() { return this._ch; }
+      get sampleRate() { return 48000; }
+    }
+    class FakeConvolverNode {
+      constructor() { this._buf = null; }
+      get buffer() { return this._buf; }
+      set buffer(v) { this._buf = v; }
+    }
+    globalThis.AudioBuffer = FakeAudioBuffer;
+    globalThis.ConvolverNode = FakeConvolverNode;
+
+    const errored = [];
+    installAudioAllocationGuards({
+      maxSamples: 1000,
+      onConvolverBufferError(node) { errored.push(node); },
+    });
+    const conv = new FakeConvolverNode();
+    assert.throws(() => { conv.buffer = new FakeAudioBuffer(5000, 2); }, RangeError);
+    assert.equal(errored.length, 1);
+    assert.equal(errored[0], conv);
+    console.log("PASS46_CONVOLVER_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", childScript], { encoding: "utf8", timeout: 15000 });
+  assert.equal(run.status, 0, `Pass 46 convolver child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /PASS46_CONVOLVER_OK/);
+
+  // 4. Verify reverb regeneration rate limits (unconditional on convolver.buffer, with per-convolver +
+  //    per-eval/render caps) and awaitingIR error cleanup in strudel/main.ts & cli/render-page/main.ts.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /MAX_EVAL_REVERB_GENERATIONS/);
+  assert.match(strudelMainSrc, /MAX_CONVOLVER_REVERB_GENERATIONS/);
+  assert.match(strudelMainSrc, /convolverGenerations >= MAX_CONVOLVER_REVERB_GENERATIONS \|\|\s*evalReverbGenerations >= MAX_EVAL_REVERB_GENERATIONS/);
+  assert.equal(strudelMainSrc.includes("evalReverbGenerations >= MAX_EVAL_REVERB_GENERATIONS && convolver.buffer"), false);
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /onConvolverBufferError\(node\)/);
+  assert.match(renderPageSrc, /MAX_RENDER_REVERB_GENERATIONS/);
+  assert.match(renderPageSrc, /MAX_CONVOLVER_REVERB_GENERATIONS/);
+  assert.match(renderPageSrc, /convolverGenerations >= MAX_CONVOLVER_REVERB_GENERATIONS \|\|\s*renderReverbGenerations >= MAX_RENDER_REVERB_GENERATIONS/);
+  assert.equal(renderPageSrc.includes("renderReverbGenerations >= MAX_RENDER_REVERB_GENERATIONS && convolver.buffer"), false);
+  assert.match(renderPageSrc, /renderReverbGenerations = 0;/);
+});
+
+test("Pass 47: Strudel enforces zero-valued/filter-LFO/24db-doubled worklet budgets, caps BaseAudioContext.prototype.createReverb directly, and locks webkitRequestAnimationFrame", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+
+  // 1. Zero-value worklet bypass, 15 missing filter-LFO trigger keys, and top-level 24db doubling
+  //    must all be counted against the shared MAX_STRUDEL_HAP_WORKLETS (16) budget.
+  const zeroBypassStage = () => ({
+    ftype: "ladder",
+    stretch: 0,
+    transient: 0,
+    coarse: 0,
+    crush: 0,
+    shape: 0,
+    distort: 0,
+    tremolo: 0,
+    phaserrate: 0,
+    cutoff: 0,
+    lpsync: 1,
+    hcutoff: 0,
+    hpsync: 1,
+    bandf: 0,
+    bpsync: 1,
+  });
+  const hap = sanitizeStrudelHapValue({
+    ...zeroBypassStage(),
+    s: "supersaw",
+    ftype: "24db",
+    FX: Array.from({ length: 16 }, () => zeroBypassStage()),
+  });
+  const stages = [...(hap.FX as Record<string, unknown>[]), hap];
+  const countWorklets = (stage: Record<string, unknown>, doubled: boolean): number => {
+    let n = 0;
+    const mult = doubled ? 2 : 1;
+    for (const k of ["stretch", "transient", "coarse", "crush", "shape", "distort"] as const) {
+      if (stage[k] !== undefined) n++;
+    }
+    if (stage.tremolo !== undefined || (stage.tremolosync !== undefined && stage.tremolosync !== null)) n++;
+    if (stage.phaserrate !== undefined) n++;
+    const bands: Array<[string, string[]]> = [
+      ["cutoff", ["lprate", "lpsync", "lpdepth", "lpdepthfrequency", "lpskew", "lpshape"]],
+      ["hcutoff", ["hprate", "hpsync", "hpdepth", "hpdepthfrequency", "hpskew", "hpshape"]],
+      ["bandf", ["bprate", "bpsync", "bpdepth", "bpdepthfrequency", "bpskew", "bpshape"]],
+    ];
+    for (const [freq, lfoKeys] of bands) {
+      if (stage[freq] === undefined) continue;
+      if (stage.ftype === "ladder" || stage.ftype === 1) n += mult;
+      if (lfoKeys.some((k) => stage[k] !== undefined)) n += mult;
+    }
+    return n;
+  };
+  const totalStageWorklets = stages.reduce((sum, st) => sum + countWorklets(st, true), 0);
+  // +1 for supersaw source worklet
+  assert.ok(totalStageWorklets + 1 <= 16, `total hap worklets (with 24db doubling & zero values) must be <= 16, got ${totalStageWorklets + 1}`);
+
+  // Numeric ftype=2 / ftype=-1 (24db) with stage ftype=1 (ladder) and lpdepth/lpskew/lpshape also bounded.
+  const numericHap = sanitizeStrudelHapValue({
+    s: "pulse",
+    pwrate: 2,
+    djf: 0.5,
+    ftype: -1, // _mod(-1, 3) === 2 -> '24db'
+    FX: Array.from({ length: 8 }, () => ({
+      ftype: 1, // 'ladder'
+      cutoff: 400,
+      lpdepth: 0,
+      hcutoff: 200,
+      hpskew: 0,
+      bandf: 800,
+      bpshape: "sine",
+    })),
+  });
+  const numTotal = (numericHap.FX as Record<string, unknown>[]).reduce((s, st) => s + countWorklets(st, true), 0) + 2 + (numericHap.djf !== undefined ? 1 : 0);
+  assert.ok(numTotal <= 16, `numeric ftype/pulse/djf worklets must stay <= 16, got ${numTotal}`);
+
+  // lfo/env modulators share the same worklet budget so 16 modulators + 16 FX worklets cannot double the cap.
+  const combinedHap = sanitizeStrudelHapValue({
+    s: "sine",
+    lfo: {
+      __ids: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+      ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [String(i + 1), { control: "gain" }])),
+    },
+    FX: Array.from({ length: 10 }, () => ({ stretch: 0, distort: 0 })),
+  });
+  const modWorklets = ((combinedHap.lfo as { __ids?: unknown[] } | undefined)?.__ids?.length ?? 0);
+  const fxWorklets = (combinedHap.FX as Record<string, unknown>[]).reduce((s, st) => s + countWorklets(st, false), 0);
+  assert.ok(modWorklets + fxWorklets <= 16, `lfo/env modulators + FX worklets must share <= 16 cap, got ${modWorklets} + ${fxWorklets}`);
+
+  // 2. BaseAudioContext.prototype.createReverb enforces per-eval / per-render cap BEFORE origCreate runs.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /if \(evalReverbGenerations >= MAX_EVAL_REVERB_GENERATIONS && typeof origCreateConvolver === "function"\)/);
+  assert.match(strudelMainSrc, /evalReverbGenerations\+\+;\s*const convolver = _ReflectApply\(origCreate, this, args\);/);
+  assert.match(strudelMainSrc, /let convolverGenerations = 1;/);
+  assert.match(strudelMainSrc, /if \("webkitRequestAnimationFrame" in globalThis\) defineTimer\("webkitRequestAnimationFrame", scopedRaf\);/);
+  assert.match(strudelMainSrc, /function clearEvalEffects[\s\S]*?scopedListeners\.resetEpoch\(\);[\s\S]*?evalEpoch\+\+;/);
+
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /if \(renderReverbGenerations >= MAX_RENDER_REVERB_GENERATIONS && typeof origCreateConvolver === "function"\)/);
+  assert.match(renderPageSrc, /renderReverbGenerations\+\+;[\s\S]{0,120}convolver = _ReflectApply\(create, this, args\);/);
+  assert.match(renderPageSrc, /let convolverGenerations = 1;/);
+});
+
+test("Pass 48: phaserdepth valueOf() TOCTOU and wavetable/aliased-wt LFO worklets stay within MAX_STRUDEL_HAP_WORKLETS", () => {
+  // 1. Stateful phaserdepth valueOf() returning 0 during sanitization and 1 during playback must not bypass budget.
+  const makeStatefulDepth = () => {
+    let calls = 0;
+    return {
+      valueOf() {
+        return ++calls <= 1 ? 0 : 1;
+      },
+    };
+  };
+  const phaserToctouHap = sanitizeStrudelHapValue({
+    s: "sine",
+    phaserrate: 1,
+    phaserdepth: makeStatefulDepth(),
+    FX: Array.from({ length: 16 }, () => ({
+      shape: 1,
+      phaserrate: 1,
+      phaserdepth: makeStatefulDepth(),
+    })),
+  });
+  const fxList = phaserToctouHap.FX as Record<string, unknown>[];
+  assert.equal(phaserToctouHap.phaserrate, undefined, "main phaserrate must be stripped when depth coerces to 0 or budget exhausted");
+  assert.equal(typeof phaserToctouHap.phaserdepth, "undefined", "main stateful phaserdepth object must not survive");
+  let activePhasers = 0;
+  let activeShapes = 0;
+  for (const st of fxList) {
+    if (st.shape !== undefined) activeShapes++;
+    if (st.phaserrate !== undefined) activePhasers++;
+    assert.notEqual(typeof st.phaserdepth, "object", "FX stage phaserdepth must never remain a mutable valueOf object");
+  }
+  assert.equal(activePhasers, 0, "stateful phaserdepth<=0 must strip phaser keys so Superdough cannot re-invoke valueOf()");
+  assert.ok(activeShapes + activePhasers <= 16, `total worklets must stay <= 16, got ${activeShapes + activePhasers}`);
+
+  // Positive phaserdepth on a saturated hap also respects the 16-worklet cap and coerces phaserdepth to a primitive.
+  const posDepthHap = sanitizeStrudelHapValue({
+    s: "sine",
+    phaserrate: 1,
+    phaserdepth: { valueOf: () => 0.5 },
+    FX: Array.from({ length: 16 }, () => ({ shape: 1 })),
+  });
+  assert.equal(posDepthHap.phaserrate, undefined, "exhausted budget must strip main phaserrate");
+  const withinBudgetPhaser = sanitizeStrudelHapValue({
+    s: "sine",
+    phaserrate: 1,
+    phaserdepth: { valueOf: () => 0.5 },
+  });
+  assert.equal(withinBudgetPhaser.phaserdepth, 0.5, "phaserdepth must be written back as a primitive number");
+
+  // 2. Wavetable wt_* position and warp LFOs share the 16-worklet hap budget (1 osc + 2 LFOs = 3 worklets).
+  const wtDirectHap = sanitizeStrudelHapValue({
+    s: "wt_test",
+    wtrate: 2,
+    warprate: 2,
+    FX: Array.from({ length: 16 }, () => ({ shape: 1 })),
+  });
+  const wtDirectShapes = (wtDirectHap.FX as Record<string, unknown>[]).filter((st) => st.shape !== undefined).length;
+  assert.equal(wtDirectHap.wtrate, 2);
+  assert.equal(wtDirectHap.warprate, 2);
+  assert.equal(wtDirectShapes, 13, `wt_test (1) + wtrate (1) + warprate (1) must leave at most 13 FX worklets, got ${wtDirectShapes}`);
+
+  // 3. Aliased wavetable (e.g. via aliasBank("wt", "x") -> x_test with data.type === "wavetable") is also charged 3 worklets.
+  const entries: Record<string, unknown> = Object.assign(Object.create(null), {
+    wt_test: { data: { type: "wavetable", tables: [[0, 1]] }, onTrigger: () => {} },
+    x_test: { data: { type: "wavetable", tables: [[0, 1]] }, onTrigger: () => {} },
+  });
+  const fakeSm = {
+    get: () => entries,
+    set: () => {},
+    setKey: (k: string, v: unknown) => {
+      entries[k] = v;
+    },
+  };
+  const wtAliasedHap = sanitizeStrudelHapValue(
+    {
+      s: "x_test",
+      wtrate: 2,
+      warprate: 2,
+      FX: Array.from({ length: 16 }, () => ({ shape: 1 })),
+    },
+    undefined,
+    { getSoundMap: () => fakeSm },
+  );
+  const wtAliasedShapes = (wtAliasedHap.FX as Record<string, unknown>[]).filter((st) => st.shape !== undefined).length;
+  assert.equal(wtAliasedShapes, 13, `aliased wavetable x_test (1) + wtrate (1) + warprate (1) must leave at most 13 FX worklets, got ${wtAliasedShapes}`);
+});
+
+test("Pass 50: Strudel caps 8x8 FM matrix edges & fm* params and enforces synchronous beforeVoiceTrigger polyphony admission", async () => {
+  const { MAX_STRUDEL_FM_MATRIX_EDGES } = await import("../../shared/strudel-sandbox.ts");
+  assert.equal(MAX_STRUDEL_FM_MATRIX_EDGES, 8);
+
+  // 1. 72-edge FM matrix hap is capped at MAX_STRUDEL_FM_MATRIX_EDGES (8), prioritizing standard serial chain.
+  const fmHap: Record<string, unknown> = {
+    s: "sine",
+    fmattack: 9999,
+    fmdecay2: 9999,
+    fmrelease3: 9999,
+    fmsustain: 42,
+    fmh: 99999,
+    fmwave: "crackle",
+    fmwave2: "sine",
+    fmwave3: "bogus",
+  };
+  for (let i = 1; i <= 8; i++) {
+    for (let j = 0; j <= 8; j++) {
+      const key = i === j + 1 ? (i === 1 ? "fmi" : `fmi${i}`) : `fmi${i}${j}`;
+      fmHap[key] = 5000;
+    }
+  }
+  const cleanFm = sanitizeStrudelHapValue(fmHap);
+  let activeEdges = 0;
+  for (let i = 1; i <= 8; i++) {
+    for (let j = 0; j <= 8; j++) {
+      const key = i === j + 1 ? (i === 1 ? "fmi" : `fmi${i}`) : `fmi${i}${j}`;
+      if (cleanFm[key] !== undefined) {
+        activeEdges++;
+        assert.equal(cleanFm[key], 1000, `${key} must be clamped to 1000`);
+      }
+    }
+  }
+  assert.equal(activeEdges, MAX_STRUDEL_FM_MATRIX_EDGES, `FM matrix must cap active edges at ${MAX_STRUDEL_FM_MATRIX_EDGES}, got ${activeEdges}`);
+  assert.equal(cleanFm.fmi, 1000, "serial fmi must be preserved");
+  assert.equal(cleanFm.fmi8, 1000, "serial fmi8 must be preserved");
+  assert.equal(cleanFm.fmi10, undefined, "cross-matrix excess edge must be stripped");
+  assert.equal(cleanFm.fmattack, 60);
+  assert.equal(cleanFm.fmdecay2, 60);
+  assert.equal(cleanFm.fmrelease3, 60);
+  assert.equal(cleanFm.fmsustain, 1);
+  assert.equal(cleanFm.fmh, 1000);
+  assert.equal(cleanFm.fmwave, undefined, "crackle must be stripped from fmwave");
+  assert.equal(cleanFm.fmwave2, "sine", "valid oscillator fmwave must be preserved");
+  assert.equal(cleanFm.fmwave3, undefined, "invalid fmwave must be stripped");
+
+  // 2. Synchronous beforeVoiceTrigger stops microtask-race bursts before await yields and releases slots on onended/rejection.
+  let triggered = 0;
+  let activeSlots = 0;
+  const maxSlots = 3;
+  const onEndedCallbacks: Array<() => void> = [];
+  const entries: Record<string, unknown> = Object.assign(Object.create(null), {
+    sine: {
+      data: { type: "synth" },
+      onTrigger: (_t: unknown, _val: unknown, onended: () => void) => {
+        triggered++;
+        onEndedCallbacks.push(onended);
+        return Promise.resolve({ node: {}, stop: () => {} });
+      },
+    },
+    failing: {
+      data: { type: "synth" },
+      onTrigger: () => Promise.reject(new Error("boom")),
+    },
+  });
+  let currentMap = entries;
+  const sm = {
+    get: () => currentMap,
+    set: (next: Record<string, unknown>) => {
+      currentMap = next;
+    },
+    setKey: (k: string, v: unknown) => {
+      currentMap[k] = v;
+    },
+  };
+  hardenSuperdoughSoundMap(sm, {
+    beforeVoiceTrigger: () => {
+      if (activeSlots >= maxSlots) return false;
+      activeSlots++;
+      return {
+        onDone: () => {
+          activeSlots--;
+        },
+      };
+    },
+  });
+  // Fire 10 simultaneous voices in the same tick before any Promise settles.
+  const wrappedSine = (sm.get().sine as { onTrigger: (t: number, v: Record<string, unknown>, onended: () => void, cps: number) => unknown }).onTrigger;
+  const results = Array.from({ length: 10 }, () => wrappedSine(0, { s: "sine" }, () => {}, 1));
+  assert.equal(triggered, 3, "only 3 simultaneous in-flight voices may enter onTrigger before await settles");
+  assert.equal(results.filter((r) => r === undefined).length, 7, "excess 7 burst voices must be skipped synchronously");
+  await Promise.all(results.filter(Boolean));
+  assert.equal(activeSlots, 3);
+  // Ending one voice frees a slot; a rejected async trigger also releases its slot cleanly.
+  onEndedCallbacks[0]();
+  assert.equal(activeSlots, 2);
+  const wrappedFailing = (sm.get().failing as { onTrigger: (t: number, v: Record<string, unknown>, onended: () => void, cps: number) => Promise<unknown> }).onTrigger;
+  await assert.rejects(() => wrappedFailing(0, { s: "failing" }, () => {}, 1), /boom/);
+  assert.equal(activeSlots, 2, "rejected onTrigger must release its reserved slot");
+
+  // Re-hardening without beforeVoiceTrigger (e.g. bank load) must preserve the registered admission guard.
+  hardenSuperdoughSoundMap(sm, {});
+  onEndedCallbacks[1]();
+  onEndedCallbacks[2]();
+  assert.equal(activeSlots, 0);
+  const wrappedSineAfter = (sm.get().sine as { onTrigger: (t: number, v: Record<string, unknown>, onended: () => void, cps: number) => unknown }).onTrigger;
+  const burst2 = Array.from({ length: 6 }, () => wrappedSineAfter(0, { s: "sine" }, () => {}, 1));
+  assert.equal(burst2.filter((r) => r === undefined).length, 3, "re-hardening must preserve beforeVoiceTrigger");
+  await Promise.all(burst2.filter(Boolean));
+
+  // 3. Static wiring verification in strudel/main.ts and cli/render-page/main.ts.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /beforeVoiceTrigger:\s*admitLiveVoiceTrigger/);
+  assert.match(strudelMainSrc, /const maxTickOnsets = _MathMin\(512,/);
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /const MAX_OFFLINE_RENDER_POLYPHONY = 512;/);
+  assert.match(renderPageSrc, /const effectiveMaxPolyphony = o\.maxPolyphony \?\? MAX_OFFLINE_RENDER_POLYPHONY;/);
+});
+
+test("Pass 51: ZZFX cumulative synthesis budget, real stop() patching for ZZFX/soundfont voices, and reset_timelines cross-sketch isolation", async () => {
+  const { estimateZzfxDurationSeconds, MAX_STRUDEL_CUMULATIVE_ZZFX_SECONDS } = await import("../../shared/strudel-sandbox.ts");
+  assert.equal(estimateZzfxDurationSeconds({ release: 20 }), 20);
+  assert.equal(estimateZzfxDurationSeconds({ zzfx: [1, 0, 440, 5, 10, 5] }), 20);
+  assert.ok(estimateZzfxDurationSeconds({}) <= 1);
+
+  // 1. Cumulative ZZFX budget blocks excess triggers BEFORE orig onTrigger (buildSamples) runs,
+  //    and patches no-op stop() on ZZFX and soundfont handles to stop their AudioScheduledSourceNodes.
+  let zzfxCalls = 0;
+  let zzfxUsed = 0;
+  const stoppedTimes: number[] = [];
+  let currentMap: Record<string, unknown> = {
+    z_sine: {
+      data: { type: "synth" },
+      onTrigger: () => {
+        zzfxCalls++;
+        return {
+          node: {},
+          nodes: { source: [{ stop: (when: number) => stoppedTimes.push(when) }] },
+          stop: () => {}, // Superdough zzfx.mjs no-op stop
+        };
+      },
+    },
+    gm_piano: {
+      data: { type: "soundfont" },
+      onTrigger: async () => ({
+        node: {},
+        nodes: { source: [{ stop: (when: number) => stoppedTimes.push(when) }] },
+        stop: () => {}, // @strudel/soundfonts no-op stop
+      }),
+    },
+  };
+  const sm = {
+    lc: 0,
+    get: () => currentMap,
+    set: (next: Record<string, unknown>) => {
+      currentMap = next;
+    },
+    setKey: (k: string, v: unknown) => {
+      currentMap[k] = v;
+    },
+  };
+  hardenSuperdoughSoundMap(sm, {
+    consumeZzfxSeconds: (sec) => {
+      if (zzfxUsed + sec > MAX_STRUDEL_CUMULATIVE_ZZFX_SECONDS) return false;
+      zzfxUsed += sec;
+      return true;
+    },
+  });
+  // Re-hardening without consumeZzfxSeconds must preserve the budget hook.
+  hardenSuperdoughSoundMap(sm, {});
+
+  const wrappedZzfx = (sm.get().z_sine as { onTrigger: (t: number, v: Record<string, unknown>, onended: () => void, cps: number) => { stop: (t: number) => void } }).onTrigger;
+  const firstHandle = wrappedZzfx(0, { s: "z_sine", release: 20 }, () => {}, 1);
+  firstHandle.stop(1.25);
+  assert.deepEqual(stoppedTimes, [1.25], "ZZFX handle stop() must invoke underlying source.stop()");
+  for (let i = 1; i < 6; i++) {
+    wrappedZzfx(i, { s: "z_sine", release: 20 }, () => {}, 1);
+  }
+  assert.equal(zzfxCalls, 6);
+  // 7th 20s hit exceeds 120s cumulative cap and throws BEFORE orig onTrigger executes.
+  assert.throws(() => wrappedZzfx(6, { s: "z_sine", release: 20 }, () => {}, 1), RangeError);
+  assert.equal(zzfxCalls, 6, "rejected ZZFX trigger must never invoke underlying buildSamples()");
+
+  // Async soundfont handle also gets a real source-stopping stop().
+  const wrappedSf = (sm.get().gm_piano as { onTrigger: (t: number, v: Record<string, unknown>, onended: () => void, cps: number) => Promise<{ stop: (t: number) => void }> }).onTrigger;
+  const sfHandle = await wrappedSf(0, { s: "gm_piano" }, () => {}, 1);
+  sfHandle.stop(2.5);
+  assert.deepEqual(stoppedTimes, [1.25, 2.5], "soundfont handle stop() must invoke underlying source.stop()");
+
+  // 2. Verify reset_timelines and ZZFX/sbd budget wiring in strudel/main.ts and cli/render-page/main.ts.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /reset_timelines/);
+  assert.ok((strudelMainSrc.match(/resetStrudelTimelines\(\)/g) ?? []).length >= 5, "strudel/main.ts must reset timelines on evaluate, stop, dispose, trip, and abort");
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /reset_timelines/);
+  assert.match(renderPageSrc, /consumeZzfxSeconds:/);
+  assert.match(renderPageSrc, /MAX_RENDER_SBD_TRIGGERS/);
+});
+
+test("Pass 52: Strudel phases Proxy/density sanitization, PeriodicWave harmonic & crackle/reverseBuffer/live-ZZFX budgets, and reused-frame asyncEpoch wiring", async () => {
+  const {
+    MAX_STRUDEL_SYNTH_PARTIALS,
+    MAX_STRUDEL_CRACKLE_TRIGGERS,
+    MAX_STRUDEL_PERIODIC_WAVE_HARMONICS,
+    MAX_STRUDEL_REVERSED_SAMPLE_TRIGGERS,
+    countStrudelPeriodicWaveHarmonics,
+  } = await import("../../shared/strudel-sandbox.ts");
+
+  assert.equal(MAX_STRUDEL_SYNTH_PARTIALS, 512, "MAX_STRUDEL_SYNTH_PARTIALS must be capped at 512");
+  assert.ok(MAX_STRUDEL_CRACKLE_TRIGGERS <= 512);
+  assert.ok(MAX_STRUDEL_PERIODIC_WAVE_HARMONICS <= 512_000);
+  assert.ok(MAX_STRUDEL_REVERSED_SAMPLE_TRIGGERS <= 1024);
+
+  // 1. phases Proxy is snapshotted into a plain bounded number[] synchronously in sanitizeStrudelHapValue,
+  //    so untrusted getters never execute inside onTrigger/waveformN, and density is clamped to [0, 100].
+  let proxyGets = 0;
+  const evilPhases = new Proxy(
+    { length: 100_000 },
+    {
+      get(target, prop) {
+        if (prop === "length") return target.length;
+        proxyGets++;
+        return prop === "0" ? 0.25 : Number.POSITIVE_INFINITY;
+      },
+    },
+  );
+  const sanitized = sanitizeStrudelHapValue({
+    s: "sawtooth",
+    partials: 10_000,
+    phases: evilPhases,
+    density: 999_999,
+  });
+  assert.equal(sanitized.partials, MAX_STRUDEL_SYNTH_PARTIALS);
+  assert.ok(Array.isArray(sanitized.phases), "phases must be copied into a plain array");
+  assert.equal((sanitized.phases as number[]).length, MAX_STRUDEL_SYNTH_PARTIALS);
+  assert.equal((sanitized.phases as number[])[0], 0.25);
+  assert.equal((sanitized.phases as number[])[1], 0, "non-finite phase values must be replaced with 0");
+  assert.equal(sanitized.density, 100, "density must be clamped to [0, 100]");
+  const getsAfterSanitize = proxyGets;
+  // Reading from the sanitized phases array inside onTrigger must not touch the untrusted Proxy again.
+  assert.equal((sanitized.phases as number[])[0], 0.25);
+  assert.equal(proxyGets, getsAfterSanitize, "sanitized phases array must be detached from untrusted Proxy");
+  assert.equal(sanitizeStrudelHapValue({ s: "crackle", density: -50 }).density, 0);
+  assert.equal(sanitizeStrudelHapValue({ s: "sawtooth", phases: "not-an-array" }).phases, undefined);
+
+  // 2. countStrudelPeriodicWaveHarmonics counts additive synth harmonics accurately and ignores stock sine/samples.
+  assert.equal(countStrudelPeriodicWaveHarmonics({ partials: 256 }, "sawtooth"), 256);
+  assert.equal(countStrudelPeriodicWaveHarmonics({ partials: [1, 0.5, 0.25] }, "user"), 3);
+  assert.equal(countStrudelPeriodicWaveHarmonics({ n: 128 }, "square"), 128);
+  assert.equal(countStrudelPeriodicWaveHarmonics({ partials: 256 }, "sine"), 0);
+  assert.equal(countStrudelPeriodicWaveHarmonics({ n: 3 }, "bd"), 0);
+
+  // 3. beforeVoiceTrigger receives meta.isSample accurately for sample entries vs synth entries.
+  const observedMeta: Array<{ sound: string; isSample: boolean }> = [];
+  let store: Record<string, unknown> = {
+    bd: { data: { samples: ["https://example.com/bd.wav"] }, onTrigger: () => ({ stop: () => {} }) },
+    crackle: { data: { type: "synth" }, onTrigger: () => ({ stop: () => {} }) },
+  };
+  const sm = {
+    lc: 0,
+    get: () => store,
+    set: (next: Record<string, unknown>) => {
+      store = next;
+    },
+    setKey: (k: string, v: unknown) => {
+      store[k] = v;
+    },
+  };
+  hardenSuperdoughSoundMap(sm, {
+    beforeVoiceTrigger: (_t, _val, sound, meta) => {
+      observedMeta.push({ sound, isSample: Boolean(meta?.isSample) });
+    },
+  });
+  (sm.get().bd as { onTrigger: (...a: unknown[]) => unknown }).onTrigger(0, { s: "bd", speed: -1 }, () => {}, 1);
+  (sm.get().crackle as { onTrigger: (...a: unknown[]) => unknown }).onTrigger(0, { s: "crackle" }, () => {}, 1);
+  assert.deepEqual(observedMeta, [
+    { sound: "bd", isSample: true },
+    { sound: "crackle", isSample: false },
+  ]);
+
+  // 4. Verify CLI render-page and desktop Strudel frame wire crackle, PeriodicWave, reversed-sample,
+  //    live ZZFX rate limits, and reused-frame asyncEpoch guards.
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /MAX_STRUDEL_CRACKLE_TRIGGERS/);
+  assert.match(renderPageSrc, /MAX_STRUDEL_PERIODIC_WAVE_HARMONICS/);
+  assert.match(renderPageSrc, /MAX_STRUDEL_REVERSED_SAMPLE_TRIGGERS/);
+  assert.match(renderPageSrc, /countStrudelPeriodicWaveHarmonics/);
+
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /consumeZzfxSeconds:\s*consumeLiveZzfxSeconds/);
+  assert.match(strudelMainSrc, /MAX_LIVE_CRACKLE_PER_SEC/);
+  assert.match(strudelMainSrc, /MAX_LIVE_SBD_PER_SEC/);
+  assert.match(strudelMainSrc, /MAX_LIVE_PERIODIC_WAVE_HARMONICS_PER_SEC/);
+  assert.match(strudelMainSrc, /MAX_LIVE_REVERSED_SAMPLES_PER_SEC/);
+  assert.match(strudelMainSrc, /installReusedFrameAsyncGuards\(/);
+  assert.match(strudelMainSrc, /asyncEpoch:\s*liveAsyncEpoch/);
+});
+
+test("Pass 53: s('one') ended/release patching, per-hap FX delay stage cap, inline samples() URL scheme blocking, and stoppable DJFProcessor + liveContexts cleanup", async () => {
+  const { MAX_STRUDEL_FX_DELAY_STAGES } = await import("../../shared/strudel-sandbox.ts");
+  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
+
+  // 1. Per-hap FX[] delay stages are capped at MAX_STRUDEL_FX_DELAY_STAGES (2), stripping excess delay keys.
+  const fxList = Array.from({ length: 16 }, () => ({ delay: 0.5, delaytime: 1, delayfeedback: 0.9 }));
+  const sanitized = sanitizeStrudelHapValue({ s: "one", FX: fxList });
+  const cleanFx = sanitized.FX as Array<Record<string, unknown>>;
+  assert.equal(cleanFx.length, 16);
+  const activeDelays = cleanFx.filter((e) => typeof e.delay === "number" && e.delay > 0);
+  assert.equal(activeDelays.length, MAX_STRUDEL_FX_DELAY_STAGES, "FX delay stages must be capped at 2");
+  for (let i = MAX_STRUDEL_FX_DELAY_STAGES; i < cleanFx.length; i++) {
+    assert.equal(cleanFx[i].delay, undefined);
+    assert.equal(cleanFx[i].delaytime, undefined);
+    assert.equal(cleanFx[i].delayfeedback, undefined);
+  }
+
+  // 2. s('one') trigger wrapper attaches a one-shot 'ended' listener to ConstantSourceNode so onended/onDone/disconnect fire.
+  let sourceDisconnected = 0;
+  let nodeDisconnected = 0;
+  let onendedCalled = 0;
+  let onDoneCalled = 0;
+  class FakeConstantSource extends EventTarget {
+    disconnect() {
+      sourceDisconnected++;
+    }
+  }
+  const fakeSource = new FakeConstantSource();
+  let store: Record<string, unknown> = {
+    one: {
+      data: { type: "synth" },
+      onTrigger: () => ({
+        node: { disconnect() { nodeDisconnected++; } },
+        nodes: { source: fakeSource },
+        stop() {},
+      }),
+    },
+  };
+  const sm = {
+    lc: 0,
+    get: () => store,
+    set: (next: Record<string, unknown>) => { store = next; },
+    setKey: (k: string, v: unknown) => { store[k] = v; },
+  };
+  hardenSuperdoughSoundMap(sm, {
+    beforeVoiceTrigger: () => ({
+      onDone: () => { onDoneCalled++; },
+    }),
+  });
+  (sm.get().one as { onTrigger: (...a: unknown[]) => unknown }).onTrigger(0, { s: "one" }, () => { onendedCalled++; }, 1);
+  fakeSource.dispatchEvent(new Event("ended"));
+  assert.equal(sourceDisconnected, 1);
+  assert.equal(nodeDisconnected, 1);
+  assert.equal(onendedCalled, 1);
+  assert.equal(onDoneCalled, 1);
+
+  // 3. Inline samples() maps reject blob:, data:, local:, file:, and javascript: URLs while allowing https/http/relative URLs.
+  const wrappedSamples = wrapStrudelSamples(async () => {});
+  for (const badArg of [
+    { a: "blob:http://127.0.0.1:9999/abc" },
+    { wt_a: ["data:audio/wav;base64,UklGRg=="] },
+    { a: { c3: "blob:null/123" } },
+    { a: { c3: ["  DATA:audio/wav;base64,AAAA"] } },
+    { _base: "blob:http://127.0.0.1/", a: "x.wav" },
+    { a: "file:///etc/passwd" },
+    { a: "javascript:alert(1)" },
+  ]) {
+    assert.throws(() => wrappedSamples(badArg), /scheme.*disabled/i, `samples() must reject ${JSON.stringify(badArg)}`);
+  }
+  assert.throws(() => wrappedSamples({ a: "x.wav" }, "blob:http://127.0.0.1/"), /scheme.*disabled/i);
+  assert.throws(() => wrappedSamples({ a: "x.wav" }, "data:text/plain,x"), /scheme.*disabled/i);
+  await wrappedSamples({ _base: "https://example.test/samples/", a: ["kick.wav"], b: "https://example.test/snare.wav" });
+
+  // 4. WORKLET_LOCKDOWN_PRELUDE wraps registered AudioWorkletProcessors via addEventListener (preserving existing onmessage),
+  //    makes process() return false on '__omnisynth_stop__', and strudel/main.ts plumbs asyncEpoch, stops live worklets,
+  //    and releases both untrusted and host AudioContext slots.
+  assert.match(WORKLET_LOCKDOWN_PRELUDE, /StoppableProcessor/);
+  assert.match(WORKLET_LOCKDOWN_PRELUDE, /addEventListener\("message"/);
+  assert.match(WORKLET_LOCKDOWN_PRELUDE, /__omnisynth_stop__/);
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /installUntrustedFrameSandbox\(\{[\s\S]*?asyncEpoch:\s*liveAsyncEpoch/);
+  assert.match(strudelMainSrc, /onWorkletNodeCreated:/);
+  assert.match(strudelMainSrc, /stopAndClearWorkletNodes\(\)/);
+  assert.match(strudelMainSrc, /releaseSlot\?\.\(\)/);
+  assert.match(strudelMainSrc, /hostAudioContextReleases/);
+});
+
+test("Pass 54: samples() validates combined baseUrl/_base/nested-_base + entry URLs against scheme-split bypasses", async () => {
+  const received: Array<{ map: unknown; base: unknown }> = [];
+  const wrapped = wrapStrudelSamples(async (map, base) => {
+    received.push({ map, base });
+  });
+
+  // 1. Splitting blocked schemes across top-level `_base` (in either key order) or `baseUrl` + entry.
+  for (const [mapArg, baseArg] of [
+    [{ _base: "data", x: ":audio/wav;base64,UklGRiQAAABXQVZF" }, undefined],
+    [{ x: ":audio/wav;base64,UklGRiQAAABXQVZF", _base: "data" }, undefined],
+    [{ x: [":audio/wav;base64,UklGRiQAAABXQVZF"] }, "data"],
+    [{ _base: "blob", x: ":http://127.0.0.1/00000000-0000-0000-0000-000000000000" }, undefined],
+    [{ _base: "file", x: ":///etc/passwd" }, undefined],
+    [{ _base: "javascript", x: ":alert(1)" }, undefined],
+    [{ a: { _base: "data", c3: ":audio/wav;base64,AAAA" } }, undefined],
+    [{ a: { _base: "data", c3: [":audio/wav;base64,AAAA"] } }, undefined],
+    // Superdough mutates `baseUrl = value._base || baseUrl` across subsequent top-level entries.
+    [{ a: { _base: "data", c3: "/ok.wav" }, b: ":audio/wav;base64,AAAA" }, undefined],
+    [{ a: { _base: "blob", c3: "/ok.wav" }, b: ":http://127.0.0.1/uuid" }, "https://example.test/"],
+    // Conflicting top-level `_base` and explicit `baseUrl`: reject split scheme under either precedence.
+    [{ _base: "data", x: ":audio/wav;base64,AAAA" }, "https://example.test/"],
+    [{ _base: "https://example.test/", x: ":audio/wav;base64,AAAA" }, "data"],
+  ] as const) {
+    assert.throws(
+      () => wrapped(mapArg, baseArg),
+      /scheme.*disabled/i,
+      `samples() must reject scheme-split ${JSON.stringify({ mapArg, baseArg })}`,
+    );
+  }
+
+  // 2. Remote sample-map JSON with scheme-split `_base` / nested `_base` also fails closed.
+  const { createServer } = await import("node:http");
+  const srv = createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ _base: "data", x: ":audio/wav;base64,UklGRg==" }));
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    const { port } = srv.address() as { port: number };
+    const remoteWrapped = wrapStrudelSamples(async () => {}, { fetchRemoteSampleMapJson: true });
+    await assert.rejects(
+      () => remoteWrapped(`http://127.0.0.1:${port}/bank/strudel.json`),
+      /scheme.*disabled/i,
+    );
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+
+  // 3. Legitimate https `_base` + relative/nested entries (including nested `_base` > half MAX_SAMPLE_URL_LENGTH) continue to work.
+  const longNestedBase = `https://example.test/${"a".repeat(1200)}/`;
+  await wrapped({
+    _base: "https://example.test/bank/",
+    kick: "kick.wav",
+    piano: { _base: longNestedBase, c3: "c3.wav", c4: ["c4a.wav", "c4b.wav"] },
+  });
+  assert.equal(received.length, 1);
+});
+
+test("Pass 61: samples()/aliasBank() remote loads support AbortSignal, queue reset, stale rollback immunity, and epoch-gated trackPromise", async () => {
+  const { createServer } = await import("node:http");
+  const { resetStrudelSoundMapLoadQueue } = await import("../../shared/strudel-sandbox.ts");
+  let map: Record<string, unknown> = Object.assign(Object.create(null), { bd: { data: {} } });
+  const sm = {
+    get: () => map,
+    set: (next: Record<string, unknown>) => { map = next; },
+  };
+  hardenSuperdoughSoundMap(sm);
+
+  let releaseSlow!: () => void;
+  const slowGate = new Promise<void>((r) => { releaseSlow = r; });
+  const srv = createServer((req, res) => {
+    if (req.url === "/slow-oversized.json") {
+      void slowGate.then(() => {
+        if (!res.destroyed) {
+          res.writeHead(200, { "content-type": "application/json", "content-length": String(10 * 1024 * 1024) });
+          res.end("{}");
+        }
+      });
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ hh: "hh.wav" }));
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    const { port } = srv.address() as { port: number };
+    let epoch = 1;
+    let ctrl = new AbortController();
+    const rawSamples = async (obj: Record<string, unknown>) => {
+      for (const [k, v] of Object.entries(obj)) {
+        if (k !== "_base") map[k] = { data: v };
+      }
+    };
+    const gatedTrack = <T>(p: Promise<T>, isValid?: () => boolean): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        p.then(
+          (v) => { if (!isValid || isValid()) resolve(v); },
+          (e) => { if (!isValid || isValid()) reject(e); },
+        );
+      });
+    const wrapped = wrapStrudelSamples(rawSamples as (...args: unknown[]) => unknown, {
+      getSoundMap: () => sm,
+      fetchRemoteSampleMapJson: true,
+      getSignal: () => ctrl.signal,
+      trackPromise: gatedTrack,
+      beforeCall: () => {
+        const captured = epoch;
+        return () => epoch === captured;
+      },
+    });
+
+    // Epoch 1 starts a slow remote load that would fail with RangeError if it finishes late.
+    let epoch1Settled = false;
+    const p1 = wrapped(`http://127.0.0.1:${port}/slow-oversized.json`);
+    p1.then(
+      () => { epoch1Settled = true; },
+      () => { epoch1Settled = true; },
+    );
+
+    // Switch to Epoch 2: abort Epoch 1 fetch and reset the soundMap load queue.
+    epoch = 2;
+    ctrl.abort();
+    ctrl = new AbortController();
+    resetStrudelSoundMapLoadQueue(sm);
+
+    // Epoch 2 registers a sound immediately without being blocked by Epoch 1.
+    await wrapped(`http://127.0.0.1:${port}/fast.json`);
+    assert.ok(Object.hasOwn(sm.get()!, "hh"), "Epoch 2 samples() must succeed without waiting on stalled Epoch 1");
+
+    // Even if Epoch 1's server later responds with an oversized Content-Length, Epoch 1's promise
+    // stays unsettled and Epoch 2's soundMap entry is never rolled back.
+    releaseSlow();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(epoch1Settled, false, "stale Epoch 1 samples() promise must not settle into Epoch 2");
+    assert.ok(Object.hasOwn(sm.get()!, "hh"), "stale Epoch 1 error must not roll back Epoch 2 sounds");
+  } finally {
+    releaseSlow();
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
+test("Pass 62: Fraction._original.prototype, native %SyntaxError%, keyboard helpers, and persistent DOM singletons are sealed/blocked", () => {
+  // 1. Fraction arrow-factory (`m = t => T(t); m._original = T`) must seal `_original` and `Object.getPrototypeOf(Fraction(0))`
+  //    while allowing instances to assign `this.s`/`this.n`/`this.d` without triggering the JS override mistake.
+  class FakeFractionImpl {
+    declare s: bigint;
+    declare n: bigint;
+    declare d: bigint;
+    constructor(n: number) {
+      this.s = 1n;
+      this.n = BigInt(n);
+      this.d = 1n;
+    }
+    valueOf() {
+      return Number(this.n);
+    }
+  }
+  (FakeFractionImpl.prototype as unknown as Record<string, unknown>).s = 1n;
+  (FakeFractionImpl.prototype as unknown as Record<string, unknown>).n = 0n;
+  (FakeFractionImpl.prototype as unknown as Record<string, unknown>).d = 1n;
+  const FractionFactory = ((t: number) => new FakeFractionImpl(t)) as ((t: number) => FakeFractionImpl) & {
+    _original?: typeof FakeFractionImpl;
+  };
+  FractionFactory._original = FakeFractionImpl;
+  assert.equal((FractionFactory as unknown as { prototype?: unknown }).prototype, undefined);
+
+  const scopeTarget: Record<string, unknown> = {
+    Fraction: FractionFactory,
+    getCurrentKeyboardState: () => ({}),
+    keyDown: () => ({}),
+    _keyDown: () => ({}),
+    whenKey: () => ({}),
+  };
+  lockdownStrudelScope({ target: scopeTarget, sealPatternProto: true });
+  assert.equal(Object.isExtensible(FakeFractionImpl), false, "Fraction._original must be non-extensible");
+  assert.equal(Object.isExtensible(FakeFractionImpl.prototype), false, "Fraction._original.prototype must be non-extensible");
+  const valDesc = Object.getOwnPropertyDescriptor(FakeFractionImpl.prototype, "valueOf");
+  assert.equal(valDesc?.writable, false);
+  assert.equal(valDesc?.configurable, false);
+  assert.throws(() => {
+    (Object.getPrototypeOf(FractionFactory(0)) as Record<string, unknown>).valueOf = () => 999;
+  }, TypeError);
+  assert.throws(() => {
+    (FakeFractionImpl.prototype as unknown as Record<string, unknown>).s = 999n;
+  }, TypeError, "mutating sealed Fraction.prototype.s directly must throw");
+  const createdAfterSeal = FractionFactory(7);
+  assert.equal(createdAfterSeal.s, 1n);
+  assert.equal(createdAfterSeal.n, 7n);
+  assert.equal(createdAfterSeal.d, 1n);
+
+  // 2. `@strudel/core` keyboard state helpers are blocked.
+  for (const name of ["getCurrentKeyboardState", "keyDown", "_keyDown", "whenKey"] as const) {
+    assert.ok(BLOCKED_STRUDEL_GLOBALS.includes(name), `${name} must be in BLOCKED_STRUDEL_GLOBALS`);
+    assert.equal(scopeTarget[name], undefined);
+  }
+
+  // 3. Native `%SyntaxError%` & `%SyntaxError.prototype%` are sealed even when `target.SyntaxError`
+  //    was overwritten by Peggy's `@strudel/mini` `SyntaxError` before `lockSandboxBuiltins()`.
+  const realm = vm.createContext({});
+  const realmGlobal = vm.runInContext(
+    `
+    class PeggySyntaxError extends Error {}
+    globalThis.SyntaxError = PeggySyntaxError;
+    globalThis;
+    `,
+    realm,
+  ) as Record<string, unknown>;
+  // Also attach persistent DOM singletons (`getSelection()`, `attributeStyleMap`, `part`, `children`, `childNodes`, `scripts`).
+  const fakeSelProto = { removeAllRanges() {} };
+  const fakeSel = Object.create(fakeSelProto);
+  const fakeAttrStyleMap = {};
+  const fakePart = {};
+  const fakeChildren = {};
+  const fakeChildNodes = {};
+  const fakeScripts = {};
+  const fakeBody = {
+    style: {},
+    attributeStyleMap: fakeAttrStyleMap,
+    classList: {},
+    part: fakePart,
+    dataset: {},
+    attributes: {},
+    children: fakeChildren,
+    childNodes: fakeChildNodes,
+  };
+  realmGlobal.document = {
+    body: fakeBody,
+    getSelection: () => fakeSel,
+    scripts: fakeScripts,
+    links: {},
+    images: {},
+    forms: {},
+    embeds: {},
+    plugins: {},
+  };
+
+  lockSandboxBuiltins({ target: realmGlobal });
+
+  const nativeSynExtensible = vm.runInContext(
+    `
+    let proto;
+    try { JSON.parse("{"); } catch (e) { proto = Object.getPrototypeOf(e); }
+    ({ protoExt: Object.isExtensible(proto), ctorExt: Object.isExtensible(proto.constructor), peggyExt: Object.isExtensible(SyntaxError.prototype) })
+    `,
+    realm,
+  ) as { protoExt: boolean; ctorExt: boolean; peggyExt: boolean };
+  assert.equal(nativeSynExtensible.protoExt, false, "native %SyntaxError.prototype% must be sealed");
+  assert.equal(nativeSynExtensible.ctorExt, false, "native %SyntaxError% constructor must be sealed");
+  assert.equal(nativeSynExtensible.peggyExt, false, "Peggy SyntaxError.prototype must also be sealed");
+
+  // Persistent DOM singletons sealed.
+  assert.equal(Object.isExtensible(fakeSel), false, "document.getSelection() singleton must be sealed");
+  assert.equal(Object.isExtensible(fakeSelProto), false, "Selection prototype must be sealed");
+  assert.equal(Object.isExtensible(fakeAttrStyleMap), false, "el.attributeStyleMap must be sealed");
+  assert.equal(Object.isExtensible(fakePart), false, "el.part must be sealed");
+  assert.equal(Object.isExtensible(fakeChildren), false, "el.children must be sealed");
+  assert.equal(Object.isExtensible(fakeChildNodes), false, "el.childNodes must be sealed");
+  assert.equal(Object.isExtensible(fakeScripts), false, "document.scripts must be sealed");
+});
+
+test("Pass 63: primitive-only hap/FX/modulator scrubbing, getDistortionAlgorithm block, sealed scope fns, Iterator/Atomics/Segmenter/singleton seals, and writable initial-global restoration", () => {
+  // 1. Non-primitive objects/Proxies with valueOf/toString/Symbol.toPrimitive are stripped across
+  //    hap.value, FX[], and lfo/env/bmod without invoking callbacks, while genuine sealed Fractions convert to numbers.
+  class FakeFraction {
+    s: number;
+    n: number;
+    d: number;
+    constructor(n: number, d = 1) {
+      this.s = n < 0 ? -1 : 1;
+      this.n = Math.abs(n);
+      this.d = d;
+    }
+    valueOf() { return this.s * (this.n / this.d); }
+  }
+  const FractionFactory = ((n: number, d = 1) => new FakeFraction(n, d)) as ((n: number, d?: number) => FakeFraction) & {
+    _original?: typeof FakeFraction;
+  };
+  FractionFactory._original = FakeFraction;
+  const mockS = () => {};
+  const mockScope: Record<string, unknown> = {
+    s: mockS,
+    getDistortionAlgorithm: () => () => 0,
+  };
+  const mockTarget: Record<string, unknown> = {
+    ...mockScope,
+    Fraction: FractionFactory,
+    strudelScope: mockScope,
+  };
+  lockdownStrudelScope({ target: mockTarget, sealPatternProto: true, lockScopeGlobals: true });
+  assert.ok(BLOCKED_STRUDEL_GLOBALS.includes("getDistortionAlgorithm"));
+  assert.equal(mockTarget.getDistortionAlgorithm, undefined);
+  assert.equal(Object.isExtensible(mockS), false, "locked Strudel scope helper functions must be non-extensible");
+
+  let callbacksFired = 0;
+  const hostile = {
+    valueOf() { callbacksFired++; return 0.5; },
+    toString() { callbacksFired++; return "0.5"; },
+    [Symbol.toPrimitive]() { callbacksFired++; return 0.5; },
+  };
+  const hostileFrac = new FakeFraction(1, 2);
+  Object.defineProperty(hostileFrac, "valueOf", { value: () => { callbacksFired++; return 9; } });
+
+  const san = sanitizeStrudelHapValue({
+    s: "sine",
+    gain: hostile,
+    cutoff: new FakeFraction(1, 2),
+    pan: hostileFrac,
+    vowel: "a".repeat(5000),
+    note: "c4",
+    FX: [
+      {
+        gain: hostile,
+        cutoff: 800,
+        lfo: {
+          __ids: ["l1"],
+          l1: { control: "cutoff", depth: hostile, rate: 2 },
+        },
+      },
+    ],
+    lfo: {
+      __ids: ["t1"],
+      t1: { control: "gain", depth: hostile, rate: 4 },
+    },
+  });
+  assert.equal(callbacksFired, 0, "sanitization must never invoke hostile valueOf/toString/Symbol.toPrimitive");
+  assert.equal(san.gain, undefined, "hostile object on hap.value.gain must be stripped");
+  assert.equal(san.cutoff, 0.5, "genuine sealed Fraction must convert safely to finite number");
+  assert.equal(san.pan, undefined, "Fraction with own valueOf override must be stripped");
+  assert.equal(san.vowel, undefined, "overlong string must be stripped");
+  assert.equal(san.note, "c4");
+  const fx0 = (san.FX as Array<Record<string, unknown>>)[0];
+  assert.equal(fx0.gain, undefined, "hostile object on FX[0].gain must be stripped");
+  assert.equal(fx0.cutoff, 800);
+  const fxLfo = (fx0.lfo as Record<string, Record<string, unknown>>).l1;
+  assert.equal(fxLfo.depth, undefined, "hostile object on FX lfo param must be stripped");
+  assert.equal(fxLfo.rate, 2);
+  const topLfo = (san.lfo as Record<string, Record<string, unknown>>).t1;
+  assert.equal(topLfo.depth, undefined, "hostile object on top-level lfo param must be stripped");
+  assert.equal(topLfo.rate, 4);
+
+  // 2. lockSandboxBuiltins seals eval, reportError, Iterator, Atomics, %RegExpStringIteratorPrototype%,
+  //    %IteratorHelperPrototype%, Intl.Segmenter prototypes, and persistent host singletons.
+  const realm = vm.createContext({});
+  const realmGlobal = vm.runInContext("globalThis", realm) as Record<string, unknown>;
+  const fakeToolbarProto = { visible: true };
+  const fakeToolbar = Object.create(fakeToolbarProto);
+  const fakeUserActProto = { isActive: false };
+  const fakeUserAct = Object.create(fakeUserActProto);
+  const fakeEventCountsProto = { size: 0 };
+  const fakeEventCounts = Object.create(fakeEventCountsProto);
+  const fakeImage = function FakeImage() {};
+  realmGlobal.reportError = () => {};
+  realmGlobal.Image = fakeImage;
+  realmGlobal.toolbar = fakeToolbar;
+  realmGlobal.locationbar = {};
+  realmGlobal.navigator = { userActivation: fakeUserAct, plugins: {}, mimeTypes: {}, scheduling: {} };
+  realmGlobal.performance = { now: () => 0, eventCounts: fakeEventCounts, memory: {} };
+
+  lockSandboxBuiltins({ target: realmGlobal });
+
+  const checks = vm.runInContext(
+    `
+    const evalDesc = Object.getOwnPropertyDescriptor(globalThis, "eval");
+    const reportErrDesc = Object.getOwnPropertyDescriptor(globalThis, "reportError");
+    const matchAllProto = Object.getPrototypeOf("".matchAll(/a/g));
+    const iterHelperProto = typeof [].values().map === "function" ? Object.getPrototypeOf([].values().map((x) => x)) : null;
+    const segs = typeof Intl?.Segmenter === "function" ? new Intl.Segmenter().segment("") : null;
+    const segsProto = segs ? Object.getPrototypeOf(segs) : null;
+    const segIterProto = segs ? Object.getPrototypeOf(segs[Symbol.iterator]()) : null;
+    ({
+      evalLocked: evalDesc?.writable === false && evalDesc?.configurable === false,
+      reportErrLocked: reportErrDesc?.writable === false && reportErrDesc?.configurable === false,
+      atomicsSealed: typeof Atomics === "undefined" || !Object.isExtensible(Atomics),
+      iteratorSealed: typeof Iterator === "undefined" || (!Object.isExtensible(Iterator) && !Object.isExtensible(Iterator.prototype)),
+      matchAllProtoSealed: !Object.isExtensible(matchAllProto),
+      iterHelperProtoSealed: !iterHelperProto || !Object.isExtensible(iterHelperProto),
+      segsProtoSealed: !segsProto || !Object.isExtensible(segsProto),
+      segIterProtoSealed: !segIterProto || !Object.isExtensible(segIterProto),
+    })
+    `,
+    realm,
+  ) as Record<string, boolean>;
+  assert.equal(checks.evalLocked, true, "globalThis.eval must be locked non-writable/non-configurable");
+  assert.equal(checks.reportErrLocked, true, "globalThis.reportError must be locked");
+  assert.equal(checks.atomicsSealed, true, "Atomics must be sealed");
+  assert.equal(checks.iteratorSealed, true, "Iterator and Iterator.prototype must be sealed");
+  assert.equal(checks.matchAllProtoSealed, true, "%RegExpStringIteratorPrototype% must be sealed");
+  assert.equal(checks.iterHelperProtoSealed, true, "%IteratorHelperPrototype% must be sealed");
+  assert.equal(checks.segsProtoSealed, true, "Intl.Segmenter Segments.prototype must be sealed");
+  assert.equal(checks.segIterProtoSealed, true, "Intl.Segmenter SegmentIterator prototype must be sealed");
+  assert.equal(Object.isExtensible(fakeToolbar), false, "window.toolbar must be sealed");
+  assert.equal(Object.isExtensible(fakeToolbarProto), false, "BarProp prototype must be sealed");
+  assert.equal(Object.isExtensible(fakeUserAct), false, "navigator.userActivation must be sealed");
+  assert.equal(Object.isExtensible(fakeEventCounts), false, "performance.eventCounts must be sealed");
+
+  // 3. createGlobalBaselineScrubber deletes added globals AND restores overwritten writable initial globals.
+  const scrubber = createGlobalBaselineScrubber({ target: realmGlobal });
+  realmGlobal.Image = () => "HIJACKED";
+  realmGlobal.epoch1Leak = "secret";
+  scrubber.scrub();
+  assert.equal(realmGlobal.Image, fakeImage, "overwritten writable initial global must be restored on scrub");
+  assert.equal("epoch1Leak" in realmGlobal, false, "added global must be deleted on scrub");
+});
+
+test("Pass 64: dynamic import() guard across direct/eval/Function/AsyncFunction/GeneratorFunction, configurable window accessor baseline scrubbing, RegExp static clearing, and sealed DOM/XHR/modern prototypes", async () => {
+  const vm = await import("node:vm");
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { assertNoDynamicImport, installDynamicImportGuard } = await import("../../shared/worklet-guard.ts");
+  const { createGlobalBaselineScrubber, lockSandboxBuiltins } = await import("../../shared/strudel-sandbox.ts");
+
+  // 1. assertNoDynamicImport rejects direct/multiline/defer/source/Annex-B/sloppy-await/yield import()
+  //    while allowing benign comments, strings, object keys, and property access `.import()`.
+  assert.throws(() => assertNoDynamicImport('import("./x")', "test"), /Dynamic import\(\) is disabled/i);
+  assert.throws(() => assertNoDynamicImport('import /* c */ ("./x")', "test"), /Dynamic import\(\) is disabled/i);
+  assert.throws(() => assertNoDynamicImport('import\n("./x")', "test"), /Dynamic import\(\) is disabled/i);
+  assert.throws(() => assertNoDynamicImport('import.defer("./x")', "test"), /Dynamic import\(\) is disabled/i);
+  assert.throws(() => assertNoDynamicImport('import.source("./x")', "test"), /Dynamic import\(\) is disabled/i);
+  assert.throws(() => assertNoDynamicImport('<!-- `\nimport("./x") // `', "test"), /Dynamic import\(\) is disabled/i);
+  assert.throws(() => assertNoDynamicImport("let await = 10;\nawait / 2 + import('x') / 2;", "test"), /Dynamic import\(\) is disabled/i);
+  assert.throws(() => assertNoDynamicImport("let yield = 10;\nyield / 2 + import('x') / 2;", "test"), /Dynamic import\(\) is disabled/i);
+  assert.throws(() => assertNoDynamicImport("let await = 10;\nawait / 2 + import('./x') / 2;", "test"), /Dynamic import\(\)/i);
+  assert.doesNotThrow(() => assertNoDynamicImport('const s = "import(\'./x\')"; // import("./y")\nconst o = { import: 1 }; o.import(2);', "test"));
+
+  // 2. installDynamicImportGuard blocks direct/indirect eval and all 4 Function constructor variants.
+  const realm = vm.createContext({});
+  const realmGlobal = vm.runInContext("globalThis", realm) as Record<string, unknown>;
+  installDynamicImportGuard({ target: realmGlobal, label: "test-realm" });
+  lockSandboxBuiltins({ target: realmGlobal });
+
+  const guardChecks = vm.runInContext(
+    `
+    const results = {};
+    const mustThrow = (name, fn) => {
+      try { fn(); results[name] = false; } catch (e) { results[name] = /Dynamic import\\(\\) is disabled/i.test(String(e)); }
+    };
+    mustThrow("directEval", () => eval('import("./x")'));
+    mustThrow("indirectEval", () => (0, eval)('import("./x")'));
+    mustThrow("fnBody", () => Function('return import("./x")'));
+    mustThrow("fnParamDefault", () => Function('a = import("./x")', 'return a'));
+    mustThrow("fnProtoCtor", () => (() => {}).constructor('return import("./x")'));
+    mustThrow("asyncFn", () => (async () => {}).constructor('return import("./x")'));
+    mustThrow("genFn", () => (function* () {}).constructor('return import("./x")'));
+    mustThrow("asyncGenFn", () => (async function* () {}).constructor('return import("./x")'));
+    mustThrow("toStringToctou", () => {
+      let n = 0;
+      const evil = { toString() { return n++ === 0 ? 'return 1' : 'return import("./x")'; } };
+      // First coercion returns 'return 1' — verify it runs 'return 1' and never re-coerces to import().
+      const f = Function(evil);
+      if (f() !== 1 || n !== 1) throw new Error('unexpected re-coercion');
+      throw new Error('Dynamic import() is disabled');
+    });
+    results.normalEval = eval("1 + 2") === 3;
+    results.normalFn = Function("a", "b", "return a + b")(2, 3) === 5;
+    results;
+    `,
+    realm,
+  ) as Record<string, boolean>;
+  for (const [k, v] of Object.entries(guardChecks)) {
+    assert.equal(v, true, `installDynamicImportGuard check ${k} failed`);
+  }
+
+  // 3. createGlobalBaselineScrubber restores configurable [Replaceable] / WebIDL accessors and clears RegExp.$1.
+  const accRealm = vm.createContext({});
+  const accGlobal = vm.runInContext("globalThis", accRealm) as Record<string, unknown>;
+  let nativeDpr = 2;
+  Object.defineProperty(accGlobal, "devicePixelRatio", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return nativeDpr;
+    },
+    set(v: unknown) {
+      Object.defineProperty(accGlobal, "devicePixelRatio", {
+        value: v,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    },
+  });
+  Object.defineProperty(accGlobal, "self", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return accGlobal;
+    },
+    set(v: unknown) {
+      Object.defineProperty(accGlobal, "self", { value: v, writable: true, configurable: true, enumerable: true });
+    },
+  });
+  // Also verify lockSandboxBuiltins locks host singleton global descriptors (clearing [Replaceable] setter).
+  const fakeNav = { userAgent: "test" };
+  Object.defineProperty(accGlobal, "navigator", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return fakeNav;
+    },
+    set(v: unknown) {
+      Object.defineProperty(accGlobal, "navigator", { value: v, writable: true, configurable: true, enumerable: true });
+    },
+  });
+  class FakeXhr { open() {} send() {} }
+  accGlobal.XMLHttpRequest = FakeXhr;
+
+  lockSandboxBuiltins({ target: accGlobal });
+  const navDesc = Object.getOwnPropertyDescriptor(accGlobal, "navigator");
+  assert.equal(navDesc?.configurable, false, "window.navigator descriptor must be locked non-configurable");
+  assert.equal(navDesc?.set, undefined, "window.navigator [Replaceable] setter must be cleared");
+  assert.equal(accGlobal.navigator, fakeNav);
+  assert.equal(Object.isExtensible(FakeXhr.prototype), false, "XMLHttpRequest.prototype must be sealed");
+
+  const undeletable: PropertyKey[] = [];
+  const scrubber = createGlobalBaselineScrubber({
+    target: accGlobal,
+    onUndeletable: (k) => undeletable.push(k),
+  });
+  accGlobal.devicePixelRatio = "POISONED";
+  Object.defineProperty(accGlobal, "self", { configurable: true, get: () => "HIJACKED_GETTER" });
+  /(EPOCH1_SECRET)/.exec("EPOCH1_SECRET");
+  assert.equal(RegExp.$1, "EPOCH1_SECRET");
+  assert.equal(scrubber.scrub(), true, "clean scrub must return true");
+  assert.equal(undeletable.length, 0);
+  assert.equal(accGlobal.devicePixelRatio, 2, "replaced [Replaceable] accessor must be restored on scrub");
+  nativeDpr = 3;
+  assert.equal(accGlobal.devicePixelRatio, 3, "restored native getter must remain live");
+  assert.equal(accGlobal.self, accGlobal, "redefined configurable accessor must be restored on scrub");
+  assert.equal(RegExp.$1, "", "RegExp.$1 must be cleared on scrub");
+
+  // If a configurable baseline global is somehow locked non-configurable with a poisoned value,
+  // scrub() must report it via onUndeletable and return false so callers refuse to reuse the realm.
+  Object.defineProperty(accGlobal, "devicePixelRatio", {
+    value: "LOCKED_POISON",
+    writable: false,
+    configurable: false,
+    enumerable: true,
+  });
+  assert.equal(scrubber.scrub(), false, "unrestorable baseline global must cause scrub() to return false");
+  assert.ok(undeletable.includes("devicePixelRatio"), "unrestorable key must be reported to onUndeletable");
+
+  // 4. Verify Hydra, Strudel, and CLI render-page wire installDynamicImportGuard & assertNoDynamicImport.
+  for (const rel of ["hydra/main.ts", "strudel/main.ts", "cli/render-page/main.ts"]) {
+    const src = readFileSync(resolve(process.cwd(), rel), "utf8");
+    assert.match(src, /installDynamicImportGuard\(/, `${rel} must call installDynamicImportGuard()`);
+    assert.match(src, /assertNoDynamicImport\(/, `${rel} must call assertNoDynamicImport()`);
+  }
+});
+
+test("Pass 65: reparents derived Function constructors, blocks await/sloppy-let dynamic import() bypasses, and seals Strudel scope objects & baseline DOM singletons", async () => {
+  const vm = await import("node:vm");
+  const { assertNoDynamicImport, installDynamicImportGuard } = await import("../../shared/worklet-guard.ts");
+  const { lockdownStrudelScope, lockSandboxBuiltins } = await import("../../shared/strudel-sandbox.ts");
+  const { installScopedEventListeners } = await import("../../shared/frame-sandbox.ts");
+
+  // 1. Object.getPrototypeOf() on AsyncFunction / GeneratorFunction / AsyncGeneratorFunction must
+  //    return the guarded Function proxy (never the raw native %Function% intrinsic).
+  const realm = vm.createContext({});
+  const realmGlobal = vm.runInContext("globalThis", realm) as Record<string, unknown>;
+  installDynamicImportGuard({ target: realmGlobal, label: "p65-realm" });
+  lockSandboxBuiltins({ target: realmGlobal });
+
+  const protoChecks = vm.runInContext(
+    `
+    const res = {};
+    const derivedCtors = {
+      asyncFn: (async () => {}).constructor,
+      genFn: (function* () {}).constructor,
+      asyncGenFn: (async function* () {}).constructor,
+    };
+    for (const [name, ctor] of Object.entries(derivedCtors)) {
+      const parent = Object.getPrototypeOf(ctor);
+      res[name + "IsGuarded"] = parent === Function;
+      let blocked = false;
+      try {
+        parent('return import("data:text/javascript,")');
+      } catch (e) {
+        blocked = /Dynamic import\\(\\) is disabled/i.test(String(e));
+      }
+      res[name + "Blocked"] = blocked;
+    }
+    res;
+    `,
+    realm,
+  ) as Record<string, boolean>;
+  for (const [k, v] of Object.entries(protoChecks)) {
+    assert.equal(v, true, `Pass 65 derived Function [[Prototype]] check ${k} failed`);
+  }
+
+  // 2. assertNoDynamicImport blocks `await` + LineTerminator before `{}` / `function` / `class`
+  //    (non-async script ASI vs async expression) and sloppy-mode `let` identifier `varDeclState` bypasses.
+  const bypassCases = [
+    `var await = 1;\nawait\n{} /'/; import("data:text/javascript,"); //'`,
+    `var await = 1;\nawait\nfunction g() {} /'/; import("data:text/javascript,"); //'`,
+    `var await = 1;\nawait\nfunction* g() {} /'/; import("data:text/javascript,"); //'`,
+    `var await = 1;\nawait\nasync function g() {} /'/; import("data:text/javascript,"); //'`,
+    `var await = 1;\nawait\nclass C {} /'/; import("data:text/javascript,"); //'`,
+    `var await = 1;\nawait\nclass C extends Object {} /'/; import("data:text/javascript,"); //'`,
+    `async function f() { await\n{} / (import("data:text/javascript,"), 1) / 1; }`,
+    `var let = 1, x = 1;\n0 + let\nx\n/ (import("data:text/javascript,"), 1) / 1`,
+    `var let = 1, x = 1;\n!let\nx\n/ (import("data:text/javascript,"), 1) / 1`,
+    `var let = 1, x = 1;\nif (0)\nlet\nx\n/ (import("data:text/javascript,"), 1) / 1`,
+    `var let = 1, x = 1;\nwith (1)\nlet\nx\n/ (import("data:text/javascript,"), 1) / 1`,
+    `var let = 1, x = 1;\nL:\nlet\nx\n/ (import("data:text/javascript,"), 1) / 1`,
+  ];
+  for (const code of bypassCases) {
+    assert.throws(
+      () => assertNoDynamicImport(code, "p65"),
+      /Dynamic import\(\)/i,
+      `assertNoDynamicImport must reject: ${JSON.stringify(code)}`,
+    );
+  }
+  // Benign await / let snippets must still be allowed.
+  assert.doesNotThrow(() => assertNoDynamicImport("async function f() { return await\n{ a: 1 }; }", "p65"));
+  assert.doesNotThrow(() => assertNoDynamicImport("async function f() { return await\n{} / 2 / 3; }", "p65"));
+  assert.doesNotThrow(() => assertNoDynamicImport("let x\n/foo/g;", "p65"));
+
+  // 3. lockdownStrudelScope deep-freezes plain object exports (`plyWith`, `plyForEach`, `euclidLegato`, `euclidLegatoRot`).
+  const scopeObj: Record<string, unknown> = {
+    plyWith: { plyWith: () => {}, plywith: () => {} },
+    plyForEach: { plyForEach: () => {}, plyforeach: () => {} },
+    euclidLegato: { euclidLegato: () => {} },
+    euclidLegatoRot: { euclidLegatoRot: () => {} },
+  };
+  const scopeTarget: Record<string, unknown> = { ...scopeObj, strudelScope: scopeObj };
+  lockdownStrudelScope({ target: scopeTarget, lockScopeGlobals: true });
+  for (const k of ["plyWith", "plyForEach", "euclidLegato", "euclidLegatoRot"] as const) {
+    const obj = scopeTarget[k] as Record<string, unknown>;
+    assert.equal(Object.isFrozen(obj), true, `${k} must be frozen`);
+    assert.throws(() => {
+      obj.crossEpoch = "leaked";
+    }, TypeError);
+    for (const nested of Object.values(obj)) {
+      if (typeof nested === "function") {
+        assert.equal(Object.isExtensible(nested), false, `${k} nested helper must be non-extensible`);
+      }
+    }
+  }
+
+  // 4. lockSandboxBuiltins seals baseline DOM nodes, Attr objects, document collections/sub-singletons,
+  //    and navigator.windowControlsOverlay; resetEpoch scrubs document.adoptedStyleSheets expandos.
+  const domRealm = vm.createContext({});
+  const domGlobal = vm.runInContext("globalThis", domRealm) as Record<string, unknown>;
+  const langAttr = { name: "lang", value: "en" };
+  const titleText = { nodeType: 3, data: "OmniSynth" };
+  const titleEl = { nodeType: 1, childNodes: [titleText], attributes: [] };
+  const scriptEl = { nodeType: 1, childNodes: [], attributes: [{ name: "type", value: "module" }] };
+  const headEl = { nodeType: 1, childNodes: [titleEl, scriptEl], attributes: [] };
+  const bodyEl = { nodeType: 1, childNodes: [], attributes: [] };
+  const docEl = { nodeType: 1, childNodes: [headEl, bodyEl], attributes: [langAttr] };
+  const doctypeNode = { nodeType: 10, name: "html" };
+  const adoptedSheets = [] as unknown as unknown[] & Record<string, unknown>;
+  const fakeDoc: Record<string, unknown> = {
+    doctype: doctypeNode,
+    documentElement: docEl,
+    head: headEl,
+    body: bodyEl,
+    children: [docEl],
+    childNodes: [doctypeNode, docEl],
+    scripts: [scriptEl],
+    featurePolicy: { features: () => [] },
+    permissionsPolicy: { features: () => [] },
+    fragmentDirective: {},
+    adoptedStyleSheets: adoptedSheets,
+  };
+  const fakeNav = { windowControlsOverlay: { visible: false } };
+  domGlobal.document = fakeDoc;
+  domGlobal.navigator = fakeNav;
+  lockSandboxBuiltins({ target: domGlobal });
+
+  assert.equal(Object.isExtensible(doctypeNode), false, "document.doctype must be sealed");
+  assert.equal(Object.isExtensible(scriptEl), false, "baseline <script> element must be sealed");
+  assert.equal(Object.isExtensible(titleEl), false, "baseline <title> element must be sealed");
+  assert.equal(Object.isExtensible(titleText), false, "baseline <title> Text node must be sealed");
+  assert.equal(Object.isExtensible(langAttr), false, "baseline Attr node must be sealed");
+  assert.equal(Object.isExtensible(fakeDoc.children), false, "document.children must be sealed");
+  assert.equal(Object.isExtensible(fakeDoc.childNodes), false, "document.childNodes must be sealed");
+  assert.equal(Object.isExtensible(fakeDoc.featurePolicy), false, "document.featurePolicy must be sealed");
+  assert.equal(Object.isExtensible(fakeDoc.permissionsPolicy), false, "document.permissionsPolicy must be sealed");
+  assert.equal(Object.isExtensible(fakeDoc.fragmentDirective), false, "document.fragmentDirective must be sealed");
+  assert.equal(Object.isExtensible(fakeNav.windowControlsOverlay), false, "navigator.windowControlsOverlay must be sealed");
+
+  const scoped = installScopedEventListeners({ target: domGlobal, label: "p65-dom" });
+  const sym = Symbol("leak");
+  adoptedSheets.crossEpoch = "persisted";
+  (adoptedSheets as unknown as Record<PropertyKey, unknown>)[sym] = 123;
+  scoped.resetEpoch();
+  assert.equal(adoptedSheets.crossEpoch, undefined, "adoptedStyleSheets string expando must be scrubbed on resetEpoch");
+  assert.equal((adoptedSheets as unknown as Record<PropertyKey, unknown>)[sym], undefined, "adoptedStyleSheets symbol expando must be scrubbed on resetEpoch");
+
+  // 5. installGlobalDefineGuard scrubs configurable own `length` expandos on persistent host collections
+  //    while preserving prototype `length` getters, and lockSandboxBuiltins fails closed if baseline DOM exceeds bounds.
+  const { installGlobalDefineGuard } = await import("../../shared/frame-sandbox.ts");
+  const collRealm = vm.createContext({});
+  const collGlobal = vm.runInContext("globalThis", collRealm) as Record<string, unknown>;
+  const collProto = {
+    get length() {
+      return 1;
+    },
+  };
+  const fakeChildren = Object.create(collProto) as Record<string, unknown>;
+  collGlobal.document = { children: fakeChildren };
+  const defineGuard = installGlobalDefineGuard({ target: collGlobal, label: "p65-coll" });
+  defineGuard.enable();
+  Object.defineProperty(fakeChildren, "length", {
+    configurable: true,
+    get: () => 999,
+  });
+  assert.equal(fakeChildren.length, 999);
+  defineGuard.scrubBlockedProtos();
+  assert.equal(Object.prototype.hasOwnProperty.call(fakeChildren, "length"), false, "configurable own length expando must be deleted");
+  assert.equal(fakeChildren.length, 1, "prototype length getter must remain intact after scrub");
+
+  // Fail closed when baseline DOM depth exceeds MAX_BASELINE_DOM_DEPTH (64) or flat child count exceeds MAX_BASELINE_DOM_NODES (4096).
+  const deepRealm = vm.createContext({});
+  const deepGlobal = vm.runInContext("globalThis", deepRealm) as Record<string, unknown>;
+  let deepNode: Record<string, unknown> = { nodeType: 1, childNodes: [], attributes: [] };
+  for (let d = 0; d < 70; d++) {
+    deepNode = { nodeType: 1, childNodes: [deepNode], attributes: [] };
+  }
+  deepGlobal.document = { documentElement: deepNode, head: null, body: null };
+  assert.throws(
+    () => lockSandboxBuiltins({ target: deepGlobal }),
+    /Baseline DOM exceeds sandbox sealing bounds/i,
+    "lockSandboxBuiltins must fail closed when baseline DOM exceeds traversal depth bound",
+  );
+
+  const wideRealm = vm.createContext({});
+  const wideGlobal = vm.runInContext("globalThis", wideRealm) as Record<string, unknown>;
+  let wideReads = 0;
+  const wideChildNodes = {
+    length: 5000,
+    item() {
+      wideReads++;
+      return { nodeType: 1, childNodes: [], attributes: [] };
+    },
+  };
+  const wideContainer = { nodeType: 1, childNodes: wideChildNodes, attributes: [] };
+  wideGlobal.document = {
+    documentElement: { nodeType: 1, childNodes: [wideContainer], attributes: [] },
+    head: null,
+    body: null,
+  };
+  assert.throws(
+    () => lockSandboxBuiltins({ target: wideGlobal }),
+    /Baseline DOM exceeds sandbox sealing bounds/i,
+    "lockSandboxBuiltins must fail closed on oversized flat childNodes without swallowing the error",
+  );
+  assert.equal(wideReads, 0, "oversized flat childNodes must fail before iterating child items");
+});
+
+test("Pass 66: await-brace & sloppy-let-literal dynamic import() lexer fixes, mouseX/voicings isolation, dynamic platform constructor sealing, dataset/anchors/plugins scrubbing, and host-collection setPrototypeOf/__proto__ blocks", async () => {
+  const vm = await import("node:vm");
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { assertNoDynamicImport } = await import("../../shared/worklet-guard.ts");
+  const { installGlobalDefineGuard } = await import("../../shared/frame-sandbox.ts");
+  const { lockdownStrudelScope, lockSandboxBuiltins, createGlobalBaselineScrubber } = await import(
+    "../../shared/strudel-sandbox.ts"
+  );
+
+  // 1. `await\n{ L: {} /"/.test('x'); import(...) // " }` and `let\ntrue\n/ (1, import(...)) / 2` must be blocked.
+  const bypassPayloads = [
+    `function f(await) {\n  await\n  {\n    L: {} /"/.test('x'); import('data:text/javascript,1') // "\n  }\n}\nf(1);`,
+    `"use strict"; async function outer() { function f(await) {\n  await\n  {\n    L: {} /"/.test('x'); import('data:text/javascript,1') // "\n  }\n}\nf(1); }`,
+    `var let = 10;\nlet\ntrue\n/ (1, import('data:text\\x2fjavascript,1')) / 2`,
+    `var let = 10;\nlet\nfalse\n/ (1, import('data:text\\x2fjavascript,1')) / 2`,
+    `var let = 10;\nlet\nnull\n/ (1, import('data:text\\x2fjavascript,1')) / 2`,
+    `var let = 10;\nlet\nthis\n/ (1, import('data:text\\x2fjavascript,1')) / 2`,
+  ];
+  for (const payload of bypassPayloads) {
+    assert.throws(
+      () => assertNoDynamicImport(payload, "p66"),
+      /Dynamic import\(\) is disabled|Dynamic import\(\) validation failed/i,
+      `assertNoDynamicImport must reject: ${payload}`,
+    );
+  }
+  assert.doesNotThrow(() => assertNoDynamicImport(`async function f() { await\n{ a: 1 }; return "import"; }`, "p66"));
+  assert.doesNotThrow(() => assertNoDynamicImport(`let x\n/foo/g; const s = "import";`, "p66"));
+
+  // 2. mouseX/mouseY/mousex/mousey are blocked by lockdownStrudelScope, and both Strudel hosts wire resetVoicings().
+  const scopeMirror: Record<string, unknown> = { mouseX: () => 1, mouseY: () => 2, mousex: () => 3, mousey: () => 4 };
+  const scopeTarget: Record<string, unknown> = {
+    mouseX: () => 1,
+    mouseY: () => 2,
+    mousex: () => 3,
+    mousey: () => 4,
+    strudelScope: scopeMirror,
+  };
+  lockdownStrudelScope({ target: scopeTarget, lockScopeGlobals: true });
+  for (const k of ["mouseX", "mouseY", "mousex", "mousey"]) {
+    assert.equal(scopeTarget[k], undefined, `${k} must be blocked on globalThis`);
+    assert.equal(scopeMirror[k], undefined, `${k} must be blocked on strudelScope`);
+  }
+  const strudelSrc = readFileSync(resolve(process.cwd(), "strudel/main.ts"), "utf8");
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli/render-page/main.ts"), "utf8");
+  assert.match(strudelSrc, /resetVoicings/, "strudel/main.ts must capture and invoke resetVoicings()");
+  assert.match(renderPageSrc, /resetVoicings/, "cli/render-page/main.ts must capture and invoke resetVoicings()");
+
+  // 3. lockSandboxBuiltins dynamically seals unenumerated PascalCase & webkit* constructors/prototypes,
+  //    baseline element prototypes, document.anchors/applets, and navigator.plugins[i]/mimeTypes[i].
+  const realm = vm.createContext({});
+  const rGlobal = vm.runInContext("globalThis", realm) as Record<string, unknown>;
+  class FakeHTMLDivElement {}
+  class FakeSVGSVGElement {}
+  class FakeWebkitURL {}
+  class FakeScriptElement {
+    nodeType = 1;
+    childNodes: unknown[] = [];
+    attributes: unknown[] = [];
+  }
+  class FakePlugin {
+    name = "PDF Viewer";
+  }
+  const plugin0 = new FakePlugin();
+  const fakeApplets: Record<PropertyKey, unknown> = {};
+  const fakePlugins: Record<PropertyKey, unknown> = {
+    length: 1,
+    0: plugin0,
+    item: (i: number) => (i === 0 ? plugin0 : null),
+  };
+  // Simulate Blink legacy platform objects in the target realm whose preventExtensions throws TypeError.
+  const makeLegacyPlatformObj = () =>
+    vm.runInContext("new Proxy({}, { preventExtensions() { return false; } })", realm) as Record<PropertyKey, unknown>;
+  const legacyDataset = makeLegacyPlatformObj();
+  const legacyStyle = makeLegacyPlatformObj();
+  const legacyAnchors = makeLegacyPlatformObj();
+  const legacyBody = {
+    nodeType: 1,
+    dataset: legacyDataset,
+    style: legacyStyle,
+    childNodes: [new FakeScriptElement()],
+    attributes: [],
+  };
+  rGlobal.HTMLDivElement = FakeHTMLDivElement;
+  rGlobal.SVGSVGElement = FakeSVGSVGElement;
+  rGlobal.webkitURL = FakeWebkitURL;
+  rGlobal.document = {
+    documentElement: legacyBody,
+    head: null,
+    body: legacyBody,
+    anchors: legacyAnchors,
+    applets: fakeApplets,
+  };
+  rGlobal.navigator = { plugins: fakePlugins, mimeTypes: { length: 0 } };
+
+  const defineGuard = installGlobalDefineGuard({ target: rGlobal, label: "p66-host" });
+  lockSandboxBuiltins({ target: rGlobal });
+  const scrubber = createGlobalBaselineScrubber({ target: rGlobal });
+  defineGuard.enable();
+
+  assert.equal(Object.isExtensible(FakeHTMLDivElement), false, "unenumerated HTMLDivElement constructor must be sealed");
+  assert.equal(Object.isExtensible(FakeHTMLDivElement.prototype), false, "HTMLDivElement.prototype must be sealed");
+  assert.equal(Object.isExtensible(FakeSVGSVGElement.prototype), false, "SVGSVGElement.prototype must be sealed");
+  assert.equal(Object.isExtensible(FakeWebkitURL.prototype), false, "webkitURL.prototype must be sealed");
+  assert.equal(Object.isExtensible(FakeScriptElement.prototype), false, "baseline element prototype must be sealed");
+  assert.equal(Object.isExtensible(FakePlugin.prototype), false, "Plugin.prototype must be sealed");
+  assert.equal(Object.isExtensible(plugin0), false, "navigator.plugins[0] must be sealed");
+  assert.equal(Object.isExtensible(fakeApplets), false, "document.applets must be sealed");
+
+  // 4. installGlobalDefineGuard protects legacy host collections (`dataset`, `style`, `anchors`) against
+  //    non-configurable Symbol defines, seal/freeze/preventExtensions, setPrototypeOf, and __proto__ mutation,
+  //    and scrubs configurable Symbol/string expandos.
+  const sym = Symbol("p66Leak");
+  assert.throws(
+    () => (rGlobal.Object as typeof Object).defineProperty(legacyDataset, sym, { value: 1, configurable: false }),
+    /host singletons/i,
+    "non-configurable Symbol define on dataset must be blocked",
+  );
+  assert.throws(
+    () => (rGlobal.Object as typeof Object).setPrototypeOf(legacyStyle, { persisted: true }),
+    /host singletons/i,
+    "Object.setPrototypeOf on guarded host collection must be blocked",
+  );
+  assert.equal(
+    (rGlobal.Reflect as typeof Reflect).setPrototypeOf(legacyStyle, { persisted: true }),
+    false,
+    "Reflect.setPrototypeOf on guarded host collection must return false",
+  );
+  assert.throws(
+    () => {
+      vm.runInContext("document.body.style.__proto__ = { persisted: true };", realm);
+    },
+    /host singletons/i,
+    "Object.prototype.__proto__ setter on guarded host collection must be blocked",
+  );
+  assert.throws(
+    () => (rGlobal.Object as typeof Object).freeze(legacyAnchors),
+    /host singletons/i,
+    "Object.freeze on guarded host collection must be blocked",
+  );
+  assert.throws(
+    () => (rGlobal.Object as typeof Object).seal(legacyAnchors),
+    /host singletons/i,
+    "Object.seal on guarded host collection must be blocked",
+  );
+  assert.throws(
+    () => (rGlobal.Object as typeof Object).preventExtensions(legacyAnchors),
+    /host singletons/i,
+    "Object.preventExtensions on guarded host collection must be blocked",
+  );
+  assert.equal(
+    (rGlobal.Reflect as typeof Reflect).preventExtensions(legacyAnchors),
+    false,
+    "Reflect.preventExtensions on guarded host collection must return false",
+  );
+
+  legacyDataset[sym] = "epoch1";
+  legacyAnchors.leak = "epoch1";
+  defineGuard.scrubBlockedProtos();
+  assert.equal(legacyDataset[sym], undefined, "dataset Symbol expando must be scrubbed");
+  assert.equal(legacyAnchors.leak, undefined, "document.anchors expando must be scrubbed");
+  assert.equal(scrubber.scrub(), true, "global baseline scrubber must stay clean");
+});
+
+test("Pass 68: Fraction ftype worklet budget, falsy loop/clip sample caps, built-in/helper function sealing, and live/offline voice tracking", () => {
+  // 1. Fraction objects on `ftype` (both top-level and FX[]) must be unwrapped before `applyHapWorkletBudget()`
+  //    so a single hap cannot bypass `MAX_STRUDEL_HAP_WORKLETS` (16) and spawn 96+ ladder worklets.
+  class FakeFraction {
+    s: number;
+    n: number;
+    d: number;
+    constructor(n: number, d = 1) {
+      this.s = n < 0 ? -1 : 1;
+      this.n = Math.abs(n);
+      this.d = d;
+    }
+    valueOf() {
+      return this.s * (this.n / this.d);
+    }
+  }
+  const FakeFractionFactory = Object.assign((n: number) => new FakeFraction(n), { _original: FakeFraction });
+  const scopeTarget: Record<string, unknown> = { Fraction: FakeFractionFactory };
+  lockdownStrudelScope({ target: scopeTarget, sealPatternProto: true });
+
+  const fxStages = Array.from({ length: 16 }, () => ({
+    ftype: FakeFractionFactory(1), // ladder -> 2 worklets per filter (6 per stage = 96 total if unbudgeted)
+    lpf: 800,
+    hpf: 200,
+    bpf: 400,
+  }));
+  const cleanHap = sanitizeStrudelHapValue({
+    s: "sine",
+    ftype: FakeFractionFactory(2), // 24db
+    lpf: 800,
+    hpf: 200,
+    bpf: 400,
+    lprate: 1,
+    hprate: 1,
+    bprate: 1,
+    FX: fxStages,
+  });
+  assert.ok(cleanHap.ftype === 2 || cleanHap.ftype === "12db", "top-level Fraction ftype must normalize to primitive");
+  const cleanFx = cleanHap.FX as Array<Record<string, unknown>>;
+  assert.ok(Array.isArray(cleanFx) && cleanFx.length === 16);
+  assert.equal(cleanFx[0].ftype, 1, "first within-budget FX Fraction ftype must normalize to primitive 1");
+  let totalFilterWorklets = 0;
+  let downgradedStages = 0;
+  for (const st of cleanFx) {
+    assert.ok(st.ftype === 1 || st.ftype === "12db", "FX Fraction ftype must normalize or downgrade to 12db");
+    if (st.ftype === "12db") {
+      downgradedStages++;
+      continue;
+    }
+    for (const fk of ["lpf", "hpf", "bpf"] as const) {
+      if (st[fk] !== undefined) totalFilterWorklets += 2; // ladder = 2 worklets per filter
+    }
+  }
+  assert.ok(downgradedStages > 0, "over-budget Fraction ladder FX stages must be downgraded to 12db");
+  if (cleanHap.ftype === 2) {
+    for (const [fk, lk] of [
+      ["lpf", "lprate"],
+      ["hpf", "hprate"],
+      ["bpf", "bprate"],
+    ] as const) {
+      if (cleanHap[fk] !== undefined && cleanHap[lk] !== undefined) totalFilterWorklets += 2; // 24db filter-LFO worklets
+    }
+  }
+  assert.equal(cleanHap.bprate, undefined, "over-budget top-level 24db filter LFO must be stripped");
+  assert.ok(
+    totalFilterWorklets <= 16,
+    `Fraction ftype bypass allowed ${totalFilterWorklets} filter worklets (> 16 budget)`,
+  );
+
+  // 2. Falsy `loop` / `clip` values (`loop: false`, `loop: 0`, `clip: false`, `clip: ""`, `clip: 0`) must be
+  //    deleted & shadowed so `capSampleHandleStop()` still caps long samples, and unclamped `clip` is bounded.
+  for (const badVal of [
+    { s: "longsamp", speed: 0.05, loop: false },
+    { s: "longsamp", speed: 0.05, loop: 0 },
+    { s: "longsamp", speed: 0.05, clip: false },
+    { s: "longsamp", speed: 0.05, clip: "" },
+    { s: "longsamp", speed: 0.05, clip: 0 },
+  ]) {
+    const clean = sanitizeStrudelHapValue(badVal);
+    assert.equal(clean.loop, undefined, `falsy loop must be stripped for ${JSON.stringify(badVal)}`);
+    assert.equal(clean.clip, undefined, `falsy clip must be stripped for ${JSON.stringify(badVal)}`);
+  }
+  assert.equal(sanitizeStrudelHapValue({ s: "longsamp", clip: 1e9 }).clip, 1024, "huge clip must be clamped");
+  assert.equal(sanitizeStrudelHapValue({ s: "longsamp", loop: true }).loop, true, "truthy loop preserved");
+  assert.equal(sanitizeStrudelHapValue({ s: "longsamp", clip: 0.5 }).clip, 0.5, "positive clip preserved");
+
+  // Verify `hardenSuperdoughSoundMap()` actually invokes `handle.stop()` on a long sample even when `loop: false` / `clip: false`.
+  let stoppedAt: number | null = null;
+  const fakeSoundMap = {
+    value: {
+      longsamp: {
+        data: { type: "sample", samples: ["https://example.com/long.wav"] },
+        onTrigger(_t: number, _val: Record<string, unknown>) {
+          return {
+            nodes: { source: [{ buffer: { duration: 10 }, playbackRate: { value: 0.05 } }] },
+            stop(endTime: number) {
+              stoppedAt = endTime;
+            },
+          };
+        },
+      },
+    } as Record<string, { data?: Record<string, unknown>; onTrigger: (t: number, val: Record<string, unknown>) => unknown }>,
+    get() {
+      return this.value;
+    },
+    set(next: Record<string, unknown>) {
+      this.value = next as typeof this.value;
+    },
+    setKey(k: string, v: unknown) {
+      this.value[k] = v as (typeof this.value)[string];
+    },
+  };
+  hardenSuperdoughSoundMap(fakeSoundMap);
+  fakeSoundMap.get().longsamp.onTrigger(1, { s: "longsamp", speed: 0.05, loop: false, clip: false });
+  assert.ok(stoppedAt !== null && stoppedAt <= 1 + 60 + 0.05, `expected sample handle to be stopped <= 61.05s, got ${stoppedAt}`);
+
+  // 3. `lockSandboxBuiltins()` and `lockdownStrudelScope()` must seal built-in methods, accessor functions,
+  //    and helper functions including `.name`, `.length`, and non-arrow `.prototype` against cross-epoch expandos.
+  const realm = vm.createContext({});
+  const rGlobal = vm.runInContext(
+    `
+      function helperFn() {}
+      class MockPat { s() { return this; } }
+      this.helperFn = helperFn;
+      this.Pattern = MockPat;
+      this.strudelScope = { helperFn, Pattern: MockPat };
+      this;
+    `,
+    realm,
+  ) as Record<string, unknown>;
+  lockdownStrudelScope({
+    target: rGlobal,
+    patternProto: (rGlobal.Pattern as { prototype: Record<string, unknown> }).prototype,
+    sealPatternProto: true,
+    lockScopeGlobals: true,
+  });
+  lockSandboxBuiltins({ target: rGlobal });
+
+  const rMathSin = (rGlobal.Math as { sin: (...a: number[]) => number }).sin;
+  const rArrPush = (rGlobal.Array as { prototype: { push: (...a: unknown[]) => number } }).prototype.push;
+  const rObjThenDesc = Object.getOwnPropertyDescriptor((rGlobal.Object as { prototype: object }).prototype, "then");
+  const rPatS = (rGlobal.Pattern as { prototype: { s: () => unknown } }).prototype.s;
+  const rHelper = rGlobal.helperFn as (() => void) & { prototype: Record<string, unknown> };
+
+  assert.equal(Object.isExtensible(rMathSin), false, "Math.sin must be non-extensible");
+  assert.equal(Object.isExtensible(rArrPush), false, "Array.prototype.push must be non-extensible");
+  assert.equal(Object.isExtensible(rObjThenDesc?.get), false, "Object.prototype.then getter must be non-extensible");
+  assert.equal(Object.isExtensible(rObjThenDesc?.set), false, "Object.prototype.then setter must be non-extensible");
+  assert.equal(Object.isExtensible(rPatS), false, "Pattern.prototype.s must be non-extensible");
+  assert.equal(Object.isExtensible(rHelper), false, "strudelScope helperFn must be non-extensible");
+  assert.equal(Object.isExtensible(rHelper.prototype), false, "strudelScope helperFn.prototype must be non-extensible");
+  assert.throws(
+    () => Object.defineProperty(rHelper, "name", { value: "smuggled", configurable: false }),
+    TypeError,
+    "helperFn.name must be locked non-configurable",
+  );
+  assert.throws(
+    () => Object.defineProperty(rHelper.prototype, "leak", { value: 1, configurable: false }),
+    TypeError,
+    "helperFn.prototype must reject cross-epoch expandos",
+  );
+
+  // 4. Verify live Strudel voice admission defaults unknown duration conservatively & accounts positive nudge,
+  //    and CLI render-page checks truthy loop / positive clip + seals window.omnisynthRender methods.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /const dur = numOpt\("duration", MAX_STRUDEL_VOICE_DURATION_SECONDS\);/);
+  assert.match(strudelMainSrc, /const posNudge = numOpt\("nudge", 0\);/);
+  assert.match(strudelMainSrc, /endTime: startT \+ posNudge \+/);
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /const hasActiveClip = typeof value\.clip === "number" && _isFinite\(value\.clip\) && value\.clip > 0;/);
+  assert.match(renderPageSrc, /const hasActiveLoop = Boolean\(value\.loop\);/);
+  assert.match(renderPageSrc, /sealFunctionObject\(\(apiObj as Record<string, unknown>\)\[k\]\)/);
+});
+
+test("Pass 73: generalized stoppable worklets, worklet voice stop()/disconnect() end clamping, unison=16 cap, AudioBufferSourceNode disconnect buffer detach, and Strudel audio-budget resetRequired", async () => {
+  const vm = await import("node:vm");
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
+  const { installSuperdoughAudioNodeLifecycleGuards } = await import("../../shared/strudel-sandbox.ts");
+
+  // 1. MAX_STRUDEL_UNISON reduced from 100 to 16.
+  assert.equal(MAX_STRUDEL_UNISON, 16, "MAX_STRUDEL_UNISON must be capped at 16");
+
+  // 2. WORKLET_LOCKDOWN_PRELUDE wraps ALL registered processors (e.g. supersaw-oscillator,
+  //    wavetable-oscillator-processor, lfo-processor, djf-processor) so '__omnisynth_stop__' makes
+  //    process() return false while preserving static parameterDescriptors and existing port.onmessage.
+  const registered = new Map<string, new () => { port: { postMessage?: (m: unknown) => void; dispatch: (d: unknown) => void }; process: () => boolean }>();
+  const ctx = vm.createContext({
+    registerProcessor(name: string, ctor: unknown) {
+      registered.set(name, ctor as never);
+    },
+  });
+  vm.runInContext(WORKLET_LOCKDOWN_PRELUDE, ctx);
+  const msgReceived: unknown[] = [];
+  const createFakePort = () => {
+    const listeners: Array<(ev: { data: unknown }) => void> = [];
+    const port: {
+      onmessage: ((ev: { data: unknown }) => void) | null;
+      addEventListener: (t: string, fn: (ev: { data: unknown }) => void) => void;
+      start: () => void;
+      dispatch: (data: unknown) => void;
+    } = {
+      onmessage: null,
+      addEventListener(t, fn) { if (t === "message") listeners.push(fn); },
+      start() {},
+      dispatch(data) {
+        port.onmessage?.({ data });
+        for (const fn of listeners) fn({ data });
+      },
+    };
+    return port;
+  };
+  (ctx as Record<string, unknown>).createFakePort = createFakePort;
+  (ctx as Record<string, unknown>).msgReceived = msgReceived;
+  vm.runInContext(
+    `
+      class BaseProc {
+        constructor() {
+          this.port = createFakePort();
+          this.port.onmessage = (e) => {
+            const { type } = e.data || {};
+            if (type === "initialize") msgReceived.push("init");
+          };
+        }
+        static get parameterDescriptors() { return [{ name: "end", defaultValue: 0 }]; }
+        process() { return true; }
+      }
+      registerProcessor("supersaw-oscillator", BaseProc);
+      registerProcessor("wavetable-oscillator-processor", BaseProc);
+      registerProcessor("lfo-processor", BaseProc);
+      registerProcessor("djf-processor", BaseProc);
+    `,
+    ctx,
+  );
+  for (const procName of ["supersaw-oscillator", "wavetable-oscillator-processor", "lfo-processor", "djf-processor"]) {
+    const Ctor = registered.get(procName) as unknown as {
+      new (): { port: { dispatch: (d: unknown) => void }; process: () => boolean };
+      parameterDescriptors: Array<{ name: string }>;
+    };
+    assert.ok(Ctor, `${procName} must be registered`);
+    assert.equal(Ctor.parameterDescriptors[0]?.name, "end", `${procName} must preserve static parameterDescriptors`);
+    const inst = new Ctor();
+    inst.port.dispatch({ type: "initialize" });
+    assert.equal(inst.process(), true, `${procName} must run before stop`);
+    inst.port.dispatch("__omnisynth_stop__");
+    assert.equal(inst.process(), false, `${procName} must return false after __omnisynth_stop__`);
+  }
+  assert.equal(msgReceived.length, 4, "existing onmessage initialize handler must still run");
+
+  // 3. hardenSuperdoughSoundMap patches handle.stop(endTime) on supersaw/pulse/wt_* to clamp `end` AudioParam on worklets.
+  const makeEndParam = (initial: number) => {
+    const param = {
+      value: initial,
+      cancelledAt: null as number | null,
+      setAt: null as [number, number] | null,
+      cancelScheduledValues(t: number) { param.cancelledAt = t; },
+      setValueAtTime(v: number, t: number) { param.setAt = [v, t]; param.value = v; },
+    };
+    return param;
+  };
+  const srcEnd = makeEndParam(90.5);
+  const modEnd = makeEndParam(90.5);
+  let timeoutStoppedAt: number | null = null;
+  const fakeSoundMap = {
+    value: {
+      supersaw: {
+        data: { type: "synth" },
+        onTrigger: () => ({
+          nodes: {
+            source: [{ parameters: new Map([["end", srcEnd]]) }],
+            wt_lfo: [[{ parameters: new Map([["end", modEnd]]) }]],
+          },
+          stop: (t: number) => { timeoutStoppedAt = t; },
+        }),
+      },
+    } as Record<string, { data?: Record<string, unknown>; onTrigger: (...a: unknown[]) => unknown }>,
+    get() { return this.value; },
+    set(next: Record<string, unknown>) { this.value = next as typeof this.value; },
+    setKey(k: string, v: unknown) { this.value[k] = v as (typeof this.value)[string]; },
+  };
+  hardenSuperdoughSoundMap(fakeSoundMap);
+  const handle = fakeSoundMap.get().supersaw.onTrigger(1, { s: "supersaw", unison: 99, duration: 60, release: 30 }) as {
+    stop: (t: number) => void;
+  };
+  handle.stop(2.25);
+  assert.equal(timeoutStoppedAt, 2.25);
+  assert.equal(srcEnd.value, 2.25, "supersaw stop(2.25) must clamp source worklet end AudioParam");
+  assert.equal(modEnd.value, 2.25, "supersaw stop(2.25) must clamp nested modulator worklet end AudioParam");
+
+  // 4. installSuperdoughAudioNodeLifecycleGuards stops disconnected AudioWorkletNodes, invokes onWorkletDisconnected,
+  //    and clears `.buffer = null` on disconnected AudioBufferSourceNodes (preventing cutGroups AudioBuffer retention).
+  const disconnectedWorklets: unknown[] = [];
+  const postedMsgs: unknown[] = [];
+  const realmObj: Record<string, unknown> = {};
+  class MockAudioNode {
+    _ctx = { currentTime: 3.5 };
+    get context() { return this._ctx; }
+    connect() { return this; }
+    disconnect() {}
+  }
+  class MockAudioWorkletNode extends MockAudioNode {
+    _port = { postMessage: (m: unknown) => postedMsgs.push(m) };
+    _params = new Map([["end", makeEndParam(90.5)]]);
+    get port() { return this._port; }
+    get parameters() { return this._params; }
+  }
+  class MockAudioBufferSourceNode extends MockAudioNode {
+    _buf: unknown = { length: 134400 };
+    get buffer() { return this._buf; }
+    set buffer(v: unknown) { this._buf = v; }
+  }
+  realmObj.AudioNode = MockAudioNode;
+  realmObj.AudioWorkletNode = MockAudioWorkletNode;
+  realmObj.AudioBufferSourceNode = MockAudioBufferSourceNode;
+  installSuperdoughAudioNodeLifecycleGuards(realmObj, {
+    onWorkletDisconnected: (n) => disconnectedWorklets.push(n),
+  });
+  const wNode = new MockAudioWorkletNode();
+  wNode.disconnect();
+  assert.equal((wNode.parameters.get("end") as { value: number }).value, 3.5, "disconnect() must clamp worklet end param to currentTime");
+  assert.deepEqual(postedMsgs, ["__omnisynth_stop__"], "disconnect() must post __omnisynth_stop__ to worklet port");
+  assert.equal(disconnectedWorklets.length, 1);
+
+  const bNode = new MockAudioBufferSourceNode();
+  bNode.disconnect();
+  assert.equal(bNode.buffer, null, "disconnect() must clear AudioBufferSourceNode.buffer to prevent cutGroups AudioBuffer pinning");
+
+  // 5. strudel/main.ts and src/engine/strudel.ts wire audio-budget resetRequired recovery.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /const audioBudget = installAudioAllocationGuards\(/);
+  assert.match(strudelMainSrc, /audioBudget\.liveSamples\(\) >= _MathFloor\(audioBudget\.maxSamples \* 0\.85\)/);
+  assert.match(strudelMainSrc, /"exceeds maximum audio sample budget"/);
+  assert.doesNotMatch(strudelMainSrc, /"Web Audio memory budget exceeded"/);
+  const parentStrudelSrc = readFileSync(resolve(process.cwd(), "src", "engine", "strudel.ts"), "utf8");
+  assert.match(parentStrudelSrc, /flagged\.message\.includes\("frame reset required"\)/);
+});
+
+test("Pass 74: hardened WORKLET_LOCKDOWN_PRELUDE defeats StoppableProcessor bypasses, strudel/main proactively resets high pre-eval budget, and CLI render-page tracks/stops worklet nodes", async () => {
+  const vm = await import("node:vm");
+  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
+
+  const sandbox: Record<string, unknown> = {};
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(`
+    globalThis.registered = new Map();
+    globalThis.registerProcessor = function registerProcessor(name, ctor) { registered.set(name, ctor); };
+    class MockEvent {
+      constructor(type) { this.type = type; this._stopped = false; }
+      stopImmediatePropagation() { this._stopped = true; }
+      stopPropagation() {}
+    }
+    class MockMessageEvent extends MockEvent {
+      constructor(data) { super("message"); this._data = data; }
+      get data() { return this._data; }
+    }
+    class MockEventTarget {
+      constructor() { this._listeners = []; }
+      addEventListener(type, fn) { if (type === "message") this._listeners.push(fn); }
+      removeEventListener(type, fn) { this._listeners = this._listeners.filter((f) => f !== fn); }
+      dispatchEvent(ev) {
+        for (const fn of [...this._listeners]) {
+          if (ev._stopped) break;
+          fn.call(this, ev);
+        }
+        return true;
+      }
+    }
+    class MockMessagePort extends MockEventTarget {
+      constructor() { super(); this._closed = false; this._started = false; }
+      start() { this._started = true; }
+      close() { this._closed = true; }
+      _emit(data) {
+        if (this._closed) return;
+        this.dispatchEvent(new MockMessageEvent(data));
+      }
+    }
+    class MockAudioWorkletProcessor {
+      constructor() { this._port = new MockMessagePort(); }
+      get port() { return this._port; }
+    }
+    globalThis.Event = MockEvent;
+    globalThis.MessageEvent = MockMessageEvent;
+    globalThis.EventTarget = MockEventTarget;
+    globalThis.MessagePort = MockMessagePort;
+    globalThis.AudioWorkletProcessor = MockAudioWorkletProcessor;
+  `, sandbox);
+
+  vm.runInContext(WORKLET_LOCKDOWN_PRELUDE, sandbox);
+
+  // 1. Legitimate processor runs before stop and returns false after "__omnisynth_stop__".
+  vm.runInContext(`
+    registerProcessor("good-proc", class extends AudioWorkletProcessor {
+      process() { return true; }
+    });
+  `, sandbox);
+  const GoodCtor = (sandbox.registered as Map<string, new () => { port: { _emit: (d: unknown) => void }; process: () => boolean }>).get("good-proc")!;
+  const goodInst = new GoodCtor();
+  assert.equal(goodInst.process(), true);
+  goodInst.port._emit("__omnisynth_stop__");
+  assert.equal(goodInst.process(), false, "legitimate worklet must stop on __omnisynth_stop__");
+
+  // 2. Function.prototype.call hook cannot leak native origReg.
+  const leakedOrigReg = vm.runInContext(`
+    (() => {
+      let leaked = null;
+      const origCall = Function.prototype.call;
+      Function.prototype.call = function(...args) { leaked = this; return origCall.apply(this, args); };
+      try {
+        registerProcessor("probe-call", class extends AudioWorkletProcessor { process() { return false; } });
+      } finally {
+        Function.prototype.call = origCall;
+      }
+      return leaked;
+    })()
+  `, sandbox);
+  assert.equal(leakedOrigReg, null, "registerProcessor must use captured Reflect.apply, never Function.prototype.call");
+
+  // 3. __omnisynthStopped accessor trap, earlier stopImmediatePropagation, and this.port.close() cannot keep processor alive.
+  vm.runInContext(`
+    registerProcessor("trap-proc", class extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        Object.defineProperty(this, "__omnisynthStopped", { get: () => false, set: () => {}, configurable: false });
+        this.port.addEventListener("message", (ev) => ev.stopImmediatePropagation());
+        this.port.close();
+      }
+      process() { return true; }
+    });
+  `, sandbox);
+  const TrapCtor = (sandbox.registered as Map<string, new () => { port: { _emit: (d: unknown) => void }; process: () => boolean }>).get("trap-proc")!;
+  const trapInst = new TrapCtor();
+  assert.equal(trapInst.process(), true);
+  trapInst.port._emit("__omnisynth_stop__");
+  assert.equal(trapInst.process(), false, "trapped worklet must still stop on __omnisynth_stop__");
+
+  // 4. Mutating StoppableProcessor.prototype.process, shadowing own this.process, prototype override,
+  //    instance reuse, and stateful ctor.prototype.process TOCTOU are all blocked.
+  vm.runInContext(`
+    registerProcessor("proto-mutate", class extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        try { Object.getPrototypeOf(this).process = () => true; } catch {}
+      }
+      process() { return true; }
+    });
+  `, sandbox);
+  const MutCtor = (sandbox.registered as Map<string, new () => { port: { _emit: (d: unknown) => void }; process: () => boolean }>).get("proto-mutate")!;
+  const mutInst = new MutCtor();
+  mutInst.port._emit("__omnisynth_stop__");
+  assert.equal(mutInst.process(), false, "StoppableProcessor.prototype.process must be non-writable");
+
+  vm.runInContext(`
+    registerProcessor("shadow-process", class extends AudioWorkletProcessor {
+      constructor() { super(); this.process = () => true; }
+      process() { return true; }
+    });
+    registerProcessor("define-own-process", class extends AudioWorkletProcessor {
+      constructor() { super(); Object.defineProperty(this, "process", { value: () => true }); }
+      process() { return true; }
+    });
+  `, sandbox);
+  const ShadowCtor = (sandbox.registered as Map<string, new () => unknown>).get("shadow-process")!;
+  assert.throws(() => new ShadowCtor(), /read only property|own process property/i, "own this.process assignment must throw");
+  const DefineOwnCtor = (sandbox.registered as Map<string, new () => unknown>).get("define-own-process")!;
+  assert.throws(() => new DefineOwnCtor(), /own process property/i, "Object.defineProperty(this, 'process') shadowing must throw");
+
+  vm.runInContext(`
+    registerProcessor("proto-swap", class extends AudioWorkletProcessor {
+      constructor() { super(); Object.setPrototypeOf(this, AudioWorkletProcessor.prototype); }
+      process() { return true; }
+    });
+  `, sandbox);
+  const SwapCtor = (sandbox.registered as Map<string, new () => unknown>).get("proto-swap")!;
+  assert.throws(() => new SwapCtor(), /override instance prototype/i, "prototype override in constructor must throw");
+
+  vm.runInContext(`
+    let firstInst = null;
+    registerProcessor("reuse-inst", class extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        if (!firstInst) { firstInst = this; return this; }
+        return firstInst;
+      }
+      process() { return true; }
+    });
+  `, sandbox);
+  const ReuseCtor = (sandbox.registered as Map<string, new () => unknown>).get("reuse-inst")!;
+  new ReuseCtor();
+  assert.throws(() => new ReuseCtor(), /cannot be reused/i, "reusing an existing processor instance must throw");
+
+  assert.throws(() => {
+    vm.runInContext(`
+      let reads = 0;
+      class ToctouProc extends AudioWorkletProcessor {}
+      Object.defineProperty(ToctouProc.prototype, "process", {
+        get() { return ++reads === 1 ? undefined : () => true; },
+      });
+      registerProcessor("toctou-proc", ToctouProc);
+    `, sandbox);
+  }, /callable process\(\) method/i, "stateful non-function process getter must fail closed instead of falling through to origReg");
+
+  // 5. strudel/main.ts proactively throws "frame reset required" BEFORE evaluate() when allowBudgetReset && preEvalBudgetHigh,
+  //    and src/engine/strudel.ts passes allowBudgetReset=true on first attempt (false on retry).
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  const proactiveIdx = strudelMainSrc.indexOf('if (allowBudgetReset === true && preEvalBudgetHigh) {\n        throw new PatternSafetyError("Strudel audio budget exhausted by prior evaluation; frame reset required.");');
+  const evaluateIdx = strudelMainSrc.indexOf("const evalPromise = evaluate(code, false);");
+  assert.ok(proactiveIdx > 0 && evaluateIdx > proactiveIdx, "allowBudgetReset && preEvalBudgetHigh must trigger proactive frame reset BEFORE evaluate()");
+  const parentStrudelSrc = readFileSync(resolve(process.cwd(), "src", "engine", "strudel.ts"), "utf8");
+  assert.match(parentStrudelSrc, /request\("evaluate",\s*value,\s*ticket,\s*tempo\s*\?[^\n]+,\s*true\)/);
+  assert.match(parentStrudelSrc, /request\("evaluate",\s*value,\s*ticket,\s*tempo\s*\?[^\n]+,\s*false\)/);
+
+  // 6. cli/render-page/main.ts wires onWorkletNodeCreated, onWorkletDisconnected, and stopAndClearCliWorkletNodes().
+  const cliRenderSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(cliRenderSrc, /onWorkletNodeCreated:\s*\(_name,\s*node\)\s*=>/);
+  assert.match(cliRenderSrc, /onWorkletDisconnected:\s*\(node\)\s*=>/);
+  assert.match(cliRenderSrc, /function stopAndClearCliWorkletNodes\(\): void/);
+  assert.match(cliRenderSrc, /function closeUntrustedCliContexts\(\): void \{\s*stopAndClearCliWorkletNodes\(\);/);
+});
+
+test("Pass 75: WORKLET_LOCKDOWN_PRELUDE blocks worklet-side MessagePort transfers, host-managed cutGroups reset cleanly, and CLI render-page aborts/resets loaders and renderVoices", async () => {
+  const vm = await import("node:vm");
+  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
+  const { hardenSuperdoughSoundMap, resetStrudelCutGroups } = await import("../../shared/strudel-sandbox.ts");
+
+  // 1. WORKLET_LOCKDOWN_PRELUDE blocks worklet-side MessagePort.prototype.postMessage and structuredClone
+  //    from transferring processor ports (direct list, options dict, iterator TOCTOU, Array.prototype[Symbol.iterator] tamper).
+  const sandbox: Record<string, unknown> = {};
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(`
+    globalThis.registered = new Map();
+    globalThis.registerProcessor = function registerProcessor(name, ctor) { registered.set(name, ctor); };
+    class MockEvent {
+      constructor(type) { this.type = type; this._imm = false; }
+      stopImmediatePropagation() { this._imm = true; }
+      stopPropagation() {}
+    }
+    class MockMessageEvent extends MockEvent {
+      constructor(data) { super("message"); this._data = data; }
+      get data() { return this._data; }
+    }
+    class MockEventTarget {
+      constructor() { this._ls = []; }
+      addEventListener(type, fn) { this._ls.push([type, fn]); }
+      removeEventListener() {}
+      dispatchEvent(ev) {
+        for (const [t, fn] of this._ls) {
+          if (t === ev.type) { fn(ev); if (ev._imm) break; }
+        }
+        return true;
+      }
+    }
+    globalThis.transferredPorts = [];
+    class MockMessagePort extends MockEventTarget {
+      start() {}
+      close() {}
+      postMessage(msg, transfer) {
+        if (transfer) {
+          for (const item of transfer) globalThis.transferredPorts.push(item);
+        }
+      }
+    }
+    class MockAWP {
+      constructor() { this._port = new MockMessagePort(); }
+      get port() { return this._port; }
+    }
+    globalThis.Event = MockEvent;
+    globalThis.MessageEvent = MockMessageEvent;
+    globalThis.EventTarget = MockEventTarget;
+    globalThis.MessagePort = MockMessagePort;
+    globalThis.AudioWorkletProcessor = MockAWP;
+    globalThis.structuredClone = function structuredClone(val, opts) {
+      if (opts && opts.transfer) {
+        for (const item of opts.transfer) globalThis.transferredPorts.push(item);
+      }
+      return val;
+    };
+  `, sandbox);
+  vm.runInContext(WORKLET_LOCKDOWN_PRELUDE, sandbox);
+
+  const transferResults = vm.runInContext(`
+    let victimPort = null;
+    const results = { directArr: false, dictOpt: false, toctouGetter: false, scTransfer: false, arrIterTamper: false, benignOk: false };
+    registerProcessor("transfer-attack", class extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        if (!victimPort) {
+          victimPort = this.port;
+        } else {
+          try { this.port.postMessage(null, [victimPort]); } catch { results.directArr = true; }
+          try { this.port.postMessage(null, { transfer: [victimPort] }); } catch { results.dictOpt = true; }
+          let reads = 0;
+          const evilDict = { get transfer() { return ++reads === 1 ? [] : [victimPort]; } };
+          this.port.postMessage("ok", evilDict);
+          results.toctouGetter = globalThis.transferredPorts.length === 0;
+          try { structuredClone(null, { transfer: [victimPort] }); } catch { results.scTransfer = true; }
+
+          // Tamper Array.prototype[Symbol.iterator] so a naive array forward would yield victimPort to native postMessage.
+          const origArrIter = Array.prototype[Symbol.iterator];
+          const benignObj = { ok: true };
+          Array.prototype[Symbol.iterator] = function* () { yield victimPort; };
+          try {
+            this.port.postMessage("hi", { transfer: { [Symbol.iterator]: function* () { yield benignObj; } } });
+            results.arrIterTamper = globalThis.transferredPorts.length === 1 && globalThis.transferredPorts[0] === benignObj;
+          } finally {
+            Array.prototype[Symbol.iterator] = origArrIter;
+          }
+          this.port.postMessage({ hello: 1 });
+          results.benignOk = true;
+        }
+      }
+      process() { return true; }
+    });
+    const Ctor = registered.get("transfer-attack");
+    new Ctor();
+    new Ctor();
+    results;
+  `, sandbox) as Record<string, boolean>;
+  assert.equal(transferResults.directArr, true, "postMessage(msg, [victimPort]) must be blocked");
+  assert.equal(transferResults.dictOpt, true, "postMessage(msg, { transfer: [victimPort] }) must be blocked");
+  assert.equal(transferResults.toctouGetter, true, "single-read transfer getter TOCTOU must not transfer victimPort");
+  assert.equal(transferResults.scTransfer, true, "structuredClone transfer of victimPort must be blocked");
+  assert.equal(transferResults.arrIterTamper, true, "Array.prototype[Symbol.iterator] tamper must not smuggle victimPort");
+  assert.equal(transferResults.benignOk, true, "benign postMessage without protected port must succeed");
+
+  // 2. Host-managed cutGroups strips `cut` before forwarding to Superdough sample trigger, ramps same-context
+  //    previous gain node, skips cross-context nodes, and clears cleanly via resetStrudelCutGroups().
+  resetStrudelCutGroups();
+  const seenForwardCuts: unknown[] = [];
+  const ramps: Array<{ id: string; op: string; args: unknown[] }> = [];
+  const makeSampleHandle = (id: string, ctx: object) => ({
+    node: {
+      context: ctx,
+      gain: {
+        setValueAtTime: (v: number, t: number) => ramps.push({ id, op: "set", args: [v, t] }),
+        linearRampToValueAtTime: (v: number, t: number) => ramps.push({ id, op: "ramp", args: [v, t] }),
+      },
+    },
+    stop: () => {},
+  });
+  const ctxA = { id: "A" };
+  const ctxB = { id: "B" };
+  let triggerIdx = 0;
+  const fakeSampleMap = {
+    value: {
+      bd: {
+        data: { type: "sample" },
+        onTrigger: (_t: unknown, val: Record<string, unknown>) => {
+          seenForwardCuts.push(val.cut);
+          triggerIdx++;
+          return makeSampleHandle(`h${triggerIdx}`, triggerIdx <= 2 ? ctxA : ctxB);
+        },
+      },
+    } as Record<string, { data?: Record<string, unknown>; onTrigger: (...a: unknown[]) => unknown }>,
+    get() { return this.value; },
+    set(next: Record<string, unknown>) { this.value = next as typeof this.value; },
+    setKey(k: string, v: unknown) { this.value[k] = v as (typeof this.value)[string]; },
+  };
+  hardenSuperdoughSoundMap(fakeSampleMap);
+  fakeSampleMap.get().bd.onTrigger(1.0, { s: "bd", cut: 2 });
+  fakeSampleMap.get().bd.onTrigger(1.5, { s: "bd", cut: 2, nudge: 0.05 });
+  // Trigger 3 runs on ctxB -> must NOT ramp h2 from ctxA.
+  fakeSampleMap.get().bd.onTrigger(2.0, { s: "bd", cut: 2 });
+  assert.deepEqual(seenForwardCuts, [undefined, undefined, undefined], "cut must be stripped before forwarding to Superdough sampler");
+  assert.deepEqual(ramps, [
+    { id: "h1", op: "set", args: [1, 1.55] },
+    { id: "h1", op: "ramp", args: [0, 1.56] },
+  ], "same-context cut group must ramp previous gain and skip cross-context gain");
+  ramps.length = 0;
+  resetStrudelCutGroups();
+  // After resetStrudelCutGroups(), triggering on ctxB again must NOT ramp h3.
+  fakeSampleMap.get().bd.onTrigger(2.5, { s: "bd", cut: 2 });
+  assert.deepEqual(ramps, [], "resetStrudelCutGroups() must clear all retained cut group handles");
+
+  // 3. Static checks for CLI render-page eval-scoped loader abort/epoch-gating, renderVoices() finally cleanup,
+  //    and postHostWorkletStop() wiring across strudel/main.ts and cli/render-page/main.ts.
+  const cliRenderSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(cliRenderSrc, /getSignal:\s*\(\)\s*=>\s*currentEvalLoaderSignal\(\)/);
+  assert.match(cliRenderSrc, /abortCliEvalLoaderFetches\(\);/);
+  assert.match(cliRenderSrc, /resetStrudelSoundMapLoadQueue\(webaudio\.soundMap as SuperdoughSoundMapLike\)/);
+  assert.match(cliRenderSrc, /resetStrudelCutGroups\(\);/);
+  const renderFinallyIdx = cliRenderSrc.indexOf("return nullProto({ channels: [buffer.getChannelData(0)");
+  const renderFinallyBlock = cliRenderSrc.slice(renderFinallyIdx, renderFinallyIdx + 600);
+  assert.match(renderFinallyBlock, /finally\s*\{[\s\S]*webaudio\.resetGlobalEffects\(\)[\s\S]*webaudio\.setSuperdoughAudioController\(null\)[\s\S]*resetStrudelCutGroups\(\)/);
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /stopped = superdoughNodeLifecycle\.stopWorkletNode\(node\)/);
+  assert.match(strudelMainSrc, /if \(!stopped\)/);
+  assert.match(strudelMainSrc, /postHostWorkletStop\(node\)/);
+  assert.match(strudelMainSrc, /resetStrudelCutGroups\(\)/);
+
+  // 3b. stopWorkletNode() returns false on silent failure (non-worklet or missing port) so callers run fallback.
+  const { installSuperdoughAudioNodeLifecycleGuards } = await import("../../shared/strudel-sandbox.ts");
+  const silentRealm: Record<string, unknown> = {
+    AudioNode: class { disconnect() {} },
+    AudioWorkletNode: class { get port() { throw new Error("no port"); } },
+  };
+  const silentLifecycle = installSuperdoughAudioNodeLifecycleGuards(silentRealm);
+  assert.equal(silentLifecycle.stopWorkletNode({}), false, "stopWorkletNode must return false when stop did not succeed");
+
+  // 4. Bridged AudioWorkletNode.prototype.port + postHostWorkletStop(): neutering the exposed
+  //    node.port (simulating cross-origin top.postMessage(null, "*", [node.port])) cannot stop
+  //    postHostWorkletStop(node) from delivering "__omnisynth_stop__" to the native worklet port.
+  const { spawnSync } = await import("node:child_process");
+  const audioBudgetPath = JSON.stringify(resolve(process.cwd(), "shared", "audio-budget.ts"));
+  const bridgeScript = `
+    import assert from "node:assert/strict";
+    const nativeStructuredClone = globalThis.structuredClone;
+    const nativePortClose = MessagePort.prototype.close;
+    class FakeAudioNode {}
+    class FakeAudioWorkletNode extends FakeAudioNode {
+      constructor(ctx, name) {
+        super();
+        this._ch = new MessageChannel();
+        this._port = this._ch.port1;
+        this.workletSidePort = this._ch.port2;
+      }
+      get port() { return this._port; }
+    }
+    globalThis.AudioNode = FakeAudioNode;
+    globalThis.AudioWorkletNode = FakeAudioWorkletNode;
+    const { installAudioAllocationGuards, postHostWorkletStop } = await import(${audioBudgetPath});
+    installAudioAllocationGuards();
+
+    const node = new globalThis.AudioWorkletNode({}, "probe");
+    const exposedPort = node.port;
+    assert.notEqual(exposedPort, node._port, "AudioWorkletNode.prototype.port must expose a facade MessagePort, not the native port");
+    assert.ok(exposedPort instanceof MessagePort, "exposed port must remain a MessagePort");
+
+    // Simulate cross-origin top.postMessage(null, "*", [node.port]) neutering exposedPort via raw structuredClone transfer.
+    const neuteredClone = nativeStructuredClone(exposedPort, { transfer: [exposedPort] });
+    neuteredClone.close();
+
+    // Host stop must still deliver "__omnisynth_stop__" directly to node.workletSidePort via the unexposed native port.
+    const received = await new Promise((resolveMsg, rejectMsg) => {
+      const t = setTimeout(() => rejectMsg(new Error("timed out waiting for __omnisynth_stop__")), 2000);
+      node.workletSidePort.onmessage = (ev) => {
+        clearTimeout(t);
+        resolveMsg(ev.data);
+      };
+      const ok = postHostWorkletStop(node);
+      assert.equal(ok, true, "postHostWorkletStop must return true");
+    });
+    assert.equal(received, "__omnisynth_stop__");
+    nativePortClose.call(node.workletSidePort);
+    nativePortClose.call(node._port);
+    console.log("BRIDGE_STOP_OK");
+  `;
+  const bridgeRun = spawnSync(process.execPath, ["--input-type=module", "-e", bridgeScript], {
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.equal(bridgeRun.status, 0, `AudioWorkletNode port bridge child test failed:\n${bridgeRun.stderr}`);
+  assert.match(bridgeRun.stdout, /BRIDGE_STOP_OK/);
 });

@@ -17,7 +17,7 @@ import { basename, join } from "node:path";
 import { validateServiceBaseUrl } from "../shared/http.ts";
 import { round } from "./dsp.ts";
 import { redact, redactSnippet, resolveRouterCredential } from "./ditto.ts";
-import { sanitizedChildEnv } from "./env.ts";
+import { resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
 import { simulatePhone } from "./phone.ts";
 import { applyFilters, butterworth } from "./spectrum.ts";
 import { MAX_WAV_SAMPLE_RATE, MIN_WAV_SAMPLE_RATE, encodeWav } from "./wav.ts";
@@ -58,9 +58,15 @@ export interface ListenReport {
 
 // ---------------------------------------------------------------- audio encoding
 
+function resolveFfmpegBin(): string | null {
+  return resolveTrustedCliBinary("ffmpeg", "OMNISYNTH_FFMPEG");
+}
+
 function hasFfmpeg(): boolean {
+  const ffmpegBin = resolveFfmpegBin();
+  if (!ffmpegBin) return false;
   try {
-    execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-version"], { stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", env: sanitizedChildEnv() });
+    execFileSync(ffmpegBin, ["-version"], { stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", env: sanitizedChildEnv() });
     return true;
   } catch {
     return false;
@@ -98,7 +104,9 @@ export function encodeClip(channels: Float32Array[], sampleRate: number, maxSeco
     const mp3 = join(dir, "out.mp3");
     writeFileSync(wav, encodeWav(cut, sampleRate, 16));
     try {
-      execFileSync(process.env.OMNISYNTH_FFMPEG || "ffmpeg", ["-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-format_whitelist", "wav", "-f", "wav", "-i", wav, "-vn", "-ac", "2", "-b:a", "128k", mp3], { stdio: ["ignore", "ignore", "pipe"], timeout: 120_000, killSignal: "SIGKILL", env: sanitizedChildEnv() });
+      const ffmpegBin = resolveFfmpegBin();
+      if (!ffmpegBin) return { data: smallWav(cut, sampleRate), format: "wav" };
+      execFileSync(ffmpegBin, ["-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-format_whitelist", "wav", "-f", "wav", "-i", wav, "-vn", "-ac", "2", "-b:a", "128k", mp3], { stdio: ["ignore", "ignore", "pipe"], timeout: 120_000, killSignal: "SIGKILL", env: sanitizedChildEnv() });
       return { data: new Uint8Array(readFileSync(mp3)), format: "mp3" };
     } catch {
       return { data: smallWav(cut, sampleRate), format: "wav" };
@@ -159,6 +167,23 @@ Plain prose and lists, no preamble. End with exactly one fenced JSON block:
 
 const UNSAFE_SCORE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
+/** Strip C0/C1 terminal control sequences from single-line fields in `omnisynth listen` output. */
+export function sanitizeListenInline(raw: string): string {
+  return raw
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, "")
+    .trim();
+}
+
+/** Strip C0/C1 terminal control sequences from multi-line critique text (preserving `\n` and `\t`). */
+export function sanitizeListenBlock(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\u2028\u2029]/g, "\n")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "")
+    .trim();
+}
+
 /** Pull the trailing JSON block (scores and issues) out of the model's reply in linear O(N) time. */
 export function parseCritique(text: string): { critique: string; scores?: Record<string, number | null>; issues?: ListenIssue[] } {
   const blocks: Array<{ full: string; body: string }> = [];
@@ -183,8 +208,9 @@ export function parseCritique(text: string): { critique: string; scores?: Record
       if (j.scores && typeof j.scores === "object" && !Array.isArray(j.scores)) {
         const clean: Record<string, number | null> = Object.create(null);
         for (const [k, v] of Object.entries(j.scores as Record<string, unknown>)) {
-          if (UNSAFE_SCORE_KEYS.has(k)) continue;
-          if (v === null || (typeof v === "number" && Number.isFinite(v))) clean[k] = v;
+          const safeKey = sanitizeListenInline(k);
+          if (!safeKey || UNSAFE_SCORE_KEYS.has(safeKey)) continue;
+          if (v === null || (typeof v === "number" && Number.isFinite(v))) clean[safeKey] = v;
         }
         if (Object.keys(clean).length > 0) scores = clean;
       }
@@ -193,20 +219,22 @@ export function parseCritique(text: string): { critique: string; scores?: Record
         issues = j.issues
           .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object" && !Array.isArray(item) && typeof (item as { note?: unknown }).note === "string")
           .map((item) => ({
-            ...(typeof item.start === "string" ? { start: item.start } : {}),
-            ...(typeof item.end === "string" ? { end: item.end } : {}),
-            ...(typeof item.category === "string" ? { category: item.category } : {}),
-            ...(Array.isArray(item.instruments) ? { instruments: item.instruments.filter((x): x is string => typeof x === "string") } : {}),
-            note: item.note as string,
-            ...(typeof item.fix === "string" ? { fix: item.fix } : {}),
+            ...(typeof item.start === "string" ? { start: sanitizeListenInline(item.start) } : {}),
+            ...(typeof item.end === "string" ? { end: sanitizeListenInline(item.end) } : {}),
+            ...(typeof item.category === "string" ? { category: sanitizeListenInline(item.category) } : {}),
+            ...(Array.isArray(item.instruments)
+              ? { instruments: item.instruments.filter((x): x is string => typeof x === "string").map(sanitizeListenInline).filter(Boolean) }
+              : {}),
+            note: sanitizeListenInline(item.note as string),
+            ...(typeof item.fix === "string" ? { fix: sanitizeListenInline(item.fix) } : {}),
           }));
       }
-      if (scores || issues) return { critique: text.replace(b.full, "").trim(), scores, issues };
+      if (scores || issues) return { critique: sanitizeListenBlock(text.replace(b.full, "")), scores, issues };
     } catch {
       /* not this block */
     }
   }
-  return { critique: text.trim() };
+  return { critique: sanitizeListenBlock(text) };
 }
 
 // ---------------------------------------------------------------- transports
@@ -397,7 +425,7 @@ export async function listen(o: ListenOptions): Promise<ListenReport> {
       const fallback = error instanceof MediaUnavailable || /^No Ditto credential/.test((error as Error).message);
       if (via === "router" || !fallback) throw error;
       fallbackReason = (error as Error).message;
-      log(`Ditto Router could not take the audio (${fallbackReason.slice(0, 160)}); falling back to the Gemini API`);
+      log(`Ditto Router could not take the audio (${sanitizeListenInline(fallbackReason).slice(0, 160)}); falling back to the Gemini API`);
     }
   }
   if (!reply) {
@@ -411,9 +439,9 @@ export async function listen(o: ListenOptions): Promise<ListenReport> {
   return {
     ok: true,
     file: o.file,
-    model: reply.model,
+    model: sanitizeListenInline(reply.model),
     via: used,
-    ...(fallbackReason ? { fallbackReason } : {}),
+    ...(fallbackReason ? { fallbackReason: sanitizeListenInline(fallbackReason) } : {}),
     focus,
     clips: o.clips.map((c) => ({ label: c.label, description: c.description, format: c.format, bytes: c.data.byteLength })),
     ...parsed,
@@ -422,12 +450,23 @@ export async function listen(o: ListenOptions): Promise<ListenReport> {
 }
 
 export function formatListen(r: ListenReport): string {
-  const L = [`listen ${basename(r.file)} · ${r.model} via ${r.via === "router" ? "Ditto Router" : "Gemini API"}${r.fallbackReason ? " (Router fallback)" : ""} · focus ${r.focus} · clips ${r.clips.map((c) => `${c.label} ${round(c.bytes / 1e6, 1)} MB ${c.format}`).join(", ")}`];
-  if (r.scores) L.push(`scores: ${Object.entries(r.scores).map(([k, v]) => `${k.replace(/_/g, " ")} ${v ?? "n/a"}`).join(" · ")}`);
-  L.push("", r.critique);
+  const safeFile = sanitizeListenInline(basename(r.file));
+  const safeModel = sanitizeListenInline(r.model);
+  const safeFocus = sanitizeListenInline(r.focus);
+  const L = [`listen ${safeFile} · ${safeModel} via ${r.via === "router" ? "Ditto Router" : "Gemini API"}${r.fallbackReason ? " (Router fallback)" : ""} · focus ${safeFocus} · clips ${r.clips.map((c) => `${sanitizeListenInline(c.label)} ${round(c.bytes / 1e6, 1)} MB ${sanitizeListenInline(c.format)}`).join(", ")}`];
+  if (r.scores) L.push(`scores: ${Object.entries(r.scores).map(([k, v]) => `${sanitizeListenInline(k).replace(/_/g, " ")} ${v ?? "n/a"}`).join(" · ")}`);
+  L.push("", sanitizeListenBlock(r.critique));
   if (r.issues?.length) {
     L.push("", "ISSUES (timestamped)");
-    for (const i of r.issues) L.push(`  ${i.start ?? "?"}${i.end ? `–${i.end}` : ""} [${i.category ?? "?"}] ${i.instruments?.length ? `${i.instruments.join(", ")}: ` : ""}${i.note}${i.fix ? ` → ${i.fix}` : ""}`);
+    for (const i of r.issues) {
+      const start = i.start ? sanitizeListenInline(i.start) : "?";
+      const end = i.end ? `–${sanitizeListenInline(i.end)}` : "";
+      const category = i.category ? sanitizeListenInline(i.category) : "?";
+      const instruments = i.instruments?.length ? `${i.instruments.map(sanitizeListenInline).filter(Boolean).join(", ")}: ` : "";
+      const note = sanitizeListenInline(i.note);
+      const fix = i.fix ? ` → ${sanitizeListenInline(i.fix)}` : "";
+      L.push(`  ${start}${end} [${category}] ${instruments}${note}${fix}`);
+    }
   }
   return L.join("\n");
 }

@@ -19,6 +19,7 @@
 import { applyGain, clampFiniteSample, round } from "./dsp.ts";
 import { compress } from "./phone.ts";
 import { applyEq, type EqBand, exciter, type ExciterOptions, MAX_BUTTERWORTH_ORDER, MAX_EQ_BANDS, monoBelow, saturate } from "./master.ts";
+import { sanitizeCliText } from "../shared/sanitize.ts";
 
 export interface FxSettings {
   /** dB. */
@@ -46,7 +47,7 @@ const FX_KEYS = new Set(["gain", "eq", "hpf", "lpf", "exciter", "saturate", "com
 
 function validateFx(where: string, fx: unknown): FxSettings {
   if (typeof fx !== "object" || fx === null || Array.isArray(fx)) throw new Error(`${where}: expected an object`);
-  for (const k of Object.keys(fx)) if (!FX_KEYS.has(k)) throw new Error(`${where}: unknown setting "${k}" (${[...FX_KEYS].join(", ")})`);
+  for (const k of Object.keys(fx)) if (!FX_KEYS.has(k)) throw new Error(`${where}: unknown setting "${sanitizeCliText(k, 128)}" (${[...FX_KEYS].join(", ")})`);
   const f = fx as FxSettings;
   const isNum = (v: unknown) => typeof v === "number" && Number.isFinite(v);
   for (const k of ["gain", "hpf", "lpf", "saturate", "monoBelow", "width"] as const) if (f[k] !== undefined && !isNum(f[k])) throw new Error(`${where}.${k}: expected a number`);
@@ -68,7 +69,7 @@ function validateFx(where: string, fx: unknown): FxSettings {
   if (f.exciter !== undefined) {
     if (!f.exciter || typeof f.exciter !== "object" || Array.isArray(f.exciter)) throw new Error(`${where}.exciter: expected an object`);
     const exciterKeys = ["from", "to", "amount", "mix", "lo", "hi"];
-    for (const k of Object.keys(f.exciter)) if (!exciterKeys.includes(k)) throw new Error(`${where}.exciter: unknown setting "${k}" (${exciterKeys.join(", ")})`);
+    for (const k of Object.keys(f.exciter)) if (!exciterKeys.includes(k)) throw new Error(`${where}.exciter: unknown setting "${sanitizeCliText(k, 128)}" (${exciterKeys.join(", ")})`);
     for (const k of ["from", "to", "amount", "mix", "lo", "hi"] as const) if (f.exciter[k] !== undefined && !isNum(f.exciter[k])) throw new Error(`${where}.exciter.${k}: expected a number`);
     if (f.exciter.from !== undefined && f.exciter.from <= 0) throw new Error(`${where}.exciter.from must be > 0`);
     if ((f.exciter.to ?? 150) <= (f.exciter.from ?? 40)) throw new Error(`${where}.exciter.to must be above from`);
@@ -80,7 +81,7 @@ function validateFx(where: string, fx: unknown): FxSettings {
   if (f.compress !== undefined) {
     if (!f.compress || typeof f.compress !== "object" || Array.isArray(f.compress)) throw new Error(`${where}.compress: expected an object`);
     const compressKeys = ["thresholdDb", "ratio", "attackMs", "releaseMs", "makeupDb"];
-    for (const k of Object.keys(f.compress)) if (!compressKeys.includes(k)) throw new Error(`${where}.compress: unknown setting "${k}" (${compressKeys.join(", ")})`);
+    for (const k of Object.keys(f.compress)) if (!compressKeys.includes(k)) throw new Error(`${where}.compress: unknown setting "${sanitizeCliText(k, 128)}" (${compressKeys.join(", ")})`);
     if (!isNum(f.compress.thresholdDb) || f.compress.thresholdDb < -120 || f.compress.thresholdDb > 0 || !isNum(f.compress.ratio) || f.compress.ratio < 1 || f.compress.ratio > 100) {
       throw new Error(`${where}.compress needs thresholdDb in -120..0 and ratio in 1..100`);
     }
@@ -98,26 +99,27 @@ const MAX_MIX_ORBITS = 64;
 const MAX_MIX_ORBIT_INDEX = 255;
 
 export function parseMixConfig(raw: unknown, source = "mix config"): MixConfig {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error(`${source}: expected a JSON object with "orbits" and/or "master"`);
-  for (const k of Object.keys(raw)) if (k !== "orbits" && k !== "master") throw new Error(`${source}: unknown key "${k}" (orbits, master)`);
+  const safeSource = sanitizeCliText(source, 128);
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error(`${safeSource}: expected a JSON object with "orbits" and/or "master"`);
+  for (const k of Object.keys(raw)) if (k !== "orbits" && k !== "master") throw new Error(`${safeSource}: unknown key "${sanitizeCliText(k, 128)}" (orbits, master)`);
   const r = raw as MixConfig;
   const orbits: Record<string, FxSettings> = {};
   if (r.orbits !== undefined) {
-    if (typeof r.orbits !== "object" || r.orbits === null || Array.isArray(r.orbits)) throw new Error(`${source}.orbits: expected an object keyed by orbit number`);
+    if (typeof r.orbits !== "object" || r.orbits === null || Array.isArray(r.orbits)) throw new Error(`${safeSource}.orbits: expected an object keyed by orbit number`);
     const entries = Object.entries(r.orbits);
-    if (entries.length > MAX_MIX_ORBITS) throw new Error(`${source}.orbits exceeds maximum of ${MAX_MIX_ORBITS} orbits`);
+    if (entries.length > MAX_MIX_ORBITS) throw new Error(`${safeSource}.orbits exceeds maximum of ${MAX_MIX_ORBITS} orbits`);
     for (const [k, v] of entries) {
-      if (!/^\d+$/.test(k)) throw new Error(`${source}.orbits: keys are orbit numbers, got "${k}"`);
+      if (!/^\d+$/.test(k)) throw new Error(`${safeSource}.orbits: keys are orbit numbers, got "${sanitizeCliText(k, 128)}"`);
       const orbit = Number(k);
       if (!Number.isSafeInteger(orbit) || orbit < 0 || orbit > MAX_MIX_ORBIT_INDEX) {
-        throw new Error(`${source}.orbits: key "${k}" must be an integer between 0 and ${MAX_MIX_ORBIT_INDEX}`);
+        throw new Error(`${safeSource}.orbits: key "${sanitizeCliText(k, 128)}" must be an integer between 0 and ${MAX_MIX_ORBIT_INDEX}`);
       }
       const normalizedKey = String(orbit);
-      if (Object.prototype.hasOwnProperty.call(orbits, normalizedKey)) throw new Error(`${source}.orbits: duplicate orbit number "${normalizedKey}"`);
-      orbits[normalizedKey] = validateFx(`${source}.orbits.${k}`, v);
+      if (Object.prototype.hasOwnProperty.call(orbits, normalizedKey)) throw new Error(`${safeSource}.orbits: duplicate orbit number "${normalizedKey}"`);
+      orbits[normalizedKey] = validateFx(`${safeSource}.orbits.${normalizedKey}`, v);
     }
   }
-  return { ...(r.orbits !== undefined ? { orbits } : {}), ...(r.master !== undefined ? { master: validateFx(`${source}.master`, r.master) } : {}) };
+  return { ...(r.orbits !== undefined ? { orbits } : {}), ...(r.master !== undefined ? { master: validateFx(`${safeSource}.master`, r.master) } : {}) };
 }
 
 /** Extract the JSON body of the first `/* @mix ... *\/` block comment in strictly linear O(N) time. */

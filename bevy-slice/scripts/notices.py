@@ -22,18 +22,62 @@ output = Path("target/distribution")
 output.mkdir(parents=True, exist_ok=True)
 inventory = [{"name": p["name"], "version": p["version"], "license": p["license"], "repository": p["repository"]} for p in packages]
 (output / "dependency-licenses.json").write_text(json.dumps({"target": host, "packages": inventory}, indent=2))
+SENSITIVE_EXTS = {".p8", ".p12", ".pem", ".key", ".mobileprovision", ".cer", ".crt", ".jks", ".keystore"}
+SENSITIVE_NAMES = {".env", ".npmrc", ".yarnrc", ".pypirc", ".netrc", ".git", ".tmp", "node_modules", ".ds_store"}
+
+
+def safe_notice_file(candidate: Path, boundary: Path) -> Path | None:
+    """Resolve `candidate` and return it only if it is a regular non-sensitive file inside `boundary`."""
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_relative_to(boundary) or not resolved.is_file():
+        return None
+
+    def is_sensitive_segment(segment: str) -> bool:
+        lower = segment.lower()
+        if lower in SENSITIVE_NAMES or lower.startswith(".env."):
+            return True
+        return Path(lower).suffix in SENSITIVE_EXTS
+
+    for part in resolved.relative_to(boundary).parts:
+        if is_sensitive_segment(part):
+            return None
+    try:
+        cand_rel_parts = candidate.relative_to(boundary).parts
+    except ValueError:
+        cand_rel_parts = (candidate.name,)
+    for part in cand_rel_parts:
+        if is_sensitive_segment(part):
+            return None
+    return resolved
+
+
 with (output / "THIRD_PARTY.txt").open("w") as report:
     report.write("OmniSynth Bevy Slice: resolved dependency notices\nDeclared licenses are inventory, not a substitute for reviewing license terms.\n")
     for package in packages:
         root = Path(package["manifest_path"]).parent
+        root_real = root.resolve(strict=True)
         report.write(f'\n\n=== {package["name"]} {package["version"]}: {package["license"]} ===\n')
-        files = [p for p in root.iterdir() if p.is_file() and p.name.upper().startswith(("LICENSE", "COPYING", "NOTICE"))]
+        candidates = [p for p in root.iterdir() if p.name.upper().startswith(("LICENSE", "COPYING", "NOTICE"))]
         if package["license_file"]:
-            files.append(root / package["license_file"])
+            lf = Path(package["license_file"])
+            if not lf.is_absolute():
+                candidates.append(root / lf)
+        files = []
+        for candidate in candidates:
+            safe = safe_notice_file(candidate, root_real)
+            if safe is not None:
+                files.append(safe)
         for path in sorted(set(files)):
             report.write(f"\n--- {path.name} ---\n")
             report.write(path.read_text(errors="replace"))
-    for path in sorted(Path("third-party").iterdir()):
-        report.write(f"\n\n=== Explicit bundled notice: {path.name} ===\n")
-        report.write(path.read_text())
+    third_party_root = Path("third-party").resolve(strict=True)
+    for candidate in sorted(Path("third-party").iterdir()):
+        safe = safe_notice_file(candidate, third_party_root)
+        if safe is None:
+            continue
+        report.write(f"\n\n=== Explicit bundled notice: {safe.name} ===\n")
+        report.write(safe.read_text(errors="replace"))
 print(f"Collected notices for {len(packages)} resolved packages on {host}; no Hydra/Strudel packages.")

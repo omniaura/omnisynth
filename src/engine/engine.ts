@@ -581,6 +581,7 @@ function sanitizePlainValue(value: unknown, depth: number, synthType?: SynthType
     const typePartialMatch = typeof out.type === "string" ? OSCILLATOR_PARTIAL_TYPE_RE.exec(out.type.trim()) : null;
     const hasActivePartialCount =
       (typeof out.partialCount === "number" && out.partialCount > 0) ||
+      (Array.isArray(out.partials) && out.partials.length > 0) ||
       (typePartialMatch !== null && Number(typePartialMatch[2]) > 0);
     if (typeof out.partialCount === "number" && out.partialCount > 0) {
       for (const typeKey of ["type", "modulationType", "carrierType"] as const) {
@@ -2430,11 +2431,15 @@ export class AudioEngine {
   clear(): void {
     this.stop();
     this.mods.clear();
+    this.mods.macros.clear();
     [...this.tracks.keys()].forEach((id) => this.removeTrack(id, false));
     if (this.started) this.setMasterFx([]);
     else {
       this.masterFxConfig = [];
       this.masterFxBudget = { effects: 0, reverbs: 0, reverbSeconds: 0, worklets: 0 };
+    }
+    for (const [id, preset] of Object.entries(INSTRUMENT_PRESETS)) {
+      if (preset.custom) delete INSTRUMENT_PRESETS[id];
     }
     this.sections.clear();
     this.sectionSources.clear();

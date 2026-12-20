@@ -3,7 +3,7 @@ import { errorMessage } from "../shared/errors";
 import { readBoundedResponseText } from "../shared/http";
 import type { ChatRequest, ChatResponse, ModelInfo, ProviderId } from "../shared/ipc";
 import { redactSecrets } from "../shared/redact";
-import { buildBoundedChatBody } from "./ipc-guard";
+import { buildBoundedChatBody, isBlockedLoopbackPortUrl } from "./ipc-guard";
 import { resolveProvider } from "./providers";
 
 /**
@@ -48,7 +48,21 @@ async function post(id: ProviderId, provider: Awaited<ReturnType<typeof resolveP
   }
 }
 
-export async function chat(req: ChatRequest): Promise<ChatResponse> {
+async function readRedactedResponseText(res: Response, maxBytes: number, secret?: string): Promise<string> {
+  try {
+    return await readBoundedResponseText(res, maxBytes);
+  } catch (err) {
+    const wrapped = new Error(redactSecrets(errorMessage(err), secret));
+    if (err instanceof Error && err.name) wrapped.name = err.name;
+    throw wrapped;
+  }
+}
+
+export interface InferenceRequestOptions {
+  blockedPorts?: ReadonlyArray<number | null | undefined>;
+}
+
+export async function chat(req: ChatRequest, opts?: InferenceRequestOptions): Promise<ChatResponse> {
   const { body, serialized } = buildBoundedChatBody(req);
   const controller = new AbortController();
   const inflightKey: string | symbol = req.requestId || Symbol("anon-chat");
@@ -59,6 +73,9 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
   let provider: Awaited<ReturnType<typeof resolveProvider>>;
   try {
     provider = await resolveProvider(req.provider);
+    if (opts?.blockedPorts?.length && isBlockedLoopbackPortUrl(provider.baseUrl, opts.blockedPorts)) {
+      throw new Error("Inference provider URL cannot target OmniSynth's own local bridge or QA debugging port.");
+    }
   } catch (error) {
     if (inflight.get(inflightKey) === controller) inflight.delete(inflightKey);
     throw error;
@@ -66,13 +83,13 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
 
   try {
     let res = await post(req.provider, provider, serialized, controller.signal);
-    let text = await readBoundedResponseText(res, MAX_CHAT_RESPONSE_BYTES);
+    let text = await readRedactedResponseText(res, MAX_CHAT_RESPONSE_BYTES, provider.apiKey);
     // Retry once without sampling params when the model rejects them.
     if (res.status === 400 && /(?:temperature|top_p).{0,80}(?:unsupported|not supported|does not support|not allowed|unrecognized|unknown)|(?:unsupported|not supported|does not support|not allowed|unrecognized|unknown).{0,80}(?:temperature|top_p)/i.test(text) && "temperature" in body) {
       delete body.temperature;
       delete body.top_p;
       res = await post(req.provider, provider, JSON.stringify(body), controller.signal);
-      text = await readBoundedResponseText(res, MAX_CHAT_RESPONSE_BYTES);
+      text = await readRedactedResponseText(res, MAX_CHAT_RESPONSE_BYTES, provider.apiKey);
     }
     if (!res.ok) {
       let detail = text;
@@ -110,8 +127,11 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
   }
 }
 
-export async function listModels(providerId: ProviderId): Promise<ModelInfo[]> {
+export async function listModels(providerId: ProviderId, opts?: InferenceRequestOptions): Promise<ModelInfo[]> {
   const provider = await resolveProvider(providerId);
+  if (opts?.blockedPorts?.length && isBlockedLoopbackPortUrl(provider.baseUrl, opts.blockedPorts)) {
+    throw new Error("Inference provider URL cannot target OmniSynth's own local bridge or QA debugging port.");
+  }
   let res: Response;
   try {
     res = await fetch(`${provider.baseUrl}/models`, {
@@ -123,7 +143,7 @@ export async function listModels(providerId: ProviderId): Promise<ModelInfo[]> {
     throw new Error(`${providerId} /models failed: ${redactSecrets(errorMessage(err), provider.apiKey)}`);
   }
   if (!res.ok) throw new Error(`${providerId} /models: HTTP ${res.status}`);
-  const text = await readBoundedResponseText(res, MAX_MODELS_RESPONSE_BYTES);
+  const text = await readRedactedResponseText(res, MAX_MODELS_RESPONSE_BYTES, provider.apiKey);
   let data: unknown;
   try {
     data = JSON.parse(text);

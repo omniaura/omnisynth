@@ -508,8 +508,11 @@ test("cachedFetch enforces per-session request/byte/negative-write caps and glob
 test("renderPageCsp omits unsafe-inline by default, invokeRender blocks blob: navigation token capture, and resolveBanks redacts @ in passwords", async () => {
   const defaultCsp = renderPageCsp();
   assert.doesNotMatch(defaultCsp, /script-src[^;]*'unsafe-inline'/, "Playwright renderPageCsp must omit 'unsafe-inline' from script-src");
-  const inlineCsp = renderPageCsp([], { allowInlineScript: true });
-  assert.match(inlineCsp, /script-src[^;]*'unsafe-inline'/, "headScript inline mode may opt into 'unsafe-inline'");
+  const nonceCsp = renderPageCsp([], { scriptNonce: "ABCDEFGHIJKLMNOPQRSTUV==" });
+  assert.doesNotMatch(nonceCsp, /script-src[^;]*'unsafe-inline'/, "nonce renderPageCsp must never emit 'unsafe-inline' in script-src");
+  assert.match(nonceCsp, /script-src[^;]*'nonce-ABCDEFGHIJKLMNOPQRSTUV=='/, "nonce renderPageCsp must allow only the per-server nonce");
+  const badNonceCsp = renderPageCsp([], { scriptNonce: "bad' ; script-src *" });
+  assert.doesNotMatch(badNonceCsp, /nonce-/, "renderPageCsp must reject malformed scriptNonce values");
 
   // invokeRender rejects missing/revoked tokens and rejects pages that navigated to a blob: URL before invoking page.evaluate().
   const origin = "http://127.0.0.1:45678";
@@ -608,4 +611,341 @@ test("renderPageCsp omits unsafe-inline by default, invokeRender blocks blob: na
       return true;
     },
   );
+});
+
+test("Pass 67: readNegative rejects non-404/410 HTTP statuses and future timestamps", async () => {
+  const { readNegative } = await import("../samples.ts");
+  const { createHash } = await import("node:crypto");
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-neg-p67-"));
+  const prevCache = process.env.OMNISYNTH_CACHE_DIR;
+  process.env.OMNISYNTH_CACHE_DIR = dir;
+  try {
+    const u1 = "https://example.com/p67-bad-status.wav";
+    const hash = createHash("sha256").update(u1).digest("hex").slice(0, 32);
+    const hostDir = join(dir, "example.com");
+    mkdirSync(hostDir, { recursive: true });
+    const negFile = join(hostDir, `${hash}.missing.json`);
+    writeFileSync(negFile, JSON.stringify({ status: 404, at: new Date().toISOString() }));
+    assert.equal(readNegative(u1)?.status, 404, "valid 404 negative entry must be readable");
+    writeFileSync(negFile, JSON.stringify({ status: 410, at: new Date().toISOString() }));
+    assert.equal(readNegative(u1)?.status, 410, "valid 410 negative entry must be readable");
+    for (const badStatus of [0, 200, 500, 999, -1]) {
+      writeFileSync(negFile, JSON.stringify({ status: badStatus, at: new Date().toISOString() }));
+      assert.equal(readNegative(u1), null, `readNegative must reject status ${badStatus}`);
+    }
+    writeFileSync(negFile, JSON.stringify({ status: 404, at: "9999-12-31T00:00:00.000Z" }));
+    assert.equal(readNegative(u1), null, "readNegative must reject future timestamps");
+  } finally {
+    if (prevCache === undefined) delete process.env.OMNISYNTH_CACHE_DIR;
+    else process.env.OMNISYNTH_CACHE_DIR = prevCache;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Pass 74: createBoundedDecompressor enforces streaming maxBytes, fetchPinnedAsset normalizes NaN/negative maxBytes, and bridgeCall rejects dot segments", async () => {
+  const { gzipSync, brotliCompressSync, deflateSync, deflateRawSync } = await import("node:zlib");
+  const { EventEmitter } = await import("node:events");
+  const { createBoundedDecompressor } = await import("../../shared/net.ts");
+  const { cachedFetch } = await import("../samples.ts");
+  const { bridgeCall } = await import("../bridge-client.ts");
+  const freshStats = (): CacheStats => ({ hits: 0, misses: 0, failures: [], cacheWarnings: [] });
+
+  // 1. Streaming createBoundedDecompressor enforces maxBytes on gzip, br, deflate, and raw deflate.
+  const bomb = Buffer.alloc(128 * 1024, 0x41);
+  for (const [enc, payload] of [
+    ["gzip", gzipSync(bomb)],
+    ["br", brotliCompressSync(bomb)],
+    ["deflate", deflateSync(bomb)],
+    ["deflate", deflateRawSync(bomb)],
+  ] as const) {
+    const dec = createBoundedDecompressor(enc, 1024);
+    let emitted = 0;
+    let errCode: string | undefined;
+    await new Promise<void>((resolveDone) => {
+      dec.on("data", (chunk: Buffer) => {
+        emitted += chunk.length;
+      });
+      dec.on("error", (err: Error & { code?: string }) => {
+        errCode = err.code;
+        resolveDone();
+      });
+      dec.on("end", () => resolveDone());
+      dec.end(payload);
+    });
+    assert.equal(errCode, "ERR_BUFFER_TOO_LARGE", `${enc} stream must fail with ERR_BUFFER_TOO_LARGE`);
+    assert.ok(emitted <= 1024, `${enc} stream must not emit past cap (got ${emitted})`);
+  }
+
+  // Backpressure write-callback settlement: large chunk that triggers inner.write() === false
+  // and exceeds maxBytes must settle BOTH the write callback and stream error exactly once.
+  const largeCompressed = gzipSync(Buffer.alloc(2 * 1024 * 1024, 0x42));
+  const paddedLarge = Buffer.concat([largeCompressed, Buffer.alloc(64 * 1024, 0)]);
+  const bpDec = createBoundedDecompressor("gzip", 1024);
+  let writeCbCount = 0;
+  let errorCount = 0;
+  let errorCode: string | undefined;
+  await new Promise<void>((resolveDone, rejectDone) => {
+    const timer = setTimeout(() => rejectDone(new Error("backpressure write callback hung")), 3000);
+    const checkDone = () => {
+      if (writeCbCount >= 1 && errorCount >= 1) {
+        clearTimeout(timer);
+        setTimeout(resolveDone, 20);
+      }
+    };
+    bpDec.on("error", (err: Error & { code?: string }) => {
+      errorCount++;
+      errorCode = err.code;
+      checkDone();
+    });
+    bpDec.resume();
+    bpDec.write(paddedLarge, () => {
+      writeCbCount++;
+      checkDone();
+    });
+  });
+  assert.equal(writeCbCount, 1, "write callback must settle exactly once under backpressure overflow");
+  assert.equal(errorCount, 1, "stream error must emit exactly once under backpressure overflow");
+  assert.equal(errorCode, "ERR_BUFFER_TOO_LARGE");
+
+  // Valid small payload within cap succeeds cleanly.
+  const smallOk = Buffer.from("hello bounded decompressor");
+  const okDec = createBoundedDecompressor("gzip", 1024);
+  const okChunks: Buffer[] = [];
+  await new Promise<void>((resolveDone, rejectDone) => {
+    okDec.on("data", (c: Buffer) => okChunks.push(c));
+    okDec.on("error", rejectDone);
+    okDec.on("end", () => resolveDone());
+    okDec.end(gzipSync(smallOk));
+  });
+  assert.deepEqual(Buffer.concat(okChunks), smallOk);
+
+  // 2. cachedFetch -> fetchPinnedAsset normalizes negative maxBytes to 0 (rejecting 4-byte body) and NaN to MAX_ASSET_BYTES (rejecting >50 MiB).
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-p74-maxbytes-"));
+  const prevCache = process.env.OMNISYNTH_CACHE_DIR;
+  process.env.OMNISYNTH_CACHE_DIR = dir;
+  const makeMockRequest = (contentLength: number, body: Buffer) =>
+    ((_url: unknown, _opts: unknown, onRes: (res: unknown) => void) => {
+      const req = Object.assign(new EventEmitter(), {
+        destroy() {},
+        end() {
+          const res = Object.assign(new EventEmitter(), {
+            statusCode: 200,
+            headers: { "content-type": "application/octet-stream", "content-length": String(contentLength) },
+            destroyed: false,
+            destroy() { this.destroyed = true; },
+          });
+          onRes(res);
+          if (body.length > 0 && !res.destroyed) res.emit("data", body);
+          if (!res.destroyed) res.emit("end");
+        },
+      });
+      return req;
+    }) as never;
+
+  try {
+    await assert.rejects(
+      () =>
+        cachedFetch("https://example.com/p74-neg.wav", false, freshStats(), {
+          maxBytes: -10,
+          lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+          requestFn: makeMockRequest(4, Buffer.from("test")),
+        }),
+      /too large|exceed/i,
+      "negative opts.maxBytes must normalize to 0 and reject non-empty bodies",
+    );
+    await assert.rejects(
+      () =>
+        cachedFetch("https://example.com/p74-nan.wav", false, freshStats(), {
+          maxBytes: Number.NaN,
+          lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+          requestFn: makeMockRequest(60 * 1024 * 1024, Buffer.alloc(0)),
+        }),
+      /too large|exceed/i,
+      "NaN opts.maxBytes must normalize to MAX_ASSET_BYTES instead of disabling the size cap",
+    );
+  } finally {
+    if (prevCache === undefined) delete process.env.OMNISYNTH_CACHE_DIR;
+    else process.env.OMNISYNTH_CACHE_DIR = prevCache;
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3. bridgeCall rejects RFC 3986 dot segments before issuing any HTTP request.
+  for (const badTool of [".", "..", "a/b", "a\\b", ""]) {
+    await assert.rejects(
+      () => bridgeCall(badTool, {}),
+      /invalid tool name/i,
+      `bridgeCall(${JSON.stringify(badTool)}) must be rejected`,
+    );
+  }
+});
+
+test("Pass 75: createBoundedDecompressor/readBoundedIncomingBody/fetchPinnedPublicHttps handle maxBytes<=0/NaN/Infinity cleanly and do not hang on early compressed EOF", async () => {
+  const { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } = await import("node:zlib");
+  const { EventEmitter } = await import("node:events");
+  const { createBoundedDecompressor, readBoundedIncomingBody } = await import("../../shared/net.ts");
+  const { fetchPinnedPublicHttps } = await import("../../electron/ipc-guard.ts");
+
+  const payload = Buffer.from("hello world");
+  const encodedPayloads = [
+    ["gzip", gzipSync(payload), gzipSync(Buffer.alloc(0))],
+    ["br", brotliCompressSync(payload), brotliCompressSync(Buffer.alloc(0))],
+    ["deflate", deflateSync(payload), deflateSync(Buffer.alloc(0))],
+    ["deflate", deflateRawSync(payload), deflateRawSync(Buffer.alloc(0))],
+  ] as const;
+
+  // 1. createBoundedDecompressor with maxBytes = 0, -5, NaN, Infinity never throws ERR_OUT_OF_RANGE:
+  //    rejects >=1-byte output cleanly with ERR_BUFFER_TOO_LARGE and allows empty 0-byte compressed streams.
+  for (const badMax of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    for (const [enc, nonEmptyWire, emptyWire] of encodedPayloads) {
+      const decReject = createBoundedDecompressor(enc, badMax);
+      await assert.rejects(
+        () =>
+          new Promise<void>((resolveDone, rejectDone) => {
+            decReject.on("data", () => {});
+            decReject.on("error", rejectDone);
+            decReject.on("end", () => resolveDone());
+            decReject.end(nonEmptyWire);
+          }),
+        (err: unknown) => (err as NodeJS.ErrnoException)?.code === "ERR_BUFFER_TOO_LARGE",
+        `createBoundedDecompressor(${enc}, ${badMax}) must reject non-empty payload with ERR_BUFFER_TOO_LARGE`,
+      );
+
+      const decEmpty = createBoundedDecompressor(enc, badMax);
+      const chunks: Buffer[] = [];
+      await new Promise<void>((resolveDone, rejectDone) => {
+        decEmpty.on("data", (c: Buffer) => chunks.push(c));
+        decEmpty.on("error", rejectDone);
+        decEmpty.on("end", () => resolveDone());
+        decEmpty.end(emptyWire);
+      });
+      assert.equal(Buffer.concat(chunks).length, 0, `createBoundedDecompressor(${enc}, ${badMax}) must allow 0-byte empty stream`);
+    }
+  }
+
+  // 2. Early compressed EOF with trailing wire bytes + delayed end() must NOT hang in flush().
+  for (const [enc, wire] of [
+    ["br", Buffer.concat([brotliCompressSync(payload), Buffer.from("trailing")])],
+    ["deflate", Buffer.concat([deflateSync(payload), Buffer.from("trailing")])],
+    ["deflate", Buffer.concat([deflateRawSync(payload), Buffer.from("trailing")])],
+  ] as const) {
+    const dec = createBoundedDecompressor(enc, 1024);
+    const out: Buffer[] = [];
+    await new Promise<void>((resolveDone, rejectDone) => {
+      const t = setTimeout(() => rejectDone(new Error(`createBoundedDecompressor(${enc}) hung in flush() after early EOF`)), 2000);
+      dec.on("data", (c: Buffer) => out.push(c));
+      dec.on("error", (err) => {
+        clearTimeout(t);
+        rejectDone(err);
+      });
+      dec.on("end", () => {
+        clearTimeout(t);
+        resolveDone();
+      });
+      dec.write(wire);
+      setTimeout(() => dec.end(), 25);
+    });
+    assert.deepEqual(Buffer.concat(out), payload, `createBoundedDecompressor(${enc}) must emit payload and finish cleanly`);
+  }
+
+  // 3. readBoundedIncomingBody with maxBytes <= 0 / NaN / Infinity rejects cleanly (no uncaught ERR_OUT_OF_RANGE or cap bypass).
+  for (const badMax of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
+    for (const [enc, wire] of [
+      ["identity", payload],
+      ["gzip", gzipSync(payload)],
+      ["br", brotliCompressSync(payload)],
+      ["deflate", deflateSync(payload)],
+      ["deflate", deflateRawSync(payload)],
+    ] as const) {
+      const res = Object.assign(new EventEmitter(), {
+        destroyed: false,
+        pause() {},
+        resume() {},
+        destroy() { this.destroyed = true; },
+      });
+      await assert.rejects(
+        () =>
+          new Promise<Buffer>((resolveDone, rejectDone) => {
+            readBoundedIncomingBody(res as never, {
+              encoding: enc,
+              maxBytes: badMax,
+              makeSizeError: () => new Error("SIZE_CAP_EXCEEDED"),
+              makeBudgetError: (e) => (e instanceof Error ? e : new Error(String(e))),
+              makePrematureCloseError: () => new Error("PREMATURE_CLOSE"),
+              onDone: (err, body) => (err ? rejectDone(err) : resolveDone(body!)),
+            });
+            res.emit("data", wire);
+            if (!res.destroyed) res.emit("end");
+          }),
+        /SIZE_CAP_EXCEEDED/,
+        `readBoundedIncomingBody(${enc}, maxBytes=${badMax}) must fail closed with SIZE_CAP_EXCEEDED`,
+      );
+    }
+  }
+
+  // 4. cachedFetch with negative maxBytes on compressed responses rejects cleanly instead of crashing with ERR_OUT_OF_RANGE.
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-p75-gzip-neg-"));
+  const prevCache = process.env.OMNISYNTH_CACHE_DIR;
+  process.env.OMNISYNTH_CACHE_DIR = dir;
+  const makeCompressedMockReq = (enc: string, wire: Buffer) =>
+    ((_url: unknown, _opts: unknown, onRes: (res: unknown) => void) => {
+      const req = Object.assign(new EventEmitter(), {
+        destroy() {},
+        end() {
+          const res = Object.assign(new EventEmitter(), {
+            statusCode: 200,
+            headers: {
+              "content-type": "application/octet-stream",
+              "content-encoding": enc,
+              "content-length": String(wire.length),
+            },
+            destroyed: false,
+            pause() {},
+            resume() {},
+            destroy() { this.destroyed = true; },
+          });
+          onRes(res);
+          if (!res.destroyed) res.emit("data", wire);
+          if (!res.destroyed) res.emit("end");
+        },
+      });
+      return req;
+    }) as never;
+  const freshStats = () => ({ hits: 0, misses: 0, failures: [], cacheWarnings: [] });
+  try {
+    for (const [enc, wire] of [
+      ["gzip", gzipSync(payload)],
+      ["br", brotliCompressSync(payload)],
+      ["deflate", deflateSync(payload)],
+    ] as const) {
+      await assert.rejects(
+        () =>
+          cachedFetch(`https://example.com/p75-neg-${enc}.wav`, false, freshStats(), {
+            maxBytes: -10,
+            lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+            requestFn: makeCompressedMockReq(enc, wire),
+          }),
+        /too large|exceed/i,
+        `cachedFetch(${enc}, maxBytes=-10) must reject cleanly without ERR_OUT_OF_RANGE`,
+      );
+
+      // 5. fetchPinnedPublicHttps normalizes NaN / Infinity / negative / 0 maxBytes fail-closed.
+      for (const badMax of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
+        await assert.rejects(
+          () =>
+            fetchPinnedPublicHttps(`https://example.com/p75-https-${enc}.wav`, {
+              maxBytes: badMax,
+              lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+              requestFn: makeCompressedMockReq(enc, wire),
+            }),
+          /exceeds maximum size/i,
+          `fetchPinnedPublicHttps(${enc}, maxBytes=${badMax}) must fail closed`,
+        );
+      }
+    }
+  } finally {
+    if (prevCache === undefined) delete process.env.OMNISYNTH_CACHE_DIR;
+    else process.env.OMNISYNTH_CACHE_DIR = prevCache;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

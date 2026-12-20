@@ -18,7 +18,10 @@ export function formatGenerateConsent(
         ? "Another app on this Mac (bridge)"
         : "A link (omnisynth://)";
   const fullPrompt = clean(args.prompt.trim());
-  const prompt = fullPrompt.length > 300 ? `${fullPrompt.slice(0, 300)}… (${fullPrompt.length} chars total)` : fullPrompt || "(attachments only)";
+  const prompt =
+    fullPrompt.length > 300
+      ? `${fullPrompt.slice(0, 300)}… (${fullPrompt.length} chars total) [${fullPrompt.length - 300} chars not shown]`
+      : fullPrompt || "(attachments only)";
   const uniquePaths = [...new Set(args.attachmentPaths ?? [])];
   const files: string[] = [
     ...uniquePaths.map((p) => `  • ${clean(p)}`),

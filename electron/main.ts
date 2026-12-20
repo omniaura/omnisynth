@@ -1,34 +1,44 @@
 import { createUpdates } from "./updates";
 import { app, autoUpdater, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
-import { readFileSync, existsSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { readFileSync, existsSync, writeFileSync, writeSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { applyCliLink, planCliLink } from "./cli-link";
+import { dittoApiBase, dittoRouterBase } from "../shared/ditto-cli-login";
 import { errorMessage } from "../shared/errors";
 import type { Attachment, ChatRequest, ProviderId } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
 import { detectProviders } from "./providers";
 import { cancelChat, chat, listModels } from "./inference";
 import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints, logout, readDittoSession, routerKey, useEndpoint } from "./ditto";
-import { deleteSecret, getSecret, setSecret } from "./secrets";
 import { runArtifactRequest } from "./artifacts";
+import { deleteSecret, getSecret, setSecret, updateSecrets } from "./secrets";
 import { Bridge } from "./bridge";
 import {
   buildBudgetedHttpsResponse,
-  claimDroppedGrants,
   classifyDesktopHttpsRequest,
   createDeepLinkRateLimiter,
   createPinnedHttpsBudget,
+  DANGEROUS_PACKAGED_CHROMIUM_SWITCHES,
   extractBundledCliArgs,
   fetchPinnedPublicHttps,
   FileTooLargeError,
+  findFatalPackagedChromiumSwitches,
+  findFatalPackagedEnvVars,
   isAllowedDesktopFrameNavigation,
   isAllowedDesktopWindowOpen,
   isAllowedSecretProvider,
   isBlockedDesktopSessionRequest,
+  isBlockedLoopbackPortUrl,
+  isBlockedPackagedCliLaunch,
   isDisposableQaProfileDir,
-  isSafeExternalUrl,
+  resolveDisposableQaProfileDir,
+  isLaunchServicesManagedProcess,
+  isLoopbackServiceUrl,
+  isPackagedQaCapabilityBlocked,
+  isPackagedQaDittoAllowed,
+  isPackagedQaFileReadBlocked,
+  normalizeSafeExternalUrl,
   isTrustedAppUrl,
   isValidProviderId,
   MAX_IPC_IDENTIFIER_CHARS,
@@ -37,9 +47,12 @@ import {
   MAX_TOTAL_ATTACHMENT_BYTES,
   parseGenerateDeepLink,
   readRegularFileBounded,
+  resolveTrustedDefaultUserDataDir,
   resolveTrustedDevServerUrl,
   resolveTrustedQaPort,
+  resolveTrustedUserHome,
   sanitizeSuggestedFilename,
+  SCRUBBED_PACKAGED_ENV_VARS,
   setQaCredentialsIsolated,
   shouldExposeQaDebugHandle,
   validateCustomBaseUrl,
@@ -53,28 +66,117 @@ const DEV_URL = resolveTrustedDevServerUrl(process.env.VITE_DEV_SERVER_URL, app.
 const APP_INDEX_PATH = join(__dirname, "../dist/index.html");
 const APP_URL_OPTS = { appIndexUrl: pathToFileURL(APP_INDEX_PATH).href, devUrl: DEV_URL };
 
+const CLI_FLAG = "--omnisynth-cli";
+const cliMode = process.argv.includes(CLI_FLAG);
+if (app.isPackaged || cliMode) {
+  // Fail closed FIRST if TLS verification was downgraded, an untrusted CA was preloaded, Node
+  // env-proxy routing was forced, or diagnostic/keylog/coverage/compile-cache env vars were set
+  // on a packaged or bundled-CLI launch — before any other early-exit guard can run `process.exit(1)`
+  // and trigger Node atexit disk flushes (such as V8 coverage or compile cache persistence).
+  const fatalEnvVars = findFatalPackagedEnvVars(process.env);
+  if (fatalEnvVars.length > 0) {
+    writeSync(
+      2,
+      `omnisynth: refusing disallowed TLS/proxy environment variable(s): ${fatalEnvVars.join(", ")}\n`,
+    );
+    if (fatalEnvVars.includes("NODE_V8_COVERAGE") || fatalEnvVars.includes("NODE_COMPILE_CACHE")) {
+      // Terminate immediately without running Node's atexit V8 coverage or compile-cache flushes.
+      try {
+        process.kill(process.pid, "SIGKILL");
+      } catch {
+        /* fall through to process.exit(1) */
+      }
+    }
+    process.exit(1);
+  }
+  // Refuse bundled CLI mode under macOS LaunchServices (ppid === 1), where OmniSynth.app would
+  // become its own macOS TCC responsible process for silent headless file reads/writes.
+  if (isBlockedPackagedCliLaunch({ isPackaged: app.isPackaged, cliMode })) {
+    process.stderr.write(
+      "omnisynth: refusing to run bundled CLI under LaunchServices; invoke Contents/Resources/bin/omnisynth directly.\n",
+    );
+    process.exit(1);
+  }
+  for (const key of SCRUBBED_PACKAGED_ENV_VARS) {
+    delete process.env[key];
+  }
+  // Reject child-process launcher, extension, V8, and sandbox/SOP-weakening Chromium flags
+  // fail-closed before any browser/utility/renderer child process or profile state initializes.
+  const fatalSwitches = findFatalPackagedChromiumSwitches(process.argv, app.commandLine);
+  if (fatalSwitches.length > 0) {
+    process.stderr.write(
+      `omnisynth: refusing disallowed Chromium switch(es): ${fatalSwitches.map((s) => `--${s}`).join(", ")}\n`,
+    );
+    process.exit(1);
+  }
+  for (const sw of DANGEROUS_PACKAGED_CHROMIUM_SWITCHES) {
+    app.commandLine.removeSwitch(sw);
+  }
+}
+
 // Keep the keychain service, Chromium profile and instance lock independent of
 // Ditto and of the Electron executable used during development.
 app.setName("OmniSynth");
-const defaultUserData = app.getPath("userData");
-const qaUserData = process.env.OMNISYNTH_QA_USER_DATA_DIR;
-const qaConsentAllowed = Boolean(qaUserData && isDisposableQaProfileDir(qaUserData, defaultUserData));
+// Derive the canonical OS default profile path from `os.userInfo().homedir` (and also protect
+// `app.getPath("appData")`) so caller-supplied `--user-data-dir`, `XDG_CONFIG_HOME`, or `HOME`
+// cannot spoof `defaultUserData` to bypass `isDisposableQaProfileDir` or split `requestSingleInstanceLock()`.
+const appDataDefaultUserData = join(app.getPath("appData"), "OmniSynth");
+const defaultUserData = resolveTrustedDefaultUserDataDir({ appDataPath: app.getPath("appData") });
+const protectedDefaultUserDataDirs =
+  appDataDefaultUserData === defaultUserData ? [defaultUserData] : [defaultUserData, appDataDefaultUserData];
+const launchServicesManaged = isLaunchServicesManagedProcess();
+const rawQaUserData = process.env.OMNISYNTH_QA_USER_DATA_DIR;
+const resolvedQaUserData =
+  (!app.isPackaged || !launchServicesManaged) && rawQaUserData
+    ? resolveDisposableQaProfileDir(rawQaUserData, protectedDefaultUserDataDirs)
+    : null;
+const qaConsentAllowed = resolvedQaUserData !== null;
+const qaUserData = resolvedQaUserData ?? undefined;
 if (qaConsentAllowed) setQaCredentialsIsolated(true);
+if (qaConsentAllowed) {
+  // Keep `OMNISYNTH_QA_USER_DATA_DIR` normalized to the validated canonical path.
+  process.env.OMNISYNTH_QA_USER_DATA_DIR = qaUserData;
+} else if (rawQaUserData !== undefined) {
+  // Scrub rejected QA user-data paths so `bridgeDir()` and child helpers never chmod or write
+  // the real profile's `bridge.json` into an untrusted or non-disposable directory.
+  delete process.env.OMNISYNTH_QA_USER_DATA_DIR;
+}
+// Keep isolated QA profiles off the real macOS Keychain (and avoid modal Keychain prompts on unsigned QA builds).
+if (qaConsentAllowed) app.commandLine.appendSwitch("use-mock-keychain");
+if (app.isPackaged) app.commandLine.removeSwitch("user-data-dir");
 if (qaUserData) app.setPath("userData", qaUserData);
+else if (app.isPackaged) app.setPath("userData", defaultUserData);
 
 // `OmniSynth --omnisynth-cli <args>` is the bundled `omnisynth` command
 // (Contents/Resources/bin/omnisynth). It runs the precompiled CLI in this main
 // process and renders in hidden windows on the app's Chromium: no window, no
 // dock icon, no bridge, no single-instance lock (it runs beside the open app).
-const CLI_FLAG = "--omnisynth-cli";
-const cliMode = process.argv.includes(CLI_FLAG);
 /** The precompiled CLI (scripts/build-cli.mjs), sealed inside app.asar when packaged. */
 const cliRoot = app.isPackaged ? join(__dirname, "..", "omnisynth-cli") : join(__dirname, "..", "dist-cli", "pkg");
 if (cliMode) {
+  if (app.isPackaged) {
+    // Authoritatively mark packaged CLI mode so child helpers refuse env/PATH-hijacked binaries under signed OmniSynth.app.
+    Object.defineProperty(globalThis, Symbol.for("omnisynth.packagedCli"), {
+      value: true,
+      writable: false,
+      configurable: false,
+      enumerable: false,
+    });
+    // Prevent env-controlled binary overrides from executing arbitrary binaries under signed OmniSynth.app.
+    delete process.env.OMNISYNTH_FFMPEG;
+    delete process.env.HEYDITTO_BIN;
+    delete process.env.OMNISYNTH_CHROMIUM;
+  }
   app.dock?.hide();
   app.commandLine.appendSwitch("log-level", "3");
+  // Match standalone Playwright Chromium CLI flags: keep bundled CLI Chromium's Network Service
+  // from issuing background network requests or direct external DNS lookups (all sample fetches
+  // route through Node's pinned protocol handler on `127.0.0.1`).
+  app.commandLine.appendSwitch("dns-prefetch-disable");
+  app.commandLine.appendSwitch("disable-background-networking");
+  app.commandLine.appendSwitch("host-resolver-rules", "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1");
   // A separate profile so the CLI never contends with the running app's.
-  if (!qaUserData) app.setPath("userData", join(app.getPath("appData"), "OmniSynth", "cli-profile"));
+  if (!qaUserData) app.setPath("userData", join(defaultUserData, "cli-profile"));
   const args = extractBundledCliArgs(process.argv, process.env, CLI_FLAG);
   const entry = join(cliRoot, "cli", "omnisynth.mjs");
   import(pathToFileURL(entry).href)
@@ -102,28 +204,45 @@ if (qaPort) {
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 
 let win: BrowserWindow | null = null;
+// Pin the bridge discovery directory to the validated OS userData path (never falling back to
+// caller-spoofable process.env.HOME via bridgeDir(undefined)).
 const bridge = new Bridge({
   window: () => win,
-  readAttachments: (paths) => {
+  dataDir: qaUserData ?? defaultUserData,
+  blockFilePathAttachments: isPackagedQaFileReadBlocked({
+    isPackaged: app.isPackaged,
+    qaPort,
+    qaConsentAllowed,
+  }),
+  readAttachments: (entries, reverify) => {
     const out: Attachment[] = [];
     const skipped: string[] = [];
     let remaining = MAX_TOTAL_ATTACHMENT_BYTES;
-    for (const p of paths) {
+    for (const entry of entries) {
+      const p = entry.realPath;
       if (remaining <= 0) {
         skipped.push(
           `${basename(p)}: total attachment size exceeds ${Math.round(MAX_TOTAL_ATTACHMENT_BYTES / 1024 / 1024)} MB`,
         );
         continue;
       }
+      // Re-verify canonical policy right before opening this individual file (not upfront in a batch)
+      // and enforce ancestor symlink rejection + consented (dev, ino) file identity on the open fd.
+      reverify?.(entry);
       try {
-        // Bridge grants always hold canonical realPath values re-verified right before read;
-        // refuse symlinks here to close any TOCTOU swap window between consent and openSync.
-        const a = readAttachment(p, { noFollow: true, maxBytes: Math.min(MAX_ATTACHMENT_BYTES, remaining) });
+        const a = readAttachment(p, {
+          noFollow: true,
+          noFollowAncestors: true,
+          expectedDev: entry.dev,
+          expectedIno: entry.ino,
+          maxBytes: Math.min(MAX_ATTACHMENT_BYTES, remaining),
+        });
         if (a) {
           remaining = Math.max(0, remaining - a.size);
           out.push(a);
         }
       } catch (error) {
+        if (error instanceof AttachmentChangedError) throw error;
         skipped.push(errorMessage(error));
       }
     }
@@ -255,9 +374,11 @@ function createWindow(): void {
         bridgeOrigin,
         appIndexUrl: APP_URL_OPTS.appIndexUrl,
         devUrl: APP_URL_OPTS.devUrl,
+        packagedQaBlocked: isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort }),
       })
     ) {
-      void shell.openExternal(url);
+      const safeUrl = normalizeSafeExternalUrl(url);
+      if (safeUrl) void shell.openExternal(safeUrl);
     }
     return { action: "deny" };
   });
@@ -267,10 +388,18 @@ function createWindow(): void {
   } else {
     void win.loadFile(APP_INDEX_PATH);
   }
+  win.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
+    // Only reset bridge state on top-level document reloads/navigations — never on Strudel/Hydra subframe loads.
+    if (isMainFrame && !isInPlace) bridge.resetRendererState();
+  });
+  win.webContents.on("render-process-gone", () => {
+    bridge.resetRendererState();
+  });
   win.webContents.on("did-finish-load", () => {
     while (win && pendingGenerate.length) win.webContents.send(IPC.bridgeGenerateRequest, pendingGenerate.shift());
   });
   win.on("closed", () => {
+    bridge.resetRendererState();
     win = null;
   });
 }
@@ -334,7 +463,23 @@ function readAttachmentsReportingSkips(paths: string[]): Array<Attachment | null
   return out;
 }
 
-function readAttachment(path: string, opts: { noFollow?: boolean; maxBytes?: number } = {}): Attachment | null {
+class AttachmentChangedError extends Error {
+  constructor() {
+    super("An attachment changed or became unavailable after consent; please retry.");
+    this.name = "AttachmentChangedError";
+  }
+}
+
+function readAttachment(
+  path: string,
+  opts: {
+    noFollow?: boolean;
+    noFollowAncestors?: boolean;
+    expectedDev?: number;
+    expectedIno?: number;
+    maxBytes?: number;
+  } = {},
+): Attachment | null {
   const ext = extname(path).toLowerCase();
   const kind: Attachment["kind"] | null = IMAGE_EXT.has(ext) ? "image" : AUDIO_EXT.has(ext) ? "audio" : TEXT_EXT.has(ext) ? "text" : null;
   if (!kind) return null;
@@ -348,6 +493,9 @@ function readAttachment(path: string, opts: { noFollow?: boolean; maxBytes?: num
         throw new Error(`${basename(path)}: total attachment size exceeds ${Math.round(MAX_TOTAL_ATTACHMENT_BYTES / 1024 / 1024)} MB`);
       }
       throw new Error(`${basename(path)} is ${Math.round(err.actualBytes / 1024 / 1024)} MB; attachments are limited to ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB`);
+    }
+    if (opts.expectedDev !== undefined || opts.expectedIno !== undefined) {
+      throw new AttachmentChangedError();
     }
     return null; // vanished, unreadable, or non-regular file: skip it, keep the others
   }
@@ -393,39 +541,91 @@ function registerIpc(): void {
     assertMainFrame(e);
     if (!isAllowedSecretProvider(provider)) throw new Error(`provider "${String(provider)}" cannot store a key via IPC`);
     if (typeof key !== "string" || key.length > MAX_SECRET_VALUE_CHARS) throw new Error(`API key must be a string up to ${MAX_SECRET_VALUE_CHARS} characters`);
-    setSecret(provider === "custom" ? "custom.key" : provider, key.trim());
+    if (provider === "custom") {
+      const rawBaseUrl = getSecret("custom.baseUrl");
+      let boundBaseUrl: string | null = null;
+      if (rawBaseUrl) {
+        try {
+          boundBaseUrl = validateCustomBaseUrl(rawBaseUrl);
+        } catch {
+          boundBaseUrl = null;
+        }
+      }
+      if (!boundBaseUrl) {
+        throw new Error("Configure a valid custom provider base URL before setting a custom API key.");
+      }
+      updateSecrets({
+        set: {
+          "custom.key": key.trim(),
+          "custom.keyBaseUrl": boundBaseUrl,
+        },
+      });
+      return;
+    }
+    setSecret(provider, key.trim());
   });
   ipcMain.handle(IPC.providersClearKey, (e, provider: ProviderId) => {
     assertMainFrame(e);
     if (!isAllowedSecretProvider(provider)) throw new Error(`provider "${String(provider)}" cannot clear a key via IPC`);
-    deleteSecret(provider === "custom" ? "custom.key" : provider);
+    if (provider === "custom") {
+      updateSecrets({ del: ["custom.key", "custom.keyBaseUrl"] });
+      return;
+    }
+    deleteSecret(provider);
   });
   ipcMain.handle(IPC.providersSetCustom, (e, baseUrl: string, model: string) => {
     assertMainFrame(e);
     const validatedUrl = validateCustomBaseUrl(baseUrl);
+    if (isBlockedLoopbackPortUrl(validatedUrl, [bridge.current?.port, qaPort ? Number(qaPort) : null])) {
+      throw new Error("Custom provider URL cannot target OmniSynth's own local bridge or QA debugging port.");
+    }
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort }) && !isLoopbackServiceUrl(validatedUrl)) {
+      throw new Error("Non-loopback custom provider URLs are disabled in packaged QA sessions.");
+    }
     if (typeof model !== "string" || model.length > MAX_IPC_IDENTIFIER_CHARS) throw new Error(`custom model must be a string up to ${MAX_IPC_IDENTIFIER_CHARS} characters`);
     const prevBaseUrl = getSecret("custom.baseUrl");
+    let prevNormalized: string | null = null;
     if (prevBaseUrl) {
-      let prevOrigin: string | null = null;
       try {
-        prevOrigin = new URL(prevBaseUrl).origin;
+        prevNormalized = validateCustomBaseUrl(prevBaseUrl);
       } catch {
-        prevOrigin = null;
-      }
-      if (prevOrigin !== new URL(validatedUrl).origin) {
-        deleteSecret("custom.key");
+        prevNormalized = null;
       }
     }
-    setSecret("custom.baseUrl", validatedUrl);
-    setSecret("custom.model", model.trim());
+    // Clear stored custom API key whenever the previous base URL is missing, undecryptable,
+    // invalid, or differs from `validatedUrl` so multi-tenant proxy path redirection or
+    // partial keychain migration cannot send a stale key to a different origin/path.
+    let clearCustomKey = false;
+    if (prevNormalized !== validatedUrl) {
+      clearCustomKey = true;
+    }
+    updateSecrets({
+      del: clearCustomKey ? ["custom.key", "custom.keyBaseUrl"] : [],
+      set: {
+        "custom.baseUrl": validatedUrl,
+        "custom.model": model.trim(),
+      },
+    });
   });
 
   ipcMain.handle(IPC.inferenceChat, (e, req: ChatRequest) => {
     assertMainFrame(e);
     if (!req || typeof req !== "object" || !isValidProviderId(req.provider)) throw new Error("invalid inference provider");
+    const blockedPorts = [bridge.current?.port, qaPort ? Number(qaPort) : null];
+    if (
+      req.provider === "custom" &&
+      isBlockedLoopbackPortUrl(getSecret("custom.baseUrl"), blockedPorts)
+    ) {
+      throw new Error("Custom provider URL cannot target OmniSynth's own local bridge or QA debugging port.");
+    }
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) {
+      if (req.provider !== "custom" || !isLoopbackServiceUrl(getSecret("custom.baseUrl"))) {
+        throw new Error("External inference providers are disabled in packaged QA sessions.");
+      }
+    }
     if (typeof req.model !== "string" || !req.model.trim()) throw new Error("invalid inference model");
     if (!Array.isArray(req.messages)) throw new Error("invalid inference messages");
-    return chat(req);
+    return chat(req, { blockedPorts });
   });
   ipcMain.handle(IPC.inferenceCancel, (e, id: string) => {
     assertMainFrame(e);
@@ -435,7 +635,19 @@ function registerIpc(): void {
   ipcMain.handle(IPC.inferenceModels, (e, provider: ProviderId) => {
     assertMainFrame(e);
     if (!isValidProviderId(provider)) throw new Error("invalid inference provider");
-    return listModels(provider);
+    const blockedPorts = [bridge.current?.port, qaPort ? Number(qaPort) : null];
+    if (
+      provider === "custom" &&
+      isBlockedLoopbackPortUrl(getSecret("custom.baseUrl"), blockedPorts)
+    ) {
+      throw new Error("Custom provider URL cannot target OmniSynth's own local bridge or QA debugging port.");
+    }
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) {
+      if (provider !== "custom" || !isLoopbackServiceUrl(getSecret("custom.baseUrl"))) {
+        throw new Error("External inference model listing is disabled in packaged QA sessions.");
+      }
+    }
+    return listModels(provider, { blockedPorts });
   });
 
   ipcMain.handle(IPC.artifacts, (e, request) => {
@@ -446,8 +658,63 @@ function registerIpc(): void {
     assertMainFrame(e);
     return dittoStatus();
   });
+  const assertPackagedQaDittoAllowed = (opts: { requireApi?: boolean; requireRouter?: boolean } = {}) => {
+    let apiBase: string | undefined;
+    let routerBase: string | undefined;
+    try {
+      apiBase = dittoApiBase();
+    } catch {
+      apiBase = undefined;
+    }
+    try {
+      routerBase = dittoRouterBase();
+    } catch {
+      routerBase = undefined;
+    }
+    const blockedPorts = [bridge.current?.port, qaPort ? Number(qaPort) : null];
+    if (
+      (opts.requireApi !== false && isBlockedLoopbackPortUrl(apiBase, blockedPorts)) ||
+      (opts.requireRouter !== false && isBlockedLoopbackPortUrl(routerBase, blockedPorts))
+    ) {
+      throw new Error("Ditto service URL cannot target OmniSynth's own local bridge or QA debugging port.");
+    }
+    if (
+      !isPackagedQaDittoAllowed({
+        isPackaged: app.isPackaged,
+        qaPort,
+        qaConsentAllowed,
+        apiBase,
+        routerBase,
+        requireApi: opts.requireApi,
+        requireRouter: opts.requireRouter,
+      })
+    ) {
+      throw new Error("External Ditto requests are disabled in packaged QA sessions.");
+    }
+  };
   ipcMain.handle(IPC.dittoCredits, async (e) => {
     assertMainFrame(e);
+    let routerBase: string | undefined;
+    try {
+      routerBase = dittoRouterBase();
+    } catch {
+      routerBase = undefined;
+    }
+    if (isBlockedLoopbackPortUrl(routerBase, [bridge.current?.port, qaPort ? Number(qaPort) : null])) {
+      return null;
+    }
+    if (
+      !isPackagedQaDittoAllowed({
+        isPackaged: app.isPackaged,
+        qaPort,
+        qaConsentAllowed,
+        routerBase,
+        requireApi: false,
+        requireRouter: true,
+      })
+    ) {
+      return null;
+    }
     // Router keys only: an account key (above all a Ditto Desktop one) never goes to the router.
     const key = routerKey(readDittoSession(), loginEnv());
     if (!key) return null;
@@ -463,6 +730,7 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.bridgeReadAttachments, (e, grantId: unknown) => {
     assertMainFrame(e);
+    if (isPackagedQaFileReadBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return [];
     if (typeof grantId !== "string" || !grantId) return [];
     return bridge.consumeAttachmentGrant(grantId);
   });
@@ -473,12 +741,20 @@ function registerIpc(): void {
   ipcMain.handle(IPC.dittoLogin, async (e) => {
     assertMainFrame(e);
     try {
+      assertPackagedQaDittoAllowed();
       await deviceLogin((code) => {
-        e.sender.send(IPC.dittoLoginCode, code);
+        if (!e.sender.isDestroyed()) e.sender.send(IPC.dittoLoginCode, code);
         // Only open a credential-free https verification page; never another scheme from a network response.
         try {
           const v = new URL(code.verification_url);
-          if (v.protocol === "https:" && !v.username && !v.password) void shell.openExternal(code.verification_url);
+          if (
+            !isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort }) &&
+            v.protocol === "https:" &&
+            !v.username &&
+            !v.password
+          ) {
+            void shell.openExternal(code.verification_url);
+          }
         } catch {
           /* malformed URL: the code is still shown in Settings */
         }
@@ -490,14 +766,17 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.dittoLogout, (e) => {
     assertMainFrame(e);
+    assertPackagedQaDittoAllowed();
     return logout();
   });
   ipcMain.handle(IPC.dittoListEndpoints, (e) => {
     assertMainFrame(e);
+    assertPackagedQaDittoAllowed();
     return listEndpoints();
   });
   ipcMain.handle(IPC.dittoCreateEndpoint, (e, model?: string) => {
     assertMainFrame(e);
+    assertPackagedQaDittoAllowed();
     if (model !== undefined && (typeof model !== "string" || model.length > MAX_IPC_IDENTIFIER_CHARS)) {
       throw new Error(`model must be a string up to ${MAX_IPC_IDENTIFIER_CHARS} characters`);
     }
@@ -505,6 +784,7 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.dittoUseEndpoint, (e, id: string) => {
     assertMainFrame(e);
+    assertPackagedQaDittoAllowed();
     if (typeof id !== "string" || !id.trim() || id.length > MAX_IPC_IDENTIFIER_CHARS) {
       throw new Error(`endpoint id must be a non-empty string up to ${MAX_IPC_IDENTIFIER_CHARS} characters`);
     }
@@ -513,6 +793,7 @@ function registerIpc(): void {
 
   ipcMain.handle(IPC.filesPick, async (e, kinds: Array<"image" | "audio" | "text">) => {
     assertMainFrame(e);
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return [];
     const list = Array.isArray(kinds) ? kinds : [];
     const filters = [];
     if (list.includes("image")) filters.push({ name: "Images", extensions: [...IMAGE_EXT].map((x) => x.slice(1)) });
@@ -522,36 +803,12 @@ function registerIpc(): void {
     if (result.canceled) return [];
     return readAttachmentsReportingSkips(result.filePaths).filter((a): a is Attachment => a !== null);
   });
-  // Paths the user dropped onto the window, recorded by the preload's capture-phase
-  // drop listener. Each grant is good for one read within a minute; anything else
-  // (a path the page made up) is refused.
-  const dropped = new Map<string, number>();
-  const MAX_DROPPED_GRANTS = 256;
+  // Dropped files are read directly from browser-granted File objects inside the sandboxed
+  // renderer (Composer.tsx) rather than accepting renderer-asserted paths in the main process.
   const MAX_SONG_JSON_BYTES = 16 * 1024 * 1024;
-  ipcMain.handle(IPC.filesGrantDropped, (e, paths: unknown) => {
-    if (!isMainFrameSender(e) || !Array.isArray(paths)) return;
-    const now = Date.now();
-    const expires = now + 60_000;
-    for (const [path, until] of dropped) if (until < now) dropped.delete(path);
-    for (const p of paths.slice(0, 64)) {
-      if (typeof p !== "string" || !p) continue;
-      if (dropped.size >= MAX_DROPPED_GRANTS && !dropped.has(p)) {
-        const oldest = dropped.keys().next().value;
-        if (oldest !== undefined) dropped.delete(oldest);
-      }
-      dropped.set(p, expires);
-    }
-  });
-  ipcMain.handle(IPC.filesReadPaths, (e, paths: unknown) => {
-    if (!isMainFrameSender(e) || !Array.isArray(paths)) return [];
-    // Claim each one-time drop grant immediately so duplicates in the same call cannot replay it.
-    const allowed = claimDroppedGrants(dropped, paths, Date.now(), 64);
-    const read = readAttachmentsReportingSkips(allowed.filter((p): p is string => p !== null));
-    let next = 0;
-    return allowed.map((p) => (p ? read[next++] : null));
-  });
   ipcMain.handle(IPC.filesSaveJson, async (e, suggestedName: string, json: string) => {
     assertMainFrame(e);
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return null;
     if (typeof json !== "string") throw new Error("song JSON must be a string");
     if (Buffer.byteLength(json, "utf-8") > MAX_SONG_JSON_BYTES) {
       throw new Error(`song file exceeds maximum size of ${MAX_SONG_JSON_BYTES / 1024 / 1024} MB`);
@@ -564,6 +821,7 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.filesOpenJson, async (e) => {
     assertMainFrame(e);
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return null;
     const result = await dialog.showOpenDialog(win!, { properties: ["openFile"], filters: [{ name: "OmniSynth song", extensions: ["json"] }] });
     if (result.canceled || !result.filePaths[0]) return null;
     const filePath = result.filePaths[0];
@@ -579,7 +837,9 @@ function registerIpc(): void {
 
   ipcMain.handle(IPC.shellOpenExternal, (e, url: string) => {
     assertMainFrame(e);
-    if (isSafeExternalUrl(url)) return shell.openExternal(url);
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return Promise.resolve();
+    const safeUrl = normalizeSafeExternalUrl(url);
+    if (safeUrl) return shell.openExternal(safeUrl);
     return Promise.resolve();
   });
 }
@@ -596,7 +856,7 @@ async function installCliCommand(): Promise<void> {
     return;
   }
   const shellPath = loginEnv().PATH ?? process.env.PATH ?? "";
-  const plan = planCliLink(launcher, { home: homedir(), path: shellPath });
+  const plan = planCliLink(launcher, { home: resolveTrustedUserHome(), path: shellPath });
   if (!plan) {
     await dialog.showMessageBox({ type: "error", message: "No writable directory for the omnisynth command.", detail: `Link it yourself:\n  ln -s "${launcher}" /usr/local/bin/omnisynth` });
     return;
@@ -695,15 +955,18 @@ if (hasSingleInstanceLock) {
 app.whenReady().then(async () => {
   if (cliMode) return;
   // Deny browser permission, hardware device, display-capture, and Bluetooth prompts by default.
+  // Also deny microphone access whenever a CDP QA port is exposed so an unprivileged local process
+  // cannot inherit macOS microphone TCC grants from signed OmniSynth.app over loopback CDP.
   const studioFrame = (wc: Electron.WebContents | null, main: boolean, url?: string) =>
     !!win && !win.isDestroyed() && wc === win.webContents && main && !!url && isTrustedAppUrl(url, APP_URL_OPTS);
+  const allowMicrophone = !qaPort;
   session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
     const types = (details as Electron.MediaAccessPermissionRequest).mediaTypes;
-    callback(permission === "media" && types?.length === 1 && types[0] === "audio" &&
+    callback(allowMicrophone && permission === "media" && types?.length === 1 && types[0] === "audio" &&
       studioFrame(wc, details.isMainFrame, details.requestingUrl));
   });
   session.defaultSession.setPermissionCheckHandler((wc, permission, _origin, details) =>
-    permission === "media" && details.mediaType === "audio" && studioFrame(wc, details.isMainFrame, details.requestingUrl));
+    allowMicrophone && permission === "media" && details.mediaType === "audio" && studioFrame(wc, details.isMainFrame, details.requestingUrl));
   session.defaultSession.setDevicePermissionHandler(() => false);
   session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => callback({}));
   session.defaultSession.setBluetoothPairingHandler?.((_details, callback) => callback({ confirmed: false }));
@@ -779,6 +1042,13 @@ app.whenReady().then(async () => {
   });
   // Read the login-shell environment off the main thread before the first IPC needs it.
   void warmLoginEnv();
+  // Re-verify the disposable QA profile directory immediately before starting the bridge
+  // and opening the window so a post-startup symlink swap cannot mount the real user profile.
+  if (qaUserData && !isDisposableQaProfileDir(qaUserData, protectedDefaultUserDataDirs)) {
+    console.error("[omnisynth] refusing tampered or non-disposable QA user-data directory.");
+    app.quit();
+    return;
+  }
   installMenu();
   try {
     const info = await bridge.start();
@@ -811,4 +1081,7 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 app.on("before-quit", () => bridge.stop());
+if (!cliMode) {
+  process.once("SIGTERM", () => app.quit());
+}
 }

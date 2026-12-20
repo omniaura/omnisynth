@@ -28,11 +28,39 @@ const _String = String;
 const _Error = Error;
 const _TypeError = TypeError;
 const _Set = Set;
+const _SymbolAsyncIterator = Symbol.asyncIterator;
+const _SymbolIterator = Symbol.iterator;
+const _PromiseResolve = Promise.resolve;
+const _ObjectCreate = Object.create;
+const _ObjectAssign = Object.assign;
+const _ObjectDefineProperties = Object.defineProperties;
 const _ObjectDefineProperty = Object.defineProperty;
+const _ObjectFreeze = Object.freeze;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectIsExtensible = Object.isExtensible;
+const _RegExpExec = RegExp.prototype.exec;
+const _EMPTY_REGEXP = /(?:)/;
+const _ObjectPreventExtensions = Object.preventExtensions;
+const _ObjectProto = Object.prototype;
+const _ObjectSeal = Object.seal;
+const _ObjectSetPrototypeOf = Object.setPrototypeOf;
+const _Proxy = Proxy;
 const _ReflectApply = Reflect.apply;
+const _ReflectConstruct = Reflect.construct;
+const _ReflectDefineProperty = Reflect.defineProperty;
+const _ReflectDeleteProperty = Reflect.deleteProperty;
+const _ReflectOwnKeys = Reflect.ownKeys;
+const _ReflectPreventExtensions = Reflect.preventExtensions;
+const _ReflectSet = Reflect.set;
+const _ReflectSetPrototypeOf = Reflect.setPrototypeOf;
+const _Map = Map;
+const _MapGet = Map.prototype.get;
+const _MapSet = Map.prototype.set;
+const _WeakMap = WeakMap;
+const _WeakMapGet = WeakMap.prototype.get;
+const _WeakMapSet = WeakMap.prototype.set;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringLastIndexOf = String.prototype.lastIndexOf;
 const _StringSlice = String.prototype.slice;
@@ -48,7 +76,135 @@ const _SetIterNext = (_ObjectGetPrototypeOf(new _Set().values()) as { next: () =
 const _WeakSet = WeakSet;
 const _WeakSetAdd = WeakSet.prototype.add;
 const _WeakSetHas = WeakSet.prototype.has;
+const _ArrayIsArray = Array.isArray;
+const _MathFloor = Math.floor;
+const _Promise = Promise;
+const _PromiseThen = Promise.prototype.then;
+
+/**
+ * Invoke native `Promise.prototype.then` while temporarily shadowing own `constructor: undefined`
+ * so ECMA-262 `SpeciesConstructor(promise, %Promise%)` returns `%Promise%` directly without
+ * reading `Promise[Symbol.species]` or `Promise.prototype.constructor`.
+ */
+function safePromiseThen<T, R1 = T, R2 = never>(
+  promise: PromiseLike<T>,
+  onFulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null,
+  onRejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null,
+): Promise<R1 | R2> {
+  let shadowed = false;
+  let prevDesc: PropertyDescriptor | undefined;
+  let hadOwn = false;
+  try {
+    if (promise && typeof promise === "object") {
+      prevDesc = _ObjectGetOwnPropertyDescriptor(promise, "constructor");
+      hadOwn = prevDesc !== undefined;
+      if (!prevDesc || prevDesc.configurable !== false) {
+        try {
+          _ObjectDefineProperty(promise, "constructor", {
+            value: undefined,
+            configurable: true,
+            writable: true,
+            enumerable: false,
+          });
+          shadowed = true;
+        } catch {
+          /* non-extensible promise */
+        }
+      }
+    }
+    return _ReflectApply(_PromiseThen, promise, [onFulfilled, onRejected]) as Promise<R1 | R2>;
+  } finally {
+    if (shadowed) {
+      try {
+        if (hadOwn && prevDesc) {
+          _ObjectDefineProperty(promise, "constructor", prevDesc);
+        } else {
+          _ReflectDeleteProperty(promise, "constructor");
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
 const _URL = typeof URL === "function" ? URL : undefined;
+
+// Capture Animation / RemotePlayback prototypes & methods at module load (before
+// `installUntrustedFrameSandbox()` deletes their global constructors) so reused-frame
+// epoch isolation can still wrap their `on*` inline handlers and cancel animations
+// using primordial methods.
+let _capturedAnimationProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { Animation?: { prototype?: Record<string, unknown> } }).Animation === "function"
+    ? ((globalThis as unknown as { Animation: { prototype?: Record<string, unknown> } }).Animation.prototype ?? null)
+    : null;
+let _capturedAnimationCancel: ((this: unknown) => unknown) | null =
+  _capturedAnimationProto && typeof _ObjectGetOwnPropertyDescriptor(_capturedAnimationProto, "cancel")?.value === "function"
+    ? (_ObjectGetOwnPropertyDescriptor(_capturedAnimationProto, "cancel")!.value as (this: unknown) => unknown)
+    : null;
+let _capturedRemotePlaybackProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { RemotePlayback?: { prototype?: Record<string, unknown> } }).RemotePlayback === "function"
+    ? ((globalThis as unknown as { RemotePlayback: { prototype?: Record<string, unknown> } }).RemotePlayback.prototype ?? null)
+    : null;
+let _capturedMediaStreamProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { MediaStream?: { prototype?: Record<string, unknown> } }).MediaStream === "function"
+    ? ((globalThis as unknown as { MediaStream: { prototype?: Record<string, unknown> } }).MediaStream.prototype ?? null)
+    : null;
+let _capturedMediaStreamTrackProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { MediaStreamTrack?: { prototype?: Record<string, unknown> } }).MediaStreamTrack === "function"
+    ? ((globalThis as unknown as { MediaStreamTrack: { prototype?: Record<string, unknown> } }).MediaStreamTrack.prototype ?? null)
+    : null;
+// Capture raw un-wrapped Node.prototype.{appendChild,insertBefore,removeChild} before
+// `installUntrustedFrameSandbox()` locks insertion guards so `installScopedEventListeners()`'s
+// `resetEpoch()` can safely re-attach detached baseline nodes (including `documentElement`,
+// `head`, `body`, `doctype`, and initial `<script>`/`<style>` tags) in exact baseline order.
+type RawNodeDomOps = {
+  appendChild?: (this: unknown, child: unknown) => unknown;
+  insertBefore?: (this: unknown, child: unknown, ref: unknown) => unknown;
+  removeChild?: (this: unknown, child: unknown) => unknown;
+};
+const _rawNodeDomOps = new _WeakMap<object, RawNodeDomOps>();
+function captureRawNodeDomOps(proto: object | null | undefined): void {
+  if (!proto || _ReflectApply(_WeakMapGet, _rawNodeDomOps, [proto]) !== undefined) return;
+  const ops: RawNodeDomOps = {};
+  const appendDesc = _ObjectGetOwnPropertyDescriptor(proto, "appendChild");
+  if (appendDesc && typeof appendDesc.value === "function") {
+    ops.appendChild = appendDesc.value as (this: unknown, child: unknown) => unknown;
+  }
+  const insertDesc = _ObjectGetOwnPropertyDescriptor(proto, "insertBefore");
+  if (insertDesc && typeof insertDesc.value === "function") {
+    ops.insertBefore = insertDesc.value as (this: unknown, child: unknown, ref: unknown) => unknown;
+  }
+  const removeDesc = _ObjectGetOwnPropertyDescriptor(proto, "removeChild");
+  if (removeDesc && typeof removeDesc.value === "function") {
+    ops.removeChild = removeDesc.value as (this: unknown, child: unknown) => unknown;
+  }
+  if (ops.appendChild || ops.insertBefore || ops.removeChild) {
+    _ReflectApply(_WeakMapSet, _rawNodeDomOps, [proto, ops]);
+  }
+}
+if (typeof Node !== "undefined" && Node.prototype) {
+  captureRawNodeDomOps(Node.prototype);
+}
+let _capturedFontFaceProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { FontFace?: { prototype?: Record<string, unknown> } }).FontFace === "function"
+    ? ((globalThis as unknown as { FontFace: { prototype?: Record<string, unknown> } }).FontFace.prototype ?? null)
+    : null;
+let _capturedDocumentTimelineProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { DocumentTimeline?: { prototype?: Record<string, unknown> } }).DocumentTimeline === "function"
+    ? ((globalThis as unknown as { DocumentTimeline: { prototype?: Record<string, unknown> } }).DocumentTimeline.prototype ?? null)
+    : null;
+let _capturedAnimationTimelineProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { AnimationTimeline?: { prototype?: Record<string, unknown> } }).AnimationTimeline === "function"
+    ? ((globalThis as unknown as { AnimationTimeline: { prototype?: Record<string, unknown> } }).AnimationTimeline.prototype ?? null)
+    : null;
+let _capturedDataTransferItemProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { DataTransferItem?: { prototype?: Record<string, unknown> } }).DataTransferItem === "function"
+    ? ((globalThis as unknown as { DataTransferItem: { prototype?: Record<string, unknown> } }).DataTransferItem.prototype ?? null)
+    : null;
+let _capturedTrustedTypePolicyFactoryProto: Record<string, unknown> | null =
+  typeof (globalThis as unknown as { TrustedTypePolicyFactory?: { prototype?: Record<string, unknown> } }).TrustedTypePolicyFactory === "function"
+    ? ((globalThis as unknown as { TrustedTypePolicyFactory: { prototype?: Record<string, unknown> } }).TrustedTypePolicyFactory.prototype ?? null)
+    : null;
 
 const HTML_INJECTION_METHOD_RE =
   /^(?:parse|set|append|prepend|before|after|replaceWith|insertAdjacent|stream).*HTML(?:Unsafe)?$/;
@@ -60,7 +216,39 @@ export const BLOCKED_SANDBOX_TAGS: ReadonlySet<string> = new Set([
   "embed",
   "portal",
   "fencedframe",
+  "script",
+  "meta",
+  "base",
+  "audio",
+  "video",
 ]);
+
+export const BLOCKED_SANDBOX_SVG_TAGS: ReadonlySet<string> = new Set([
+  "use",
+  "filter",
+  "foreignobject",
+  "pattern",
+  "mask",
+  "marker",
+  "clippath",
+  "view",
+  "set",
+  "animate",
+  "animatetransform",
+  "animatemotion",
+  "animatecolor",
+]);
+
+const SVG_NS_URI = "http://www.w3.org/2000/svg";
+
+export function isBlockedSandboxSvgTag(ns: string | null, name: string): boolean {
+  if (ns !== SVG_NS_URI) return false;
+  const lower = _ReflectApply(_StringToLowerCase, name, []);
+  const colon = _ReflectApply(_StringLastIndexOf, lower, [":"]);
+  const local = colon >= 0 ? _ReflectApply(_StringSlice, lower, [colon + 1]) : lower;
+  if (_ReflectApply(_SetHas, BLOCKED_SANDBOX_SVG_TAGS, [local])) return true;
+  return local.length > 2 && _ReflectApply(_StringStartsWith, local, ["fe"]);
+}
 
 // Also block DOM insertion of `<link>` elements (which trigger dns-prefetch/preconnect resource hints
 // outside CSP and Fetch/route interception) while allowing Vite's modulepreload feature-detect
@@ -71,7 +259,7 @@ export const BLOCKED_SANDBOX_INSERTION_TAGS: ReadonlySet<string> = new Set([
 ]);
 
 const BLOCKED_TAG_SELECTOR =
-  "iframe,frame,object,embed,portal,fencedframe,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,LINK";
+  "iframe,frame,object,embed,portal,fencedframe,script,meta,base,audio,video,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,SCRIPT,META,BASE,AUDIO,VIDEO,LINK";
 
 export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "RTCPeerConnection",
@@ -94,6 +282,7 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "WebTransport",
   "EventSource",
   // WebCodecs & native media allocators/capture surfaces that bypass Web Audio / 2D / WebGL budgets
+  "Audio",
   "AudioData",
   "VideoFrame",
   "ImageDecoder",
@@ -111,6 +300,11 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "MediaStreamTrack",
   "MediaStreamTrackProcessor",
   "MediaStreamTrackGenerator",
+  "MediaStreamAudioDestinationNode",
+  "MediaStreamAudioSourceNode",
+  "MediaStreamTrackAudioSourceNode",
+  "MediaSession",
+  "MediaMetadata",
   // Fenced frames & Sanitizer API
   "FencedFrameConfig",
   "Fence",
@@ -134,6 +328,11 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "navigation",
   "speechSynthesis",
   "SpeechSynthesisUtterance",
+  "SpeechRecognition",
+  "webkitSpeechRecognition",
+  "CloseWatcher",
+  "EditContext",
+  "RemotePlayback",
   "EyeDropper",
   "Serial",
   "USB",
@@ -144,6 +343,62 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "CompressionStream",
   "DecompressionStream",
   "FontFace",
+  // SecureContext PiP, local font/display enumeration, and compute/FS observers
+  "documentPictureInPicture",
+  "DocumentPictureInPicture",
+  "queryLocalFonts",
+  "getScreenDetails",
+  "PressureObserver",
+  "FileSystemObserver",
+  // Deferred background fetch transport and browser-IPC / highlight / profiling surfaces unused by Strudel/Hydra/Tone
+  "fetchLater",
+  "launchQueue",
+  "LaunchQueue",
+  "crashReport",
+  "CrashReportContext",
+  "Profiler",
+  "Highlight",
+  "HighlightRegistry",
+  // Untracked cross-epoch macrotask queue (`DataTransferItem.prototype.getAsString`), irrevocable
+  // document-wide Trusted Types default policies, and Chromium native benchmarking extensions
+  "DataTransfer",
+  "DataTransferItem",
+  "DataTransferItemList",
+  "trustedTypes",
+  "TrustedTypePolicyFactory",
+  "chrome",
+  "statsCollectionController",
+  // SecureContext persistent storage, idle detection, and Generic Sensor EventTargets unused by Strudel/Hydra/Tone
+  "sharedStorage",
+  "SharedStorage",
+  "SharedStorageWorklet",
+  "IdleDetector",
+  "Sensor",
+  "Accelerometer",
+  "Gyroscope",
+  "Magnetometer",
+  "LinearAccelerationSensor",
+  "GravitySensor",
+  "AbsoluteOrientationSensor",
+  "RelativeOrientationSensor",
+  "AmbientLightSensor",
+  // Shape detection, image capture, digital goods, WebNN, and Chromium Built-in AI surfaces
+  "FaceDetector",
+  "TextDetector",
+  "ImageCapture",
+  "getDigitalGoodsService",
+  "ML",
+  "MLContext",
+  "MLGraphBuilder",
+  "MLTensor",
+  "ai",
+  "LanguageModel",
+  "Translator",
+  "Summarizer",
+  "Writer",
+  "Rewriter",
+  "LanguageDetector",
+  "Proofreader",
 ];
 
 /**
@@ -157,14 +412,23 @@ export const REUSED_FRAME_BLOCKED_OBSERVERS: readonly string[] = [
   "cancelIdleCallback",
   "ResizeObserver",
   "MutationObserver",
+  "WebKitMutationObserver",
   "IntersectionObserver",
   "PerformanceObserver",
   "ReportingObserver",
+  "customElements",
+  "CustomElementRegistry",
+  "ViewTransition",
+  "FinalizationRegistry",
   "scheduler",
   "TaskController",
   "TaskSignal",
   "Animation",
+  "CSSAnimation",
+  "CSSTransition",
   "DocumentTimeline",
+  "FileReader",
+  "FileReaderSync",
 ];
 
 export const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
@@ -176,6 +440,7 @@ export const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
   "locks",
   "clipboard",
   "mediaDevices",
+  "mediaSession",
   "getUserMedia",
   "webkitGetUserMedia",
   "bluetooth",
@@ -193,6 +458,38 @@ export const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
   "presentation",
   "managed",
   "xr",
+  "permissions",
+  "mediaCapabilities",
+  "userAgentData",
+  "requestMediaKeySystemAccess",
+  // Native Promise-returning / browser-IPC APIs unused by Strudel/Hydra/Tone
+  "getInstalledRelatedApps",
+  "setAppBadge",
+  "clearAppBadge",
+  "ink",
+  "virtualKeyboard",
+  "devicePosture",
+  // SecureContext FedCM / Protected Audience / protocol-handler browser-IPC Promise APIs
+  "login",
+  "protectedAudience",
+  "createAuctionNonce",
+  "clearOriginJoinedAdInterestGroups",
+  "joinAdInterestGroup",
+  "leaveAdInterestGroup",
+  "runAdAuction",
+  "getInterestGroupAdAuctionData",
+  "adAuctionComponents",
+  "deprecatedURNToURL",
+  "deprecatedReplaceInURN",
+  "canLoadAdAuctionFencedFrame",
+  "deprecatedRunAdAuctionEnforcesKAnonymity",
+  "updateAdInterestGroups",
+  "registerProtocolHandler",
+  "unregisterProtocolHandler",
+  // WebNN, Built-in AI, and Sub-Apps browser-IPC surfaces
+  "ml",
+  "ai",
+  "subApps",
 ];
 
 export function isBlockedSandboxTag(name: string): boolean {
@@ -207,6 +504,13 @@ export interface UntrustedFrameSandboxOptions {
   label?: string;
   /** Additional global identifiers to lock to `undefined` (e.g. `initStrudel` or Web Audio APIs in Hydra). */
   extraBlockedGlobals?: readonly string[];
+  /** Optional epoch gate plumbed into `Worklet.prototype.addModule` for reused desktop frames. */
+  asyncEpoch?: {
+    getEpoch: () => number;
+    isActive?: () => boolean;
+  };
+  /** Optional host predicate identifying trusted AudioWorklets exempt from untrusted module-count exhaustion. */
+  isTrustedWorklet?: (worklet: unknown) => boolean;
 }
 
 /**
@@ -233,14 +537,276 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     }
   };
 
-  // Capture Worklet / AudioWorklet prototypes BEFORE disabling `extraBlockedGlobals`
-  // so frames that block `Worklet` (e.g. Hydra) still lock `Worklet.prototype.addModule`
-  // instead of leaving it unwrapped via non-global entry points (e.g. `CSS.paintWorklet`).
+  // Capture Worklet / AudioWorklet, Animation, and RemotePlayback prototypes BEFORE disabling
+  // globals so reused frames and non-global entry points (e.g. `CSS.paintWorklet`,
+  // `HTMLMediaElement.prototype.remote`, `Element.prototype.animate`) remain locked even when
+  // their global constructors are deleted.
   let workletBlockedByExtra = false;
+  let animationBlockedByExtra = false;
   for (let i = 0; i < extra.length; i++) {
-    if (extra[i] === "Worklet") {
-      workletBlockedByExtra = true;
-      break;
+    if (extra[i] === "Worklet") workletBlockedByExtra = true;
+    if (extra[i] === "Animation") animationBlockedByExtra = true;
+  }
+  if (typeof (globalThis as unknown as { Animation?: { prototype?: Record<string, unknown> } }).Animation === "function") {
+    const proto = (globalThis as unknown as { Animation: { prototype?: Record<string, unknown> } }).Animation.prototype ?? null;
+    if (proto) {
+      _capturedAnimationProto = proto;
+      const cancelDesc = _ObjectGetOwnPropertyDescriptor(proto, "cancel");
+      if (cancelDesc && typeof cancelDesc.value === "function") {
+        _capturedAnimationCancel = cancelDesc.value as (this: unknown) => unknown;
+      }
+    }
+  }
+  if (typeof (globalThis as unknown as { RemotePlayback?: { prototype?: Record<string, unknown> } }).RemotePlayback === "function") {
+    const proto = (globalThis as unknown as { RemotePlayback: { prototype?: Record<string, unknown> } }).RemotePlayback.prototype ?? null;
+    if (proto) _capturedRemotePlaybackProto = proto;
+  }
+  if (typeof (globalThis as unknown as { MediaStream?: { prototype?: Record<string, unknown> } }).MediaStream === "function") {
+    const proto = (globalThis as unknown as { MediaStream: { prototype?: Record<string, unknown> } }).MediaStream.prototype ?? null;
+    if (proto) _capturedMediaStreamProto = proto;
+  }
+  if (typeof (globalThis as unknown as { MediaStreamTrack?: { prototype?: Record<string, unknown> } }).MediaStreamTrack === "function") {
+    const proto = (globalThis as unknown as { MediaStreamTrack: { prototype?: Record<string, unknown> } }).MediaStreamTrack.prototype ?? null;
+    if (proto) _capturedMediaStreamTrackProto = proto;
+  }
+  if (typeof (globalThis as unknown as { FontFace?: { prototype?: Record<string, unknown> } }).FontFace === "function") {
+    const proto = (globalThis as unknown as { FontFace: { prototype?: Record<string, unknown> } }).FontFace.prototype ?? null;
+    if (proto) _capturedFontFaceProto = proto;
+  }
+  if (typeof (globalThis as unknown as { DocumentTimeline?: { prototype?: Record<string, unknown> } }).DocumentTimeline === "function") {
+    const proto = (globalThis as unknown as { DocumentTimeline: { prototype?: Record<string, unknown> } }).DocumentTimeline.prototype ?? null;
+    if (proto) _capturedDocumentTimelineProto = proto;
+  }
+  if (typeof (globalThis as unknown as { AnimationTimeline?: { prototype?: Record<string, unknown> } }).AnimationTimeline === "function") {
+    const proto = (globalThis as unknown as { AnimationTimeline: { prototype?: Record<string, unknown> } }).AnimationTimeline.prototype ?? null;
+    if (proto) _capturedAnimationTimelineProto = proto;
+  }
+  // Fallback: if `DocumentTimeline` was already removed from globalThis, capture its prototype
+  // from `document.timeline` before sealing.
+  if (!_capturedDocumentTimelineProto && typeof document !== "undefined" && document && typeof document === "object") {
+    try {
+      const tl = (document as unknown as { timeline?: unknown }).timeline;
+      if (tl && typeof tl === "object") {
+        const tlProto = _ObjectGetPrototypeOf(tl) as Record<string, unknown> | null;
+        if (tlProto && tlProto !== _ObjectProto) {
+          _capturedDocumentTimelineProto = tlProto;
+          const parentProto = _ObjectGetPrototypeOf(tlProto) as Record<string, unknown> | null;
+          if (!_capturedAnimationTimelineProto && parentProto && parentProto !== _ObjectProto) {
+            _capturedAnimationTimelineProto = parentProto;
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  // Lock FontFace.prototype BEFORE `DEFAULT_BLOCKED_GLOBALS` deletes `globalThis.FontFace` so
+  // CSS `@font-face` rules (which still populate `document.fonts`) cannot resurrect the FontFace
+  // constructor via `[...document.fonts][0].constructor`, invoke ungated `load()`/`loaded`
+  // Promises across epochs, or smuggle cross-epoch state on an unsealed `FontFace.prototype`.
+  const sealCapturedProto = (proto: Record<string, unknown> | null, scrubConstructor: boolean): void => {
+    if (!proto) return;
+    if (scrubConstructor) {
+      const ctorDesc = _ObjectGetOwnPropertyDescriptor(proto, "constructor");
+      if (!ctorDesc || ctorDesc.configurable !== false) {
+        try {
+          _ObjectDefineProperty(proto, "constructor", {
+            value: undefined,
+            writable: false,
+            configurable: false,
+            enumerable: false,
+          });
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    const keys = _ReflectOwnKeys(proto);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const d = _ObjectGetOwnPropertyDescriptor(proto, k);
+      if (!d || d.configurable === false) continue;
+      try {
+        if ("get" in d || "set" in d) {
+          _ObjectDefineProperty(proto, k, {
+            configurable: false,
+            enumerable: d.enumerable ?? false,
+            get: d.get,
+            set: d.set,
+          });
+        } else {
+          _ObjectDefineProperty(proto, k, {
+            configurable: false,
+            writable: false,
+            enumerable: d.enumerable ?? false,
+            value: d.value,
+          });
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      if (_ObjectIsExtensible(proto)) _ObjectPreventExtensions(proto);
+    } catch {
+      /* ignore */
+    }
+  };
+  if (_capturedFontFaceProto) {
+    const loadDesc = _ObjectGetOwnPropertyDescriptor(_capturedFontFaceProto, "load");
+    if (loadDesc && loadDesc.configurable !== false) {
+      try {
+        _ObjectDefineProperty(_capturedFontFaceProto, "load", {
+          configurable: false,
+          writable: false,
+          enumerable: loadDesc.enumerable ?? true,
+          value() {
+            throw new _Error(`FontFace.load is disabled in ${label}.`);
+          },
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    const loadedDesc = _ObjectGetOwnPropertyDescriptor(_capturedFontFaceProto, "loaded");
+    if (loadedDesc && loadedDesc.configurable !== false) {
+      try {
+        _ObjectDefineProperty(_capturedFontFaceProto, "loaded", {
+          configurable: false,
+          enumerable: loadedDesc.enumerable ?? true,
+          get() {
+            throw new _Error(`FontFace.loaded is disabled in ${label}.`);
+          },
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    sealCapturedProto(_capturedFontFaceProto, true);
+  }
+  sealCapturedProto(_capturedDocumentTimelineProto, true);
+  sealCapturedProto(_capturedAnimationTimelineProto, false);
+  // Lock & seal SharedStorage / IdleDetector / Generic Sensor prototypes before deleting their
+  // globals so instances or cached references cannot invoke browser-IPC Promises or hold expandos.
+  for (const blockedCtorName of [
+    "SharedStorage",
+    "SharedStorageWorklet",
+    "IdleDetector",
+    "Sensor",
+  ] as const) {
+    const blockedCtor = (globalThis as Record<string, unknown>)[blockedCtorName];
+    const blockedProto =
+      typeof blockedCtor === "function"
+        ? ((blockedCtor as { prototype?: Record<string, unknown> }).prototype ?? null)
+        : null;
+    if (blockedProto && typeof blockedProto === "object") {
+      const pKeys = _ReflectOwnKeys(blockedProto);
+      for (let pi = 0; pi < pKeys.length; pi++) {
+        const pk = pKeys[pi];
+        if (typeof pk !== "string" || pk === "constructor") continue;
+        const pd = _ObjectGetOwnPropertyDescriptor(blockedProto, pk);
+        if (!pd || pd.configurable === false || typeof pd.value !== "function") continue;
+        try {
+          _ObjectDefineProperty(blockedProto, pk, {
+            configurable: false,
+            writable: false,
+            enumerable: pd.enumerable ?? true,
+            value() {
+              throw new _Error(`${blockedCtorName}.${pk} is disabled in ${label}.`);
+            },
+          });
+        } catch {
+          /* ignore */
+        }
+      }
+      sealCapturedProto(blockedProto, true);
+    }
+  }
+  // Lock DataTransferItem.prototype.getAsString() (which queues an untracked browser macrotask
+  // bypassing epoch-scoped timers) and TrustedTypePolicyFactory.prototype.createPolicy() (which
+  // can install an irrevocable document-wide `"default"` policy) BEFORE deleting their globals.
+  const dtItemProto =
+    _capturedDataTransferItemProto ??
+    (typeof (globalThis as unknown as { DataTransferItem?: { prototype?: Record<string, unknown> } }).DataTransferItem === "function"
+      ? ((globalThis as unknown as { DataTransferItem: { prototype?: Record<string, unknown> } }).DataTransferItem.prototype ?? null)
+      : null);
+  if (dtItemProto) {
+    const gasDesc = _ObjectGetOwnPropertyDescriptor(dtItemProto, "getAsString");
+    if (gasDesc && gasDesc.configurable !== false) {
+      try {
+        _ObjectDefineProperty(dtItemProto, "getAsString", {
+          configurable: false,
+          writable: false,
+          enumerable: gasDesc.enumerable ?? true,
+          value() {
+            throw new _Error(`DataTransferItem.getAsString is disabled in ${label}.`);
+          },
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    sealCapturedProto(dtItemProto, true);
+  }
+  const ttFactoryProto =
+    _capturedTrustedTypePolicyFactoryProto ??
+    (typeof (globalThis as unknown as { TrustedTypePolicyFactory?: { prototype?: Record<string, unknown> } }).TrustedTypePolicyFactory === "function"
+      ? ((globalThis as unknown as { TrustedTypePolicyFactory: { prototype?: Record<string, unknown> } }).TrustedTypePolicyFactory.prototype ?? null)
+      : null);
+  if (ttFactoryProto) {
+    const cpDesc = _ObjectGetOwnPropertyDescriptor(ttFactoryProto, "createPolicy");
+    if (cpDesc && cpDesc.configurable !== false) {
+      try {
+        _ObjectDefineProperty(ttFactoryProto, "createPolicy", {
+          configurable: false,
+          writable: false,
+          enumerable: cpDesc.enumerable ?? true,
+          value() {
+            throw new _Error(`TrustedTypePolicyFactory.createPolicy is disabled in ${label}.`);
+          },
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    sealCapturedProto(ttFactoryProto, true);
+  }
+  if (_capturedRemotePlaybackProto) {
+    for (const rpMethod of ["watchAvailability", "cancelWatchAvailability", "prompt"] as const) {
+      const rpDesc = _ObjectGetOwnPropertyDescriptor(_capturedRemotePlaybackProto, rpMethod);
+      if (rpDesc && typeof rpDesc.value === "function" && rpDesc.configurable !== false) {
+        try {
+          _ObjectDefineProperty(_capturedRemotePlaybackProto, rpMethod, {
+            configurable: false,
+            writable: false,
+            enumerable: rpDesc.enumerable ?? true,
+            value() {
+              throw new _Error(`RemotePlayback.${rpMethod} is disabled in ${label}.`);
+            },
+          });
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+  if (animationBlockedByExtra && typeof Element !== "undefined") {
+    // Disable Element.prototype.animate BEFORE installGraphicsAllocationGuards() runs so the
+    // graphics wrapper cannot claim the property non-configurably ahead of reused-frame teardown.
+    const animDesc = _ObjectGetOwnPropertyDescriptor(Element.prototype, "animate");
+    if (animDesc && animDesc.configurable !== false) {
+      try {
+        _ObjectDefineProperty(Element.prototype, "animate", {
+          configurable: false,
+          writable: false,
+          enumerable: animDesc.enumerable ?? true,
+          value() {
+            throw new _Error(`Element.prototype.animate() is disabled in ${label}.`);
+          },
+        });
+      } catch {
+        /* ignore */
+      }
     }
   }
   const workletProtoBeforeDisable =
@@ -272,6 +838,8 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     installWorkletAddModuleGuard(createWorkletModuleAnalyzer, {
       label,
       prelude: WORKLET_LOCKDOWN_PRELUDE,
+      asyncEpoch: opts.asyncEpoch,
+      isTrustedWorklet: opts.isTrustedWorklet,
     });
   }
 
@@ -416,6 +984,19 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
       });
     }
   }
+  if (typeof Performance !== "undefined") {
+    const memDesc = _ObjectGetOwnPropertyDescriptor(Performance.prototype, "measureUserAgentSpecificMemory");
+    if (memDesc && memDesc.configurable !== false) {
+      _ObjectDefineProperty(Performance.prototype, "measureUserAgentSpecificMemory", {
+        configurable: false,
+        writable: false,
+        enumerable: memDesc.enumerable ?? true,
+        value() {
+          throw new _Error(`Performance.measureUserAgentSpecificMemory is disabled in ${label}.`);
+        },
+      });
+    }
+  }
 
   // Disable synchronous popups (`window.open`) and blocking OS modal/print dialogs (`alert`/`confirm`/`prompt`/`print`).
   const lockWindowFn = (target: object | undefined, prop: string, returnValue: unknown) => {
@@ -441,7 +1022,9 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     lockWindowFn(t, "print", undefined);
   }
 
-  // Disable Document.prototype.cookie so untrusted scripts cannot persist cookies on loopback origins.
+  // Disable Document.prototype.cookie so untrusted scripts cannot persist cookies on loopback origins,
+  // and disable Promise-returning storage-access, fullscreen, pointer-lock, and screen-orientation
+  // lock APIs that settle asynchronously on browser IPC macrotask queues across reused-frame epochs.
   if (typeof Document !== "undefined") {
     const cookieDesc = _ObjectGetOwnPropertyDescriptor(Document.prototype, "cookie");
     if (cookieDesc && cookieDesc.configurable !== false) {
@@ -456,13 +1039,66 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         },
       });
     }
+    for (const docMethod of [
+      "hasStorageAccess",
+      "hasUnpartitionedCookieAccess",
+      "requestStorageAccess",
+      "requestStorageAccessFor",
+      "exitFullscreen",
+      "webkitExitFullscreen",
+      "exitPointerLock",
+      "exitPictureInPicture",
+      "browsingTopics",
+      "hasPrivateToken",
+      "hasRedemptionRecord",
+    ] as const) {
+      const mDesc = _ObjectGetOwnPropertyDescriptor(Document.prototype, docMethod);
+      if (mDesc && mDesc.configurable !== false) {
+        _ObjectDefineProperty(Document.prototype, docMethod, {
+          configurable: false,
+          writable: false,
+          enumerable: mDesc.enumerable ?? true,
+          value() {
+            throw new _Error(`Document.prototype.${docMethod} is disabled in ${label}.`);
+          },
+        });
+      }
+    }
+  }
+  if (typeof Element !== "undefined") {
+    for (const elMethod of ["requestFullscreen", "webkitRequestFullscreen", "requestPointerLock"] as const) {
+      const mDesc = _ObjectGetOwnPropertyDescriptor(Element.prototype, elMethod);
+      if (mDesc && mDesc.configurable !== false) {
+        _ObjectDefineProperty(Element.prototype, elMethod, {
+          configurable: false,
+          writable: false,
+          enumerable: mDesc.enumerable ?? true,
+          value() {
+            throw new _Error(`Element.prototype.${elMethod} is disabled in ${label}.`);
+          },
+        });
+      }
+    }
+  }
+  if (typeof ScreenOrientation !== "undefined") {
+    const lockDesc = _ObjectGetOwnPropertyDescriptor(ScreenOrientation.prototype, "lock");
+    if (lockDesc && lockDesc.configurable !== false) {
+      _ObjectDefineProperty(ScreenOrientation.prototype, "lock", {
+        configurable: false,
+        writable: false,
+        enumerable: lockDesc.enumerable ?? true,
+        value() {
+          throw new _Error(`ScreenOrientation.prototype.lock is disabled in ${label}.`);
+        },
+      });
+    }
   }
 
   // Worklet.prototype.addModule was already hardened/disabled above before `extraBlockedGlobals` ran.
   // Also disable CSS Worklets (`CSS.paintWorklet`, `CSS.layoutWorklet`, `CSS.animationWorklet`) so
   // frames that keep `AudioWorklet` cannot spawn unguarded `PaintWorkletGlobalScope` contexts.
   if (typeof CSS !== "undefined" && CSS && (typeof CSS === "object" || typeof CSS === "function")) {
-    for (const key of ["paintWorklet", "layoutWorklet", "animationWorklet"] as const) {
+    for (const key of ["paintWorklet", "layoutWorklet", "animationWorklet", "highlights"] as const) {
       const desc = _ObjectGetOwnPropertyDescriptor(CSS, key);
       if (desc && desc.configurable === false) continue;
       try {
@@ -737,7 +1373,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         value(this: Document, ns: string | null, qualifiedName: string, options?: ElementCreationOptions) {
           const nsStr = ns == null ? null : _String(ns);
           const nameStr = _String(qualifiedName);
-          if (isBlockedSandboxTag(nameStr)) {
+          if (isBlockedSandboxTag(nameStr) || isBlockedSandboxSvgTag(nsStr, nameStr)) {
             throw new _Error(`Creating <${nameStr}> elements is disabled in ${label}.`);
           }
           return options === undefined
@@ -765,7 +1401,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         value(this: DOMImplementation, ns: string | null, qualifiedName: string | null, doctype?: DocumentType | null) {
           const nsStr = ns == null ? null : _String(ns);
           const nameStr = qualifiedName == null ? null : _String(qualifiedName);
-          if (nameStr && isBlockedSandboxTag(nameStr)) {
+          if (nameStr && (isBlockedSandboxTag(nameStr) || isBlockedSandboxSvgTag(nsStr, nameStr))) {
             throw new _Error(`Creating <${nameStr}> elements is disabled in ${label}.`);
           }
           return arguments.length >= 3
@@ -787,14 +1423,69 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   if (FencedFrameCtor?.prototype) {
     disableHtmlSetter(FencedFrameCtor.prototype, "config");
   }
+  const MetaCtor = (globalThis as { HTMLMetaElement?: { prototype?: object } }).HTMLMetaElement;
+  if (MetaCtor?.prototype) {
+    disableHtmlSetter(MetaCtor.prototype, "httpEquiv");
+    disableHtmlSetter(MetaCtor.prototype, "content");
+    disableHtmlSetter(MetaCtor.prototype, "name");
+    disableHtmlSetter(MetaCtor.prototype, "scheme");
+    disableHtmlSetter(MetaCtor.prototype, "media");
+  }
+  const BaseCtor = (globalThis as { HTMLBaseElement?: { prototype?: object } }).HTMLBaseElement;
+  if (BaseCtor?.prototype) {
+    disableHtmlSetter(BaseCtor.prototype, "href");
+    disableHtmlSetter(BaseCtor.prototype, "target");
+  }
+  // Remove static `<meta>` / `<base>` tags already parsed from the frame HTML (e.g. `<meta charset="utf-8">`,
+  // whose character encoding is already applied at parse time) so untrusted code cannot mutate a connected
+  // `<meta>` element into a permanent CSP brick or delayed `<meta http-equiv="refresh">` navigation bomb.
+  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+    try {
+      const existingMetaOrBase = document.querySelectorAll("meta,base,META,BASE");
+      for (let mi = existingMetaOrBase.length - 1; mi >= 0; mi--) {
+        const el = existingMetaOrBase[mi];
+        if (el && el.parentNode) {
+          el.parentNode.removeChild(el);
+        }
+      }
+    } catch {
+      /* ignore non-DOM test mocks */
+    }
+  }
   if (typeof HTMLCanvasElement !== "undefined") {
     disableMethod(HTMLCanvasElement.prototype, "captureStream", "HTMLCanvasElement.captureStream");
   }
   if (typeof HTMLMediaElement !== "undefined") {
     disableMethod(HTMLMediaElement.prototype, "captureStream", "HTMLMediaElement.captureStream");
+    disableMethod(HTMLMediaElement.prototype, "setSinkId", "HTMLMediaElement.setSinkId");
+    disableMethod(HTMLMediaElement.prototype, "play", "HTMLMediaElement.play");
+    disableMethod(HTMLMediaElement.prototype, "load", "HTMLMediaElement.load");
+    disableHtmlSetter(HTMLMediaElement.prototype, "src");
+    disableHtmlSetter(HTMLMediaElement.prototype, "srcObject");
+    const remoteDesc = _ObjectGetOwnPropertyDescriptor(HTMLMediaElement.prototype, "remote");
+    if (remoteDesc && remoteDesc.configurable !== false) {
+      _ObjectDefineProperty(HTMLMediaElement.prototype, "remote", {
+        configurable: false,
+        enumerable: remoteDesc.enumerable ?? true,
+        get() {
+          return undefined;
+        },
+      });
+    }
+  }
+  if (typeof AudioContext !== "undefined" && AudioContext.prototype) {
+    disableMethod(AudioContext.prototype, "createMediaStreamDestination", "AudioContext.createMediaStreamDestination");
+    disableMethod(AudioContext.prototype, "createMediaStreamSource", "AudioContext.createMediaStreamSource");
+    disableMethod(AudioContext.prototype, "createMediaStreamTrackSource", "AudioContext.createMediaStreamTrackSource");
+    disableMethod(AudioContext.prototype, "setSinkId", "AudioContext.setSinkId");
   }
   if (typeof FontFaceSet !== "undefined") {
     disableMethod(FontFaceSet.prototype, "add", "FontFaceSet.add");
+    disableMethod(FontFaceSet.prototype, "load", "FontFaceSet.load");
+  }
+  if (typeof HTMLScriptElement !== "undefined") {
+    disableHtmlSetter(HTMLScriptElement.prototype, "src");
+    disableHtmlSetter(HTMLScriptElement.prototype, "text");
   }
   // Disable History API URL mutations & session navigation (`history.replaceState`, `pushState`,
   // `go`, `back`, `forward`) so untrusted frames cannot rewrite their committed frame URL.
@@ -844,6 +1535,9 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     lockNullGetter(proto, "contentWindow");
     lockNullGetter(proto, "contentDocument");
     lockNullMethod(proto, "getSVGDocument");
+  }
+  if (typeof SVGScriptElement !== "undefined") {
+    lockNullGetter(SVGScriptElement.prototype, "href");
   }
 
   // Defense in depth: block inserting any blocked element (or fragment/subtree containing one) into the DOM
@@ -1652,6 +2346,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   };
 
   if (typeof Node !== "undefined") {
+    captureRawNodeDomOps(Node.prototype);
     guardInsertion(Node.prototype, "appendChild", false);
     guardInsertion(Node.prototype, "insertBefore", false);
     guardInsertion(Node.prototype, "replaceChild", false);
@@ -1924,7 +2619,7 @@ export function installScopedTimers(opts: InstallScopedTimersOptions): ScopedTim
   }
 
   if (rawRaf && rawCancelRaf) {
-    defineTimer("requestAnimationFrame", function requestAnimationFrame(cb: unknown) {
+    const scopedRaf = function requestAnimationFrame(cb: unknown) {
       if (typeof cb !== "function") throw new _Error(`${label} requestAnimationFrame() requires a function callback.`);
       if (setSize(rafs as Set<unknown>) + pendingRafs >= maxTimers) {
         throw new _Error(`${label} requestAnimationFrame() active callback limit exceeded.`);
@@ -1945,14 +2640,19 @@ export function installScopedTimers(opts: InstallScopedTimersOptions): ScopedTim
       }
       _ReflectApply(_SetAdd, rafs, [handle]);
       return handle;
-    });
-    defineTimer("cancelAnimationFrame", function cancelAnimationFrame(id?: unknown) {
+    };
+    const scopedCancelRaf = function cancelAnimationFrame(id?: unknown) {
       const n = _Number(id);
       if (_ReflectApply(_SetHas, rafs, [n]) as boolean) {
         _ReflectApply(_SetDelete, rafs, [n]);
         _ReflectApply(rawCancelRaf, target, [n]);
       }
-    });
+    };
+    defineTimer("requestAnimationFrame", scopedRaf);
+    defineTimer("cancelAnimationFrame", scopedCancelRaf);
+    // Also lock Chromium/WebKit legacy rAF aliases so untrusted code cannot bypass epoch revocation or timer caps.
+    if ("webkitRequestAnimationFrame" in target) defineTimer("webkitRequestAnimationFrame", scopedRaf);
+    if ("webkitCancelAnimationFrame" in target) defineTimer("webkitCancelAnimationFrame", scopedCancelRaf);
   }
 
   return {
@@ -2046,6 +2746,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const allowUntrustedRegistration = opts.allowUntrustedRegistration;
   let active = !opts.initialBypass;
   let epoch = 0;
+  let inEpochReset = false;
 
   interface ListenerEntry {
     receiver: object;
@@ -2062,51 +2763,610 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const pruneAddedDomNodes = Boolean(opts.pruneAddedDomNodes);
   const initialDomNodes = new _WeakSet<object>();
   const capturedDomContainers = new _WeakSet<object>();
+  const capturedDomRoots: object[] = [];
+  const capturedDomChildren: Array<{ parent: object; children: object[] }> = [];
+  const capturedDomParentSet = new _WeakSet<object>();
+  const capturedStyleSnapshots: Array<{ node: object; text: string; disabled?: boolean; media?: string; typeAttr?: string | null }> = [];
+  const capturedStyleNodes = new _WeakSet<object>();
+  const capturedCharDataSnapshots: Array<{ node: object; data: string }> = [];
+  const capturedCharDataNodes = new _WeakSet<object>();
   const nodeProto =
     typeof target.Node === "function"
       ? ((target.Node as { prototype?: Record<string, unknown> }).prototype ?? null)
       : null;
   const nodeFirstChildGet = nodeProto ? _ObjectGetOwnPropertyDescriptor(nodeProto, "firstChild")?.get : undefined;
   const nodeNextSiblingGet = nodeProto ? _ObjectGetOwnPropertyDescriptor(nodeProto, "nextSibling")?.get : undefined;
-  const nodeRemoveChild =
-    nodeProto && typeof _ObjectGetOwnPropertyDescriptor(nodeProto, "removeChild")?.value === "function"
-      ? (_ObjectGetOwnPropertyDescriptor(nodeProto, "removeChild")!.value as (this: unknown, child: unknown) => unknown)
+  const nodeNameGet = nodeProto ? _ObjectGetOwnPropertyDescriptor(nodeProto, "nodeName")?.get : undefined;
+  const nodeTypeGet = nodeProto ? _ObjectGetOwnPropertyDescriptor(nodeProto, "nodeType")?.get : undefined;
+  const nodeTextContentDesc = nodeProto ? _ObjectGetOwnPropertyDescriptor(nodeProto, "textContent") : undefined;
+  const nodeTextContentGet = nodeTextContentDesc?.get;
+  const nodeTextContentSet = nodeTextContentDesc?.set;
+  const charDataProto =
+    typeof target.CharacterData === "function"
+      ? ((target.CharacterData as { prototype?: Record<string, unknown> }).prototype ?? null)
       : null;
+  const charDataDesc = charDataProto ? _ObjectGetOwnPropertyDescriptor(charDataProto, "data") : undefined;
+  const origCharDataGet = charDataDesc?.get;
+  const origCharDataSet = charDataDesc?.set;
+  const rawOps = nodeProto ? (_ReflectApply(_WeakMapGet, _rawNodeDomOps, [nodeProto]) as RawNodeDomOps | undefined) : undefined;
+  const nodeAppendChild =
+    rawOps?.appendChild ??
+    (nodeProto && typeof _ObjectGetOwnPropertyDescriptor(nodeProto, "appendChild")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(nodeProto, "appendChild")!.value as (this: unknown, child: unknown) => unknown)
+      : null);
+  const nodeInsertBefore =
+    rawOps?.insertBefore ??
+    (nodeProto && typeof _ObjectGetOwnPropertyDescriptor(nodeProto, "insertBefore")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(nodeProto, "insertBefore")!.value as (
+          this: unknown,
+          child: unknown,
+          ref: unknown,
+        ) => unknown)
+      : null);
+  const nodeRemoveChild =
+    rawOps?.removeChild ??
+    (nodeProto && typeof _ObjectGetOwnPropertyDescriptor(nodeProto, "removeChild")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(nodeProto, "removeChild")!.value as (this: unknown, child: unknown) => unknown)
+      : null);
   const docProtoForAnim =
     typeof target.Document === "function"
       ? ((target.Document as { prototype?: Record<string, unknown> }).prototype ?? null)
       : null;
+  const docElementGet = docProtoForAnim ? _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "documentElement")?.get : undefined;
+  const docHeadGet = docProtoForAnim ? _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "head")?.get : undefined;
+  const docBodyGet = docProtoForAnim ? _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "body")?.get : undefined;
+  const docAdoptedSheetsDesc = docProtoForAnim
+    ? _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "adoptedStyleSheets")
+    : undefined;
+  const docAdoptedSheetsGet = docAdoptedSheetsDesc?.get;
+  const docAdoptedSheetsSet = docAdoptedSheetsDesc?.set;
+  const styleDisabledDesc =
+    typeof target.HTMLStyleElement === "function" &&
+    (target.HTMLStyleElement as { prototype?: Record<string, unknown> }).prototype
+      ? _ObjectGetOwnPropertyDescriptor(
+          (target.HTMLStyleElement as { prototype: Record<string, unknown> }).prototype,
+          "disabled",
+        )
+      : undefined;
+  const styleDisabledGet = styleDisabledDesc?.get;
+  const styleDisabledSet = styleDisabledDesc?.set;
+  const styleMediaDesc =
+    typeof target.HTMLStyleElement === "function" &&
+    (target.HTMLStyleElement as { prototype?: Record<string, unknown> }).prototype
+      ? _ObjectGetOwnPropertyDescriptor(
+          (target.HTMLStyleElement as { prototype: Record<string, unknown> }).prototype,
+          "media",
+        )
+      : undefined;
+  const styleMediaGet = styleMediaDesc?.get;
+  const styleMediaSet = styleMediaDesc?.set;
+  const elemProtoForStyle =
+    typeof target.Element === "function"
+      ? ((target.Element as { prototype?: Record<string, unknown> }).prototype ?? null)
+      : null;
+  const elemGetAttr =
+    elemProtoForStyle && typeof _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "getAttribute")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "getAttribute")!.value as (this: unknown, name: string) => string | null)
+      : undefined;
+  const elemSetAttr =
+    elemProtoForStyle && typeof _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "setAttribute")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "setAttribute")!.value as (this: unknown, name: string, value: string) => void)
+      : undefined;
+  const elemRemoveAttr =
+    elemProtoForStyle && typeof _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "removeAttribute")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "removeAttribute")!.value as (this: unknown, name: string) => void)
+      : undefined;
+  const elemSetAttrNS =
+    elemProtoForStyle && typeof _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "setAttributeNS")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "setAttributeNS")!.value as (
+          this: unknown,
+          ns: string | null,
+          name: string,
+          value: string,
+        ) => void)
+      : undefined;
+  const elemRemoveAttrNS =
+    elemProtoForStyle && typeof _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "removeAttributeNS")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "removeAttributeNS")!.value as (
+          this: unknown,
+          ns: string | null,
+          localName: string,
+        ) => void)
+      : undefined;
+  const elemAttributesGet = elemProtoForStyle
+    ? _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "attributes")?.get
+    : undefined;
+  const namedNodeMapProto =
+    typeof target.NamedNodeMap === "function"
+      ? ((target.NamedNodeMap as { prototype?: Record<string, unknown> }).prototype ?? null)
+      : null;
+  const namedNodeMapLenGet = namedNodeMapProto
+    ? _ObjectGetOwnPropertyDescriptor(namedNodeMapProto, "length")?.get
+    : undefined;
+  const namedNodeMapItem =
+    namedNodeMapProto && typeof _ObjectGetOwnPropertyDescriptor(namedNodeMapProto, "item")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(namedNodeMapProto, "item")!.value as (this: unknown, idx: number) => unknown)
+      : undefined;
+  const attrProtoForReset =
+    typeof target.Attr === "function"
+      ? ((target.Attr as { prototype?: Record<string, unknown> }).prototype ?? null)
+      : null;
+  const attrNsGet = attrProtoForReset ? _ObjectGetOwnPropertyDescriptor(attrProtoForReset, "namespaceURI")?.get : undefined;
+  const attrNameGet = attrProtoForReset ? _ObjectGetOwnPropertyDescriptor(attrProtoForReset, "name")?.get : undefined;
+  const attrLocalNameGet = attrProtoForReset ? _ObjectGetOwnPropertyDescriptor(attrProtoForReset, "localName")?.get : undefined;
+  const attrValueGet = attrProtoForReset ? _ObjectGetOwnPropertyDescriptor(attrProtoForReset, "value")?.get : undefined;
+  const docTitleDesc = docProtoForAnim ? _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "title") : undefined;
+  const origDocTitleGet = docTitleDesc?.get;
+  const origDocTitleSet = docTitleDesc?.set;
+  let baselineDocTitle: string | undefined;
+  let hasBaselineDocTitle = false;
+  let capturedScreenOrientation: Record<string, unknown> | null = null;
+  let capturedNavConnection: Record<string, unknown> | null = null;
+  try {
+    const scr = target.screen as Record<string, unknown> | undefined;
+    if (scr && typeof scr === "object" && scr.orientation && typeof scr.orientation === "object") {
+      capturedScreenOrientation = scr.orientation as Record<string, unknown>;
+    }
+  } catch { /* ignore */ }
+  try {
+    const nav = target.navigator as Record<string, unknown> | undefined;
+    if (nav && typeof nav === "object" && nav.connection && typeof nav.connection === "object") {
+      capturedNavConnection = nav.connection as Record<string, unknown>;
+    }
+  } catch { /* ignore */ }
+  const capturedPerformance =
+    target.performance && typeof target.performance === "object" ? (target.performance as Record<string, unknown>) : null;
+  let capturedVisualViewport: Record<string, unknown> | null = null;
+  let capturedDocumentFonts: Record<string, unknown> | null = null;
+  let capturedWindowControlsOverlay: Record<string, unknown> | null = null;
+  try {
+    if (target.visualViewport && typeof target.visualViewport === "object") {
+      capturedVisualViewport = target.visualViewport as Record<string, unknown>;
+    }
+  } catch { /* ignore */ }
+  try {
+    const docRef = target.document as Record<string, unknown> | undefined;
+    if (docRef && typeof docRef === "object" && docRef.fonts && typeof docRef.fonts === "object") {
+      capturedDocumentFonts = docRef.fonts as Record<string, unknown>;
+    }
+  } catch { /* ignore */ }
+  try {
+    const nav = target.navigator as Record<string, unknown> | undefined;
+    if (nav && typeof nav === "object" && nav.windowControlsOverlay && typeof nav.windowControlsOverlay === "object") {
+      capturedWindowControlsOverlay = nav.windowControlsOverlay as Record<string, unknown>;
+    }
+  } catch { /* ignore */ }
+  const perfProto =
+    typeof target.Performance === "function"
+      ? ((target.Performance as { prototype?: Record<string, unknown> }).prototype ?? null)
+      : capturedPerformance
+        ? (_ObjectGetPrototypeOf(capturedPerformance) as Record<string, unknown> | null)
+        : null;
+  const origPerfClearMarks =
+    (perfProto && typeof _ObjectGetOwnPropertyDescriptor(perfProto, "clearMarks")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(perfProto, "clearMarks")!.value as (this: unknown) => void)
+      : capturedPerformance && typeof _ObjectGetOwnPropertyDescriptor(capturedPerformance, "clearMarks")?.value === "function"
+        ? (_ObjectGetOwnPropertyDescriptor(capturedPerformance, "clearMarks")!.value as (this: unknown) => void)
+        : undefined);
+  const origPerfClearMeasures =
+    (perfProto && typeof _ObjectGetOwnPropertyDescriptor(perfProto, "clearMeasures")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(perfProto, "clearMeasures")!.value as (this: unknown) => void)
+      : capturedPerformance && typeof _ObjectGetOwnPropertyDescriptor(capturedPerformance, "clearMeasures")?.value === "function"
+        ? (_ObjectGetOwnPropertyDescriptor(capturedPerformance, "clearMeasures")!.value as (this: unknown) => void)
+        : undefined);
+  const origPerfClearResourceTimings =
+    (perfProto && typeof _ObjectGetOwnPropertyDescriptor(perfProto, "clearResourceTimings")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(perfProto, "clearResourceTimings")!.value as (this: unknown) => void)
+      : capturedPerformance &&
+          typeof _ObjectGetOwnPropertyDescriptor(capturedPerformance, "clearResourceTimings")?.value === "function"
+        ? (_ObjectGetOwnPropertyDescriptor(capturedPerformance, "clearResourceTimings")!.value as (this: unknown) => void)
+        : undefined);
+  const origPerfSetResourceTimingBufferSize =
+    (perfProto && typeof _ObjectGetOwnPropertyDescriptor(perfProto, "setResourceTimingBufferSize")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(perfProto, "setResourceTimingBufferSize")!.value as (this: unknown, maxSize: number) => void)
+      : capturedPerformance &&
+          typeof _ObjectGetOwnPropertyDescriptor(capturedPerformance, "setResourceTimingBufferSize")?.value === "function"
+        ? (_ObjectGetOwnPropertyDescriptor(capturedPerformance, "setResourceTimingBufferSize")!.value as (this: unknown, maxSize: number) => void)
+        : undefined);
+  const winProtoForName =
+    typeof target.Window === "function"
+      ? ((target.Window as { prototype?: Record<string, unknown> }).prototype ?? null)
+      : null;
+  const origWindowNameDesc =
+    _ObjectGetOwnPropertyDescriptor(target, "name") ??
+    (winProtoForName ? _ObjectGetOwnPropertyDescriptor(winProtoForName, "name") : undefined);
+  const origWindowNameGet = origWindowNameDesc?.get;
+  const origWindowNameSet = origWindowNameDesc?.set;
+  const origWindowNameIsOwn = _ObjectGetOwnPropertyDescriptor(target, "name") !== undefined;
+  const origWindowStatusDesc =
+    _ObjectGetOwnPropertyDescriptor(target, "status") ??
+    (winProtoForName ? _ObjectGetOwnPropertyDescriptor(winProtoForName, "status") : undefined);
+  const origWindowStatusSet = origWindowStatusDesc?.set;
+  const origDocGetSelection =
+    docProtoForAnim && typeof _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getSelection")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getSelection")!.value as (this: unknown) => unknown)
+      : null;
+  const selProtoForReset =
+    typeof target.Selection === "function"
+      ? ((target.Selection as { prototype?: Record<string, unknown> }).prototype ?? null)
+      : null;
+  const origSelRemoveAllRanges =
+    selProtoForReset && typeof _ObjectGetOwnPropertyDescriptor(selProtoForReset, "removeAllRanges")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(selProtoForReset, "removeAllRanges")!.value as (this: unknown) => void)
+      : null;
+  const origDocDesignModeSet =
+    docProtoForAnim ? _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "designMode")?.set : undefined;
+  const origDocDirSet =
+    docProtoForAnim ? _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "dir")?.set : undefined;
+  const capturedHistory =
+    target.history && typeof target.history === "object" ? (target.history as Record<string, unknown>) : null;
+  const historyProtoForReset =
+    typeof target.History === "function"
+      ? ((target.History as { prototype?: Record<string, unknown> }).prototype ?? null)
+      : capturedHistory
+        ? (_ObjectGetPrototypeOf(capturedHistory) as Record<string, unknown> | null)
+        : null;
+  const origHistoryScrollRestorationSet =
+    historyProtoForReset ? _ObjectGetOwnPropertyDescriptor(historyProtoForReset, "scrollRestoration")?.set : undefined;
+  const capturedLocation =
+    target.location && typeof target.location === "object" ? (target.location as Record<string, unknown>) : null;
+  const locationHashDesc =
+    (capturedLocation ? _ObjectGetOwnPropertyDescriptor(capturedLocation, "hash") : undefined) ??
+    (typeof target.Location === "function"
+      ? _ObjectGetOwnPropertyDescriptor(
+          ((target.Location as { prototype?: Record<string, unknown> }).prototype ?? {}),
+          "hash",
+        )
+      : undefined);
+  const origLocationHashGet = locationHashDesc?.get;
+  const origLocationHashSet = locationHashDesc?.set;
+  let capturedCssHighlights: object | null = null;
+  let origCssHighlightsClear: ((this: unknown) => void) | undefined;
+  try {
+    const cssObj = target.CSS as Record<string, unknown> | undefined;
+    if (cssObj && (typeof cssObj === "object" || typeof cssObj === "function")) {
+      const hl = cssObj.highlights;
+      if (hl && typeof hl === "object") {
+        capturedCssHighlights = hl;
+        const hlProto = _ObjectGetPrototypeOf(hl) as Record<string, unknown> | null;
+        const clearDesc =
+          (hlProto ? _ObjectGetOwnPropertyDescriptor(hlProto, "clear") : undefined) ??
+          _ObjectGetOwnPropertyDescriptor(hl, "clear");
+        if (clearDesc && typeof clearDesc.value === "function") {
+          origCssHighlightsClear = clearDesc.value as (this: unknown) => void;
+        }
+      }
+    }
+  } catch { /* ignore */ }
   const origDocGetAnimations =
     docProtoForAnim && typeof _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getAnimations")?.value === "function"
       ? (_ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getAnimations")!.value as (this: unknown) => unknown[])
       : null;
-  const captureDomBaseline = (): void => {
-    if (!pruneAddedDomNodes || !nodeFirstChildGet || !nodeNextSiblingGet) return;
-    const doc = target.document && typeof target.document === "object" ? (target.document as Record<string, unknown>) : null;
-    if (!doc) return;
-    for (const container of [doc.head, doc.body]) {
-      if (!container || typeof container !== "object") continue;
-      if (_ReflectApply(_WeakSetHas, capturedDomContainers, [container]) as boolean) continue;
-      let child: unknown;
+  const animProto =
+    typeof target.Animation === "function"
+      ? ((target.Animation as { prototype?: Record<string, unknown> }).prototype ?? null)
+      : target === globalThis
+        ? _capturedAnimationProto
+        : null;
+  const origAnimCancel =
+    animProto && typeof _ObjectGetOwnPropertyDescriptor(animProto, "cancel")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(animProto, "cancel")!.value as (this: unknown) => unknown)
+      : target === globalThis
+        ? _capturedAnimationCancel
+        : null;
+  const capturedDoc =
+    target.document && typeof target.document === "object" ? (target.document as Record<string, unknown>) : null;
+  const readDocProp = (
+    doc: Record<string, unknown> | null,
+    getter: ((this: unknown) => unknown) | undefined,
+    prop: string,
+  ): unknown => {
+    if (!doc) return null;
+    if (typeof getter === "function") {
       try {
-        child = _ReflectApply(nodeFirstChildGet, container, []);
+        return _ReflectApply(getter, doc, []);
       } catch {
-        continue;
-      }
-      let traversedCleanly = true;
-      while (child && typeof child === "object") {
-        _ReflectApply(_WeakSetAdd, initialDomNodes, [child]);
-        try {
-          child = _ReflectApply(nodeNextSiblingGet, child, []);
-        } catch {
-          traversedCleanly = false;
-          break;
-        }
-      }
-      if (traversedCleanly) {
-        _ReflectApply(_WeakSetAdd, capturedDomContainers, [container]);
+        return null;
       }
     }
+    return doc[prop];
+  };
+  let capturedDocEl: Record<string, unknown> | null = null;
+  let capturedHeadEl: Record<string, unknown> | null = null;
+  let capturedBodyEl: Record<string, unknown> | null = null;
+  type CapturedAttrEntry = { ns: string | null; name: string; localName: string; value: string };
+  const capturedBaselineAttrs: Array<{ node: object; attrs: CapturedAttrEntry[] }> = [];
+  const capturedBaselineAttrNodes = new _WeakSet<object>();
+  const readElementAttrs = (el: object): CapturedAttrEntry[] | null => {
+    try {
+      const map = elemAttributesGet
+        ? _ReflectApply(elemAttributesGet, el, [])
+        : (el as { attributes?: unknown }).attributes;
+      if (!map || typeof map !== "object") return null;
+      const rawLen = namedNodeMapLenGet
+        ? _ReflectApply(namedNodeMapLenGet, map, [])
+        : (map as { length?: unknown }).length;
+      if (typeof rawLen !== "number" || !Number.isFinite(rawLen) || rawLen < 0) return null;
+      const out: CapturedAttrEntry[] = [];
+      for (let i = 0; i < rawLen; i++) {
+        const attr = namedNodeMapItem
+          ? _ReflectApply(namedNodeMapItem, map, [i])
+          : (map as Record<number, unknown>)[i];
+        if (!attr || typeof attr !== "object") continue;
+        const nsVal = attrNsGet
+          ? _ReflectApply(attrNsGet, attr, [])
+          : (attr as { namespaceURI?: unknown }).namespaceURI;
+        const nameVal = attrNameGet
+          ? _ReflectApply(attrNameGet, attr, [])
+          : (attr as { name?: unknown }).name;
+        const localVal = attrLocalNameGet
+          ? _ReflectApply(attrLocalNameGet, attr, [])
+          : (attr as { localName?: unknown }).localName;
+        const valVal = attrValueGet
+          ? _ReflectApply(attrValueGet, attr, [])
+          : (attr as { value?: unknown }).value;
+        if (typeof nameVal !== "string" || typeof valVal !== "string") continue;
+        out[out.length] = {
+          ns: typeof nsVal === "string" ? nsVal : null,
+          name: nameVal,
+          localName: typeof localVal === "string" ? localVal : nameVal,
+          value: valVal,
+        };
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  };
+  const snapshotBaselineElementAttrs = (el: object): void => {
+    if (_ReflectApply(_WeakSetHas, capturedBaselineAttrNodes, [el]) as boolean) return;
+    const attrs = readElementAttrs(el);
+    if (!attrs) return;
+    _ReflectApply(_WeakSetAdd, capturedBaselineAttrNodes, [el]);
+    capturedBaselineAttrs[capturedBaselineAttrs.length] = { node: el, attrs };
+  };
+  const captureBaselineTitle = (): void => {
+    const doc = capturedDoc ?? (target.document && typeof target.document === "object" ? (target.document as Record<string, unknown>) : null);
+    if (!doc) return;
+    try {
+      const t = origDocTitleGet ? _ReflectApply(origDocTitleGet, doc, []) : doc.title;
+      if (typeof t === "string") {
+        baselineDocTitle = t;
+        hasBaselineDocTitle = true;
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+  const recordBaselineSubtree = (root: object, depth: number, insideStyle = false): boolean => {
+    if (!nodeFirstChildGet || !nodeNextSiblingGet || depth > 64) return false;
+    let child: unknown;
+    try {
+      child = _ReflectApply(nodeFirstChildGet, root, []);
+    } catch {
+      return false;
+    }
+    let clean = true;
+    const directChildren: object[] = [];
+    const recordChildren = !insideStyle && !(_ReflectApply(_WeakSetHas, capturedDomParentSet, [root]) as boolean);
+    let snapIdx = -1;
+    if (recordChildren) {
+      _ReflectApply(_WeakSetAdd, capturedDomParentSet, [root]);
+      snapIdx = capturedDomChildren.length;
+      capturedDomChildren[snapIdx] = { parent: root, children: directChildren };
+    }
+    while (child && typeof child === "object") {
+      if (recordChildren) directChildren[directChildren.length] = child;
+      _ReflectApply(_WeakSetAdd, initialDomNodes, [child]);
+      snapshotBaselineElementAttrs(child);
+      let childIsStyle = false;
+      if (nodeNameGet && nodeTextContentGet) {
+        try {
+          const nName = _ReflectApply(nodeNameGet, child, []);
+          if (typeof nName === "string" && _ReflectApply(_StringToLowerCase, nName, []) === "style") {
+            childIsStyle = true;
+            if (!(_ReflectApply(_WeakSetHas, capturedStyleNodes, [child]) as boolean)) {
+              const text = _ReflectApply(nodeTextContentGet, child, []);
+              if (typeof text === "string") {
+                const snap: { node: object; text: string; disabled?: boolean; media?: string; typeAttr?: string | null } = { node: child, text };
+                if (styleDisabledGet) {
+                  try {
+                    const d = _ReflectApply(styleDisabledGet, child, []);
+                    if (typeof d === "boolean") snap.disabled = d;
+                  } catch { /* ignore */ }
+                }
+                if (styleMediaGet) {
+                  try {
+                    const m = _ReflectApply(styleMediaGet, child, []);
+                    if (typeof m === "string") snap.media = m;
+                  } catch { /* ignore */ }
+                }
+                if (elemGetAttr) {
+                  try {
+                    const t = _ReflectApply(elemGetAttr, child, ["type"]);
+                    if (t === null || typeof t === "string") snap.typeAttr = t;
+                  } catch { /* ignore */ }
+                }
+                _ReflectApply(_WeakSetAdd, capturedStyleNodes, [child]);
+                capturedStyleSnapshots[capturedStyleSnapshots.length] = snap;
+              }
+            }
+          }
+        } catch {
+          /* ignore non-standard node */
+        }
+      }
+      // Snapshot baseline CharacterData nodes (Text/CDATASection/Comment outside `<style>`) so
+      // Epoch 1 mutations via `.data`/`appendData()`/`nodeValue`/`textContent` are restored in `resetEpoch()`.
+      if (!insideStyle && !childIsStyle && !(_ReflectApply(_WeakSetHas, capturedCharDataNodes, [child]) as boolean)) {
+        try {
+          const nType = nodeTypeGet
+            ? _ReflectApply(nodeTypeGet, child, [])
+            : (child as { nodeType?: unknown }).nodeType;
+          if (nType === 3 || nType === 4 || nType === 8) {
+            const rawData = origCharDataGet
+              ? _ReflectApply(origCharDataGet, child, [])
+              : typeof (child as { data?: unknown }).data === "string"
+                ? (child as { data: string }).data
+                : nodeTextContentGet
+                  ? _ReflectApply(nodeTextContentGet, child, [])
+                  : undefined;
+            if (typeof rawData === "string") {
+              _ReflectApply(_WeakSetAdd, capturedCharDataNodes, [child]);
+              capturedCharDataSnapshots[capturedCharDataSnapshots.length] = { node: child, data: rawData };
+            }
+          }
+        } catch {
+          /* ignore non-standard node */
+        }
+      }
+      if (!recordBaselineSubtree(child, depth + 1, insideStyle || childIsStyle)) clean = false;
+      try {
+        child = _ReflectApply(nodeNextSiblingGet, child, []);
+      } catch {
+        clean = false;
+        break;
+      }
+    }
+    return clean;
+  };
+  const captureDomBaseline = (): void => {
+    const doc = capturedDoc ?? (target.document && typeof target.document === "object" ? (target.document as Record<string, unknown>) : null);
+    if (!doc) return;
+    captureBaselineTitle();
+    const docEl = readDocProp(doc, docElementGet, "documentElement");
+    const headEl = readDocProp(doc, docHeadGet, "head");
+    const bodyEl = readDocProp(doc, docBodyGet, "body");
+    if (!capturedDocEl && docEl && typeof docEl === "object") capturedDocEl = docEl as Record<string, unknown>;
+    if (!capturedHeadEl && headEl && typeof headEl === "object") capturedHeadEl = headEl as Record<string, unknown>;
+    if (!capturedBodyEl && bodyEl && typeof bodyEl === "object") capturedBodyEl = bodyEl as Record<string, unknown>;
+    for (const container of [capturedDocEl, capturedHeadEl, capturedBodyEl]) {
+      if (container && typeof container === "object") snapshotBaselineElementAttrs(container);
+    }
+    if (!pruneAddedDomNodes || !nodeFirstChildGet || !nodeNextSiblingGet) return;
+    // Include `doc` so direct `Document` children (e.g. `document.appendChild(document.createComment(...))`
+    // or `ProcessingInstruction`s outside `<html>`) are also recorded and pruned on `resetEpoch()`.
+    for (const container of [doc, capturedDocEl, capturedHeadEl, capturedBodyEl]) {
+      if (!container || typeof container !== "object") continue;
+      if (_ReflectApply(_WeakSetHas, capturedDomContainers, [container]) as boolean) continue;
+      _ReflectApply(_WeakSetAdd, initialDomNodes, [container]);
+      const traversedCleanly = recordBaselineSubtree(container, 0);
+      if (traversedCleanly) {
+        _ReflectApply(_WeakSetAdd, capturedDomContainers, [container]);
+        capturedDomRoots[capturedDomRoots.length] = container;
+      }
+    }
+  };
+  const inlineEventHostProtos = (): unknown[] => {
+    const seenProtos = new _WeakSet<object>();
+    const hosts: object[] = [];
+    const addHost = (candidate: unknown) => {
+      if (!candidate || typeof candidate !== "object") return;
+      if (_ReflectApply(_WeakSetHas, seenProtos, [candidate]) as boolean) return;
+      _ReflectApply(_WeakSetAdd, seenProtos, [candidate]);
+      hosts[hosts.length] = candidate;
+    };
+    const explicit: unknown[] = [
+      target,
+      typeof target.Window === "function" ? (target.Window as { prototype?: unknown }).prototype : null,
+      typeof target.Document === "function" ? (target.Document as { prototype?: unknown }).prototype : null,
+      typeof target.HTMLElement === "function" ? (target.HTMLElement as { prototype?: unknown }).prototype : null,
+      typeof target.Element === "function" ? (target.Element as { prototype?: unknown }).prototype : null,
+      typeof target.SVGElement === "function" ? (target.SVGElement as { prototype?: unknown }).prototype : null,
+      typeof target.MathMLElement === "function" ? (target.MathMLElement as { prototype?: unknown }).prototype : null,
+      typeof target.HTMLBodyElement === "function" ? (target.HTMLBodyElement as { prototype?: unknown }).prototype : null,
+      typeof target.HTMLFrameSetElement === "function" ? (target.HTMLFrameSetElement as { prototype?: unknown }).prototype : null,
+      typeof target.Animation === "function"
+        ? (target.Animation as { prototype?: unknown }).prototype
+        : target === globalThis
+          ? _capturedAnimationProto
+          : null,
+      typeof target.FontFaceSet === "function" ? (target.FontFaceSet as { prototype?: unknown }).prototype : null,
+      typeof target.Performance === "function" ? (target.Performance as { prototype?: unknown }).prototype : null,
+      typeof target.BaseAudioContext === "function" ? (target.BaseAudioContext as { prototype?: unknown }).prototype : null,
+      typeof target.AudioContext === "function" ? (target.AudioContext as { prototype?: unknown }).prototype : null,
+      typeof target.OfflineAudioContext === "function" ? (target.OfflineAudioContext as { prototype?: unknown }).prototype : null,
+      typeof target.AudioScheduledSourceNode === "function" ? (target.AudioScheduledSourceNode as { prototype?: unknown }).prototype : null,
+      typeof target.ScriptProcessorNode === "function" ? (target.ScriptProcessorNode as { prototype?: unknown }).prototype : null,
+      typeof target.AudioWorkletNode === "function" ? (target.AudioWorkletNode as { prototype?: unknown }).prototype : null,
+      typeof target.XMLHttpRequestEventTarget === "function" ? (target.XMLHttpRequestEventTarget as { prototype?: unknown }).prototype : null,
+      typeof target.XMLHttpRequest === "function" ? (target.XMLHttpRequest as { prototype?: unknown }).prototype : null,
+      typeof target.HTMLMediaElement === "function" ? (target.HTMLMediaElement as { prototype?: unknown }).prototype : null,
+      typeof target.HTMLVideoElement === "function" ? (target.HTMLVideoElement as { prototype?: unknown }).prototype : null,
+      typeof target.OffscreenCanvas === "function" ? (target.OffscreenCanvas as { prototype?: unknown }).prototype : null,
+      typeof target.MediaQueryList === "function" ? (target.MediaQueryList as { prototype?: unknown }).prototype : null,
+      typeof target.VisualViewport === "function" ? (target.VisualViewport as { prototype?: unknown }).prototype : null,
+      typeof target.ScreenOrientation === "function" ? (target.ScreenOrientation as { prototype?: unknown }).prototype : null,
+      typeof target.NetworkInformation === "function" ? (target.NetworkInformation as { prototype?: unknown }).prototype : null,
+      typeof target.PermissionStatus === "function" ? (target.PermissionStatus as { prototype?: unknown }).prototype : null,
+      typeof target.FileReader === "function" ? (target.FileReader as { prototype?: unknown }).prototype : null,
+      typeof target.AbortSignal === "function" ? (target.AbortSignal as { prototype?: unknown }).prototype : null,
+      typeof target.TextTrackList === "function" ? (target.TextTrackList as { prototype?: unknown }).prototype : null,
+      typeof target.TextTrack === "function" ? (target.TextTrack as { prototype?: unknown }).prototype : null,
+      typeof target.TextTrackCue === "function" ? (target.TextTrackCue as { prototype?: unknown }).prototype : null,
+      typeof target.VTTCue === "function" ? (target.VTTCue as { prototype?: unknown }).prototype : null,
+      typeof target.CloseWatcher === "function" ? (target.CloseWatcher as { prototype?: unknown }).prototype : null,
+      typeof target.WindowControlsOverlay === "function" ? (target.WindowControlsOverlay as { prototype?: unknown }).prototype : null,
+      typeof target.EditContext === "function" ? (target.EditContext as { prototype?: unknown }).prototype : null,
+      typeof target.RemotePlayback === "function"
+        ? (target.RemotePlayback as { prototype?: unknown }).prototype
+        : target === globalThis
+          ? _capturedRemotePlaybackProto
+          : null,
+      typeof target.MediaStream === "function"
+        ? (target.MediaStream as { prototype?: unknown }).prototype
+        : target === globalThis
+          ? _capturedMediaStreamProto
+          : null,
+      typeof target.MediaStreamTrack === "function"
+        ? (target.MediaStreamTrack as { prototype?: unknown }).prototype
+        : target === globalThis
+          ? _capturedMediaStreamTrackProto
+          : null,
+      typeof target.SpeechRecognition === "function" ? (target.SpeechRecognition as { prototype?: unknown }).prototype : null,
+      typeof target.webkitSpeechRecognition === "function" ? (target.webkitSpeechRecognition as { prototype?: unknown }).prototype : null,
+    ];
+    for (let i = 0; i < explicit.length; i++) addHost(explicit[i]);
+    // Also discover any remaining EventTarget subclass prototypes exposed on the global object
+    // via descriptor inspection (zero getter invocation) so newly added Chromium EventTargets
+    // cannot retain unwrapped `on*` inline handlers across epochs.
+    const etPrototype =
+      typeof target.EventTarget === "function"
+        ? ((target.EventTarget as { prototype?: unknown }).prototype ?? null)
+        : null;
+    const msgPortPrototype =
+      typeof target.MessagePort === "function"
+        ? ((target.MessagePort as { prototype?: unknown }).prototype ?? null)
+        : null;
+    if (etPrototype && typeof etPrototype === "object") {
+      try {
+        const gNames = _ObjectGetOwnPropertyNames(target);
+        for (let gi = 0; gi < gNames.length; gi++) {
+          const gDesc = _ObjectGetOwnPropertyDescriptor(target, gNames[gi]);
+          if (!gDesc || typeof gDesc.value !== "function") continue;
+          const pDesc = _ObjectGetOwnPropertyDescriptor(gDesc.value, "prototype");
+          const proto = pDesc && typeof pDesc.value === "object" ? pDesc.value : null;
+          if (!proto || proto === msgPortPrototype) continue;
+          let cur: unknown = proto;
+          let inheritsEt = false;
+          const chain: object[] = [];
+          for (let hops = 0; cur && typeof cur === "object" && hops < 16; hops++) {
+            if (cur === etPrototype) {
+              inheritsEt = true;
+              break;
+            }
+            if (cur !== msgPortPrototype) chain[chain.length] = cur;
+            cur = _ObjectGetPrototypeOf(cur);
+          }
+          if (inheritsEt) {
+            for (let ci = 0; ci < chain.length; ci++) addHost(chain[ci]);
+          }
+        }
+      } catch {
+        /* ignore host enumeration errors */
+      }
+    }
+    return hosts;
   };
   const allResettableHandlerProps: string[] = [];
   (() => {
@@ -2120,14 +3380,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     for (let i = 0; i < RESETTABLE_EVENT_HANDLER_PROPS.length; i++) {
       addProp(RESETTABLE_EVENT_HANDLER_PROPS[i]);
     }
-    const hosts: unknown[] = [
-      target,
-      typeof target.Window === "function" ? (target.Window as { prototype?: unknown }).prototype : null,
-      typeof target.Document === "function" ? (target.Document as { prototype?: unknown }).prototype : null,
-      typeof target.HTMLElement === "function" ? (target.HTMLElement as { prototype?: unknown }).prototype : null,
-      typeof target.Element === "function" ? (target.Element as { prototype?: unknown }).prototype : null,
-      typeof target.SVGElement === "function" ? (target.SVGElement as { prototype?: unknown }).prototype : null,
-    ];
+    const hosts = inlineEventHostProtos();
     for (let hi = 0; hi < hosts.length; hi++) {
       const h = hosts[hi];
       if (!h || typeof h !== "object") continue;
@@ -2301,15 +3554,97 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         ? ((target.Element as { prototype?: Record<string, unknown> }).prototype ?? null)
         : null;
     if (elementProto) {
-      const animDesc = _ObjectGetOwnPropertyDescriptor(elementProto, "animate");
-      if (animDesc && animDesc.configurable !== false) {
+      for (const blockedMethod of ["animate", "attachShadow"] as const) {
+        const mDesc = _ObjectGetOwnPropertyDescriptor(elementProto, blockedMethod);
+        if (mDesc && mDesc.configurable !== false) {
+          try {
+            _ObjectDefineProperty(elementProto, blockedMethod, {
+              configurable: false,
+              writable: false,
+              enumerable: mDesc.enumerable ?? true,
+              value: function blockedElementMethod() {
+                throw new _Error(`${label} disables Element.prototype.${blockedMethod}().`);
+              },
+            });
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      const elGetAnimDesc = _ObjectGetOwnPropertyDescriptor(elementProto, "getAnimations");
+      if (elGetAnimDesc && elGetAnimDesc.configurable !== false) {
         try {
-          _ObjectDefineProperty(elementProto, "animate", {
+          _ObjectDefineProperty(elementProto, "getAnimations", {
             configurable: false,
             writable: false,
-            enumerable: animDesc.enumerable ?? true,
-            value: function animate() {
-              throw new _Error(`${label} disables Element.prototype.animate().`);
+            enumerable: elGetAnimDesc.enumerable ?? true,
+            value: function getAnimations() {
+              return [];
+            },
+          });
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    const shadowRootProto =
+      typeof target.ShadowRoot === "function"
+        ? ((target.ShadowRoot as { prototype?: Record<string, unknown> }).prototype ?? null)
+        : null;
+    if (shadowRootProto) {
+      const srGetAnimDesc = _ObjectGetOwnPropertyDescriptor(shadowRootProto, "getAnimations");
+      if (srGetAnimDesc && srGetAnimDesc.configurable !== false) {
+        try {
+          _ObjectDefineProperty(shadowRootProto, "getAnimations", {
+            configurable: false,
+            writable: false,
+            enumerable: srGetAnimDesc.enumerable ?? true,
+            value: function getAnimations() {
+              return [];
+            },
+          });
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    const mqlProto =
+      typeof target.MediaQueryList === "function"
+        ? ((target.MediaQueryList as { prototype?: Record<string, unknown> }).prototype ?? null)
+        : null;
+    if (mqlProto) {
+      for (const deprecatedMethod of ["addListener", "removeListener"] as const) {
+        const mqlDesc = _ObjectGetOwnPropertyDescriptor(mqlProto, deprecatedMethod);
+        if (mqlDesc && mqlDesc.configurable !== false) {
+          try {
+            _ObjectDefineProperty(mqlProto, deprecatedMethod, {
+              configurable: false,
+              writable: false,
+              enumerable: mqlDesc.enumerable ?? true,
+              value: function blockedMediaQueryListMethod() {
+                throw new _Error(`${label} disables MediaQueryList.prototype.${deprecatedMethod}().`);
+              },
+            });
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+    const videoProto =
+      typeof target.HTMLVideoElement === "function"
+        ? ((target.HTMLVideoElement as { prototype?: Record<string, unknown> }).prototype ?? null)
+        : null;
+    if (videoProto) {
+      const rvfcDesc = _ObjectGetOwnPropertyDescriptor(videoProto, "requestVideoFrameCallback");
+      if (rvfcDesc && rvfcDesc.configurable !== false) {
+        try {
+          _ObjectDefineProperty(videoProto, "requestVideoFrameCallback", {
+            configurable: false,
+            writable: false,
+            enumerable: rvfcDesc.enumerable ?? true,
+            value: function blockedRequestVideoFrameCallback() {
+              throw new _Error(`${label} disables HTMLVideoElement.prototype.requestVideoFrameCallback().`);
             },
           });
         } catch {
@@ -2333,69 +3668,247 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           /* ignore */
         }
       }
-    }
-    if (allowUntrustedRegistration) {
-      // Guard inline `on*` event handler setters across Window and DOM prototypes so a settling
-      // stopped evaluation cannot bypass `allowUntrustedRegistration()` via e.g. `window.onclick = fn`.
-      const inlineHosts: unknown[] = [
-        target,
-        windowProto,
-        docProtoForAnim,
-        typeof target.HTMLElement === "function" ? (target.HTMLElement as { prototype?: unknown }).prototype : null,
-        elementProto,
-        typeof target.SVGElement === "function" ? (target.SVGElement as { prototype?: unknown }).prototype : null,
-      ];
-      for (let hi = 0; hi < inlineHosts.length; hi++) {
-        const host = inlineHosts[hi];
-        if (!host || typeof host !== "object") continue;
-        const isTargetObj = host === target;
-        for (let pi = 0; pi < allResettableHandlerProps.length; pi++) {
-          const prop = allResettableHandlerProps[pi];
-          const desc = _ObjectGetOwnPropertyDescriptor(host, prop);
-          if (!desc || desc.configurable === false) continue;
-          if (typeof desc.set === "function") {
-            const origGet = desc.get;
-            const origSet = desc.set;
-            try {
-              _ObjectDefineProperty(host, prop, {
-                configurable: false,
-                enumerable: desc.enumerable ?? true,
-                get: origGet,
-                set(this: unknown, value: unknown) {
-                  if (active && value != null && !allowUntrustedRegistration()) {
-                    throw new _Error(`${label} cannot assign ${prop} while a stopped evaluation is settling.`);
-                  }
-                  return _ReflectApply(origSet, this, [value]);
-                },
-              });
-            } catch {
-              /* ignore non-redefinable host property */
-            }
-          } else if (isTargetObj && "value" in desc && desc.writable !== false) {
-            let slot = desc.value;
-            try {
-              _ObjectDefineProperty(host, prop, {
-                configurable: false,
-                enumerable: desc.enumerable ?? true,
-                get() {
-                  return slot;
-                },
-                set(value: unknown) {
-                  if (active && value != null && !allowUntrustedRegistration()) {
-                    throw new _Error(`${label} cannot assign ${prop} while a stopped evaluation is settling.`);
-                  }
-                  slot = value;
-                },
-              });
-            } catch {
-              /* ignore */
-            }
-          }
+      const startVtDesc = _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "startViewTransition");
+      if (startVtDesc && startVtDesc.configurable !== false) {
+        try {
+          _ObjectDefineProperty(docProtoForAnim, "startViewTransition", {
+            configurable: false,
+            writable: false,
+            enumerable: startVtDesc.enumerable ?? true,
+            value: function startViewTransition() {
+              throw new _Error(`${label} disables Document.prototype.startViewTransition().`);
+            },
+          });
+        } catch {
+          /* ignore */
         }
       }
     }
     captureDomBaseline();
   };
+
+  // Epoch-wrap inline `on*` event handler setters immediately (BEFORE `lockWebAudioPrototypes()`
+  // seals Web Audio / MessagePort prototypes) across Window, DOM, and non-DOM EventTarget
+  // prototypes. When `!active` (e.g. during initial host bootstrap), assignments pass through
+  // untouched; once active, assigned functions are bound to the current `epoch` so callbacks from
+  // prior evaluations become silent no-ops after `resetEpoch()`, and `allowUntrustedRegistration`
+  // blocks late assignments during settlement/stopped states.
+  interface CapturedInlineAccessor {
+    prop: string;
+    get?: (this: unknown) => unknown;
+    set?: (this: unknown, value: unknown) => unknown;
+    resetSlot?: () => void;
+  }
+  const capturedInlineAccessors = new _WeakMap<object, CapturedInlineAccessor[]>();
+  const recordInlineAccessor = (owner: object, entry: CapturedInlineAccessor): void => {
+    let list = _ReflectApply(_WeakMapGet, capturedInlineAccessors, [owner]) as CapturedInlineAccessor[] | undefined;
+    if (!list) {
+      list = [];
+      _ReflectApply(_WeakMapSet, capturedInlineAccessors, [owner, list]);
+    }
+    list[list.length] = entry;
+  };
+  const wrapInlineHandlerProps = (host: unknown, props: readonly string[]): void => {
+    if (!host || typeof host !== "object") return;
+    const isTargetObj = host === target;
+    for (let pi = 0; pi < props.length; pi++) {
+      const prop = props[pi];
+      const desc = _ObjectGetOwnPropertyDescriptor(host, prop);
+      if (!desc) continue;
+      if (typeof desc.set === "function") {
+        const origGet = desc.get;
+        const origSet = desc.set;
+        if (prop !== "onmessage" && prop !== "onmessageerror") {
+          recordInlineAccessor(host, { prop, get: origGet, set: origSet });
+        }
+        if (desc.configurable === false) continue;
+        const sealInlineFn = (fn: (...a: unknown[]) => unknown) => {
+          try {
+            const pDesc = _ObjectGetOwnPropertyDescriptor(fn, "prototype");
+            if (pDesc && "value" in pDesc && pDesc.value && typeof pDesc.value === "object") {
+              const fnP = pDesc.value as object;
+              const pKeys = _ReflectOwnKeys(fnP);
+              for (let pi = 0; pi < pKeys.length; pi++) {
+                const pd = _ObjectGetOwnPropertyDescriptor(fnP, pKeys[pi]);
+                if (pd && "value" in pd && (pd.configurable !== false || pd.writable !== false)) {
+                  try {
+                    _ObjectDefineProperty(fnP, pKeys[pi], {
+                      value: pd.value,
+                      writable: false,
+                      configurable: false,
+                      enumerable: pd.enumerable ?? false,
+                    });
+                  } catch {
+                    /* ignore */
+                  }
+                }
+              }
+              if (_ObjectIsExtensible(fnP)) _ObjectPreventExtensions(fnP);
+              if (pDesc.writable !== false || pDesc.configurable !== false) {
+                try {
+                  _ObjectDefineProperty(fn, "prototype", {
+                    value: fnP,
+                    writable: false,
+                    configurable: false,
+                    enumerable: pDesc.enumerable ?? false,
+                  });
+                } catch {
+                  /* ignore */
+                }
+              }
+            }
+            const fKeys = _ReflectOwnKeys(fn);
+            for (let fi = 0; fi < fKeys.length; fi++) {
+              const fd = _ObjectGetOwnPropertyDescriptor(fn, fKeys[fi]);
+              if (fd && "value" in fd && (fd.configurable !== false || fd.writable !== false)) {
+                try {
+                  _ObjectDefineProperty(fn, fKeys[fi], {
+                    value: fd.value,
+                    writable: false,
+                    configurable: false,
+                    enumerable: fd.enumerable ?? false,
+                  });
+                } catch {
+                  /* ignore */
+                }
+              }
+            }
+            if (_ObjectIsExtensible(fn)) _ObjectPreventExtensions(fn);
+          } catch {
+            /* ignore */
+          }
+          return fn;
+        };
+        try {
+          if (typeof origGet === "function") sealInlineFn(origGet as (...a: unknown[]) => unknown);
+          const wrappedSet = sealInlineFn(function (this: unknown, value: unknown) {
+            if (!active) {
+              return _ReflectApply(origSet, this, [value]);
+            }
+            if (value != null && (inEpochReset || (allowUntrustedRegistration && !allowUntrustedRegistration()))) {
+              throw new _Error(`${label} cannot assign ${prop} while a stopped evaluation is settling.`);
+            }
+            if (typeof value === "function") {
+              const ownerEpoch = epoch;
+              const wrapped = sealInlineFn(function (this: unknown, ...args: unknown[]) {
+                if (ownerEpoch !== epoch) return;
+                return _ReflectApply(value as (...a: unknown[]) => unknown, this, args);
+              });
+              return _ReflectApply(origSet, this, [wrapped]);
+            }
+            return _ReflectApply(origSet, this, [value]);
+          });
+          _ObjectDefineProperty(host, prop, {
+            configurable: false,
+            enumerable: desc.enumerable ?? true,
+            get: origGet,
+            set: wrappedSet,
+          });
+        } catch {
+          /* ignore non-redefinable host property */
+        }
+      } else if (isTargetObj && "value" in desc && desc.writable !== false && desc.configurable !== false) {
+        let slot = desc.value;
+        if (prop !== "onmessage" && prop !== "onmessageerror") {
+          recordInlineAccessor(host, {
+            prop,
+            resetSlot: () => {
+              slot = null;
+            },
+          });
+        }
+        const sealSlotFn = (fn: (...a: unknown[]) => unknown) => {
+          try {
+            const fKeys = _ReflectOwnKeys(fn);
+            for (let fi = 0; fi < fKeys.length; fi++) {
+              const fd = _ObjectGetOwnPropertyDescriptor(fn, fKeys[fi]);
+              if (fd && "value" in fd && (fd.configurable !== false || fd.writable !== false)) {
+                try {
+                  _ObjectDefineProperty(fn, fKeys[fi], {
+                    value: fd.value,
+                    writable: false,
+                    configurable: false,
+                    enumerable: fd.enumerable ?? false,
+                  });
+                } catch {
+                  /* ignore */
+                }
+              }
+            }
+            const pDesc = _ObjectGetOwnPropertyDescriptor(fn, "prototype");
+            if (pDesc && "value" in pDesc && pDesc.value && typeof pDesc.value === "object") {
+              const fnP = pDesc.value as object;
+              const pKeys = _ReflectOwnKeys(fnP);
+              for (let pi = 0; pi < pKeys.length; pi++) {
+                const pd = _ObjectGetOwnPropertyDescriptor(fnP, pKeys[pi]);
+                if (pd && "value" in pd && (pd.configurable !== false || pd.writable !== false)) {
+                  try {
+                    _ObjectDefineProperty(fnP, pKeys[pi], {
+                      value: pd.value,
+                      writable: false,
+                      configurable: false,
+                      enumerable: pd.enumerable ?? false,
+                    });
+                  } catch {
+                    /* ignore */
+                  }
+                }
+              }
+              if (_ObjectIsExtensible(fnP)) _ObjectPreventExtensions(fnP);
+            }
+            if (_ObjectIsExtensible(fn)) _ObjectPreventExtensions(fn);
+          } catch {
+            /* ignore */
+          }
+          return fn;
+        };
+        try {
+          const slotGet = sealSlotFn(function () {
+            return slot;
+          });
+          const slotSet = sealSlotFn(function (value: unknown) {
+            if (!active) {
+              slot = value;
+              return;
+            }
+            if (value != null && (inEpochReset || (allowUntrustedRegistration && !allowUntrustedRegistration()))) {
+              throw new _Error(`${label} cannot assign ${prop} while a stopped evaluation is settling.`);
+            }
+            if (typeof value === "function") {
+              const ownerEpoch = epoch;
+              slot = sealSlotFn(function (this: unknown, ...args: unknown[]) {
+                if (ownerEpoch !== epoch) return;
+                return _ReflectApply(value as (...a: unknown[]) => unknown, this, args);
+              });
+            } else {
+              slot = value;
+            }
+          });
+          _ObjectDefineProperty(host, prop, {
+            configurable: false,
+            enumerable: desc.enumerable ?? true,
+            get: slotGet,
+            set: slotSet,
+          });
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  };
+  {
+    const inlineHosts = inlineEventHostProtos();
+    for (let hi = 0; hi < inlineHosts.length; hi++) {
+      wrapInlineHandlerProps(inlineHosts[hi], allResettableHandlerProps);
+    }
+    const msgPortProto =
+      typeof target.MessagePort === "function"
+        ? (target.MessagePort as { prototype?: unknown }).prototype
+        : null;
+    if (msgPortProto) {
+      wrapInlineHandlerProps(msgPortProto, ["onmessage", "onmessageerror"]);
+    }
+  }
 
   if (etProto && origAdd && origRemove) {
     // Disable Chromium's Observable `EventTarget.prototype.when(type)` before `lockWebAudioPrototypes()`
@@ -2443,7 +3956,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           const isAllowedAudioEnded = Boolean(
             typeStr === "ended" && allowAudioNodeEnded && allowAudioNodeEnded(receiver),
           );
-          if (allowUntrustedRegistration && !allowUntrustedRegistration() && !isAllowedAudioEnded) {
+          if ((inEpochReset || (allowUntrustedRegistration && !allowUntrustedRegistration())) && !isAllowedAudioEnded) {
             throw new _Error(`${label} cannot register event listeners while a stopped evaluation is settling.`);
           }
           if (listener === null || listener === undefined) return;
@@ -2616,18 +4129,118 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   }
 
   const clearInlineHandlers = () => {
-    const doc = target.document && typeof target.document === "object" ? (target.document as Record<string, unknown>) : null;
-    const docEl = doc && doc.documentElement && typeof doc.documentElement === "object" ? (doc.documentElement as Record<string, unknown>) : null;
-    const bodyEl = doc && doc.body && typeof doc.body === "object" ? (doc.body as Record<string, unknown>) : null;
-    for (const host of [target, doc, docEl, bodyEl]) {
-      if (!host) continue;
+    const doc = capturedDoc ?? (target.document && typeof target.document === "object" ? (target.document as Record<string, unknown>) : null);
+    const liveDocEl = readDocProp(doc, docElementGet, "documentElement");
+    const liveHeadEl = readDocProp(doc, docHeadGet, "head");
+    const liveBodyEl = readDocProp(doc, docBodyGet, "body");
+    const liveDocElObj = liveDocEl && typeof liveDocEl === "object" ? (liveDocEl as Record<string, unknown>) : null;
+    const liveHeadElObj = liveHeadEl && typeof liveHeadEl === "object" ? (liveHeadEl as Record<string, unknown>) : null;
+    const liveBodyElObj = liveBodyEl && typeof liveBodyEl === "object" ? (liveBodyEl as Record<string, unknown>) : null;
+    const clearHostProps = (host: Record<string, unknown>) => {
+      // Invoke only captured native WebIDL getter/setter pairs (and target closure slots)
+      // belonging to prototypes actually in `host`'s chain — never perform raw `host[prop]`
+      // lookups that could invoke untrusted getters installed on extensible host nodes or
+      // unsealed DOM prototypes.
+      const clearedProps = new _Set<string>();
+      let cur: unknown = host;
+      for (let depth = 0; cur && typeof cur === "object" && depth < 16; depth++) {
+        const entries = _ReflectApply(_WeakMapGet, capturedInlineAccessors, [cur as object]) as
+          | CapturedInlineAccessor[]
+          | undefined;
+        if (entries) {
+          for (let ei = 0; ei < entries.length; ei++) {
+            const entry = entries[ei];
+            if (_ReflectApply(_SetHas, clearedProps, [entry.prop]) as boolean) continue;
+            _ReflectApply(_SetAdd, clearedProps, [entry.prop]);
+            try {
+              if (entry.resetSlot) {
+                if (host === target) entry.resetSlot();
+              } else if (entry.set) {
+                const curVal = entry.get ? _ReflectApply(entry.get, host, []) : true;
+                if (curVal != null) {
+                  _ReflectApply(entry.set, host, [null]);
+                }
+              }
+            } catch {
+              /* ignore non-applicable receiver or read-only slot */
+            }
+          }
+        }
+        cur = _ObjectGetPrototypeOf(cur);
+        if (cur === _ObjectProto) break;
+      }
+      // Also clear any plain own data `on*` properties (e.g. synthetic test nodes) without
+      // invoking own accessor getters or prototype setters.
       for (let i = 0; i < allResettableHandlerProps.length; i++) {
         const prop = allResettableHandlerProps[i];
+        const ownDesc = _ObjectGetOwnPropertyDescriptor(host, prop);
+        if (!ownDesc || !("value" in ownDesc) || ownDesc.value == null || ownDesc.writable === false) continue;
         try {
-          if (host[prop] != null) host[prop] = null;
+          _ObjectDefineProperty(host, prop, {
+            value: null,
+            writable: ownDesc.writable,
+            enumerable: ownDesc.enumerable,
+            configurable: ownDesc.configurable,
+          });
         } catch {
-          /* ignore non-writable handler slot */
+          /* ignore non-writable own data slot */
         }
+      }
+    };
+    const seenHosts = new _WeakSet<object>();
+    for (const host of [
+      target,
+      doc,
+      capturedDocEl,
+      capturedHeadEl,
+      capturedBodyEl,
+      liveDocElObj,
+      liveHeadElObj,
+      liveBodyElObj,
+      capturedScreenOrientation,
+      capturedNavConnection,
+      capturedPerformance,
+      capturedVisualViewport,
+      capturedDocumentFonts,
+      capturedWindowControlsOverlay,
+    ]) {
+      if (!host || (_ReflectApply(_WeakSetHas, seenHosts, [host]) as boolean)) continue;
+      _ReflectApply(_WeakSetAdd, seenHosts, [host]);
+      clearHostProps(host);
+    }
+    if (doc) {
+      try {
+        const scrubAdoptedExpandos = (sheetsObj: unknown): void => {
+          if (!sheetsObj || typeof sheetsObj !== "object") return;
+          const keys = _ReflectOwnKeys(sheetsObj);
+          for (let ki = 0; ki < keys.length; ki++) {
+            const k = keys[ki];
+            if (k === "length") continue;
+            if (typeof k === "string") {
+              const n = _Number(k);
+              if (n >= 0 && n <= 0xfffffffe && _MathFloor(n) === n && _String(n) === k) continue;
+            }
+            try {
+              _ReflectDeleteProperty(sheetsObj, k);
+            } catch {
+              /* ignore non-configurable key */
+            }
+          }
+        };
+        if (typeof docAdoptedSheetsGet === "function" && typeof docAdoptedSheetsSet === "function") {
+          const sheets = _ReflectApply(docAdoptedSheetsGet, doc, []);
+          if (_ArrayIsArray(sheets) && sheets.length > 0) {
+            _ReflectApply(docAdoptedSheetsSet, doc, [[]]);
+          }
+          scrubAdoptedExpandos(sheets);
+        } else if ("adoptedStyleSheets" in doc && _ArrayIsArray(doc.adoptedStyleSheets)) {
+          if (doc.adoptedStyleSheets.length > 0) {
+            doc.adoptedStyleSheets = [];
+          }
+          scrubAdoptedExpandos(doc.adoptedStyleSheets);
+        }
+      } catch {
+        /* ignore non-writable adoptedStyleSheets */
       }
     }
     if (doc && origDocGetAnimations) {
@@ -2635,8 +4248,14 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         const anims = _ReflectApply(origDocGetAnimations, doc, []) as Array<{ cancel?: () => void }>;
         if (anims && typeof anims.length === "number") {
           for (let i = 0; i < anims.length; i++) {
+            const anim = anims[i];
+            if (!anim || typeof anim !== "object") continue;
             try {
-              anims[i]?.cancel?.();
+              if (origAnimCancel) {
+                _ReflectApply(origAnimCancel, anim, []);
+              } else {
+                anim.cancel?.();
+              }
             } catch {
               /* ignore */
             }
@@ -2646,16 +4265,14 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         /* ignore */
       }
     }
-    if (pruneAddedDomNodes && doc && nodeFirstChildGet && nodeNextSiblingGet && nodeRemoveChild) {
-      for (const container of [doc.head, doc.body]) {
-        if (!container || typeof container !== "object") continue;
-        // Only prune containers whose initial baseline was completely captured.
-        if (!(_ReflectApply(_WeakSetHas, capturedDomContainers, [container]) as boolean)) continue;
+    if (pruneAddedDomNodes && nodeFirstChildGet && nodeNextSiblingGet && nodeRemoveChild) {
+      const pruneSubtree = (container: object, depth: number): void => {
+        if (depth > 64) return;
         let child: unknown;
         try {
           child = _ReflectApply(nodeFirstChildGet, container, []);
         } catch {
-          continue;
+          return;
         }
         while (child && typeof child === "object") {
           let next: unknown = null;
@@ -2670,20 +4287,371 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
             } catch {
               /* ignore */
             }
+          } else {
+            clearHostProps(child as Record<string, unknown>);
+            pruneSubtree(child, depth + 1);
           }
           child = next;
         }
+      };
+      const seenPruneRoots = new _WeakSet<object>();
+      const pruneIfNew = (root: object | null) => {
+        if (!root || (_ReflectApply(_WeakSetHas, seenPruneRoots, [root]) as boolean)) return;
+        _ReflectApply(_WeakSetAdd, seenPruneRoots, [root]);
+        pruneSubtree(root, 0);
+      };
+      for (let ri = 0; ri < capturedDomRoots.length; ri++) {
+        pruneIfNew(capturedDomRoots[ri]);
+      }
+      // Also prune every captured baseline parent directly so non-baseline nodes appended inside
+      // a detached baseline subtree (e.g. a detached `<title>` or `<body>`) are still removed.
+      for (let pi = 0; pi < capturedDomChildren.length; pi++) {
+        pruneIfNew(capturedDomChildren[pi].parent);
+      }
+      // Also prune any replacement live document roots (when the corresponding baseline root was
+      // cleanly captured and untrusted code later swapped documentElement/head/body) so added
+      // nodes/styles inside the replacement tree cannot survive epoch reset, while never pruning
+      // containers whose initial baseline was never captured.
+      if (capturedDocEl && liveDocElObj && liveDocElObj !== capturedDocEl && (_ReflectApply(_WeakSetHas, capturedDomContainers, [capturedDocEl]) as boolean)) {
+        pruneIfNew(liveDocElObj);
+      }
+      if (capturedHeadEl && liveHeadElObj && liveHeadElObj !== capturedHeadEl && (_ReflectApply(_WeakSetHas, capturedDomContainers, [capturedHeadEl]) as boolean)) {
+        pruneIfNew(liveHeadElObj);
+      }
+      if (capturedBodyEl && liveBodyElObj && liveBodyElObj !== capturedBodyEl && (_ReflectApply(_WeakSetHas, capturedDomContainers, [capturedBodyEl]) as boolean)) {
+        pruneIfNew(liveBodyElObj);
+      }
+      // Restore baseline DOM parent/child structure in exact order so detaching or reparenting
+      // baseline nodes (`doctype`, `documentElement`, `head`, `body`, `<title>`, `<style>`, etc.)
+      // cannot persist across epochs or create a cross-epoch structural channel.
+      if (nodeInsertBefore || nodeAppendChild) {
+        const childrenMatchBaseline = (parent: object, expected: object[]): boolean => {
+          let cur: unknown;
+          try {
+            cur = _ReflectApply(nodeFirstChildGet, parent, []);
+          } catch {
+            return true;
+          }
+          for (let ei = 0; ei < expected.length; ei++) {
+            if (cur !== expected[ei]) return false;
+            try {
+              cur = _ReflectApply(nodeNextSiblingGet, cur as object, []);
+            } catch {
+              return false;
+            }
+          }
+          return cur === null || cur === undefined;
+        };
+        const mismatchedIndices: number[] = [];
+        for (let pi = 0; pi < capturedDomChildren.length; pi++) {
+          const snap = capturedDomChildren[pi];
+          if (!childrenMatchBaseline(snap.parent, snap.children)) {
+            mismatchedIndices[mismatchedIndices.length] = pi;
+          }
+        }
+        if (mismatchedIndices.length > 0) {
+          // Phase A: detach any misplaced child from mismatched baseline parents first so
+          // restoring `Document` children (e.g. `doctype` + `documentElement`) cannot hit
+          // `HierarchyRequestError` due to a foreign baseline element temporarily attached.
+          for (let mi = 0; mi < mismatchedIndices.length; mi++) {
+            const snap = capturedDomChildren[mismatchedIndices[mi]];
+            const expectedSet = new _WeakSet<object>();
+            for (let ei = 0; ei < snap.children.length; ei++) {
+              _ReflectApply(_WeakSetAdd, expectedSet, [snap.children[ei]]);
+            }
+            let cur: unknown;
+            try {
+              cur = _ReflectApply(nodeFirstChildGet, snap.parent, []);
+            } catch {
+              continue;
+            }
+            while (cur && typeof cur === "object") {
+              let next: unknown = null;
+              try {
+                next = _ReflectApply(nodeNextSiblingGet, cur, []);
+              } catch {
+                next = null;
+              }
+              if (!(_ReflectApply(_WeakSetHas, expectedSet, [cur]) as boolean)) {
+                try {
+                  _ReflectApply(nodeRemoveChild, snap.parent, [cur]);
+                } catch {
+                  /* ignore */
+                }
+              }
+              cur = next;
+            }
+          }
+          // Phase B: re-attach and reorder baseline children in captured top-down order.
+          for (let mi = 0; mi < mismatchedIndices.length; mi++) {
+            const snap = capturedDomChildren[mismatchedIndices[mi]];
+            let cursor: unknown = null;
+            try {
+              cursor = _ReflectApply(nodeFirstChildGet, snap.parent, []);
+            } catch {
+              continue;
+            }
+            for (let ei = 0; ei < snap.children.length; ei++) {
+              const expectedChild = snap.children[ei];
+              if (cursor === expectedChild) {
+                try {
+                  cursor = _ReflectApply(nodeNextSiblingGet, cursor as object, []);
+                } catch {
+                  cursor = null;
+                }
+                continue;
+              }
+              try {
+                if (cursor && nodeInsertBefore) {
+                  _ReflectApply(nodeInsertBefore, snap.parent, [expectedChild, cursor]);
+                } else if (nodeAppendChild) {
+                  _ReflectApply(nodeAppendChild, snap.parent, [expectedChild]);
+                } else if (nodeInsertBefore) {
+                  _ReflectApply(nodeInsertBefore, snap.parent, [expectedChild, null]);
+                }
+              } catch {
+                /* ignore non-standard node */
+              }
+            }
+          }
+        }
+      }
+      for (let si = 0; si < capturedStyleSnapshots.length; si++) {
+        const snap = capturedStyleSnapshots[si];
+        try {
+          // Restore `type` before rewriting textContent so Blink re-parses the stylesheet
+          // even if untrusted code disabled it via `style.setAttribute("type", "text/plain")`.
+          if (snap.typeAttr !== undefined) {
+            try {
+              if (snap.typeAttr === null && elemRemoveAttr) {
+                _ReflectApply(elemRemoveAttr, snap.node, ["type"]);
+              } else if (typeof snap.typeAttr === "string" && elemSetAttr) {
+                _ReflectApply(elemSetAttr, snap.node, ["type", snap.typeAttr]);
+              }
+            } catch { /* ignore */ }
+          }
+          // Always rebuild the `<style>` block in O(1) via a two-step `textContent` toggle so
+          // CSSOM mutations (`sheet.insertRule`/`deleteRule`) that leave `textContent` unchanged
+          // (including an arbitrary number of rules inserted into an initially empty `<style>`)
+          // are discarded by HTML's "update a style block" algorithm in constant time without
+          // looping over `deleteRule(0)`.
+          if (nodeTextContentSet) {
+            _ReflectApply(nodeTextContentSet, snap.node, [snap.text === "" ? " " : ""]);
+            _ReflectApply(nodeTextContentSet, snap.node, [snap.text]);
+          }
+          if (styleDisabledSet && snap.disabled !== undefined) {
+            try { _ReflectApply(styleDisabledSet, snap.node, [snap.disabled]); } catch { /* ignore */ }
+          }
+          if (styleMediaSet && snap.media !== undefined) {
+            try { _ReflectApply(styleMediaSet, snap.node, [snap.media]); } catch { /* ignore */ }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      for (let ci = 0; ci < capturedCharDataSnapshots.length; ci++) {
+        const snap = capturedCharDataSnapshots[ci];
+        try {
+          const cur = origCharDataGet
+            ? _ReflectApply(origCharDataGet, snap.node, [])
+            : typeof (snap.node as { data?: unknown }).data === "string"
+              ? (snap.node as { data: string }).data
+              : nodeTextContentGet
+                ? _ReflectApply(nodeTextContentGet, snap.node, [])
+                : undefined;
+          if (cur !== snap.data) {
+            if (origCharDataSet) {
+              _ReflectApply(origCharDataSet, snap.node, [snap.data]);
+            } else if (nodeTextContentSet) {
+              _ReflectApply(nodeTextContentSet, snap.node, [snap.data]);
+            } else if ("data" in (snap.node as Record<string, unknown>)) {
+              (snap.node as { data: string }).data = snap.data;
+            }
+          }
+        } catch {
+          /* ignore */
+        }
       }
     }
+    // Restore baseline element attributes (removing untrusted `data-*`, `style`, `class`, etc.
+    // and restoring modified/removed baseline attributes) so persistent DOM nodes cannot carry
+    // cross-epoch state or CSS custom properties across reused-frame resets.
+    for (let bi = 0; bi < capturedBaselineAttrs.length; bi++) {
+      const snap = capturedBaselineAttrs[bi];
+      const current = readElementAttrs(snap.node);
+      if (!current) continue;
+      for (let ci = 0; ci < current.length; ci++) {
+        const cur = current[ci];
+        let keep = false;
+        for (let ai = 0; ai < snap.attrs.length; ai++) {
+          if (snap.attrs[ai].ns === cur.ns && snap.attrs[ai].localName === cur.localName) {
+            keep = true;
+            break;
+          }
+        }
+        if (!keep) {
+          try {
+            if (cur.ns !== null && elemRemoveAttrNS) {
+              _ReflectApply(elemRemoveAttrNS, snap.node, [cur.ns, cur.localName]);
+            } else if (elemRemoveAttr) {
+              _ReflectApply(elemRemoveAttr, snap.node, [cur.name]);
+            } else if (typeof (snap.node as { removeAttribute?: (n: string) => void }).removeAttribute === "function") {
+              (snap.node as { removeAttribute: (n: string) => void }).removeAttribute(cur.name);
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      for (let ai = 0; ai < snap.attrs.length; ai++) {
+        const expected = snap.attrs[ai];
+        let matched = false;
+        for (let ci = 0; ci < current.length; ci++) {
+          if (
+            current[ci].ns === expected.ns &&
+            current[ci].localName === expected.localName &&
+            current[ci].value === expected.value
+          ) {
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) {
+          try {
+            if (expected.ns !== null && elemSetAttrNS) {
+              _ReflectApply(elemSetAttrNS, snap.node, [expected.ns, expected.name, expected.value]);
+            } else if (elemSetAttr) {
+              _ReflectApply(elemSetAttr, snap.node, [expected.name, expected.value]);
+            } else if (typeof (snap.node as { setAttribute?: (n: string, v: string) => void }).setAttribute === "function") {
+              (snap.node as { setAttribute: (n: string, v: string) => void }).setAttribute(expected.name, expected.value);
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+    // Clear persistent browser timeline/state stores (`performance` marks/measures/resource timings,
+    // `CSS.highlights`, and `window.name`) so closures, objects, and strings from Epoch 1 cannot
+    // survive into Epoch 2 or accumulate unboundedly across reused-frame resets.
+    if (capturedPerformance) {
+      if (origPerfClearMarks) {
+        try { _ReflectApply(origPerfClearMarks, capturedPerformance, []); } catch { /* ignore */ }
+      }
+      if (origPerfClearMeasures) {
+        try { _ReflectApply(origPerfClearMeasures, capturedPerformance, []); } catch { /* ignore */ }
+      }
+      if (origPerfClearResourceTimings) {
+        try { _ReflectApply(origPerfClearResourceTimings, capturedPerformance, []); } catch { /* ignore */ }
+      }
+      if (origPerfSetResourceTimingBufferSize) {
+        try { _ReflectApply(origPerfSetResourceTimingBufferSize, capturedPerformance, [250]); } catch { /* ignore */ }
+      }
+    }
+    if (capturedCssHighlights && origCssHighlightsClear) {
+      try { _ReflectApply(origCssHighlightsClear, capturedCssHighlights, []); } catch { /* ignore */ }
+    }
+    const ownNameDesc = _ObjectGetOwnPropertyDescriptor(target, "name");
+    if (ownNameDesc) {
+      const isNativeAccessor =
+        origWindowNameSet !== undefined &&
+        ownNameDesc.get === origWindowNameGet &&
+        ownNameDesc.set === origWindowNameSet;
+      if (!isNativeAccessor) {
+        if (origWindowNameSet && !origWindowNameIsOwn && ownNameDesc.configurable !== false) {
+          try { _ReflectDeleteProperty(target, "name"); } catch { /* ignore */ }
+        } else if (origWindowNameSet && origWindowNameIsOwn && ownNameDesc.configurable !== false) {
+          try {
+            _ObjectDefineProperty(target, "name", {
+              get: origWindowNameGet,
+              set: origWindowNameSet,
+              enumerable: origWindowNameDesc?.enumerable ?? true,
+              configurable: origWindowNameDesc?.configurable ?? true,
+            });
+          } catch { /* ignore */ }
+        } else if (ownNameDesc.configurable !== false || ("value" in ownNameDesc && ownNameDesc.writable !== false)) {
+          try {
+            _ObjectDefineProperty(target, "name", {
+              value: "",
+              writable: "value" in ownNameDesc ? ownNameDesc.writable : true,
+              enumerable: ownNameDesc.enumerable,
+              configurable: ownNameDesc.configurable,
+            });
+          } catch { /* ignore */ }
+        }
+      }
+    }
+    if (origWindowNameSet) {
+      try { _ReflectApply(origWindowNameSet, target, [""]); } catch { /* ignore */ }
+    }
+    if (origWindowStatusSet) {
+      try { _ReflectApply(origWindowStatusSet, target, [""]); } catch { /* ignore */ }
+    }
+    // Reset persistent Document/Selection/History/Location state (`Selection` ranges,
+    // `document.title`, `document.designMode`, `document.dir`, `history.scrollRestoration`,
+    // and same-document `location.hash`) so Epoch 1 mutations cannot persist across reused-frame evaluations.
+    if (doc) {
+      if (hasBaselineDocTitle && typeof baselineDocTitle === "string") {
+        try {
+          if (origDocTitleSet) {
+            _ReflectApply(origDocTitleSet, doc, [baselineDocTitle]);
+          } else {
+            doc.title = baselineDocTitle;
+          }
+        } catch { /* ignore */ }
+      }
+      if (origDocGetSelection && origSelRemoveAllRanges) {
+        try {
+          const sel = _ReflectApply(origDocGetSelection, doc, []);
+          if (sel && typeof sel === "object") {
+            _ReflectApply(origSelRemoveAllRanges, sel, []);
+          }
+        } catch { /* ignore */ }
+      }
+      if (origDocDesignModeSet) {
+        try { _ReflectApply(origDocDesignModeSet, doc, ["off"]); } catch { /* ignore */ }
+      }
+      if (origDocDirSet) {
+        try { _ReflectApply(origDocDirSet, doc, [""]); } catch { /* ignore */ }
+      }
+    }
+    if (capturedHistory && origHistoryScrollRestorationSet) {
+      try { _ReflectApply(origHistoryScrollRestorationSet, capturedHistory, ["auto"]); } catch { /* ignore */ }
+    }
+    if (capturedLocation && origLocationHashGet && origLocationHashSet) {
+      try {
+        const curHash = _ReflectApply(origLocationHashGet, capturedLocation, []);
+        if (typeof curHash === "string" && curHash.length > 0) {
+          _ReflectApply(origLocationHashSet, capturedLocation, [""]);
+        }
+      } catch { /* ignore */ }
+    }
+    // Clear V8's legacy `RegExp` static accessors (`$1`–`$9`, `input`, `lastMatch`, etc.)
+    // so strings matched in Epoch 1 cannot persist into Epoch 2+.
+    try {
+      _ReflectApply(_RegExpExec, _EMPTY_REGEXP, [""]);
+    } catch { /* ignore */ }
   };
 
   return {
     activate() {
       if (active) return;
       active = true;
+      captureBaselineTitle();
       lockBlockedMessageHandlers();
     },
     resetEpoch() {
+      // Advance `epoch` first so prior-epoch callbacks (e.g. `Animation.oncancel` fired synchronously
+      // by `anim.cancel()`) are immediately inert; hold `inEpochReset = true` while clearing inline
+      // handlers and pruning untrusted DOM nodes so no synchronous removal lifecycle callback can
+      // register listeners or handlers, then advance `epoch` again and revoke all active listeners.
+      epoch++;
+      inEpochReset = true;
+      try {
+        clearInlineHandlers();
+      } finally {
+        inEpochReset = false;
+      }
       epoch++;
       const iter = _ReflectApply(_SetValues, activeListeners, []) as IterableIterator<ListenerEntry>;
       for (;;) {
@@ -2700,7 +4668,6 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         }
       }
       _ReflectApply(_SetClear, activeListeners, []);
-      clearInlineHandlers();
     },
     addHostListener(eventTarget, type, listener, options) {
       if (origAdd) {
@@ -2711,6 +4678,1284 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     },
     getEpoch() {
       return epoch;
+    },
+  };
+}
+
+export interface InstallReusedFrameAsyncGuardsOptions {
+  /** Human-readable context name (e.g. "Hydra" or "Strudel"). */
+  label: string;
+  /** Returns the current evaluation/sketch epoch; promises whose creation epoch no longer matches never settle. */
+  getEpoch: () => number;
+  /** Optional predicate returning false when the frame is stopped or settling. */
+  isActive?: () => boolean;
+  /** Also epoch-gate global `fetch()` (safe for Hydra and Strudel). Defaults to true. */
+  scopeFetch?: boolean;
+  /** Optional target object (defaults to `globalThis`) for unit testing. */
+  target?: Record<string, unknown>;
+}
+
+/**
+ * Epoch-gate native background-thread Promise/stream APIs and disable unused WebCrypto
+ * (`crypto.subtle` / `SubtleCrypto`) in long-lived reused desktop frames (`hydra/main.ts`,
+ * `strudel/main.ts`) so untrusted Epoch 1 code cannot schedule cross-epoch macrotasks via
+ * `Blob.prototype.{arrayBuffer,text,bytes,stream}`, `Response.prototype.{arrayBuffer,text,json,bytes,blob}`,
+ * `Request.prototype.{arrayBuffer,text,json,bytes,blob}`, `ReadableStream*Reader.prototype.read`,
+ * `fetch()`, or `crypto.subtle.*` that outlive `stop` or `resetEpoch()`.
+ *
+ * When a call's epoch becomes stale before completion, the returned Promise intentionally
+ * stays pending (never invoking `.then()`, `.catch()`, or `.finally()`).
+ */
+export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuardsOptions): void {
+  const target = opts.target ?? (globalThis as unknown as Record<string, unknown>);
+  const getEpoch = opts.getEpoch;
+  const isActive = opts.isActive;
+  const scopeFetch = opts.scopeFetch ?? true;
+
+  const isCurrent = (ownerEpoch: number): boolean =>
+    getEpoch() === ownerEpoch && (isActive ? isActive() : true);
+
+  const wrapAsyncMethod = (obj: object | undefined, key: string): void => {
+    if (!obj) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(obj, key);
+    if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+    const orig = desc.value as (...args: unknown[]) => unknown;
+    _ObjectDefineProperty(obj, key, {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable ?? true,
+      value(this: unknown, ...args: unknown[]) {
+        if (isActive && !isActive()) {
+          return new _Promise<unknown>(() => {});
+        }
+        const ownerEpoch = getEpoch();
+        const result = _ReflectApply(orig, this, args);
+        if (!result || (typeof result !== "object" && typeof result !== "function")) {
+          return result;
+        }
+        if (typeof (result as Promise<unknown>).then !== "function") {
+          return result;
+        }
+        return new _Promise<unknown>((resolve, reject) => {
+          safePromiseThen(
+            result as Promise<unknown>,
+            (val: unknown) => {
+              if (!isCurrent(ownerEpoch)) return;
+              resolve(val);
+            },
+            (err: unknown) => {
+              if (!isCurrent(ownerEpoch)) return;
+              reject(err);
+            },
+          );
+        });
+      },
+    });
+  };
+
+  // Disable unused WebCrypto (`SubtleCrypto` / `crypto.subtle`) — neither Hydra nor Strudel
+  // uses SubtleCrypto, and its background-thread Promises can drive cross-epoch loops.
+  try {
+    const subtleDesc = _ObjectGetOwnPropertyDescriptor(target, "SubtleCrypto");
+    if (!subtleDesc || subtleDesc.configurable !== false) {
+      _ObjectDefineProperty(target, "SubtleCrypto", {
+        value: undefined,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+  } catch {
+    /* ignore */
+  }
+  const CryptoCtor = target.Crypto as { prototype?: object } | undefined;
+  if (CryptoCtor?.prototype) {
+    try {
+      const desc = _ObjectGetOwnPropertyDescriptor(CryptoCtor.prototype, "subtle");
+      if (desc && desc.configurable !== false) {
+        _ObjectDefineProperty(CryptoCtor.prototype, "subtle", {
+          configurable: false,
+          enumerable: desc.enumerable ?? true,
+          get: () => undefined,
+        });
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  const cryptoObj = target.crypto as object | undefined;
+  if (cryptoObj && typeof cryptoObj === "object") {
+    try {
+      const ownDesc = _ObjectGetOwnPropertyDescriptor(cryptoObj, "subtle");
+      if (ownDesc && ownDesc.configurable !== false) {
+        _ObjectDefineProperty(cryptoObj, "subtle", {
+          configurable: false,
+          enumerable: ownDesc.enumerable ?? true,
+          get: () => undefined,
+        });
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const BlobCtor = target.Blob as { prototype?: object } | undefined;
+  if (BlobCtor?.prototype) {
+    for (const m of ["arrayBuffer", "text", "bytes"] as const) {
+      wrapAsyncMethod(BlobCtor.prototype, m);
+    }
+  }
+  const ResponseCtor = target.Response as { prototype?: object } | undefined;
+  if (ResponseCtor?.prototype) {
+    for (const m of ["arrayBuffer", "text", "json", "bytes", "blob", "formData"] as const) {
+      wrapAsyncMethod(ResponseCtor.prototype, m);
+    }
+  }
+  const RequestCtor = target.Request as { prototype?: object } | undefined;
+  if (RequestCtor?.prototype) {
+    for (const m of ["arrayBuffer", "text", "json", "bytes", "blob", "formData"] as const) {
+      wrapAsyncMethod(RequestCtor.prototype, m);
+    }
+  }
+  const wrapAsyncGetter = (obj: object | undefined, key: string): void => {
+    if (!obj) return;
+    const desc = _ObjectGetOwnPropertyDescriptor(obj, key);
+    if (!desc || typeof desc.get !== "function" || desc.configurable === false) return;
+    const origGet = desc.get;
+    _ObjectDefineProperty(obj, key, {
+      configurable: false,
+      enumerable: desc.enumerable ?? true,
+      get(this: unknown) {
+        if (isActive && !isActive()) {
+          return new _Promise<unknown>(() => {});
+        }
+        const ownerEpoch = getEpoch();
+        const result = _ReflectApply(origGet, this, []);
+        if (!result || (typeof result !== "object" && typeof result !== "function")) {
+          return result;
+        }
+        if (typeof (result as Promise<unknown>).then !== "function") {
+          return result;
+        }
+        return new _Promise<unknown>((resolve, reject) => {
+          safePromiseThen(
+            result as Promise<unknown>,
+            (val: unknown) => {
+              if (!isCurrent(ownerEpoch)) return;
+              resolve(val);
+            },
+            (err: unknown) => {
+              if (!isCurrent(ownerEpoch)) return;
+              reject(err);
+            },
+          );
+        });
+      },
+    });
+  };
+  const FontFaceSetCtor = target.FontFaceSet as { prototype?: object } | undefined;
+  if (FontFaceSetCtor?.prototype) {
+    wrapAsyncMethod(FontFaceSetCtor.prototype, "load");
+    wrapAsyncGetter(FontFaceSetCtor.prototype, "ready");
+  }
+  // Seal FormData, FontFaceSet, FontFace, and the persistent `document.fonts` singleton so
+  // untrusted code cannot attach `.then` getters that execute synchronously during native
+  // Promise resolution (`Response/Request.prototype.formData()`, `document.fonts.ready`)
+  // before `wrapAsyncMethod`/`wrapAsyncGetter`'s `isCurrent(ownerEpoch)` check runs.
+  const sealAsyncResultType = (ctor: unknown): void => {
+    if (typeof ctor !== "function") return;
+    const proto = (ctor as { prototype?: unknown }).prototype;
+    if (proto && typeof proto === "object") {
+      try {
+        if (_ObjectIsExtensible(proto)) _ObjectPreventExtensions(proto);
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      if (_ObjectIsExtensible(ctor)) _ObjectPreventExtensions(ctor);
+    } catch {
+      /* ignore */
+    }
+  };
+  sealAsyncResultType(target.FormData);
+  sealAsyncResultType(target.FontFaceSet);
+  sealAsyncResultType(target.FontFace);
+  if (_capturedFontFaceProto) {
+    try {
+      if (_ObjectIsExtensible(_capturedFontFaceProto)) _ObjectPreventExtensions(_capturedFontFaceProto);
+    } catch {
+      /* ignore */
+    }
+  }
+  const docForFonts = target.document as { fonts?: unknown } | undefined;
+  const fontsSingleton = docForFonts && typeof docForFonts === "object" ? docForFonts.fonts : undefined;
+  if (fontsSingleton && typeof fontsSingleton === "object") {
+    try {
+      if (_ObjectIsExtensible(fontsSingleton)) {
+        const td = _ObjectGetOwnPropertyDescriptor(fontsSingleton, "then");
+        if (!td || td.configurable !== false) {
+          _ObjectDefineProperty(fontsSingleton, "then", {
+            value: undefined,
+            writable: false,
+            configurable: false,
+            enumerable: false,
+          });
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (_ObjectIsExtensible(fontsSingleton)) _ObjectPreventExtensions(fontsSingleton);
+    } catch {
+      /* ignore */
+    }
+  }
+  const DefaultReaderCtor = target.ReadableStreamDefaultReader as { prototype?: object } | undefined;
+  if (DefaultReaderCtor?.prototype) {
+    wrapAsyncMethod(DefaultReaderCtor.prototype, "read");
+    wrapAsyncMethod(DefaultReaderCtor.prototype, "cancel");
+    wrapAsyncGetter(DefaultReaderCtor.prototype, "closed");
+  }
+  const ByobReaderCtor = target.ReadableStreamBYOBReader as { prototype?: object } | undefined;
+  if (ByobReaderCtor?.prototype) {
+    wrapAsyncMethod(ByobReaderCtor.prototype, "read");
+    wrapAsyncMethod(ByobReaderCtor.prototype, "cancel");
+    wrapAsyncGetter(ByobReaderCtor.prototype, "closed");
+  }
+  const WriterCtor = target.WritableStreamDefaultWriter as { prototype?: object } | undefined;
+  if (WriterCtor?.prototype) {
+    for (const m of ["write", "close", "abort"] as const) {
+      wrapAsyncMethod(WriterCtor.prototype, m);
+    }
+    wrapAsyncGetter(WriterCtor.prototype, "ready");
+    wrapAsyncGetter(WriterCtor.prototype, "closed");
+  }
+  const wrappedAsyncIterProtos = new _WeakSet<object>();
+  const wrapStreamAsyncIteratorProto = (iterProto: object | null | undefined): void => {
+    if (!iterProto || typeof iterProto !== "object") return;
+    if (_ReflectApply(_WeakSetHas, wrappedAsyncIterProtos, [iterProto]) as boolean) return;
+    let wrappedAny = false;
+    for (const methodName of ["next", "return"] as const) {
+      const mDesc = _ObjectGetOwnPropertyDescriptor(iterProto, methodName);
+      if (!mDesc || typeof mDesc.value !== "function" || mDesc.configurable === false) continue;
+      const origProtoFn = mDesc.value as (...a: unknown[]) => Promise<IteratorResult<unknown>>;
+      _ObjectDefineProperty(iterProto, methodName, {
+        configurable: false,
+        writable: false,
+        enumerable: mDesc.enumerable ?? false,
+        value(this: unknown, ...stepArgs: unknown[]) {
+          if (isActive && !isActive()) return new _Promise<IteratorResult<unknown>>(() => {});
+          const ownerEpoch = getEpoch();
+          const p = _ReflectApply(origProtoFn, this, stepArgs);
+          if (!p || (typeof p !== "object" && typeof p !== "function") || typeof (p as Promise<unknown>).then !== "function") {
+            return p;
+          }
+          return new _Promise<IteratorResult<unknown>>((resolve, reject) => {
+            safePromiseThen(
+              p,
+              (val: IteratorResult<unknown>) => {
+                if (!isCurrent(ownerEpoch)) return;
+                resolve(val);
+              },
+              (err: unknown) => {
+                if (!isCurrent(ownerEpoch)) return;
+                reject(err);
+              },
+            );
+          });
+        },
+      });
+      wrappedAny = true;
+    }
+    if (wrappedAny) {
+      _ReflectApply(_WeakSetAdd, wrappedAsyncIterProtos, [iterProto]);
+    }
+  };
+  const wrapStreamAsyncIteratorFactory = (proto: object, key: string | symbol): void => {
+    const iterDesc = _ObjectGetOwnPropertyDescriptor(proto, key);
+    if (!iterDesc || typeof iterDesc.value !== "function" || iterDesc.configurable === false) return;
+    const origFactory = iterDesc.value as (this: ReadableStream, ...args: unknown[]) => AsyncIterator<unknown>;
+    _ObjectDefineProperty(proto, key, {
+      configurable: false,
+      writable: false,
+      enumerable: iterDesc.enumerable ?? false,
+      value(this: ReadableStream, ...args: unknown[]) {
+        const iter = _ReflectApply(origFactory, this, args) as AsyncIterator<unknown>;
+        if (iter && typeof iter === "object") {
+          const iterProto = _ObjectGetPrototypeOf(iter);
+          if (iterProto && iterProto !== Object.prototype) {
+            wrapStreamAsyncIteratorProto(iterProto);
+          }
+          for (const methodName of ["next", "return"] as const) {
+            const ownDesc = _ObjectGetOwnPropertyDescriptor(iter, methodName);
+            // If the prototype already provides our locked epoch-gated wrapper and `iter` has no
+            // own override, no own property is needed; otherwise wrap own methods too.
+            if (!ownDesc && iterProto && (_ReflectApply(_WeakSetHas, wrappedAsyncIterProtos, [iterProto]) as boolean)) {
+              continue;
+            }
+            const origFn = (iter as unknown as Record<string, unknown>)[methodName];
+            if (typeof origFn !== "function") continue;
+            _ObjectDefineProperty(iter, methodName, {
+              configurable: false,
+              writable: false,
+              enumerable: false,
+              value(...stepArgs: unknown[]) {
+                if (isActive && !isActive()) return new _Promise<IteratorResult<unknown>>(() => {});
+                const ownerEpoch = getEpoch();
+                const p = _ReflectApply(origFn as (...a: unknown[]) => Promise<IteratorResult<unknown>>, iter, stepArgs);
+                return new _Promise<IteratorResult<unknown>>((resolve, reject) => {
+                  safePromiseThen(
+                    p,
+                    (val: IteratorResult<unknown>) => {
+                      if (!isCurrent(ownerEpoch)) return;
+                      resolve(val);
+                    },
+                    (err: unknown) => {
+                      if (!isCurrent(ownerEpoch)) return;
+                      reject(err);
+                    },
+                  );
+                });
+              },
+            });
+          }
+        }
+        return iter;
+      },
+    });
+  };
+  const wrapStreamCallbackDict = (
+    raw: unknown,
+    callbackKeys: readonly string[],
+    ownerEpoch: number,
+    staleReturn: unknown = undefined,
+    abortOnStaleKeys?: readonly string[],
+  ): unknown => {
+    if (!raw || (typeof raw !== "object" && typeof raw !== "function")) return raw;
+    const rec = raw as Record<string, unknown>;
+    const copy = _ObjectCreate(null) as Record<string, unknown>;
+    const seenOwn = new _Set<string>();
+    const abortSet = abortOnStaleKeys ? new _Set<string>(abortOnStaleKeys) : null;
+    const ownKeys = _ObjectGetOwnPropertyNames(rec);
+    for (let i = 0; i < ownKeys.length; i++) {
+      const k = ownKeys[i];
+      copy[k] = rec[k];
+      _ReflectApply(_SetAdd, seenOwn, [k]);
+    }
+    for (let i = 0; i < callbackKeys.length; i++) {
+      const ck = callbackKeys[i];
+      // Read each property at most once: reuse the already-captured own value so a stateful
+      // getter cannot return a raw function on the first read and `undefined` on the second.
+      const val = (_ReflectApply(_SetHas, seenOwn, [ck]) as boolean) ? copy[ck] : rec[ck];
+      if (typeof val === "function") {
+        const shouldThrowOnStale = Boolean(abortSet && (_ReflectApply(_SetHas, abortSet, [ck]) as boolean));
+        copy[ck] = function (this: unknown, ...cbArgs: unknown[]) {
+          if (!isCurrent(ownerEpoch)) {
+            if (shouldThrowOnStale) {
+              throw new _Error("Stream from a prior evaluation is closed.");
+            }
+            return staleReturn;
+          }
+          return _ReflectApply(val as (...a: unknown[]) => unknown, rec, cbArgs);
+        };
+      }
+    }
+    return copy;
+  };
+  const wrapStreamCtor = (
+    ctorKey: string,
+    callbackKeys: readonly string[],
+    strategyArgIndices: readonly number[],
+    abortOnStaleKeys?: readonly string[],
+  ): void => {
+    const desc = _ObjectGetOwnPropertyDescriptor(target, ctorKey);
+    const OrigCtor = target[ctorKey] as (new (...args: unknown[]) => object) | undefined;
+    if (!OrigCtor || typeof OrigCtor !== "function" || (desc && desc.configurable === false)) return;
+    const WrappedCtor: new (...args: unknown[]) => object = new _Proxy(OrigCtor, {
+      construct(origTarget, argArray, newTarget): object {
+        if (isActive && !isActive()) {
+          throw new _TypeError(`${ctorKey} construction is disabled while stopped.`);
+        }
+        const ownerEpoch = getEpoch();
+        const nt = newTarget === WrappedCtor ? origTarget : newTarget;
+        const fwd: unknown[] = [];
+        for (let i = 0; i < argArray.length; i++) fwd[i] = argArray[i];
+        if (fwd.length > 0 && fwd[0] !== undefined && fwd[0] !== null) {
+          fwd[0] = wrapStreamCallbackDict(fwd[0], callbackKeys, ownerEpoch, undefined, abortOnStaleKeys);
+        }
+        for (let si = 0; si < strategyArgIndices.length; si++) {
+          const idx = strategyArgIndices[si];
+          if (fwd.length > idx && fwd[idx] !== undefined && fwd[idx] !== null) {
+            fwd[idx] = wrapStreamCallbackDict(fwd[idx], ["size"], ownerEpoch, 0);
+          }
+        }
+        return _ReflectConstruct(origTarget, fwd, nt) as object;
+      },
+    });
+    try {
+      const proto = OrigCtor.prototype as object | undefined;
+      if (proto) {
+        const cDesc = _ObjectGetOwnPropertyDescriptor(proto, "constructor");
+        if (!cDesc || cDesc.configurable !== false) {
+          // Use a non-configurable accessor (no-op setter) instead of a read-only data property:
+          // Node 22's `createReadableStream` executes `stream.constructor = ReadableStream` in
+          // strict mode, which throws on a non-writable prototype property and would leak the
+          // unwrapped constructor onto `stream` if `writable: true` were used.
+          _ObjectDefineProperty(proto, "constructor", {
+            get: () => WrappedCtor,
+            set: () => {},
+            configurable: false,
+            enumerable: false,
+          });
+        }
+      }
+      _ObjectDefineProperty(target, ctorKey, {
+        value: WrappedCtor,
+        writable: false,
+        configurable: false,
+        enumerable: desc?.enumerable ?? false,
+      });
+    } catch {
+      /* ignore */
+    }
+  };
+  const ReadableStreamCtor = target.ReadableStream as (
+    (new () => { values?: () => unknown; [_SymbolAsyncIterator]?: () => unknown }) &
+    { prototype?: object; from?: unknown } &
+    Record<string, unknown>
+  ) | undefined;
+  if (typeof ReadableStreamCtor === "function") {
+    // Proactively obtain and lock `%ReadableStreamAsyncIteratorPrototype%.{next,return}` before
+    // untrusted code can extract raw prototype methods via `Object.getPrototypeOf(stream.values()).next`.
+    try {
+      const probeStream = new ReadableStreamCtor();
+      const probeIter =
+        typeof probeStream.values === "function"
+          ? probeStream.values()
+          : typeof probeStream[_SymbolAsyncIterator] === "function"
+            ? probeStream[_SymbolAsyncIterator]()
+            : null;
+      if (probeIter && typeof probeIter === "object") {
+        const probeProto = _ObjectGetPrototypeOf(probeIter);
+        if (probeProto && probeProto !== Object.prototype) {
+          wrapStreamAsyncIteratorProto(probeProto);
+        }
+      }
+    } catch {
+      /* ignore non-constructible mock */
+    }
+  }
+  if (ReadableStreamCtor?.prototype) {
+    wrapStreamAsyncIteratorFactory(ReadableStreamCtor.prototype, _SymbolAsyncIterator);
+    wrapStreamAsyncIteratorFactory(ReadableStreamCtor.prototype, "values");
+    wrapAsyncMethod(ReadableStreamCtor.prototype, "pipeTo");
+    wrapAsyncMethod(ReadableStreamCtor.prototype, "cancel");
+  }
+  if (ReadableStreamCtor && typeof ReadableStreamCtor.from === "function") {
+    const fromDesc = _ObjectGetOwnPropertyDescriptor(ReadableStreamCtor, "from");
+    if (fromDesc && typeof fromDesc.value === "function" && fromDesc.configurable !== false) {
+      const origFrom = fromDesc.value as (...args: unknown[]) => unknown;
+      const wrapIterObj = (iter: object | ((...args: never[]) => unknown), ownerEpoch: number, isAsync: boolean): object => {
+        const rec = iter as unknown as Record<string, unknown>;
+        const out = _ObjectCreate(null) as Record<PropertyKey, unknown>;
+        const doneResult = () =>
+          isAsync
+            ? _ReflectApply(_PromiseResolve, _Promise, [{ value: undefined, done: true }])
+            : { value: undefined, done: true };
+        for (const m of ["next", "return", "throw"] as const) {
+          const fn = rec[m];
+          if (typeof fn === "function") {
+            out[m] = function (this: unknown, ...mArgs: unknown[]) {
+              if (!isCurrent(ownerEpoch)) return doneResult();
+              const res = _ReflectApply(fn as (...a: unknown[]) => unknown, iter, mArgs);
+              if (!isAsync || !res || (typeof res !== "object" && typeof res !== "function")) return res;
+              if (typeof (res as Promise<unknown>).then !== "function") return res;
+              return new _Promise<unknown>((resolve, reject) => {
+                safePromiseThen(
+                  res as Promise<unknown>,
+                  (val: unknown) => {
+                    if (!isCurrent(ownerEpoch)) {
+                      resolve({ value: undefined, done: true });
+                      return;
+                    }
+                    resolve(val);
+                  },
+                  (err: unknown) => {
+                    if (!isCurrent(ownerEpoch)) {
+                      resolve({ value: undefined, done: true });
+                      return;
+                    }
+                    reject(err);
+                  },
+                );
+              });
+            };
+          }
+        }
+        return out;
+      };
+      _ObjectDefineProperty(ReadableStreamCtor, "from", {
+        configurable: false,
+        writable: false,
+        enumerable: fromDesc.enumerable ?? true,
+        value(this: unknown, asyncIterable: unknown) {
+          if (isActive && !isActive()) {
+            throw new _TypeError("ReadableStream.from is disabled while stopped.");
+          }
+          const ownerEpoch = getEpoch();
+          let wrappedIterable = asyncIterable;
+          if (asyncIterable && (typeof asyncIterable === "object" || typeof asyncIterable === "function")) {
+            const src = asyncIterable as Record<PropertyKey, unknown>;
+            const asyncMethod = src[_SymbolAsyncIterator];
+            const syncMethod = src[_SymbolIterator];
+            if (typeof asyncMethod === "function") {
+              wrappedIterable = {
+                [_SymbolAsyncIterator]() {
+                  if (!isCurrent(ownerEpoch)) {
+                    return {
+                      next: () => _ReflectApply(_PromiseResolve, _Promise, [{ value: undefined, done: true }]),
+                    };
+                  }
+                  const it = _ReflectApply(asyncMethod as () => unknown, asyncIterable, []);
+                  return it && (typeof it === "object" || typeof it === "function")
+                    ? wrapIterObj(it as object | ((...args: never[]) => unknown), ownerEpoch, true)
+                    : it;
+                },
+              };
+            } else if (typeof syncMethod === "function") {
+              wrappedIterable = {
+                [_SymbolIterator]() {
+                  if (!isCurrent(ownerEpoch)) {
+                    return { next: () => ({ value: undefined, done: true }) };
+                  }
+                  const it = _ReflectApply(syncMethod as () => unknown, asyncIterable, []);
+                  return it && (typeof it === "object" || typeof it === "function")
+                    ? wrapIterObj(it as object | ((...args: never[]) => unknown), ownerEpoch, false)
+                    : it;
+                },
+              };
+            } else {
+              // Fail closed instead of passing the raw object to native `origFrom`: a stateful
+              // `[Symbol.asyncIterator]` / `[Symbol.iterator]` getter could return `undefined` on
+              // the first read and a raw unwrapped iterator factory on native `origFrom`'s second read.
+              throw new _TypeError("ReadableStream.from requires an iterable or async iterable.");
+            }
+          }
+          return _ReflectApply(origFrom, this === target.ReadableStream ? ReadableStreamCtor : this, [wrappedIterable]);
+        },
+      });
+    }
+  }
+  const WritableStreamCtor = target.WritableStream as { prototype?: object } | undefined;
+  if (WritableStreamCtor?.prototype) {
+    wrapAsyncMethod(WritableStreamCtor.prototype, "close");
+    wrapAsyncMethod(WritableStreamCtor.prototype, "abort");
+  }
+  wrapStreamCtor("ReadableStream", ["start", "pull", "cancel"], [1], ["pull"]);
+  wrapStreamCtor("WritableStream", ["start", "write", "close", "abort"], [1], ["write"]);
+  wrapStreamCtor("TransformStream", ["start", "transform", "flush", "cancel"], [1, 2], ["transform"]);
+  if (scopeFetch) {
+    wrapAsyncMethod(target, "fetch");
+  }
+}
+
+export interface InstallGlobalDefineGuardOptions {
+  target?: Record<string, unknown>;
+  label: string;
+}
+
+export interface GlobalDefineGuardController {
+  enable(): void;
+  /** Delete any own properties (including Symbols) added to global prototypes like WindowProperties since enable(). */
+  scrubBlockedProtos(): void;
+}
+
+/**
+ * Prevent untrusted scripts in reused frames from installing persistent non-configurable
+ * properties on `globalThis`, sealing/freezing `globalThis`, or defining properties on
+ * exotic global prototypes (`Window.prototype` / `WindowProperties`) that survive
+ * `scrubUntrustedGlobals()`.
+ *
+ * Call BEFORE `lockSandboxBuiltins()` so `Object` and `Reflect` seal these wrappers
+ * non-configurably, then invoke `enable()` once host bootstrap finishes.
+ */
+export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions): GlobalDefineGuardController {
+  const target = (opts.target ?? globalThis) as object & Record<string, unknown>;
+  const label = opts.label;
+  const targetObject = (target.Object as typeof Object | undefined) ?? Object;
+  const targetReflect = (target.Reflect as typeof Reflect | undefined) ?? Reflect;
+  const targetObjectProto = targetObject.prototype ?? _ObjectProto;
+  const origDefineProperty = targetObject.defineProperty ?? _ObjectDefineProperty;
+  const origDefineProperties = targetObject.defineProperties ?? _ObjectDefineProperties;
+  const origAssign = targetObject.assign ?? _ObjectAssign;
+  const origSeal = targetObject.seal ?? _ObjectSeal;
+  const origFreeze = targetObject.freeze ?? _ObjectFreeze;
+  const origPreventExtensions = targetObject.preventExtensions ?? _ObjectPreventExtensions;
+  const origSetPrototypeOf = targetObject.setPrototypeOf ?? _ObjectSetPrototypeOf;
+  const origReflectDefineProperty = targetReflect.defineProperty ?? _ReflectDefineProperty;
+  const origReflectPreventExtensions = targetReflect.preventExtensions ?? _ReflectPreventExtensions;
+  const origReflectSet = targetReflect.set ?? _ReflectSet;
+  const origReflectSetPrototypeOf = targetReflect.setPrototypeOf ?? _ReflectSetPrototypeOf;
+  const origDefineGetter = _ObjectGetOwnPropertyDescriptor(targetObjectProto, "__defineGetter__")?.value as
+    | ((this: unknown, prop: PropertyKey, fn: () => unknown) => void)
+    | undefined;
+  const origDefineSetter = _ObjectGetOwnPropertyDescriptor(targetObjectProto, "__defineSetter__")?.value as
+    | ((this: unknown, prop: PropertyKey, fn: (v: unknown) => void) => void)
+    | undefined;
+
+  // Track every prototype in `target`'s chain below `Object.prototype` (e.g. `Window.prototype`,
+  // `WindowProperties`, `EventTarget.prototype`). In Chromium, `WindowProperties` rejects
+  // `Object.preventExtensions` yet still permits defining Symbol properties unless guarded here.
+  const blockedGlobalProtos = new _Set<object>();
+  const initialBlockedProtoKeys = new _Map<object, Set<PropertyKey>>();
+  // Also track persistent Blink legacy platform objects (HTMLCollection, NodeList, NamedNodeMap,
+  // DOMTokenList, CSSStyleDeclaration, StyleSheetList, ObservableArray `adoptedStyleSheets`,
+  // PluginArray, MimeTypeArray, HTMLAllCollection, DOMStringList `location.ancestorOrigins`)
+  // that reject `Object.preventExtensions()` per WebIDL §3.9.4, plus dynamically cached live
+  // collections returned by `getElementsByTagName*`/`getElementsByClassName`/`getElementsByName`
+  // on persistent baseline nodes, so untrusted code cannot pin non-configurable expandos or
+  // persist expandos across epochs.
+  const guardedHostCollections = new _Set<object>();
+  const initialHostCollectionKeys = new _Map<object, Set<PropertyKey>>();
+  const baselineNodes = new _WeakSet<object>();
+  const guardedDynamicCollections = new _WeakSet<object>();
+  const activeDynamicCollections = new _Set<object>();
+  const MAX_DYNAMIC_HOST_COLLECTIONS = 512;
+  const _SetClear = Set.prototype.clear;
+  const _SetSizeGet = _ObjectGetOwnPropertyDescriptor(Set.prototype, "size")?.get;
+  const isCanonicalArrayIndex = (k: PropertyKey): boolean => {
+    if (typeof k !== "string") return false;
+    const n = _Number(k);
+    return n >= 0 && n <= 0xfffffffe && _MathFloor(n) === n && _String(n) === k;
+  };
+  const recordHostCollection = (obj: unknown): void => {
+    if (!obj || typeof obj !== "object") return;
+    if (obj === target || obj === targetObjectProto || obj === _ObjectProto) return;
+    try {
+      if (!_ObjectIsExtensible(obj)) return;
+    } catch {
+      return;
+    }
+    if (_ReflectApply(_SetHas, guardedHostCollections, [obj as object])) return;
+    _ReflectApply(_SetAdd, guardedHostCollections, [obj as object]);
+    const keySet = new _Set<PropertyKey>();
+    try {
+      const keys = _ReflectOwnKeys(obj);
+      for (let i = 0; i < keys.length; i++) {
+        _ReflectApply(_SetAdd, keySet, [keys[i]]);
+      }
+    } catch {
+      /* ignore */
+    }
+    _ReflectApply(_MapSet, initialHostCollectionKeys, [obj as object, keySet]);
+  };
+  const snapshotGuardedHostCollections = () => {
+    const doc = target.document as Record<string, unknown> | undefined;
+    if (doc && typeof doc === "object") {
+      _ReflectApply(_WeakSetAdd, baselineNodes, [doc as object]);
+      for (const k of [
+        "children",
+        "childNodes",
+        "scripts",
+        "links",
+        "images",
+        "forms",
+        "embeds",
+        "plugins",
+        "anchors",
+        "applets",
+        "all",
+        "styleSheets",
+        "adoptedStyleSheets",
+      ] as const) {
+        try {
+          recordHostCollection(doc[k]);
+        } catch {
+          /* ignore */
+        }
+      }
+      const MAX_HOST_DOM_DEPTH = 64;
+      const MAX_HOST_DOM_NODES = 4096;
+      const seenEls = new _WeakSet<object>();
+      let count = 0;
+      const walkNode = (node: unknown, depth: number): void => {
+        if (!node || typeof node !== "object") return;
+        if (_ReflectApply(_WeakSetHas, seenEls, [node as object])) return;
+        if (depth > MAX_HOST_DOM_DEPTH || count >= MAX_HOST_DOM_NODES) {
+          throw new _Error(`Baseline DOM exceeds host-collection guard bounds in ${label}.`);
+        }
+        _ReflectApply(_WeakSetAdd, seenEls, [node as object]);
+        _ReflectApply(_WeakSetAdd, baselineNodes, [node as object]);
+        count++;
+        const rec = node as Record<string, unknown>;
+        const isElement = rec.nodeType === 1;
+        if (isElement) {
+          for (const ek of [
+            "children",
+            "childNodes",
+            "attributes",
+            "classList",
+            "part",
+            "dataset",
+            "style",
+            "attributeStyleMap",
+          ] as const) {
+            try {
+              recordHostCollection(rec[ek]);
+            } catch {
+              /* ignore */
+            }
+          }
+          try {
+            const attrs = rec.attributes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+            if (attrs && typeof attrs === "object" && typeof attrs.length === "number" && attrs.length > 0) {
+              const an = attrs.length > 256 ? 256 : attrs.length;
+              for (let ai = 0; ai < an; ai++) {
+                let attrNode: unknown;
+                try {
+                  attrNode = typeof attrs.item === "function" ? attrs.item(ai) : attrs[ai];
+                } catch {
+                  continue;
+                }
+                if (attrNode && typeof attrNode === "object") {
+                  _ReflectApply(_WeakSetAdd, baselineNodes, [attrNode as object]);
+                  try {
+                    recordHostCollection((attrNode as Record<string, unknown>).childNodes);
+                  } catch {
+                    /* ignore */
+                  }
+                }
+              }
+            }
+          } catch {
+            /* ignore */
+          }
+        } else {
+          // Non-element baseline nodes (DocumentType, Text, Comment, ProcessingInstruction) still
+          // expose a live cached `.childNodes` NodeList in Blink that cannot be made non-extensible.
+          try {
+            recordHostCollection(rec.childNodes);
+          } catch {
+            /* ignore */
+          }
+        }
+        let cn: { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+        try {
+          cn = rec.childNodes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+        } catch {
+          return;
+        }
+        if (cn && typeof cn === "object" && typeof cn.length === "number" && cn.length > 0) {
+          const n = cn.length;
+          if (n > MAX_HOST_DOM_NODES) {
+            throw new _Error(`Baseline DOM exceeds host-collection guard bounds in ${label}.`);
+          }
+          for (let ci = 0; ci < n; ci++) {
+            let child: unknown;
+            try {
+              child = typeof cn.item === "function" ? cn.item(ci) : cn[ci];
+            } catch {
+              continue;
+            }
+            if (child && typeof child === "object") {
+              walkNode(child, depth + 1);
+            }
+          }
+        }
+      };
+      let docCn: { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+      try {
+        docCn = doc.childNodes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+      } catch {
+        docCn = undefined;
+      }
+      if (docCn && typeof docCn === "object" && typeof docCn.length === "number" && docCn.length > 0) {
+        const dn = docCn.length > 256 ? 256 : docCn.length;
+        for (let di = 0; di < dn; di++) {
+          let child: unknown;
+          try {
+            child = typeof docCn.item === "function" ? docCn.item(di) : docCn[di];
+          } catch {
+            continue;
+          }
+          walkNode(child, 0);
+        }
+      }
+      for (const rootKey of ["doctype", "documentElement", "head", "body"] as const) {
+        let rootNode: unknown;
+        try {
+          rootNode = doc[rootKey];
+        } catch {
+          continue;
+        }
+        walkNode(rootNode, 0);
+      }
+    }
+    const nav = target.navigator as Record<string, unknown> | undefined;
+    if (nav && typeof nav === "object") {
+      for (const nk of ["plugins", "mimeTypes"] as const) {
+        try {
+          const coll = nav[nk];
+          recordHostCollection(coll);
+          if (coll && typeof coll === "object") {
+            const list = coll as { length?: number; item?: (i: number) => unknown; [i: number]: unknown };
+            const count = typeof list.length === "number" && list.length > 0 ? (list.length > 256 ? 256 : list.length) : 0;
+            for (let li = 0; li < count; li++) {
+              try {
+                const entry = typeof list.item === "function" ? list.item(li) : list[li];
+                recordHostCollection(entry);
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    const loc = target.location as Record<string, unknown> | undefined;
+    if (loc && typeof loc === "object") {
+      try {
+        recordHostCollection(loc.ancestorOrigins);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  const snapshotBlockedProtos = () => {
+    let curProto = _ObjectGetPrototypeOf(target) as object | null;
+    let depth = 0;
+    while (curProto && curProto !== targetObjectProto && curProto !== _ObjectProto) {
+      if (++depth > 64) break;
+      if (!_ReflectApply(_SetHas, blockedGlobalProtos, [curProto])) {
+        _ReflectApply(_SetAdd, blockedGlobalProtos, [curProto]);
+      }
+      const keySet = new _Set<PropertyKey>();
+      try {
+        const keys = _ReflectOwnKeys(curProto);
+        for (let i = 0; i < keys.length; i++) {
+          _ReflectApply(_SetAdd, keySet, [keys[i]]);
+        }
+      } catch {
+        /* ignore */
+      }
+      _ReflectApply(_MapSet, initialBlockedProtoKeys, [curProto, keySet]);
+      curProto = _ObjectGetPrototypeOf(curProto) as object | null;
+    }
+    snapshotGuardedHostCollections();
+  };
+  snapshotBlockedProtos();
+
+  let enabled = false;
+
+  // Coerce `prop` via spec-exact `ToPropertyKey` ONCE so a stateful `toString()` /
+  // `[Symbol.toPrimitive]()` key cannot return a configurable existing key on the
+  // check read and a fresh key (defaulting to `configurable: false`) on the define.
+  const toPropertyKeyOnce = (prop: unknown): PropertyKey => {
+    if (typeof prop === "string" || typeof prop === "symbol") return prop;
+    const tmp = _ObjectCreate(null) as object;
+    _ObjectDefineProperty(tmp, prop as PropertyKey, {
+      value: 1,
+      configurable: true,
+      enumerable: true,
+    });
+    const keys = _ReflectOwnKeys(tmp);
+    return keys[0];
+  };
+
+  const snapshotSafeTargetDescriptor = (
+    hostObj: object,
+    key: PropertyKey,
+    rawDesc: unknown,
+  ): { ok: true; desc: PropertyDescriptor } | { ok: false } => {
+    if (!rawDesc || (typeof rawDesc !== "object" && typeof rawDesc !== "function")) {
+      return { ok: true, desc: rawDesc as PropertyDescriptor };
+    }
+    const src = rawDesc as Record<string, unknown>;
+    const snap = _ObjectCreate(null) as PropertyDescriptor;
+    const hasConfigurable = "configurable" in src;
+    if ("enumerable" in src) snap.enumerable = Boolean(src.enumerable);
+    if (hasConfigurable) snap.configurable = Boolean(src.configurable);
+    if ("value" in src) snap.value = src.value;
+    if ("writable" in src) snap.writable = Boolean(src.writable);
+    if ("get" in src) snap.get = src.get as PropertyDescriptor["get"];
+    if ("set" in src) snap.set = src.set as PropertyDescriptor["set"];
+    const existing = _ObjectGetOwnPropertyDescriptor(hostObj, key);
+    if (existing === undefined) {
+      if (snap.configurable !== true) return { ok: false };
+    } else {
+      if (snap.configurable === false) return { ok: false };
+      if (existing.configurable === false && snap.writable === false) return { ok: false };
+      if (!hasConfigurable && existing.configurable === true) {
+        snap.configurable = true;
+      }
+    }
+    return { ok: true, desc: snap };
+  };
+
+  const isGuardedHostCollection = (obj: unknown): boolean =>
+    Boolean(
+      obj &&
+        typeof obj === "object" &&
+        (_ReflectApply(_SetHas, guardedHostCollections, [obj as object]) ||
+          _ReflectApply(_WeakSetHas, guardedDynamicCollections, [obj as object])),
+    );
+
+  const isBlockedProtoTarget = (obj: unknown): boolean => {
+    if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return false;
+    if (_ReflectApply(_SetHas, blockedGlobalProtos, [obj as object])) return true;
+    let curProto = _ObjectGetPrototypeOf(target) as object | null;
+    let depth = 0;
+    while (curProto && curProto !== targetObjectProto && curProto !== _ObjectProto) {
+      if (++depth > 64) return true;
+      if (curProto === obj) return true;
+      curProto = _ObjectGetPrototypeOf(curProto) as object | null;
+    }
+    return false;
+  };
+
+  const wrapMethod = (host: object, name: string, fn: (...args: never[]) => unknown) => {
+    const desc = _ObjectGetOwnPropertyDescriptor(host, name);
+    if (!desc || desc.configurable === false) return;
+    _ObjectDefineProperty(host, name, {
+      configurable: true,
+      writable: true,
+      enumerable: desc.enumerable ?? false,
+      value: fn,
+    });
+  };
+
+  // Wrap live cached DOM collection getters on `Document.prototype` and `Element.prototype` so
+  // collections cached in Blink's `NodeListsNodeData` on persistent baseline nodes (`document`,
+  // `documentElement`, `head`, `body`, etc.) are guarded against non-configurable defines and
+  // scrubbed across epochs.
+  const recordDynamicHostCollection = (col: unknown): void => {
+    if (!col || typeof col !== "object") return;
+    const obj = col as object;
+    if (obj === target || obj === targetObjectProto || obj === _ObjectProto) return;
+    if (_ReflectApply(_SetHas, guardedHostCollections, [obj])) return;
+    if (!_ReflectApply(_SetHas, activeDynamicCollections, [obj])) {
+      const sz = _SetSizeGet ? (_ReflectApply(_SetSizeGet, activeDynamicCollections, []) as number) : 0;
+      if (sz >= MAX_DYNAMIC_HOST_COLLECTIONS) {
+        throw new _Error(`Live DOM collection cache limit (${MAX_DYNAMIC_HOST_COLLECTIONS}) exceeded in ${label}.`);
+      }
+      _ReflectApply(_SetAdd, activeDynamicCollections, [obj]);
+    }
+    _ReflectApply(_WeakSetAdd, guardedDynamicCollections, [obj]);
+  };
+  const wrapBaselineCollectionGetter = (proto: object | null | undefined, methodName: string) => {
+    if (!proto || typeof proto !== "object") return;
+    const desc = _ObjectGetOwnPropertyDescriptor(proto, methodName);
+    if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
+    const origFn = desc.value as (...args: unknown[]) => unknown;
+    _ObjectDefineProperty(proto, methodName, {
+      configurable: false,
+      writable: false,
+      enumerable: desc.enumerable ?? true,
+      value(this: unknown): unknown {
+        const res = _ReflectApply(origFn, this, arguments);
+        if (enabled && this && typeof this === "object" && _ReflectApply(_WeakSetHas, baselineNodes, [this as object])) {
+          recordDynamicHostCollection(res);
+        }
+        return res;
+      },
+    });
+  };
+  const targetDocProto =
+    typeof target.Document === "function"
+      ? ((target.Document as { prototype?: object }).prototype ?? null)
+      : null;
+  for (const m of ["getElementsByTagName", "getElementsByTagNameNS", "getElementsByClassName", "getElementsByName"] as const) {
+    wrapBaselineCollectionGetter(targetDocProto, m);
+  }
+  const targetElemProto =
+    typeof target.Element === "function"
+      ? ((target.Element as { prototype?: object }).prototype ?? null)
+      : null;
+  for (const m of ["getElementsByTagName", "getElementsByTagNameNS", "getElementsByClassName"] as const) {
+    wrapBaselineCollectionGetter(targetElemProto, m);
+  }
+
+  wrapMethod(
+    targetObject,
+    "defineProperty",
+    function defineProperty(obj: unknown, prop: PropertyKey, descriptor: PropertyDescriptor) {
+      if (enabled) {
+        if (isBlockedProtoTarget(obj)) {
+          throw new _TypeError(`Defining properties on global prototypes is disabled in ${label}.`);
+        }
+        if (obj === target || isGuardedHostCollection(obj)) {
+          const key = toPropertyKeyOnce(prop);
+          const check = snapshotSafeTargetDescriptor(obj as object, key, descriptor);
+          if (!check.ok) {
+            throw new _TypeError(
+              obj === target
+                ? `Defining non-configurable properties on globalThis is disabled in ${label}.`
+                : `Defining non-configurable properties on host singletons is disabled in ${label}.`,
+            );
+          }
+          return _ReflectApply(origDefineProperty, targetObject, [obj, key, check.desc]);
+        }
+      }
+      return _ReflectApply(origDefineProperty, targetObject, [obj as object, prop, descriptor]);
+    },
+  );
+
+  wrapMethod(
+    targetObject,
+    "defineProperties",
+    function defineProperties(obj: unknown, props: PropertyDescriptorMap & ThisType<unknown>) {
+      if (enabled) {
+        if (isBlockedProtoTarget(obj)) {
+          throw new _TypeError(`Defining properties on global prototypes is disabled in ${label}.`);
+        }
+        if ((obj === target || isGuardedHostCollection(obj)) && props != null && (typeof props === "object" || typeof props === "function")) {
+          const safeMap = _ObjectCreate(null) as PropertyDescriptorMap;
+          const keys = _ReflectOwnKeys(props);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            const pd = _ObjectGetOwnPropertyDescriptor(props, k);
+            if (!pd || !pd.enumerable) continue;
+            const check = snapshotSafeTargetDescriptor(obj as object, k, (props as Record<PropertyKey, unknown>)[k]);
+            if (!check.ok) {
+              throw new _TypeError(
+                obj === target
+                  ? `Defining non-configurable properties on globalThis is disabled in ${label}.`
+                  : `Defining non-configurable properties on host singletons is disabled in ${label}.`,
+              );
+            }
+            _ObjectDefineProperty(safeMap, k, {
+              value: check.desc,
+              enumerable: true,
+              configurable: true,
+              writable: true,
+            });
+          }
+          return _ReflectApply(origDefineProperties, targetObject, [obj, safeMap]);
+        }
+      }
+      return _ReflectApply(origDefineProperties, targetObject, [obj as object, props]);
+    },
+  );
+
+  wrapMethod(
+    targetReflect,
+    "defineProperty",
+    function defineProperty(obj: object, prop: PropertyKey, descriptor: PropertyDescriptor) {
+      if (enabled) {
+        if (isBlockedProtoTarget(obj)) return false;
+        if (obj === target || isGuardedHostCollection(obj)) {
+          const key = toPropertyKeyOnce(prop);
+          const check = snapshotSafeTargetDescriptor(obj, key, descriptor);
+          if (!check.ok) return false;
+          return _ReflectApply(origReflectDefineProperty, targetReflect, [obj, key, check.desc]);
+        }
+      }
+      return _ReflectApply(origReflectDefineProperty, targetReflect, [obj, prop, descriptor]);
+    },
+  );
+
+  wrapMethod(targetObject, "seal", function seal(obj: unknown) {
+    if (enabled && (obj === target || isBlockedProtoTarget(obj) || isGuardedHostCollection(obj))) {
+      throw new _TypeError(`Sealing globalThis, its prototypes, or host singletons is disabled in ${label}.`);
+    }
+    return _ReflectApply(origSeal, targetObject, [obj]);
+  });
+
+  wrapMethod(targetObject, "freeze", function freeze(obj: unknown) {
+    if (enabled && (obj === target || isBlockedProtoTarget(obj) || isGuardedHostCollection(obj))) {
+      throw new _TypeError(`Freezing globalThis, its prototypes, or host singletons is disabled in ${label}.`);
+    }
+    return _ReflectApply(origFreeze, targetObject, [obj]);
+  });
+
+  wrapMethod(targetObject, "preventExtensions", function preventExtensions(obj: unknown) {
+    if (enabled && (obj === target || isBlockedProtoTarget(obj) || isGuardedHostCollection(obj))) {
+      throw new _TypeError(`Preventing extensions on globalThis, its prototypes, or host singletons is disabled in ${label}.`);
+    }
+    return _ReflectApply(origPreventExtensions, targetObject, [obj]);
+  });
+
+  wrapMethod(targetReflect, "preventExtensions", function preventExtensions(obj: object) {
+    if (enabled && (obj === target || isBlockedProtoTarget(obj) || isGuardedHostCollection(obj))) return false;
+    return _ReflectApply(origReflectPreventExtensions, targetReflect, [obj]);
+  });
+
+  wrapMethod(targetObject, "setPrototypeOf", function setPrototypeOf(obj: unknown, proto: object | null) {
+    if (enabled && (obj === target || isBlockedProtoTarget(obj) || isGuardedHostCollection(obj))) {
+      throw new _TypeError(`Changing the prototype of globalThis, its prototypes, or host singletons is disabled in ${label}.`);
+    }
+    return _ReflectApply(origSetPrototypeOf, targetObject, [obj, proto]);
+  });
+
+  wrapMethod(targetReflect, "setPrototypeOf", function setPrototypeOf(obj: object, proto: object | null) {
+    if (enabled && (obj === target || isBlockedProtoTarget(obj) || isGuardedHostCollection(obj))) return false;
+    return _ReflectApply(origReflectSetPrototypeOf, targetReflect, [obj, proto]);
+  });
+
+  const protoAccessorDesc = _ObjectGetOwnPropertyDescriptor(targetObjectProto, "__proto__");
+  if (protoAccessorDesc && protoAccessorDesc.configurable !== false && typeof protoAccessorDesc.set === "function") {
+    const origProtoGet = protoAccessorDesc.get;
+    const origProtoSet = protoAccessorDesc.set;
+    _ObjectDefineProperty(targetObjectProto, "__proto__", {
+      configurable: true,
+      enumerable: protoAccessorDesc.enumerable ?? false,
+      get: origProtoGet,
+      set(this: unknown, proto: object | null) {
+        if (enabled && (this === target || isBlockedProtoTarget(this) || isGuardedHostCollection(this))) {
+          throw new _TypeError(
+            `Changing the prototype of globalThis, its prototypes, or host singletons is disabled in ${label}.`,
+          );
+        }
+        return _ReflectApply(origProtoSet, this, [proto]);
+      },
+    });
+  }
+
+  // Also block `Reflect.set`, `Object.assign`, and `Object.prototype.__defineGetter__`/`__defineSetter__`
+  // from installing own (including Symbol) properties or getters onto `WindowProperties` / global prototypes.
+  wrapMethod(
+    targetReflect,
+    "set",
+    function set(obj: object, prop: PropertyKey, value: unknown, ...rest: unknown[]) {
+      if (enabled && isBlockedProtoTarget(obj)) return false;
+      if (rest.length > 0) {
+        if (enabled && isBlockedProtoTarget(rest[0])) return false;
+        return _ReflectApply(origReflectSet, targetReflect, [obj, prop, value, rest[0]]);
+      }
+      return _ReflectApply(origReflectSet, targetReflect, [obj, prop, value]);
+    },
+  );
+
+  wrapMethod(targetObject, "assign", function assign(dst: unknown, ...sources: unknown[]) {
+    if (enabled && isBlockedProtoTarget(dst)) {
+      throw new _TypeError(`Mutating global prototypes via Object.assign is disabled in ${label}.`);
+    }
+    return _ReflectApply(origAssign, targetObject, [dst, ...sources]);
+  });
+
+  if (typeof origDefineGetter === "function") {
+    wrapMethod(targetObjectProto, "__defineGetter__", function __defineGetter__(this: unknown, prop: PropertyKey, fn: () => unknown) {
+      if (enabled && isBlockedProtoTarget(this)) {
+        throw new _TypeError(`Defining getters on global prototypes is disabled in ${label}.`);
+      }
+      return _ReflectApply(origDefineGetter, this, [prop, fn]);
+    });
+  }
+  if (typeof origDefineSetter === "function") {
+    wrapMethod(targetObjectProto, "__defineSetter__", function __defineSetter__(this: unknown, prop: PropertyKey, fn: (v: unknown) => void) {
+      if (enabled && isBlockedProtoTarget(this)) {
+        throw new _TypeError(`Defining setters on global prototypes is disabled in ${label}.`);
+      }
+      return _ReflectApply(origDefineSetter, this, [prop, fn]);
+    });
+  }
+
+  // Block creating a Proxy (or Proxy.revocable) targeting `globalThis` or any global prototype so
+  // untrusted code cannot forward `Object.defineProperty`/`Object.seal`/`Reflect.defineProperty`
+  // through a Proxy wrapper to bypass the identity checks above.
+  const targetProxy = target.Proxy as typeof Proxy | undefined;
+  const proxyGlobalDesc = _ObjectGetOwnPropertyDescriptor(target, "Proxy");
+  if (typeof targetProxy === "function" && (!proxyGlobalDesc || proxyGlobalDesc.configurable !== false)) {
+    const origRevocable = targetProxy.revocable;
+    if (typeof origRevocable === "function") {
+      wrapMethod(targetProxy, "revocable", function revocable(pTarget: object, handler: ProxyHandler<object>) {
+        if (enabled && (pTarget === target || isBlockedProtoTarget(pTarget) || isGuardedHostCollection(pTarget))) {
+          throw new _TypeError(`Creating a Proxy around globalThis or its prototypes is disabled in ${label}.`);
+        }
+        return _ReflectApply(origRevocable, targetProxy, [pTarget, handler]);
+      });
+    }
+    const guardedProxy: typeof Proxy = new _Proxy(targetProxy, {
+      construct(ctor, argArray, newTarget): object {
+        const pTarget = argArray[0];
+        if (enabled && (pTarget === target || isBlockedProtoTarget(pTarget) || isGuardedHostCollection(pTarget))) {
+          throw new _TypeError(`Creating a Proxy around globalThis or its prototypes is disabled in ${label}.`);
+        }
+        return _ReflectConstruct(ctor, argArray, newTarget === guardedProxy ? ctor : newTarget) as object;
+      },
+    });
+    _ObjectDefineProperty(target, "Proxy", {
+      configurable: true,
+      writable: true,
+      enumerable: proxyGlobalDesc?.enumerable ?? false,
+      value: guardedProxy,
+    });
+  }
+
+  return {
+    enable() {
+      snapshotBlockedProtos();
+      enabled = true;
+    },
+    scrubBlockedProtos() {
+      const iter = _ReflectApply(_SetValues, blockedGlobalProtos, []) as IterableIterator<object>;
+      for (;;) {
+        const step = _ReflectApply(_SetIterNext, iter, []) as IteratorResult<object>;
+        if (step.done) break;
+        const proto = step.value;
+        const baseline = _ReflectApply(_MapGet, initialBlockedProtoKeys, [proto]) as Set<PropertyKey> | undefined;
+        try {
+          const keys = _ReflectOwnKeys(proto);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            if (baseline && (_ReflectApply(_SetHas, baseline, [k]) as boolean)) continue;
+            try {
+              _ReflectDeleteProperty(proto, k);
+            } catch {
+              /* ignore non-configurable host properties */
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      const collIter = _ReflectApply(_SetValues, guardedHostCollections, []) as IterableIterator<object>;
+      for (;;) {
+        const step = _ReflectApply(_SetIterNext, collIter, []) as IteratorResult<object>;
+        if (step.done) break;
+        const coll = step.value;
+        const baseline = _ReflectApply(_MapGet, initialHostCollectionKeys, [coll]) as Set<PropertyKey> | undefined;
+        try {
+          const keys = _ReflectOwnKeys(coll);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            if (isCanonicalArrayIndex(k)) continue;
+            if (baseline && (_ReflectApply(_SetHas, baseline, [k]) as boolean)) continue;
+            try {
+              _ReflectDeleteProperty(coll, k);
+            } catch {
+              /* ignore non-configurable host properties */
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      const dynIter = _ReflectApply(_SetValues, activeDynamicCollections, []) as IterableIterator<object>;
+      for (;;) {
+        const step = _ReflectApply(_SetIterNext, dynIter, []) as IteratorResult<object>;
+        if (step.done) break;
+        const coll = step.value;
+        try {
+          const keys = _ReflectOwnKeys(coll);
+          for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            if (isCanonicalArrayIndex(k)) continue;
+            try {
+              _ReflectDeleteProperty(coll, k);
+            } catch {
+              /* ignore non-configurable host properties */
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      _ReflectApply(_SetClear, activeDynamicCollections, []);
     },
   };
 }

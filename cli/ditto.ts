@@ -5,14 +5,15 @@
  * --remember). Keys are never printed.
  */
 import { execFile } from "node:child_process";
-import { sanitizedChildEnv } from "./env.ts";
+import { resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../shared/ditto-cli-login.ts";
-import { readBoundedResponseJson, readBoundedResponseText, validateDittoExternalUrl } from "../shared/http.ts";
+import { assertMatchingDittoOrigins, assertSafePathSegment, DEFAULT_DITTO_API_ORIGIN, DEFAULT_DITTO_ROUTER_ORIGIN, readBoundedResponseJson, readBoundedResponseText, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
 import { redactSecrets } from "../shared/redact.ts";
+import { sanitizeCliText } from "../shared/sanitize.ts";
 
 export const DEFAULT_COMPOSE_MODEL = "anthropic/claude-sonnet-5.5";
 
@@ -39,9 +40,6 @@ interface CachedEndpointKey {
   /** Target Ditto Router origin this endpoint key is bound to. */
   routerOrigin?: string;
 }
-
-const DEFAULT_DITTO_API_ORIGIN = "https://api.heyditto.ai";
-const DEFAULT_DITTO_ROUTER_ORIGIN = "https://router.heyditto.ai";
 
 interface EndpointCacheFile {
   accountFingerprint: string;
@@ -321,9 +319,11 @@ function writeEndpointCache(cache: EndpointCacheFile): void {
 
 async function revokeEndpointKey(accountKey: string, endpointId: string, keyId: string, log: (m: string) => void): Promise<void> {
   try {
-    await management(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(endpointId)}/keys/${encodeURIComponent(keyId)}`, undefined, "DELETE");
+    const safeEndpointId = assertSafePathSegment(endpointId, "endpoint ID");
+    const safeKeyId = assertSafePathSegment(keyId, "endpoint key ID");
+    await management(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys/${encodeURIComponent(safeKeyId)}`, undefined, "DELETE");
   } catch (error) {
-    log(`could not revoke previous OmniSynth CLI key (${redact((error as Error).message, accountKey)})`);
+    log(`could not revoke previous OmniSynth CLI key (${sanitizeCliText(redact((error as Error).message, accountKey), 512)})`);
   }
 }
 
@@ -360,22 +360,17 @@ async function management<T>(accountKey: string, path: string, body?: unknown, m
  */
 async function ensureEndpointKey(accountKey: string, model: string, log: (m: string) => void): Promise<CachedEndpointKey> {
   type Rec = { id: string; slug: string; name: string; model: string; modelMode?: string; recordEnabled?: boolean };
-  const apiOrigin = new URL(dittoApiBase()).origin;
-  const routerOrigin = new URL(dittoRouterBase()).origin;
-  if (apiOrigin === DEFAULT_DITTO_API_ORIGIN && routerOrigin !== DEFAULT_DITTO_ROUTER_ORIGIN) {
-    throw new Error("Refusing to use or mint a default Ditto API endpoint key for a non-default DITTO_ROUTER_BASE. Set matching DITTO_API_BASE or OMNISYNTH_DITTO_KEY.");
-  }
-  if (apiOrigin !== DEFAULT_DITTO_API_ORIGIN && routerOrigin === DEFAULT_DITTO_ROUTER_ORIGIN) {
-    throw new Error("Refusing to mint an endpoint key on a non-default DITTO_API_BASE without a matching DITTO_ROUTER_BASE.");
-  }
+  const apiBase = dittoApiBase();
+  const routerBase = dittoRouterBase();
+  assertMatchingDittoOrigins(apiBase, routerBase);
   const fp = fingerprint(accountKey);
   const list = await management<{ endpoints?: Rec[] }>(accountKey, "/api/v5/inference/endpoints");
   const endpoints = list.endpoints ?? [];
   const cache = readEndpointCache(accountKey, fp);
   const cached = isSafeModelKey(model) && Object.hasOwn(cache.byModel, model) ? cache.byModel[model] : undefined;
-  const cachedApiOrigin = cached ? (cached.apiOrigin || DEFAULT_DITTO_API_ORIGIN) : undefined;
-  const cachedRouterOrigin = cached ? (cached.routerOrigin || DEFAULT_DITTO_ROUTER_ORIGIN) : undefined;
-  const cachedOriginMatches = cached !== undefined && cachedApiOrigin === apiOrigin && cachedRouterOrigin === routerOrigin;
+  const cachedApiBase = cached ? (cached.apiOrigin || DEFAULT_DITTO_API_ORIGIN) : undefined;
+  const cachedRouterBase = cached ? (cached.routerOrigin || DEFAULT_DITTO_ROUTER_ORIGIN) : undefined;
+  const cachedOriginMatches = cached !== undefined && cachedApiBase === apiBase && cachedRouterBase === routerBase;
   const ours = (e: Rec) => cachedOriginMatches && e.id === cached.endpointId && e.slug === cached.slug;
   // Privacy must be known: explicit flags must say passthrough with recording off. A list
   // response that omits them is trusted only for the endpoint this CLI provisioned itself
@@ -408,9 +403,10 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
       contextCompaction: "off",
     });
     endpoint = "endpoint" in created ? created.endpoint : created;
-    log(`created Ditto endpoint ${endpoint.slug} (passthrough, memory recording off) for OmniSynth`);
+    log(`created Ditto endpoint ${sanitizeCliText(String(endpoint.slug ?? ""), 128)} (passthrough, memory recording off) for OmniSynth`);
   }
-  const minted = await management<{ key?: string; id?: string }>(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(endpoint.id)}/keys`, { name: `OmniSynth CLI on ${hostname().split(".")[0] || "this machine"}` });
+  const safeEndpointId = assertSafePathSegment(endpoint.id, "endpoint ID");
+  const minted = await management<{ key?: string; id?: string }>(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys`, { name: `OmniSynth CLI on ${hostname().split(".")[0] || "this machine"}` });
   if (!minted.key) throw new Error("endpoint key creation returned no key");
   const entry: CachedEndpointKey = {
     endpointId: endpoint.id,
@@ -419,8 +415,8 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
     ...(minted.id ? { keyId: minted.id } : {}),
     accountFingerprint: fp,
     model,
-    apiOrigin,
-    routerOrigin,
+    apiOrigin: apiBase,
+    routerOrigin: routerBase,
   };
   let cachedNewKey = false;
   try {
@@ -431,17 +427,17 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
       writeEndpointCache(latest);
     });
     cachedNewKey = true;
-    log(`minted an OmniSynth CLI key on ${endpoint.slug}`);
+    log(`minted an OmniSynth CLI key on ${sanitizeCliText(String(endpoint.slug ?? ""), 128)}`);
   } catch (error) {
     // Still use the key just minted rather than discarding it for the account key.
-    log(`minted an OmniSynth CLI key on ${endpoint.slug} but could not cache it (${(error as Error).message}); the next run will mint another`);
+    log(`minted an OmniSynth CLI key on ${sanitizeCliText(String(endpoint.slug ?? ""), 128)} but could not cache it (${sanitizeCliText((error as Error).message, 512)}); the next run will mint another`);
   }
-  // Best-effort revoke ONLY when replacing an invalid/stale cached key from this same API origin and model.
+  // Best-effort revoke ONLY when replacing an invalid/stale cached key from this same API base and model.
   if (
     cachedNewKey &&
     cached?.endpointId &&
     cached.keyId &&
-    cachedApiOrigin === apiOrigin &&
+    cachedApiBase === apiBase &&
     (cached.keyId !== minted.id || cached.endpointId !== endpoint.id)
   ) {
     await revokeEndpointKey(accountKey, cached.endpointId, cached.keyId, log);
@@ -461,10 +457,10 @@ export async function resolveRouterCredential(log: (m: string) => void = () => {
   const explicit = process.env.OMNISYNTH_DITTO_KEY?.trim();
   if (explicit) return { baseUrl, apiKey: explicit, source: "OMNISYNTH_DITTO_KEY" };
   const envKey = process.env.DITTO_API_KEY?.trim();
-  const activeApiOrigin = new URL(dittoApiBase()).origin;
-  // `~/.config/heyditto/cli/config.json` stores a production account key without issuing-origin
-  // metadata; only reuse it when talking to the default production Ditto API origin.
-  const cliKey = activeApiOrigin === DEFAULT_DITTO_API_ORIGIN ? readHeydittoCliConfig()?.apiKey : undefined;
+  const activeApiBase = dittoApiBase();
+  // `~/.config/heyditto/cli/config.json` stores a production account key without issuing-base
+  // metadata; only reuse it when talking to the exact default production Ditto API base URL.
+  const cliKey = activeApiBase === DEFAULT_DITTO_API_ORIGIN ? readHeydittoCliConfig()?.apiKey : undefined;
   const accountKey = envKey || cliKey;
   const source = envKey ? "DITTO_API_KEY" : "heyditto CLI login";
   if (!accountKey) throw new Error("No Ditto credential. Run `heyditto login` (or set DITTO_API_KEY) to compose on Ditto Router credits.");
@@ -584,37 +580,37 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
     }
     const text = await readBoundedResponseText(res, 16 * 1024 * 1024);
     if (res.status === 401 && cred.endpoint) {
-      // Best-effort revoke the rejected key only when its cached API and router origins match
-      // the active Ditto API and rejected router origins, preventing cross-origin revocation.
-      let credRouterOrigin = "";
-      let activeApiOrigin = "";
-      let activeRouterOrigin = "";
+      // Best-effort revoke the rejected key only when its cached API and router base URLs match
+      // the active Ditto API and rejected router base URLs, preventing cross-origin or cross-path revocation.
+      let credRouterBase = "";
+      let activeApiBase = "";
+      let activeRouterBase = "";
       try {
-        credRouterOrigin = new URL(cred.baseUrl).origin;
-        activeApiOrigin = new URL(dittoApiBase()).origin;
-        activeRouterOrigin = new URL(dittoRouterBase()).origin;
+        credRouterBase = validateServiceBaseUrl(cred.baseUrl, "router base URL").replace(/\/v1$/, "");
+        activeApiBase = dittoApiBase();
+        activeRouterBase = dittoRouterBase();
       } catch {
         /* ignore invalid URL */
       }
       const envKey = process.env.DITTO_API_KEY?.trim();
-      const cliKey = activeApiOrigin === DEFAULT_DITTO_API_ORIGIN ? readHeydittoCliConfig()?.apiKey : undefined;
+      const cliKey = activeApiBase === DEFAULT_DITTO_API_ORIGIN ? readHeydittoCliConfig()?.apiKey : undefined;
       const accountKey = envKey || cliKey;
-      if (accountKey && credRouterOrigin && activeApiOrigin) {
+      if (accountKey && credRouterBase && activeApiBase) {
         const cache = readEndpointCache(accountKey, fingerprint(accountKey));
         const rejected = isSafeModelKey(body.model) && Object.hasOwn(cache.byModel, body.model) ? cache.byModel[body.model] : undefined;
-        const rejectedApiOrigin = rejected ? (rejected.apiOrigin || DEFAULT_DITTO_API_ORIGIN) : undefined;
-        const rejectedRouterOrigin = rejected ? (rejected.routerOrigin || DEFAULT_DITTO_ROUTER_ORIGIN) : undefined;
+        const rejectedApiBase = rejected ? (rejected.apiOrigin || DEFAULT_DITTO_API_ORIGIN) : undefined;
+        const rejectedRouterBase = rejected ? (rejected.routerOrigin || DEFAULT_DITTO_ROUTER_ORIGIN) : undefined;
         if (
           rejected?.key === cred.apiKey &&
           rejected.endpointId &&
           rejected.keyId &&
-          rejectedApiOrigin === activeApiOrigin &&
-          rejectedRouterOrigin === credRouterOrigin
+          rejectedApiBase === activeApiBase &&
+          rejectedRouterBase === credRouterBase
         ) {
           await revokeEndpointKey(accountKey, rejected.endpointId, rejected.keyId, log);
         }
       }
-      if (credRouterOrigin && credRouterOrigin === activeRouterOrigin) {
+      if (credRouterBase && credRouterBase === activeRouterBase) {
         dropCachedEndpointKey(body.model);
         if (!credentialRetried && attempt < 2) {
           credentialRetried = true;
@@ -648,7 +644,9 @@ function run(bin: string, args: string[], timeoutMs = 60_000): Promise<{ code: n
 }
 
 export function heydittoBin(): string {
-  return process.env.HEYDITTO_BIN || "heyditto";
+  const bin = resolveTrustedCliBinary("heyditto", "HEYDITTO_BIN");
+  if (!bin) throw new Error("heyditto is not installed in a trusted system directory");
+  return bin;
 }
 
 export interface TasteMemory {

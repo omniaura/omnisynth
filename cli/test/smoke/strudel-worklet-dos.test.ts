@@ -14,6 +14,20 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
   const runStrudel = (opts: Record<string, unknown>) => invokeRender<RenderRes>(host.page, "renderStrudel", opts);
   const runTone = (opts: Record<string, unknown>) => invokeRender<RenderRes>(host.page, "renderTone", opts);
   try {
+    // 0. Whitespace-padded SVG Blobs (>32B and >4096B) are rejected in real Chromium for both Blob and Response.blob().
+    const svgBlobBlocked = await host.page.evaluate(async () => {
+      const evilSvg = '<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA//8AAP//"/></svg>';
+      let svgBlocked = 0;
+      for (const pad of [64, 5000]) {
+        const text = " ".repeat(pad) + evilSvg;
+        try { URL.createObjectURL(new Blob([text], { type: "text/plain" })); } catch { svgBlocked++; }
+        const rb = await new Response(text, { headers: { "content-type": "text/plain" } }).blob();
+        try { URL.createObjectURL(rb); } catch { svgBlocked++; }
+      }
+      return svgBlocked;
+    });
+    assert.equal(svgBlobBlocked, 4, "whitespace-padded SVG Blobs must be blocked in both Blob and Response.blob()");
+
     // 1. Dynamic worklet & persistent default mutator globals and Pattern.prototype methods are locked.
     await runCheck({ code: "s('sine')", cycles: 1, banks: [] });
     const locked = await host.page.evaluate(() => {
@@ -262,28 +276,29 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
         }
       });
     }
-    const workletAudit = await host.page.evaluate(() => {
-      const g = globalThis as Record<string, unknown>;
-      const protoCalled = Boolean(g.__sourceCalled);
-      const userAc = new OfflineAudioContext(1, 128, 44100);
-      const tryWorklet = (name: string) => {
-        try {
-          new AudioWorkletNode(userAc, name);
-          return "allowed";
-        } catch (err) {
-          return err instanceof Error ? err.message : String(err);
+    const protoCalled = await host.page.evaluate(() => Boolean((globalThis as Record<string, unknown>).__sourceCalled));
+    const workletBlockRes = (await invokeRender(host.page, "check", {
+      code: `
+        const userAc = new OfflineAudioContext(1, 128, 44100);
+        for (const name of ['byte-beat-processor', 'generic-processor']) {
+          let blocked = false;
+          try { new AudioWorkletNode(userAc, name); } catch (err) {
+            blocked = /blocked/i.test(err instanceof Error ? err.message : String(err));
+          }
+          if (!blocked) throw new Error('WORKLET_NOT_BLOCKED:' + name);
         }
-      };
-      return { protoCalled, bbErr: tryWorklet("byte-beat-processor"), gpErr: tryWorklet("generic-processor") };
-    });
+        s('sine')
+      `,
+      cycles: 1,
+      seed: 1,
+    })) as { ok: boolean; error: string | null };
     assert.equal(rOwn.error, null);
     assert.equal(sourceProtoSetup.ownCalled, false, "hap.value.source callback must never execute");
     assert.equal(sourceProtoSetup.protoThrew, true, "sealed Object.prototype must reject source pollution");
     assert.equal(sourceProtoSetup.hasOwnPolluted, false);
     assert.equal(rProto.error, null);
-    assert.equal(workletAudit.protoCalled, false, "Object.prototype.source callback must never execute");
-    assert.match(workletAudit.bbErr, /blocked/i);
-    assert.match(workletAudit.gpErr, /blocked/i);
+    assert.equal(protoCalled, false, "Object.prototype.source callback must never execute");
+    assert.equal(workletBlockRes.ok, true, workletBlockRes.error ?? "");
 
     // 8. Nested FX.workletSrc, oversized FX/lfo/duckorbit/channels amplification, and aliasBank/samples floods are bounded.
     const tFx = performance.now();
@@ -460,20 +475,28 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
       const obj: Record<string, unknown> = {};
       obj.toString = () => "safe-obj";
       const overrideOk = String(obj) === "safe-obj";
-      const ac = new OfflineAudioContext(1, 128, 44100) as OfflineAudioContext & {
-        adjustLength: (d: number, b: unknown, s?: number, o?: number) => AudioBuffer;
-        createReverb: (...args: unknown[]) => ConvolverNode;
-      };
-      const tiny = ac.createBuffer(1, 1, 44100);
-      const t0 = performance.now();
-      const adjusted = ac.adjustLength(1e9, tiny, 1, 0);
-      const adjustMs = Math.round(performance.now() - t0);
-      let fakeIrRejected = false;
-      try { ac.adjustLength(1, { sampleRate: 44100, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) }); } catch (e) { fakeIrRejected = e instanceof TypeError; }
-      let fakeReverbIrRejected = false;
-      try { ac.createReverb(2, 0.1, 15000, 1000, { sampleRate: 44100, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) }); } catch (e) { fakeReverbIrRejected = e instanceof TypeError; }
-      return { anyBuiltinMutated, overrideOk, adjustLen: adjusted.length, adjustMs, fakeIrRejected, fakeReverbIrRejected };
+      return { anyBuiltinMutated, overrideOk };
     });
+    const audioIrCheck = (await invokeRender(host.page, "check", {
+      code: `
+        const ac = new OfflineAudioContext(1, 128, 44100);
+        const tiny = ac.createBuffer(1, 1, 44100);
+        const t0 = performance.now();
+        const adjusted = ac.adjustLength(1e9, tiny, 1, 0);
+        const adjustMs = Math.round(performance.now() - t0);
+        if (adjusted.length !== 1) throw new Error('ADJUST_LEN:' + adjusted.length);
+        if (adjustMs >= 500) throw new Error('ADJUST_SLOW:' + adjustMs);
+        let fakeIrRejected = false;
+        try { ac.adjustLength(1, { sampleRate: 44100, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) }); } catch (e) { fakeIrRejected = e instanceof TypeError; }
+        if (!fakeIrRejected) throw new Error('FAKE_IR_NOT_REJECTED');
+        let fakeReverbIrRejected = false;
+        try { ac.createReverb(2, 0.1, 15000, 1000, { sampleRate: 44100, length: 1, numberOfChannels: 1, getChannelData: () => new Float32Array(1) }); } catch (e) { fakeReverbIrRejected = e instanceof TypeError; }
+        if (!fakeReverbIrRejected) throw new Error('FAKE_REVERB_IR_NOT_REJECTED');
+        s('sine')
+      `,
+      cycles: 1,
+      seed: 1,
+    })) as { ok: boolean; error: string | null };
     const modRes = await runStrudel({
       id: "iso-mod-ok",
       code: `stack(s('sine').note('c3').fmi(2).orbit(2), s('bus').n(2))`,
@@ -484,10 +507,7 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
     });
     assert.equal(builtinsCheck.anyBuiltinMutated, false, "JS built-ins, WeakRef, Object.prototype, and iterators must be sealed");
     assert.equal(builtinsCheck.overrideOk, true, "override-safe own toString assignment must keep working");
-    assert.equal(builtinsCheck.adjustLen, 1);
-    assert.ok(builtinsCheck.adjustMs < 500, `clamped adjustLength must return immediately (took ${builtinsCheck.adjustMs}ms)`);
-    assert.equal(builtinsCheck.fakeIrRejected, true, "adjustLength must reject forged non-AudioBuffer IR objects");
-    assert.equal(builtinsCheck.fakeReverbIrRejected, true, "createReverb must reject forged non-AudioBuffer IR objects");
+    assert.equal(audioIrCheck.ok, true, audioIrCheck.error ?? "");
     assert.equal(modRes.error, null);
     assert.equal(modRes.skippedVoices, 0);
 
@@ -578,24 +598,126 @@ test("render host blocks ByteBeat/Kabelsalat worklet code execution, persistent 
       banks: [],
     });
     assert.equal(renderApiBlocked.error, null, `sealed render API sync check failed: ${renderApiBlocked.error ?? ""}`);
-    const asyncApiBlocked = await host.page.evaluate(async () => {
+    const asyncApiBlocked = await host.page.evaluate(() => {
       let blocked = 0;
       try { window.omnisynthRender.renderTone({ id: "pwn", song: {} as never, seconds: 100, sampleRate: 48000, seed: 1 }); } catch { blocked++; }
       try { window.omnisynthRender.check({ code: "s('sine')", cycles: 1 }); } catch { blocked++; }
       try { window.omnisynthRender.invoke("forged", "toneInstruments", []); } catch { blocked++; }
-      // Also verify whitespace-padded SVG Blobs (>32B and >4096B) are rejected in real Chromium for both Blob and Response.blob().
-      const evilSvg = '<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA//8AAP//"/></svg>';
-      let svgBlocked = 0;
-      for (const pad of [64, 5000]) {
-        const text = " ".repeat(pad) + evilSvg;
-        try { URL.createObjectURL(new Blob([text], { type: "text/plain" })); } catch { svgBlocked++; }
-        const rb = await new Response(text, { headers: { "content-type": "text/plain" } }).blob();
-        try { URL.createObjectURL(rb); } catch { svgBlocked++; }
+      let stoppedStreamBlocked = false;
+      try {
+        new ReadableStream();
+      } catch (err) {
+        stoppedStreamBlocked = /disabled while stopped/i.test(String(err));
       }
-      return { blocked, svgBlocked };
+      if (stoppedStreamBlocked && typeof (ReadableStream as unknown as { from?: unknown }).from === "function") {
+        stoppedStreamBlocked = false;
+        try {
+          (ReadableStream as unknown as { from: (x: unknown) => unknown }).from(["x"]);
+        } catch (err) {
+          stoppedStreamBlocked = /disabled while stopped/i.test(String(err));
+        }
+      }
+      return { blocked, stoppedStreamBlocked };
     });
     assert.equal(asyncApiBlocked.blocked, 3, "window.omnisynthRender must remain sealed against async/post-eval calls from page code");
-    assert.equal(asyncApiBlocked.svgBlocked, 4, "whitespace-padded SVG Blobs must be blocked in both Blob and Response.blob()");
+    assert.equal(asyncApiBlocked.stoppedStreamBlocked, true, "ReadableStream.from() must be disabled while the render host is idle/stopped");
+
+    // 13. Pass 56: CLI render host enforces reused-frame async/stream epoch isolation and AudioScheduledSourceNode listener scoping.
+    await host.page.evaluate(() => {
+      (globalThis as Record<string, unknown>).__staleBlobRan = false;
+    });
+    const staleEvalRes = await runCheck({
+      code: `
+        new Blob(['x']).arrayBuffer().then(() => { globalThis.__staleBlobRan = true; });
+        let winMsgBlocked = false;
+        try {
+          AudioScheduledSourceNode.prototype.addEventListener.call(window, 'message', () => {});
+        } catch {
+          winMsgBlocked = true;
+        }
+        if (!winMsgBlocked) throw new Error('AUDIO_NODE_ADD_LISTENER_BYPASS');
+        if (typeof SubtleCrypto !== 'undefined' || crypto.subtle !== undefined) throw new Error('SUBTLE_CRYPTO_EXPOSED');
+        s('sine')
+      `,
+      cycles: 1,
+      banks: [],
+    });
+    assert.equal(staleEvalRes.ok, true, `Pass 56 CLI render-page isolation check failed: ${staleEvalRes.error ?? ""}`);
+    await new Promise((r) => setTimeout(r, 80));
+    const staleBlobRan = await host.page.evaluate(() => Boolean((globalThis as Record<string, unknown>).__staleBlobRan));
+    assert.equal(staleBlobRan, false, "untrusted Blob.arrayBuffer() from evaluateCode must never resolve after resetCliEvalIsolation()");
+
+    // 14. Pass 57: Global define guards (including function-object defineProperties & TOCTOU), sealed Window.prototype /
+    //     WindowProperties / CanvasRenderingContext2D.prototype, Path2D decimal tokenizer, synthetic OfflineAudioCompletionEvent,
+    //     and queryArc timer isolation in real Chromium.
+    const pass57Res = await runCheck({
+      code: `
+        // Global non-configurable defines (direct, function-object defineProperties, TOCTOU, Window.prototype, WindowProperties, Canvas2D) must all fail.
+        let blockedDirect = false;
+        try { Object.defineProperty(globalThis, '__p57_direct', { configurable: false, value: 1 }); } catch { blockedDirect = true; }
+        if (!blockedDirect) throw new Error('DIRECT_GLOBAL_DEFINE_ALLOWED');
+
+        let blockedFnProps = false;
+        try {
+          const fn = () => {};
+          fn.__p57_fn = { configurable: false, value: 1 };
+          Object.defineProperties(globalThis, fn);
+        } catch { blockedFnProps = true; }
+        if (!blockedFnProps) throw new Error('FN_DEFINE_PROPERTIES_ALLOWED');
+
+        let blockedWinProto = false;
+        try { Object.defineProperty(Window.prototype, '__p57_wp', { configurable: false, value: 1 }); } catch { blockedWinProto = true; }
+        if (!blockedWinProto) throw new Error('WINDOW_PROTO_DEFINE_ALLOWED');
+
+        let blockedWinPropsSym = false;
+        try {
+          const wp = Object.getPrototypeOf(Window.prototype);
+          Object.defineProperty(wp, Symbol('p57'), { configurable: false, value: 1 });
+        } catch { blockedWinPropsSym = true; }
+        if (!blockedWinPropsSym) throw new Error('WINDOW_PROPS_SYM_ALLOWED');
+
+        let blockedCanvas2d = false;
+        try { Object.defineProperty(CanvasRenderingContext2D.prototype, 'clearRect', { configurable: false, value: () => {} }); } catch { blockedCanvas2d = true; }
+        if (!blockedCanvas2d) throw new Error('CANVAS2D_PROTO_MUTATION_ALLOWED');
+
+        let blockedGlobalProxy = false;
+        try { Object.defineProperty(new Proxy(globalThis, {}), '__p57_proxy', { configurable: false, value: 1 }); } catch { blockedGlobalProxy = true; }
+        if (!blockedGlobalProxy) throw new Error('PROXY_GLOBAL_DEFINE_ALLOWED');
+
+        let blockedRevocableProxy = false;
+        try { Proxy.revocable(globalThis, {}); } catch { blockedRevocableProxy = true; }
+        if (!blockedRevocableProxy) throw new Error('PROXY_REVOCABLE_GLOBAL_ALLOWED');
+
+        // Path2D dense decimal string + addPath doubling must be bounded.
+        let blockedPath2D = false;
+        try {
+          const p = new Path2D('M0 0h' + '.1'.repeat(131000));
+          p.addPath(p);
+          p.addPath(p);
+          p.addPath(p);
+        } catch { blockedPath2D = true; }
+        if (!blockedPath2D) throw new Error('PATH2D_DECIMAL_BYPASS');
+
+        // Query callback must NOT be able to schedule setTimeout during onsetHaps / queryArc.
+        let queryTimerThrew = false;
+        const base = s('sine');
+        new Pattern((state) => {
+          try {
+            setTimeout(() => { globalThis.__p57_queryTimerRan = true; }, 0);
+          } catch {
+            queryTimerThrew = true;
+          }
+          if (!queryTimerThrew) throw new Error('QUERY_ARC_TIMER_ALLOWED');
+          return base.query(state);
+        })
+      `,
+      cycles: 1,
+      banks: [],
+    });
+    assert.equal(pass57Res.ok, true, `Pass 57 real Chromium sandbox check failed: ${pass57Res.error ?? ""}`);
+    await new Promise((r) => setTimeout(r, 60));
+    const p57TimerRan = await host.page.evaluate(() => Boolean((globalThis as Record<string, unknown>).__p57_queryTimerRan));
+    assert.equal(p57TimerRan, false, "untrusted queryArc callback timer must never fire");
   } finally {
     await host.close();
   }

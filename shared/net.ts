@@ -66,6 +66,41 @@ function parseIpv6Words(ip: string): number[] | null {
   return [...left, ...new Array<number>(missing).fill(0), ...right];
 }
 
+/** True when an IPv4 or IPv6 literal is loopback or unspecified (including IPv4-mapped/translated/compatible and NAT64). */
+export function isLoopbackOrUnspecifiedIp(raw: string): boolean {
+  const ip = raw.trim().replace(/^\[|\]$/g, "");
+  const bare = ip.includes("%") ? ip.slice(0, ip.indexOf("%")) : ip;
+  const kind = isIP(bare);
+  const isV4LoopbackOrUnspec = ([a]: [number, number, number, number]): boolean => a === 127 || a === 0;
+  if (kind === 4) {
+    const v4 = parseIpv4(bare);
+    return v4 !== null && isV4LoopbackOrUnspec(v4);
+  }
+  if (kind === 6) {
+    const w = parseIpv6Words(ip);
+    if (!w) return false;
+    if (w.every((x) => x === 0)) return true; // ::
+    if (w.slice(0, 7).every((x) => x === 0) && w[7] === 1) return true; // ::1
+    const v4From = (hi: number, lo: number): [number, number, number, number] => [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff];
+    // IPv4-mapped (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96), IPv4-compatible (::/96)
+    if (w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && ((w[4] === 0 && (w[5] === 0xffff || w[5] === 0)) || (w[4] === 0xffff && w[5] === 0))) {
+      return isV4LoopbackOrUnspec(v4From(w[6], w[7]));
+    }
+    // NAT64 well-known (64:ff9b::/96) and RFC 8215 local-use (64:ff9b:1::/48, any prefix length)
+    if (w[0] === 0x0064 && w[1] === 0xff9b && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0) {
+      return isV4LoopbackOrUnspec(v4From(w[6], w[7]));
+    }
+    if (w[0] === 0x0064 && w[1] === 0xff9b && w[2] === 0x0001) {
+      return true;
+    }
+    // 6to4 (2002::/16) and Teredo (2001:0000::/32, obfuscated client IPv4 in low 32 bits)
+    if (w[0] === 0x2002) return isV4LoopbackOrUnspec(v4From(w[1], w[2]));
+    if (w[0] === 0x2001 && w[1] === 0x0000) return isV4LoopbackOrUnspec(v4From(w[6] ^ 0xffff, w[7] ^ 0xffff));
+    return false;
+  }
+  return false;
+}
+
 /** True when an IPv4 or IPv6 literal is loopback, private, link-local, unique-local, multicast or reserved (including IPv4-mapped/NAT64/6to4 IPv6). */
 export function isInternalIp(raw: string): boolean {
   const ip = raw.trim().replace(/^\[|\]$/g, "");
@@ -283,10 +318,16 @@ export function parseResponseContentEncoding(
   return "unsupported";
 }
 
+/** Fail-closed byte-limit normalization: non-finite or negative values clamp to 0. */
+export function normalizeBoundedMaxBytes(maxBytes: number): number {
+  return Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0;
+}
+
 /** Maximum wire bytes allowed for a response encoding (permits small framing overhead on incompressible compressed payloads). */
 export function maxWireBytesForEncoding(maxBytes: number, encoding: SupportedContentEncoding): number {
-  if (encoding === "identity") return maxBytes;
-  return maxBytes + Math.max(4096, Math.ceil(maxBytes * 0.05));
+  const limit = normalizeBoundedMaxBytes(maxBytes);
+  if (encoding === "identity") return limit;
+  return limit + Math.max(4096, Math.ceil(limit * 0.05));
 }
 
 /** True when the first two bytes satisfy RFC 1950 zlib header fields (CM=8, CINFO<=7, FCHECK mod 31 === 0). */
@@ -302,23 +343,96 @@ function isLikelyZlibHeader(b0: number, b1: number): boolean {
 export function createBoundedDecompressor(
   encoding: Exclude<SupportedContentEncoding, "identity">,
   maxBytes: number,
-): Gunzip | Inflate | InflateRaw | BrotliDecompress | Transform {
-  const opts = { maxOutputLength: maxBytes };
-  if (encoding === "gzip") return createGunzip(opts);
-  if (encoding === "br") return createBrotliDecompress(opts);
-  // Auto-detect zlib-wrapped vs raw DEFLATE on the first 2 bytes.
-  let inner: Inflate | InflateRaw | null = null;
+): Transform {
+  const limit = normalizeBoundedMaxBytes(maxBytes);
+  // Node's zlib enforces `maxOutputLength >= 1`; keep zlib >= 1 and enforce exact `limit`
+  // (including `limit === 0`) inside the `data` listener below so `maxBytes <= 0` / `NaN`
+  // fails closed with `ERR_BUFFER_TOO_LARGE` rather than throwing `ERR_OUT_OF_RANGE`.
+  const opts = { maxOutputLength: Math.max(1, limit) };
+  let inner: Gunzip | Inflate | InflateRaw | BrotliDecompress | null =
+    encoding === "gzip"
+      ? createGunzip(opts)
+      : encoding === "br"
+        ? createBrotliDecompress(opts)
+        : null;
   let head: Buffer = Buffer.alloc(0);
-  const attachInner = (stream: Transform, dec: Inflate | InflateRaw) => {
+  let emitted = 0;
+  let exceeded = false;
+  let pendingCb: ((err?: Error | null) => void) | null = null;
+  let pendingDrain: (() => void) | null = null;
+  let pendingEnd: (() => void) | null = null;
+  const settlePending = (err?: Error | null) => {
+    if (inner && pendingDrain) {
+      inner.removeListener("drain", pendingDrain);
+      pendingDrain = null;
+    }
+    if (inner && pendingEnd) {
+      inner.removeListener("end", pendingEnd);
+      pendingEnd = null;
+    }
+    const cb = pendingCb;
+    pendingCb = null;
+    if (cb) cb(err);
+  };
+  const makeTooLargeError = () => {
+    const err = new RangeError(`Decompressed output exceeded maximum ${limit} bytes`) as RangeError & { code?: string };
+    err.code = "ERR_BUFFER_TOO_LARGE";
+    return err;
+  };
+  const attachInner = (stream: Transform, dec: Gunzip | Inflate | InflateRaw | BrotliDecompress) => {
     inner = dec;
-    dec.on("data", (chunk: Buffer) => stream.push(chunk));
-    dec.on("error", (err) => stream.destroy(err));
+    dec.on("data", (chunk: Buffer) => {
+      if (exceeded || stream.destroyed) return;
+      emitted += chunk.length;
+      if (emitted > limit) {
+        exceeded = true;
+        const err = makeTooLargeError();
+        dec.destroy();
+        settlePending(err);
+        stream.destroy(err);
+        return;
+      }
+      stream.push(chunk);
+    });
+    dec.on("error", (err) => {
+      if (exceeded || stream.destroyed) {
+        settlePending();
+        return;
+      }
+      settlePending(err);
+      stream.destroy(err);
+    });
+  };
+  const writeToInner = (
+    dec: Gunzip | Inflate | InflateRaw | BrotliDecompress,
+    data: Buffer,
+    cb: (err?: Error | null) => void,
+  ) => {
+    if (dec.destroyed || dec.readableEnded || dec.writableEnded) {
+      cb();
+      return;
+    }
+    pendingCb = cb;
+    const ok = dec.write(data);
+    if (exceeded || wrapper.destroyed || dec.readableEnded) {
+      settlePending();
+      return;
+    }
+    if (ok) {
+      settlePending();
+    } else if (pendingCb !== null) {
+      pendingDrain = () => settlePending();
+      dec.once("drain", pendingDrain);
+    }
   };
   const wrapper = new Transform({
     transform(chunk: Buffer, _enc, cb) {
+      if (exceeded || wrapper.destroyed) {
+        cb();
+        return;
+      }
       if (inner) {
-        if (!inner.write(chunk)) inner.once("drain", cb);
-        else cb();
+        writeToInner(inner, chunk, cb);
         return;
       }
       head = head.length ? Buffer.concat([head, chunk]) : chunk;
@@ -331,10 +445,13 @@ export function createBoundedDecompressor(
       attachInner(wrapper, dec);
       const initial = head;
       head = Buffer.alloc(0);
-      if (!dec.write(initial)) dec.once("drain", cb);
-      else cb();
+      writeToInner(dec, initial, cb);
     },
     flush(cb) {
+      if (exceeded || wrapper.destroyed) {
+        cb();
+        return;
+      }
       if (!inner) {
         if (head.length === 0) {
           cb();
@@ -342,19 +459,32 @@ export function createBoundedDecompressor(
         }
         const dec = createInflateRaw(opts);
         attachInner(wrapper, dec);
-        dec.once("end", cb);
-        dec.end(head);
+        pendingCb = cb;
+        pendingEnd = () => settlePending();
+        dec.once("end", pendingEnd);
+        const tail = head;
         head = Buffer.alloc(0);
+        dec.end(tail);
+        if (exceeded || wrapper.destroyed) settlePending();
         return;
       }
-      inner.once("end", cb);
-      inner.end();
+      if (inner.readableEnded) {
+        cb();
+        return;
+      }
+      pendingCb = cb;
+      pendingEnd = () => settlePending();
+      inner.once("end", pendingEnd);
+      if (!inner.writableEnded) inner.end();
+      if (exceeded || wrapper.destroyed || inner.readableEnded) settlePending();
     },
     destroy(err, cb) {
       inner?.destroy();
+      settlePending();
       cb(err);
     },
   });
+  if (inner) attachInner(wrapper, inner);
   return wrapper;
 }
 
@@ -382,7 +512,9 @@ export interface BoundedIncomingBodyOptions {
  * servers whose raw stream accidentally starts with zlib-like header bytes.
  */
 export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncomingBodyOptions): void {
-  const { encoding, maxBytes, budget } = opts;
+  const { encoding, budget } = opts;
+  const maxBytes = normalizeBoundedMaxBytes(opts.maxBytes);
+  const zlibOpts = { maxOutputLength: Math.max(1, maxBytes) };
   const maxWireBytes = maxWireBytesForEncoding(maxBytes, encoding);
   const maxReplayBytes = Math.min(1024 * 1024, maxWireBytes);
 
@@ -438,6 +570,11 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
     if (settled) return;
     settled = true;
     clearReplayCache();
+    // Always tear down an open response stream (e.g. when BrotliDecompress/Inflate emits
+    // `end` at the compressed EOF while trailing wire bytes remain) so sockets cannot leak,
+    // timeouts are never disarmed early, and trailing traffic cannot bypass `maxWireBytes`.
+    if (!resEnded) res.destroy();
+    activeDecompressor?.destroy();
     if (err) {
       chunks.length = 0;
       releaseAllReserved();
@@ -451,6 +588,7 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
     settled = true;
     chunks.length = 0;
     clearReplayCache();
+    if (!resEnded) res.destroy();
     activeDecompressor?.destroy();
     releaseAllReserved();
   });
@@ -566,7 +704,7 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
         chunks.length = 0;
         total = 0;
         releaseAllReserved();
-        const raw = createInflateRaw({ maxOutputLength: maxBytes });
+        const raw = createInflateRaw(zlibOpts);
         attachDecompressor(raw, false);
         dec.destroy();
         const saved = replayChunks;
@@ -602,9 +740,9 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
   };
 
   if (encoding === "gzip") {
-    attachDecompressor(createGunzip({ maxOutputLength: maxBytes }), false);
+    attachDecompressor(createGunzip(zlibOpts), false);
   } else if (encoding === "br") {
-    attachDecompressor(createBrotliDecompress({ maxOutputLength: maxBytes }), false);
+    attachDecompressor(createBrotliDecompress(zlibOpts), false);
   }
 
   const writeWire = (dec: Gunzip | Inflate | InflateRaw | BrotliDecompress, wireChunk: Buffer) => {
@@ -632,13 +770,13 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
       const useZlib = isLikelyZlibHeader(deflateHead[0], deflateHead[1]);
       if (useZlib) {
         replayAvailable = tryRetainReplayChunk(deflateHead);
-        const dec = createInflate({ maxOutputLength: maxBytes });
+        const dec = createInflate(zlibOpts);
         attachDecompressor(dec, true);
         const first = deflateHead;
         deflateHead = Buffer.alloc(0);
         writeWire(dec, first);
       } else {
-        const dec = createInflateRaw({ maxOutputLength: maxBytes });
+        const dec = createInflateRaw(zlibOpts);
         attachDecompressor(dec, false);
         const first = deflateHead;
         deflateHead = Buffer.alloc(0);
@@ -660,7 +798,7 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
         finish(null, Buffer.alloc(0));
         return;
       }
-      const dec = createInflateRaw({ maxOutputLength: maxBytes });
+      const dec = createInflateRaw(zlibOpts);
       attachDecompressor(dec, false);
       const last = deflateHead;
       deflateHead = Buffer.alloc(0);

@@ -10,4 +10,7 @@ declare module "@strudel/web" {
   export function hush(): void;
   export function getAudioContext(): AudioContext;
   export function getAnalyserById(id: number, fftSize?: number): AnalyserNode;
+  export function getSuperdoughAudioController(): unknown;
+  export function resetGlobalEffects(): void;
+  export function reset_timelines(): void;
 }

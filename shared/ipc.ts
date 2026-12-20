@@ -218,13 +218,6 @@ export interface OmniSynthBridge {
   };
   files: {
     pick(kinds: Array<"image" | "audio" | "text">): Promise<Attachment[]>;
-    /**
-     * Read files the user dropped onto the window. Takes the dropped File
-     * objects; the preload resolves their paths and the main process serves only
-     * paths it saw arrive in a real drop (never arbitrary paths from the page).
-     */
-    /** One entry per file, in order; null where the main process did not read it. */
-    readDropped(files: File[]): Promise<Array<Attachment | null>>;
     saveJson(suggestedName: string, json: string): Promise<string | null>;
     openJson(): Promise<string | null>;
   };
@@ -261,8 +254,6 @@ export const IPC = {
   dittoCreateEndpoint: "ditto:createEndpoint",
   dittoUseEndpoint: "ditto:useEndpoint",
   filesPick: "files:pick",
-  filesReadPaths: "files:readPaths",
-  filesGrantDropped: "files:grantDropped",
   filesSaveJson: "files:saveJson",
   filesOpenJson: "files:openJson",
   projectHistory: "project:history",

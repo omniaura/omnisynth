@@ -4,6 +4,8 @@
  */
 
 export const DEFAULT_MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_DITTO_API_ORIGIN = "https://api.heyditto.ai";
+export const DEFAULT_DITTO_ROUTER_ORIGIN = "https://router.heyditto.ai";
 
 /**
  * Validate a service base URL: https anywhere, or http only on loopback
@@ -25,9 +27,110 @@ export function validateServiceBaseUrl(raw: unknown, label = "base URL"): string
   return u.href.replace(/\/+$/, "");
 }
 
+/** Return true iff `raw` is a valid credential-free http(s) URL targeting a loopback host. */
+export function isLoopbackServiceUrl(raw: unknown): boolean {
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  const u = URL.parse(raw.trim());
+  if (!u || (u.protocol !== "http:" && u.protocol !== "https:")) return false;
+  if (u.username || u.password || u.search || u.hash || u.href.includes("?") || u.href.includes("#")) return false;
+  const host = u.hostname.toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+}
+
+const MAX_PATH_SEGMENT_CHARS = 256;
+
+/**
+ * Validate an API path segment (such as an endpoint or key ID) before URL interpolation.
+ * Rejects RFC 3986 dot segments (`"."` / `".."`), which `encodeURIComponent` leaves unescaped
+ * and `fetch()` normalizes upward (e.g. `DELETE .../keys/..` -> `DELETE .../endpoints/<id>`),
+ * as well as path separators, percent escapes, query/fragment delimiters, whitespace, and control chars.
+ */
+export function assertSafePathSegment(raw: unknown, label = "identifier"): string {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_PATH_SEGMENT_CHARS) {
+    throw new Error(`Invalid ${label}`);
+  }
+  if (raw !== raw.trim() || raw === "." || raw === "..") {
+    throw new Error(`Invalid ${label}`);
+  }
+  if (/[\/\\?#%\s\u0000-\u001f\u007f-\u009f]/.test(raw)) {
+    throw new Error(`Invalid ${label}`);
+  }
+  return raw;
+}
+
 function isDittoHostedDomain(hostname: string): boolean {
   const h = hostname.toLowerCase();
   return h === "heyditto.ai" || h.endsWith(".heyditto.ai");
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "[::1]";
+}
+
+/**
+ * Validate that a Ditto management API base/origin and a target Ditto Router base/origin
+ * belong to a matching trust boundary before minting, reusing, or transmitting endpoint keys:
+ * - Default production API (`https://api.heyditto.ai`) pairs ONLY with default production Router (`https://router.heyditto.ai`).
+ * - Non-default `https://*.heyditto.ai` API (default port) pairs ONLY with a non-default `https://*.heyditto.ai` Router (default port).
+ * - Loopback `http://` API pairs ONLY with a loopback `http://` Router; loopback `https://` pairs ONLY with loopback `https://`.
+ * - Self-hosted/custom non-`heyditto.ai` `https://` API pairs ONLY with the exact same `https://` origin.
+ */
+export function assertMatchingDittoOrigins(issuingApiBase: string, targetRouterBase: string): void {
+  const api = URL.parse(issuingApiBase);
+  const router = URL.parse(targetRouterBase);
+  if (!api || !router) {
+    throw new Error("Invalid Ditto API or Router base URL.");
+  }
+  const apiOrigin = api.origin;
+  const routerOrigin = router.origin;
+  const apiBase = api.href.replace(/\/+$/, "");
+  const routerBase = router.href.replace(/\/+$/, "");
+  if (apiOrigin === DEFAULT_DITTO_API_ORIGIN) {
+    if (apiBase !== DEFAULT_DITTO_API_ORIGIN || routerBase !== DEFAULT_DITTO_ROUTER_ORIGIN) {
+      throw new Error(
+        "Refusing to use or mint a default Ditto API endpoint key for a non-default DITTO_ROUTER_BASE. Set matching DITTO_API_BASE or OMNISYNTH_DITTO_KEY.",
+      );
+    }
+    return;
+  }
+  if (routerOrigin === DEFAULT_DITTO_ROUTER_ORIGIN) {
+    throw new Error(
+      "Refusing to mint an endpoint key on a non-default DITTO_API_BASE without a matching DITTO_ROUTER_BASE.",
+    );
+  }
+  const apiIsLoopback = isLoopbackHost(api.hostname);
+  const routerIsLoopback = isLoopbackHost(router.hostname);
+  if (api.protocol === "http:") {
+    if (apiIsLoopback && router.protocol === "http:" && routerIsLoopback) return;
+    throw new Error(
+      "Refusing to pair a loopback HTTP Ditto API with a non-loopback or mismatched DITTO_ROUTER_BASE.",
+    );
+  }
+  if (api.protocol === "https:") {
+    if (router.protocol !== "https:") {
+      throw new Error(
+        "Refusing to mint an endpoint key on an HTTPS Ditto API for a non-HTTPS DITTO_ROUTER_BASE.",
+      );
+    }
+    if (isDittoHostedDomain(api.hostname) && api.port === "") {
+      if (isDittoHostedDomain(router.hostname) && router.port === "") return;
+      throw new Error(
+        "Refusing to mint an endpoint key on a heyditto.ai API for a non-heyditto.ai DITTO_ROUTER_BASE.",
+      );
+    }
+    if (apiIsLoopback) {
+      if (routerIsLoopback) return;
+      throw new Error(
+        "Refusing to pair a loopback HTTPS Ditto API with a non-loopback DITTO_ROUTER_BASE.",
+      );
+    }
+    if (routerOrigin === apiOrigin) return;
+    throw new Error(
+      "Refusing to mint an endpoint key on a custom Ditto API host for a mismatched DITTO_ROUTER_BASE origin.",
+    );
+  }
+  throw new Error("Unsupported Ditto API or Router URL scheme.");
 }
 
 /** Validate a Ditto device-login verification URL before surfacing it to UI or shell.openExternal. */

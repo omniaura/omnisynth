@@ -7,6 +7,7 @@
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { discoveryPath } from "../shared/bridge-discovery.ts";
+import { assertSafePathSegment } from "../shared/http.ts";
 import { redactSecrets } from "../shared/redact.ts";
 
 const MAX_DISCOVERY_BYTES = 64 * 1024;
@@ -254,7 +255,8 @@ export async function bridgeTools(): Promise<Array<{ name: string; description: 
 }
 
 export async function bridgeCall(tool: string, args: Record<string, unknown>): Promise<{ ok: boolean; result?: unknown; error?: string }> {
-  const r = await authed<{ ok: boolean; result?: unknown; error?: string }>("POST", `/tools/${encodeURIComponent(tool)}`, args);
+  const safeTool = assertSafePathSegment(tool, "tool name");
+  const r = await authed<{ ok: boolean; result?: unknown; error?: string }>("POST", `/tools/${encodeURIComponent(safeTool)}`, args);
   if (typeof r.body !== "object" || r.body === null || Array.isArray(r.body)) return { ok: false, error: `HTTP ${r.status}: ${r.redact(String(r.body).slice(0, 4096)).slice(0, 300)}` };
   if (typeof r.body.error === "string") return { ...r.body, error: r.redact(r.body.error) };
   return r.body;

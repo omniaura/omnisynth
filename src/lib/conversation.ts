@@ -14,6 +14,10 @@ export interface ConversationTurn {
   events: RunEvent[];
   messages: ChatMessage[];
   outcome: "running" | "complete" | "cancelled" | "error";
+  /** True for prompts initiated over the local bridge or omnisynth:// deep links. */
+  external?: boolean;
+  /** Optional origin label for external bridge/deep-link runs. */
+  source?: string;
 }
 
 let database: Promise<IDBDatabase> | undefined;
@@ -118,9 +122,19 @@ export const conversation = createRoot(() => {
     setHasOlder(all.length === 40);
   }
 
-  async function begin(prompt: string, attachments: Attachment[]): Promise<void> {
+  async function begin(prompt: string, attachments: Attachment[], opts?: { external?: boolean; source?: string }): Promise<void> {
     await load();
-    const turn: ConversationTurn = { id: crypto.randomUUID(), at: Math.max(Date.now(), (turns().at(-1)?.at ?? 0) + 1), prompt, attachments: attachments.map(({ name, kind }) => ({ name, kind })), events: [], messages: [{ role: "user", content: prompt }], outcome: "running" };
+    const turn: ConversationTurn = {
+      id: crypto.randomUUID(),
+      at: Math.max(Date.now(), (turns().at(-1)?.at ?? 0) + 1),
+      prompt,
+      attachments: attachments.map(({ name, kind }) => ({ name, kind })),
+      events: [],
+      messages: [{ role: "user", content: prompt }],
+      outcome: "running",
+      ...(opts?.external ? { external: true } : {}),
+      ...(opts?.source ? { source: opts.source.slice(0, 80) } : {}),
+    };
     // Save the artist's input before any inference or clearing the draft.
     await write(turn).catch((cause) => {
       setError("Your message could not be saved. Free some storage and try again; your draft is still here.");
@@ -134,7 +148,14 @@ export const conversation = createRoot(() => {
   function event(event: RunEvent): void {
     // Status lines only drive the live status bar; nothing reads them from history.
     if (!active || event.type === "status") return;
-    const events = [...active.events, event];
+    // Strip raw unbounded tool arguments before persisting into IndexedDB.
+    const stored: RunEvent = {
+      type: event.type,
+      text: event.text,
+      ...(event.tool !== undefined ? { tool: event.tool } : {}),
+      ...(event.ok !== undefined ? { ok: event.ok } : {}),
+    };
+    const events = [...active.events, stored];
     // Bound a turn's stored history: keep every reply, drop the oldest tool activity.
     let excess = events.filter(isToolEvent).length - MAX_TOOL_EVENTS;
     active.events = excess > 0 ? events.filter((e) => !(isToolEvent(e) && excess-- > 0)) : events;
@@ -164,7 +185,9 @@ export const conversation = createRoot(() => {
       setError((current) => current || "Recent conversation history could not be loaded; continuing without it.");
       return [];
     });
-    const groups = all.filter((turn) => turn.id !== active?.id).map((turn) => {
+    // Exclude the active turn AND external bridge/deep-link turns so untrusted external prompts
+    // that ran with allowHistory: false are never replayed as trusted user turns in later local chats.
+    const groups = all.filter((turn) => turn.id !== active?.id && !turn.external).map((turn) => {
       const messages = completeMessages(turn.messages.map((message) => ({ ...message, content: message.role === "tool" && typeof message.content === "string" && message.content.length > 4000 ? message.content.slice(0, 4000) + "\n[Long result retained in local history.]" : message.content })));
       if (JSON.stringify(messages).length <= 30000) return messages;
       const response = turn.events.filter((event) => event.type === "done" || event.type === "assistant").map((event) => event.text).join("\n");
@@ -198,7 +221,7 @@ export const conversation = createRoot(() => {
         scanned++;
         lastAt = turn.at;
         const text = JSON.stringify([turn.prompt, turn.messages]).toLowerCase();
-        if (turn.id !== active?.id && words.every((word) => text.includes(word))) matches.push(turn);
+        if (turn.id !== active?.id && !turn.external && words.every((word) => text.includes(word))) matches.push(turn);
         cursor.continue();
       };
       request.onerror = () => reject(request.error);
@@ -214,7 +237,7 @@ export const conversation = createRoot(() => {
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
-    if (!turn) return "No conversation turn with that id.";
+    if (!turn || turn.external) return "No conversation turn with that id.";
     const full = JSON.stringify({ prompt: turn.prompt, messages: turn.messages, outcome: turn.outcome });
     let start = Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : 0;
     if (start > 0 && start < full.length && full.charCodeAt(start - 1) >= 0xd800 && full.charCodeAt(start - 1) <= 0xdbff && full.charCodeAt(start) >= 0xdc00 && full.charCodeAt(start) <= 0xdfff) start++;

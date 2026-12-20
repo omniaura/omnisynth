@@ -24,6 +24,9 @@ pub fn start(engine: Engine) -> Result<(cpal::Stream, String), String> {
     }
     // Engine must use the device's actual sample rate; callers create it using rate().
     let channels = config.channels as usize;
+    if channels == 0 {
+        return Err("Audio output device reported 0 channels".into());
+    }
     let label = format!("CPAL / {} Hz / {} channels", config.sample_rate, channels);
     let meter = engine.meter();
     let error = move |error| {
@@ -74,12 +77,16 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
 }
 
 pub fn rate() -> Result<u32, String> {
-    cpal::default_host()
+    let sample_rate = cpal::default_host()
         .default_output_device()
         .ok_or("No output device")?
         .default_output_config()
         .map(|c| c.sample_rate())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if sample_rate == 0 {
+        return Err("Audio output device reported 0 Hz sample rate".into());
+    }
+    Ok(sample_rate)
 }
 
 pub fn render_wav(
@@ -88,22 +95,45 @@ pub fn render_wav(
     engine: &mut Engine,
     seconds: u32,
 ) -> Result<(), String> {
-    control.send(crate::engine::Change::Transport(true))?;
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: 48000,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut writer = hound::WavWriter::create(path, spec).map_err(|e| e.to_string())?;
-    let mut buffer = [0.; 480];
-    for _ in 0..seconds * 100 {
-        engine.render(&mut buffer);
-        for sample in buffer {
-            writer
-                .write_sample((sample * i16::MAX as f32) as i16)
-                .map_err(|e| e.to_string())?;
+    crate::bridge::reject_symlink_output_path(path).map_err(|e| e.to_string())?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut nonce = [0_u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+    let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp_path = parent.join(format!(".omnisynth-wav.{}.{hex}.tmp", std::process::id()));
+    let tmp_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), String> {
+        control.send(crate::engine::Change::Transport(true))?;
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::new(std::io::BufWriter::new(tmp_file), spec)
+            .map_err(|e| e.to_string())?;
+        let mut buffer = [0.; 480];
+        for _ in 0..seconds * 100 {
+            engine.render(&mut buffer);
+            for sample in buffer {
+                writer
+                    .write_sample((sample * i16::MAX as f32) as i16)
+                    .map_err(|e| e.to_string())?;
+            }
         }
+        writer.finalize().map_err(|e| e.to_string())?;
+        crate::bridge::reject_symlink_output_path(path).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp_path, path).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    writer.finalize().map_err(|e| e.to_string())
+    result
 }

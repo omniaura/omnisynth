@@ -9,7 +9,7 @@ import { conversation } from "../lib/conversation";
 
 /** Renderer-wide reactive state. Engine state is mirrored here via engine.onChange. */
 
-const DEFAULT_VISUALS = `// OmniSynth visuals — a.fft[0..3] are audio bands (bass..treble)
+export const DEFAULT_VISUALS = `// OmniSynth visuals — a.fft[0..3] are audio bands (bass..treble)
 osc(8, 0.05, 0.6)
   .color(1.0, 0.2, 0.4)
   .rotate(0.1, 0.02)

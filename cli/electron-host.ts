@@ -18,8 +18,9 @@ import {
   DEFAULT_SESSION_MAX_NEGATIVE_WRITES,
   DEFAULT_SESSION_MAX_REQUESTS,
 } from "../shared/net.ts";
+import { sanitizeCliText } from "../shared/sanitize.ts";
 import { cachedFetch, MAX_CACHE_STATS_ENTRIES, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
-import { ensureRenderPage, initScript, isAllowedRenderNavUrl, registerRenderPageToken, revokeRenderPageToken, serve, type HostOptions, type RenderHost, type RenderPage } from "./browser.ts";
+import { ensureRenderPage, formatBoundedHostLog, initScript, isAllowedRenderNavUrl, registerRenderPageToken, revokeRenderPageToken, serve, type HostOptions, type RenderHost, type RenderPage } from "./browser.ts";
 
 const ALLOWED_RENDER_REQUEST_SCHEMES = new Set(["http:", "https:", "data:", "blob:", "about:"]);
 
@@ -46,7 +47,14 @@ function evaluator(win: ElectronWindow): RenderPage {
     if (win.isDestroyed()) throw new Error("render page was closed");
     const script = buildEvaluatorScript(fn, arg);
     const r = (await win.webContents.executeJavaScript(script, true)) as { ok: boolean; value?: unknown; error?: string };
-    if (!r || !r.ok) throw new Error(r?.error ?? "page evaluation failed");
+    if (!r || !r.ok) {
+      const rawErr = typeof r?.error === "string" ? r.error : "page evaluation failed";
+      const safeErr = rawErr
+        .replace(/[\r\n]+/g, " ")
+        .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
+        .slice(0, 4000);
+      throw new Error(safeErr || "page evaluation failed");
+    }
     return r.value;
   };
   const url = () => (win.isDestroyed() ? "" : win.webContents.getURL());
@@ -64,7 +72,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   const { server, origin } = await serve(initScript(opts.seed ?? 0), { allowHttpOrigins: userHttpOrigins(userSources) });
   const stats: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
   const recordFailure = (msg: string) => {
-    if (stats.failures.length < MAX_CACHE_STATS_ENTRIES) stats.failures.push(msg);
+    if (stats.failures.length < MAX_CACHE_STATS_ENTRIES) stats.failures.push(sanitizeCliText(msg, 512));
   };
   // In-memory partition: nothing is written to the app's profile.
   const ses: Session = session.fromPartition(`omnisynth-cli-render-${process.pid}-${new URL(origin).port}`);
@@ -81,11 +89,17 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
   ses.setDevicePermissionHandler(() => false);
   ses.setDisplayMediaRequestHandler((_request, callback) => callback({}));
   ses.setBluetoothPairingHandler?.((_details, callback) => callback({ confirmed: false }));
+  let hostEventLogs = 0;
+  const logBoundedEvent = (prefix: string, raw: unknown) => {
+    if (hostEventLogs >= 50) return;
+    hostEventLogs++;
+    log(formatBoundedHostLog(prefix, raw));
+  };
   const onWillDownload = (event: Electron.Event, item: Electron.DownloadItem) => {
     event.preventDefault();
     item.cancel();
     recordFailure(`${item.getURL()} (blocked: downloads are not allowed in the render host)`);
-    log(`download blocked: ${item.getFilename()}`);
+    logBoundedEvent("download blocked: ", item.getFilename());
   };
   ses.on("will-download", onWillDownload);
   // Defense in depth beside the render page's CSP: allow only explicit http(s)/data/blob/about schemes.
@@ -99,7 +113,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     }
     if (!isAllowedRenderRequestUrl(details.url)) {
       recordFailure(`${details.url} (blocked: protocol is not allowed in the render host)`);
-      log(`request blocked: ${details.url}`);
+      logBoundedEvent("request blocked: ", details.url);
       callback({ cancel: true });
       return;
     }
@@ -120,7 +134,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
     const blocked = allowUrl(url);
     if (blocked) {
       recordFailure(`${url} (blocked: ${blocked})`);
-      log(`asset blocked: ${url} (${blocked})`);
+      logBoundedEvent("asset blocked: ", `${url} (${blocked})`);
       return Response.error();
     }
     try {
@@ -145,7 +159,7 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
         request.signal,
       );
     } catch (error) {
-      log(`asset unavailable: ${(error as Error).message}`);
+      logBoundedEvent("asset unavailable: ", (error as Error).message);
       return Response.error();
     }
   };
@@ -195,9 +209,14 @@ export async function openElectronRenderHost(opts: HostOptions = {}): Promise<Re
         teardownOnNav();
       }
     });
+    let pageErrorLogs = 0;
     win.webContents.on("console-message", (event) => {
       const e = event as unknown as { level?: string; message?: string };
-      if (e.level === "error") log(`page error: ${e.message ?? ""}`);
+      if (e.level === "error") {
+        if (pageErrorLogs >= 50) return;
+        pageErrorLogs++;
+        log(formatBoundedHostLog("page error: ", e.message ?? ""));
+      }
     });
     await win.loadURL(`${origin}/index.html`);
     initialLoadCompleted = true;

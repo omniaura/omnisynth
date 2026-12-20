@@ -80,8 +80,12 @@ async function attachmentParts(attachments: Attachment[], sendAudio: boolean): P
         textNotes.push(`Audio "${a.name}" attached (could not decode locally: ${(err as Error).message}).`);
       }
       if (sendAudio) {
-        const part = audioPart(a.mime, a.data);
-        if (part) parts.push(part);
+        try {
+          const part = audioPart(a.mime, a.data);
+          if (part) parts.push(part);
+        } catch {
+          textNotes.push(`Audio "${a.name}" skipped for raw audio upload (invalid or empty base64 payload).`);
+        }
       }
       } else {
         const text = a.data.length > 6000 ? a.data.slice(0, 6000).replace(/[\uD800-\uDBFF]$/, "") : a.data;

@@ -181,8 +181,17 @@ async function initialize(): Promise<void> {
           clearTimeout(call.timer);
           pending.delete(data.id as number);
           if (data.state && typeof data.state === "object" && !Array.isArray(data.state) && call.operation === revision) update(data.state as Record<string, unknown>);
-          if (data.ok === true) call.resolve(data.state);
-          else call.reject(new Error(typeof data.error === "string" ? data.error.slice(0, 2000) : "Strudel evaluation failed."));
+          if (data.ok === true) {
+            call.resolve(data.state);
+          } else {
+            const errMsg = typeof data.error === "string" ? data.error.slice(0, 2000) : "Strudel evaluation failed.";
+            const err = new Error(errMsg) as Error & { resetRequired?: boolean };
+            if (data.resetRequired === true && call.operation === revision) {
+              err.resetRequired = true;
+              resetFrame(iframe, call.operation, err);
+            }
+            call.reject(err);
+          }
         },
       });
       const onFrameLoad = createUnexpectedLoadHandler(() => {
@@ -263,7 +272,13 @@ function resetFrame(ownedFrame: HTMLIFrameElement | null, operation: number, rea
   setStatus((state) => ({ ...state, playing: false, rms: 0, bands: [0, 0, 0, 0] }));
 }
 
-async function request(action: "evaluate" | "stop" | "tempo", source?: string, operation = revision, cps?: number | null): Promise<unknown> {
+async function request(
+  action: "evaluate" | "stop" | "tempo",
+  source?: string,
+  operation = revision,
+  cps?: number | null,
+  allowBudgetReset?: boolean,
+): Promise<unknown> {
   await initialize();
   if (operation !== revision) throw new Error("Superseded by a newer transport command.");
   const id = ++nextID;
@@ -278,7 +293,10 @@ async function request(action: "evaluate" | "stop" | "tempo", source?: string, o
       reject(error);
     }, action === "stop" ? 2000 : 15000);
     pending.set(id, { operation, resolve, reject, timer });
-    ownedFrame.contentWindow!.postMessage({ channel: "omnisynth-strudel", id, operation, action, code: source, cps }, origin);
+    ownedFrame.contentWindow!.postMessage(
+      { channel: "omnisynth-strudel", id, operation, action, code: source, cps, allowBudgetReset },
+      origin,
+    );
   });
 }
 
@@ -391,7 +409,27 @@ async function runCode(): Promise<string> {
   try {
     await initialize();
     if (ticket !== revision) throw new Error("Strudel evaluation was cancelled.");
-    const reply = await request("evaluate", value, ticket, tempo ? tempo.bpm / (60 * tempo.beats) : undefined) as { sourceCps?: number };
+    let reply: { sourceCps?: number };
+    try {
+      reply = await request("evaluate", value, ticket, tempo ? tempo.bpm / (60 * tempo.beats) : undefined, true) as { sourceCps?: number };
+    } catch (firstErr) {
+      const flagged = firstErr as (Error & { resetRequired?: boolean }) | null;
+      // If a *previous* timed-out evaluation wedged the old iframe (`evalInFlight > 0`), or
+      // retained module-global audio caches pushed the iframe near capacity (`frame reset required`),
+      // `onReply` has already torn down that iframe; transparently retry once on a clean frame.
+      if (
+        ticket === revision &&
+        flagged?.resetRequired === true &&
+        (flagged.message.includes("Previous pattern evaluation timed out") ||
+          flagged.message.includes("frame reset required"))
+      ) {
+        await initialize();
+        if (ticket !== revision) throw new Error("Strudel evaluation was cancelled.");
+        reply = await request("evaluate", value, ticket, tempo ? tempo.bpm / (60 * tempo.beats) : undefined, false) as { sourceCps?: number };
+      } else {
+        throw firstErr;
+      }
+    }
     if (ticket !== revision) throw new Error("Strudel evaluation was cancelled.");
     const cps = reply?.sourceCps;
     if (typeof cps === "number" && cps >= 1 / 60 && cps <= 32) {
@@ -438,4 +476,14 @@ async function resumeAfterHistory(): Promise<void> {
 }
 
 export async function stopAll(): Promise<void> { engine.stop(); await stopStrudel(); }
-export const strudel = { code, selected, status, captureProject, restoreProject, resumeAfterHistory, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, play: playSelected, select: selectEngine };
+export async function resetStrudelDraft(): Promise<void> {
+  projectHistory.check();
+  await stopStrudel();
+  projectHistory.check();
+  const before = captureProject();
+  writeCode(DEFAULT_STRUDEL);
+  writeOverride(undefined);
+  setSourceTempo(undefined);
+  recordProject(before);
+}
+export const strudel = { code, selected, status, captureProject, restoreProject, resumeAfterHistory, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, reset: resetStrudelDraft, play: playSelected, select: selectEngine };

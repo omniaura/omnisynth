@@ -29,7 +29,7 @@ export const MAX_CONCURRENT_WORKLET_LOADS = 16;
  * static `import` graphs — cannot regain `WebAssembly` or `SharedArrayBuffer`.
  */
 export const WORKLET_LOCKDOWN_PRELUDE =
-  '(()=>{const d=Object.defineProperty;for(const k of ["WebAssembly","SharedArrayBuffer"]){try{d(globalThis,k,{value:undefined,writable:false,configurable:false,enumerable:false});}catch{}}})();';
+  '(()=>{const a=Reflect.apply,c=Reflect.construct,d=Object.defineProperty,g=Object.getOwnPropertyDescriptor,p=Object.getPrototypeOf,x=Object.preventExtensions,o=Object.hasOwn,oc=Object.create,T=TypeError,W=WeakSet,wa=W.prototype.add,wh=W.prototype.has,M=WeakMap,mg=M.prototype.get,ms=M.prototype.set,P=Proxy,symIter=typeof Symbol==="function"?Symbol.iterator:null;for(const k of ["WebAssembly","SharedArrayBuffer"]){try{d(globalThis,k,{value:undefined,writable:false,configurable:false,enumerable:false});}catch{}}if(typeof registerProcessor==="function"&&!globalThis.__omnisynthDjfHooked){try{d(globalThis,"__omnisynthDjfHooked",{value:true,writable:false,configurable:false,enumerable:false});const origReg=registerProcessor;const OrigAWP=typeof AudioWorkletProcessor==="function"?AudioWorkletProcessor:null;const awpProto=OrigAWP&&OrigAWP.prototype;const portGet=awpProto&&g(awpProto,"port")?.get;const mpProto=typeof MessagePort==="function"?MessagePort.prototype:null;const etProto=typeof EventTarget==="function"?EventTarget.prototype:null;const meProto=typeof MessageEvent==="function"?MessageEvent.prototype:null;const evProto=typeof Event==="function"?Event.prototype:null;const addEL=etProto&&g(etProto,"addEventListener")?.value;const portStart=mpProto&&g(mpProto,"start")?.value;const portClose=mpProto&&g(mpProto,"close")?.value;const portPost=mpProto&&g(mpProto,"postMessage")?.value;const evDataGet=meProto&&g(meProto,"data")?.get;const stopImm=evProto&&g(evProto,"stopImmediatePropagation")?.value;const origSC=typeof structuredClone==="function"?structuredClone:null;const stopped=new W(),attached=new W(),claimed=new W(),portOwner=new M();const sealTransferList=(items,len)=>{const out=[];for(let i=0;i<len;i++){d(out,i,{value:items[i],writable:false,configurable:false,enumerable:true});}if(symIter){d(out,symIter,{value:()=>{let i=0;const iter=oc(null);iter.next=()=>{const res=oc(null);if(i<len){res.value=items[i++];res.done=false;}else{res.value=undefined;res.done=true;}return res;};return iter;},writable:false,configurable:false,enumerable:false});}try{x(out);}catch{}return out;};const readTransfer=(raw,dictOnly)=>{if(raw===undefined||raw===null)return null;if(typeof raw!=="object"&&typeof raw!=="function")throw new T("Invalid transfer argument.");let seq=null;let iterFn;if(!dictOnly&&symIter){const directIter=raw[symIter];if(directIter!==undefined&&directIter!==null){if(typeof directIter!=="function")throw new T("Transfer list is not iterable.");seq=raw;iterFn=directIter;}}if(!seq){const tr=raw.transfer;if(tr===undefined||tr===null)return null;if(typeof tr!=="object"&&typeof tr!=="function")throw new T("Invalid transfer list.");iterFn=symIter?tr[symIter]:undefined;if(typeof iterFn!=="function")throw new T("Transfer list is not iterable.");seq=tr;}const it=a(iterFn,seq,[]);const items=oc(null);let len=0;for(;;){const step=it.next();if(step.done)break;if(len>=4096)throw new T("Transfer list exceeds maximum size.");const item=step.value;if(item&&typeof item==="object"&&a(mg,portOwner,[item]))throw new T("Transferring an AudioWorklet MessagePort is disabled.");items[len++]=item;}return len===0?null:sealTransferList(items,len);};const attachStop=(inst)=>{if(!inst||typeof inst!=="object"||a(wh,attached,[inst]))return;a(wa,attached,[inst]);let port;try{port=typeof portGet==="function"?a(portGet,inst,[]):inst.port;}catch{return;}if(!port||typeof port!=="object")return;a(ms,portOwner,[port,inst]);const onMsg=(ev)=>{let data;try{data=ev&&typeof evDataGet==="function"?a(evDataGet,ev,[]):ev&&ev.data;}catch{return;}if(data==="__omnisynth_stop__"){a(wa,stopped,[inst]);try{if(typeof stopImm==="function"&&ev)a(stopImm,ev,[]);}catch{}}};try{if(typeof addEL==="function")a(addEL,port,["message",onMsg]);else port.addEventListener("message",onMsg);if(typeof portStart==="function")a(portStart,port,[]);else if(typeof port.start==="function")port.start();}catch{}};if(mpProto&&typeof portClose==="function"){try{d(mpProto,"close",{value:function close(){if(this&&typeof this==="object"&&a(mg,portOwner,[this]))return;return a(portClose,this,[]);},writable:false,configurable:false,enumerable:true});}catch{}}if(mpProto&&typeof portPost==="function"){try{d(mpProto,"postMessage",{value:function postMessage(msg,opt){if(arguments.length<2||opt===undefined||opt===null)return a(portPost,this,[msg]);const seq=readTransfer(opt,false);if(!seq)return a(portPost,this,[msg]);return a(portPost,this,[msg,seq]);},writable:false,configurable:false,enumerable:true});}catch{}}if(origSC){try{d(globalThis,"structuredClone",{value:function structuredClone(val,opt){if(arguments.length<2||opt===undefined||opt===null)return a(origSC,this,[val]);const seq=readTransfer(opt,true);if(!seq)return a(origSC,this,[val]);const cleanOpt=oc(null);cleanOpt.transfer=seq;return a(origSC,this,[val,cleanOpt]);},writable:false,configurable:false,enumerable:true});}catch{}}if(OrigAWP){const WrappedAWP=new P(OrigAWP,{construct(target,args,newTarget){const nt=newTarget===WrappedAWP?target:newTarget;const inst=c(target,args,nt);attachStop(inst);return inst;}});try{if(awpProto)d(awpProto,"constructor",{value:WrappedAWP,writable:false,configurable:false,enumerable:false});d(globalThis,"AudioWorkletProcessor",{value:WrappedAWP,writable:false,configurable:false,enumerable:false});}catch{}}for(const proto of [awpProto,mpProto,etProto,meProto,evProto]){if(!proto||typeof proto!=="object")continue;for(const k of ["port","addEventListener","removeEventListener","dispatchEvent","start","close","postMessage","data","stopImmediatePropagation","stopPropagation"]){const desc=g(proto,k);if(!desc||desc.configurable===false)continue;try{if("value" in desc)d(proto,k,{value:desc.value,writable:false,configurable:false,enumerable:!!desc.enumerable});else d(proto,k,{get:desc.get,set:desc.set,configurable:false,enumerable:!!desc.enumerable});}catch{}}try{x(proto);}catch{}}d(globalThis,"registerProcessor",{value:function registerProcessor(name,ctor){if(typeof ctor!=="function")throw new T("AudioWorkletProcessor constructor must be a function.");class StoppableProcessor extends ctor{constructor(...args){super(...args);if(p(this)!==StoppableProcessor.prototype)throw new T("AudioWorkletProcessor constructor cannot override instance prototype.");if(a(wh,claimed,[this]))throw new T("AudioWorkletProcessor instance cannot be reused.");if(o(this,"process"))throw new T("AudioWorkletProcessor instance cannot define an own process property.");a(wa,claimed,[this]);attachStop(this);}process(inputs,outputs,params){if(a(wh,stopped,[this]))return false;return a(origProcess,this,[inputs,outputs,params]);}}const baseProto=p(StoppableProcessor.prototype);const origProcess=baseProto&&typeof baseProto.process==="function"?baseProto.process:null;if(typeof origProcess!=="function")throw new T("AudioWorkletProcessor prototype must define a callable process() method.");const pd=g(StoppableProcessor.prototype,"process");if(pd)d(StoppableProcessor.prototype,"process",{value:pd.value,writable:false,configurable:false,enumerable:false});try{x(StoppableProcessor.prototype);}catch{}try{x(StoppableProcessor);}catch{}return a(origReg,this,[name,StoppableProcessor]);},writable:false,configurable:false,enumerable:true});}catch{}}})();';
 
 export interface WorkletGuardOptions {
   label?: string;
@@ -37,6 +37,19 @@ export interface WorkletGuardOptions {
   maxBytes?: number;
   maxModules?: number;
   maxConcurrent?: number;
+  asyncEpoch?: {
+    getEpoch: () => number;
+    isActive?: () => boolean;
+  };
+  /** Optional host predicate identifying trusted AudioWorklet instances exempt from untrusted lifetime module exhaustion. */
+  isTrustedWorklet?: (worklet: unknown) => boolean;
+  /** Optional global property name for a one-time host-claimable controller (`{ markTrustedWorklet, setAsyncEpoch }`), deleted on first claim. */
+  claimControlGlobal?: string;
+}
+
+export interface WorkletGuardController {
+  markTrustedWorklet(worklet: unknown): void;
+  setAsyncEpoch(epoch: { getEpoch: () => number; isActive?: () => boolean } | undefined): void;
 }
 
 export interface WorkletSpecifierSpan {
@@ -71,7 +84,11 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
   const _Error = Error;
   const _String = String;
   const _ObjectCreate = Object.create;
+  const _ObjectDefineProperty = Object.defineProperty;
   const _ReflectApply = Reflect.apply;
+  const setArrElem = <T>(arr: T[], idx: number, value: T): void => {
+    _ObjectDefineProperty(arr, idx, { value, writable: true, enumerable: true, configurable: true });
+  };
   const _parseInt = Number.parseInt;
   const _isNaN = Number.isNaN;
   const _fromCharCode = String.fromCharCode;
@@ -163,6 +180,52 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     BLOCK_AFTER_PAREN_KEYWORDS[kw] = true;
   }
 
+  // ECMAScript reserved words and literals that can NEVER be a `BindingIdentifier` in
+  // `let <BindingIdentifier>` or `var <BindingIdentifier>`. In sloppy mode, `let\ntrue\n/ ...`
+  // terminates `let` via ASI and parses `true / ...` as division rather than an uninitialized
+  // declaration followed by a RegExp literal.
+  const NON_BINDING_KEYWORDS = _ObjectCreate(null) as Record<string, true>;
+  for (const kw of [
+    "true",
+    "false",
+    "null",
+    "this",
+    "super",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "new",
+    "return",
+    "switch",
+    "throw",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+  ]) {
+    NON_BINDING_KEYWORDS[kw] = true;
+  }
+
   const EXPR_PUNCT = _ObjectCreate(null) as Record<string, true>;
   for (const p of [
     "(",
@@ -224,6 +287,10 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     importExportStartsOut?: Record<number, true>,
     forceDivisionOffsets: Record<number, true> | null = null,
     recordAmbiguousDiv: number[] | null = null,
+    forceBlockBraceOffsets: Record<number, true> | null = null,
+    recordAmbiguousBrace: number[] | null = null,
+    forcePostfixUpdateOffsets: Record<number, true> | null = null,
+    recordAmbiguousPostfixUpdate: number[] | null = null,
   ): WorkletModuleAnalysis => {
     phaseOut.phase = "lex";
     const len = source.length;
@@ -248,6 +315,60 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       return false;
     };
 
+    const hasAmbiguousPostfixFollow = (pos: number): boolean => {
+      let k = pos;
+      let nl = false;
+      while (k < len) {
+        const nc = ch(k);
+        if (isWs(nc)) {
+          if (isLineTerm(nc)) nl = true;
+          k++;
+          continue;
+        }
+        if (nc === 47 && k + 1 < len) {
+          const nc2 = ch(k + 1);
+          if (nc2 === 47) {
+            k += 2;
+            while (k < len && !isLineTerm(ch(k))) k++;
+            continue;
+          }
+          if (nc2 === 42) {
+            k += 2;
+            while (k < len) {
+              const bc = ch(k);
+              if (isLineTerm(bc)) nl = true;
+              if (bc === 42 && k + 1 < len && ch(k + 1) === 47) {
+                k += 2;
+                break;
+              }
+              k++;
+            }
+            continue;
+          }
+          return true;
+        }
+        if (nc === 47) return true;
+        if (nc === 60 && k + 3 < len && ch(k + 1) === 33 && ch(k + 2) === 45 && ch(k + 3) === 45) {
+          k += 4;
+          while (k < len && !isLineTerm(ch(k))) k++;
+          continue;
+        }
+        if (nl) {
+          if (nc === 123 || nc === 92) return true;
+          if (isIdentStart(nc)) {
+            const wStart = k;
+            let wEnd = k + 1;
+            while (wEnd < len && isIdentPart(ch(wEnd))) wEnd++;
+            if (wEnd < len && ch(wEnd) === 92) return true;
+            const w = sub(wStart, wEnd);
+            return w === "function" || w === "class" || w === "async" || w === "let" || w === "var";
+          }
+        }
+        return false;
+      }
+      return false;
+    };
+
     type Tok = {
       kind: "ident" | "string" | "punct" | "other";
       value: string;
@@ -255,7 +376,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       start: number;
       end: number;
     };
-    const tokens: Tok[] = [];
+    const tokens: Record<number, Tok> = _ObjectCreate(null);
     let tokCount = 0;
 
     // Brace stack entries: "block" | "expr" | "expr-block" | "template"
@@ -263,8 +384,12 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     // Record `parenLen + bracketDepth` at each `{` push so nested `(` / `[` inside an
     // object literal do not inherit object-literal `,` / `:` semantics.
     const braceContainerDepth: Record<number, number> = _ObjectCreate(null);
+    // Marks `{` frames opened after `await` + LineTerminator (object literal / fn-expr / class-expr
+    // in async/module context, or block / declaration in non-async script context) so a same-line `/`
+    // immediately following the matching `}` is dual-verified as both division and RegExp literal.
+    const braceAmbiguousClose: Record<number, boolean> = _ObjectCreate(null);
     let braceLen = 0;
-    // Paren stack entries: "control" | "for" | "block-header" | "fn-expr-params" | "expr"
+    // Paren stack entries: "control" | "for" | "block-header" | "fn-expr-params" | "fn-expr-params-ambig" | "expr"
     const parenStack: Record<number, string> = _ObjectCreate(null);
     let parenLen = 0;
     const forCanBeOf: Record<number, boolean> = _ObjectCreate(null);
@@ -275,6 +400,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     const forAwaitUsingState: Record<number, number> = _ObjectCreate(null);
     // Depths of pending `ClassExpression` headers whose opening `{` begins an expression class body.
     const classExprStack: Record<number, number> = _ObjectCreate(null);
+    const classExprAmbigStack: Record<number, boolean> = _ObjectCreate(null);
     let classExprLen = 0;
     let bracketDepth = 0;
     // Track pending `?` ternary count per nesting depth so ternary colons
@@ -289,6 +415,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let prevColonWasExpr = false;
     let prevWasObjKw = false;
     let prevWasAsiExprKw = false;
+    let prevWasAwait = false;
     let prevWasBreakContinue = false;
     let prevWasMemberIdent = false;
     let prevWasExport = false;
@@ -296,7 +423,10 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let prevWasFor = false;
     let prevWasForAwait = false;
     let prevAsyncWasExpr = false;
+    let prevAsyncFromAwaitNl = false;
     let prevParenWasFnExpr = false;
+    let prevParenWasAmbigFnExpr = false;
+    let prevClosedAmbiguousBrace = false;
     let prevWasModuleSpec = false;
     let prevWasPrefixUpdate = false;
     // Track `var` / `let` declarations so ASI-terminated uninitialized bindings
@@ -309,10 +439,12 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     let varDeclDepth = 0;
     let varDeclCanEnd = false;
     let varDeclMultilineInit = false;
+    let varDeclAmbiguous = false;
     const varDeclStateStack: Record<number, number> = _ObjectCreate(null);
     const varDeclDepthStack: Record<number, number> = _ObjectCreate(null);
     const varDeclCanEndStack: Record<number, boolean> = _ObjectCreate(null);
     const varDeclMultilineInitStack: Record<number, boolean> = _ObjectCreate(null);
+    const varDeclAmbiguousStack: Record<number, boolean> = _ObjectCreate(null);
     // Exact top-level `import` / `export ... from` module-specifier state machine (`curDepth === 0`):
     // 0  = idle
     // 1  = saw `import` (next: string spec | `*` | `{` | `defer` | `source` | default ident)
@@ -332,11 +464,14 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     // State machine for `FunctionExpression` headers between `function` and `(`:
     // 0 = none, 1 = saw `function`, 2 = saw `*`, 3 = saw optional name.
     let fnExprHeader = 0;
+    let fnExprFromAwaitNl = false;
+    let prevWasAmbiguousForOf = false;
     let sawLineTerm = false;
 
     const resetTransientState = () => {
       prevWasObjKw = false;
       prevWasAsiExprKw = false;
+      prevWasAwait = false;
       prevWasBreakContinue = false;
       prevWasMemberIdent = false;
       prevWasExport = false;
@@ -344,10 +479,15 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       prevWasFor = false;
       prevWasForAwait = false;
       prevAsyncWasExpr = false;
+      prevAsyncFromAwaitNl = false;
       prevParenWasFnExpr = false;
+      prevParenWasAmbigFnExpr = false;
+      prevClosedAmbiguousBrace = false;
       prevWasModuleSpec = false;
       prevWasPrefixUpdate = false;
+      prevWasAmbiguousForOf = false;
       fnExprHeader = 0;
+      fnExprFromAwaitNl = false;
       sawLineTerm = false;
     };
 
@@ -359,7 +499,10 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
     const abortPendingForAwaitUsing = () => {
       if (isInForHeader()) {
         const st = forAwaitUsingState[parenLen - 1];
-        if (st === 1 || st === 2) {
+        // When `st === 1` (`for (await` followed by `.` / `[`), `await` may be an IdentifierReference
+        // in `for (await.x of /re/)` or `for (await[0] of /re/)`, so keep `forCanBeOf` intact.
+        // Only `st === 2` (`for (await using` followed by a non-identifier) cannot be `for-of`.
+        if (st === 2) {
           forCanBeOf[parenLen - 1] = false;
         }
         if (st) forAwaitUsingState[parenLen - 1] = 0;
@@ -557,7 +700,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         varDeclState === 2 &&
         curDepth === varDeclDepth &&
         sawLineTerm &&
-        varDeclMultilineInit;
+        (varDeclMultilineInit || varDeclAmbiguous);
       const forcedDiv = forceDivisionOffsets !== null && Boolean(forceDivisionOffsets[i]);
       const allowRegex =
         !forcedDiv &&
@@ -567,8 +710,13 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           (forceRegexOffsets !== null && Boolean(forceRegexOffsets[i])));
       if (c === 47 && allowRegex) {
         const start = i;
-        if (regexViaVarDecl && recordAmbiguousDiv !== null) {
-          recordAmbiguousDiv[recordAmbiguousDiv.length] = start;
+        if (
+          (regexViaVarDecl ||
+            prevWasAmbiguousForOf ||
+            (prevKind === "ident" && (prevValue === "await" || prevValue === "yield"))) &&
+          recordAmbiguousDiv !== null
+        ) {
+          setArrElem(recordAmbiguousDiv, recordAmbiguousDiv.length, start);
         }
         i++;
         let inClass = false;
@@ -607,8 +755,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         prevValue = "/re/";
         continue;
       }
-      if (c === 47 && sawLineTerm && recordAmbiguous !== null && canCloseRegexOnSameLine(i)) {
-        recordAmbiguous[recordAmbiguous.length] = i;
+      if (c === 47 && (sawLineTerm || prevClosedAmbiguousBrace) && recordAmbiguous !== null && canCloseRegexOnSameLine(i)) {
+        setArrElem(recordAmbiguous, recordAmbiguous.length, i);
       }
 
       // String literal
@@ -805,7 +953,11 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
               isAwaitUsingLead = true;
             } else {
               forAwaitUsingState[parenLen - 1] = 0;
-              forCanBeOf[parenLen - 1] = false;
+              // `for (await of /re/)` is valid in non-async functions (strict & sloppy), so only
+              // clear `forCanBeOf` when the identifier following `await` is not `of`.
+              if (prevWasMember || word !== "of") {
+                forCanBeOf[parenLen - 1] = false;
+              }
             }
           } else if (awSt === 2) {
             if (!prevWasMember && !sawLineTerm) {
@@ -836,24 +988,46 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
                 prevValue !== "const" &&
                 prevValue !== "class" &&
                 prevValue !== "function" &&
-                !EXPR_KEYWORDS[prevValue]))) ||
+                (!EXPR_KEYWORDS[prevValue] || prevValue === "await" || prevValue === "yield")))) ||
             (prevKind === "punct" && (prevValue === "]" || prevValue === "}" || prevValue === ")")));
+        // `for (await of /...)` and `for (yield of /...)` are context-dependent: in non-async/non-generator
+        // functions `of` is the `for-of` keyword (so `/` is RegExp), whereas in async/generator functions
+        // `await of / 1` / `yield of / 1` parses `/` as division. Dual-verify `/` as division too.
+        const isAmbiguousForOf =
+          isForOf &&
+          prevKind === "ident" &&
+          !prevWasMemberIdent &&
+          (prevValue === "await" || prevValue === "yield");
         if (
           inForHeader &&
           !isAwaitUsingLead &&
-          (isForOf || (!prevWasMember && EXPR_KEYWORDS[word] && word !== "new" && word !== "extends"))
+          (isForOf ||
+            (!prevWasMember &&
+              EXPR_KEYWORDS[word] &&
+              word !== "new" &&
+              word !== "extends" &&
+              word !== "await" &&
+              word !== "yield"))
         ) {
           forCanBeOf[parenLen - 1] = false;
         }
         const isExportDefault = !prevWasMember && word === "default" && prevWasExport;
+        const isAwaitNlLead = prevKind === "ident" && prevWasAwait && sawLineTerm;
         const isFnExpr =
           !prevWasMember &&
           word === "function" &&
           (prevKind === "ident" && prevValue === "async" && !sawLineTerm
             ? prevAsyncWasExpr
             : isExprPosForFnClass());
+        const isFnExprFromAwaitNl =
+          isFnExpr &&
+          (prevKind === "ident" && prevValue === "async" && !sawLineTerm
+            ? prevAsyncFromAwaitNl
+            : isAwaitNlLead);
         const isClassExpr = !prevWasMember && word === "class" && isExprPosForFnClass();
+        const isClassExprFromAwaitNl = isClassExpr && isAwaitNlLead;
         const nextAsyncWasExpr = !prevWasMember && word === "async" && isExprPosForFnClass();
+        const nextAsyncFromAwaitNl = nextAsyncWasExpr && isAwaitNlLead;
         const nextForAwait = !prevWasMember && decodedWord === "await" && prevWasFor;
         const isBreakContinueLabel = !prevWasMember && prevWasBreakContinue && !sawLineTerm;
         const nextBreakContinue = !prevWasMember && (word === "break" || word === "continue");
@@ -862,6 +1036,11 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           : fnExprHeader === 1 || fnExprHeader === 2
             ? 3
             : 0;
+        const nextFnFromAwaitNl: boolean = isFnExpr
+          ? isFnExprFromAwaitNl
+          : nextFnHeader !== 0
+            ? fnExprFromAwaitNl
+            : false;
         if (curDepth === 0) {
           if (!prevWasMember && word === "import") {
             moduleDeclState = 1;
@@ -895,8 +1074,13 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         }
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
           if (varDeclState === 1 && !prevWasMember) {
-            varDeclState = 2;
-            varDeclCanEnd = true;
+            if (NON_BINDING_KEYWORDS[word]) {
+              varDeclState = 0;
+              varDeclCanEnd = false;
+            } else {
+              varDeclState = 2;
+              varDeclCanEnd = true;
+            }
           } else if (varDeclState === 3) {
             if (sawLineTerm && varDeclCanEnd && !prevWasMember && word !== "in" && word !== "instanceof") {
               varDeclState = 0;
@@ -914,20 +1098,39 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             ? parenLen === 0 && bracketDepth === 0
             : (braceStack[braceLen - 1] === "block" || braceStack[braceLen - 1] === "expr-block") &&
               braceContainerDepth[braceLen - 1] === parenLen + bracketDepth;
+        // Per ECMA-262, `LexicalDeclaration` (`let`) is only valid in a `StatementList`
+        // (start of input, after `;`, block `{`, block `}`, `export`, `case`/`default` `:`, or
+        // ASI-terminated previous statement where `!exprAllowed`), NEVER after expression operators
+        // (`!let`, `0 + let`) or single-statement headers (`if (0) let`, `else let`, `while (0) let`,
+        // `for (...) let`, `with (1) let`, label `L: let`) where sloppy mode parses `let` as an
+        // IdentifierReference. `var` is a reserved word and also valid in single-statement bodies.
+        const isStmtListBoundary =
+          prevKind === "none" ||
+          prevWasExport ||
+          (prevKind === "punct" && (prevValue === ";" || prevValue === "{" || (prevValue === "}" && exprAllowed))) ||
+          (sawLineTerm && !exprAllowed);
+        const isNonExprColon = prevKind === "punct" && prevValue === ":" && !prevColonWasExpr;
+        const isSingleStmtHeader =
+          (prevKind === "punct" && prevValue === ")" && exprAllowed) ||
+          (prevKind === "ident" && !prevWasMemberIdent && (prevValue === "else" || prevValue === "do"));
         if (
           varDeclState === 0 &&
           !prevWasMember &&
-          (word === "var" || word === "let") &&
-          (exprAllowed || prevWasExport || sawLineTerm) &&
           inStatementBlock &&
-          moduleDeclState !== 11
+          moduleDeclState !== 11 &&
+          ((word === "var" && (isStmtListBoundary || isNonExprColon || isSingleStmtHeader)) ||
+            (word === "let" && (isStmtListBoundary || isNonExprColon)))
         ) {
           varDeclState = 1;
           varDeclDepth = curDepth;
           varDeclCanEnd = false;
           varDeclMultilineInit = false;
+          // `:` outside an object literal may be either `case 0:` (StatementList) or a label `L:`
+          // (single-statement context where sloppy `let` is an identifier); dual-verify newline `/`.
+          varDeclAmbiguous = word === "let" && isNonExprColon;
         }
         if (isClassExpr) {
+          classExprAmbigStack[classExprLen] = isClassExprFromAwaitNl;
           classExprStack[classExprLen++] = curDepth;
         }
         resetTransientState();
@@ -935,6 +1138,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           (!prevWasMember && Boolean(EXPR_KEYWORDS[word])) || isForOf || isExportDefault || isBreakContinueLabel;
         prevWasObjKw = (!prevWasMember && Boolean(OBJ_KEYWORDS[word])) || isForOf || isExportDefault;
         prevWasAsiExprKw = !prevWasMember && (word === "return" || word === "yield");
+        prevWasAwait = !prevWasMember && word === "await";
+        prevWasAmbiguousForOf = isAmbiguousForOf;
         prevWasBreakContinue = nextBreakContinue;
         prevWasMemberIdent = prevWasMember;
         prevWasExport = !prevWasMember && word === "export";
@@ -942,7 +1147,9 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         prevWasFor = !prevWasMember && word === "for";
         prevWasForAwait = nextForAwait;
         prevAsyncWasExpr = nextAsyncWasExpr;
+        prevAsyncFromAwaitNl = nextAsyncFromAwaitNl;
         fnExprHeader = nextFnHeader;
+        fnExprFromAwaitNl = nextFnFromAwaitNl;
         prevKind = "ident";
         prevValue = word;
         continue;
@@ -962,14 +1169,23 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
                   ? isInForHeader()
                   : prevValue === "${" || Boolean(OBJ_PUNCT[prevValue]))) ||
           (prevKind === "ident" && prevWasObjKw && !(prevWasAsiExprKw && sawLineTerm));
+        const isAwaitNlObjBrace = prevKind === "ident" && prevWasAwait && sawLineTerm;
+        const forcedBlockBrace = forceBlockBraceOffsets !== null && Boolean(forceBlockBraceOffsets[start]);
+        if (isAwaitNlObjBrace && !forcedBlockBrace && recordAmbiguousBrace !== null) {
+          setArrElem(recordAmbiguousBrace, recordAmbiguousBrace.length, start);
+        }
         let braceKind = "block";
-        if (isObjBrace) {
+        let isAmbiguousClose = false;
+        if (isObjBrace && !forcedBlockBrace) {
           braceKind = "expr";
+          isAmbiguousClose = isAwaitNlObjBrace;
         } else if (prevParenWasFnExpr) {
           braceKind = "expr-block";
+          isAmbiguousClose = prevParenWasAmbigFnExpr;
         } else if (classExprLen > 0 && classExprStack[classExprLen - 1] === curDepth) {
           classExprLen--;
           braceKind = "expr-block";
+          isAmbiguousClose = Boolean(classExprAmbigStack[classExprLen]);
         }
         if (curDepth === 0) {
           if (moduleDeclState === 1 || moduleDeclState === 4 || moduleDeclState === 14) {
@@ -993,13 +1209,16 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         varDeclDepthStack[braceLen] = varDeclDepth;
         varDeclCanEndStack[braceLen] = varDeclCanEnd;
         varDeclMultilineInitStack[braceLen] = varDeclMultilineInit;
+        varDeclAmbiguousStack[braceLen] = varDeclAmbiguous;
         if (braceKind === "block" || braceKind === "expr-block") {
           varDeclState = 0;
           varDeclDepth = curDepth + 1;
           varDeclCanEnd = false;
           varDeclMultilineInit = false;
+          varDeclAmbiguous = false;
         }
         braceContainerDepth[braceLen] = parenLen + bracketDepth;
+        braceAmbiguousClose[braceLen] = isAmbiguousClose;
         braceStack[braceLen++] = braceKind;
         ternaryStack[braceLen + parenLen + bracketDepth] = 0;
         i++;
@@ -1014,6 +1233,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         i++;
         const hadBrace = braceLen > 0;
         const closedKind = hadBrace ? braceStack[--braceLen] : "block";
+        const closedAmbiguous = hadBrace ? Boolean(braceAmbiguousClose[braceLen]) : false;
         const nextDepth = braceLen + parenLen + bracketDepth;
         pruneClassExprDepth(nextDepth);
         if (closedKind === "template") {
@@ -1025,6 +1245,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           varDeclDepth = varDeclDepthStack[braceLen] ?? 0;
           varDeclCanEnd = varDeclCanEndStack[braceLen] ?? false;
           varDeclMultilineInit = varDeclMultilineInitStack[braceLen] ?? false;
+          varDeclAmbiguous = varDeclAmbiguousStack[braceLen] ?? false;
         }
         if (nextDepth === 0) {
           moduleDeclState = moduleDeclState === 11 ? 20 : 0;
@@ -1040,6 +1261,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         pushTok("punct", "}", nextDepth, start, i);
         resetTransientState();
         exprAllowed = closedKind === "block";
+        prevClosedAmbiguousBrace = closedAmbiguous;
         prevKind = "punct";
         prevValue = "}";
         continue;
@@ -1060,7 +1282,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         pushTok("punct", "(", curDepth, start, start + 1);
         let pKind = "expr";
         if (fnExprHeader > 0) {
-          pKind = "fn-expr-params";
+          pKind = fnExprFromAwaitNl ? "fn-expr-params-ambig" : "fn-expr-params";
         } else if (prevKind === "ident" && !prevWasMemberIdent) {
           if (prevWasFor || prevWasForAwait) {
             pKind = "for";
@@ -1099,7 +1321,8 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         pushTok("punct", ")", nextDepth, start, i);
         resetTransientState();
         exprAllowed = closedParen === "control" || closedParen === "for";
-        prevParenWasFnExpr = closedParen === "fn-expr-params";
+        prevParenWasFnExpr = closedParen === "fn-expr-params" || closedParen === "fn-expr-params-ambig";
+        prevParenWasAmbigFnExpr = closedParen === "fn-expr-params-ambig";
         prevKind = "punct";
         prevValue = ")";
         continue;
@@ -1184,7 +1407,21 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         }
         if (curDepth === 0) moduleDeclState = 0;
         // Postfix `++`/`--` has [no LineTerminator here], so `++`/`--` after a newline is always prefix.
-        const isPrefixUpdate = exprAllowed || sawLineTerm;
+        // Same-line `++`/`--` immediately after contextual `await`, `yield`, or `for (await|yield of`
+        // can parse as either prefix (`await ++x`, `for (await of ++x)`) or postfix (`await++ / 1`,
+        // `await++\n{} /re/`, `for (await of++ / 1; ...)`). Only dual-verify when the following token
+        // can actually diverge lexically (`/` or newline-preceded `{`/declaration keyword) so benign
+        // modules with >16 `await ++x` expressions are never rejected by the ambiguity budget.
+        const isAmbiguousPrefixUpdate =
+          !sawLineTerm &&
+          (prevWasAmbiguousForOf ||
+            (prevKind === "ident" && !prevWasMemberIdent && (prevValue === "await" || prevValue === "yield"))) &&
+          hasAmbiguousPostfixFollow(i);
+        const forcedPostfixUpdate = forcePostfixUpdateOffsets !== null && Boolean(forcePostfixUpdateOffsets[start]);
+        if (isAmbiguousPrefixUpdate && !forcedPostfixUpdate && recordAmbiguousPostfixUpdate !== null) {
+          setArrElem(recordAmbiguousPostfixUpdate, recordAmbiguousPostfixUpdate.length, start);
+        }
+        const isPrefixUpdate = !forcedPostfixUpdate && (exprAllowed || sawLineTerm);
         if (varDeclState !== 0 && curDepth === varDeclDepth) {
           if (varDeclState === 3 && !(sawLineTerm && varDeclCanEnd)) {
             // Postfix ++/-- on the same line keeps varDeclCanEnd; prefix ++/-- does not end initializer.
@@ -1317,6 +1554,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
         forCanBeOf[parenLen - 1] = false;
       }
       const nextFnHeader = c === 42 && fnExprHeader === 1 ? 2 : 0;
+      const nextFnFromAwaitNl = nextFnHeader !== 0 ? fnExprFromAwaitNl : false;
       if (c === 59) {
         pruneClassExprDepth(curDepth);
       } else if (c === 63) {
@@ -1336,6 +1574,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       }
       resetTransientState();
       fnExprHeader = nextFnHeader;
+      fnExprFromAwaitNl = nextFnFromAwaitNl;
       exprAllowed = Boolean(EXPR_PUNCT[p]);
       prevKind = "punct";
       prevValue = p;
@@ -1369,14 +1608,14 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       s.start = tok.start;
       s.end = tok.end;
       s.hasAttributes = hasAttributes;
-      specifiers[specCount++] = s;
+      setArrElem(specifiers, specCount++, s);
     };
 
     const pushMeta = (start: number, end: number) => {
       const m = _ObjectCreate(null) as WorkletSourceSpan;
       m.start = start;
       m.end = end;
-      importMetas[metaCount++] = m;
+      setArrElem(importMetas, metaCount++, m);
     };
 
     const skipBalancedBraces = (idx: number): number => {
@@ -1514,16 +1753,42 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
   return function analyzeWorkletModule(source: string): WorkletModuleAnalysis {
     const ambiguous: number[] = [];
     const ambiguousDiv: number[] = [];
+    const ambiguousBrace: number[] = [];
+    const ambiguousPostfix: number[] = [];
     const primaryPhase: { phase: "lex" | "walk" } = { phase: "lex" };
     const primaryImportExport: Record<number, true> = _ObjectCreate(null);
-    const primary = runPass(source, null, ambiguous, primaryPhase, primaryImportExport, null, ambiguousDiv);
-    if (ambiguous.length === 0 && ambiguousDiv.length === 0) return primary;
-    if (ambiguous.length > 16 || ambiguousDiv.length > 16) {
+    const primary = runPass(
+      source,
+      null,
+      ambiguous,
+      primaryPhase,
+      primaryImportExport,
+      null,
+      ambiguousDiv,
+      null,
+      ambiguousBrace,
+      null,
+      ambiguousPostfix,
+    );
+    if (
+      ambiguous.length === 0 &&
+      ambiguousDiv.length === 0 &&
+      ambiguousBrace.length === 0 &&
+      ambiguousPostfix.length === 0
+    ) {
+      return primary;
+    }
+    if (
+      ambiguous.length > 16 ||
+      ambiguousDiv.length > 16 ||
+      ambiguousBrace.length > 16 ||
+      ambiguousPostfix.length > 16
+    ) {
       throw new _Error("Too many ambiguous newline division/RegExp tokens in worklet module.");
     }
     const MAX_VERIFY_PASSES = 32;
     const seenOffsetKeys: Record<string, true> = _ObjectCreate(null);
-    const queue: Array<{ regex: number[]; div: number[] }> = [];
+    const queue: Array<{ regex: number[]; div: number[]; blockBrace: number[]; postfixUpdate: number[] }> = [];
     let qHead = 0;
     const sortUnique = (list: number[]): number[] => {
       // Insertion-sort small offset list (<= 16 entries) without relying on Array.prototype.sort.
@@ -1543,16 +1808,30 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
           }
         }
         if (dup) continue;
-        for (let m = sorted.length; m > pos; m--) sorted[m] = sorted[m - 1];
-        sorted[pos] = val;
+        for (let m = sorted.length; m > pos; m--) setArrElem(sorted, m, sorted[m - 1]);
+        setArrElem(sorted, pos, val);
       }
       return sorted;
     };
-    const enqueue = (regexList: number[], divList: number[]) => {
+    const enqueue = (regexList: number[], divList: number[], braceList: number[], postfixList: number[]) => {
       const sortedRegex = sortUnique(regexList);
       const sortedDiv = sortUnique(divList);
-      if (sortedRegex.length === 0 && sortedDiv.length === 0) return;
-      if (sortedRegex.length > 16 || sortedDiv.length > 16) {
+      const sortedBrace = sortUnique(braceList);
+      const sortedPostfix = sortUnique(postfixList);
+      if (
+        sortedRegex.length === 0 &&
+        sortedDiv.length === 0 &&
+        sortedBrace.length === 0 &&
+        sortedPostfix.length === 0
+      ) {
+        return;
+      }
+      if (
+        sortedRegex.length > 16 ||
+        sortedDiv.length > 16 ||
+        sortedBrace.length > 16 ||
+        sortedPostfix.length > 16
+      ) {
         throw new _Error("Too many ambiguous newline division/RegExp tokens in worklet module.");
       }
       let key = "r:";
@@ -1563,15 +1842,32 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       for (let k = 0; k < sortedDiv.length; k++) {
         key += (k > 0 ? "," : "") + _String(sortedDiv[k]);
       }
+      key += "|b:";
+      for (let k = 0; k < sortedBrace.length; k++) {
+        key += (k > 0 ? "," : "") + _String(sortedBrace[k]);
+      }
+      key += "|p:";
+      for (let k = 0; k < sortedPostfix.length; k++) {
+        key += (k > 0 ? "," : "") + _String(sortedPostfix[k]);
+      }
       if (seenOffsetKeys[key]) return;
       seenOffsetKeys[key] = true;
-      queue[queue.length] = { regex: sortedRegex, div: sortedDiv };
+      setArrElem(queue, queue.length, {
+        regex: sortedRegex,
+        div: sortedDiv,
+        blockBrace: sortedBrace,
+        postfixUpdate: sortedPostfix,
+      });
     };
 
-    if (ambiguous.length > 1) enqueue(ambiguous, []);
-    for (let k = 0; k < ambiguous.length; k++) enqueue([ambiguous[k]], []);
-    if (ambiguousDiv.length > 1) enqueue([], ambiguousDiv);
-    for (let k = 0; k < ambiguousDiv.length; k++) enqueue([], [ambiguousDiv[k]]);
+    if (ambiguous.length > 1) enqueue(ambiguous, [], [], []);
+    for (let k = 0; k < ambiguous.length; k++) enqueue([ambiguous[k]], [], [], []);
+    if (ambiguousDiv.length > 1) enqueue([], ambiguousDiv, [], []);
+    for (let k = 0; k < ambiguousDiv.length; k++) enqueue([], [ambiguousDiv[k]], [], []);
+    if (ambiguousBrace.length > 1) enqueue([], [], ambiguousBrace, []);
+    for (let k = 0; k < ambiguousBrace.length; k++) enqueue([], [], [ambiguousBrace[k]], []);
+    if (ambiguousPostfix.length > 1) enqueue([], [], [], ambiguousPostfix);
+    for (let k = 0; k < ambiguousPostfix.length; k++) enqueue([], [], [], [ambiguousPostfix[k]]);
 
     let passes = 0;
     while (qHead < queue.length) {
@@ -1587,49 +1883,116 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (divOffsets) {
         for (let k = 0; k < item.div.length; k++) divOffsets[item.div[k]] = true;
       }
+      const blockBraceOffsets: Record<number, true> | null = item.blockBrace.length > 0 ? _ObjectCreate(null) : null;
+      if (blockBraceOffsets) {
+        for (let k = 0; k < item.blockBrace.length; k++) blockBraceOffsets[item.blockBrace[k]] = true;
+      }
+      const postfixUpdateOffsets: Record<number, true> | null =
+        item.postfixUpdate.length > 0 ? _ObjectCreate(null) : null;
+      if (postfixUpdateOffsets) {
+        for (let k = 0; k < item.postfixUpdate.length; k++) postfixUpdateOffsets[item.postfixUpdate[k]] = true;
+      }
       const altPhase: { phase: "lex" | "walk" } = { phase: "lex" };
       const discovered: number[] = [];
       const discoveredDiv: number[] = [];
+      const discoveredBrace: number[] = [];
+      const discoveredPostfix: number[] = [];
       const altImportExport: Record<number, true> = _ObjectCreate(null);
       const appendOne = (base: number[], extra: number): number[] => {
         const out: number[] = [];
-        for (let k = 0; k < base.length; k++) out[out.length] = base[k];
-        out[out.length] = extra;
+        for (let k = 0; k < base.length; k++) setArrElem(out, out.length, base[k]);
+        setArrElem(out, out.length, extra);
         return out;
       };
       const enqueueDiscovered = (): void => {
-        if (discovered.length === 0 && discoveredDiv.length === 0) return;
+        if (
+          discovered.length === 0 &&
+          discoveredDiv.length === 0 &&
+          discoveredBrace.length === 0 &&
+          discoveredPostfix.length === 0
+        ) {
+          return;
+        }
         const nextRegex: number[] = [];
-        for (let k = 0; k < item.regex.length; k++) nextRegex[nextRegex.length] = item.regex[k];
+        for (let k = 0; k < item.regex.length; k++) setArrElem(nextRegex, nextRegex.length, item.regex[k]);
         const nextDiv: number[] = [];
-        for (let k = 0; k < item.div.length; k++) nextDiv[nextDiv.length] = item.div[k];
+        for (let k = 0; k < item.div.length; k++) setArrElem(nextDiv, nextDiv.length, item.div[k]);
+        const nextBrace: number[] = [];
+        for (let k = 0; k < item.blockBrace.length; k++) setArrElem(nextBrace, nextBrace.length, item.blockBrace[k]);
+        const nextPostfix: number[] = [];
+        for (let k = 0; k < item.postfixUpdate.length; k++) {
+          setArrElem(nextPostfix, nextPostfix.length, item.postfixUpdate[k]);
+        }
         const addedRegex: number[] = [];
         const addedDiv: number[] = [];
+        const addedBrace: number[] = [];
+        const addedPostfix: number[] = [];
         for (let k = 0; k < discovered.length; k++) {
           const off = discovered[k];
           if (!(regexOffsets && regexOffsets[off]) && !(divOffsets && divOffsets[off])) {
-            nextRegex[nextRegex.length] = off;
-            addedRegex[addedRegex.length] = off;
+            setArrElem(nextRegex, nextRegex.length, off);
+            setArrElem(addedRegex, addedRegex.length, off);
           }
         }
         for (let k = 0; k < discoveredDiv.length; k++) {
           const off = discoveredDiv[k];
           if (!(divOffsets && divOffsets[off]) && !(regexOffsets && regexOffsets[off])) {
-            nextDiv[nextDiv.length] = off;
-            addedDiv[addedDiv.length] = off;
+            setArrElem(nextDiv, nextDiv.length, off);
+            setArrElem(addedDiv, addedDiv.length, off);
           }
         }
-        if (addedRegex.length > 0 || addedDiv.length > 0) {
-          enqueue(nextRegex, nextDiv);
-          if (addedRegex.length + addedDiv.length > 1) {
-            for (let k = 0; k < addedRegex.length; k++) enqueue(appendOne(item.regex, addedRegex[k]), item.div);
-            for (let k = 0; k < addedDiv.length; k++) enqueue(item.regex, appendOne(item.div, addedDiv[k]));
+        for (let k = 0; k < discoveredBrace.length; k++) {
+          const off = discoveredBrace[k];
+          if (!(blockBraceOffsets && blockBraceOffsets[off])) {
+            setArrElem(nextBrace, nextBrace.length, off);
+            setArrElem(addedBrace, addedBrace.length, off);
+          }
+        }
+        for (let k = 0; k < discoveredPostfix.length; k++) {
+          const off = discoveredPostfix[k];
+          if (!(postfixUpdateOffsets && postfixUpdateOffsets[off])) {
+            setArrElem(nextPostfix, nextPostfix.length, off);
+            setArrElem(addedPostfix, addedPostfix.length, off);
+          }
+        }
+        if (
+          addedRegex.length > 0 ||
+          addedDiv.length > 0 ||
+          addedBrace.length > 0 ||
+          addedPostfix.length > 0
+        ) {
+          enqueue(nextRegex, nextDiv, nextBrace, nextPostfix);
+          if (addedRegex.length + addedDiv.length + addedBrace.length + addedPostfix.length > 1) {
+            for (let k = 0; k < addedRegex.length; k++) {
+              enqueue(appendOne(item.regex, addedRegex[k]), item.div, item.blockBrace, item.postfixUpdate);
+            }
+            for (let k = 0; k < addedDiv.length; k++) {
+              enqueue(item.regex, appendOne(item.div, addedDiv[k]), item.blockBrace, item.postfixUpdate);
+            }
+            for (let k = 0; k < addedBrace.length; k++) {
+              enqueue(item.regex, item.div, appendOne(item.blockBrace, addedBrace[k]), item.postfixUpdate);
+            }
+            for (let k = 0; k < addedPostfix.length; k++) {
+              enqueue(item.regex, item.div, item.blockBrace, appendOne(item.postfixUpdate, addedPostfix[k]));
+            }
           }
         }
       };
       let alt: WorkletModuleAnalysis;
       try {
-        alt = runPass(source, regexOffsets, discovered, altPhase, altImportExport, divOffsets, discoveredDiv);
+        alt = runPass(
+          source,
+          regexOffsets,
+          discovered,
+          altPhase,
+          altImportExport,
+          divOffsets,
+          discoveredDiv,
+          blockBraceOffsets,
+          discoveredBrace,
+          postfixUpdateOffsets,
+          discoveredPostfix,
+        );
       } catch (err) {
         if (altPhase.phase === "walk") throw err;
         // Fail closed if forcing an alternate `/` parse revealed any `import`/`export` token absent
@@ -1639,7 +2002,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
             throw new _Error("Ambiguous newline division/RegExp literal in worklet module.");
           }
         }
-        // If forcing these offsets uncovered additional ambiguous `/` tokens (regex or division)
+        // If forcing these offsets uncovered additional ambiguous `/` or `await\n{` tokens
         // previously hidden inside a fake comment/string/regex, iteratively verify with them too.
         enqueueDiscovered();
         continue;
@@ -1647,7 +2010,7 @@ export function createWorkletModuleAnalyzer(): WorkletModuleAnalyzer {
       if (!analysesEqual(primary, alt)) {
         throw new _Error("Ambiguous newline division/RegExp literal in worklet module.");
       }
-      // Even when the alternate pass succeeded cleanly, enqueue any newly revealed ambiguous `/`
+      // Even when the alternate pass succeeded cleanly, enqueue any newly revealed ambiguous
       // offsets so chained ambiguous tokens cannot mask a hidden static/dynamic import.
       enqueueDiscovered();
     }
@@ -1717,11 +2080,58 @@ export function installWorkletAddModuleGuard(
   if (!addDesc || typeof addDesc.value !== "function" || addDesc.configurable === false) return;
 
   const _ReflectApply = Reflect.apply;
+  const _ReflectDeleteProperty = Reflect.deleteProperty;
+  const _Promise = Promise;
+  const _PromiseThen = Promise.prototype.then;
+  const safePromiseThen = <T, R1 = T, R2 = never>(
+    promise: PromiseLike<T>,
+    onFulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null,
+    onRejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null,
+  ): Promise<R1 | R2> => {
+    let shadowed = false;
+    let prevDesc: PropertyDescriptor | undefined;
+    let hadOwn = false;
+    try {
+      if (promise && typeof promise === "object") {
+        prevDesc = _ObjectGetOwnPropertyDescriptor(promise, "constructor");
+        hadOwn = prevDesc !== undefined;
+        if (!prevDesc || prevDesc.configurable !== false) {
+          try {
+            _ObjectDefineProperty(promise, "constructor", {
+              value: undefined,
+              configurable: true,
+              writable: true,
+              enumerable: false,
+            });
+            shadowed = true;
+          } catch {
+            /* non-extensible promise */
+          }
+        }
+      }
+      return _ReflectApply(_PromiseThen, promise, [onFulfilled, onRejected]) as Promise<R1 | R2>;
+    } finally {
+      if (shadowed) {
+        try {
+          if (hadOwn && prevDesc) {
+            _ObjectDefineProperty(promise, "constructor", prevDesc);
+          } else {
+            _ReflectDeleteProperty(promise, "constructor");
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  };
   const _SymbolIterator = Symbol.iterator;
   const _Set = Set;
   const _SetHas = Set.prototype.has;
   const _SetAdd = Set.prototype.add;
   const _SetDelete = Set.prototype.delete;
+  const _WeakSet = WeakSet;
+  const _WeakSetHas = WeakSet.prototype.has;
+  const _WeakSetAdd = WeakSet.prototype.add;
   const _Map = Map;
   const _MapHas = Map.prototype.has;
   const _MapGet = Map.prototype.get;
@@ -1815,6 +2225,54 @@ export function installWorkletAddModuleGuard(
   const maxBytes = opts.maxBytes ?? 2 * 1024 * 1024;
   const maxModules = opts.maxModules ?? 256;
   const maxConcurrent = opts.maxConcurrent ?? 16;
+  let asyncEpoch = opts.asyncEpoch;
+  const isTrustedWorkletOpt = opts.isTrustedWorklet;
+  const trustedWorklets = new _WeakSet<object>();
+  const isTrustedWorklet = (w: unknown): boolean => {
+    if (isTrustedWorkletOpt) {
+      try {
+        if (isTrustedWorkletOpt(w)) return true;
+      } catch {
+        /* ignore */
+      }
+    }
+    return Boolean(w && typeof w === "object" && _ReflectApply(_WeakSetHas, trustedWorklets, [w]));
+  };
+  const isEpochCurrent = (ownerEpoch: number): boolean =>
+    !asyncEpoch || (asyncEpoch.getEpoch() === ownerEpoch && (asyncEpoch.isActive ? asyncEpoch.isActive() : true));
+  if (typeof opts.claimControlGlobal === "string" && opts.claimControlGlobal.length > 0) {
+    const claimKey = opts.claimControlGlobal;
+    let claimed = false;
+    const claimController = (): WorkletGuardController | null => {
+      if (claimed) return null;
+      claimed = true;
+      try {
+        _ReflectDeleteProperty(globalThis, claimKey);
+      } catch {
+        /* ignore */
+      }
+      const ctrl = _ObjectCreate(null) as WorkletGuardController;
+      ctrl.markTrustedWorklet = (worklet: unknown) => {
+        if (worklet && typeof worklet === "object") {
+          _ReflectApply(_WeakSetAdd, trustedWorklets, [worklet]);
+        }
+      };
+      ctrl.setAsyncEpoch = (nextEpoch) => {
+        asyncEpoch = nextEpoch;
+      };
+      return ctrl;
+    };
+    try {
+      _ObjectDefineProperty(globalThis, claimKey, {
+        value: claimController,
+        writable: false,
+        configurable: true,
+        enumerable: false,
+      });
+    } catch {
+      /* ignore */
+    }
+  }
 
   const analyzeModule = createAnalyzer();
   const pageHref = typeof location !== "undefined" && typeof location.href === "string" ? location.href : "";
@@ -1925,337 +2383,514 @@ export function installWorkletAddModuleGuard(
   let loadedWorklets = 0;
   let activeWorkletLoads = 0;
 
-  const guardedAddModule = async function (this: unknown, url: unknown, options?: WorkletOptions): Promise<void> {
-    for (let i = 0; i < blockedCssWorklets.length; i++) {
-      if (this === blockedCssWorklets[i]) {
-        throw new _Error(`Non-AudioWorklet loading is disabled in ${label}.`);
-      }
-    }
-    if (audioWorkletProto) {
-      if (!this || typeof this !== "object" || !(_ReflectApply(_ObjectIsPrototypeOf, audioWorkletProto, [this]) as boolean)) {
-        throw new _Error(`Non-AudioWorklet loading is disabled in ${label}.`);
-      }
-      if (audioWorkletPortGet) {
-        try {
-          _ReflectApply(audioWorkletPortGet, this, []);
-        } catch {
-          throw new _Error(`Non-AudioWorklet loading is disabled in ${label}.`);
+  const runGuardedAddModule = function (
+    this: unknown,
+    url: unknown,
+    options: WorkletOptions | undefined,
+    ownerEpoch: number,
+    trusted: boolean,
+  ): Promise<void> {
+    // Use an explicit primordial `_Promise` + `safePromiseThen` state machine instead of
+    // `async`/`await` so mutating `Promise.prototype.constructor` or `Promise.prototype.then`
+    // cannot short-circuit `addPromise` settlement, prematurely decrement `activeWorkletLoads`,
+    // or revoke internal blob URLs while Chromium's native worklet load is still in flight.
+    const self = this;
+    return new _Promise<void>((resolve, reject) => {
+      for (let i = 0; i < blockedCssWorklets.length; i++) {
+        if (self === blockedCssWorklets[i]) {
+          reject(new _Error(`Non-AudioWorklet loading is disabled in ${label}.`));
+          return;
         }
       }
-    }
-    const urlStr = _String(url);
-    if (!_URL || !_fetch || !_Blob || !_TextDecoder || !_TextDecoderDecode || !_createObjectURL || !_revokeObjectURL) {
-      throw new _Error(`Worklet loading is unavailable in ${label}.`);
-    }
-    let parsedEntry: URL;
-    try {
-      parsedEntry = pageHref ? new _URL(urlStr, pageHref) : new _URL(urlStr);
-    } catch {
-      throw new _Error(`Invalid worklet module URL in ${label}.`);
-    }
-    const entry = inspectUrl(parsedEntry);
-    if (!isAllowedUrl(entry)) {
-      throw new _Error(`Worklet module origin/scheme is blocked in ${label}.`);
-    }
-    // Validate & capture WorkletOptions.credentials once so source fetches match native behavior.
-    const fetchOpts = _ObjectCreate(null) as RequestInit;
-    _ObjectDefineProperty(fetchOpts, "redirect", { value: "error", enumerable: true });
-    let forwardOptions: WorkletOptions | undefined = undefined;
-    if (options !== undefined && options !== null) {
-      const rawCreds = (options as WorkletOptions).credentials;
-      if (rawCreds !== undefined) {
-        const credsStr = _String(rawCreds);
-        if (credsStr !== "omit" && credsStr !== "same-origin" && credsStr !== "include") {
-          throw new _TypeError(`Invalid WorkletOptions.credentials "${credsStr}" in ${label}.`);
+      if (audioWorkletProto) {
+        if (!self || typeof self !== "object" || !(_ReflectApply(_ObjectIsPrototypeOf, audioWorkletProto, [self]) as boolean)) {
+          reject(new _Error(`Non-AudioWorklet loading is disabled in ${label}.`));
+          return;
         }
-        _ObjectDefineProperty(fetchOpts, "credentials", { value: credsStr, enumerable: true });
-        forwardOptions = _ObjectCreate(null) as WorkletOptions;
-        _ObjectDefineProperty(forwardOptions, "credentials", { value: credsStr, enumerable: true });
+        if (audioWorkletPortGet) {
+          try {
+            _ReflectApply(audioWorkletPortGet, self, []);
+          } catch {
+            reject(new _Error(`Non-AudioWorklet loading is disabled in ${label}.`));
+            return;
+          }
+        }
       }
-    }
-    if (activeWorkletLoads >= maxConcurrent) {
-      throw new _Error(`Too many concurrent worklet loads in ${label}.`);
-    }
-    if (loadedWorklets >= maxModules) {
-      throw new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`);
-    }
+      const urlStr = _String(url);
+      if (!_URL || !_fetch || !_Blob || !_TextDecoder || !_TextDecoderDecode || !_createObjectURL || !_revokeObjectURL) {
+        reject(new _Error(`Worklet loading is unavailable in ${label}.`));
+        return;
+      }
+      let parsedEntry: URL;
+      try {
+        parsedEntry = pageHref ? new _URL(urlStr, pageHref) : new _URL(urlStr);
+      } catch {
+        reject(new _Error(`Invalid worklet module URL in ${label}.`));
+        return;
+      }
+      const entry = inspectUrl(parsedEntry);
+      if (!isAllowedUrl(entry)) {
+        reject(new _Error(`Worklet module origin/scheme is blocked in ${label}.`));
+        return;
+      }
+      // Validate & capture WorkletOptions.credentials once so source fetches match native behavior.
+      const fetchOpts = _ObjectCreate(null) as RequestInit;
+      _ObjectDefineProperty(fetchOpts, "redirect", { value: "error", enumerable: true });
+      let forwardOptions: WorkletOptions | undefined = undefined;
+      if (options !== undefined && options !== null) {
+        const rawCreds = (options as WorkletOptions).credentials;
+        if (rawCreds !== undefined) {
+          const credsStr = _String(rawCreds);
+          if (credsStr !== "omit" && credsStr !== "same-origin" && credsStr !== "include") {
+            reject(new _TypeError(`Invalid WorkletOptions.credentials "${credsStr}" in ${label}.`));
+            return;
+          }
+          _ObjectDefineProperty(fetchOpts, "credentials", { value: credsStr, enumerable: true });
+          forwardOptions = _ObjectCreate(null) as WorkletOptions;
+          _ObjectDefineProperty(forwardOptions, "credentials", { value: credsStr, enumerable: true });
+        }
+      }
+      if (activeWorkletLoads >= maxConcurrent) {
+        reject(new _Error(`Too many concurrent worklet loads in ${label}.`));
+        return;
+      }
+      if (!trusted && loadedWorklets >= maxModules) {
+        reject(new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`));
+        return;
+      }
 
-    activeWorkletLoads++;
-    let reservedModules = 0;
-    let committed = false;
-    const createdBlobUrls: Record<number, string> = _ObjectCreate(null);
-    let createdBlobCount = 0;
-    const makeJsBlobUrl = (src: string): string => {
-      const parts = _ObjectCreate(null) as Record<number, BlobPart>;
-      parts[0] = src;
-      const u = _createObjectURL(new _Blob(safeBlobSequence(parts, 1), _jsBlobOpts));
-      createdBlobUrls[createdBlobCount++] = u;
-      return u;
-    };
+      activeWorkletLoads++;
+      let reservedModules = 0;
+      let trustedGraphModules = 0;
+      let committed = false;
+      let cleanedUp = false;
+      const createdBlobUrls: Record<number, string> = _ObjectCreate(null);
+      let createdBlobCount = 0;
+      const cleanup = (): void => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        activeWorkletLoads--;
+        if (!committed && !trusted) {
+          loadedWorklets -= reservedModules;
+        }
+        for (let i = 0; i < createdBlobCount; i++) {
+          _revokeObjectURL(createdBlobUrls[i]);
+        }
+      };
+      const fail = (err: unknown): void => {
+        cleanup();
+        reject(err);
+      };
+      const succeed = (): void => {
+        cleanup();
+        resolve(undefined);
+      };
+      const makeJsBlobUrl = (src: string): string => {
+        const parts = _ObjectCreate(null) as Record<number, BlobPart>;
+        parts[0] = src;
+        const u = _createObjectURL(new _Blob(safeBlobSequence(parts, 1), _jsBlobOpts));
+        createdBlobUrls[createdBlobCount++] = u;
+        return u;
+      };
 
-    try {
       // Single-fetch walk over the entire transitive static ES module graph.
       const nodes = new _Map<string, GraphNode>();
       const queue: Record<number, ParsedWorkletUrl> = _ObjectCreate(null);
       let qHead = 0;
       let qTail = 0;
       queue[qTail++] = entry;
-
       let totalBytes = 0;
 
-      while (qHead < qTail) {
-        const cur = queue[qHead++];
-        if (_ReflectApply(_MapHas, nodes, [cur.href])) continue;
+      const finishGraph = (): void => {
+        try {
+          // Materialize the validated DAG in post-order (dependencies before importers) so native
+          // execution runs the exact fetched & validated bytes with zero second network fetch (no TOCTOU),
+          // while preserving relative dependency links, diamond singletons, and exact `import.meta.url`.
+          const blobUrls = new _Map<string, string>();
+          const visiting = new _Set<string>();
 
-        if (loadedWorklets >= maxModules) {
-          throw new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`);
-        }
-        loadedWorklets++;
-        reservedModules++;
+          const materialize = (href: string): string => {
+            const existing = _ReflectApply(_MapGet, blobUrls, [href]) as string | undefined;
+            if (existing !== undefined) return existing;
+            if (_ReflectApply(_SetHas, visiting, [href])) {
+              throw new _Error(`Cyclic worklet module imports are not supported in ${label}.`);
+            }
+            _ReflectApply(_SetAdd, visiting, [href]);
+            const node = _ReflectApply(_MapGet, nodes, [href]) as GraphNode;
+            for (let d = 0; d < node.depCount; d++) {
+              materialize(node.deps[d].depHref);
+            }
 
-        const res = await _fetch(cur.href, fetchOpts);
-        const ok = _ResponseOkGet ? Boolean(_ReflectApply(_ResponseOkGet, res, [])) : res.ok;
-        const status = _ResponseStatusGet ? _Number(_ReflectApply(_ResponseStatusGet, res, [])) : res.status;
-        if (!ok) throw new _Error(`Worklet fetch failed (HTTP ${status}) in ${label}.`);
-
-        const hdrs = _ResponseHeadersGet ? (_ReflectApply(_ResponseHeadersGet, res, []) as Headers) : res.headers;
-        const ctRaw = hdrs && _HeadersGet ? (_ReflectApply(_HeadersGet, hdrs, ["content-type"]) as string | null) : null;
-        if (!isJavaScriptMimeType(ctRaw)) {
-          throw new _Error(`Worklet module has non-JavaScript MIME type (${_String(ctRaw ?? "missing")}) in ${label}.`);
-        }
-        const clRaw = hdrs && _HeadersGet ? _ReflectApply(_HeadersGet, hdrs, ["content-length"]) : null;
-        const declaredLen = clRaw != null ? _Number(clRaw) : NaN;
-        if (_isFinite(declaredLen) && totalBytes + declaredLen > maxBytes) {
-          throw new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`);
-        }
-
-        const decoder = new _TextDecoder("utf-8");
-        let sourceText = "";
-        const body = _ResponseBodyGet ? (_ReflectApply(_ResponseBodyGet, res, []) as ReadableStream<Uint8Array> | null) : res.body;
-        if (body && _ReadableStreamGetReader && _ReaderRead) {
-          const reader = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
-          try {
-            for (;;) {
-              const step = (await _ReflectApply(_ReaderRead, reader, [])) as { done: boolean; value?: Uint8Array };
-              if (step.done) break;
-              const val = step.value;
-              const len = val && _u8ByteLengthGet ? _Number(_ReflectApply(_u8ByteLengthGet, val, [])) : (val?.byteLength ?? 0);
-              totalBytes += len;
-              if (totalBytes > maxBytes) {
-                try {
-                  if (_ReaderCancel) await _ReflectApply(_ReaderCancel, reader, []);
-                } catch {
-                  /* ignore */
+            // Merge the two already-sorted, non-overlapping edit lists (`deps` and `importMetas`) in O(n).
+            // Hoist `import.meta` into a single frozen null-prototype constant per module so a large
+            // `data:` entry URL repeating `import.meta;` cannot amplify quadratically into a multi-GiB string.
+            const src = node.sourceText;
+            let metaIdent = "";
+            let metaDecl = "";
+            if (node.importMetas.length > 0) {
+              const baseIdent = "__omnisynthImportMeta";
+              const baseLen = baseIdent.length;
+              let baseUsed = false;
+              const rawSuffixes: Record<number, string> = _ObjectCreate(null);
+              let rawSuffixCount = 0;
+              let scanPos = 0;
+              while (scanPos < src.length) {
+                const found = _ReflectApply(_StringIndexOf, src, [baseIdent, scanPos]) as number;
+                if (found < 0) break;
+                baseUsed = true;
+                const afterBase = found + baseLen;
+                if (afterBase < src.length && (_ReflectApply(_StringCharCodeAt, src, [afterBase]) as number) === 95 /* _ */) {
+                  let endIdx = afterBase + 1;
+                  while (endIdx < src.length) {
+                    const dc = _ReflectApply(_StringCharCodeAt, src, [endIdx]) as number;
+                    if (dc >= 48 && dc <= 57) endIdx++;
+                    else break;
+                  }
+                  if (endIdx > afterBase + 1) {
+                    rawSuffixes[rawSuffixCount++] = _ReflectApply(_StringSlice, src, [afterBase + 1, endIdx]) as string;
+                  }
                 }
-                throw new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`);
+                scanPos = afterBase;
               }
-              if (val) {
-                sourceText += _String(_ReflectApply(_TextDecoderDecode, decoder, [val, _streamDecodeOpts]));
+              let candidate = baseIdent;
+              if (baseUsed) {
+                const k = rawSuffixCount;
+                let digits = 1;
+                let startNum = 1;
+                while (9 * startNum <= k) {
+                  digits++;
+                  startNum *= 10;
+                }
+                const blocked = new _Set<string>();
+                for (let si = 0; si < k; si++) {
+                  const s = rawSuffixes[si];
+                  if (s.length >= digits) {
+                    _ReflectApply(_SetAdd, blocked, [_ReflectApply(_StringSlice, s, [0, digits]) as string]);
+                  }
+                }
+                let suffix = startNum;
+                while (_ReflectApply(_SetHas, blocked, [_String(suffix)])) suffix++;
+                candidate = `${baseIdent}_${suffix}`;
               }
+              metaIdent = candidate;
+              metaDecl = `const ${metaIdent}=Object.freeze({__proto__:null,url:${_JSONStringify(node.href)}});\n`;
             }
-            sourceText += _String(_ReflectApply(_TextDecoderDecode, decoder, []));
-          } finally {
-            try {
-              if (_ReaderReleaseLock) _ReflectApply(_ReaderReleaseLock, reader, []);
-            } catch {
-              /* ignore */
-            }
-          }
-        } else if (_ResponseArrayBuffer) {
-          const ab = (await _ReflectApply(_ResponseArrayBuffer, res, [])) as ArrayBuffer;
-          const len = _abByteLengthGet ? _Number(_ReflectApply(_abByteLengthGet, ab, [])) : ab.byteLength;
-          totalBytes += len;
-          if (totalBytes > maxBytes) {
-            throw new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`);
-          }
-          sourceText = _String(_ReflectApply(_TextDecoderDecode, decoder, [ab]));
-        }
-
-        const analysis = analyzeModule(sourceText);
-        const deps: Record<number, GraphDep> = _ObjectCreate(null);
-        let depCount = 0;
-        for (let d = 0; d < analysis.specifiers.length; d++) {
-          const sp = analysis.specifiers[d];
-          if (sp.hasAttributes) {
-            throw new _Error(`Worklet import attributes are not supported in ${label}.`);
-          }
-          const depInfo = resolveDependencyUrl(sp.value, cur);
-          const gd = _ObjectCreate(null) as GraphDep;
-          gd.depHref = depInfo.href;
-          gd.start = sp.start;
-          gd.end = sp.end;
-          deps[depCount++] = gd;
-          if (!_ReflectApply(_MapHas, nodes, [depInfo.href])) {
-            queue[qTail++] = depInfo;
-          }
-        }
-
-        const node = _ObjectCreate(null) as GraphNode;
-        node.href = cur.href;
-        node.sourceText = sourceText;
-        node.deps = deps;
-        node.depCount = depCount;
-        node.importMetas = analysis.importMetas;
-        _ReflectApply(_MapSet, nodes, [cur.href, node]);
-      }
-
-      // Materialize the validated DAG in post-order (dependencies before importers) so native
-      // execution runs the exact fetched & validated bytes with zero second network fetch (no TOCTOU),
-      // while preserving relative dependency links, diamond singletons, and exact `import.meta.url`.
-      const blobUrls = new _Map<string, string>();
-      const visiting = new _Set<string>();
-
-      const materialize = (href: string): string => {
-        const existing = _ReflectApply(_MapGet, blobUrls, [href]) as string | undefined;
-        if (existing !== undefined) return existing;
-        if (_ReflectApply(_SetHas, visiting, [href])) {
-          throw new _Error(`Cyclic worklet module imports are not supported in ${label}.`);
-        }
-        _ReflectApply(_SetAdd, visiting, [href]);
-        const node = _ReflectApply(_MapGet, nodes, [href]) as GraphNode;
-        for (let d = 0; d < node.depCount; d++) {
-          materialize(node.deps[d].depHref);
-        }
-
-        // Merge the two already-sorted, non-overlapping edit lists (`deps` and `importMetas`) in O(n).
-        // Hoist `import.meta` into a single frozen null-prototype constant per module so a large
-        // `data:` entry URL repeating `import.meta;` cannot amplify quadratically into a multi-GiB string.
-        const src = node.sourceText;
-        let metaIdent = "";
-        let metaDecl = "";
-        if (node.importMetas.length > 0) {
-          const baseIdent = "__omnisynthImportMeta";
-          const baseLen = baseIdent.length;
-          let baseUsed = false;
-          const rawSuffixes: string[] = [];
-          let scanPos = 0;
-          while (scanPos < src.length) {
-            const found = _ReflectApply(_StringIndexOf, src, [baseIdent, scanPos]) as number;
-            if (found < 0) break;
-            baseUsed = true;
-            const afterBase = found + baseLen;
-            if (afterBase < src.length && (_ReflectApply(_StringCharCodeAt, src, [afterBase]) as number) === 95 /* _ */) {
-              let endIdx = afterBase + 1;
-              while (endIdx < src.length) {
-                const dc = _ReflectApply(_StringCharCodeAt, src, [endIdx]) as number;
-                if (dc >= 48 && dc <= 57) endIdx++;
-                else break;
+            const maxRewrittenChars = maxBytes * 2;
+            let di = 0;
+            let mi = 0;
+            let pos = 0;
+            let rewritten = "";
+            if (metaDecl) {
+              // Preserve any leading shebang (`#!...`) on line 1 before hoisting the binding.
+              // Match ECMA-262 §12.5 HashbangComment across all four LineTerminator characters
+              // (\n, \r, \u2028, \u2029) so U+2028/U+2029 never skip over static imports or import.meta.
+              if (src.length >= 2 && src[0] === "#" && src[1] === "!") {
+                let nl = _ReflectApply(_StringIndexOf, src, ["\n"]) as number;
+                const cr = _ReflectApply(_StringIndexOf, src, ["\r"]) as number;
+                if (cr >= 0 && (nl < 0 || cr < nl)) nl = cr;
+                const ls = _ReflectApply(_StringIndexOf, src, ["\u2028"]) as number;
+                if (ls >= 0 && (nl < 0 || ls < nl)) nl = ls;
+                const ps = _ReflectApply(_StringIndexOf, src, ["\u2029"]) as number;
+                if (ps >= 0 && (nl < 0 || ps < nl)) nl = ps;
+                const lineEnd =
+                  nl >= 0 ? (src[nl] === "\r" && src[nl + 1] === "\n" ? nl + 2 : nl + 1) : src.length;
+                rewritten = (_ReflectApply(_StringSlice, src, [0, lineEnd]) as string) + (nl >= 0 ? "" : "\n") + metaDecl;
+                pos = lineEnd;
+              } else {
+                rewritten = metaDecl;
               }
-              if (endIdx > afterBase + 1) {
-                rawSuffixes[rawSuffixes.length] = _ReflectApply(_StringSlice, src, [afterBase + 1, endIdx]) as string;
+              if (rewritten.length > maxRewrittenChars) {
+                throw new _Error(`Rewritten worklet module exceeds maximum size (${maxRewrittenChars} chars) in ${label}.`);
               }
             }
-            scanPos = afterBase;
-          }
-          let candidate = baseIdent;
-          if (baseUsed) {
-            const k = rawSuffixes.length;
-            let digits = 1;
-            let startNum = 1;
-            while (9 * startNum <= k) {
-              digits++;
-              startNum *= 10;
-            }
-            const blocked = new _Set<string>();
-            for (let si = 0; si < k; si++) {
-              const s = rawSuffixes[si];
-              if (s.length >= digits) {
-                _ReflectApply(_SetAdd, blocked, [_ReflectApply(_StringSlice, s, [0, digits]) as string]);
+            while (di < node.depCount || mi < node.importMetas.length) {
+              const useDep =
+                di < node.depCount &&
+                (mi >= node.importMetas.length || node.deps[di].start < node.importMetas[mi].start);
+              if (useDep) {
+                const dep = node.deps[di++];
+                if (dep.start < pos) {
+                  throw new _Error(`Invalid worklet module rewrite offset in ${label}.`);
+                }
+                const depBlob = _ReflectApply(_MapGet, blobUrls, [dep.depHref]) as string;
+                rewritten += _ReflectApply(_StringSlice, src, [pos, dep.start]) + _JSONStringify(depBlob);
+                pos = dep.end;
+              } else {
+                const meta = node.importMetas[mi++];
+                if (meta.start < pos) {
+                  throw new _Error(`Invalid worklet module rewrite offset in ${label}.`);
+                }
+                rewritten += _ReflectApply(_StringSlice, src, [pos, meta.start]) + metaIdent;
+                pos = meta.end;
+              }
+              if (rewritten.length > maxRewrittenChars) {
+                throw new _Error(`Rewritten worklet module exceeds maximum size (${maxRewrittenChars} chars) in ${label}.`);
               }
             }
-            let suffix = startNum;
-            while (_ReflectApply(_SetHas, blocked, [_String(suffix)])) suffix++;
-            candidate = `${baseIdent}_${suffix}`;
-          }
-          metaIdent = candidate;
-          metaDecl = `const ${metaIdent}=Object.freeze({__proto__:null,url:${_JSONStringify(node.href)}});\n`;
-        }
-        const maxRewrittenChars = maxBytes * 2;
-        let di = 0;
-        let mi = 0;
-        let pos = 0;
-        let rewritten = "";
-        if (metaDecl) {
-          // Preserve any leading shebang (`#!...`) on line 1 before hoisting the binding.
-          // Match ECMA-262 §12.5 HashbangComment across all four LineTerminator characters
-          // (\n, \r, \u2028, \u2029) so U+2028/U+2029 never skip over static imports or import.meta.
-          if (src.length >= 2 && src[0] === "#" && src[1] === "!") {
-            let nl = _ReflectApply(_StringIndexOf, src, ["\n"]) as number;
-            const cr = _ReflectApply(_StringIndexOf, src, ["\r"]) as number;
-            if (cr >= 0 && (nl < 0 || cr < nl)) nl = cr;
-            const ls = _ReflectApply(_StringIndexOf, src, ["\u2028"]) as number;
-            if (ls >= 0 && (nl < 0 || ls < nl)) nl = ls;
-            const ps = _ReflectApply(_StringIndexOf, src, ["\u2029"]) as number;
-            if (ps >= 0 && (nl < 0 || ps < nl)) nl = ps;
-            const lineEnd =
-              nl >= 0 ? (src[nl] === "\r" && src[nl + 1] === "\n" ? nl + 2 : nl + 1) : src.length;
-            rewritten = (_ReflectApply(_StringSlice, src, [0, lineEnd]) as string) + (nl >= 0 ? "" : "\n") + metaDecl;
-            pos = lineEnd;
-          } else {
-            rewritten = metaDecl;
-          }
-          if (rewritten.length > maxRewrittenChars) {
-            throw new _Error(`Rewritten worklet module exceeds maximum size (${maxRewrittenChars} chars) in ${label}.`);
-          }
-        }
-        while (di < node.depCount || mi < node.importMetas.length) {
-          const useDep =
-            di < node.depCount &&
-            (mi >= node.importMetas.length || node.deps[di].start < node.importMetas[mi].start);
-          if (useDep) {
-            const dep = node.deps[di++];
-            if (dep.start < pos) {
-              throw new _Error(`Invalid worklet module rewrite offset in ${label}.`);
+            rewritten += _ReflectApply(_StringSlice, src, [pos, src.length]);
+            if (rewritten.length > maxRewrittenChars) {
+              throw new _Error(`Rewritten worklet module exceeds maximum size (${maxRewrittenChars} chars) in ${label}.`);
             }
-            const depBlob = _ReflectApply(_MapGet, blobUrls, [dep.depHref]) as string;
-            rewritten += _ReflectApply(_StringSlice, src, [pos, dep.start]) + _JSONStringify(depBlob);
-            pos = dep.end;
-          } else {
-            const meta = node.importMetas[mi++];
-            if (meta.start < pos) {
-              throw new _Error(`Invalid worklet module rewrite offset in ${label}.`);
-            }
-            rewritten += _ReflectApply(_StringSlice, src, [pos, meta.start]) + metaIdent;
-            pos = meta.end;
-          }
-          if (rewritten.length > maxRewrittenChars) {
-            throw new _Error(`Rewritten worklet module exceeds maximum size (${maxRewrittenChars} chars) in ${label}.`);
-          }
-        }
-        rewritten += _ReflectApply(_StringSlice, src, [pos, src.length]);
-        if (rewritten.length > maxRewrittenChars) {
-          throw new _Error(`Rewritten worklet module exceeds maximum size (${maxRewrittenChars} chars) in ${label}.`);
-        }
 
-        const blobUrl = makeJsBlobUrl(rewritten);
-        _ReflectApply(_SetDelete, visiting, [href]);
-        _ReflectApply(_MapSet, blobUrls, [href, blobUrl]);
-        return blobUrl;
+            const blobUrl = makeJsBlobUrl(rewritten);
+            _ReflectApply(_SetDelete, visiting, [href]);
+            _ReflectApply(_MapSet, blobUrls, [href, blobUrl]);
+            return blobUrl;
+          };
+
+          const entryBlobUrl = materialize(entry.href);
+          const preludeUrl = makeJsBlobUrl(preludeSource);
+          const shimUrl = makeJsBlobUrl(`import ${_JSONStringify(preludeUrl)};\nimport ${_JSONStringify(entryBlobUrl)};\n`);
+
+          if (!trusted && !isEpochCurrent(ownerEpoch)) {
+            succeed();
+            return;
+          }
+
+          // Commit `reservedModules` as soon as native `addModule()` is invoked: once Chromium begins
+          // evaluating the shim/graph, dependencies or top-level code may already have registered
+          // processors or retained worklet memory even if the module later throws and rejects, and
+          // hostile Promise.prototype interception cannot roll the counter back. Pre-invocation
+          // failures (fetch/size/MIME/analysis errors) still refund `reservedModules` in `cleanup()`.
+          const addPromise = (forwardOptions === undefined
+            ? _ReflectApply(origAdd, self, [shimUrl])
+            : _ReflectApply(origAdd, self, [shimUrl, forwardOptions])) as Promise<void>;
+          committed = true;
+          safePromiseThen(
+            addPromise,
+            () => {
+              succeed();
+            },
+            (err: unknown) => {
+              fail(err);
+            },
+          );
+        } catch (err) {
+          fail(err);
+        }
       };
 
-      const entryBlobUrl = materialize(entry.href);
-      const preludeUrl = makeJsBlobUrl(preludeSource);
-      const shimUrl = makeJsBlobUrl(`import ${_JSONStringify(preludeUrl)};\nimport ${_JSONStringify(entryBlobUrl)};\n`);
+      const finishNode = (cur: ParsedWorkletUrl, sourceText: string): void => {
+        try {
+          const analysis = analyzeModule(sourceText);
+          const deps: Record<number, GraphDep> = _ObjectCreate(null);
+          let depCount = 0;
+          for (let d = 0; d < analysis.specifiers.length; d++) {
+            const sp = analysis.specifiers[d];
+            if (sp.hasAttributes) {
+              throw new _Error(`Worklet import attributes are not supported in ${label}.`);
+            }
+            const depInfo = resolveDependencyUrl(sp.value, cur);
+            const gd = _ObjectCreate(null) as GraphDep;
+            gd.depHref = depInfo.href;
+            gd.start = sp.start;
+            gd.end = sp.end;
+            deps[depCount++] = gd;
+            if (!_ReflectApply(_MapHas, nodes, [depInfo.href])) {
+              queue[qTail++] = depInfo;
+            }
+          }
 
-      // Commit `reservedModules` as soon as native `addModule()` is invoked: once Chromium begins
-      // evaluating the shim/graph, dependencies or top-level code may already have registered
-      // processors or retained worklet memory even if the module later throws and rejects, and
-      // hostile Promise.prototype interception cannot roll the counter back. Pre-invocation
-      // failures (fetch/size/MIME/analysis errors) still refund `reservedModules` in `finally`.
-      const addPromise = forwardOptions === undefined
-        ? _ReflectApply(origAdd, this, [shimUrl])
-        : _ReflectApply(origAdd, this, [shimUrl, forwardOptions]);
-      committed = true;
-      return await addPromise;
-    } finally {
-      activeWorkletLoads--;
-      if (!committed) {
-        loadedWorklets -= reservedModules;
-      }
-      for (let i = 0; i < createdBlobCount; i++) {
-        _revokeObjectURL(createdBlobUrls[i]);
-      }
+          const node = _ObjectCreate(null) as GraphNode;
+          node.href = cur.href;
+          node.sourceText = sourceText;
+          node.deps = deps;
+          node.depCount = depCount;
+          node.importMetas = analysis.importMetas;
+          _ReflectApply(_MapSet, nodes, [cur.href, node]);
+          processNextNode();
+        } catch (err) {
+          fail(err);
+        }
+      };
+
+      const processNextNode = (): void => {
+        try {
+          let cur: ParsedWorkletUrl | undefined;
+          while (qHead < qTail) {
+            const candidate = queue[qHead++];
+            if (!_ReflectApply(_MapHas, nodes, [candidate.href])) {
+              cur = candidate;
+              break;
+            }
+          }
+          if (!cur) {
+            finishGraph();
+            return;
+          }
+          const activeNode = cur;
+
+          if (trusted) {
+            if (++trustedGraphModules > maxModules) {
+              throw new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`);
+            }
+          } else {
+            if (loadedWorklets >= maxModules) {
+              throw new _Error(`Worklet module limit (${maxModules}) exceeded in ${label}.`);
+            }
+            loadedWorklets++;
+            reservedModules++;
+          }
+
+          const fetchPromise = _fetch(activeNode.href, fetchOpts);
+          safePromiseThen(
+            fetchPromise,
+            (res: Response) => {
+              try {
+                const ok = _ResponseOkGet ? Boolean(_ReflectApply(_ResponseOkGet, res, [])) : res.ok;
+                const status = _ResponseStatusGet ? _Number(_ReflectApply(_ResponseStatusGet, res, [])) : res.status;
+                if (!ok) {
+                  fail(new _Error(`Worklet fetch failed (HTTP ${status}) in ${label}.`));
+                  return;
+                }
+
+                const hdrs = _ResponseHeadersGet ? (_ReflectApply(_ResponseHeadersGet, res, []) as Headers) : res.headers;
+                const ctRaw = hdrs && _HeadersGet ? (_ReflectApply(_HeadersGet, hdrs, ["content-type"]) as string | null) : null;
+                if (!isJavaScriptMimeType(ctRaw)) {
+                  fail(new _Error(`Worklet module has non-JavaScript MIME type (${_String(ctRaw ?? "missing")}) in ${label}.`));
+                  return;
+                }
+                const clRaw = hdrs && _HeadersGet ? _ReflectApply(_HeadersGet, hdrs, ["content-length"]) : null;
+                const declaredLen = clRaw != null ? _Number(clRaw) : NaN;
+                if (_isFinite(declaredLen) && totalBytes + declaredLen > maxBytes) {
+                  fail(new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`));
+                  return;
+                }
+
+                const decoder = new _TextDecoder("utf-8");
+                let sourceText = "";
+                const body = _ResponseBodyGet ? (_ReflectApply(_ResponseBodyGet, res, []) as ReadableStream<Uint8Array> | null) : res.body;
+                if (body && _ReadableStreamGetReader && _ReaderRead) {
+                  const reader = _ReflectApply(_ReadableStreamGetReader, body, []) as ReadableStreamDefaultReader<Uint8Array>;
+                  const releaseReader = (): void => {
+                    try {
+                      if (_ReaderReleaseLock) _ReflectApply(_ReaderReleaseLock, reader, []);
+                    } catch {
+                      /* ignore */
+                    }
+                  };
+                  const readNextChunk = (): void => {
+                    let readPromise: Promise<{ done: boolean; value?: Uint8Array }>;
+                    try {
+                      readPromise = _ReflectApply(_ReaderRead, reader, []) as Promise<{ done: boolean; value?: Uint8Array }>;
+                    } catch (err) {
+                      releaseReader();
+                      fail(err);
+                      return;
+                    }
+                    safePromiseThen(
+                      readPromise,
+                      (step: { done: boolean; value?: Uint8Array }) => {
+                        try {
+                          if (step.done) {
+                            sourceText += _String(_ReflectApply(_TextDecoderDecode, decoder, []));
+                            releaseReader();
+                            finishNode(activeNode, sourceText);
+                            return;
+                          }
+                          const val = step.value;
+                          const len = val && _u8ByteLengthGet ? _Number(_ReflectApply(_u8ByteLengthGet, val, [])) : (val?.byteLength ?? 0);
+                          totalBytes += len;
+                          if (totalBytes > maxBytes) {
+                            const sizeErr = new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`);
+                            if (_ReaderCancel) {
+                              try {
+                                const cancelPromise = _ReflectApply(_ReaderCancel, reader, []) as Promise<void>;
+                                safePromiseThen(
+                                  cancelPromise,
+                                  () => {
+                                    releaseReader();
+                                    fail(sizeErr);
+                                  },
+                                  () => {
+                                    releaseReader();
+                                    fail(sizeErr);
+                                  },
+                                );
+                                return;
+                              } catch {
+                                /* fall through */
+                              }
+                            }
+                            releaseReader();
+                            fail(sizeErr);
+                            return;
+                          }
+                          if (val) {
+                            sourceText += _String(_ReflectApply(_TextDecoderDecode, decoder, [val, _streamDecodeOpts]));
+                          }
+                          readNextChunk();
+                        } catch (err) {
+                          releaseReader();
+                          fail(err);
+                        }
+                      },
+                      (err: unknown) => {
+                        releaseReader();
+                        fail(err);
+                      },
+                    );
+                  };
+                  readNextChunk();
+                } else if (_ResponseArrayBuffer) {
+                  const abPromise = _ReflectApply(_ResponseArrayBuffer, res, []) as Promise<ArrayBuffer>;
+                  safePromiseThen(
+                    abPromise,
+                    (ab: ArrayBuffer) => {
+                      try {
+                        const len = _abByteLengthGet ? _Number(_ReflectApply(_abByteLengthGet, ab, [])) : ab.byteLength;
+                        totalBytes += len;
+                        if (totalBytes > maxBytes) {
+                          fail(new _Error(`Worklet module graph exceeds maximum size (${maxBytes} bytes) in ${label}.`));
+                          return;
+                        }
+                        sourceText = _String(_ReflectApply(_TextDecoderDecode, decoder, [ab]));
+                        finishNode(activeNode, sourceText);
+                      } catch (err) {
+                        fail(err);
+                      }
+                    },
+                    fail,
+                  );
+                } else {
+                  finishNode(activeNode, sourceText);
+                }
+              } catch (err) {
+                fail(err);
+              }
+            },
+            fail,
+          );
+        } catch (err) {
+          fail(err);
+        }
+      };
+
+      processNextNode();
+    });
+  };
+
+  const guardedAddModule = function (this: unknown, url: unknown, options?: WorkletOptions): Promise<void> {
+    const trusted = isTrustedWorklet(this);
+    if (!trusted && asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
+      return new _Promise<void>(() => {});
     }
+    const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
+    const p = _ReflectApply(runGuardedAddModule, this, [url, options, ownerEpoch, trusted]) as Promise<void>;
+    if (trusted || !asyncEpoch) return p;
+    return new _Promise<void>((resolve, reject) => {
+      safePromiseThen(
+        p,
+        (val: void) => {
+          if (!isEpochCurrent(ownerEpoch)) return;
+          resolve(val);
+        },
+        (err: unknown) => {
+          if (!isEpochCurrent(ownerEpoch)) return;
+          reject(err);
+        },
+      );
+    });
   };
 
   const lockAdd = (target: object | undefined) => {
@@ -2271,4 +2906,198 @@ export function installWorkletAddModuleGuard(
   };
   lockAdd(workletProto);
   lockAdd(audioWorkletProto);
+}
+
+const _wgString = String;
+const _wgError = Error;
+const _wgProxy = Proxy;
+const _wgReflectApply = Reflect.apply;
+const _wgReflectConstruct = Reflect.construct;
+const _wgObjectDefineProperty = Object.defineProperty;
+const _wgObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+const _wgObjectGetPrototypeOf = Object.getPrototypeOf;
+const _wgObjectSetPrototypeOf = Object.setPrototypeOf;
+const _wgStringIndexOf = String.prototype.indexOf;
+
+/**
+ * Reject dynamic `import(...)` / `import.*` expressions (and any static import/re-export
+ * syntax) in untrusted script code evaluated inside reused sandbox frames (`hydra/main.ts`,
+ * `strudel/main.ts`, `cli/render-page/main.ts`, and wrapped `eval`/`Function` constructors).
+ * Dynamic `import()` returns a native macrotask Promise outside timer/fetch/listener epoch
+ * guards and would otherwise allow unkillable cross-epoch execution loops.
+ */
+export function assertNoDynamicImport(source: string, label = "sandbox"): void {
+  if (typeof source !== "string") return;
+  // Fast path: ECMAScript forbids Unicode escapes in keywords, so any valid `import(...)`
+  // or `import.*` expression must contain the literal ASCII substring `"import"`.
+  if ((_wgReflectApply(_wgStringIndexOf, source, ["import"]) as number) === -1) return;
+  // Annex B HTML comments (`<!--` / `-->`) are valid single-line comments in sloppy-mode
+  // scripts and could hide string/template delimiters from an ES module lexer; fail closed
+  // whenever they co-occur with `"import"`.
+  if (
+    (_wgReflectApply(_wgStringIndexOf, source, ["<!--"]) as number) !== -1 ||
+    (_wgReflectApply(_wgStringIndexOf, source, ["-->"]) as number) !== -1
+  ) {
+    throw new _wgError(`Dynamic import() is disabled in ${label}.`);
+  }
+  let res: WorkletModuleAnalysis;
+  try {
+    res = defaultAnalyzer(source);
+  } catch (err) {
+    const msg = err instanceof _wgError ? err.message : _wgString(err);
+    if (
+      (_wgReflectApply(_wgStringIndexOf, msg, ["Dynamic import()"]) as number) !== -1 ||
+      (_wgReflectApply(_wgStringIndexOf, msg, ["Unsupported import meta property"]) as number) !== -1
+    ) {
+      throw new _wgError(`Dynamic import() is disabled in ${label}.`);
+    }
+    throw new _wgError(`Dynamic import() validation failed in ${label}: ${msg}`);
+  }
+  if (res.specifiers.length > 0 || res.importMetas.length > 0) {
+    throw new _wgError(`Dynamic import() is disabled in ${label}.`);
+  }
+}
+
+export interface InstallDynamicImportGuardOptions {
+  target?: Record<string, unknown>;
+  label?: string;
+}
+
+/**
+ * Wrap `eval`, `Function`, `AsyncFunction`, `GeneratorFunction`, and `AsyncGeneratorFunction`
+ * on `target` (and their respective `.prototype.constructor` properties) so untrusted code
+ * cannot synthesize a dynamic `import(...)` call via direct/indirect `eval` or any Function
+ * constructor variant. Call BEFORE `lockSandboxBuiltins()`.
+ */
+export function installDynamicImportGuard(opts: InstallDynamicImportGuardOptions = {}): void {
+  const target = opts.target ?? (globalThis as Record<string, unknown>);
+  const label = opts.label ?? "sandbox";
+
+  const origEval = target.eval;
+  if (typeof origEval === "function") {
+    const evalDesc = _wgObjectGetOwnPropertyDescriptor(target, "eval");
+    if (!evalDesc || evalDesc.configurable !== false) {
+      const guardedEval = function guardedEval(this: unknown, code: unknown): unknown {
+        if (typeof code !== "string") return code;
+        assertNoDynamicImport(code, label);
+        return _wgReflectApply(origEval as (s: string) => unknown, undefined, [code]);
+      };
+      _wgObjectDefineProperty(target, "eval", {
+        value: guardedEval,
+        writable: false,
+        configurable: false,
+        enumerable: evalDesc?.enumerable ?? false,
+      });
+    }
+  }
+
+  const wrapFunctionCtor = (
+    nativeCtor: unknown,
+    proto: object | null,
+    headerPrefix: string,
+    installGlobalKey?: string,
+  ): ((...args: string[]) => unknown) | null => {
+    if (typeof nativeCtor !== "function") return null;
+    const validateAndCoerceArgs = (argArray: ArrayLike<unknown>): string[] => {
+      const coerced: string[] = [];
+      const len = argArray.length;
+      for (let i = 0; i < len; i++) {
+        _wgObjectDefineProperty(coerced, i, {
+          value: _wgString(argArray[i]),
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+      if (len > 0) {
+        const body = coerced[len - 1];
+        if (len > 1) {
+          let params = coerced[0];
+          for (let i = 1; i < len - 1; i++) params += "," + coerced[i];
+          assertNoDynamicImport(`${headerPrefix}(${params}\n){}`, label);
+        }
+        assertNoDynamicImport(`${headerPrefix}(){\n${body}\n}`, label);
+      }
+      return coerced;
+    };
+
+    const GuardedCtor: (...args: string[]) => unknown = new _wgProxy(nativeCtor as (...args: string[]) => unknown, {
+      apply(ctorTarget, thisArg, argArray) {
+        const coerced = validateAndCoerceArgs(argArray);
+        return _wgReflectApply(ctorTarget, thisArg, coerced);
+      },
+      construct(ctorTarget, argArray, newTarget): object {
+        const coerced = validateAndCoerceArgs(argArray);
+        const nt: Function = newTarget === GuardedCtor ? ctorTarget : newTarget;
+        return _wgReflectConstruct(ctorTarget, coerced, nt) as object;
+      },
+    });
+
+    if (proto) {
+      const ctorDesc = _wgObjectGetOwnPropertyDescriptor(proto, "constructor");
+      if (!ctorDesc || ctorDesc.configurable !== false) {
+        _wgObjectDefineProperty(proto, "constructor", {
+          value: GuardedCtor,
+          writable: true,
+          configurable: true,
+          enumerable: ctorDesc?.enumerable ?? false,
+        });
+      }
+    }
+    if (installGlobalKey) {
+      const gDesc = _wgObjectGetOwnPropertyDescriptor(target, installGlobalKey);
+      if (!gDesc || gDesc.configurable !== false) {
+        _wgObjectDefineProperty(target, installGlobalKey, {
+          value: GuardedCtor,
+          writable: false,
+          configurable: false,
+          enumerable: gDesc?.enumerable ?? false,
+        });
+      }
+    }
+    return GuardedCtor;
+  };
+
+  const nativeFn = target.Function;
+  let guardedFunction: ((...args: string[]) => unknown) | null = null;
+  if (typeof nativeFn === "function") {
+    const fnProto = (nativeFn as { prototype?: object }).prototype ?? null;
+    guardedFunction = wrapFunctionCtor(nativeFn, fnProto, "function", "Function");
+  }
+
+  // Wrap AsyncFunction, GeneratorFunction, and AsyncGeneratorFunction constructors.
+  // Reparent each derived constructor's `[[Prototype]]` from the raw `%Function%` intrinsic
+  // to `guardedFunction` before `lockSandboxBuiltins()` seals them so
+  // `Object.getPrototypeOf((async () => {}).constructor)` cannot recover the unwrapped native Function.
+  const wrapDerivedFnSample = (sample: unknown, headerPrefix: string): void => {
+    if (typeof sample !== "function") return;
+    const proto = _wgObjectGetPrototypeOf(sample) as (object & { constructor?: unknown }) | null;
+    if (!proto || typeof proto.constructor !== "function") return;
+    const nativeDerivedCtor = proto.constructor;
+    if (guardedFunction && typeof nativeFn === "function" && _wgObjectGetPrototypeOf(nativeDerivedCtor) === nativeFn) {
+      _wgObjectSetPrototypeOf(nativeDerivedCtor, guardedFunction);
+      if (_wgObjectGetPrototypeOf(nativeDerivedCtor) !== guardedFunction) {
+        throw new _wgError(`Failed to reparent ${headerPrefix} constructor prototype in ${label}.`);
+      }
+    }
+    wrapFunctionCtor(nativeDerivedCtor, proto, headerPrefix);
+  };
+  if (target === (globalThis as Record<string, unknown>)) {
+    wrapDerivedFnSample(async () => {}, "async function");
+    wrapDerivedFnSample(function* () {}, "function*");
+    wrapDerivedFnSample(async function* () {}, "async function*");
+  } else if (typeof nativeFn === "function") {
+    try {
+      const samples = new (nativeFn as unknown as new (body: string) => () => [unknown, unknown, unknown])(
+        "return [async () => {}, function* () {}, async function* () {}];",
+      )();
+      if (samples && typeof samples === "object") {
+        wrapDerivedFnSample(samples[0], "async function");
+        wrapDerivedFnSample(samples[1], "function*");
+        wrapDerivedFnSample(samples[2], "async function*");
+      }
+    } catch {
+      /* ignore non-constructible Function mock */
+    }
+  }
 }

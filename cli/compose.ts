@@ -16,6 +16,7 @@ import { DEFAULT_COMPOSE_MODEL, TASTE_QUERIES, chat, credits, resolveRouterCrede
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { checkStrudel, renderInput, songLength, validateSong, withWatchdog, type CheckReport } from "./render.ts";
 import { BANK_PRESETS, directiveBanks, resolveBanks, stripDirectiveBanks, urlPolicy } from "./samples.ts";
+import { sanitizeCliText } from "../shared/sanitize.ts";
 
 export const MAX_COMPOSE_TITLE_CHARS = 80;
 export const MAX_COMPOSE_NOTES_CHARS = 600;
@@ -26,7 +27,7 @@ export const MAX_COMPOSE_NOTES_CHARS = 600;
  */
 export function sanitizeComposeHeaderField(value: unknown, maxChars: number, fallback = ""): string {
   const cleaned = String(value ?? "")
-    .replace(/[\r\n\u2028\u2029\x00-\x1f\x7f]+/g, " ")
+    .replace(/[\r\n\u2028\u2029\x00-\x1f\x7f-\x9f]+/g, " ")
     // Neutralize comment delimiters so inline `// @mix` or `/* @mix ... */` cannot appear inside a header line.
     .replace(/\/\/|\/\*|\*\//g, " ")
     .replace(/\s+/g, " ")
@@ -41,6 +42,47 @@ export function formatComposeStrudelHeader(opts: { title: unknown; model: string
   const safeModel = sanitizeComposeHeaderField(opts.model, 120, "unknown");
   const safeBrief = sanitizeComposeHeaderField(opts.brief, 200);
   return [`// title: ${safeTitle}`, `// omnisynth compose · Ditto Router (${safeModel})`, `// brief: ${safeBrief}`].join("\n");
+}
+
+const COMPOSED_TONE_SONG_ALLOWED_KEYS = [
+  "version",
+  "name",
+  "timestamp",
+  "bpm",
+  "timeSignature",
+  "key",
+  "scale",
+  "tracks",
+  "sections",
+  "arrangement",
+  "customPatches",
+  "masterFx",
+  "modulations",
+  "automations",
+  "macros",
+] as const;
+
+/**
+ * Strip non-Tone fields (especially executable `strudel` and Hydra `visuals` payloads) from
+ * untrusted model-generated Tone SongFile JSON before preview rendering or persisting to disk.
+ */
+export function sanitizeComposedToneSong(raw: unknown, fallbackTitle?: string): SongFile {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw as SongFile;
+  const src = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of COMPOSED_TONE_SONG_ALLOWED_KEYS) {
+    if (Object.hasOwn(src, key) && src[key] !== undefined) {
+      out[key] = src[key];
+    }
+  }
+  if (typeof out.name === "string") {
+    const safeName = sanitizeComposeHeaderField(out.name, MAX_COMPOSE_TITLE_CHARS, fallbackTitle ?? "");
+    if (safeName) out.name = safeName;
+    else delete out.name;
+  } else if (fallbackTitle !== undefined) {
+    out.name = sanitizeComposeHeaderField(fallbackTitle, MAX_COMPOSE_TITLE_CHARS, "Untitled");
+  }
+  return out as unknown as SongFile;
 }
 
 export interface ComposeOptions {
@@ -179,8 +221,9 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
         taste = tasteToText(found.memories);
         opts.log(`taste: ${found.memories.length} memories from Ditto`);
       } catch (error) {
-        report.taste = { command: "heyditto search … --output json", memories: 0, error: (error as Error).message };
-        opts.log(`taste lookup failed: ${(error as Error).message}`);
+        const safeErr = sanitizeCliText((error as Error).message, 512);
+        report.taste = { command: "heyditto search … --output json", memories: 0, error: safeErr };
+        opts.log(`taste lookup failed: ${safeErr}`);
       }
     }
     // The model writes the code: its assets may only come from known sample hosts or
@@ -222,7 +265,13 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
       const toolCalls = filterToolCalls(msg.tool_calls);
       messages.push({ role: "assistant", content: msg.content ?? null, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) });
       if (!toolCalls.length) {
-        if (msg.content) opts.log(`producer: ${msg.content.slice(0, 200)}`);
+        if (msg.content) {
+          const safeContent = msg.content
+            .replace(/[\r\n]+/g, " ")
+            .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
+            .slice(0, 200);
+          opts.log(`producer: ${safeContent}`);
+        }
         messages.push({ role: "user", content: "Continue with tool calls only: check your code, then call submit." });
         continue;
       }
@@ -292,7 +341,7 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
             if (isStrudel) {
               input = { kind: "strudel" as const, code: stripDirectiveBanks(payload), source: "preview" };
             } else {
-              const song = JSON.parse(payload) as SongFile;
+              const song = sanitizeComposedToneSong(JSON.parse(payload));
               const v = validateSong(song, tone!.all);
               if (!v.ok) return JSON.stringify({ ok: false, errors: v.errors });
               input = { kind: "tone" as const, song, source: "preview" };
@@ -333,8 +382,8 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
       written = `${banks}${header}\n${stripDirectiveBanks(text).trim()}\n`;
       writeOutputFileAtomic(opts.out, written);
     } else {
-      const song = JSON.parse(text) as SongFile;
-      written = JSON.stringify({ ...song, name: song.name || title }, null, 2) + "\n";
+      const song = sanitizeComposedToneSong(JSON.parse(text), title);
+      written = JSON.stringify(song, null, 2) + "\n";
       writeOutputFileAtomic(opts.out, written);
     }
     report.out = opts.out;
@@ -361,9 +410,10 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
       const facts = [opts.engine === "strudel" ? "Strudel" : "Tone", meter, opts.bpm ? `${opts.bpm} BPM` : undefined, opts.key].filter(Boolean).join(", ");
       const content = `OmniSynth composed "${title}" (${facts}) from the brief: ${opts.brief}. ${notes}`.trim();
       try {
-        report.remembered = await saveMemory(content, { sourceContext: basename(opts.out) });
+        const saved = await saveMemory(content, { sourceContext: basename(opts.out) });
+        report.remembered = saved.id ? { id: sanitizeCliText(saved.id, 128) } : {};
       } catch (error) {
-        report.remembered = { error: (error as Error).message };
+        report.remembered = { error: sanitizeCliText((error as Error).message, 512) };
       }
     }
     return report;
@@ -376,7 +426,17 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
 function summarizeCheck(c: CheckReport | Record<string, unknown>): Record<string, unknown> {
   if (!("eventsPerCycle" in c)) return c as Record<string, unknown>;
   const r = c as CheckReport;
-  return { ok: r.ok, cps: r.cps, bpmIn44: r.bpm4, secondsPerCycle: r.secondsPerCycle, eventsPerCycle: r.eventsPerCycle, silentCycles: r.silentCycles, sounds: r.sounds, orbits: r.orbits, warnings: r.warnings };
+  return {
+    ok: r.ok,
+    cps: r.cps,
+    bpmIn44: r.bpm4,
+    secondsPerCycle: r.secondsPerCycle,
+    eventsPerCycle: r.eventsPerCycle,
+    silentCycles: r.silentCycles,
+    sounds: r.sounds,
+    orbits: r.orbits,
+    warnings: r.warnings?.slice(0, 64).map((w) => sanitizeCliText(w, 512)),
+  };
 }
 
 /** Upper bound on the engine render that checks a composed Tone song (the song itself may be longer). */
@@ -385,7 +445,7 @@ export const CHECK_RENDER_SECONDS = 180;
 export async function checkSongJson(json: string, host: RenderHost, seed: number): Promise<Record<string, unknown> & { ok: boolean; errors: string[] }> {
   let song: SongFile;
   try {
-    song = JSON.parse(json) as SongFile;
+    song = sanitizeComposedToneSong(JSON.parse(json));
   } catch (error) {
     return { ok: false, errors: [`invalid JSON: ${(error as Error).message}`] };
   }

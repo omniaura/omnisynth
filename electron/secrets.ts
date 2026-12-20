@@ -1,8 +1,6 @@
 import { app, safeStorage } from "electron";
-import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { readRegularFileBounded } from "./ipc-guard";
+import { readRegularFileBounded, writePrivateFileAtomicNoFollow } from "./ipc-guard";
 
 /**
  * Small encrypted key/value store for API keys and the Ditto session.
@@ -33,27 +31,14 @@ function readRaw(): Record<string, string> | null {
 }
 
 function writeRaw(raw: Record<string, string>): void {
-  mkdirSync(app.getPath("userData"), { recursive: true, mode: 0o700 });
-  const path = filePath();
-  const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-  try {
-    writeFileSync(tmp, JSON.stringify(raw, null, 2), { mode: 0o600, flag: "wx" });
-    chmodSync(tmp, 0o600);
-    renameSync(tmp, path);
-  } catch (err) {
-    try {
-      rmSync(tmp, { force: true });
-    } catch {
-      /* ignore */
-    }
-    throw err;
-  }
+  writePrivateFileAtomicNoFollow(filePath(), JSON.stringify(raw, null, 2));
 }
 
 function load(): SecretMap {
   const raw = readRaw();
   const out = Object.create(null) as SecretMap;
   if (!raw) return out;
+  let hasLegacyPlaintext = false;
   for (const [k, v] of Object.entries(raw)) {
     if (typeof v !== "string") continue;
     if (v.startsWith("enc:")) {
@@ -67,6 +52,14 @@ function load(): SecretMap {
       }
     } else if (v.startsWith("raw:")) {
       out[k] = v.slice(4);
+      hasLegacyPlaintext = true;
+    }
+  }
+  if (hasLegacyPlaintext && safeStorage.isEncryptionAvailable()) {
+    try {
+      save(out, raw);
+    } catch {
+      /* best-effort automatic migration from legacy plaintext to OS keychain encryption */
     }
   }
   return out;
@@ -107,11 +100,54 @@ export function getSecret(key: string): string | undefined {
   }
 }
 
+export function hasRawSecretEntry(key: string): boolean {
+  if (UNSAFE_SECRET_KEYS.has(key)) return false;
+  const raw = readRaw();
+  return Boolean(raw && Object.hasOwn(raw, key));
+}
+
 export function setSecret(key: string, value: string): void {
-  if (UNSAFE_SECRET_KEYS.has(key)) throw new Error("invalid secret key");
-  const stored = readRaw() ?? Object.create(null) as Record<string, string>;
+  updateSecrets({ set: { [key]: value } });
+}
+
+/**
+ * Atomically apply a batch of secret updates and deletions in a single `secrets.json`
+ * atomic rename so multi-key credential writes (such as an API key + its bound origin)
+ * never persist in a half-written state across crashes or write errors.
+ * When `set` is empty, removals operate on raw entries without touching the keychain so
+ * sign-out and clearing keys still work when the keychain is unavailable.
+ */
+export function updateSecrets(ops: { set?: Record<string, string>; del?: readonly string[] }): void {
+  const toSet = ops.set ? Object.entries(ops.set) : [];
+  const toDel = ops.del ?? [];
+  for (const [k] of toSet) {
+    if (UNSAFE_SECRET_KEYS.has(k)) throw new Error("invalid secret key");
+  }
+  if (toSet.length === 0) {
+    if (toDel.length === 0) return;
+    const raw = readRaw();
+    if (!raw) return;
+    let changed = false;
+    for (const k of toDel) {
+      if (UNSAFE_SECRET_KEYS.has(k)) continue;
+      if (Object.hasOwn(raw, k)) {
+        delete raw[k];
+        changed = true;
+      }
+    }
+    if (changed) writeRaw(raw);
+    return;
+  }
+  const stored = readRaw() ?? (Object.create(null) as Record<string, string>);
   const map = load();
-  map[key] = value;
+  for (const k of toDel) {
+    if (UNSAFE_SECRET_KEYS.has(k)) continue;
+    delete map[k];
+    delete stored[k];
+  }
+  for (const [k, v] of toSet) {
+    map[k] = v;
+  }
   save(map, stored);
 }
 
@@ -120,9 +156,5 @@ export function setSecret(key: string, value: string): void {
  * sign-out and "clear key" work even when the keychain is unavailable.
  */
 export function deleteSecret(key: string): void {
-  if (UNSAFE_SECRET_KEYS.has(key)) return;
-  const raw = readRaw();
-  if (!raw || !Object.hasOwn(raw, key)) return;
-  delete raw[key];
-  writeRaw(raw);
+  updateSecrets({ del: [key] });
 }

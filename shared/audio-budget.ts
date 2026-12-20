@@ -4,6 +4,14 @@
  * and headless CLI renders (`cli/render-page/main.ts`).
  */
 
+import {
+  isProtectedWorkletPort,
+  registerProtectedWorkletPort,
+  registerWorkletPortBridge,
+  sanitizeUntrustedStructuredClone,
+  unregisterWorkletPortBridge,
+} from "./graphics-budget.ts";
+
 // 32M float32 samples (~128 MiB) live budget: covers ~6 min stereo @ 44.1 kHz while blocking GiB audio OOMs.
 export const MAX_UNTRUSTED_AUDIO_SAMPLES = 32_000_000;
 // Keep aligned with MAX_ASSET_BYTES in cli/samples.ts: fetched audio assets up to this limit must be decodable.
@@ -23,6 +31,10 @@ export const AUDIOPARAM_SCALAR_EVENT_BLOCK = 64;
 export const AUDIO_WORKLET_NODE_SAMPLES_PER_CHANNEL = 4096;
 export const MAX_AUDIO_WORKLET_NODE_BUSES = 32;
 export const MAX_LIVE_AUDIO_CONTEXTS = 8;
+export const MAX_LIVE_OFFLINE_AUDIO_CONTEXTS = 16;
+export const HRTF_PANNER_NODE_SAMPLES = 16_384;
+export const HRTF_DATABASE_SAMPLES = 1_500_000;
+export const MAX_HRTF_SAMPLE_RATES = 4;
 
 // Capture primordials at module load before any untrusted Strudel code can tamper with globals or prototypes.
 const _Number = Number;
@@ -32,7 +44,12 @@ const _RangeError = RangeError;
 const _TypeError = TypeError;
 const _Error = Error;
 const _Set = Set;
+const _SetAdd = Set.prototype.add;
 const _SetHas = Set.prototype.has;
+const _SetValues = Set.prototype.values;
+const _SetIterNext = (Object.getPrototypeOf(new Set().values()) as { next: () => IteratorResult<unknown> }).next;
+const _StringIndexOf = String.prototype.indexOf;
+const _ObjectToString = Object.prototype.toString;
 const _isFinite = Number.isFinite;
 const _ArrayIsArray = Array.isArray;
 const _ArrayBufferIsView = ArrayBuffer.isView;
@@ -41,11 +58,13 @@ const _MathMin = Math.min;
 const _MathAbs = Math.abs;
 const _MathCeil = Math.ceil;
 const _MathFloor = Math.floor;
+const _MathFround = Math.fround;
 const _MathPow = Math.pow;
 const _ObjectCreate = Object.create;
 const _ObjectDefineProperty = Object.defineProperty;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectSetPrototypeOf = Object.setPrototypeOf;
 const _ObjectKeys = Object.keys;
 const _ObjectPreventExtensions = Object.preventExtensions;
 const _Proxy = Proxy;
@@ -58,33 +77,302 @@ const _u8Subarray = Uint8Array.prototype.subarray;
 const _DataView = DataView;
 const _dvGetFloat64 = DataView.prototype.getFloat64;
 const _Float32Array = typeof Float32Array === "function" ? Float32Array : undefined;
+const _Float64Array = typeof Float64Array === "function" ? Float64Array : undefined;
 const _SymbolIterator = Symbol.iterator;
 const _SymbolHasInstance = Symbol.hasInstance;
 const _ArrayBufferProto = ArrayBuffer.prototype;
 const _abByteLengthGet = _ObjectGetOwnPropertyDescriptor(_ArrayBufferProto, "byteLength")?.get;
 const _typedArrayProto = typeof Uint8Array !== "undefined" ? (_ObjectGetPrototypeOf(Uint8Array.prototype) as object | null) : null;
 const _typedArrayLenGet = _typedArrayProto ? _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "length")?.get : undefined;
+const _Promise = Promise;
 const _PromiseReject = Promise.reject.bind(Promise);
 const _PromiseResolve = Promise.resolve.bind(Promise);
 const _PromiseThen = Promise.prototype.then;
 const _ReflectDeleteProperty = Reflect.deleteProperty;
+
+/**
+ * Invoke native `Promise.prototype.then` while temporarily shadowing own `constructor: undefined`
+ * so ECMA-262 `SpeciesConstructor(promise, %Promise%)` returns `%Promise%` directly without
+ * reading `Promise[Symbol.species]` or `Promise.prototype.constructor`.
+ */
+function safePromiseThen<T, R1 = T, R2 = never>(
+  promise: PromiseLike<T>,
+  onFulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null,
+  onRejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null,
+): Promise<R1 | R2> {
+  let shadowed = false;
+  let prevDesc: PropertyDescriptor | undefined;
+  let hadOwn = false;
+  try {
+    if (promise && typeof promise === "object") {
+      prevDesc = _ObjectGetOwnPropertyDescriptor(promise, "constructor");
+      hadOwn = prevDesc !== undefined;
+      if (!prevDesc || prevDesc.configurable !== false) {
+        try {
+          _ObjectDefineProperty(promise, "constructor", {
+            value: undefined,
+            configurable: true,
+            writable: true,
+            enumerable: false,
+          });
+          shadowed = true;
+        } catch {
+          /* non-extensible promise */
+        }
+      }
+    }
+    return _ReflectApply(_PromiseThen, promise, [onFulfilled, onRejected]) as Promise<R1 | R2>;
+  } finally {
+    if (shadowed) {
+      try {
+        if (hadOwn && prevDesc) {
+          _ObjectDefineProperty(promise, "constructor", prevDesc);
+        } else {
+          _ReflectDeleteProperty(promise, "constructor");
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
 const _EventTargetAddListener =
   typeof EventTarget !== "undefined"
     ? (_ObjectGetOwnPropertyDescriptor(EventTarget.prototype, "addEventListener")?.value as
         | ((type: string, listener: EventListenerOrEventListenerObject, options?: AddEventListenerOptions) => void)
         | undefined)
     : undefined;
+const _EventTargetRemoveListener =
+  typeof EventTarget !== "undefined"
+    ? (_ObjectGetOwnPropertyDescriptor(EventTarget.prototype, "removeEventListener")?.value as
+        | ((type: string, listener: EventListenerOrEventListenerObject, options?: EventListenerOptions) => void)
+        | undefined)
+    : undefined;
+const _EventIsTrustedGet: ((this: Event) => boolean) | null = (() => {
+  if (typeof Event === "undefined") return null;
+  const protoGet = _ObjectGetOwnPropertyDescriptor(Event.prototype, "isTrusted")?.get;
+  if (typeof protoGet === "function") return protoGet as (this: Event) => boolean;
+  try {
+    const instGet = _ObjectGetOwnPropertyDescriptor(new Event("x"), "isTrusted")?.get;
+    if (typeof instGet === "function") return instGet as (this: Event) => boolean;
+  } catch {
+    /* ignore */
+  }
+  return null;
+})();
+const isTrustedAudioEvent = (ev: unknown): boolean => {
+  if (!ev || typeof ev !== "object") return false;
+  if (_EventIsTrustedGet) {
+    try {
+      return _ReflectApply(_EventIsTrustedGet, ev, []) === true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+};
 const _OacRenderedBufferGet =
   typeof OfflineAudioCompletionEvent !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(OfflineAudioCompletionEvent.prototype, "renderedBuffer")?.get
     : undefined;
+const _MessageChannel = typeof MessageChannel === "function" ? MessageChannel : undefined;
+const _MessageChannelPort1Get =
+  _MessageChannel ? _ObjectGetOwnPropertyDescriptor(_MessageChannel.prototype, "port1")?.get : undefined;
+const _MessageChannelPort2Get =
+  _MessageChannel ? _ObjectGetOwnPropertyDescriptor(_MessageChannel.prototype, "port2")?.get : undefined;
+const _MessagePortPostMessage =
+  typeof MessagePort !== "undefined"
+    ? (_ObjectGetOwnPropertyDescriptor(MessagePort.prototype, "postMessage")?.value as
+        | ((message: unknown, transfer?: unknown[]) => void)
+        | undefined)
+    : undefined;
+const _MessagePortStart =
+  typeof MessagePort !== "undefined"
+    ? (_ObjectGetOwnPropertyDescriptor(MessagePort.prototype, "start")?.value as (() => void) | undefined)
+    : undefined;
+const _MessagePortClose =
+  typeof MessagePort !== "undefined"
+    ? (_ObjectGetOwnPropertyDescriptor(MessagePort.prototype, "close")?.value as (() => void) | undefined)
+    : undefined;
+const _MessageEventDataGet =
+  typeof MessageEvent !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "data")?.get
+    : undefined;
+const _MessageEventPortsGet =
+  typeof MessageEvent !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "ports")?.get
+    : undefined;
+const _NativeAudioWorkletNodePortGet =
+  typeof AudioWorkletNode !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(AudioWorkletNode.prototype, "port")?.get
+    : undefined;
+const _WorkletWeakMap = WeakMap;
+const _WorkletWeakMapGet = WeakMap.prototype.get;
+const _WorkletWeakMapSet = WeakMap.prototype.set;
+const hostRealWorkletPorts = new _WorkletWeakMap<object, MessagePort>();
+const userBridgedWorkletPorts = new _WorkletWeakMap<object, MessagePort>();
+const workletBridgeTeardowns = new _WorkletWeakMap<object, () => void>();
+
+function copyEventTransferPorts(ports: unknown): MessagePort[] | undefined {
+  if (!ports || typeof ports !== "object") return undefined;
+  const len = _Number((ports as ArrayLike<unknown>).length);
+  if (!_isFinite(len) || len <= 0) return undefined;
+  const count = _MathMin(256, _MathFloor(len));
+  const out: MessagePort[] = [];
+  for (let i = 0; i < count; i++) {
+    const p = (ports as ArrayLike<unknown>)[i];
+    if (p && typeof p === "object") out[out.length] = p as MessagePort;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function ensureWorkletPortBridge(node: object, realPort: MessagePort): MessagePort {
+  const existing = _ReflectApply(_WorkletWeakMapGet, userBridgedWorkletPorts, [node]) as MessagePort | undefined;
+  if (existing) return existing;
+  _ReflectApply(_WorkletWeakMapSet, hostRealWorkletPorts, [node, realPort]);
+  registerProtectedWorkletPort(realPort);
+  if (!_MessageChannel || !_MessagePortPostMessage || !_MessagePortStart || !_EventTargetAddListener) {
+    return realPort;
+  }
+  // Verify `realPort` is a genuine native MessagePort before allocating a MessageChannel so
+  // mock AudioWorkletNode objects in unit tests do not leave open MessagePort handles.
+  try {
+    _ReflectApply(_MessagePortStart, realPort, []);
+  } catch {
+    return realPort;
+  }
+  const channel = new _MessageChannel();
+  const userPort = (_MessageChannelPort1Get ? _ReflectApply(_MessageChannelPort1Get, channel, []) : channel.port1) as MessagePort;
+  const bridgePort = (_MessageChannelPort2Get ? _ReflectApply(_MessageChannelPort2Get, channel, []) : channel.port2) as MessagePort;
+  registerProtectedWorkletPort(userPort);
+  registerProtectedWorkletPort(bridgePort);
+  registerWorkletPortBridge(userPort, realPort);
+
+  let closed = false;
+  const onFromUser = (ev: Event) => {
+    if (closed) return;
+    try {
+      const data = _MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, ev, []) : (ev as MessageEvent).data;
+      const ports = copyEventTransferPorts(
+        _MessageEventPortsGet ? _ReflectApply(_MessageEventPortsGet, ev, []) : (ev as MessageEvent).ports,
+      );
+      _ReflectApply(_MessagePortPostMessage, realPort, ports ? [data, ports] : [data]);
+    } catch {
+      /* ignore forwarding failure */
+    }
+  };
+  const onFromWorklet = (ev: Event) => {
+    if (closed) return;
+    try {
+      const data = _MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, ev, []) : (ev as MessageEvent).data;
+      const ports = copyEventTransferPorts(
+        _MessageEventPortsGet ? _ReflectApply(_MessageEventPortsGet, ev, []) : (ev as MessageEvent).ports,
+      );
+      _ReflectApply(_MessagePortPostMessage, bridgePort, ports ? [data, ports] : [data]);
+    } catch {
+      /* ignore forwarding failure */
+    }
+  };
+  try {
+    _ReflectApply(_EventTargetAddListener, bridgePort, ["message", onFromUser]);
+    _ReflectApply(_EventTargetAddListener, realPort, ["message", onFromWorklet]);
+    _ReflectApply(_MessagePortStart, bridgePort, []);
+  } catch {
+    unregisterWorkletPortBridge(userPort);
+    try {
+      if (_MessagePortClose) {
+        _ReflectApply(_MessagePortClose, userPort, []);
+        _ReflectApply(_MessagePortClose, bridgePort, []);
+      }
+    } catch {
+      /* ignore */
+    }
+    return realPort;
+  }
+  _ReflectApply(_WorkletWeakMapSet, workletBridgeTeardowns, [
+    node,
+    () => {
+      if (closed) return;
+      closed = true;
+      unregisterWorkletPortBridge(userPort);
+      try {
+        if (_EventTargetRemoveListener) {
+          _ReflectApply(_EventTargetRemoveListener, bridgePort, ["message", onFromUser]);
+          _ReflectApply(_EventTargetRemoveListener, realPort, ["message", onFromWorklet]);
+        }
+      } catch {
+        /* ignore */
+      }
+      try {
+        if (_MessagePortClose) _ReflectApply(_MessagePortClose, bridgePort, []);
+      } catch {
+        /* ignore */
+      }
+      try {
+        if (_MessagePortClose) _ReflectApply(_MessagePortClose, userPort, []);
+      } catch {
+        /* ignore */
+      }
+    },
+  ]);
+  _ReflectApply(_WorkletWeakMapSet, userBridgedWorkletPorts, [node, userPort]);
+  return userPort;
+}
+
+/**
+ * Post `"__omnisynth_stop__"` directly to the host-private native `MessagePort` of an
+ * `AudioWorkletNode` and tear down its exposed user-port bridge. Because untrusted code only
+ * ever receives the facade `userPort`, even cross-origin `top.postMessage(..., [node.port])`
+ * cannot neuter the host's native stop channel.
+ */
+export function postHostWorkletStop(node: object): boolean {
+  if (!node || typeof node !== "object") return false;
+  const teardown = _ReflectApply(_WorkletWeakMapGet, workletBridgeTeardowns, [node]) as (() => void) | undefined;
+  if (teardown) {
+    try {
+      teardown();
+    } catch {
+      /* ignore */
+    }
+  }
+  let realPort = _ReflectApply(_WorkletWeakMapGet, hostRealWorkletPorts, [node]) as MessagePort | undefined;
+  if (!realPort && _NativeAudioWorkletNodePortGet) {
+    try {
+      realPort = _ReflectApply(_NativeAudioWorkletNodePortGet, node, []) as MessagePort | undefined;
+    } catch {
+      realPort = undefined;
+    }
+  }
+  if (!realPort || typeof realPort !== "object") return false;
+  try {
+    if (_MessagePortPostMessage) {
+      _ReflectApply(_MessagePortPostMessage, realPort, ["__omnisynth_stop__"]);
+      return true;
+    }
+    if (typeof (realPort as { postMessage?: (m: unknown) => void }).postMessage === "function") {
+      (realPort as { postMessage: (m: unknown) => void }).postMessage("__omnisynth_stop__");
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
 const _Map = Map;
 const _MapGet = Map.prototype.get;
 const _MapSet = Map.prototype.set;
 const _MapDelete = Map.prototype.delete;
 const _MapKeys = Map.prototype.keys;
 const _MapEntries = Map.prototype.entries;
+const _MapIterNext = (Object.getPrototypeOf(new Map().entries()) as { next: () => IteratorResult<unknown> }).next;
 const _MapSizeGet = _ObjectGetOwnPropertyDescriptor(Map.prototype, "size")?.get;
+
+function pushArr<T>(arr: T[], value: T): void {
+  _ObjectDefineProperty(arr, arr.length, { value, writable: true, enumerable: true, configurable: true });
+}
+function setArrElem<T>(arr: T[], index: number, value: T): void {
+  _ObjectDefineProperty(arr, index, { value, writable: true, enumerable: true, configurable: true });
+}
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
 const _WeakMapSet = WeakMap.prototype.set;
@@ -108,6 +396,7 @@ export interface AudioSampleBudget {
   releaseObject(target: object): void;
   objectSamples(target: object): number;
   unregister(token: object): void;
+  releaseToken(token: object, samples: number): void;
   transfer(fromToken: object, toTarget: object, samples: number): void;
 }
 
@@ -301,6 +590,10 @@ export function createAudioSampleBudget(opts: {
     unregister(token: object): void {
       unregisterToken(token);
     },
+    releaseToken(token: object, samples: number): void {
+      unregisterToken(token);
+      if (samples > 0) live = _MathMax(0, live - samples);
+    },
     transfer(fromToken: object, toTarget: object, samples: number): void {
       if (samples <= 0) return;
       try {
@@ -394,6 +687,12 @@ function estimateWav(b: Uint8Array, maxSamples: number, targetSampleRate: number
     const isFact = match4(b, pos, 0x66, 0x61, 0x63, 0x74); // "fact"
     const isData = match4(b, pos, 0x64, 0x61, 0x74, 0x61); // "data"
 
+    let advanceSize = size;
+    if (isRf64 && !isData && size === 0xffffffff) {
+      // Non-`data` RF64 64-bit chunks (including `fact`/`fmt `/`ds64`/`JUNK`) require the ds64
+      // size table; fail closed before per-chunk branches rather than stopping scan early.
+      return { ok: false, reason: "unsupported RF64 64-bit non-data chunk" };
+    }
     if (isDs64 && size >= 24 && dataPos + 24 <= b.length) {
       rf64DataSize = u64le(b, dataPos + 8);
     } else if (isFmt) {
@@ -425,18 +724,19 @@ function estimateWav(b: Uint8Array, maxSamples: number, targetSampleRate: number
       const isStreamingData =
         size === 0 || (!isRf64 && size === 0xffffffff) || (isRf64 && size === 0xffffffff && rf64DataSize === 0);
       const effectiveSize = isStreamingData ? remainingBytes : isRf64 && size === 0xffffffff ? rf64DataSize : size;
+      advanceSize = effectiveSize;
       declaredDataBytes += effectiveSize;
       const sliceBytes = _MathMin(effectiveSize, remainingBytes);
       actualDataBytes += sliceBytes;
       if (sliceBytes > 0) {
-        dataSlices[dataSlices.length] = { start: dataPos, end: dataPos + sliceBytes };
+        pushArr(dataSlices, { start: dataPos, end: dataPos + sliceBytes });
       }
       if (isStreamingData) break;
     }
 
-    const step = size + (size & 1);
+    const step = advanceSize + (advanceSize % 2);
     const next = dataPos + step;
-    if (next <= pos || next > b.length) break;
+    if (!_isFinite(next) || next <= pos || next > b.length) break;
     pos = next;
   }
 
@@ -457,7 +757,7 @@ function estimateWav(b: Uint8Array, maxSamples: number, targetSampleRate: number
     for (let i = 0; i < dataSlices.length; i++) {
       const slice = _ReflectApply(_u8Subarray, b, [dataSlices[i].start, dataSlices[i].end]) as Uint8Array;
       const rem = maxSamples - mp3Samples;
-      const est = estimateMp3(slice, rem, targetSampleRate, 2048, 2048);
+      const est = estimateMp3(slice, rem, targetSampleRate, 2048, 2048, false);
       if (!est.ok) return est;
       mp3Samples += est.samples;
       if (!_isFinite(mp3Samples) || mp3Samples > maxSamples) {
@@ -763,8 +1063,15 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
 
   const finalizeStream = (st: StreamState): number => {
     const scale = resampleScale(st.sampleRate, targetSampleRate);
+    let packetSamples = st.audioPacketSamples;
+    if (st.continuedPacket) {
+      const headerPackets = st.codec === "vorbis" ? 3 : st.codec === "opus" ? 2 : 1;
+      if (st.packetsSeen >= headerPackets) {
+        packetSamples += st.codec === "vorbis" ? st.blocksize1 / 2 : st.codec === "opus" ? 5760 : st.blocksize1;
+      }
+    }
     const fromGranule = _MathCeil(st.maxGranule * st.channels * scale);
-    const fromPackets = _MathCeil(st.audioPacketSamples * st.channels * scale);
+    const fromPackets = _MathCeil(packetSamples * st.channels * scale);
     const fromDeclared = _MathCeil(st.declaredSamples * st.channels * scale);
     return _MathMax(fromGranule, fromPackets, fromDeclared, st.flacFrameSamples);
   };
@@ -860,10 +1167,12 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
     let pktOffset = payloadStart;
     let curPktLen = 0;
     let curPktStart = payloadStart;
-    // RFC 3533 §6: header_type bit 0 (0x01) marks the first packet on this page as a continuation
-    // of the prior page's trailing packet. Do not require st.continuedPacket to remain set across
-    // intermediate empty (segCount === 0) pages, so a tail page cannot be misparsed as an Opus TOC.
-    let curIsCont = isCont;
+    // RFC 3533 §6 & FFmpeg oggdec.c (`ogg_packet`): treat the first packet on this page as a
+    // continuation when EITHER header_type bit 0 (0x01) is set OR the prior non-empty page ended
+    // with an unfinished 255-byte lacing segment (`st.continuedPacket`). Preserving
+    // `st.continuedPacket` across empty (segCount === 0) pages prevents a tail page with
+    // `headerType=0x00` and `seg=[0]`/`seg=[1]` from under-billing a 120ms (5760-sample) Opus packet.
+    let curIsCont = isCont || st.continuedPacket;
     for (let i = 0; i < segCount; i++) {
       const seg = b[segTableStart + i];
       curPktLen += seg;
@@ -966,7 +1275,10 @@ function estimateOgg(b: Uint8Array, maxSamples: number, targetSampleRate: number
   let total = completedSamples;
   const entries = _ReflectApply(_MapEntries, streams, []) as IterableIterator<[number, StreamState]>;
   let count = 0;
-  for (const [, st] of entries) {
+  for (;;) {
+    const step = _ReflectApply(_MapIterNext, entries, []) as IteratorResult<[number, StreamState]>;
+    if (step.done) break;
+    const st = step.value[1];
     count++;
     total += finalizeStream(st);
     if (!_isFinite(total) || total > maxSamples) {
@@ -1086,10 +1398,202 @@ function hasEmbeddedContainerSignature(b: Uint8Array, pos: number): boolean {
   );
 }
 
+// Maximum channels an in-band AAC Program Config Element (ID_PCE) can declare in FFmpeg
+// (16 CPEs + 16 SCEs + 3 LFEs = 51; Chromium AudioBuffer caps at 32).
+const MAX_AAC_PCE_CHANNELS = 51;
+
+/**
+ * Inspect an AAC `raw_data_block` payload `[start, end)` from bit 0 for disallowed in-band
+ * `ID_PCE` (`id_syn_ele === 5`) syntactic elements that dynamically hijack channel count
+ * (up to 32–51 channels) even when `esds` or ADTS declares `channel_configuration != 0`.
+ * Walks leading `ID_DSE` (`4`), `ID_FIL` (`6`), zero-spectral-data `ID_SCE` (`0`) / `ID_CPE` (`1`),
+ * and byte-aligned concatenated blocks after `ID_END` (`7`) with zero false positives on normal AAC.
+ */
+function inspectAacInBandPce(b: Uint8Array, start: number, end: number): "pce" | "clean" | "opaque" {
+  const byteLen = end - start;
+  if (byteLen <= 0) return "clean";
+  const bitLen = byteLen * 8;
+  let bitPos = 0;
+
+  const readBits = (n: number): number => {
+    if (n <= 0) return 0;
+    if (bitPos + n > bitLen) return -1;
+    let val = 0;
+    for (let i = 0; i < n; i++) {
+      const byteIdx = start + (bitPos >> 3);
+      const bitIdx = 7 - (bitPos & 7);
+      val = (val << 1) | ((b[byteIdx] >> bitIdx) & 1);
+      bitPos++;
+    }
+    return val;
+  };
+
+  // Skip an `ics_info()` + zero-spectral `section_data()` / flags when an ICS carries no
+  // non-zero Huffman bands (covers silent `ID_SCE`/`ID_CPE` preambles before an in-band `ID_PCE`).
+  const trySkipZeroSpectralIcs = (
+    sharedIcs: { windowSequence: number; maxSfb: number; numWindowGroups: number } | null,
+  ): boolean => {
+    // global_gain (8 bits)
+    if (readBits(8) < 0) return false;
+    let windowSequence = 0;
+    let maxSfb = 0;
+    let numWindowGroups = 1;
+    if (sharedIcs) {
+      windowSequence = sharedIcs.windowSequence;
+      maxSfb = sharedIcs.maxSfb;
+      numWindowGroups = sharedIcs.numWindowGroups;
+    } else {
+      const ics = parseIcsInfo();
+      if (!ics) return false;
+      windowSequence = ics.windowSequence;
+      maxSfb = ics.maxSfb;
+      numWindowGroups = ics.numWindowGroups;
+    }
+    // section_data(): only skip when every band uses ZERO_HCB (0), which has 0 scale_factor & spectral bits.
+    if (maxSfb > 0) {
+      const sectBits = windowSequence === 2 ? 3 : 5;
+      const sectEsc = (1 << sectBits) - 1;
+      for (let g = 0; g < numWindowGroups; g++) {
+        let k = 0;
+        while (k < maxSfb) {
+          const cb = readBits(4);
+          if (cb !== 0) return false;
+          let sectLen = 0;
+          for (;;) {
+            const incr = readBits(sectBits);
+            if (incr < 0) return false;
+            sectLen += incr;
+            if (incr < sectEsc) break;
+            if (sectLen > maxSfb) return false;
+          }
+          if (sectLen <= 0 || k + sectLen > maxSfb) return false;
+          k += sectLen;
+        }
+      }
+    }
+    // pulse_data_present, tns_data_present, gain_control_data_present: stop on non-empty tools,
+    // while cleanly skipping trivial `tns_data_present === 1` with `n_filt === 0` across all windows
+    // so an attacker cannot insert a 5-byte dummy ICS to hide a trailing `ID_PCE`.
+    const pulse = readBits(1);
+    const tns = readBits(1);
+    if (pulse !== 0 || tns < 0) return false;
+    if (tns === 1) {
+      const numWindows = windowSequence === 2 ? 8 : 1;
+      const nFiltBits = windowSequence === 2 ? 1 : 2;
+      for (let w = 0; w < numWindows; w++) {
+        const nFilt = readBits(nFiltBits);
+        if (nFilt !== 0) return false;
+      }
+    }
+    const gain = readBits(1);
+    if (gain !== 0) return false;
+    return true;
+  };
+
+  const parseIcsInfo = (): { windowSequence: number; maxSfb: number; numWindowGroups: number } | null => {
+    const reserved = readBits(1);
+    const windowSequence = readBits(2);
+    const windowShape = readBits(1);
+    if (reserved < 0 || windowSequence < 0 || windowShape < 0) return null;
+    if (windowSequence === 2) {
+      const maxSfb = readBits(4);
+      const grouping = readBits(7);
+      if (maxSfb < 0 || grouping < 0) return null;
+      let numWindowGroups = 1;
+      for (let i = 0; i < 7; i++) {
+        if (((grouping >> (6 - i)) & 1) === 0) numWindowGroups++;
+      }
+      return { windowSequence, maxSfb, numWindowGroups };
+    }
+    const maxSfb = readBits(6);
+    const predictor = readBits(1);
+    if (maxSfb < 0 || predictor !== 0) return null;
+    return { windowSequence, maxSfb, numWindowGroups: 1 };
+  };
+
+  const maxSteps = _MathMin(4096, byteLen + 64);
+  for (let step = 0; step < maxSteps && bitPos + 3 <= bitLen; step++) {
+    const elemId = readBits(3);
+    if (elemId < 0) return "clean";
+    if (elemId === 5) {
+      // ID_PCE: Program Config Element — can override declared channel layout up to 51 channels.
+      return "pce";
+    }
+    if (elemId === 7) {
+      // ID_END: byte-align and inspect any concatenated subsequent raw_data_block in the same packet.
+      bitPos = (bitPos + 7) & ~7;
+      continue;
+    }
+    if (elemId === 4) {
+      // ID_DSE: 4-bit tag, 1-bit byte_align_flag, 8-bit count (+ 8-bit esc if 255), payload bytes.
+      const tag = readBits(4);
+      const alignFlag = readBits(1);
+      let cnt = readBits(8);
+      if (tag < 0 || alignFlag < 0 || cnt < 0) return "opaque";
+      if (cnt === 255) {
+        const esc = readBits(8);
+        if (esc < 0) return "opaque";
+        cnt += esc;
+      }
+      if (alignFlag === 1) bitPos = (bitPos + 7) & ~7;
+      bitPos += cnt * 8;
+      if (bitPos > bitLen) return "opaque";
+      continue;
+    }
+    if (elemId === 6) {
+      // ID_FIL: 4-bit count (+ 8-bit esc - 1 if 15), payload bytes.
+      let cnt = readBits(4);
+      if (cnt < 0) return "opaque";
+      if (cnt === 15) {
+        const esc = readBits(8);
+        if (esc < 0) return "opaque";
+        cnt += esc - 1;
+      }
+      bitPos += cnt * 8;
+      if (bitPos > bitLen) return "opaque";
+      continue;
+    }
+    if (elemId === 0) {
+      // ID_SCE: 4-bit tag + single ICS
+      if (readBits(4) < 0) return "opaque";
+      if (!trySkipZeroSpectralIcs(null)) return byteLen >= 10 ? "opaque" : "clean";
+      continue;
+    }
+    if (elemId === 1) {
+      // ID_CPE: 4-bit tag + 1-bit common_window + two ICS streams
+      const tag = readBits(4);
+      const commonWindow = readBits(1);
+      if (tag < 0 || commonWindow < 0) return "opaque";
+      if (commonWindow === 1) {
+        const sharedIcs = parseIcsInfo();
+        if (!sharedIcs) return byteLen >= 10 ? "opaque" : "clean";
+        const msMask = readBits(2);
+        if (msMask < 0 || msMask === 3) return byteLen >= 10 ? "opaque" : "clean";
+        if (msMask === 1) {
+          const maskBits = sharedIcs.numWindowGroups * sharedIcs.maxSfb;
+          bitPos += maskBits;
+          if (bitPos > bitLen) return byteLen >= 10 ? "opaque" : "clean";
+        }
+        if (!trySkipZeroSpectralIcs(sharedIcs) || !trySkipZeroSpectralIcs(sharedIcs)) {
+          return byteLen >= 10 ? "opaque" : "clean";
+        }
+      } else {
+        if (!trySkipZeroSpectralIcs(null) || !trySkipZeroSpectralIcs(null)) {
+          return byteLen >= 10 ? "opaque" : "clean";
+        }
+      }
+      continue;
+    }
+    // ID_CCE (2) or ID_LFE (3): stop walking this block.
+    return byteLen >= 10 ? "opaque" : "clean";
+  }
+  return bitPos + 3 <= bitLen ? "opaque" : "clean";
+}
+
 function parseAdtsFrameHeader(
   b: Uint8Array,
   pos: number,
-): { frameSize: number; samplesPerFrame: number; channels: number; sampleRate: number; pce: boolean; headerKey: number } | null {
+): { frameSize: number; headerSize: number; blocks: number; samplesPerFrame: number; channels: number; sampleRate: number; pce: boolean; headerKey: number } | null {
   if (pos + 7 > b.length) return null;
   // ADTS syncword 0xFFF with MPEG layer == 00 (bits 1..2 of byte 1 are 0).
   if (b[pos] !== 0xff || (b[pos + 1] & 0xf6) !== 0xf0) return null;
@@ -1105,27 +1609,43 @@ function parseAdtsFrameHeader(
   const blocks = (b[pos + 6] & 0x03) + 1;
   // Low sample rates (<= 24 kHz) may carry HE-AAC SBR (2048 output samples/block); upper-bound conservatively.
   const blockSamples = sampleRate <= 24000 ? 2048 : 1024;
+  // FFmpeg's AAC decoder iteratively consumes every concatenated `raw_data_block` packed inside a
+  // single ADTS frame (minimum valid silent block = 4 bytes) regardless of `number_of_raw_data_blocks_in_frame`.
+  const payloadBytes = frameSize - headerSize;
+  const effectiveBlocks = _MathMax(blocks, _MathFloor(payloadBytes / 4));
   // Consistency key: MPEG-2/4 ID + layer + profile + sample_rate_index + channel_configuration.
   const headerKey = (((b[pos + 1] & 0x0e) << 16) | ((b[pos + 2] & 0xfd) << 8) | (b[pos + 3] & 0xc0)) >>> 0;
-  return { frameSize, samplesPerFrame: blocks * blockSamples, channels, sampleRate, pce: chCfg === 0, headerKey };
+  return { frameSize, headerSize, blocks, samplesPerFrame: effectiveBlocks * blockSamples, channels, sampleRate, pce: chCfg === 0, headerKey };
 }
 
 const POLYGLOT_PROBE_LIMIT_BYTES = 262_144;
 const POLYGLOT_CHAIN_MIN_FRAMES = 4;
 
+function hasTailAudioSyncOrContainer(b: Uint8Array, start: number, end: number): boolean {
+  for (let p = start; p < end; p++) {
+    if (hasEmbeddedContainerSignature(b, p)) return true;
+    if (b[p] === 0xff) {
+      if (p + 7 <= end && (b[p + 1] & 0xf6) === 0xf0 && parseAdtsFrameHeader(b, p) !== null) return true;
+      if (p + 4 <= end && (b[p + 1] & 0xe0) === 0xe0 && parseMpegFrameHeader(b, p) !== null) return true;
+    }
+  }
+  return false;
+}
+
 function isTrailingAudioTagOrZero(b: Uint8Array, pos: number): boolean {
   if (pos >= b.length) return true;
   if (isAllZeroFrom(b, pos)) return true;
-  if (pos + 3 <= b.length && b[pos] === 0x54 && b[pos + 1] === 0x41 && b[pos + 2] === 0x47 && b.length - pos <= 256) {
-    return true;
+  const rem = b.length - pos;
+  if (pos + 3 <= b.length && b[pos] === 0x54 && b[pos + 1] === 0x41 && b[pos + 2] === 0x47 && rem <= 256) {
+    return !hasTailAudioSyncOrContainer(b, pos + 3, b.length);
   }
   if (
     pos + 8 <= b.length &&
     match4(b, pos, 0x41, 0x50, 0x45, 0x54) &&
     match4(b, pos + 4, 0x41, 0x47, 0x45, 0x58) &&
-    b.length - pos <= 1024
+    rem <= 1024
   ) {
-    return true;
+    return !hasTailAudioSyncOrContainer(b, pos + 8, b.length);
   }
   return false;
 }
@@ -1176,6 +1696,8 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
   const startPos = id3.pos;
   let pos = startPos;
   let totalSamples = 0;
+  let totalOpaqueFrameSamples = 0;
+  let hasOpaqueAdtsFrame = false;
   let frames = 0;
   let totalSkipped = 0;
   let expectedHeaderKey = -1;
@@ -1205,9 +1727,45 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
             return { ok: false, reason: "inconsistent ADTS AAC stream parameters" };
           }
           frames++;
+          const pStart = pos + hdr.headerSize;
+          const pceStatus = inspectAacInBandPce(b, pStart, nextPos);
+          if (pceStatus === "pce") {
+            return { ok: false, reason: "ADTS AAC frame contains disallowed in-band PCE element" };
+          }
+          if (pceStatus === "opaque") hasOpaqueAdtsFrame = true;
+          // Reject embedded ADTS frames packed inside an outer ADTS frame payload (e.g., 8 kHz 6ch
+          // ADTS inside a 48 kHz 1ch ADTS frame) which cause FFmpeg's AAC decoder to override metadata.
+          if (hdr.frameSize - hdr.headerSize >= 11) {
+            for (let ep = pStart; ep + 7 <= nextPos; ep++) {
+              if (b[ep] !== 0xff || (b[ep + 1] & 0xf6) !== 0xf0) continue;
+              const inner = parseAdtsFrameHeader(b, ep);
+              if (!inner || inner.frameSize < 11) continue;
+              const innerEnd = ep + inner.frameSize;
+              if (innerEnd > nextPos) continue;
+              if (inner.pce || inner.headerKey !== hdr.headerKey) {
+                if (
+                  ep === pStart ||
+                  innerEnd === nextPos ||
+                  (innerEnd + 7 <= nextPos && parseAdtsFrameHeader(b, innerEnd)?.headerKey === inner.headerKey)
+                ) {
+                  return { ok: false, reason: "embedded ADTS header inside ADTS frame payload" };
+                }
+              }
+            }
+          }
           const scale = resampleScale(hdr.sampleRate, targetSampleRate);
-          totalSamples += _MathCeil(hdr.samplesPerFrame * hdr.channels * scale);
-          if (!_isFinite(totalSamples) || totalSamples > maxSamples) {
+          // Multi-block ADTS frames (`number_of_raw_data_blocks_in_frame > 0`) or any stream
+          // containing an opaque frame (which may hide an in-band ID_PCE reconfiguring subsequent
+          // concatenated 4-byte raw_data_blocks to up to 51 channels) must bill the full multi-block
+          // `hdr.samplesPerFrame` at `MAX_AAC_PCE_CHANNELS` regardless of frame size (`<= 768 B/ch`).
+          const effectiveChannels =
+            hdr.blocks > 1 || hasOpaqueAdtsFrame
+              ? _MathMax(MAX_AAC_PCE_CHANNELS, hdr.channels)
+              : hdr.channels;
+          totalSamples += _MathCeil(hdr.samplesPerFrame * effectiveChannels * scale);
+          totalOpaqueFrameSamples += _MathCeil(hdr.samplesPerFrame * _MathMax(MAX_AAC_PCE_CHANNELS, hdr.channels) * scale);
+          const worstSamples = hasOpaqueAdtsFrame ? _MathMax(totalSamples, totalOpaqueFrameSamples) : totalSamples;
+          if (!_isFinite(worstSamples) || worstSamples > maxSamples) {
             return { ok: false, reason: `decoded AAC audio exceeds maximum audio sample budget (${maxSamples} samples)` };
           }
           pos = nextPos;
@@ -1234,7 +1792,8 @@ function estimateAdtsAac(b: Uint8Array, maxSamples: number, targetSampleRate: nu
   // Bound against CRC-8-validated FLAC frames across the payload (with a conservative 8 kHz floor).
   const flacScan = scanFlacFrameSamples(b, startPos, b.length, 8000, maxSamples, targetSampleRate);
   if (!flacScan.ok) return flacScan;
-  return { ok: true, samples: _MathMax(totalSamples, flacScan.samples) };
+  const finalSamples = hasOpaqueAdtsFrame ? _MathMax(totalSamples, totalOpaqueFrameSamples) : totalSamples;
+  return { ok: true, samples: _MathMax(finalSamples, flacScan.samples) };
 }
 
 function estimateMp3(
@@ -1243,10 +1802,14 @@ function estimateMp3(
   targetSampleRate: number,
   maxTotalSkipped = 1024,
   maxConsecutiveSkipped = 256,
+  allowLeadingId3 = true,
 ): { ok: true; samples: number } | { ok: false; reason: string } {
-  const id3 = skipLeadingId3v2Checked(b);
-  if (!id3.ok) return id3;
-  const startPos = id3.pos;
+  let startPos = 0;
+  if (allowLeadingId3) {
+    const id3 = skipLeadingId3v2Checked(b);
+    if (!id3.ok) return id3;
+    startPos = id3.pos;
+  }
   let pos = startPos;
 
   let totalSamples = 0;
@@ -1311,7 +1874,7 @@ function parseEsdsAudioConfig(
 ): { ok: true; channels?: number; sampleRate?: number; maxSamplesPerPacket?: number; isStreamParsedMp3?: boolean } | { ok: false } {
   // esds FullBox payload starts with 4-byte version/flags followed by ISO 14496-1 descriptors.
   let p = start + 4;
-  if (p >= end) return { ok: true };
+  if (p >= end) return { ok: false };
 
   const readLen = (pos: number, lim: number): { len: number; next: number } | null => {
     let len = 0;
@@ -1427,20 +1990,72 @@ function parseEsdsAudioConfig(
     let effCh = aot === 29 && chCfg === 1 ? 2 : chCfg === 7 ? 8 : chCfg;
     // HE-AAC SBR/PS (AOT 5/29) or low base rate (<= 24 kHz, may carry implicit/explicit SBR) can output 2048 samples/frame.
     let effSpp = aot === 5 || aot === 29 || sr <= 24000 ? 2048 : 1024;
-    // Backward-compatible explicit SBR/PS sync extensions (0x2b7 / 0x548) follow the 3-bit
-    // GASpecificConfig footer in AudioSpecificConfig. If extra non-zero bits remain beyond
-    // standard 3-bit GASpecificConfig, assume SBR/PS expansion conservatively.
-    if (bitLen > bitPos + 3) {
-      let hasTrailingBits = false;
-      for (let bp = bitPos + 3; bp < bitLen; bp++) {
-        if (((b[ascStart + (bp >> 3)] >> (7 - (bp & 7))) & 1) !== 0) {
-          hasTrailingBits = true;
-          break;
-        }
+    // Parse ISO/IEC 14496-3 GASpecificConfig (frameLengthFlag, dependsOnCoreCoder [+14b delay], extensionFlag)
+    // followed by any backward-compatible explicit SBR/PS sync extensions (0x2b7 / 0x548).
+    if (bitPos + 3 <= bitLen) {
+      readBits(1); // frameLengthFlag (keep conservative >= 1024 spp)
+      const dependsOnCoreCoder = readBits(1);
+      if (dependsOnCoreCoder === 1) {
+        if (readBits(14) < 0) return false;
       }
-      if (hasTrailingBits) {
-        effSpp = 2048;
-        if (effCh === 1) effCh = 2;
+      const extensionFlag = readBits(1);
+      if (extensionFlag !== 0) {
+        // Fail closed on ER/scalable/unknown GA extensions.
+        return false;
+      }
+    }
+    if (aot !== 5 && aot !== 29 && bitLen - bitPos >= 11) {
+      const syncExt = readBits(11);
+      if (syncExt === 0x2b7) {
+        let extAot = readBits(5);
+        if (extAot < 0) return false;
+        if (extAot === 31) {
+          const ext = readBits(6);
+          if (ext < 0) return false;
+          extAot = 32 + ext;
+        }
+        if (extAot !== 5) {
+          // Fail closed on AOT_ER_BSAC (22, extensionChannelConfiguration) and any non-SBR extension.
+          return false;
+        }
+        const sbrPresent = readBits(1);
+        if (sbrPresent < 0) return false;
+        if (sbrPresent === 1) {
+          const extSrIdx = readBits(4);
+          if (extSrIdx < 0) return false;
+          let extSr = 0;
+          if (extSrIdx === 15) {
+            const explicitExtSr = readBits(24);
+            if (explicitExtSr < 1000 || explicitExtSr > 384000) return false;
+            extSr = explicitExtSr;
+          } else if (extSrIdx < ADTS_SAMPLE_RATES.length) {
+            extSr = ADTS_SAMPLE_RATES[extSrIdx];
+          } else {
+            return false;
+          }
+          // Keep the smaller of core/extension sample rates so resampling to targetSampleRate never undercounts.
+          sr = _MathMin(sr, extSr);
+          effSpp = 2048;
+          if (bitLen - bitPos >= 12) {
+            const psSync = readBits(11);
+            if (psSync === 0x548) {
+              const psPresent = readBits(1);
+              if (psPresent < 0) return false;
+              if (psPresent === 1 && effCh === 1) effCh = 2;
+            } else if (psSync !== 0) {
+              return false;
+            }
+          }
+        }
+      } else if (syncExt !== 0) {
+        // Fail closed on unknown sync extensions / non-zero trailing payload.
+        return false;
+      }
+    }
+    // Fail closed if any non-zero trailing bits remain unparsed after GASpecificConfig / sync extensions.
+    for (let bp = bitPos; bp < bitLen; bp++) {
+      if (((b[ascStart + (bp >> 3)] >> (7 - (bp & 7))) & 1) !== 0) {
+        return false;
       }
     }
     parsedChannels = _MathMax(parsedChannels ?? 0, effCh);
@@ -1496,8 +2111,10 @@ function parseEsdsAudioConfig(
         if (!scanDescriptors(bodyStart + 13, bodyEnd, depth + 1)) return false;
       } else if (tag === 0x05 /* DecSpecificInfoTag */) {
         if (++seenDecSpecific > 1) return false;
-        if (objectTypeIndication === 0x40 || objectTypeIndication === 0x66 || objectTypeIndication === 0x67 || objectTypeIndication === 0x68 || objectTypeIndication === 0) {
+        if (objectTypeIndication === 0x40 || objectTypeIndication === 0x66 || objectTypeIndication === 0x67 || objectTypeIndication === 0x68) {
           if (!parseAsc(bodyStart, bodyEnd)) return false;
+        } else if (objectTypeIndication === 0) {
+          return false;
         }
       }
       cur = bodyEnd;
@@ -1506,7 +2123,10 @@ function parseEsdsAudioConfig(
     return true;
   };
 
-  if (!scanDescriptors(p, end, 0)) return { ok: false };
+  if (!scanDescriptors(p, end, 0) || seenDecConfig !== 1) return { ok: false };
+  // AAC OTIs (0x40/0x66/0x67/0x68) without DecSpecificInfoTag (0x05) leave FFmpeg without
+  // extradata (`AVSTREAM_PARSE_FULL` + in-band ADTS probing); require an explicit validated ASC.
+  if (!parsedStreamParsedMp3 && seenDecSpecific !== 1) return { ok: false };
   return {
     ok: true,
     channels: parsedChannels,
@@ -1551,10 +2171,15 @@ function parseAc3FrameHeader(
     const acmod = (b[pos + 6] >> 5) & 0x07;
     // Conservatively include LFE (+1, capped at 6) without parsing variable-length mix levels.
     const channels = _MathMin(6, AC3_ACMOD_CHANNELS[acmod] + 1);
-    return { frameSize, sampleRate: AC3_SAMPLE_RATES[fscod], channels, samplesPerFrame: 1536 };
+    // ATSC A/52 Annex D / FFmpeg low-sample-rate AC-3 halves (bsid 9) or quarters (bsid 10) fscod rate.
+    const srShift = bsid > 8 ? bsid - 8 : 0;
+    return { frameSize, sampleRate: AC3_SAMPLE_RATES[fscod] >> srShift, channels, samplesPerFrame: 1536 };
   }
   if (bsid <= 16) {
     // Enhanced AC-3 (E-AC-3)
+    const strmtyp = (b[pos + 2] >> 6) & 0x03;
+    // ATSC A/52 Annex E & FFmpeg `ff_ac3_parse_header`: strmtyp === 3 (EAC3_FRAME_TYPE_RESERVED) is invalid.
+    if (strmtyp === 3) return null;
     const frmsiz = ((b[pos + 2] & 0x07) << 8) | b[pos + 3];
     const frameSize = (frmsiz + 1) * 2;
     if (frameSize < 8 || pos + frameSize > end) return null;
@@ -1659,9 +2284,16 @@ function scanAc3FramesInRanges(
 }
 
 function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number): { ok: true; samples: number } | { ok: false; reason: string } {
+  let isIsobmff = false;
+  let hasMvhd = false;
   let mvhdTimescale = 0;
   let mvhdDuration = 0;
   let boxCount = 0;
+  let metadataBoxCount = 0;
+  const MAX_MP4_STRUCTURAL_BOXES = 4096;
+  const MAX_MP4_METADATA_BOXES = 16384;
+  const chargeMp4Box = (inMetadata: boolean): boolean =>
+    inMetadata ? ++metadataBoxCount <= MAX_MP4_METADATA_BOXES : ++boxCount <= MAX_MP4_STRUCTURAL_BOXES;
 
   type TrackInfo = {
     isAudio: boolean;
@@ -1669,13 +2301,18 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     isVideoHdlr: boolean;
     isExplicitNonAudio: boolean;
     hasAudioIndicators: boolean;
+    visualAudioSmuggle: boolean;
+    videoAudioFourcc: boolean;
+    uninspectedStsdOverflow: boolean;
     hasUnsafeNonAudioEntry: boolean;
+    hasMdhd: boolean;
     mdhdTimescale: number;
     mdhdDuration: number;
     sttsTicks: number;
     sttsPackets: number;
     stszPackets: number;
     stszBytes: number;
+    stszMaxSampleBytes: number;
     stszFixedSize: number;
     stszEntryCount: number;
     stszEntrySizes: Uint32Array | null;
@@ -1694,12 +2331,17 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     flacDeclaredSamples: number;
     isFlac: boolean;
     isPcm: boolean;
+    isAac: boolean;
+    isBareMp4a: boolean;
     isStreamParsedMp3: boolean;
     isStreamParsedAc3: boolean;
     hasNonStreamParsedCodec: boolean;
     pcmBytesPerSample: number;
     stsdOverflow: boolean;
     stsdInvalid: boolean;
+    stsdFramingInvalid: boolean;
+    stsdBeforeHdlr: boolean;
+    videoShortStsdEntry: boolean;
     hasUnknownFourcc: boolean;
   };
   const tracks: TrackInfo[] = [];
@@ -1753,7 +2395,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         if (chunkBytes > 0) {
           mappedBytes += chunkBytes;
           if (mappedBytes > maxMappedBytes) return null;
-          ranges[ranges.length] = [cStart, cEnd];
+          pushArr(ranges, [cStart, cEnd]);
         }
       }
       if (sampleIdx !== curTrack.stszEntryCount || mappedBytes !== curTrack.stszBytes) return null;
@@ -1774,9 +2416,16 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     if (match4(b, o, 0x72, 0x61, 0x77, 0x20) || match4(b, o, 0x61, 0x6c, 0x61, 0x77) || match4(b, o, 0x75, 0x6c, 0x61, 0x77)) return 1; // raw / alaw / ulaw
     if (match4(b, o, 0x74, 0x77, 0x6f, 0x73) || match4(b, o, 0x73, 0x6f, 0x77, 0x74)) return 2; // twos / sowt
     if (match4(b, o, 0x69, 0x6e, 0x32, 0x34)) return 3; // in24
-    if (match4(b, o, 0x69, 0x6e, 0x33, 0x32) || match4(b, o, 0x66, 0x6c, 0x33, 0x32)) return 4; // in32 / fl32
+    if (
+      match4(b, o, 0x69, 0x6e, 0x33, 0x32) ||
+      match4(b, o, 0x66, 0x6c, 0x33, 0x32) ||
+      match4(b, o, 0x66, 0x70, 0x63, 0x6d) // fpcm (ISO/IEC 23003-5 float PCM)
+    ) return 4; // in32 / fl32 / fpcm
     if (match4(b, o, 0x66, 0x6c, 0x36, 0x34)) return 8; // fl64
-    if (match4(b, o, 0x6c, 0x70, 0x63, 0x6d)) return 1; // lpcm (conservative 1 byte/sample floor)
+    if (
+      match4(b, o, 0x6c, 0x70, 0x63, 0x6d) || // lpcm (conservative 1 byte/sample floor)
+      match4(b, o, 0x69, 0x70, 0x63, 0x6d) // ipcm (ISO/IEC 23003-5 integer PCM, conservative 1 byte/sample floor)
+    ) return 1;
     return 0;
   };
 
@@ -1795,11 +2444,177 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     match4(b, o, 0x72, 0x74, 0x70, 0x20) || // rtp 
     match4(b, o, 0x73, 0x64, 0x70, 0x20); // sdp 
 
-  const walkBoxes = (start: number, end: number, depth: number, track: TrackInfo | null): boolean => {
+  const isVideoEsdsOti = (oti: number): boolean =>
+    oti === 0x20 || // MPEG-4 Visual
+    oti === 0x21 || // H.264 / AVC
+    oti === 0x23 || // HEVC / H.265
+    (oti >= 0x60 && oti <= 0x65) || // MPEG-2 Video
+    oti === 0x6a || // MPEG-1 Video
+    oti === 0x6c || // JPEG
+    oti === 0x6d || // PNG
+    oti === 0x6e || // JPEG 2000
+    oti === 0xa3 || // VC-1
+    oti === 0xa4 || // Dirac
+    oti === 0xb1; // VP9
+
+  // Inspect an `esds` box inside a VisualSampleEntry (+86) to distinguish legitimate video
+  // descriptors (e.g. mp4v OTI=0x20) from audio-smuggling descriptors (e.g. OTI=0x6b MP3 / 0x40 AAC)
+  // that FFmpeg's mov demuxer promotes to AVMEDIA_TYPE_AUDIO even on hdlr="vide" tracks.
+  const isPureVideoEsds = (bodyStart: number, bodyEnd: number): boolean => {
+    // ISO/IEC 14496-12 `esds` is always a FullBox with a mandatory 4-byte version+flags header
+    // that FFmpeg's `ff_mov_read_esds()` skips unconditionally. Fail closed on non-zero version/flags
+    // so crafted bytes 0..3 cannot create a 4-byte parser offset differential hiding an audio OTI.
+    if (bodyStart + 4 >= bodyEnd) return false;
+    if (b[bodyStart] !== 0 || b[bodyStart + 1] !== 0 || b[bodyStart + 2] !== 0 || b[bodyStart + 3] !== 0) {
+      return false;
+    }
+    const p = bodyStart + 4;
+    let foundDecConfig = false;
+    let validVideoOti = false;
+    const readLenLocal = (off: number, lim: number): { len: number; next: number } | null => {
+      let len = 0;
+      let count = 0;
+      while (off < lim && count < 4) {
+        const byte = b[off++];
+        len = (len << 7) | (byte & 0x7f);
+        count++;
+        if ((byte & 0x80) === 0) return { len, next: off };
+      }
+      return null;
+    };
+    const scan = (from: number, lim: number, depth: number): boolean => {
+      if (depth > 4) return false;
+      let cur = from;
+      while (cur < lim && b[cur] === 0) cur++;
+      while (cur + 2 <= lim) {
+        const tag = b[cur++];
+        const sz = readLenLocal(cur, lim);
+        if (!sz) return false;
+        const dStart = sz.next;
+        if (dStart + sz.len > lim) return false;
+        const dEnd = dStart + sz.len;
+        if (tag === 0x03) {
+          if (dStart + 3 > dEnd) return false;
+          let off = dStart + 2;
+          const flags = b[off++];
+          if ((flags & 0x80) !== 0) off += 2;
+          if ((flags & 0x40) !== 0) {
+            if (off >= dEnd) return false;
+            off += 1 + b[off];
+          }
+          if ((flags & 0x20) !== 0) off += 2;
+          if (off > dEnd) return false;
+          if (off < dEnd && !scan(off, dEnd, depth + 1)) return false;
+        } else if (tag === 0x04) {
+          if (foundDecConfig || dStart + 13 > dEnd) return false;
+          foundDecConfig = true;
+          const oti = b[dStart];
+          if (!isVideoEsdsOti(oti)) return false;
+          validVideoOti = true;
+          if (!scan(dStart + 13, dEnd, depth + 1)) return false;
+        }
+        cur = dEnd;
+        while (cur < lim && b[cur] === 0) cur++;
+      }
+      return cur === lim;
+    };
+    return scan(p, bodyEnd, 0) && validVideoOti;
+  };
+
+  const walkBoxes = (start: number, end: number, depth: number, track: TrackInfo | null, inMetadata = false): boolean => {
     if (depth > 16) return false;
+    // Container fourccs dispatched recursively by FFmpeg's `mov_read_default` regardless of parent
+    // context. Recursing uniformly across `walkBoxes`, `scanStsdChildren`, and VisualSampleEntry `+86`
+    // prevents wrapping `esds`, `elst`, `dOps`, `dfLa`, `alac`, `cmov`, `moof`, or `mvex` inside
+    // alternate containers (`sinf`, `schi`, `dinf`, `udta`, `tref`, `gmhd`, `rinf`, `ilst`, `rmra`,
+    // `rmda`, `strk`, `wave`, `iprp`, `ipco`, `meta`) to evade pre-decode sample accounting.
+    const isMp4StructuralContainerFourcc = (off: number): boolean =>
+      match4(b, off, 0x6d, 0x6f, 0x6f, 0x76) || // moov
+      match4(b, off, 0x6d, 0x64, 0x69, 0x61) || // mdia
+      match4(b, off, 0x6d, 0x69, 0x6e, 0x66) || // minf
+      match4(b, off, 0x73, 0x74, 0x62, 0x6c) || // stbl
+      match4(b, off, 0x65, 0x64, 0x74, 0x73) || // edts
+      match4(b, off, 0x64, 0x69, 0x6e, 0x66) || // dinf
+      match4(b, off, 0x74, 0x72, 0x65, 0x66) || // tref
+      match4(b, off, 0x73, 0x69, 0x6e, 0x66) || // sinf
+      match4(b, off, 0x73, 0x63, 0x68, 0x69) || // schi
+      match4(b, off, 0x72, 0x69, 0x6e, 0x66) || // rinf
+      match4(b, off, 0x77, 0x61, 0x76, 0x65); // wave
+    // Metadata/auxiliary containers use a separate bounded counter so well-formed MP4s with >4096
+    // benign metadata items (e.g. `udta`/`ilst`/`meta`) do not exhaust the structural box limit.
+    const isMp4MetadataContainerFourcc = (off: number): boolean =>
+      match4(b, off, 0x75, 0x64, 0x74, 0x61) || // udta
+      match4(b, off, 0x67, 0x6d, 0x68, 0x64) || // gmhd
+      match4(b, off, 0x69, 0x6c, 0x73, 0x74) || // ilst
+      match4(b, off, 0x72, 0x6d, 0x72, 0x61) || // rmra
+      match4(b, off, 0x72, 0x6d, 0x64, 0x61) || // rmda
+      match4(b, off, 0x73, 0x74, 0x72, 0x6b) || // strk
+      match4(b, off, 0x69, 0x70, 0x72, 0x70) || // iprp
+      match4(b, off, 0x69, 0x70, 0x63, 0x6f); // ipco
+    const isMp4ContainerFourcc = (off: number): boolean =>
+      isMp4StructuralContainerFourcc(off) || isMp4MetadataContainerFourcc(off);
+    const isMetaFourcc = (off: number): boolean => match4(b, off, 0x6d, 0x65, 0x74, 0x61); // meta
+    const metaChildStart = (bodyStart: number, bodyEnd: number): number => {
+      // Match FFmpeg `mov_read_meta`: scan forward in 4-byte steps for `hdlr` and rewind 4 bytes
+      // to its box size header (failing closed if `hdlr` appears at offset 0 and would rewind
+      // into the enclosing `meta` header). Falls back to FullBox `+4` when no `hdlr` is present.
+      for (let p = bodyStart; p + 4 <= bodyEnd; p += 4) {
+        if (match4(b, p, 0x68, 0x64, 0x6c, 0x72)) {
+          if (p < bodyStart + 4) return -1;
+          return p - 4;
+        }
+      }
+      return bodyStart + 4;
+    };
+    const isRejectedDynamicMp4Fourcc = (off: number): boolean =>
+      match4(b, off, 0x6d, 0x6f, 0x6f, 0x66) || // moof
+      match4(b, off, 0x6d, 0x76, 0x65, 0x78) || // mvex
+      match4(b, off, 0x74, 0x72, 0x61, 0x66) || // traf (Track Fragment Box; mov_read_traf recurses via mov_read_default)
+      match4(b, off, 0x63, 0x6d, 0x6f, 0x76) || // cmov
+      match4(b, off, 0x77, 0x66, 0x65, 0x78); // wfex (WAVEFORMATEX can hijack codec/rate/channels or promote vide tracks)
+    // Codec configuration / sample-rate boxes that belong strictly inside `stsd` sample entries;
+    // FFmpeg's `mov_read_default` dispatches them at any level (`stbl`/`minf`/`mdia`/`trak`/`moov`).
+    const isStsdOnlyCodecConfigFourcc = (off: number): boolean =>
+      match4(b, off, 0x65, 0x73, 0x64, 0x73) || // esds
+      match4(b, off, 0x64, 0x4f, 0x70, 0x73) || // dOps
+      match4(b, off, 0x64, 0x66, 0x4c, 0x61) || // dfLa
+      match4(b, off, 0x61, 0x6c, 0x61, 0x63) || // alac
+      match4(b, off, 0x64, 0x61, 0x63, 0x33) || // dac3
+      match4(b, off, 0x64, 0x65, 0x63, 0x33) || // dec3
+      match4(b, off, 0x67, 0x6c, 0x62, 0x6c) || // glbl
+      match4(b, off, 0x70, 0x63, 0x6d, 0x43) || // pcmC
+      match4(b, off, 0x73, 0x72, 0x61, 0x74) || // srat
+      match4(b, off, 0x63, 0x68, 0x61, 0x6e) || // chan
+      match4(b, off, 0x63, 0x68, 0x6e, 0x6c); // chnl
+    // Track/movie-level boxes that FFmpeg's `mov_read_default` dispatches even when smuggled inside
+    // an `AudioSampleEntry` or `VisualSampleEntry` (+36/+52/+72/+86). None belong inside `stsd`.
+    const isForbiddenStsdNestedBoxFourcc = (off: number): boolean =>
+      match4(b, off, 0x65, 0x6c, 0x73, 0x74) || // elst
+      match4(b, off, 0x73, 0x6d, 0x68, 0x64) || // smhd
+      match4(b, off, 0x73, 0x74, 0x73, 0x64) || // stsd
+      match4(b, off, 0x73, 0x74, 0x74, 0x73) || // stts
+      match4(b, off, 0x73, 0x74, 0x73, 0x7a) || // stsz
+      match4(b, off, 0x73, 0x74, 0x7a, 0x32) || // stz2
+      match4(b, off, 0x73, 0x74, 0x73, 0x63) || // stsc
+      match4(b, off, 0x73, 0x74, 0x63, 0x6f) || // stco
+      match4(b, off, 0x63, 0x6f, 0x36, 0x34) || // co64
+      match4(b, off, 0x6d, 0x64, 0x68, 0x64) || // mdhd
+      match4(b, off, 0x6d, 0x76, 0x68, 0x64); // mvhd
+    // Reject `hdlr` smuggled inside `stsd` sample entries (FFmpeg's `mov_read_hdlr` can flip a
+    // `vide` track's `codec_type` to `AVMEDIA_TYPE_AUDIO` mid-`stsd`). Only permit benign
+    // metadata handlers (`mdir`/`mdta`) inside `meta` containers.
+    const isDisallowedStsdHdlr = (fourccOff: number, hBodyStart: number, hBodyEnd: number, inMeta: boolean): boolean => {
+      if (!match4(b, fourccOff, 0x68, 0x64, 0x6c, 0x72)) return false;
+      if (!inMeta || hBodyStart + 12 > hBodyEnd) return true;
+      return (
+        !match4(b, hBodyStart + 8, 0x6d, 0x64, 0x69, 0x72) && // mdir
+        !match4(b, hBodyStart + 8, 0x6d, 0x64, 0x74, 0x61) // mdta
+      );
+    };
+
     let pos = start;
     while (pos + 8 <= end) {
-      if (++boxCount > 4096) return false;
+      if (!chargeMp4Box(inMetadata)) return false;
       let size = u32be(b, pos);
       let hdrLen = 8;
       if (size === 1) {
@@ -1813,16 +2628,21 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       const bodyStart = pos + hdrLen;
       const bodyEnd = pos + size;
 
-      // Reject fragmented (moof/mvex) and compressed-moov (cmov) MP4s fail-closed since sample metadata is hidden.
-      if (
-        match4(b, pos + 4, 0x6d, 0x6f, 0x6f, 0x66) ||
-        match4(b, pos + 4, 0x6d, 0x76, 0x65, 0x78) ||
-        match4(b, pos + 4, 0x63, 0x6d, 0x6f, 0x76)
-      ) {
+      // Reject fragmented (moof/mvex/traf), compressed-moov (cmov), wfex, and out-of-stsd codec
+      // config / srat boxes fail-closed so FFmpeg's mov_read_default cannot mutate codec/rate outside stsd.
+      if (isRejectedDynamicMp4Fourcc(pos + 4) || isStsdOnlyCodecConfigFourcc(pos + 4)) {
         return false;
       }
-      if (match4(b, pos + 4, 0x6d, 0x6f, 0x6f, 0x76) || match4(b, pos + 4, 0x6d, 0x64, 0x69, 0x61) || match4(b, pos + 4, 0x6d, 0x69, 0x6e, 0x66) || match4(b, pos + 4, 0x73, 0x74, 0x62, 0x6c) || match4(b, pos + 4, 0x65, 0x64, 0x74, 0x73)) {
-        if (!walkBoxes(bodyStart, bodyEnd, depth + 1, track)) return false;
+      // Track ISOBMFF vs QuickTime (`qt  `) major brand matching FFmpeg's `mov_read_ftyp` (`c->isom = 1`).
+      if (match4(b, pos + 4, 0x66, 0x74, 0x79, 0x70) && bodyStart + 4 <= bodyEnd) {
+        if (!match4(b, bodyStart, 0x71, 0x74, 0x20, 0x20)) isIsobmff = true;
+      } else if (isMp4ContainerFourcc(pos + 4)) {
+        const childInMetadata = inMetadata || isMp4MetadataContainerFourcc(pos + 4);
+        if (!walkBoxes(bodyStart, bodyEnd, depth + 1, track, childInMetadata)) return false;
+      } else if (isMetaFourcc(pos + 4)) {
+        const mStart = metaChildStart(bodyStart, bodyEnd);
+        if (mStart < 0) return false;
+        if (mStart <= bodyEnd && !walkBoxes(mStart, bodyEnd, depth + 1, track, true)) return false;
       } else if (match4(b, pos + 4, 0x74, 0x72, 0x61, 0x6b)) {
         const curTrack: TrackInfo = {
           isAudio: false,
@@ -1830,13 +2650,18 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           isVideoHdlr: false,
           isExplicitNonAudio: false,
           hasAudioIndicators: false,
+          visualAudioSmuggle: false,
+          videoAudioFourcc: false,
+          uninspectedStsdOverflow: false,
           hasUnsafeNonAudioEntry: false,
+          hasMdhd: false,
           mdhdTimescale: 0,
           mdhdDuration: 0,
           sttsTicks: 0,
           sttsPackets: 0,
           stszPackets: 0,
           stszBytes: 0,
+          stszMaxSampleBytes: 0,
           stszFixedSize: 0,
           stszEntryCount: 0,
           stszEntrySizes: null,
@@ -1855,17 +2680,35 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           flacDeclaredSamples: 0,
           isFlac: false,
           isPcm: false,
+          isAac: false,
+          isBareMp4a: false,
           isStreamParsedMp3: false,
           isStreamParsedAc3: false,
           hasNonStreamParsedCodec: false,
           pcmBytesPerSample: 0,
           stsdOverflow: false,
           stsdInvalid: false,
+          stsdFramingInvalid: false,
+          stsdBeforeHdlr: false,
+          videoShortStsdEntry: false,
           hasUnknownFourcc: false,
         };
         if (!walkBoxes(bodyStart, bodyEnd, depth + 1, curTrack)) return false;
+        const hasTrackSamples =
+          curTrack.stszPackets > 0 ||
+          curTrack.sttsPackets > 0 ||
+          (curTrack.chunkOffsets !== null && curTrack.chunkOffsets.length > 0) ||
+          curTrack.elstNonEmptyEntries > 0;
         if (
           curTrack.isAudio ||
+          curTrack.visualAudioSmuggle ||
+          (curTrack.isVideoHdlr &&
+            hasTrackSamples &&
+            (curTrack.videoAudioFourcc ||
+              curTrack.uninspectedStsdOverflow ||
+              curTrack.stsdFramingInvalid ||
+              curTrack.stsdBeforeHdlr ||
+              curTrack.videoShortStsdEntry)) ||
           (!curTrack.isVideoHdlr &&
             (curTrack.hasAudioIndicators ||
               curTrack.hasUnsafeNonAudioEntry ||
@@ -1873,9 +2716,20 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               curTrack.stsdInvalid ||
               curTrack.stsdOverflow))
         ) {
-          tracks[tracks.length] = curTrack;
+          pushArr(tracks, curTrack);
         }
+      } else if (
+        inMetadata &&
+        (isForbiddenStsdNestedBoxFourcc(pos + 4) ||
+          isDisallowedStsdHdlr(pos + 4, bodyStart, bodyEnd, true))
+      ) {
+        // Reject structural movie/track/sample-table boxes (mvhd/mdhd/smhd/stsd/stts/stsz/stz2/stsc/stco/co64/elst)
+        // and non-metadata hdlr boxes smuggled inside auxiliary/metadata containers (gmhd/ipco/strk/rmra/rmda/udta/meta)
+        // where FFmpeg ignores them or dispatches them differently.
+        return false;
       } else if (match4(b, pos + 4, 0x6d, 0x76, 0x68, 0x64) && bodyStart + 20 <= bodyEnd) {
+        if (hasMvhd) return false;
+        hasMvhd = true;
         const ver = b[bodyStart];
         if (ver === 0 && bodyStart + 20 <= bodyEnd) {
           mvhdTimescale = u32be(b, bodyStart + 12);
@@ -1885,6 +2739,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           mvhdDuration = u64be(b, bodyStart + 24);
         }
       } else if (track && match4(b, pos + 4, 0x6d, 0x64, 0x68, 0x64) && bodyStart + 20 <= bodyEnd) {
+        if (track.hasMdhd) return false;
+        track.hasMdhd = true;
         const ver = b[bodyStart];
         if (ver === 0 && bodyStart + 20 <= bodyEnd) {
           track.mdhdTimescale = u32be(b, bodyStart + 12);
@@ -1894,9 +2750,16 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           track.mdhdDuration = u64be(b, bodyStart + 24);
         }
       } else if (track && match4(b, pos + 4, 0x73, 0x6d, 0x68, 0x64)) {
-        // Sound Media Header Box (smhd) indicates an audio track even if hdlr is absent or non-standard.
+        // Sound Media Header Box (smhd) indicates an audio track even if hdlr is absent or set to "vide".
         track.hasAudioIndicators = true;
+        track.visualAudioSmuggle = true;
       } else if (track && match4(b, pos + 4, 0x68, 0x64, 0x6c, 0x72) && bodyStart + 12 <= bodyEnd) {
+        if (inMetadata) {
+          // Benign metadata handler (`mdir`/`mdta`) inside `meta`/`udta` does not define the track handler.
+          pos = bodyEnd;
+          continue;
+        }
+        if (track.hasHdlr) return false;
         track.hasHdlr = true;
         if (match4(b, bodyStart + 8, 0x73, 0x6f, 0x75, 0x6e)) {
           track.isAudio = true; // "soun"
@@ -1918,13 +2781,25 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           track.isExplicitNonAudio = true;
         }
       } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x73, 0x64)) {
+        if (!track.hasHdlr) {
+          // FFmpeg reads `mdia` boxes in file order: `minf`/`stsd` before `hdlr="vide"` lets
+          // `ff_mov_read_stsd_entries` promote `codec_type` from UNKNOWN to AUDIO before `hdlr` runs.
+          track.stsdBeforeHdlr = true;
+        }
         if (bodyStart + 8 > bodyEnd) {
           track.stsdInvalid = true;
+          track.stsdFramingInvalid = true;
         } else {
+          const stsdVer = b[bodyStart];
+          if (stsdVer > 1) {
+            track.stsdInvalid = true;
+            track.stsdFramingInvalid = true;
+          }
           const MAX_STSD_ENTRIES = 256;
           const rawCount = u32be(b, bodyStart + 4);
           if (rawCount === 0) {
             track.stsdInvalid = true;
+            track.stsdFramingInvalid = true;
           } else if (rawCount > MAX_STSD_ENTRIES) {
             track.stsdOverflow = true;
           }
@@ -1933,15 +2808,193 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           for (let i = 0; i < count; i++) {
             if (entryPos + 8 > bodyEnd) {
               track.stsdInvalid = true;
+              track.stsdFramingInvalid = true;
               break;
             }
-            const entrySize = u32be(b, entryPos);
-            if (entrySize < 8 || entryPos + entrySize > bodyEnd) {
+            let entrySize = u32be(b, entryPos);
+            if (entrySize === 0) {
+              let allZero = true;
+              for (let z = entryPos; z < bodyEnd; z++) {
+                if (b[z] !== 0) {
+                  allZero = false;
+                  break;
+                }
+              }
               track.stsdInvalid = true;
+              track.stsdFramingInvalid = true;
+              if (allZero) break;
+              entrySize = bodyEnd - entryPos;
+            } else if (entrySize === 1) {
+              track.stsdInvalid = true;
+              track.stsdFramingInvalid = true;
+              if (entryPos + 16 > bodyEnd) break;
+              const extSize = u64be(b, entryPos + 8);
+              if (extSize < 16) break;
+              entrySize = _MathMin(extSize, bodyEnd - entryPos);
+            } else if (entrySize < 8) {
+              track.stsdInvalid = true;
+              track.stsdFramingInvalid = true;
               break;
+            } else if (entryPos + entrySize > bodyEnd) {
+              // Match FFmpeg `ff_mov_read_stsd_entries`: clamp oversized entry sizes to remaining
+              // `stsd` bytes while flagging `stsdFramingInvalid` so malformed `vide` entries fail
+              // closed and still undergo fourcc / `+86` visual child inspection.
+              track.stsdInvalid = true;
+              track.stsdFramingInvalid = true;
+              entrySize = bodyEnd - entryPos;
             }
             const entryEnd = entryPos + entrySize;
-            if (isSafeNonAudioFourcc(entryPos + 4)) {
+            const isSafeNonAudio = isSafeNonAudioFourcc(entryPos + 4);
+            const pcmBps = isSafeNonAudio ? 0 : isPcmFourcc(entryPos + 4);
+            const isRawFourcc = !isSafeNonAudio && match4(b, entryPos + 4, 0x72, 0x61, 0x77, 0x20); // "raw " (also valid video fourcc)
+            const isMp4a = !isSafeNonAudio && match4(b, entryPos + 4, 0x6d, 0x70, 0x34, 0x61); // mp4a
+            const isOpus = !isSafeNonAudio && match4(b, entryPos + 4, 0x4f, 0x70, 0x75, 0x73); // Opus
+            const isFlac = !isSafeNonAudio && match4(b, entryPos + 4, 0x66, 0x4c, 0x61, 0x43); // fLaC
+            const isAlac = !isSafeNonAudio && match4(b, entryPos + 4, 0x61, 0x6c, 0x61, 0x63); // alac
+            const isAc3 =
+              !isSafeNonAudio &&
+              (match4(b, entryPos + 4, 0x61, 0x63, 0x2d, 0x33) || match4(b, entryPos + 4, 0x65, 0x63, 0x2d, 0x33));
+            const isMp3 = !isSafeNonAudio && match4(b, entryPos + 4, 0x2e, 0x6d, 0x70, 0x33); // .mp3
+            // Additional FFmpeg movaudio/wav audio-only fourccs (e.g. `ms\0\x55` MP3, `ms\0\x50` MP2,
+            // `ms\0\x01`/`NONE` PCM, `ms\0\x06`/`ms\0\x07` alaw/ulaw, `ms\0\x11`/`ima4` ADPCM, `mp3 `,
+            // AMR, QDesign, MACE, DTS, MLP, Vorbis, Speex) that FFmpeg promotes to AVMEDIA_TYPE_AUDIO
+            // even on tracks without `hdlr="soun"` or with `hdlr="vide"`.
+            const isExtraAudioFourcc =
+              !isSafeNonAudio &&
+              ((b[entryPos + 4] === 0x6d && b[entryPos + 5] === 0x73 && b[entryPos + 6] === 0x00) || // ms\0*
+                (b[entryPos + 4] === 0x54 && b[entryPos + 5] === 0x53 && b[entryPos + 6] === 0x00) || // TS\0*
+                match4(b, entryPos + 4, 0x4e, 0x4f, 0x4e, 0x45) || // NONE
+                match4(b, entryPos + 4, 0x69, 0x6d, 0x61, 0x34) || // ima4
+                match4(b, entryPos + 4, 0x6d, 0x70, 0x33, 0x20) || // "mp3 "
+                match4(b, entryPos + 4, 0x2e, 0x6d, 0x70, 0x31) || // ".mp1"
+                match4(b, entryPos + 4, 0x2e, 0x6d, 0x70, 0x32) || // ".mp2"
+                match4(b, entryPos + 4, 0x73, 0x61, 0x6d, 0x72) || // samr
+                match4(b, entryPos + 4, 0x73, 0x61, 0x77, 0x62) || // sawb
+                match4(b, entryPos + 4, 0x51, 0x44, 0x4d, 0x32) || // QDM2
+                match4(b, entryPos + 4, 0x51, 0x44, 0x4d, 0x43) || // QDMC
+                match4(b, entryPos + 4, 0x4d, 0x41, 0x43, 0x33) || // MAC3
+                match4(b, entryPos + 4, 0x4d, 0x41, 0x43, 0x36) || // MAC6
+                match4(b, entryPos + 4, 0x61, 0x67, 0x73, 0x6d) || // agsm
+                match4(b, entryPos + 4, 0x76, 0x64, 0x76, 0x61) || // vdva
+                match4(b, entryPos + 4, 0x64, 0x76, 0x63, 0x61) || // dvca
+                match4(b, entryPos + 4, 0x64, 0x74, 0x73, 0x63) || // dtsc
+                match4(b, entryPos + 4, 0x64, 0x74, 0x73, 0x65) || // dtse
+                match4(b, entryPos + 4, 0x64, 0x74, 0x73, 0x68) || // dtsh
+                match4(b, entryPos + 4, 0x64, 0x74, 0x73, 0x6c) || // dtsl
+                match4(b, entryPos + 4, 0x6d, 0x6c, 0x70, 0x61) || // mlpa
+                match4(b, entryPos + 4, 0x76, 0x6f, 0x72, 0x62) || // vorb
+                match4(b, entryPos + 4, 0x73, 0x70, 0x65, 0x78) || // spex
+                match4(b, entryPos + 4, 0x73, 0x70, 0x78, 0x20)); // "spx "
+            const isAudioExclusiveFourcc =
+              (pcmBps > 0 && !isRawFourcc) || isMp4a || isOpus || isFlac || isAlac || isAc3 || isMp3 || isExtraAudioFourcc;
+            if (pcmBps > 0 || isAudioExclusiveFourcc) {
+              track.hasAudioIndicators = true;
+            }
+            if (isAudioExclusiveFourcc) {
+              track.videoAudioFourcc = true;
+            }
+            if (!isSafeNonAudio && entrySize < 86) {
+              // Every ISO BMFF VisualSampleEntry is >= 86 bytes; shorter entries on `vide` tracks
+              // cannot be valid video entries and would bypass +86 visual child inspection.
+              track.videoShortStsdEntry = true;
+            }
+            // Inspect VisualSampleEntry child boxes at offset +86 recursively BEFORE
+            // isSafeNonAudioFourcc skipping (FFmpeg dispatches VisualSampleEntry on hdlr="vide"
+            // regardless of fourcc, so tx3g/mebx/tmcd on a vide track still parses +86 child boxes)
+            // and BEFORE AudioSampleEntry qtVer/ch/sr checks (whose offsets overlap VisualSampleEntry
+            // width/height). Skip on known audio-exclusive fourccs whose AudioSampleEntry layout
+            // places child boxes before +86, and skip isSafeNonAudio entries on explicit non-video tracks.
+            if (!isAudioExclusiveFourcc && (!isSafeNonAudio || track.isVideoHdlr || !track.hasHdlr) && entryPos + 86 <= entryEnd) {
+              let visualAudioSmuggle = false;
+              const scanVisualChildren = (vFrom: number, vLim: number, vDepth: number, vInMetadata = false): void => {
+                if (visualAudioSmuggle) return;
+                if (vDepth > 8) {
+                  visualAudioSmuggle = true;
+                  return;
+                }
+                let vPos = vFrom;
+                while (vPos + 8 <= vLim) {
+                  if (!chargeMp4Box(vInMetadata)) {
+                    visualAudioSmuggle = true;
+                    return;
+                  }
+                  let vSize = u32be(b, vPos);
+                  let vHdrLen = 8;
+                  if (vSize === 1) {
+                    if (vPos + 16 > vLim) {
+                      visualAudioSmuggle = true;
+                      return;
+                    }
+                    vSize = u64be(b, vPos + 8);
+                    vHdrLen = 16;
+                  } else if (vSize === 0) {
+                    let allZero = true;
+                    for (let z = vPos; z < vLim; z++) {
+                      if (b[z] !== 0) {
+                        allZero = false;
+                        break;
+                      }
+                    }
+                    if (allZero) break;
+                    // ISO BMFF / FFmpeg mov_read_default: size === 0 extends to the end of vLim.
+                    vSize = vLim - vPos;
+                  }
+                  if (vSize < vHdrLen) break;
+                  // Match FFmpeg `mov_read_default`: clamp oversized child boxes to the enclosing
+                  // sample-entry limit instead of breaking early so smuggled audio `esds`/containers
+                  // inside a `VisualSampleEntry` cannot evade inspection.
+                  if (vPos + vSize > vLim) vSize = vLim - vPos;
+                  const vBodyStart = vPos + vHdrLen;
+                  const vBodyEnd = vPos + vSize;
+                  if (match4(b, vPos + 4, 0x65, 0x73, 0x64, 0x73)) {
+                    if (!isPureVideoEsds(vBodyStart, vBodyEnd)) {
+                      visualAudioSmuggle = true;
+                      return;
+                    }
+                  } else if (
+                    isRejectedDynamicMp4Fourcc(vPos + 4) ||
+                    isForbiddenStsdNestedBoxFourcc(vPos + 4) ||
+                    isDisallowedStsdHdlr(vPos + 4, vBodyStart, vBodyEnd, vInMetadata) ||
+                    match4(b, vPos + 4, 0x64, 0x4f, 0x70, 0x73) || // dOps
+                    match4(b, vPos + 4, 0x64, 0x66, 0x4c, 0x61) || // dfLa
+                    match4(b, vPos + 4, 0x61, 0x6c, 0x61, 0x63) || // alac
+                    match4(b, vPos + 4, 0x77, 0x61, 0x76, 0x65) || // wave
+                    match4(b, vPos + 4, 0x64, 0x61, 0x63, 0x33) || // dac3
+                    match4(b, vPos + 4, 0x64, 0x65, 0x63, 0x33) || // dec3
+                    match4(b, vPos + 4, 0x67, 0x6c, 0x62, 0x6c) || // glbl
+                    match4(b, vPos + 4, 0x70, 0x63, 0x6d, 0x43) || // pcmC
+                    match4(b, vPos + 4, 0x73, 0x72, 0x61, 0x74) || // srat
+                    match4(b, vPos + 4, 0x63, 0x68, 0x61, 0x6e) || // chan
+                    match4(b, vPos + 4, 0x63, 0x68, 0x6e, 0x6c) // chnl
+                  ) {
+                    visualAudioSmuggle = true;
+                    return;
+                  } else if (isMp4ContainerFourcc(vPos + 4) || match4(b, vPos + 4, 0x74, 0x72, 0x61, 0x6b)) {
+                    scanVisualChildren(vBodyStart, vBodyEnd, vDepth + 1, vInMetadata || isMp4MetadataContainerFourcc(vPos + 4));
+                    if (visualAudioSmuggle) return;
+                  } else if (isMetaFourcc(vPos + 4)) {
+                    const mStart = metaChildStart(vBodyStart, vBodyEnd);
+                    if (mStart < 0) {
+                      visualAudioSmuggle = true;
+                      return;
+                    }
+                    if (mStart <= vBodyEnd) {
+                      scanVisualChildren(mStart, vBodyEnd, vDepth + 1, true);
+                      if (visualAudioSmuggle) return;
+                    }
+                  }
+                  vPos = vBodyEnd;
+                }
+              };
+              scanVisualChildren(entryPos + 86, entryEnd, 0);
+              if (visualAudioSmuggle) {
+                track.hasAudioIndicators = true;
+                track.visualAudioSmuggle = true;
+                track.stsdInvalid = true;
+                break;
+              }
+            }
+            if (isSafeNonAudio) {
               // Legitimate subtitle/metadata/timecode/hint entry (e.g. tx3g/mebx/tmcd):
               // skip audio sample-entry offset checks, but keep hasUnknownFourcc for `soun` tracks.
               track.hasUnknownFourcc = true;
@@ -1950,7 +3003,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             }
             if (entrySize < 36 || entryPos + 36 > bodyEnd) {
               track.stsdInvalid = true;
-              break;
+              entryPos = entryEnd;
+              continue;
             }
             track.hasUnsafeNonAudioEntry = true;
             const isMp4v = match4(b, entryPos + 4, 0x6d, 0x70, 0x34, 0x76); // mp4v
@@ -1962,35 +3016,56 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             let qtBitsPerChannel = 0;
             let qtBytesPerPacket = 0;
             if (qtVer === 1) {
-              if (entryPos + 52 > entryEnd) {
-                track.stsdInvalid = true;
-                break;
+              if (stsdVer === 1) {
+                // ISO/IEC 14496-12 §12.2.3 AudioSampleEntryV1 (ISOBMFF `stsd` version 1):
+                // FFmpeg `mov_parse_stsd_audio` reads child boxes directly at `entryPos + 36`
+                // with no 16-byte QuickTime V1 extension when `c->isom` is set.
+                // Fail closed when `stsdVer === 1` is combined with QuickTime (`qt  `) or missing `ftyp`.
+                if (!isIsobmff) {
+                  track.stsdInvalid = true;
+                  track.stsdFramingInvalid = true;
+                  entryPos = entryEnd;
+                  continue;
+                }
+                childStart = entryPos + 36;
+              } else {
+                if (entryPos + 52 > entryEnd) {
+                  track.stsdInvalid = true;
+                  entryPos = entryEnd;
+                  continue;
+                }
+                const v1Spp = u32be(b, entryPos + 36);
+                const v1Bpp = u32be(b, entryPos + 40);
+                const v1Bpf = u32be(b, entryPos + 44);
+                if (v1Spp > 1) qtPcmSpp = v1Spp;
+                const effChV1 = ch >= 1 && ch <= 32 ? ch : 1;
+                qtBytesPerPacket = _MathMax(v1Bpf, v1Bpp * effChV1);
+                childStart = entryPos + 52;
               }
-              const v1Spp = u32be(b, entryPos + 36);
-              const v1Bpp = u32be(b, entryPos + 40);
-              const v1Bpf = u32be(b, entryPos + 44);
-              if (v1Spp > 1) qtPcmSpp = v1Spp;
-              const effChV1 = ch >= 1 && ch <= 32 ? ch : 1;
-              qtBytesPerPacket = _MathMax(v1Bpf, v1Bpp * effChV1);
-              childStart = entryPos + 52;
             } else if (qtVer === 2) {
+              if (stsdVer === 1) {
+                // FFmpeg skips the 36-byte QuickTime V2 header when `c->isom && stsdVer >= 1`,
+                // reading child boxes at +36 instead of +72; reject this non-standard combination fail-closed.
+                track.stsdInvalid = true;
+                track.stsdFramingInvalid = true;
+                entryPos = entryEnd;
+                continue;
+              }
               if (entryPos + 72 > entryEnd) {
                 track.stsdInvalid = true;
-                break;
+                entryPos = entryEnd;
+                continue;
               }
               // QuickTime SoundSampleDescriptionV2: +36..39 is sizeOfStructOnly,
               // +40..47 is float64 audioSampleRate, +48..51 is uint32 numAudioChannels.
               const fSr = readF64Be(entryPos + 40);
               if (fSr !== 0 && (!_isFinite(fSr) || fSr < 1000 || fSr > 384000)) {
                 track.stsdInvalid = true;
-                break;
+                entryPos = entryEnd;
+                continue;
               }
               sr = fSr;
               ch = u32be(b, entryPos + 48);
-              if (ch > 32) {
-                track.stsdInvalid = true;
-                break;
-              }
               qtBitsPerChannel = u32be(b, entryPos + 56);
               qtBytesPerPacket = u32be(b, entryPos + 64);
               const v2FramesPerPkt = u32be(b, entryPos + 68);
@@ -1998,37 +3073,33 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               childStart = entryPos + 72;
             } else if (qtVer > 2) {
               track.stsdInvalid = true;
-              break;
+              entryPos = entryEnd;
+              continue;
             }
-            if (ch >= 1 && ch <= 32) track.channels = _MathMax(track.channels, ch);
+            if (ch > 32) {
+              track.stsdInvalid = true;
+              entryPos = entryEnd;
+              continue;
+            }
+            if (ch >= 1) track.channels = _MathMax(track.channels, ch);
             if (sr > 0) {
               if (sr < 1000 || sr > 384000) {
                 track.stsdInvalid = true;
-                break;
+                entryPos = entryEnd;
+                continue;
               }
               track.sampleRate = track.sampleRate > 0 ? _MathMin(track.sampleRate, sr) : sr;
-            }
-
-            const pcmBps = isPcmFourcc(entryPos + 4);
-            const isMp4a = match4(b, entryPos + 4, 0x6d, 0x70, 0x34, 0x61); // mp4a
-            const isOpus = match4(b, entryPos + 4, 0x4f, 0x70, 0x75, 0x73); // Opus
-            const isFlac = match4(b, entryPos + 4, 0x66, 0x4c, 0x61, 0x43); // fLaC
-            const isAlac = match4(b, entryPos + 4, 0x61, 0x6c, 0x61, 0x63); // alac
-            const isAc3 = match4(b, entryPos + 4, 0x61, 0x63, 0x2d, 0x33) || match4(b, entryPos + 4, 0x65, 0x63, 0x2d, 0x33);
-            const isMp3 = match4(b, entryPos + 4, 0x2e, 0x6d, 0x70, 0x33); // .mp3
-            if (pcmBps > 0 || isMp4a || isOpus || isFlac || isAlac || isAc3 || isMp3) {
-              track.hasAudioIndicators = true;
             }
 
             let codecHasExplicitCh = false;
             let entryHasEsds = false;
             let entryIsStreamParsedMp3 = false;
             let entryHasAlacConfig = false;
-            const scanStsdChildren = (from: number, lim: number, cDepth: number): boolean => {
-              if (cDepth > 4) return false;
+            const scanStsdChildren = (from: number, lim: number, cDepth: number, cInMetadata = false): boolean => {
+              if (cDepth > 8) return false;
               let cPos = from;
               while (cPos + 8 <= lim) {
-                if (++boxCount > 4096) return false;
+                if (!chargeMp4Box(cInMetadata)) return false;
                 let cSize = u32be(b, cPos);
                 let cHdrLen = 8;
                 if (cSize === 1) {
@@ -2049,8 +3120,101 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 if (cSize < cHdrLen || cPos + cSize > lim) return false;
                 const cBodyStart = cPos + cHdrLen;
                 const cBodyEnd = cPos + cSize;
-                if (match4(b, cPos + 4, 0x65, 0x73, 0x64, 0x73)) {
+                if (
+                  isRejectedDynamicMp4Fourcc(cPos + 4) ||
+                  isForbiddenStsdNestedBoxFourcc(cPos + 4) ||
+                  isDisallowedStsdHdlr(cPos + 4, cBodyStart, cBodyEnd, cInMetadata) ||
+                  match4(b, cPos + 4, 0x67, 0x6c, 0x62, 0x6c) || // glbl
+                  match4(b, cPos + 4, 0x70, 0x63, 0x6d, 0x43) // pcmC
+                ) {
+                  return false;
+                } else if (match4(b, cPos + 4, 0x73, 0x72, 0x61, 0x74)) {
+                  // SamplingRateBox (srat, ISO 14496-12 §12.2.3.2): 4B version/flags + u32be sampling_rate.
+                  // FFmpeg mov_read_srat unconditionally overrides st->codecpar->sample_rate.
+                  if (cBodyStart + 8 > cBodyEnd) return false;
+                  const srat = u32be(b, cBodyStart + 4);
+                  if (srat < 1000 || srat > 384000) return false;
+                  track.hasAudioIndicators = true;
+                  track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, srat) : srat;
+                } else if (match4(b, cPos + 4, 0x63, 0x68, 0x61, 0x6e)) {
+                  // QuickTime Channel Layout Box (`chan`): 4B FullBox + u32be tag + u32be bitmap + u32be numDescriptions.
+                  if (cBodyStart + 16 > cBodyEnd) return false;
+                  const layoutTag = u32be(b, cBodyStart + 4);
+                  const bitmap = u32be(b, cBodyStart + 8);
+                  const numDesc = u32be(b, cBodyStart + 12);
+                  let chanCh = 0;
+                  if (layoutTag === 0) {
+                    if (numDesc < 1 || numDesc > 32 || cBodyStart + 16 + numDesc * 20 > cBodyEnd) return false;
+                    chanCh = numDesc;
+                  } else if (layoutTag === 0x00010000) {
+                    let bits = bitmap >>> 0;
+                    while (bits !== 0) {
+                      chanCh += bits & 1;
+                      bits >>>= 1;
+                    }
+                    if (chanCh < 1 || chanCh > 32) return false;
+                  } else {
+                    chanCh = layoutTag & 0xffff;
+                    if (chanCh > 32) return false;
+                    if (chanCh === 0 && (numDesc !== 0 || bitmap !== 0)) return false;
+                  }
+                  if (chanCh >= 1) {
+                    track.hasAudioIndicators = true;
+                    track.channels = _MathMax(track.channels, chanCh);
+                    codecHasExplicitCh = true;
+                  }
+                } else if (match4(b, cPos + 4, 0x63, 0x68, 0x6e, 0x6c)) {
+                  // ISO/IEC 14496-12 ChannelLayout Box (`chnl`): 4B FullBox (version 0) + u8 stream_structure.
+                  if (cBodyStart + 5 > cBodyEnd || b[cBodyStart] !== 0) return false;
+                  const streamStruct = b[cBodyStart + 4];
+                  if ((streamStruct & ~3) !== 0) return false;
+                  let chnlPos = cBodyStart + 5;
+                  let chnlCh = 0;
+                  if ((streamStruct & 1) !== 0) {
+                    if (chnlPos >= cBodyEnd) return false;
+                    const definedLayout = b[chnlPos++];
+                    if (definedLayout === 0) {
+                      if (ch < 1 || ch > 32 || chnlPos + ch > cBodyEnd) return false;
+                      chnlCh = ch;
+                      chnlPos += ch;
+                    } else {
+                      if (chnlPos + 8 > cBodyEnd) return false;
+                      chnlPos += 8;
+                      // ISO/IEC 23091-3 Table 4 CICP channel layout counts (omitted channels not subtracted).
+                      let mapped = 0;
+                      switch (definedLayout) {
+                        case 1: mapped = 1; break;
+                        case 2: mapped = 2; break;
+                        case 3: case 9: mapped = 3; break;
+                        case 4: case 10: mapped = 4; break;
+                        case 5: mapped = 5; break;
+                        case 6: mapped = 6; break;
+                        case 11: mapped = 7; break;
+                        case 7: case 12: case 14: mapped = 8; break;
+                        case 16: mapped = 10; break;
+                        case 15: case 17: case 19: mapped = 12; break;
+                        case 18: case 20: mapped = 14; break;
+                        case 13: mapped = 24; break;
+                      }
+                      if (!mapped) return false;
+                      chnlCh = mapped;
+                    }
+                  }
+                  if ((streamStruct & 2) !== 0) {
+                    if (chnlPos >= cBodyEnd) return false;
+                    chnlCh += b[chnlPos++];
+                  }
+                  if (chnlCh > 32) return false;
+                  if (chnlCh >= 1) {
+                    track.hasAudioIndicators = true;
+                    track.channels = _MathMax(track.channels, chnlCh);
+                    codecHasExplicitCh = true;
+                  }
+                } else if (match4(b, cPos + 4, 0x65, 0x73, 0x64, 0x73)) {
                   if (!isMp4v) track.hasAudioIndicators = true;
+                  // Reject duplicate `esds` boxes inside the same sample entry fail-closed so a
+                  // decoy AAC `esds` cannot mask a second MP3/non-AAC `esds` (e.g. inside `sinf`).
+                  if (entryHasEsds) return false;
                   entryHasEsds = true;
                   const esds = parseEsdsAudioConfig(b, cBodyStart, cBodyEnd);
                   if (!esds.ok) return false;
@@ -2125,7 +3289,13 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 } else if (match4(b, cPos + 4, 0x77, 0x61, 0x76, 0x65)) {
                   track.hasAudioIndicators = true;
                   // QuickTime `wave` (siDecompressionParam) container wraps `esds` inside MOV v1/v2 audio entries.
-                  if (!scanStsdChildren(cBodyStart, cBodyEnd, cDepth + 1)) return false;
+                  if (!scanStsdChildren(cBodyStart, cBodyEnd, cDepth + 1, cInMetadata)) return false;
+                } else if (isMp4ContainerFourcc(cPos + 4) || match4(b, cPos + 4, 0x74, 0x72, 0x61, 0x6b)) {
+                  if (!scanStsdChildren(cBodyStart, cBodyEnd, cDepth + 1, cInMetadata || isMp4MetadataContainerFourcc(cPos + 4))) return false;
+                } else if (isMetaFourcc(cPos + 4)) {
+                  const mStart = metaChildStart(cBodyStart, cBodyEnd);
+                  if (mStart < 0) return false;
+                  if (mStart <= cBodyEnd && !scanStsdChildren(mStart, cBodyEnd, cDepth + 1, true)) return false;
                 }
                 cPos = cBodyEnd;
               }
@@ -2133,10 +3303,16 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             };
             if (!scanStsdChildren(childStart, entryEnd, 0)) {
               track.stsdInvalid = true;
-              break;
+              entryPos = entryEnd;
+              continue;
             }
 
             if (pcmBps > 0) {
+              if (ch === 0 && !codecHasExplicitCh) {
+                track.stsdInvalid = true;
+                entryPos = entryEnd;
+                continue;
+              }
               track.isPcm = true;
               track.hasNonStreamParsedCodec = true;
               const isLpcm = match4(b, entryPos + 4, 0x6c, 0x70, 0x63, 0x6d); // lpcm
@@ -2144,7 +3320,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               if (isLpcm && qtVer === 2 && qtBitsPerChannel > 0) {
                 if (qtBitsPerChannel > 64) {
                   track.stsdInvalid = true;
-                  break;
+                  entryPos = entryEnd;
+                  continue;
                 }
                 effBps = _MathMin(8, _MathMax(1, _MathFloor(qtBitsPerChannel / 8)));
               }
@@ -2152,13 +3329,18 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 track.pcmBytesPerSample > 0 ? _MathMin(track.pcmBytesPerSample, effBps) : effBps;
               let effSpp = qtPcmSpp;
               if ((qtVer === 1 || qtVer === 2) && qtBytesPerPacket > 0) {
-                const effCh = ch >= 1 && ch <= 32 ? ch : 1;
+                const effCh = ch >= 1 && ch <= 32 ? ch : _MathMax(1, track.channels);
                 effSpp = _MathMax(effSpp, _MathCeil(qtBytesPerPacket / _MathMax(1, effCh * effBps)));
               }
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, effSpp);
             } else if (isMp4a) {
-              if (!entryHasEsds) track.isStreamParsedMp3 = true;
-              else if (!entryIsStreamParsedMp3) track.hasNonStreamParsedCodec = true;
+              if (!entryHasEsds) {
+                track.isStreamParsedMp3 = true;
+                track.isBareMp4a = true;
+              } else if (!entryIsStreamParsedMp3) {
+                track.hasNonStreamParsedCodec = true;
+                track.isAac = true;
+              }
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1024);
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
@@ -2182,7 +3364,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               track.hasNonStreamParsedCodec = true;
               if (!entryHasAlacConfig) {
                 track.stsdInvalid = true;
-                break;
+                entryPos = entryEnd;
+                continue;
               }
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 4096);
               if (!codecHasExplicitCh) {
@@ -2216,6 +3399,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             }
             entryPos = entryEnd;
           }
+          if (rawCount > MAX_STSD_ENTRIES && entryPos + 8 <= bodyEnd) {
+            track.uninspectedStsdOverflow = true;
+          }
         }
       } else if (track && match4(b, pos + 4, 0x73, 0x74, 0x74, 0x73) && bodyStart + 8 <= bodyEnd) {
         const count = u32be(b, bodyStart + 4);
@@ -2238,6 +3424,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         track.stszPackets = _MathMax(track.stszPackets, count);
         if (fixedSize > 0) {
           track.stszBytes = _MathMax(track.stszBytes, fixedSize * count);
+          track.stszMaxSampleBytes = _MathMax(track.stszMaxSampleBytes, fixedSize);
           if (track.stszCountBoxes === 1) {
             track.stszFixedSize = fixedSize;
             track.stszEntryCount = count;
@@ -2246,12 +3433,15 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           if (count > 250_000 || bodyStart + 12 + count * 4 > bodyEnd) return false;
           const sizes = track.stszCountBoxes === 1 ? new _Uint32Array(count) : null;
           let sum = 0;
+          let maxSz = 0;
           for (let i = 0; i < count; i++) {
             const sz = u32be(b, bodyStart + 12 + i * 4);
             sum += sz;
+            if (sz > maxSz) maxSz = sz;
             if (sizes) sizes[i] = sz;
           }
           track.stszBytes = _MathMax(track.stszBytes, sum);
+          track.stszMaxSampleBytes = _MathMax(track.stszMaxSampleBytes, maxSz);
           if (sizes) {
             track.stszEntryCount = count;
             track.stszEntrySizes = sizes;
@@ -2266,28 +3456,33 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         track.stszCountBoxes++;
         const sizes = track.stszCountBoxes === 1 ? new _Uint32Array(count) : null;
         let sum = 0;
+        let maxSz = 0;
         if (fieldSize === 4) {
           for (let i = 0; i < count; i++) {
             const byte = b[bodyStart + 12 + (i >> 1)];
             const sz = (i & 1) === 0 ? (byte >> 4) & 0x0f : byte & 0x0f;
             sum += sz;
+            if (sz > maxSz) maxSz = sz;
             if (sizes) sizes[i] = sz;
           }
         } else if (fieldSize === 8) {
           for (let i = 0; i < count; i++) {
             const sz = b[bodyStart + 12 + i];
             sum += sz;
+            if (sz > maxSz) maxSz = sz;
             if (sizes) sizes[i] = sz;
           }
         } else {
           for (let i = 0; i < count; i++) {
             const sz = u16be(b, bodyStart + 12 + i * 2);
             sum += sz;
+            if (sz > maxSz) maxSz = sz;
             if (sizes) sizes[i] = sz;
           }
         }
         track.stszPackets = _MathMax(track.stszPackets, count);
         track.stszBytes = _MathMax(track.stszBytes, sum);
+        track.stszMaxSampleBytes = _MathMax(track.stszMaxSampleBytes, maxSz);
         if (sizes) {
           track.stszEntryCount = count;
           track.stszEntrySizes = sizes;
@@ -2304,7 +3499,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           for (let i = 0; i < count; i++) {
             const off = bodyStart + 8 + i * 12;
             const spc = u32be(b, off + 4);
-            runs[i] = { firstChunk: u32be(b, off), samplesPerChunk: spc };
+            setArrElem(runs, i, { firstChunk: u32be(b, off), samplesPerChunk: spc });
             if (spc > track.maxStscSamplesPerChunk) track.maxStscSamplesPerChunk = spc;
           }
           track.stscRuns = runs;
@@ -2318,7 +3513,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           track.chunkTableInvalid = true;
         } else {
           const offsets: number[] = [];
-          for (let i = 0; i < count; i++) offsets[i] = u32be(b, bodyStart + 8 + i * 4);
+          for (let i = 0; i < count; i++) setArrElem(offsets, i, u32be(b, bodyStart + 8 + i * 4));
           track.chunkOffsets = offsets;
         }
       } else if (track && match4(b, pos + 4, 0x63, 0x6f, 0x36, 0x34) && bodyStart + 8 <= bodyEnd) {
@@ -2330,7 +3525,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           track.chunkTableInvalid = true;
         } else {
           const offsets: number[] = [];
-          for (let i = 0; i < count; i++) offsets[i] = u64be(b, bodyStart + 8 + i * 8);
+          for (let i = 0; i < count; i++) setArrElem(offsets, i, u64be(b, bodyStart + 8 + i * 8));
           track.chunkOffsets = offsets;
         }
       } else if (track && match4(b, pos + 4, 0x65, 0x6c, 0x73, 0x74) && bodyStart + 8 <= bodyEnd) {
@@ -2463,6 +3658,124 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             _MathCeil(curTrack.elstNonEmptyEntries * _MathMax(1024, curTrack.maxStscSamplesPerChunk) * curTrack.channels * scale),
           )
         : 0;
+    // Check `mp4a` AAC tracks for in-band ADTS headers (which cause FFmpeg's AAC decoder to
+    // override `esds` sample_rate/channels mid-stream) and account for multi-frame concatenated
+    // raw_data_block payloads packed inside a single `stsz` sample (minimum 4 bytes/block).
+    const aacHasChunkTable =
+      curTrack.chunkOffsets !== null || curTrack.stscRuns !== null || curTrack.chunkTableInvalid;
+    let aacChunksVerified = false;
+    let hasOpaqueAacSample = false;
+    if (curTrack.isAac && curTrack.stszBytes > 0 && aacHasChunkTable) {
+      const offsets = curTrack.chunkOffsets;
+      const runs = curTrack.stscRuns;
+      const sizes = curTrack.stszEntrySizes;
+      const fixed = curTrack.stszFixedSize;
+      if (
+        !curTrack.chunkTableInvalid &&
+        curTrack.stszCountBoxes === 1 &&
+        offsets &&
+        runs &&
+        offsets.length > 0 &&
+        runs.length > 0 &&
+        runs[0].firstChunk === 1 &&
+        curTrack.stszEntryCount > 0 &&
+        (fixed > 0 || (sizes !== null && sizes.length >= curTrack.stszEntryCount))
+      ) {
+        let runIdx = 0;
+        let sampleIdx = 0;
+        let scannedAacBytes = 0;
+        let allSamplesChecked = true;
+        for (let r = 0; r < runs.length; r++) {
+          if (runs[r].samplesPerChunk <= 0 || (r > 0 && runs[r].firstChunk <= runs[r - 1].firstChunk)) {
+            allSamplesChecked = false;
+            break;
+          }
+        }
+        for (let ci = 0; allSamplesChecked && ci < offsets.length && sampleIdx < curTrack.stszEntryCount; ci++) {
+          const chunkNum = ci + 1;
+          while (runIdx + 1 < runs.length && chunkNum >= runs[runIdx + 1].firstChunk) runIdx++;
+          const n = _MathMin(runs[runIdx].samplesPerChunk, curTrack.stszEntryCount - sampleIdx);
+          let sPos = offsets[ci];
+          for (let k = 0; k < n; k++) {
+            const sLen = fixed > 0 ? fixed : sizes![sampleIdx];
+            sampleIdx++;
+            if (!_isFinite(sPos) || sPos < 0 || sLen < 0 || sPos + sLen > b.length) {
+              allSamplesChecked = false;
+              break;
+            }
+            if (scannedAacBytes + sLen > b.length) {
+              allSamplesChecked = false;
+              break;
+            }
+            // Reject in-band AAC ID_PCE elements (which dynamically reconfigure output layout up to 32-51 channels).
+            if (sLen > 0) {
+              const pceStatus = inspectAacInBandPce(b, sPos, sPos + sLen);
+              if (pceStatus === "pce") {
+                return { ok: false, reason: "MP4 AAC track contains disallowed in-band PCE element" };
+              }
+              if (pceStatus === "opaque") hasOpaqueAacSample = true;
+            }
+            // Raw AAC `raw_data_block` starts with a 3-bit syntactic element ID (0..6; 7=ID_END),
+            // never with an ADTS syncword `0xFF 0xF0..0xFF`. Reject samples starting with ADTS
+            // or containing a chained/sample-aligned in-band ADTS header that overrides `esds`.
+            if (sLen >= 7 && b[sPos] === 0xff && (b[sPos + 1] & 0xf6) === 0xf0 && parseAdtsFrameHeader(b, sPos) !== null) {
+              return { ok: false, reason: "MP4 AAC track contains disallowed in-band ADTS framing" };
+            }
+            if (sLen >= 18) {
+              const sEnd = sPos + sLen;
+              for (let p = sPos + 1; p + 7 <= sEnd; p++) {
+                if (b[p] !== 0xff || (b[p + 1] & 0xf6) !== 0xf0) continue;
+                const h1 = parseAdtsFrameHeader(b, p);
+                if (!h1 || h1.frameSize < 11) continue;
+                const nextP = p + h1.frameSize;
+                if (nextP > sEnd) continue;
+                if (nextP === sEnd) {
+                  return { ok: false, reason: "MP4 AAC track contains disallowed in-band ADTS framing" };
+                }
+                const h2 = nextP + 7 <= sEnd ? parseAdtsFrameHeader(b, nextP) : null;
+                if (h2 && h2.headerKey === h1.headerKey) {
+                  return { ok: false, reason: "MP4 AAC track contains disallowed in-band ADTS framing" };
+                }
+              }
+            }
+            scannedAacBytes += sLen;
+            sPos += sLen;
+          }
+        }
+        aacChunksVerified = allSamplesChecked && sampleIdx === curTrack.stszEntryCount && scannedAacBytes === curTrack.stszBytes;
+      }
+    }
+    // Enforce byte-density multi-frame AAC bounds whenever the track carries decodable chunk
+    // mappings (`stco`/`co64`/`stsc`, which FFmpeg requires to read any sample bytes) or an
+    // oversized single `stsz` sample exceeding the ISO 14496-3 768 B/ch AAC bit-reservoir ceiling.
+    // Whenever ANY sample is opaque (may embed an in-band ID_PCE after non-zero spectral data),
+    // bill the full multi-block byte-density bound at `MAX_AAC_PCE_CHANNELS` unconditionally,
+    // because subsequent `<= 768 B/ch` packets can still pack ~192 concatenated 4-byte blocks each.
+    const aacOversizedSample = curTrack.stszMaxSampleBytes > 768 * _MathMax(1, curTrack.channels);
+    const aacRawChannels = hasOpaqueAacSample
+      ? _MathMax(MAX_AAC_PCE_CHANNELS, curTrack.channels)
+      : curTrack.channels;
+    const fromAacRawBytes =
+      curTrack.isAac && curTrack.stszBytes > 0 && (aacHasChunkTable || aacOversizedSample)
+        ? _MathCeil(_MathFloor(curTrack.stszBytes / 4) * spp * aacRawChannels * scale)
+        : 0;
+    // When any sample contains non-zero Huffman spectral data that could precede an in-band ID_PCE,
+    // bound per-packet output against worst-case PCE channel expansion.
+    const fromAacOpaquePackets =
+      curTrack.isAac && hasOpaqueAacSample && curTrack.stszEntryCount > 0
+        ? _MathCeil(curTrack.stszEntryCount * spp * _MathMax(MAX_AAC_PCE_CHANNELS, curTrack.channels) * scale)
+        : 0;
+    // When chunk sample bytes were declared but could not be exhaustively inspected for in-band
+    // ADTS or ID_PCE (invalid, truncated, or aliased chunk table), bound against worst-case override.
+    const fromAacUnverified =
+      curTrack.isAac && curTrack.stszBytes > 0 && aacHasChunkTable && !aacChunksVerified
+        ? _MathCeil(_MathFloor(curTrack.stszBytes / 4) * 2048 * _MathMax(MAX_AAC_PCE_CHANNELS, curTrack.channels) * resampleScale(7350, targetSampleRate))
+        : 0;
+    const fromAacBytes = _MathMax(fromAacRawBytes, fromAacOpaquePackets, fromAacUnverified);
+    const fromElstAac =
+      curTrack.elstNonEmptyEntries > 1 && fromAacBytes > 0
+        ? fromAacBytes * curTrack.elstNonEmptyEntries
+        : 0;
     // Stream-parsed MP4 codecs (MPEG-1/2/2.5 audio via ESDS 0x69/0x6b or `.mp3`, bare `mp4a`
     // without `esds`, and `ac-3`/`ec-3`) split a single oversized `stsz` sample into many
     // concatenated frames inside FFmpeg's `mov` demuxer (`AVSTREAM_PARSE_FULL`).
@@ -2476,17 +3789,23 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     let streamVerifiedChannels = curTrack.channels;
     if (curTrack.stszBytes > 0 && (curTrack.isStreamParsedAc3 || curTrack.isStreamParsedMp3)) {
       const worstAc3 = curTrack.isStreamParsedAc3
-        ? _MathCeil((curTrack.stszBytes / 600) * outRate * _MathMax(8, curTrack.channels))
+        ? _MathCeil((curTrack.stszBytes / 80) * outRate * _MathMax(8, curTrack.channels))
         : 0;
       const worstMp3 = curTrack.isStreamParsedMp3
         ? _MathCeil((curTrack.stszBytes / 950) * outRate * _MathMax(2, curTrack.channels))
         : 0;
-      const worstFast = _MathMax(worstAc3, worstMp3);
+      // Bare `mp4a` (no `esds`) can also carry silent 7.35/8 kHz AAC/ADTS frames (~4 bytes/block) with ID_PCE.
+      const worstBareAac = curTrack.isBareMp4a
+        ? _MathCeil(_MathFloor(curTrack.stszBytes / 4) * 2048 * _MathMax(MAX_AAC_PCE_CHANNELS, curTrack.channels) * resampleScale(7350, targetSampleRate))
+        : 0;
+      const worstFast = _MathMax(worstAc3, worstMp3, worstBareAac);
       if (worstFast <= remainingBudget && fromPackets <= remainingBudget) {
         fromStreamBytes = worstFast;
       } else {
         const exclusiveStreamCodec =
-          !curTrack.hasNonStreamParsedCodec && !(curTrack.isStreamParsedAc3 && curTrack.isStreamParsedMp3);
+          !curTrack.hasNonStreamParsedCodec &&
+          !curTrack.isBareMp4a &&
+          !(curTrack.isStreamParsedAc3 && curTrack.isStreamParsedMp3);
         const trackRanges =
           !exclusiveStreamCodec || totalStreamScannedBytes + curTrack.stszBytes > b.length
             ? null
@@ -2501,8 +3820,10 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           if (!scanned.ok) return scanned;
           const unaccounted = _MathMax(0, curTrack.stszBytes - scanned.parsedBytes);
           const fallbackPerByte = curTrack.isStreamParsedAc3
-            ? (outRate * _MathMax(8, curTrack.channels)) / 600
-            : (outRate * _MathMax(2, curTrack.channels)) / 950;
+            ? (outRate * _MathMax(8, curTrack.channels)) / 80
+            : curTrack.isBareMp4a
+              ? (2048 * _MathMax(MAX_AAC_PCE_CHANNELS, curTrack.channels) * resampleScale(7350, targetSampleRate)) / 4
+              : (outRate * _MathMax(2, curTrack.channels)) / 950;
           fromStreamBytes = scanned.samples + (unaccounted > 0 ? _MathCeil(unaccounted * fallbackPerByte) : 0);
           // Only trust the scanned frame sum over conservative floors when 100% of this track's
           // own chunk-table bytes were accounted for by verified codec frames.
@@ -2519,8 +3840,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         ? fromStreamBytes * curTrack.elstNonEmptyEntries
         : 0;
     const trackSamples = streamScanVerified
-      ? _MathMax(verifiedDuration, verifiedElstPackets, fromFlac, fromPcmBytes, fromPcmChunks, fromElstPcm, fromStreamBytes, fromElstStream)
-      : _MathMax(fromDuration, fromPackets, fromFlac, fromPcmBytes, fromPcmChunks, fromElstPcm, fromStreamBytes, fromElstStream);
+      ? _MathMax(verifiedDuration, verifiedElstPackets, fromFlac, fromPcmBytes, fromPcmChunks, fromElstPcm, fromAacBytes, fromElstAac, fromStreamBytes, fromElstStream)
+      : _MathMax(fromDuration, fromPackets, fromFlac, fromPcmBytes, fromPcmChunks, fromElstPcm, fromAacBytes, fromElstAac, fromStreamBytes, fromElstStream);
     if (!_isFinite(trackSamples) || trackSamples <= 0) {
       return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
     }
@@ -2653,7 +3974,12 @@ export function estimateEncodedAudioSamples(
         const aac = estimateAdtsAac(payload, maxSamples, targetSampleRate);
         // Once consecutive ADTS frames (or an exact single-frame ADTS file) confirm ADTS, fail closed
         // on any framing/PCE/budget error instead of falling back to MP3 heuristics.
-        if (confirmedAdts || aac.ok || (!aac.reason.includes("framing") && !aac.reason.includes("no valid ADTS"))) {
+        if (
+          confirmedAdts ||
+          aac.ok ||
+          ((_ReflectApply(_StringIndexOf, aac.reason, ["framing"]) as number) < 0 &&
+            (_ReflectApply(_StringIndexOf, aac.reason, ["no valid ADTS"]) as number) < 0)
+        ) {
           return aac;
         }
         // Single unchained ADTS-looking prefix before MP3 frames: allow fallback ONLY if the rest
@@ -2695,16 +4021,37 @@ export interface InstallAudioGuardOptions {
   maxParamCurveEvents?: number;
   maxParamTimelineEvents?: number;
   maxLiveAudioContexts?: number;
+  maxLiveOfflineAudioContexts?: number;
+  maxHrtfSampleRates?: number;
   /** Resolve null via success callback when decodeAudioData fails with no error callback (matches @strudel/soundfonts). */
   soundfontNullOnError?: boolean;
   /** Pass pre-captured native OfflineAudioContext when caller needs to retain an internal bypass reference. */
   OfflineAudioContextCtor?: typeof OfflineAudioContext;
   /** Optional host hook invoked after a validated ConvolverNode.buffer assignment succeeds. */
   onConvolverBufferSet?: (node: ConvolverNode, value: AudioBuffer | null) => void;
+  /** Optional host hook invoked when a ConvolverNode.buffer assignment throws (e.g. budget exceeded). */
+  onConvolverBufferError?: (node: ConvolverNode, err: unknown) => void;
   /** AudioWorklet processor names blocked from instantiation via `new AudioWorkletNode(ctx, name, ...)`. */
   blockedWorkletProcessors?: readonly string[];
   /** Optional host hook invoked whenever a new AudioContext is constructed. */
-  onAudioContextCreated?: (ctx: AudioContext) => void;
+  onAudioContextCreated?: (ctx: AudioContext, releaseSlot?: () => void) => void;
+  /** Optional host hook invoked whenever a new OfflineAudioContext is constructed. `drainUntrusted` releases an unstarted context's slot and budget on epoch reset and prevents future `startRendering()`. */
+  onOfflineAudioContextCreated?: (ctx: OfflineAudioContext, drainUntrusted?: () => void) => void;
+  /** Disable `OfflineAudioContext.prototype.suspend()` so untrusted code cannot permanently pin live contexts and sample budgets across evaluations. */
+  disableOfflineSuspend?: boolean;
+  /** Optional host hook invoked whenever a new AudioWorkletNode is constructed. */
+  onWorkletNodeCreated?: (name: string, node: AudioWorkletNode) => void;
+  /** Optional host predicate gating untrusted AudioContext / OfflineAudioContext construction. */
+  allowUntrustedContext?: () => boolean;
+  /**
+   * Optional epoch gate for reused desktop frames (`strudel/main.ts`) so `decodeAudioData()`
+   * and `OfflineAudioContext.prototype.startRendering()` cannot deliver callbacks or settle
+   * Promises after `resetEpoch()` or `stop`.
+   */
+  asyncEpoch?: {
+    getEpoch: () => number;
+    isActive?: () => boolean;
+  };
 }
 
 /**
@@ -2730,8 +4077,39 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const maxParamCurveEvents = opts.maxParamCurveEvents ?? MAX_AUDIOPARAM_CURVE_EVENTS;
   const maxParamTimelineEvents = opts.maxParamTimelineEvents ?? MAX_AUDIOPARAM_TIMELINE_EVENTS;
   const maxLiveAudioContexts = opts.maxLiveAudioContexts ?? MAX_LIVE_AUDIO_CONTEXTS;
+  const maxLiveOfflineAudioContexts = opts.maxLiveOfflineAudioContexts ?? MAX_LIVE_OFFLINE_AUDIO_CONTEXTS;
+  const maxHrtfSampleRates = opts.maxHrtfSampleRates ?? MAX_HRTF_SAMPLE_RATES;
+  const hrtfSampleRates = new _Map<number, { pending: number; committed: boolean; rollback: () => void }>();
+  const pannerState = new _WeakMap<object, { isHrtf: boolean; sampleRate: number }>();
+  const audioNodeContextGet =
+    typeof AudioNode !== "undefined" ? _ObjectGetOwnPropertyDescriptor(AudioNode.prototype, "context")?.get : undefined;
+  let guardedParamSetValAtTime: ((this: AudioParam, value: number, startTime: number) => AudioParam) | undefined;
   const onConvolverBufferSet = opts.onConvolverBufferSet;
+  const onConvolverBufferError = opts.onConvolverBufferError;
   const onAudioContextCreated = opts.onAudioContextCreated;
+  const onOfflineAudioContextCreated = opts.onOfflineAudioContextCreated;
+  const disableOfflineSuspend = _Boolean(opts.disableOfflineSuspend);
+  const onWorkletNodeCreated = opts.onWorkletNodeCreated;
+  const allowUntrustedContext = opts.allowUntrustedContext;
+  const asyncEpoch = opts.asyncEpoch;
+  const isAsyncEpochCurrent = (ownerEpoch: number): boolean =>
+    !asyncEpoch || (asyncEpoch.getEpoch() === ownerEpoch && (asyncEpoch.isActive ? asyncEpoch.isActive() : true));
+  const gateEpochPromise = <T>(promise: Promise<T>, ownerEpoch: number): Promise<T> => {
+    if (!asyncEpoch) return promise;
+    return new _Promise<T>((resolve, reject) => {
+      safePromiseThen(
+        promise,
+        (val: T) => {
+          if (!isAsyncEpochCurrent(ownerEpoch)) return;
+          resolve(val);
+        },
+        (err: unknown) => {
+          if (!isAsyncEpochCurrent(ownerEpoch)) return;
+          reject(err);
+        },
+      );
+    });
+  };
   const blockedWorkletSet = opts.blockedWorkletProcessors?.length ? new _Set<string>(opts.blockedWorkletProcessors) : null;
   const soundfontNullOnError = _Boolean(opts.soundfontNullOnError);
   const budget = createAudioSampleBudget({ maxSamples });
@@ -2791,14 +4169,19 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           success?: DecodeSuccessCallback | null,
           failure?: DecodeErrorCallback | null,
         ): Promise<AudioBuffer> {
+          if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
+            return new _Promise<AudioBuffer>(() => {});
+          }
+          const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
           const rejectDecode = (err: Error): Promise<AudioBuffer> => {
+            if (!isAsyncEpochCurrent(ownerEpoch)) return new _Promise<AudioBuffer>(() => {});
             if (typeof failure === "function") {
               try {
                 failure(err as unknown as DOMException);
               } catch {
                 /* ignore callback throw */
               }
-              return _PromiseReject(err);
+              return gateEpochPromise(_PromiseReject(err), ownerEpoch);
             }
             if (soundfontNullOnError && typeof success === "function") {
               try {
@@ -2806,9 +4189,9 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               } catch {
                 /* ignore callback throw */
               }
-              return _PromiseResolve(null as unknown as AudioBuffer);
+              return gateEpochPromise(_PromiseResolve(null as unknown as AudioBuffer), ownerEpoch);
             }
-            return _PromiseReject(err);
+            return gateEpochPromise(_PromiseReject(err), ownerEpoch);
           };
 
           let byteLength: number;
@@ -2856,9 +4239,13 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             return rejectDecode(err instanceof Error ? err : new _RangeError("decodeAudioData failed."));
           }
 
-          const settled = _ReflectApply(_PromiseThen, nativePromise, [
+          const settled = safePromiseThen(
+            nativePromise,
             (decoded: AudioBuffer) => {
               rollback();
+              if (!isAsyncEpochCurrent(ownerEpoch)) {
+                return undefined as unknown as AudioBuffer;
+              }
               let actualSamples = est.samples;
               if (decoded && typeof decoded === "object" && audioBufChannelsGet && audioBufLengthGet) {
                 const ch = _ReflectApply(audioBufChannelsGet, decoded, []) as number;
@@ -2874,10 +4261,13 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               if (typeof success === "function") success(decoded);
               return decoded;
             },
-            (err: DOMException) => {
+            (err: unknown) => {
               rollback();
+              if (!isAsyncEpochCurrent(ownerEpoch)) {
+                throw err;
+              }
               if (typeof failure === "function") {
-                failure(err);
+                failure(err as DOMException);
                 throw err;
               }
               if (soundfontNullOnError && typeof success === "function") {
@@ -2886,8 +4276,8 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               }
               throw err;
             },
-          ]) as Promise<AudioBuffer>;
-          return settled;
+          ) as Promise<AudioBuffer>;
+          return gateEpochPromise(settled, ownerEpoch);
         },
       });
     }
@@ -2945,7 +4335,55 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         ? ((globalThis as Record<string, unknown>).webkitOfflineAudioContext as typeof OfflineAudioContext)
         : undefined);
   if (NativeOfflineAudioContext) {
-    const oacRecords = new _WeakMap<object, { samples: number; token: object; transferred: boolean }>();
+    let liveOfflineContexts = 0;
+    type OacRecord = { samples: number; token: object; transferred: boolean; started: boolean; drained: boolean; slotToken: object; slotReleased: boolean };
+    const oacRecords = new _WeakMap<object, OacRecord>();
+    const oacRegistry = _FinalizationRegistry
+      ? new _FinalizationRegistry<number>(() => {
+          liveOfflineContexts = _MathMax(0, liveOfflineContexts - 1);
+        })
+      : null;
+    const releaseOfflineSlot = (rec: OacRecord | undefined): void => {
+      if (!rec || rec.slotReleased) return;
+      rec.slotReleased = true;
+      if (oacRegistry && _frUnregister) {
+        try {
+          _ReflectApply(_frUnregister, oacRegistry, [rec.slotToken]);
+        } catch {
+          /* ignore */
+        }
+      }
+      liveOfflineContexts = _MathMax(0, liveOfflineContexts - 1);
+    };
+    const drainUntrustedOffline = (rec: OacRecord): void => {
+      if (rec.drained) return;
+      rec.drained = true;
+      if (!rec.started) {
+        releaseOfflineSlot(rec);
+        if (!rec.transferred) {
+          rec.transferred = true;
+          budget.releaseToken(rec.token, rec.samples);
+        }
+      }
+    };
+    const registerOfflineContext = (ctx: OfflineAudioContext, samples: number, rollback: () => void): OfflineAudioContext => {
+      const token = _ObjectCreate(null) as object;
+      const slotToken = _ObjectCreate(null) as object;
+      budget.commit(ctx, samples, rollback, token);
+      if (oacRegistry && _frRegister) {
+        _ReflectApply(_frRegister, oacRegistry, [ctx, 1, slotToken]);
+      }
+      const rec: OacRecord = { samples, token, transferred: false, started: false, drained: false, slotToken, slotReleased: false };
+      _ReflectApply(_WeakMapSet, oacRecords, [ctx, rec]);
+      if (onOfflineAudioContextCreated) {
+        try {
+          onOfflineAudioContextCreated(ctx, () => drainUntrustedOffline(rec));
+        } catch {
+          /* ignore host callback error */
+        }
+      }
+      return ctx;
+    };
     const srDesc = _ObjectGetOwnPropertyDescriptor(NativeOfflineAudioContext.prototype, "startRendering");
     if (srDesc && typeof srDesc.value === "function") {
       const origStartRendering = srDesc.value as (this: OfflineAudioContext) => Promise<AudioBuffer>;
@@ -2954,92 +4392,166 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         writable: false,
         enumerable: srDesc.enumerable ?? true,
         value(this: OfflineAudioContext) {
-          const rec = _ReflectApply(_WeakMapGet, oacRecords, [this]) as { samples: number; token: object; transferred: boolean } | undefined;
+          if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
+            return new _Promise<AudioBuffer>(() => {});
+          }
+          const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
+          const rec = _ReflectApply(_WeakMapGet, oacRecords, [this]) as OacRecord | undefined;
+          if (rec && rec.drained) {
+            return new _Promise<AudioBuffer>((_res, rej) =>
+              rej(new _Error("OfflineAudioContext from a prior evaluation cannot be started.")),
+            );
+          }
+          // Duplicate `startRendering()` calls on an already-started OfflineAudioContext reject natively
+          // with `InvalidStateError`; never let a duplicate rejection release the live concurrency slot
+          // while the initial render remains active or suspended.
+          if (rec && rec.started) {
+            return gateEpochPromise(_ReflectApply(origStartRendering, this, []) as Promise<AudioBuffer>, ownerEpoch);
+          }
+          if (rec) rec.started = true;
+          let completeListener: ((ev: Event) => void) | null = null;
+          const detachCompleteListener = (): void => {
+            if (!completeListener || !_EventTargetRemoveListener) return;
+            const fn = completeListener;
+            completeListener = null;
+            try {
+              _ReflectApply(_EventTargetRemoveListener, this, ["complete", fn]);
+            } catch {
+              /* ignore */
+            }
+          };
           const transferRendered = (buf: unknown): void => {
+            detachCompleteListener();
             if (rec && buf && typeof buf === "object" && !rec.transferred) {
               rec.transferred = true;
               budget.transfer(rec.token, buf, rec.samples);
             }
+            releaseOfflineSlot(rec);
           };
-          // Register a native one-shot `complete` listener BEFORE calling `origStartRendering` so
+          // Register a persistent native `complete` listener BEFORE calling `origStartRendering` so
           // even if Promise[Symbol.species] or Promise.prototype.then is poisoned, `oncomplete`
-          // cannot receive an untracked `renderedBuffer` after `oac` is GC'd.
+          // cannot receive an untracked `renderedBuffer` after `oac` is GC'd. Require `isTrusted`
+          // (via the native `[LegacyUnforgeable]` getter) and avoid `{ once: true }` so untrusted
+          // `dispatchEvent(new OfflineAudioCompletionEvent("complete", ...))` or `new Event("complete")`
+          // cannot prematurely release the live slot, transfer the budget to a throwaway buffer,
+          // or strip the listener before the real render finishes.
           if (rec && _EventTargetAddListener) {
             try {
-              const listenerOpts = _ObjectCreate(null) as AddEventListenerOptions;
-              listenerOpts.once = true;
-              _ReflectApply(_EventTargetAddListener, this, [
-                "complete",
-                (ev: Event) => {
-                  const buf =
-                    _OacRenderedBufferGet
-                      ? _ReflectApply(_OacRenderedBufferGet, ev, [])
-                      : (ev as { renderedBuffer?: unknown }).renderedBuffer;
-                  transferRendered(buf);
-                },
-                listenerOpts,
-              ]);
+              const onComplete = (ev: Event) => {
+                if (!isTrustedAudioEvent(ev)) return;
+                let buf: unknown;
+                try {
+                  buf = _OacRenderedBufferGet
+                    ? _ReflectApply(_OacRenderedBufferGet, ev, [])
+                    : (ev as { renderedBuffer?: unknown }).renderedBuffer;
+                } catch {
+                  return;
+                }
+                transferRendered(buf);
+              };
+              completeListener = onComplete;
+              _ReflectApply(_EventTargetAddListener, this, ["complete", onComplete]);
             } catch {
+              completeListener = null;
               /* non-EventTarget mock */
             }
           }
           const promise = _ReflectApply(origStartRendering, this, []) as Promise<AudioBuffer>;
-          if (!rec) return promise;
-          // Temporarily shadow own `constructor: undefined` on `promise` so ECMA-262
-          // `SpeciesConstructor(promise, %Promise%)` returns `%Promise%` directly without
-          // reading `Promise[Symbol.species]` or `Promise.prototype.constructor`.
-          let shadowed = false;
-          try {
-            if (promise && typeof promise === "object") {
-              _ObjectDefineProperty(promise, "constructor", {
-                value: undefined,
-                configurable: true,
-                writable: true,
-                enumerable: false,
-              });
-              shadowed = true;
-            }
-            return _ReflectApply(_PromiseThen, promise, [
-              (buf: AudioBuffer) => {
-                transferRendered(buf);
-                return buf;
-              },
-            ]) as Promise<AudioBuffer>;
-          } finally {
-            if (shadowed) {
-              try {
-                _ReflectDeleteProperty(promise, "constructor");
-              } catch {
-                /* ignore */
+          if (!rec) return gateEpochPromise(promise, ownerEpoch);
+          const tracked = safePromiseThen(
+            promise,
+            (buf: AudioBuffer) => {
+              transferRendered(buf);
+              if (!isAsyncEpochCurrent(ownerEpoch)) {
+                return undefined as unknown as AudioBuffer;
               }
-            }
-          }
+              return buf;
+            },
+            (err: unknown) => {
+              detachCompleteListener();
+              releaseOfflineSlot(rec);
+              throw err;
+            },
+          ) as Promise<AudioBuffer>;
+          return gateEpochPromise(tracked, ownerEpoch);
         },
       });
+    }
+    if (disableOfflineSuspend) {
+      const suspDesc = _ObjectGetOwnPropertyDescriptor(NativeOfflineAudioContext.prototype, "suspend");
+      if (suspDesc && typeof suspDesc.value === "function" && suspDesc.configurable !== false) {
+        _ObjectDefineProperty(NativeOfflineAudioContext.prototype, "suspend", {
+          configurable: false,
+          writable: false,
+          enumerable: suspDesc.enumerable ?? true,
+          value() {
+            throw new _Error("OfflineAudioContext.suspend() is disabled in this sandboxed frame.");
+          },
+        });
+      }
+    }
+    if (asyncEpoch) {
+      for (const methodName of (disableOfflineSuspend ? (["resume"] as const) : (["suspend", "resume"] as const))) {
+        const mDesc = _ObjectGetOwnPropertyDescriptor(NativeOfflineAudioContext.prototype, methodName);
+        if (mDesc && typeof mDesc.value === "function" && mDesc.configurable !== false) {
+          const origMethod = mDesc.value as (this: OfflineAudioContext, ...args: unknown[]) => Promise<void>;
+          _ObjectDefineProperty(NativeOfflineAudioContext.prototype, methodName, {
+            configurable: false,
+            writable: false,
+            enumerable: mDesc.enumerable ?? true,
+            value(this: OfflineAudioContext, ...args: unknown[]) {
+              if (asyncEpoch.isActive && !asyncEpoch.isActive()) {
+                return new _Promise<void>(() => {});
+              }
+              const ownerEpoch = asyncEpoch.getEpoch();
+              const p = _ReflectApply(origMethod, this, args) as Promise<void>;
+              return gateEpochPromise(p, ownerEpoch);
+            },
+          });
+        }
+      }
     }
 
     const CappedOfflineAudioContext: typeof OfflineAudioContext = new _Proxy(NativeOfflineAudioContext, {
       construct(target, argArray, newTarget): OfflineAudioContext {
         const nt = newTarget === CappedOfflineAudioContext ? target : newTarget;
+        if (allowUntrustedContext && !allowUntrustedContext()) {
+          throw new _Error("OfflineAudioContext creation is disabled while no evaluation is active.");
+        }
+        if (liveOfflineContexts >= maxLiveOfflineAudioContexts) {
+          throw new _RangeError(
+            `Active OfflineAudioContext limit exceeded (maximum ${maxLiveOfflineAudioContexts} open contexts).`,
+          );
+        }
         if (argArray.length === 1 && isWebIdlObject(argArray[0])) {
           const rec = argArray[0] as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
-          const hasCh = rec.numberOfChannels !== undefined;
-          const ch = hasCh ? _Number(rec.numberOfChannels) : 1;
+          // Read each WebIDL dictionary member ONCE before coercion so getters cannot mutate values
+          // between checks, and re-verify liveOfflineContexts AFTER coercions against re-entrant spawns.
+          const rawCh = rec.numberOfChannels;
+          const hasCh = rawCh !== undefined;
+          const ch = hasCh ? _Number(rawCh) : 1;
           const len = _Number(rec.length);
           const sr = _Number(rec.sampleRate);
+          if (allowUntrustedContext && !allowUntrustedContext()) {
+            throw new _Error("OfflineAudioContext creation is disabled while no evaluation is active.");
+          }
+          if (liveOfflineContexts >= maxLiveOfflineAudioContexts) {
+            throw new _RangeError(
+              `Active OfflineAudioContext limit exceeded (maximum ${maxLiveOfflineAudioContexts} open contexts).`,
+            );
+          }
           const samples = computeAudioSampleCount(ch, len);
           const rollback = budget.reserve(samples, "OfflineAudioContext");
           if (hasCh) clean.numberOfChannels = ch;
           clean.length = len;
           clean.sampleRate = sr;
+          liveOfflineContexts++;
           try {
             const ctx = _ReflectConstruct(target, [clean], nt) as OfflineAudioContext;
-            const token = _ObjectCreate(null) as object;
-            budget.commit(ctx, samples, rollback, token);
-            _ReflectApply(_WeakMapSet, oacRecords, [ctx, { samples, token, transferred: false }]);
-            return ctx;
+            return registerOfflineContext(ctx, samples, rollback);
           } catch (err) {
+            liveOfflineContexts = _MathMax(0, liveOfflineContexts - 1);
             rollback();
             throw err;
           }
@@ -3048,15 +4560,22 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           const ch = _Number(argArray[0]);
           const len = _Number(argArray[1]);
           const sr = _Number(argArray[2]);
+          if (allowUntrustedContext && !allowUntrustedContext()) {
+            throw new _Error("OfflineAudioContext creation is disabled while no evaluation is active.");
+          }
+          if (liveOfflineContexts >= maxLiveOfflineAudioContexts) {
+            throw new _RangeError(
+              `Active OfflineAudioContext limit exceeded (maximum ${maxLiveOfflineAudioContexts} open contexts).`,
+            );
+          }
           const samples = computeAudioSampleCount(ch, len);
           const rollback = budget.reserve(samples, "OfflineAudioContext");
+          liveOfflineContexts++;
           try {
             const ctx = _ReflectConstruct(target, [ch, len, sr], nt) as OfflineAudioContext;
-            const token = _ObjectCreate(null) as object;
-            budget.commit(ctx, samples, rollback, token);
-            _ReflectApply(_WeakMapSet, oacRecords, [ctx, { samples, token, transferred: false }]);
-            return ctx;
+            return registerOfflineContext(ctx, samples, rollback);
           } catch (err) {
+            liveOfflineContexts = _MathMax(0, liveOfflineContexts - 1);
             rollback();
             throw err;
           }
@@ -3127,15 +4646,18 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
 
   const sanitizeAudioNodeOptions = (rec: Record<string, unknown>, clean: Record<string, unknown>): number | undefined => {
     let chCount: number | undefined;
-    if (rec.channelCount !== undefined) {
+    const rawChCount = rec.channelCount;
+    if (rawChCount !== undefined) {
       // Per WebIDL, AudioNodeOptions.channelCount is `unsigned long` (ToUint32); normalize before
       // budget calculation and native forwarding so negative values cannot wrap to 32 channels.
-      const raw = _Number(rec.channelCount);
+      const raw = _Number(rawChCount);
       chCount = _isFinite(raw) ? raw >>> 0 : raw;
       clean.channelCount = chCount;
     }
-    if (rec.channelCountMode !== undefined) clean.channelCountMode = _String(rec.channelCountMode);
-    if (rec.channelInterpretation !== undefined) clean.channelInterpretation = _String(rec.channelInterpretation);
+    const rawChMode = rec.channelCountMode;
+    if (rawChMode !== undefined) clean.channelCountMode = _String(rawChMode);
+    const rawChInterp = rec.channelInterpretation;
+    if (rawChInterp !== undefined) clean.channelInterpretation = _String(rawChInterp);
     return chCount;
   };
 
@@ -3156,6 +4678,31 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     return _MathCeil(maxDelayTime * sampleRate) * ch;
   };
 
+  const sealSafeSequence = <T extends ArrayLike<number>>(seq: T, count: number): T => {
+    _ObjectDefineProperty(seq, _SymbolIterator, {
+      configurable: false,
+      writable: false,
+      enumerable: false,
+      value() {
+        let idx = 0;
+        const iter = _ObjectCreate(null) as { next: () => { value: number | undefined; done: boolean } };
+        iter.next = () => {
+          const res = _ObjectCreate(null) as { value: number | undefined; done: boolean };
+          if (idx < count) {
+            res.value = seq[idx++];
+            res.done = false;
+          } else {
+            res.value = undefined;
+            res.done = true;
+          }
+          return res;
+        };
+        return iter;
+      },
+    });
+    return seq;
+  };
+
   const sanitizeFloat32Sequence = (value: unknown, maxLen: number, label: string): unknown => {
     if (value === undefined || !_Float32Array) return value;
     const taLen = readTypedArrayLength(value);
@@ -3166,15 +4713,19 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       const copy = new _Float32Array(taLen);
       const src = value as ArrayLike<number>;
       for (let i = 0; i < taLen; i++) copy[i] = _Number(src[i]);
-      return copy;
+      return sealSafeSequence(copy, taLen);
     }
     if (_ArrayIsArray(value)) {
-      if (value.length > maxLen) {
-        throw new _RangeError(`${label} length (${value.length}) exceeds maximum ${maxLen}.`);
+      // Read `.length` once so a Proxy/getter array cannot pass the cap check on the first read
+      // and return an oversized length on allocation or grow unboundedly during iteration.
+      const rawLen = _Number(value.length);
+      if (!_isFinite(rawLen) || rawLen < 0 || rawLen > maxLen) {
+        throw new _RangeError(`${label} length (${rawLen}) exceeds maximum ${maxLen}.`);
       }
-      const copy = new _Float32Array(value.length);
-      for (let i = 0; i < value.length; i++) copy[i] = _Number(value[i]);
-      return copy;
+      const len = rawLen >>> 0;
+      const copy = new _Float32Array(len);
+      for (let i = 0; i < len; i++) copy[i] = _Number(value[i]);
+      return sealSafeSequence(copy, len);
     }
     if (isWebIdlObject(value)) {
       const iterFn = (value as Record<PropertyKey, unknown>)[_SymbolIterator];
@@ -3197,7 +4748,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         }
         const out = new _Float32Array(count);
         for (let i = 0; i < count; i++) out[i] = buf[i];
-        return out;
+        return sealSafeSequence(out, count);
       }
     }
     return value;
@@ -3205,10 +4756,80 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const sanitizePeriodicWaveSequence = (value: unknown, label: string): unknown =>
     sanitizeFloat32Sequence(value, maxPeriodicWaveLength, label);
 
+  const MAX_IIR_FILTER_COEFFS = 20;
+  const sanitizeDoubleSequence = (value: unknown, maxLen: number, label: string): unknown => {
+    if (value === undefined || !_Float64Array) return value;
+    const taLen = readTypedArrayLength(value);
+    if (taLen !== null) {
+      if (taLen > maxLen) {
+        throw new _RangeError(`${label} length (${taLen}) exceeds maximum ${maxLen}.`);
+      }
+      const copy = new _Float64Array(taLen);
+      const src = value as ArrayLike<number>;
+      for (let i = 0; i < taLen; i++) copy[i] = _Number(src[i]);
+      return sealSafeSequence(copy, taLen);
+    }
+    if (_ArrayIsArray(value)) {
+      const rawLen = _Number(value.length);
+      if (!_isFinite(rawLen) || rawLen < 0 || rawLen > maxLen) {
+        throw new _RangeError(`${label} length (${rawLen}) exceeds maximum ${maxLen}.`);
+      }
+      const len = rawLen >>> 0;
+      const copy = new _Float64Array(len);
+      for (let i = 0; i < len; i++) copy[i] = _Number(value[i]);
+      return sealSafeSequence(copy, len);
+    }
+    if (isWebIdlObject(value)) {
+      const iterFn = (value as Record<PropertyKey, unknown>)[_SymbolIterator];
+      if (typeof iterFn === "function") {
+        const iter = _ReflectApply(iterFn as () => Iterator<unknown>, value, []);
+        const buf = new _Float64Array(maxLen);
+        let count = 0;
+        while (true) {
+          const step = iter.next();
+          if (step.done) break;
+          if (count >= maxLen) {
+            try {
+              iter.return?.();
+            } catch {
+              /* ignore */
+            }
+            throw new _RangeError(`${label} length exceeds maximum ${maxLen}.`);
+          }
+          buf[count++] = _Number(step.value);
+        }
+        const out = new _Float64Array(count);
+        for (let i = 0; i < count; i++) out[i] = buf[i];
+        return sealSafeSequence(out, count);
+      }
+    }
+    return value;
+  };
+
   // --- DelayNode, createDelay, createFeedbackDelay, adjustLength, and AudioNode.channelCount/Mode ---
 
   type DelayMeta = { maxDelayTime: number; sampleRate: number; channelCount: number; channelCountMode: string };
   const delayMeta = new _WeakMap<object, DelayMeta>();
+  type WorkletMeta = {
+    numIn: number;
+    numOut: number;
+    outChTotal: number | null;
+    channelCount: number;
+    channelCountMode: string;
+  };
+  const workletMeta = new _WeakMap<object, WorkletMeta>();
+  const computeAudioWorkletSamples = (
+    numIn: number,
+    numOut: number,
+    outChTotal: number | null,
+    channelCount: number,
+    channelCountMode: string,
+  ): number => {
+    const clampedCh = _isFinite(channelCount) && channelCount > 0 ? _MathMin(32, _MathFloor(channelCount)) : 2;
+    const busCh = channelCountMode === "max" ? 32 : clampedCh;
+    const totalChannels = _MathMax(1, numIn * busCh + (outChTotal !== null ? outChTotal : numOut * busCh));
+    return computeAudioSampleCount(totalChannels, AUDIO_WORKLET_NODE_SAMPLES_PER_CHANNEL);
+  };
   let origAudioNodeChannelCountSet: ((value: unknown) => void) | undefined;
   let origAudioNodeChannelCountModeSet: ((value: unknown) => void) | undefined;
 
@@ -3226,18 +4847,22 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         },
         set(this: AudioNode, value: unknown) {
           const meta = _ReflectApply(_WeakMapGet, delayMeta, [this]) as DelayMeta | undefined;
-          if (!meta) {
+          const wMeta = !meta ? (_ReflectApply(_WeakMapGet, workletMeta, [this]) as WorkletMeta | undefined) : undefined;
+          if (!meta && !wMeta) {
             _ReflectApply(origSet, this, [value]);
             return;
           }
           const rawCc = _Number(value);
           // Per WebIDL, AudioNode.channelCount is `unsigned long` (ToUint32).
           const cc = _isFinite(rawCc) ? rawCc >>> 0 : rawCc;
-          const nextSamples = computeDelaySamples(meta.maxDelayTime, meta.sampleRate, cc, meta.channelCountMode);
-          const update = budget.prepareObjectUpdate(this, nextSamples, "DelayNode");
+          const nextSamples = meta
+            ? computeDelaySamples(meta.maxDelayTime, meta.sampleRate, cc, meta.channelCountMode)
+            : computeAudioWorkletSamples(wMeta!.numIn, wMeta!.numOut, wMeta!.outChTotal, cc, wMeta!.channelCountMode);
+          const update = budget.prepareObjectUpdate(this, nextSamples, meta ? "DelayNode" : "AudioWorkletNode");
           try {
             _ReflectApply(origSet, this, [cc]);
-            meta.channelCount = cc;
+            if (meta) meta.channelCount = cc;
+            else wMeta!.channelCount = cc;
             update.commit();
           } catch (err) {
             update.rollback();
@@ -3259,7 +4884,8 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         },
         set(this: AudioNode, value: unknown) {
           const meta = _ReflectApply(_WeakMapGet, delayMeta, [this]) as DelayMeta | undefined;
-          if (!meta) {
+          const wMeta = !meta ? (_ReflectApply(_WeakMapGet, workletMeta, [this]) as WorkletMeta | undefined) : undefined;
+          if (!meta && !wMeta) {
             _ReflectApply(origModeSet, this, [value]);
             return;
           }
@@ -3270,13 +4896,16 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             _ReflectApply(origModeSet, this, [mode]);
             return;
           }
-          const nextSamples = computeDelaySamples(meta.maxDelayTime, meta.sampleRate, meta.channelCount, mode);
-          const update = budget.prepareObjectUpdate(this, nextSamples, "DelayNode");
+          const nextSamples = meta
+            ? computeDelaySamples(meta.maxDelayTime, meta.sampleRate, meta.channelCount, mode)
+            : computeAudioWorkletSamples(wMeta!.numIn, wMeta!.numOut, wMeta!.outChTotal, wMeta!.channelCount, mode);
+          const update = budget.prepareObjectUpdate(this, nextSamples, meta ? "DelayNode" : "AudioWorkletNode");
           try {
             _ReflectApply(origModeSet, this, [mode]);
             const actualMode = _String(_ReflectApply(origModeGet, this, []));
             if (actualMode === mode) {
-              meta.channelCountMode = actualMode;
+              if (meta) meta.channelCountMode = actualMode;
+              else wMeta!.channelCountMode = actualMode;
               update.commit();
             } else {
               update.rollback();
@@ -3494,11 +5123,14 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               value: (t: unknown) => {
                 const startT = _Number(t) + getParamVal(delayTimeParam);
                 const val = getParamVal(delayGainParam);
-                if (origParamSetValAtTime) {
+                const setAtTimeFn = guardedParamSetValAtTime ?? origParamSetValAtTime;
+                if (setAtTimeFn) {
                   try {
-                    _ReflectApply(origParamSetValAtTime, delayGainParam, [val, startT]);
+                    _ReflectApply(setAtTimeFn, delayGainParam, [val, startT]);
                     return;
-                  } catch {
+                  } catch (err) {
+                    // Propagate RangeError from AudioParam timeline budget enforcement instead of falling back.
+                    if (err instanceof _RangeError) throw err;
                     /* fall back for mock AudioParam */
                   }
                 }
@@ -3607,8 +5239,8 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             safeConnect(root, f);
             safeConnect(f, g);
             safeConnect(g, makeupGain);
-            filters[filters.length] = f;
-            gains[gains.length] = g;
+            pushArr(filters, f);
+            pushArr(gains, g);
           }
           setParamVal(readParam(makeupGain, origGainParamGet, "gain"), 8);
           _ObjectDefineProperty(root, "makeupGain", { value: makeupGain, writable: true, configurable: true, enumerable: true });
@@ -3706,7 +5338,8 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           if (arguments.length >= 3 && isWebIdlObject(constraints)) {
             const cleanConstraints = _ObjectCreate(null) as Record<string, unknown>;
             const rec = constraints as Record<string, unknown>;
-            if (rec.disableNormalization !== undefined) cleanConstraints.disableNormalization = _Boolean(rec.disableNormalization);
+            const rawDisableNorm = rec.disableNormalization;
+            if (rawDisableNorm !== undefined) cleanConstraints.disableNormalization = _Boolean(rawDisableNorm);
             fwd = [cleanReal, cleanImag, cleanConstraints];
           } else {
             fwd = [cleanReal, cleanImag];
@@ -3720,6 +5353,22 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             rollback();
             throw err;
           }
+        },
+      });
+    }
+
+    const ciirDesc = _ObjectGetOwnPropertyDescriptor(proto, "createIIRFilter");
+    if (ciirDesc && typeof ciirDesc.value === "function" && ciirDesc.configurable !== false) {
+      const origCreateIirFilter = ciirDesc.value as (...args: unknown[]) => IIRFilterNode;
+      _ObjectDefineProperty(proto, "createIIRFilter", {
+        configurable: false,
+        writable: false,
+        enumerable: ciirDesc.enumerable ?? true,
+        value(this: BaseAudioContext, feedforward: unknown, feedback: unknown) {
+          if (arguments.length < 2) return _ReflectApply(origCreateIirFilter, this, arguments);
+          const cleanFf = sanitizeDoubleSequence(feedforward, MAX_IIR_FILTER_COEFFS, "IIRFilterNode feedforward");
+          const cleanFb = sanitizeDoubleSequence(feedback, MAX_IIR_FILTER_COEFFS, "IIRFilterNode feedback");
+          return _ReflectApply(origCreateIirFilter, this, [cleanFf, cleanFb]);
         },
       });
     }
@@ -3788,6 +5437,241 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         },
       });
     }
+
+    const cpDesc = _ObjectGetOwnPropertyDescriptor(proto, "createPanner");
+    if (cpDesc && typeof cpDesc.value === "function" && cpDesc.configurable !== false) {
+      const origCreatePanner = cpDesc.value as (...args: unknown[]) => PannerNode;
+      _ObjectDefineProperty(proto, "createPanner", {
+        configurable: false,
+        writable: false,
+        enumerable: cpDesc.enumerable ?? true,
+        value(this: BaseAudioContext) {
+          const sr = readContextSampleRate(this);
+          const node = _ReflectApply(origCreatePanner, this, arguments) as PannerNode;
+          if (node && typeof node === "object") {
+            _ReflectApply(_WeakMapSet, pannerState, [node, { isHrtf: false, sampleRate: sr }]);
+          }
+          return node;
+        },
+      });
+    }
+  }
+
+  // --- PannerNode & PannerNode.prototype.panningModel (HRTF FFTConvolver & per-sampleRate HRTFDatabase caps) ---
+  const reserveHrtfDatabase = (sampleRate: number, label: string): { commit: () => void; rollback: () => void } => {
+    // Key by WebIDL float32 (`Math.fround`) rather than `Math.floor` to match Blink's
+    // `HRTFDatabaseLoader::CreateAndLoadAsynchronouslyIfNecessary(float sample_rate)` LoaderMap,
+    // preventing fractional sample rates (e.g. 3000 + i/1024) from collapsing into one bucket.
+    const srKey = _isFinite(sampleRate) && sampleRate > 0 ? _MathFround(sampleRate) : 48_000;
+    let entry = _ReflectApply(_MapGet, hrtfSampleRates, [srKey]) as
+      | { pending: number; committed: boolean; rollback: () => void }
+      | undefined;
+    if (entry) {
+      entry.pending++;
+    } else {
+      const currentRates = _MapSizeGet ? (_ReflectApply(_MapSizeGet, hrtfSampleRates, []) as number) : hrtfSampleRates.size;
+      if (currentRates >= maxHrtfSampleRates) {
+        throw new _RangeError(`${label} HRTF distinct sample rate limit (${maxHrtfSampleRates}) exceeded.`);
+      }
+      const dbRollback = budget.reserve(HRTF_DATABASE_SAMPLES, `${label} HRTFDatabase`);
+      entry = { pending: 1, committed: false, rollback: dbRollback };
+      _ReflectApply(_MapSet, hrtfSampleRates, [srKey, entry]);
+    }
+    let settled = false;
+    return {
+      commit() {
+        if (settled) return;
+        settled = true;
+        entry!.committed = true;
+        if (entry!.pending > 0) entry!.pending--;
+      },
+      rollback() {
+        if (settled) return;
+        settled = true;
+        if (entry!.pending > 0) entry!.pending--;
+        // Never delete `srKey` or refund `HRTF_DATABASE_SAMPLES` if any other call already
+        // committed or still holds a pending reservation for this sample rate.
+        if (!entry!.committed && entry!.pending === 0) {
+          _ReflectApply(_MapDelete, hrtfSampleRates, [srKey]);
+          entry!.rollback();
+        }
+      },
+    };
+  };
+
+  const NativePannerNode = typeof PannerNode !== "undefined" ? PannerNode : undefined;
+  if (NativePannerNode) {
+    const pmDesc = _ObjectGetOwnPropertyDescriptor(NativePannerNode.prototype, "panningModel");
+    if (pmDesc?.get && pmDesc.set && pmDesc.configurable !== false) {
+      const origPmGet = pmDesc.get;
+      const origPmSet = pmDesc.set;
+      _ObjectDefineProperty(NativePannerNode.prototype, "panningModel", {
+        configurable: false,
+        enumerable: pmDesc.enumerable ?? true,
+        get(this: PannerNode) {
+          return _ReflectApply(origPmGet, this, []);
+        },
+        set(this: PannerNode, value: unknown) {
+          const nextModel = _String(value);
+          const st = _ReflectApply(_WeakMapGet, pannerState, [this]) as
+            | { isHrtf: boolean; sampleRate: number }
+            | undefined;
+          const wasHrtf = st ? st.isHrtf : _ReflectApply(origPmGet, this, []) === "HRTF";
+          if (nextModel === "HRTF" && !wasHrtf) {
+            let sr = st?.sampleRate ?? 48_000;
+            if (!st && audioNodeContextGet) {
+              try {
+                sr = readContextSampleRate(_ReflectApply(audioNodeContextGet, this, []));
+              } catch {
+                /* keep default */
+              }
+            }
+            const dbReservation = reserveHrtfDatabase(sr, "PannerNode.panningModel");
+            let update: ReturnType<typeof budget.prepareObjectUpdate>;
+            try {
+              update = budget.prepareObjectUpdate(this, HRTF_PANNER_NODE_SAMPLES, "PannerNode.panningModel");
+            } catch (err) {
+              dbReservation.rollback();
+              throw err;
+            }
+            try {
+              _ReflectApply(origPmSet, this, [nextModel]);
+              dbReservation.commit();
+              update.commit();
+              if (st) {
+                st.isHrtf = true;
+              } else {
+                _ReflectApply(_WeakMapSet, pannerState, [this, { isHrtf: true, sampleRate: sr }]);
+              }
+            } catch (err) {
+              update.rollback();
+              dbReservation.rollback();
+              throw err;
+            }
+            return;
+          }
+          _ReflectApply(origPmSet, this, [nextModel]);
+          // Per WebIDL §3.2.15, assigning an invalid enum value (anything other than "equalpower" or "HRTF")
+          // is silently ignored by Blink and leaves native HRTFPanner buffers allocated. Only release when
+          // the transition to "equalpower" actually took effect.
+          if (nextModel === "equalpower" && wasHrtf) {
+            let actualModel: unknown = "HRTF";
+            try {
+              actualModel = _ReflectApply(origPmGet, this, []);
+            } catch {
+              actualModel = "HRTF";
+            }
+            if (actualModel !== "HRTF") {
+              budget.releaseObject(this);
+              if (st) st.isHrtf = false;
+            }
+          }
+        },
+      });
+    }
+
+    const CappedPannerNode: typeof PannerNode = new _Proxy(NativePannerNode, {
+      construct(target, argArray, newTarget): PannerNode {
+        const nt = newTarget === CappedPannerNode ? target : newTarget;
+        if (argArray.length < 1) return _ReflectConstruct(target, argArray, nt) as PannerNode;
+        const ctx = argArray[0];
+        const sr = readContextSampleRate(ctx);
+        let isHrtf = false;
+        let fwd: unknown[] = [ctx];
+        const rawOpts = argArray[1];
+        if (argArray.length >= 2 && rawOpts !== undefined && rawOpts !== null) {
+          if (!isWebIdlObject(rawOpts)) {
+            throw new _TypeError("Failed to construct 'PannerNode': The provided value is not of type 'PannerOptions'.");
+          }
+          const rec = rawOpts as Record<string, unknown>;
+          const clean = _ObjectCreate(null) as Record<string, unknown>;
+          const rawPm = rec.panningModel;
+          if (rawPm !== undefined) {
+            const pm = _String(rawPm);
+            clean.panningModel = pm;
+            isHrtf = pm === "HRTF";
+          }
+          const rawDm = rec.distanceModel;
+          if (rawDm !== undefined) clean.distanceModel = _String(rawDm);
+          const pannerNumKeys = [
+            "positionX",
+            "positionY",
+            "positionZ",
+            "orientationX",
+            "orientationY",
+            "orientationZ",
+            "refDistance",
+            "maxDistance",
+            "rolloffFactor",
+            "coneInnerAngle",
+            "coneOuterAngle",
+            "coneOuterGain",
+          ] as const;
+          for (let pki = 0; pki < pannerNumKeys.length; pki++) {
+            const numKey = pannerNumKeys[pki];
+            const rawNum = rec[numKey];
+            if (rawNum !== undefined) clean[numKey] = _Number(rawNum);
+          }
+          sanitizeAudioNodeOptions(rec, clean);
+          fwd = [ctx, clean];
+        }
+        if (!isHrtf) {
+          const node = _ReflectConstruct(target, fwd, nt) as PannerNode;
+          _ReflectApply(_WeakMapSet, pannerState, [node, { isHrtf: false, sampleRate: sr }]);
+          return node;
+        }
+        // Resolve `newTarget.prototype` BEFORE reserving the HRTF database so a hostile
+        // `newTarget.prototype` getter cannot re-enter `PannerNode` construction while a
+        // provisional `hrtfSampleRates` reservation is in flight.
+        let customProto: object | null = null;
+        if (nt !== target) {
+          const rawProto = (nt as { prototype?: unknown }).prototype;
+          if (rawProto && (typeof rawProto === "object" || typeof rawProto === "function")) {
+            customProto = rawProto as object;
+          }
+        }
+        const dbReservation = reserveHrtfDatabase(sr, "PannerNode");
+        let nodeRollback: () => void;
+        try {
+          nodeRollback = budget.reserve(HRTF_PANNER_NODE_SAMPLES, "PannerNode");
+        } catch (err) {
+          dbReservation.rollback();
+          throw err;
+        }
+        try {
+          const node = _ReflectConstruct(target, fwd, target) as PannerNode;
+          if (customProto && customProto !== target.prototype) {
+            _ObjectSetPrototypeOf(node, customProto);
+          }
+          dbReservation.commit();
+          budget.commitObject(node, HRTF_PANNER_NODE_SAMPLES, nodeRollback);
+          _ReflectApply(_WeakMapSet, pannerState, [node, { isHrtf: true, sampleRate: sr }]);
+          return node;
+        } catch (err) {
+          nodeRollback();
+          dbReservation.rollback();
+          throw err;
+        }
+      },
+    });
+    const pCtorDesc = _ObjectGetOwnPropertyDescriptor(NativePannerNode.prototype, "constructor");
+    if (!pCtorDesc || pCtorDesc.configurable !== false) {
+      _ObjectDefineProperty(NativePannerNode.prototype, "constructor", {
+        value: CappedPannerNode,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+    const pGDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "PannerNode");
+    if (!pGDesc || pGDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "PannerNode", {
+        value: CappedPannerNode,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
   }
 
   const NativeDelayNode = typeof DelayNode !== "undefined" ? DelayNode : undefined;
@@ -3812,14 +5696,16 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         } else if (typeof rawOpts === "object" || typeof rawOpts === "function") {
           const rec = rawOpts as unknown as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
-          if (rec.maxDelayTime !== undefined) {
-            mdt = _Number(rec.maxDelayTime);
+          const rawMdt = rec.maxDelayTime;
+          if (rawMdt !== undefined) {
+            mdt = _Number(rawMdt);
             if (!_isFinite(mdt) || mdt > maxDelaySeconds) {
               throw new _RangeError(`DelayNode maxDelayTime (${mdt}s) exceeds maximum ${maxDelaySeconds}s.`);
             }
             clean.maxDelayTime = mdt;
           }
-          if (rec.delayTime !== undefined) clean.delayTime = _Number(rec.delayTime);
+          const rawDelayTime = rec.delayTime;
+          if (rawDelayTime !== undefined) clean.delayTime = _Number(rawDelayTime);
           chCount = sanitizeAudioNodeOptions(rec, clean);
           if (clean.channelCountMode !== undefined) {
             mode = clean.channelCountMode as string;
@@ -3886,14 +5772,22 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           return _ReflectApply(origGet, this, []);
         },
         set(this: ConvolverNode, value: AudioBuffer | null) {
-          const samples = value ? readAudioBufferSamples(value) * CONVOLVER_IR_SAMPLE_MULTIPLIER : 0;
-          const update = budget.prepareObjectUpdate(this, samples, "ConvolverNode");
+          let samples: number;
+          let update: ReturnType<typeof budget.prepareObjectUpdate>;
+          try {
+            samples = value ? readAudioBufferSamples(value) * CONVOLVER_IR_SAMPLE_MULTIPLIER : 0;
+            update = budget.prepareObjectUpdate(this, samples, "ConvolverNode");
+          } catch (err) {
+            onConvolverBufferError?.(this, err);
+            throw err;
+          }
           try {
             _ReflectApply(origSet, this, [value]);
             update.commit();
             onConvolverBufferSet?.(this, value);
           } catch (err) {
             update.rollback();
+            onConvolverBufferError?.(this, err);
             throw err;
           }
         },
@@ -3910,11 +5804,13 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         const rec = argArray[1] as Record<string, unknown>;
         const clean = _ObjectCreate(null) as Record<string, unknown>;
         let buf: unknown = undefined;
-        if (rec.buffer !== undefined) {
-          buf = rec.buffer;
+        const rawBuf = rec.buffer;
+        if (rawBuf !== undefined) {
+          buf = rawBuf;
           clean.buffer = buf;
         }
-        if (rec.disableNormalization !== undefined) clean.disableNormalization = _Boolean(rec.disableNormalization);
+        const rawDisableNorm = rec.disableNormalization;
+        if (rawDisableNorm !== undefined) clean.disableNormalization = _Boolean(rawDisableNorm);
         sanitizeAudioNodeOptions(rec, clean);
         const samples = buf ? readAudioBufferSamples(buf) * CONVOLVER_IR_SAMPLE_MULTIPLIER : 0;
         const rollback = budget.reserve(samples, "ConvolverNode");
@@ -3997,16 +5893,18 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         const rec = argArray[1] as Record<string, unknown>;
         const clean = _ObjectCreate(null) as Record<string, unknown>;
         let curveVal: unknown = undefined;
-        if (rec.curve !== undefined) {
+        const rawCurve = rec.curve;
+        if (rawCurve !== undefined) {
           // WaveShaperOptions.curve accepts WebIDL `sequence<float>` (TypedArray, Array, or iterable);
           // single-pass copy enforces maxWaveShaperCurveLength and blocks array/iterable bypasses & TOCTOU.
           curveVal =
-            rec.curve === null
+            rawCurve === null
               ? null
-              : sanitizeFloat32Sequence(rec.curve, maxWaveShaperCurveLength, "WaveShaperNode curve");
+              : sanitizeFloat32Sequence(rawCurve, maxWaveShaperCurveLength, "WaveShaperNode curve");
           clean.curve = curveVal;
         }
-        if (rec.oversample !== undefined) clean.oversample = _String(rec.oversample);
+        const rawOversample = rec.oversample;
+        if (rawOversample !== undefined) clean.oversample = _String(rawOversample);
         sanitizeAudioNodeOptions(rec, clean);
         const samples = checkCurveSamples(curveVal);
         const rollback = budget.reserve(samples, "WaveShaperNode");
@@ -4088,13 +5986,17 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         if (argArray.length >= 2 && isWebIdlObject(rawOpts)) {
           const rec = rawOpts as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
-          if (rec.fftSize !== undefined) {
-            fftSize = _Number(rec.fftSize);
+          const rawFftSize = rec.fftSize;
+          if (rawFftSize !== undefined) {
+            fftSize = _Number(rawFftSize);
             clean.fftSize = _isFinite(fftSize) && fftSize >= 0 && fftSize <= 32768 ? fftSize >>> 0 : fftSize;
           }
-          if (rec.minDecibels !== undefined) clean.minDecibels = _Number(rec.minDecibels);
-          if (rec.maxDecibels !== undefined) clean.maxDecibels = _Number(rec.maxDecibels);
-          if (rec.smoothingTimeConstant !== undefined) clean.smoothingTimeConstant = _Number(rec.smoothingTimeConstant);
+          const rawMinDb = rec.minDecibels;
+          if (rawMinDb !== undefined) clean.minDecibels = _Number(rawMinDb);
+          const rawMaxDb = rec.maxDecibels;
+          if (rawMaxDb !== undefined) clean.maxDecibels = _Number(rawMaxDb);
+          const rawSmooth = rec.smoothingTimeConstant;
+          if (rawSmooth !== undefined) clean.smoothingTimeConstant = _Number(rawSmooth);
           sanitizeAudioNodeOptions(rec, clean);
           fwd = [ctx, clean];
         } else {
@@ -4185,7 +6087,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
                 st = { curves: [], curveSamples: 0, scalarTimes: [] };
                 _ReflectApply(_WeakMapSet, paramSchedules, [this, st]);
               }
-              st.curves[st.curves.length] = { startTime: start, samples };
+              pushArr(st.curves, { startTime: start, samples });
               st.curveSamples += samples;
             }
             return ret;
@@ -4204,52 +6106,56 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       const desc = _ObjectGetOwnPropertyDescriptor(AudioParam.prototype, method);
       if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
       const orig = desc.value as (...args: unknown[]) => AudioParam;
+      const wrapped = function (this: AudioParam, a0: unknown, a1: unknown, a2?: unknown) {
+        if (arguments.length < arity || !this || typeof this !== "object") {
+          return _ReflectApply(orig, this, arguments);
+        }
+        const v = _Number(a0);
+        const t = _Number(a1);
+        const fwd = arity === 3 ? [v, t, _Number(a2)] : [v, t];
+        const st = _ReflectApply(_WeakMapGet, paramSchedules, [this]) as ParamScheduleState | undefined;
+        const prevScalar = st ? st.scalarTimes.length : 0;
+        if (prevScalar >= maxParamTimelineEvents) {
+          throw new _RangeError(
+            `AudioParam.${method} exceeds maximum scheduled timeline events (${maxParamTimelineEvents}).`,
+          );
+        }
+        const nextScalar = prevScalar + 1;
+        const prevScalarBudget = scalarBudgetSamples(prevScalar);
+        const nextScalarBudget = scalarBudgetSamples(nextScalar);
+        const update =
+          nextScalarBudget !== prevScalarBudget
+            ? budget.prepareObjectUpdate(this, (st ? st.curveSamples : 0) + nextScalarBudget, `AudioParam.${method}`)
+            : null;
+        try {
+          const ret = _ReflectApply(orig, this, fwd);
+          update?.commit();
+          if (st) {
+            pushArr(st.scalarTimes, t);
+          } else {
+            _ReflectApply(_WeakMapSet, paramSchedules, [
+              this,
+              {
+                curves: [],
+                curveSamples: 0,
+                scalarTimes: [t],
+              },
+            ]);
+          }
+          return ret;
+        } catch (err) {
+          update?.rollback();
+          throw err;
+        }
+      };
+      if (method === "setValueAtTime") {
+        guardedParamSetValAtTime = wrapped as (this: AudioParam, value: number, startTime: number) => AudioParam;
+      }
       _ObjectDefineProperty(AudioParam.prototype, method, {
         configurable: false,
         writable: false,
         enumerable: desc.enumerable ?? true,
-        value(this: AudioParam, a0: unknown, a1: unknown, a2?: unknown) {
-          if (arguments.length < arity || !this || typeof this !== "object") {
-            return _ReflectApply(orig, this, arguments);
-          }
-          const v = _Number(a0);
-          const t = _Number(a1);
-          const fwd = arity === 3 ? [v, t, _Number(a2)] : [v, t];
-          const st = _ReflectApply(_WeakMapGet, paramSchedules, [this]) as ParamScheduleState | undefined;
-          const prevScalar = st ? st.scalarTimes.length : 0;
-          if (prevScalar >= maxParamTimelineEvents) {
-            throw new _RangeError(
-              `AudioParam.${method} exceeds maximum scheduled timeline events (${maxParamTimelineEvents}).`,
-            );
-          }
-          const nextScalar = prevScalar + 1;
-          const prevScalarBudget = scalarBudgetSamples(prevScalar);
-          const nextScalarBudget = scalarBudgetSamples(nextScalar);
-          const update =
-            nextScalarBudget !== prevScalarBudget
-              ? budget.prepareObjectUpdate(this, (st ? st.curveSamples : 0) + nextScalarBudget, `AudioParam.${method}`)
-              : null;
-          try {
-            const ret = _ReflectApply(orig, this, fwd);
-            update?.commit();
-            if (st) {
-              st.scalarTimes[st.scalarTimes.length] = t;
-            } else {
-              _ReflectApply(_WeakMapSet, paramSchedules, [
-                this,
-                {
-                  curves: [],
-                  curveSamples: 0,
-                  scalarTimes: [t],
-                },
-              ]);
-            }
-            return ret;
-          } catch (err) {
-            update?.rollback();
-            throw err;
-          }
-        },
+        value: wrapped,
       });
     };
     wrapScalarSchedule("setValueAtTime", 2);
@@ -4278,7 +6184,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               for (let i = 0; i < st.curves.length; i++) {
                 const ev = st.curves[i];
                 if (!(ev.startTime > t)) {
-                  keptCurves[keptCurves.length] = ev;
+                  pushArr(keptCurves, ev);
                   remainingCurve += ev.samples;
                 }
               }
@@ -4286,7 +6192,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               for (let i = 0; i < st.scalarTimes.length; i++) {
                 const evTime = st.scalarTimes[i];
                 if (!(evTime > t)) {
-                  keptTimes[keptTimes.length] = evTime;
+                  pushArr(keptTimes, evTime);
                 }
               }
               // cancelAndHoldAtTime(t) truncates an active ramp or inserts a hold event at `t`
@@ -4309,7 +6215,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
               const update = budget.prepareObjectUpdate(this, nextTotal, `AudioParam.${method}`);
               try {
                 const ret = _ReflectApply(origCancel, this, [t]);
-                if (!hasScalarAtT) keptTimes[keptTimes.length] = t;
+                if (!hasScalarAtT) pushArr(keptTimes, t);
                 st.curves = keptCurves;
                 st.curveSamples = remainingCurve;
                 st.scalarTimes = keptTimes;
@@ -4332,7 +6238,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
                 const ev = st.curves[i];
                 const cancelled = strictAfter ? ev.startTime > t : ev.startTime >= t;
                 if (!cancelled) {
-                  kept[kept.length] = ev;
+                  pushArr(kept, ev);
                   remainingCurve += ev.samples;
                 }
               }
@@ -4348,7 +6254,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
                 const evTime = st.scalarTimes[i];
                 const cancelled = strictAfter ? evTime > t : evTime >= t;
                 if (!cancelled) {
-                  keptTimes[keptTimes.length] = evTime;
+                  pushArr(keptTimes, evTime);
                 }
               }
               if (keptTimes.length !== st.scalarTimes.length) {
@@ -4382,9 +6288,12 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         if (argArray.length >= 2 && isWebIdlObject(argArray[1])) {
           const rec = argArray[1] as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
-          if (rec.real !== undefined) clean.real = sanitizePeriodicWaveSequence(rec.real, "PeriodicWave real");
-          if (rec.imag !== undefined) clean.imag = sanitizePeriodicWaveSequence(rec.imag, "PeriodicWave imag");
-          if (rec.disableNormalization !== undefined) clean.disableNormalization = _Boolean(rec.disableNormalization);
+          const rawReal = rec.real;
+          if (rawReal !== undefined) clean.real = sanitizePeriodicWaveSequence(rawReal, "PeriodicWave real");
+          const rawImag = rec.imag;
+          if (rawImag !== undefined) clean.imag = sanitizePeriodicWaveSequence(rawImag, "PeriodicWave imag");
+          const rawDisableNorm = rec.disableNormalization;
+          if (rawDisableNorm !== undefined) clean.disableNormalization = _Boolean(rawDisableNorm);
           const lenOf = (v: unknown) => readTypedArrayLength(v) ?? (_ArrayIsArray(v) ? (v as unknown[]).length : 0);
           const samples = computeAudioSampleCount(2, _MathMax(lenOf(clean.real), lenOf(clean.imag)));
           const rollback = budget.reserve(samples, "PeriodicWave");
@@ -4423,6 +6332,38 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   // --- AudioWorkletNode constructor (cap multi-bus channel allocation under cumulative budget) ---
 
   const NativeAudioWorkletNode = typeof AudioWorkletNode !== "undefined" ? AudioWorkletNode : undefined;
+  const _AudioWorkletNodePortDesc = NativeAudioWorkletNode
+    ? _ObjectGetOwnPropertyDescriptor(NativeAudioWorkletNode.prototype, "port")
+    : undefined;
+  const _AudioWorkletNodePortGet = _AudioWorkletNodePortDesc?.get;
+  if (NativeAudioWorkletNode && _AudioWorkletNodePortGet && _AudioWorkletNodePortDesc?.configurable !== false) {
+    const origPortGet = _AudioWorkletNodePortGet;
+    _ObjectDefineProperty(NativeAudioWorkletNode.prototype, "port", {
+      configurable: false,
+      enumerable: _AudioWorkletNodePortDesc.enumerable ?? true,
+      get(this: AudioWorkletNode) {
+        const realPort = _ReflectApply(origPortGet, this, []) as MessagePort;
+        return ensureWorkletPortBridge(this, realPort);
+      },
+    });
+  }
+  if (typeof MessagePort !== "undefined") {
+    const closeDesc = _ObjectGetOwnPropertyDescriptor(MessagePort.prototype, "close");
+    if (closeDesc && typeof closeDesc.value === "function" && closeDesc.configurable !== false) {
+      const origClose = closeDesc.value as (this: MessagePort) => void;
+      _ObjectDefineProperty(MessagePort.prototype, "close", {
+        configurable: false,
+        writable: false,
+        enumerable: closeDesc.enumerable ?? true,
+        value(this: MessagePort) {
+          if (isProtectedWorkletPort(this)) {
+            throw new _Error("Closing an AudioWorkletNode MessagePort is disabled in untrusted audio sandboxes.");
+          }
+          return _ReflectApply(origClose, this, []);
+        },
+      });
+    }
+  }
   if (NativeAudioWorkletNode) {
     const sanitizeOutputChannelCount = (raw: unknown): { list: number[]; total: number } => {
       const list: number[] = [];
@@ -4438,7 +6379,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           throw new _RangeError(`AudioWorkletNode outputChannelCount entry (${n}) exceeds safety limits.`);
         }
         const u = n >>> 0;
-        list[list.length] = u;
+        pushArr(list, u);
         total += u;
       };
       const taLen = readTypedArrayLength(raw);
@@ -4450,16 +6391,18 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         }
         const src = raw as ArrayLike<number>;
         for (let i = 0; i < taLen; i++) pushCount(src[i]);
-        return { list, total };
+        return { list: sealSafeSequence(list, list.length), total };
       }
       if (_ArrayIsArray(raw)) {
-        if (raw.length > MAX_AUDIO_WORKLET_NODE_BUSES) {
+        const rawLen = _Number(raw.length);
+        if (!_isFinite(rawLen) || rawLen < 0 || rawLen > MAX_AUDIO_WORKLET_NODE_BUSES) {
           throw new _RangeError(
-            `AudioWorkletNode outputChannelCount length (${raw.length}) exceeds maximum ${MAX_AUDIO_WORKLET_NODE_BUSES}.`,
+            `AudioWorkletNode outputChannelCount length (${rawLen}) exceeds maximum ${MAX_AUDIO_WORKLET_NODE_BUSES}.`,
           );
         }
-        for (let i = 0; i < raw.length; i++) pushCount(raw[i]);
-        return { list, total };
+        const len = rawLen >>> 0;
+        for (let i = 0; i < len; i++) pushCount(raw[i]);
+        return { list: sealSafeSequence(list, list.length), total };
       }
       if (isWebIdlObject(raw)) {
         const iterFn = (raw as Record<PropertyKey, unknown>)[_SymbolIterator];
@@ -4480,7 +6423,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
             }
             pushCount(step.value);
           }
-          return { list, total };
+          return { list: sealSafeSequence(list, list.length), total };
         }
       }
       throw new _TypeError("AudioWorkletNode outputChannelCount must be an iterable of channel counts.");
@@ -4499,61 +6442,105 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         let numOut = 1;
         let outChTotal: number | null = null;
         let chCount: number | undefined;
+        let mode = "clamped-max";
         let fwd: unknown[];
         const rawOpts = argArray[2];
-        if (argArray.length >= 3 && isWebIdlObject(rawOpts)) {
+        if (argArray.length < 3 || rawOpts === undefined || rawOpts === null) {
+          const clean = _ObjectCreate(null) as Record<string, unknown>;
+          clean.channelCount = 2;
+          clean.channelCountMode = "clamped-max";
+          chCount = 2;
+          fwd = [ctx, name, clean];
+        } else if (isWebIdlObject(rawOpts)) {
           const rec = rawOpts as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
-          if (rec.numberOfInputs !== undefined) {
-            const n = _Number(rec.numberOfInputs);
+          const rawNumIn = rec.numberOfInputs;
+          if (rawNumIn !== undefined) {
+            const n = _Number(rawNumIn);
             if (!_isFinite(n) || n < 0 || n > MAX_AUDIO_WORKLET_NODE_BUSES) {
               throw new _RangeError(`AudioWorkletNode numberOfInputs (${n}) exceeds maximum ${MAX_AUDIO_WORKLET_NODE_BUSES}.`);
             }
             numIn = n >>> 0;
             clean.numberOfInputs = numIn;
           }
-          if (rec.numberOfOutputs !== undefined) {
-            const n = _Number(rec.numberOfOutputs);
+          const rawNumOut = rec.numberOfOutputs;
+          if (rawNumOut !== undefined) {
+            const n = _Number(rawNumOut);
             if (!_isFinite(n) || n < 0 || n > MAX_AUDIO_WORKLET_NODE_BUSES) {
               throw new _RangeError(`AudioWorkletNode numberOfOutputs (${n}) exceeds maximum ${MAX_AUDIO_WORKLET_NODE_BUSES}.`);
             }
             numOut = n >>> 0;
             clean.numberOfOutputs = numOut;
           }
-          if (rec.outputChannelCount !== undefined) {
-            const parsed = sanitizeOutputChannelCount(rec.outputChannelCount);
+          const rawOutCh = rec.outputChannelCount;
+          if (rawOutCh !== undefined) {
+            const parsed = sanitizeOutputChannelCount(rawOutCh);
             clean.outputChannelCount = parsed.list;
             outChTotal = parsed.total;
           }
-          if (rec.parameterData !== undefined) {
-            if (isWebIdlObject(rec.parameterData)) {
-              const rawPd = rec.parameterData as Record<string, unknown>;
-              const keys = _ObjectKeys(rawPd);
+          const rawPd = rec.parameterData;
+          if (rawPd !== undefined) {
+            if (isWebIdlObject(rawPd)) {
+              const pdObj = rawPd as Record<string, unknown>;
+              const keys = _ObjectKeys(pdObj);
               if (keys.length > 256) {
                 throw new _RangeError(`AudioWorkletNode parameterData exceeds maximum 256 entries.`);
               }
               const cleanPd = _ObjectCreate(null) as Record<string, number>;
               for (let i = 0; i < keys.length; i++) {
-                cleanPd[keys[i]] = _Number(rawPd[keys[i]]);
+                cleanPd[keys[i]] = _Number(pdObj[keys[i]]);
               }
               clean.parameterData = cleanPd;
             } else {
-              clean.parameterData = rec.parameterData;
+              clean.parameterData = rawPd;
             }
           }
-          if (rec.processorOptions !== undefined) clean.processorOptions = rec.processorOptions;
+          const rawProcOpts = rec.processorOptions;
+          if (rawProcOpts !== undefined) {
+            clean.processorOptions = sanitizeUntrustedStructuredClone(
+              rawProcOpts,
+              "AudioWorkletNode processorOptions",
+            );
+          }
           chCount = sanitizeAudioNodeOptions(rec, clean);
+          if (clean.channelCountMode !== undefined) {
+            mode = clean.channelCountMode as string;
+          } else {
+            clean.channelCountMode = "clamped-max";
+          }
+          if (clean.channelCount === undefined && mode === "clamped-max") {
+            clean.channelCount = 2;
+            chCount = 2;
+          }
           fwd = [ctx, name, clean];
         } else {
-          fwd = argArray.length >= 3 ? [ctx, name, rawOpts] : [ctx, name];
+          fwd = [ctx, name, rawOpts];
         }
-        const busCh = chCount !== undefined && _isFinite(chCount) && chCount > 0 ? _MathMin(32, _MathFloor(chCount)) : 2;
-        const totalChannels = _MathMax(1, numIn * busCh + (outChTotal !== null ? outChTotal : numOut * busCh));
-        const samples = computeAudioSampleCount(totalChannels, AUDIO_WORKLET_NODE_SAMPLES_PER_CHANNEL);
+        const effectiveCh = chCount !== undefined && _isFinite(chCount) && chCount > 0 ? _MathMin(32, _MathFloor(chCount)) : 2;
+        const samples = computeAudioWorkletSamples(numIn, numOut, outChTotal, effectiveCh, mode);
         const rollback = budget.reserve(samples, "AudioWorkletNode");
         try {
           const node = _ReflectConstruct(target, fwd, nt) as AudioWorkletNode;
+          if (_AudioWorkletNodePortGet) {
+            try {
+              const port = _ReflectApply(_AudioWorkletNodePortGet, node, []) as MessagePort;
+              ensureWorkletPortBridge(node, port);
+            } catch {
+              /* ignore */
+            }
+          }
           budget.commitObject(node, samples, rollback);
+          _ReflectApply(_WeakMapSet, workletMeta, [
+            node,
+            { numIn, numOut, outChTotal, channelCount: effectiveCh, channelCountMode: mode },
+          ]);
+          if (onWorkletNodeCreated) {
+            try {
+              onWorkletNodeCreated(name, node);
+            } catch {
+              /* ignore host callback error */
+            }
+          }
           return node;
         } catch (err) {
           rollback();
@@ -4574,6 +6561,50 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     if (!gDesc || gDesc.configurable !== false) {
       _ObjectDefineProperty(globalThis, "AudioWorkletNode", {
         value: CappedAudioWorkletNode,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+  }
+
+  // --- IIRFilterNode constructor (cap WebIDL sequence<double> materialization before Blink's >20 check) ---
+
+  const NativeIIRFilterNode = typeof IIRFilterNode !== "undefined" ? IIRFilterNode : undefined;
+  if (NativeIIRFilterNode) {
+    const CappedIIRFilterNode: typeof IIRFilterNode = new _Proxy(NativeIIRFilterNode, {
+      construct(target, argArray, newTarget): IIRFilterNode {
+        const nt = newTarget === CappedIIRFilterNode ? target : newTarget;
+        if (argArray.length >= 2 && isWebIdlObject(argArray[1])) {
+          const rec = argArray[1] as Record<string, unknown>;
+          const clean = _ObjectCreate(null) as Record<string, unknown>;
+          const rawFf = rec.feedforward;
+          if (rawFf !== undefined) {
+            clean.feedforward = sanitizeDoubleSequence(rawFf, MAX_IIR_FILTER_COEFFS, "IIRFilterNode feedforward");
+          }
+          const rawFb = rec.feedback;
+          if (rawFb !== undefined) {
+            clean.feedback = sanitizeDoubleSequence(rawFb, MAX_IIR_FILTER_COEFFS, "IIRFilterNode feedback");
+          }
+          sanitizeAudioNodeOptions(rec, clean);
+          return _ReflectConstruct(target, [argArray[0], clean], nt) as IIRFilterNode;
+        }
+        return _ReflectConstruct(target, argArray, nt) as IIRFilterNode;
+      },
+    });
+    const ctorDesc = _ObjectGetOwnPropertyDescriptor(NativeIIRFilterNode.prototype, "constructor");
+    if (!ctorDesc || ctorDesc.configurable !== false) {
+      _ObjectDefineProperty(NativeIIRFilterNode.prototype, "constructor", {
+        value: CappedIIRFilterNode,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+    const gDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "IIRFilterNode");
+    if (!gDesc || gDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "IIRFilterNode", {
+        value: CappedIIRFilterNode,
         writable: false,
         configurable: false,
         enumerable: false,
@@ -4615,21 +6646,50 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         writable: false,
         enumerable: closeDesc.enumerable ?? true,
         value(this: AudioContext) {
+          const inactive = Boolean(asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive());
+          const ownerEpoch = asyncEpoch ? asyncEpoch.getEpoch() : 0;
           const p = _ReflectApply(origClose, this, []) as Promise<void>;
           const rec = _ReflectApply(_WeakMapGet, ctxRecords, [this]) as { token: object; closed: boolean } | undefined;
-          if (!rec) return p;
-          return _ReflectApply(_PromiseThen, p, [
-            () => {
-              releaseContext(this);
-            },
-          ]) as Promise<void>;
+          const settled = rec
+            ? safePromiseThen(p, () => {
+                releaseContext(this);
+              })
+            : p;
+          if (inactive) {
+            return new _Promise<void>(() => {});
+          }
+          return gateEpochPromise(settled, ownerEpoch);
         },
       });
+    }
+    if (asyncEpoch) {
+      for (const methodName of ["suspend", "resume"] as const) {
+        const mDesc = _ObjectGetOwnPropertyDescriptor(NativeAudioContext.prototype, methodName);
+        if (mDesc && typeof mDesc.value === "function" && mDesc.configurable !== false) {
+          const origMethod = mDesc.value as (this: AudioContext, ...args: unknown[]) => Promise<void>;
+          _ObjectDefineProperty(NativeAudioContext.prototype, methodName, {
+            configurable: false,
+            writable: false,
+            enumerable: mDesc.enumerable ?? true,
+            value(this: AudioContext, ...args: unknown[]) {
+              if (asyncEpoch.isActive && !asyncEpoch.isActive()) {
+                return new _Promise<void>(() => {});
+              }
+              const ownerEpoch = asyncEpoch.getEpoch();
+              const p = _ReflectApply(origMethod, this, args) as Promise<void>;
+              return gateEpochPromise(p, ownerEpoch);
+            },
+          });
+        }
+      }
     }
 
     const CappedAudioContext: typeof AudioContext = new _Proxy(NativeAudioContext, {
       construct(target, argArray, newTarget): AudioContext {
         const nt = newTarget === CappedAudioContext ? target : newTarget;
+        if (allowUntrustedContext && !allowUntrustedContext()) {
+          throw new _Error("AudioContext creation is disabled while no evaluation is active.");
+        }
         if (liveContexts >= maxLiveAudioContexts) {
           throw new _RangeError(`Active AudioContext limit exceeded (maximum ${maxLiveAudioContexts} open contexts).`);
         }
@@ -4637,13 +6697,25 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         if (argArray.length >= 1 && isWebIdlObject(argArray[0])) {
           const rec = argArray[0] as Record<string, unknown>;
           const clean = _ObjectCreate(null) as Record<string, unknown>;
-          if (rec.latencyHint !== undefined) {
-            clean.latencyHint = typeof rec.latencyHint === "string" ? rec.latencyHint : _Number(rec.latencyHint);
+          // Read each WebIDL dictionary member ONCE before coercion, and re-verify
+          // liveContexts AFTER coercions so re-entrant getters cannot bypass the cap.
+          const rawLatencyHint = rec.latencyHint;
+          if (rawLatencyHint !== undefined) {
+            clean.latencyHint = typeof rawLatencyHint === "string" ? rawLatencyHint : _Number(rawLatencyHint);
           }
-          if (rec.sampleRate !== undefined) clean.sampleRate = _Number(rec.sampleRate);
+          const rawSampleRate = rec.sampleRate;
+          if (rawSampleRate !== undefined) {
+            clean.sampleRate = _Number(rawSampleRate);
+          }
           fwd = [clean];
         } else if (argArray.length >= 1) {
           fwd = [argArray[0]];
+        }
+        if (allowUntrustedContext && !allowUntrustedContext()) {
+          throw new _Error("AudioContext creation is disabled while no evaluation is active.");
+        }
+        if (liveContexts >= maxLiveAudioContexts) {
+          throw new _RangeError(`Active AudioContext limit exceeded (maximum ${maxLiveAudioContexts} open contexts).`);
         }
         liveContexts++;
         try {
@@ -4655,7 +6727,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           _ReflectApply(_WeakMapSet, ctxRecords, [ctx, { token, closed: false }]);
           if (onAudioContextCreated) {
             try {
-              onAudioContextCreated(ctx);
+              onAudioContextCreated(ctx, () => releaseContext(ctx));
             } catch {
               /* ignore host callback error */
             }
@@ -4714,6 +6786,7 @@ const WEB_AUDIO_LOCKED_INTERFACES: readonly string[] = [
   "AudioParam",
   "AudioParamMap",
   "AudioBuffer",
+  "Worklet",
   "AudioWorklet",
   "AudioWorkletNode",
   "AudioDestinationNode",
@@ -4787,6 +6860,35 @@ export function lockWebAudioPrototypes(opts: LockWebAudioPrototypesOptions = {})
   const target = opts.target ?? (globalThis as Record<string, unknown>);
 
   const lockedProtos = new _Set<object>();
+  const blockedEventTargetReceivers = new _Set<object>();
+  const addProtoChainToBlocked = (obj: unknown): void => {
+    let cur: unknown = obj;
+    let depth = 0;
+    while (cur && typeof cur === "object" && depth++ < 16) {
+      if (cur === Object.prototype) break;
+      _ReflectApply(_SetAdd, blockedEventTargetReceivers, [cur]);
+      try {
+        cur = _ObjectGetPrototypeOf(cur);
+      } catch {
+        break;
+      }
+    }
+  };
+  // Track the global object's entire prototype chain (`Window.prototype`, `WindowProperties`,
+  // `EventTarget.prototype`) and core DOM prototypes separately from Web Audio `lockedProtos`
+  // so `WindowProperties` (which has no own `constructor` and rejects `Object.preventExtensions`)
+  // cannot pass `isConcreteEventTargetInstance` without triggering `preventExtensions` on it.
+  try {
+    addProtoChainToBlocked(_ObjectGetPrototypeOf(target));
+  } catch {
+    /* ignore */
+  }
+  for (const domName of ["Window", "Document", "HTMLDocument", "Node", "Element", "HTMLElement", "SVGElement"] as const) {
+    const domCtor = target[domName];
+    if (typeof domCtor === "function") {
+      addProtoChainToBlocked((domCtor as { prototype?: unknown }).prototype);
+    }
+  }
   const ctorsToSeal: object[] = [];
   for (let i = 0; i < WEB_AUDIO_LOCKED_INTERFACES.length; i++) {
     const name = WEB_AUDIO_LOCKED_INTERFACES[i];
@@ -4796,7 +6898,7 @@ export function lockWebAudioPrototypes(opts: LockWebAudioPrototypesOptions = {})
     ctorsToSeal[ctorsToSeal.length] = ctor;
     const proto = (ctor as { prototype?: unknown }).prototype;
     if (proto && typeof proto === "object") {
-      lockedProtos.add(proto);
+      _ReflectApply(_SetAdd, lockedProtos, [proto]);
     }
   }
 
@@ -4848,17 +6950,39 @@ export function lockWebAudioPrototypes(opts: LockWebAudioPrototypesOptions = {})
     if (etProto && typeof etProto === "object") {
       lockOwnDescriptor(etProto, "constructor");
       lockOwnDescriptor(etProto, "dispatchEvent");
-      const isConcreteEventTargetInstance = (receiver: object): boolean => {
-        if (receiver === etProto || _ReflectApply(_SetHas, lockedProtos, [receiver])) return false;
+      const isBlockedReceiver = (receiver: object): boolean => {
+        if (
+          receiver === etProto ||
+          _ReflectApply(_SetHas, lockedProtos, [receiver]) ||
+          _ReflectApply(_SetHas, blockedEventTargetReceivers, [receiver])
+        ) {
+          return true;
+        }
         const ownCtor = _ObjectGetOwnPropertyDescriptor(receiver, "constructor")?.value;
-        if (typeof ownCtor === "function" && (ownCtor as { prototype?: unknown }).prototype === receiver) return false;
+        if (typeof ownCtor === "function" && (ownCtor as { prototype?: unknown }).prototype === receiver) return true;
+        try {
+          if (_ReflectApply(_ObjectToString, receiver, []) === "[object WindowProperties]") return true;
+        } catch {
+          return true;
+        }
+        return false;
+      };
+      const isConcreteEventTargetInstance = (receiver: object): boolean => {
+        if (isBlockedReceiver(receiver)) return false;
+        // Never allow shadowing `addEventListener`/`removeEventListener` on `globalThis` or `document`.
+        if (receiver === target || (target.document && receiver === target.document)) return false;
+        return true;
+      };
+      const isConcreteWhenInstance = (receiver: object): boolean => {
+        if (isBlockedReceiver(receiver)) return false;
+        if (target.document && receiver === target.document) return false;
         return true;
       };
       lockPrototypeMethodAllowingInstanceOverride(etProto, "addEventListener", isConcreteEventTargetInstance);
       lockPrototypeMethodAllowingInstanceOverride(etProto, "removeEventListener", isConcreteEventTargetInstance);
       // Chromium exposes EventTarget.prototype.when (Observable API), which collides with
       // Strudel's `evalScope()` assigning `globalThis.when = ...` on Window (an EventTarget).
-      lockPrototypeMethodAllowingInstanceOverride(etProto, "when", isConcreteEventTargetInstance);
+      lockPrototypeMethodAllowingInstanceOverride(etProto, "when", isConcreteWhenInstance);
       const etKeys = _ReflectOwnKeys(etProto);
       for (let i = 0; i < etKeys.length; i++) {
         lockOwnDescriptor(etProto, etKeys[i]);
@@ -4899,7 +7023,11 @@ export function lockWebAudioPrototypes(opts: LockWebAudioPrototypesOptions = {})
     lockPrototypeMethodAllowingInstanceOverride(scheduledProto, "stop", isConcreteAudioNodeInstance);
   }
 
-  for (const proto of lockedProtos) {
+  const lockedIter = _ReflectApply(_SetValues, lockedProtos, []) as IterableIterator<object>;
+  for (;;) {
+    const step = _ReflectApply(_SetIterNext, lockedIter, []) as IteratorResult<object>;
+    if (step.done) break;
+    const proto = step.value;
     const keys = _ReflectOwnKeys(proto);
     for (let i = 0; i < keys.length; i++) {
       lockOwnDescriptor(proto, keys[i]);
@@ -4998,10 +7126,16 @@ export function createLiveCycleOnsetTracker(maxCycleEvents: number) {
       }
 
       const tickEntries = _ReflectApply(_MapEntries, tickByCycle, []) as IterableIterator<[number, Map<number, number>]>;
-      for (const [c, onsetMap] of tickEntries) {
+      for (;;) {
+        const tickStep = _ReflectApply(_MapIterNext, tickEntries, []) as IteratorResult<[number, Map<number, number>]>;
+        if (tickStep.done) break;
+        const [c, onsetMap] = tickStep.value;
         const entry = getCycle(c);
         const onsetEntries = _ReflectApply(_MapEntries, onsetMap, []) as IterableIterator<[number, number]>;
-        for (const [onset, countInTick] of onsetEntries) {
+        for (;;) {
+          const onsetStep = _ReflectApply(_MapIterNext, onsetEntries, []) as IteratorResult<[number, number]>;
+          if (onsetStep.done) break;
+          const [onset, countInTick] = onsetStep.value;
           const prev = (_ReflectApply(_MapGet, entry.perOnset, [onset]) as number | undefined) ?? 0;
           if (countInTick > prev) {
             entry.total += countInTick - prev;
@@ -5017,7 +7151,10 @@ export function createLiveCycleOnsetTracker(maxCycleEvents: number) {
         const minKeep = startBucket - 2;
         const maxKeep = endBucket + 2;
         const keys = _ReflectApply(_MapKeys, cycles, []) as IterableIterator<number>;
-        for (const k of keys) {
+        for (;;) {
+          const keyStep = _ReflectApply(_MapIterNext, keys, []) as IteratorResult<number>;
+          if (keyStep.done) break;
+          const k = keyStep.value;
           if (k < minKeep || k > maxKeep) _ReflectApply(_MapDelete, cycles, [k]);
         }
       }

@@ -1,13 +1,13 @@
 import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { homedir, userInfo } from "node:os";
+import { userInfo } from "node:os";
 import { delimiter, join } from "node:path";
 import { execFile } from "node:child_process";
 import type { ProviderId, ProviderInfo } from "../shared/ipc";
 import { readBoundedResponseJson } from "../shared/http";
-import { buildLoginEnvCommand, isQaCredentialsIsolated, isValidProviderId, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveClaudeCodeGateway, resolveCodexEnvKeyName, resolveSafeLoginShell, validateCustomBaseUrl } from "./ipc-guard";
-import { getSecret } from "./secrets";
-import { dittoRouterBaseUrl, readDittoSession, routerKey } from "./ditto";
+import { buildLoginEnvCommand, buildSafeLoginShellEnv, isQaCredentialsIsolated, isValidProviderId, mergeLoginEnv, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveClaudeCodeGateway, resolveCodexEnvKeyName, resolveSafeLoginShell, resolveTrustedUserHome, validateCustomBaseUrl } from "./ipc-guard";
+import { getSecret, hasRawSecretEntry, setSecret } from "./secrets";
+import { dittoRouterBaseUrl, hasMatchingEndpointKey, readDittoSession, routerKey } from "./ditto";
 
 export const OPENROUTER_URL = "https://openrouter.ai/api/v1";
 export const OLLAMA_URL = "http://127.0.0.1:11434/v1";
@@ -88,23 +88,29 @@ export function warmLoginEnv(): Promise<void> {
   if (loginEnvFailedAt && Date.now() - loginEnvFailedAt < 60_000) return Promise.resolve();
   return (warming = new Promise<void>((resolve) => {
     let userShell: string | undefined;
+    let userHome: string | undefined;
     try {
-      userShell = userInfo().shell ?? undefined;
+      const info = userInfo();
+      userShell = info.shell ?? undefined;
+      userHome = info.homedir || undefined;
     } catch {
       userShell = undefined;
+      userHome = undefined;
     }
-    const shell = resolveSafeLoginShell(process.env.SHELL, process.platform, { userShell });
+    // Prefer the OS account's configured login shell over caller-supplied `SHELL` so an env override
+    // cannot divert a zsh user into another shell's startup files under signed OmniSynth.app.
+    const shell = resolveSafeLoginShell(userShell, process.platform, { userShell: process.env.SHELL });
     const marker = `__OMNISYNTH_ENV_${randomBytes(8).toString("hex")}__`;
-    // Uses `/usr/bin/env awk` (no `env -0` or POSIX-only `command` builtin) so macOS/Linux and POSIX/csh shells all work.
+    // Uses `/usr/bin/env PATH=/usr/bin:/bin awk` so macOS/Linux and POSIX/csh shells work without PATH hijacking.
     const cmd = buildLoginEnvCommand(marker);
-    execFile(shell, ["-ilc", cmd], { encoding: "utf-8", timeout: 4000, maxBuffer: 2 * 1024 * 1024 }, (error, out) => {
+    const safeEnv = buildSafeLoginShellEnv(process.env, { shell, homeDir: userHome });
+    execFile(shell, ["-ilc", cmd], { encoding: "utf-8", timeout: 4000, maxBuffer: 2 * 1024 * 1024, env: safeEnv }, (error, out) => {
       if (!error && !cachedLoginEnv) {
         const parsed = parseEnvNullSeparated(out, marker);
         if (!parsed) {
           loginEnvFailedAt = Date.now();
         } else {
-          const env = Object.assign(Object.create(null), process.env, parsed) as NodeJS.ProcessEnv;
-          cachedLoginEnv = env;
+          cachedLoginEnv = mergeLoginEnv(process.env, parsed);
         }
       } else if (error) loginEnvFailedAt = Date.now();
       warming = null;
@@ -136,7 +142,7 @@ function claudeCodeProvider(): ProviderInfo {
     return { id: "claude-code", label: "Claude Code", baseUrl: "", authenticated: false, note: "external credentials disabled in disposable QA profile" };
   }
   const env = loginEnv();
-  const settings = readJson(join(homedir(), ".claude", "settings.json"));
+  const settings = readJson(join(resolveTrustedUserHome(), ".claude", "settings.json"));
   const settingsEnv = asRecord(settings?.env);
   const { baseUrl, token, defaultModel } = resolveClaudeCodeGateway(env, settingsEnv);
   // A configured gateway works without the claude CLI; the CLI only refines the note.
@@ -187,7 +193,7 @@ function codexProvider(): ProviderInfo {
   if (isQaCredentialsIsolated()) {
     return { id: "codex", label: "Codex", baseUrl: "", authenticated: false, note: "external credentials disabled in disposable QA profile" };
   }
-  const cfg = join(homedir(), ".codex", "config.toml");
+  const cfg = join(resolveTrustedUserHome(), ".codex", "config.toml");
   if (!which("codex") && !existsSync(cfg)) {
     return { id: "codex", label: "Codex", baseUrl: "", authenticated: false, note: "codex CLI not found" };
   }
@@ -205,7 +211,7 @@ function opencodeProvider(): ProviderInfo {
   if (isQaCredentialsIsolated()) {
     return { id: "opencode", label: "OpenCode", baseUrl: "", authenticated: false, note: "external credentials disabled in disposable QA profile" };
   }
-  const auth = readJson(join(homedir(), ".local", "share", "opencode", "auth.json"));
+  const auth = readJson(join(resolveTrustedUserHome(), ".local", "share", "opencode", "auth.json"));
   if (!which("opencode") && !auth) {
     return { id: "opencode", label: "OpenCode", baseUrl: "", authenticated: false, note: "opencode CLI not found" };
   }
@@ -217,6 +223,9 @@ function opencodeProvider(): ProviderInfo {
 }
 
 async function ollamaProvider(): Promise<ProviderInfo> {
+  if (isQaCredentialsIsolated()) {
+    return { id: "ollama", label: "Ollama (local)", baseUrl: OLLAMA_URL, authenticated: false, note: "Isolated QA profile" };
+  }
   try {
     const res = await fetch("http://127.0.0.1:11434/api/tags", { redirect: "error", signal: AbortSignal.timeout(800) });
     if (res.ok) {
@@ -234,7 +243,7 @@ async function ollamaProvider(): Promise<ProviderInfo> {
 
 function dittoProvider(): ProviderInfo {
   const session = readDittoSession();
-  if (session.endpointKey) {
+  if (hasMatchingEndpointKey(session)) {
     return {
       id: "ditto",
       label: `Ditto Router (${session.endpoint?.slug ?? "endpoint"})`,
@@ -262,7 +271,11 @@ function dittoProvider(): ProviderInfo {
     // Resolved at call time: providers.ts and ditto.ts import each other.
     baseUrl: dittoRouterBaseUrl(),
     authenticated: false,
-    note: session.loggedIn ? "Signed in — create an endpoint to start" : "Sign in with Ditto to use your account's inference",
+    note: session.endpointKey
+      ? "Stored endpoint key is bound to a different Ditto Router origin"
+      : session.loggedIn
+        ? "Signed in — create an endpoint to start"
+        : "Sign in with Ditto to use your account's inference",
   };
 }
 
@@ -352,7 +365,11 @@ export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider>
   const env = loginEnv();
   switch (id) {
     case "ditto": {
-      return { baseUrl: info.baseUrl, apiKey: routerKey(readDittoSession(), env) };
+      const apiKey = routerKey(readDittoSession(), env);
+      if (!apiKey) {
+        throw new Error("Ditto Router credentials do not match the configured DITTO_ROUTER_BASE origin");
+      }
+      return { baseUrl: info.baseUrl, apiKey };
     }
     case "openrouter":
       return {
@@ -362,7 +379,7 @@ export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider>
       };
     case "claude-code": {
       // Host and token from a single source/read so an edit between detection and resolution cannot pair them wrongly.
-      const settings = readJson(join(homedir(), ".claude", "settings.json"));
+      const settings = readJson(join(resolveTrustedUserHome(), ".claude", "settings.json"));
       const settingsEnv = asRecord(settings?.env);
       const { baseUrl, token } = resolveClaudeCodeGateway(env, settingsEnv);
       if (!baseUrl || !token) throw new Error("Claude Code configuration changed while resolving the provider; try again");
@@ -374,19 +391,47 @@ export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider>
     }
     case "codex": {
       // Host and key from one read of the config, so an edit between detection and here cannot pair them wrongly.
-      const { baseUrl, envKey } = codexConfig(join(homedir(), ".codex", "config.toml"));
+      const { baseUrl, envKey } = codexConfig(join(resolveTrustedUserHome(), ".codex", "config.toml"));
       const envKeyName = resolveCodexEnvKeyName(baseUrl, envKey);
       const apiKey = envKeyName && Object.hasOwn(env, envKeyName) ? env[envKeyName] : undefined;
       if (!baseUrl || !apiKey) throw new Error("Codex configuration changed while resolving the provider; try again");
       return { baseUrl, apiKey };
     }
     case "opencode": {
-      const auth = readJson(join(homedir(), ".local", "share", "opencode", "auth.json"));
+      const auth = readJson(join(resolveTrustedUserHome(), ".local", "share", "opencode", "auth.json"));
       return { baseUrl: info.baseUrl, apiKey: ownString(asRecord(auth?.openrouter), "key") };
     }
     case "ollama":
       return { baseUrl: info.baseUrl, apiKey: "ollama" };
-    case "custom":
-      return { baseUrl: info.baseUrl, apiKey: getSecret("custom.key") };
+    case "custom": {
+      const rawKeyBaseUrl = getSecret("custom.keyBaseUrl");
+      if (rawKeyBaseUrl !== undefined) {
+        let boundBaseUrl: string | null = null;
+        try {
+          boundBaseUrl = validateCustomBaseUrl(rawKeyBaseUrl);
+        } catch {
+          boundBaseUrl = null;
+        }
+        // Fail closed when `custom.keyBaseUrl` exists and does not match the active custom base URL.
+        const apiKey = boundBaseUrl === info.baseUrl ? getSecret("custom.key") : undefined;
+        return { baseUrl: info.baseUrl, apiKey };
+      }
+      // If `custom.keyBaseUrl` exists on disk as an undecryptable entry, fail closed.
+      if (hasRawSecretEntry("custom.keyBaseUrl")) {
+        return { baseUrl: info.baseUrl, apiKey: undefined };
+      }
+      // One-time legacy compatibility migration: pre-upgrade installs stored `custom.key` alongside
+      // a valid `custom.baseUrl` before `custom.keyBaseUrl` existed. Bind it to `info.baseUrl` once
+      // so existing keyed custom endpoints keep working while future base-URL changes remain isolated.
+      const legacyKey = getSecret("custom.key");
+      if (legacyKey) {
+        try {
+          setSecret("custom.keyBaseUrl", info.baseUrl);
+        } catch {
+          /* best-effort migration; safeStorage/disk may be unavailable */
+        }
+      }
+      return { baseUrl: info.baseUrl, apiKey: legacyKey };
+    }
   }
 }

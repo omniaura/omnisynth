@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { request as httpRequest } from "node:http";
-import { _electron as electron } from "playwright-core";
+import { execFileSync } from "node:child_process";
+import { createServer, request as httpRequest } from "node:http";
+import { createRequire } from "node:module";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { deflateSync } from "node:zlib";
+import { launchOverCdp } from "./qa-launch.mjs";
 
 const out = resolve(process.argv[2] || ".tmp/conversation-qa");
 const executablePath = process.argv[3] ? resolve(process.argv[3]) : undefined;
@@ -11,54 +14,187 @@ mkdirSync(out, { recursive: true });
 const profile = join(out, "profile");
 const env = Object.fromEntries(["PATH", "DISPLAY", "XAUTHORITY", "TMPDIR", "PULSE_SERVER", "ALSA_CONFIG_PATH", "LP_NUM_THREADS"].filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
 Object.assign(env, { HOME: join(out, "home"), XDG_CONFIG_HOME: join(out, "home/.config"), SHELL: "/bin/sh", OMNISYNTH_QA_USER_DATA_DIR: profile });
-let app;
-try {
-  app = await electron.launch({ executablePath, args: executablePath ? ["--no-sandbox"] : ["--no-sandbox", "."], env, timeout: 60000 });
-  if (executablePath) {
-    const identity = await app.evaluate(({ app }) => ({ packaged: app.isPackaged, executable: process.execPath }));
-    assert.equal(identity.packaged, true);
-    assert.equal(resolve(identity.executable), executablePath);
+
+function buildOnePixelPng() {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    crcTable[n] = c >>> 0;
   }
-  await app.evaluate(async ({ app, ipcMain }) => {
-    await app.whenReady();
-    globalThis.qaRequests = [];
-    ipcMain.removeHandler("inference:chat");
-    ipcMain.handle("inference:chat", async (_event, request) => {
-      globalThis.qaRequests.push(request);
-      const lastUser = request.messages.findLastIndex((message) => message.role === "user");
-      const prompt = request.messages[lastUser].content;
-      const current = request.messages.slice(lastUser + 1);
-      const last = current.at(-1);
-      const tool = (name, args) => ({ message: { role: "assistant", content: null, tool_calls: [{ id: "qa-" + globalThis.qaRequests.length, type: "function", function: { name, arguments: JSON.stringify(args) } }] } });
-      if (prompt.startsWith("Report bug")) return last?.name === "open_feedback"
-        ? { message: { role: "assistant", content: "Review the form." } } : tool("open_feedback", {});
-      if (prompt.startsWith("Explain")) return { message: { role: "assistant", content: " \nCedar stays in C minor with no reverb; the follow-up slowed it to 95 BPM.\n " } };
-      if (prompt.startsWith("Cancel")) return new Promise((_resolve, reject) => {
-        globalThis.qaCancelRelease = () => reject(new Error("The operation was aborted."));
-      });
-      if (prompt.startsWith("External") && (!last || last.role !== "tool")) return tool("read_conversation_turn", { id: "private-id" });
-      if (last?.name === "read_conversation_turn") return tool("open_feedback", {});
-      if (last?.name === "open_feedback") return tool("done", { summary: "External job cannot read private conversation." });
-      if (!last || last.role !== "tool") return tool("evaluate_strudel", { code: prompt.startsWith("Recover") ? "stack(" : `setcpm(${prompt.startsWith("Make") ? 95 : 110}/4); stack(s("sbd*4").gain(0.3), note("c3 eb3 g3 bb3").s("sine").gain(0.1))` });
-      if (last.name === "evaluate_strudel" && last.content.startsWith("Error")) return tool("evaluate_strudel", { code: 'setcpm(95/4); note("c3 eb3 g3").s("sine").gain(0.1)' });
-      if (last.name === "evaluate_strudel") return tool("strudel_status", {});
-      return tool("done", { summary: "Cedar is playing in C minor, without reverb." });
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (const byte of buf) c = crcTable[(c ^ byte) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const t = Buffer.from(type, "ascii");
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+    return Buffer.concat([len, t, data, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const idat = deflateSync(Buffer.from([0, 0, 255, 128, 255]));
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", idat),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function writeClipboardText(text) {
+  if (process.platform === "darwin") {
+    execFileSync("/usr/bin/pbcopy", [], { input: text });
+    return;
+  }
+  execFileSync("xclip", ["-selection", "clipboard"], { input: text });
+}
+
+function readClipboardText() {
+  if (process.platform === "darwin") {
+    return execFileSync("/usr/bin/pbpaste", [], { encoding: "utf8" });
+  }
+  return execFileSync("xclip", ["-selection", "clipboard", "-o"], { encoding: "utf8" });
+}
+
+function writeClipboardPng(pngPath) {
+  if (process.platform === "darwin") {
+    execFileSync("/usr/bin/osascript", [
+      "-e", "on run argv",
+      "-e", "set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)",
+      "-e", "end run",
+      pngPath,
+    ]);
+    return;
+  }
+  execFileSync("xclip", ["-selection", "clipboard", "-t", "image/png", "-i", pngPath]);
+}
+
+// Local loopback OpenAI-compatible mock server: tests the real main-process HTTP inference
+// transport (including AbortController cancellation) without needing Node Inspector (--inspect).
+const qaRequests = [];
+let cancelStartedResolve;
+const cancelStarted = new Promise((resolve) => { cancelStartedResolve = resolve; });
+const pendingCancelResponses = new Set();
+
+const mockServer = createServer((req, res) => {
+  if (req.method !== "POST" || req.url !== "/v1/chat/completions") {
+    res.writeHead(404).end();
+    return;
+  }
+  const chunks = [];
+  req.on("data", (c) => chunks.push(c));
+  req.on("end", () => {
+    const request = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    qaRequests.push(request);
+    const lastUser = request.messages.findLastIndex((message) => message.role === "user");
+    const prompt = request.messages[lastUser].content;
+    const current = request.messages.slice(lastUser + 1);
+    const last = current.at(-1);
+    const respond = (message) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "qa-resp-" + qaRequests.length, model: request.model, choices: [{ message, finish_reason: "stop" }] }));
+    };
+    const tool = (name, args) => respond({
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id: "qa-" + qaRequests.length, type: "function", function: { name, arguments: JSON.stringify(args) } }],
     });
+    if (prompt.startsWith("Cancel")) {
+      pendingCancelResponses.add(res);
+      res.on("close", () => pendingCancelResponses.delete(res));
+      cancelStartedResolve();
+      return;
+    }
+    if (prompt.startsWith("Report bug")) {
+      if (last?.name === "open_feedback") respond({ role: "assistant", content: "Review the form." });
+      else tool("open_feedback", {});
+      return;
+    }
+    if (prompt.startsWith("Explain")) {
+      respond({ role: "assistant", content: " \nCedar stays in C minor with no reverb; the follow-up slowed it to 95 BPM.\n " });
+      return;
+    }
+    if (prompt.startsWith("External") && (!last || last.role !== "tool")) {
+      tool("read_conversation_turn", { id: "private-id" });
+      return;
+    }
+    if (last?.name === "read_conversation_turn") {
+      tool("open_feedback", {});
+      return;
+    }
+    if (last?.name === "open_feedback") {
+      tool("done", { summary: "External job cannot read private conversation." });
+      return;
+    }
+    if (!last || last.role !== "tool") {
+      tool("evaluate_strudel", {
+        code: prompt.startsWith("Recover")
+          ? "stack("
+          : `setcpm(${prompt.startsWith("Make") ? 95 : 110}/4); stack(s("sbd*4").gain(0.3), note("c3 eb3 g3 bb3").s("sine").gain(0.1))`,
+      });
+      return;
+    }
+    if (last.name === "evaluate_strudel" && last.content.startsWith("Error")) {
+      tool("evaluate_strudel", { code: 'setcpm(95/4); note("c3 eb3 g3").s("sine").gain(0.1)' });
+      return;
+    }
+    if (last.name === "evaluate_strudel") {
+      tool("strudel_status", {});
+      return;
+    }
+    tool("done", { summary: "Cedar is playing in C minor, without reverb." });
   });
-  const page = await app.firstWindow();
+});
+
+await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+const mockPort = mockServer.address().port;
+const mockBaseUrl = `http://127.0.0.1:${mockPort}/v1`;
+
+const require = createRequire(import.meta.url);
+const launchBinary = executablePath ?? require("electron");
+const launchArgs = executablePath ? [] : ["--no-sandbox", "."];
+let session;
+try {
+  session = await launchOverCdp({ executablePath: launchBinary, args: launchArgs, env, timeout: 60000 });
+  const { page } = session;
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await page.getByTestId("app").waitFor();
-  await page.evaluate(() => window.__omnisynth.store.updateSettings({ skipPerceive: true }));
+  await page.getByTestId("app").waitFor({ timeout: 30000 });
+  if (executablePath) {
+    const rendererInfo = await page.evaluate(() => window.omnisynth.bridge.info());
+    assert.equal(resolve(rendererInfo.appPath), executablePath);
+  }
+  // Configure the custom loopback provider so all inference traffic hits our deterministic mock server.
+  await page.evaluate(async (baseUrl) => {
+    await window.omnisynth.providers.setCustom(baseUrl, "qa-model");
+    window.__omnisynth.store.updateSettings({
+      autoProvider: false,
+      orchestrateProvider: "custom",
+      perceiveProvider: "custom",
+      orchestrateModel: "qa-model",
+      perceiveModel: "qa-model",
+      skipPerceive: true,
+    });
+  }, mockBaseUrl);
   await page.getByTestId("music-engine").selectOption("strudel");
   const draft = page.getByTestId("prompt");
   const mod = process.platform === "darwin" ? "Meta" : "Control";
   await draft.focus();
-  await app.evaluate(({ clipboard }) => clipboard.writeText("Paste a melody"));
+  writeClipboardText("Paste a melody");
   await draft.press(mod + "+v");
   await draft.press("Shift+Enter");
   assert.equal(await draft.inputValue(), "Paste a melody\n");
-  await app.evaluate(({ clipboard, nativeImage }) => clipboard.writeImage(nativeImage.createFromBitmap(Buffer.from([0, 255, 128, 255]), { width: 1, height: 1 })));
+  const pastePngPath = join(out, "paste-fixture.png");
+  writeFileSync(pastePngPath, buildOnePixelPng());
+  writeClipboardPng(pastePngPath);
   await draft.press(mod + "+v");
   await page.locator(".attachment.image button").click({ timeout: 4000 });
   await draft.fill("Unsent draft survives reload");
@@ -115,20 +251,19 @@ try {
   await tool("add_track", { id: "retained", name: "Retained Tone", instrument: "synth", subdivision: "16n", notes: '["C3",null]', volume: -18 });
   await generate("Build Cedar in C minor, no reverb.");
   await generate("Make it slower at 95 BPM; keep our earlier constraints.");
-  const requests = await app.evaluate(() => globalThis.qaRequests);
-  const followup = requests.find((request) => request.messages.at(-1)?.content === "Make it slower at 95 BPM; keep our earlier constraints.");
+  const followup = qaRequests.find((request) => request.messages.at(-1)?.content === "Make it slower at 95 BPM; keep our earlier constraints.");
   assert.ok(followup.messages.some((message) => message.role === "user" && message.content === "Build Cedar in C minor, no reverb."), "Follow-up lost the previous artist turn");
   assert.ok(followup.messages.some((message) => message.role === "tool" && message.name === "evaluate_strudel"), "Previous tool transcript was not carried forward");
   const beforeQuestion = JSON.parse(await tool("strudel_status"));
   await page.evaluate(() => window.__omnisynth.store.updateSettings({ skipPerceive: false }));
-  const beforeQuestionRequests = await app.evaluate(() => globalThis.qaRequests.length);
+  const beforeQuestionRequests = qaRequests.length;
   await generate("Explain our earlier constraints without changing playback.");
   await page.getByText("Cedar stays in C minor with no reverb; the follow-up slowed it to 95 BPM.", { exact: true }).first().waitFor();
   assert.equal(await page.getByTestId("chat-turn").nth(2).locator(".chat-message.producer").count(), 1, "Whitespace-padded answer appeared twice");
   const questionID = await page.getByTestId("chat-turn").nth(2).getAttribute("data-turn");
   const savedQuestion = JSON.parse(JSON.parse(await page.evaluate((id) => window.__omnisynth.tools("read_conversation_turn", { id }), questionID)).text);
   assert.equal(savedQuestion.messages.filter((message) => message.role === "assistant").length, 1, "Whitespace-padded answer was duplicated in saved context");
-  assert.equal(await app.evaluate(() => globalThis.qaRequests.length), beforeQuestionRequests + 1, "A completed question answer was requested again");
+  assert.equal(qaRequests.length, beforeQuestionRequests + 1, "A completed question answer was requested again");
   assert.equal(JSON.parse(await tool("strudel_status")).code, beforeQuestion.code);
   await page.evaluate(() => window.__omnisynth.store.updateSettings({ skipPerceive: true }));
   await tool("select_music_engine", { engine: "tone" });
@@ -248,15 +383,11 @@ try {
   await tool("evaluate_strudel", { code: priorCode });
   const cancelled = generate("Cancel this queued edit.");
   await page.getByTestId("cancel").waitFor();
-  await app.evaluate(async () => {
-    const deadline = Date.now() + 5000;
-    while (!globalThis.qaCancelRelease) {
-      if (Date.now() > deadline) throw new Error("Cancel fixture did not reach inference.");
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-  });
+  await Promise.race([
+    cancelStarted,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("Cancel fixture did not reach inference.")), 5000)),
+  ]);
   await page.getByTestId("cancel").click();
-  await app.evaluate(() => globalThis.qaCancelRelease());
   await cancelled;
   assert.equal(await page.getByTestId("chat-turn").count(), 6);
   await page.getByText("Stopped. Send another message to continue.").waitFor();
@@ -268,7 +399,7 @@ try {
   });
   assert.equal(sensitiveGenerate.status, 403, "Bridge /generate must block sensitive application-data attachments");
   await bridgeGenerate("External song job must not read private conversation.");
-  const external = (await app.evaluate(() => globalThis.qaRequests)).find((request) => request.messages.at(-1)?.content === "External song job must not read private conversation.");
+  const external = qaRequests.find((request) => request.messages.at(-1)?.content === "External song job must not read private conversation.");
   assert.ok(!external.tools.some(tool => tool.function.name === "open_feedback"));
   assert.equal(await page.getByRole("dialog", { name: "OmniSynth feedback" }).count(), 0);
   assert.ok(!external.messages.some((message) => message.role === "user" && message.content === "Build Cedar in C minor, no reverb."));
@@ -347,7 +478,7 @@ try {
   await message.fill("Preserve my swing");
   await form.getByText("Copy report").click();
   await form.getByText(/Copied\./).waitFor({ timeout: 4000 });
-  assert.equal(await app.evaluate(({ clipboard }) => clipboard.readText()), "OmniSynth feedback\n\nPreserve my swing");
+  assert.equal(readClipboardText(), "OmniSynth feedback\n\nPreserve my swing");
   await form.getByText("Discard").click();
   await page.getByRole("button", { name: "Feedback", exact: true }).click();
   assert.equal(await message.inputValue(), "");
@@ -364,6 +495,10 @@ try {
   writeFileSync(join(out, "proof.json"), JSON.stringify({ passed: true, checks: ["feedback isolation and copy", "multi-turn context", "tool transcript replay", "question without mutation or auto-play", "syntax recovery", "AbortError cancel", "reload history", "reload draft and engine", "bridge draft preservation", "bridge history privacy", "62-turn archive", "older history search", "older message scroll anchor", "Tone preservation", "first valid syntax repair", "single ordinary-question request", "single padded reply in view and history", "overlapping evaluation ownership", "prompt stop", "expired queue does not play", "closed audio context before frame disposal", "isolated visuals frame (no preload, opaque origin, sketch round trip)"], limitations: ["Deterministic model fixture; actual model prompt QA is separate"] }, null, 2));
   console.log("Conversation native smoke passed.");
 } catch (error) {
-  try { await (await app.firstWindow()).screenshot({ path: join(out, "failure.png") }); } catch {}
+  try { if (session?.page) await session.page.screenshot({ path: join(out, "failure.png") }); } catch {}
   throw error;
-} finally { if (app) await app.close(); }
+} finally {
+  for (const res of pendingCancelResponses) { try { res.destroy(); } catch {} }
+  await new Promise((resolve) => mockServer.close(() => resolve()));
+  if (session) await session.close();
+}

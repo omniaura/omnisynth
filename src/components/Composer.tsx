@@ -6,8 +6,7 @@ import { bridge } from "../agent/client";
 import { cancelRun, runGenerate, resolveModel } from "../lib/run";
 import type { Brief } from "../agent/perceive";
 import Microphone from "./Microphone";
-import Feedback from "./Feedback";
-import { showFeedback, setShowFeedback } from "../lib/feedback";
+import { setShowFeedback } from "../lib/feedback";
 import Conversation from "./Conversation";
 
 /**
@@ -16,11 +15,40 @@ import Conversation from "./Conversation";
  */
 
 const MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+const EXT_MIME: Record<string, { kind: Attachment["kind"]; mime: string }> = {
+  ".png": { kind: "image", mime: "image/png" },
+  ".jpg": { kind: "image", mime: "image/jpeg" },
+  ".jpeg": { kind: "image", mime: "image/jpeg" },
+  ".webp": { kind: "image", mime: "image/webp" },
+  ".gif": { kind: "image", mime: "image/gif" },
+  ".wav": { kind: "audio", mime: "audio/wav" },
+  ".mp3": { kind: "audio", mime: "audio/mpeg" },
+  ".m4a": { kind: "audio", mime: "audio/mp4" },
+  ".aac": { kind: "audio", mime: "audio/aac" },
+  ".ogg": { kind: "audio", mime: "audio/ogg" },
+  ".flac": { kind: "audio", mime: "audio/flac" },
+  ".aif": { kind: "audio", mime: "audio/aiff" },
+  ".aiff": { kind: "audio", mime: "audio/aiff" },
+  ".opus": { kind: "audio", mime: "audio/opus" },
+  ".txt": { kind: "text", mime: "text/plain" },
+  ".md": { kind: "text", mime: "text/markdown" },
+  ".json": { kind: "text", mime: "application/json" },
+  ".lrc": { kind: "text", mime: "text/plain" },
+};
 
 async function fileToAttachment(file: File, remainingBytes = MAX_TOTAL_ATTACHMENT_BYTES): Promise<Attachment | null> {
-  const kind: Attachment["kind"] | null = sanitizeImageMime(file.type) ? "image" : file.type.startsWith("audio/") ? "audio" : file.type.startsWith("text/") || /\.(md|txt|json|lrc)$/i.test(file.name) ? "text" : null;
+  const dot = file.name.lastIndexOf(".");
+  const ext = dot >= 0 ? file.name.slice(dot).toLowerCase() : "";
+  const byExt = Object.hasOwn(EXT_MIME, ext) ? EXT_MIME[ext] : undefined;
+  const kind: Attachment["kind"] | null = sanitizeImageMime(file.type)
+    ? "image"
+    : file.type.startsWith("audio/")
+      ? "audio"
+      : file.type.startsWith("text/")
+        ? "text"
+        : (byExt?.kind ?? null);
   if (!kind || file.size > MAX_TOTAL_ATTACHMENT_BYTES || file.size > remainingBytes) return null;
-  const mime = sanitizeAttachmentMime(kind, file.type);
+  const mime = sanitizeAttachmentMime(kind, file.type || byExt?.mime || "");
   if (!mime) return null;
   const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
   if (kind === "text") return { id, kind, name: file.name, mime, data: await file.text(), size: file.size };
@@ -118,25 +146,15 @@ export default function Composer() {
     }
   }
 
-  async function onFiles(files: FileList | File[], dropped = true): Promise<void> {
+  async function onFiles(files: FileList | File[]): Promise<void> {
     setReading(n => n + 1);
     try {
       const list = Array.from(files);
-      const b = bridge();
-      const fromMain: Array<Attachment | null> =
-        b && dropped ? await b.files.readDropped(list).catch(() => list.map(() => null)) : list.map(() => null);
       const existing = store.attachments();
       let remaining = Math.max(0, MAX_TOTAL_ATTACHMENT_BYTES - existing.reduce((sum, a) => sum + a.size, 0));
       const added: Attachment[] = [];
-      for (const [i, file] of list.entries()) {
-        // Matched by position, so two dropped files with the same name stay distinct.
-        // Always enforce the cumulative 50 MB cap before falling back to fileToAttachment().
-        let attachment = fromMain[i];
-        if (attachment) {
-          if (attachment.size > remaining) continue;
-        } else {
-          attachment = await fileToAttachment(file, remaining);
-        }
+      for (const file of list) {
+        const attachment = await fileToAttachment(file, remaining);
         if (attachment) {
           remaining = Math.max(0, remaining - attachment.size);
           added.push(attachment);
@@ -155,7 +173,7 @@ export default function Composer() {
     const files = Array.from(e.clipboardData?.files ?? []);
     if (!files.length) return; // Native paste preserves selection, undo and multiline text.
     if (!e.clipboardData?.getData("text/plain")) e.preventDefault();
-    void onFiles(files, false);
+    void onFiles(files);
   }
 
   function onDrop(e: DragEvent): void {
@@ -187,7 +205,6 @@ export default function Composer() {
         <h2>Producer</h2>
         <div class="spacer" />
         <button class="btn-ghost small" onClick={() => setShowFeedback(true)}>Feedback</button>
-        <Show when={showFeedback()}><Feedback /></Show>
         <button class="btn-ghost small" onClick={() => store.setComposerOpen(false)} title="Hide">
           ›
         </button>

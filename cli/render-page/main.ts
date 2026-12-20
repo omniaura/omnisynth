@@ -24,22 +24,44 @@ import * as soundfonts from "@strudel/soundfonts";
 import * as Tone from "tone";
 import { AudioEngine, type SongFile } from "../../src/engine/engine";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS } from "../../src/engine/presets";
-import { installAudioAllocationGuards, lockWebAudioPrototypes } from "../../shared/audio-budget.ts";
-import { installUntrustedFrameSandbox } from "../../shared/frame-sandbox.ts";
+import { installAudioAllocationGuards, lockWebAudioPrototypes, postHostWorkletStop } from "../../shared/audio-budget.ts";
+import {
+  REUSED_FRAME_BLOCKED_OBSERVERS,
+  installGlobalDefineGuard,
+  installReusedFrameAsyncGuards,
+  installScopedEventListeners,
+  installUntrustedFrameSandbox,
+} from "../../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts";
 import {
+  type WorkletGuardController,
+  assertNoDynamicImport,
+  installDynamicImportGuard,
+} from "../../shared/worklet-guard.ts";
+import {
   BLOCKED_STRUDEL_WORKLET_PROCESSORS,
+  MAX_STRUDEL_CRACKLE_TRIGGERS,
+  MAX_STRUDEL_CUMULATIVE_ZZFX_SECONDS,
   MAX_STRUDEL_DUCK_TARGETS,
+  MAX_STRUDEL_PERIODIC_WAVE_HARMONICS,
+  MAX_STRUDEL_REVERSED_SAMPLE_TRIGGERS,
   MAX_STRUDEL_VOICE_DURATION_SECONDS,
   MIN_STRUDEL_CPS,
+  countStrudelPeriodicWaveHarmonics,
+  type GlobalBaselineScrubber,
   type GuardedStrudelHap,
   type SuperdoughSoundMapLike,
   captureStrudelSoundMapBaseline,
+  createGlobalBaselineScrubber,
   hardenSuperdoughSoundMap,
+  installSuperdoughAudioNodeLifecycleGuards,
   lockSandboxBuiltins,
   lockdownStrudelPatternPrototype,
   lockdownStrudelScope,
   materializeGuardedStrudelHaps,
+  resetStrudelCutGroups,
+  resetStrudelSoundMapLoadQueue,
+  sealFunctionObject,
   resetStrudelSoundMapToBaseline,
   sanitizeStrudelHapValue,
   wrapStrudelAliasBank,
@@ -48,7 +70,8 @@ import {
 
 declare global {
   interface Window {
-    __omnisynthReseed?: (seed: number) => void;
+    __omnisynthClaimReseed?: () => ((seed: number) => void) | null;
+    __omnisynthClaimWorkletControl?: () => WorkletGuardController | null;
     omnisynthRender: typeof api;
   }
 }
@@ -69,6 +92,7 @@ const _Number = Number;
 const _String = String;
 const _DateNow = Date.now;
 const _Error = Error;
+const _TypeError = TypeError;
 const _isInteger = Number.isInteger;
 const _isFinite = Number.isFinite;
 const _ArrayIsArray = Array.isArray;
@@ -96,7 +120,13 @@ const _Promise = Promise;
 const _PromiseAll = Promise.all.bind(Promise);
 const _PromiseAllSettled = Promise.allSettled.bind(Promise);
 const _PromiseThen = Promise.prototype.then;
+const _PromiseCatch = Promise.prototype.catch;
 const _setTimeout = setTimeout.bind(globalThis);
+const _clearTimeout = clearTimeout.bind(globalThis);
+const _setInterval = setInterval.bind(globalThis);
+const _clearInterval = clearInterval.bind(globalThis);
+const _requestAnimationFrame = typeof requestAnimationFrame === "function" ? requestAnimationFrame.bind(globalThis) : null;
+const _cancelAnimationFrame = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame.bind(globalThis) : null;
 const _perfNow = performance.now.bind(performance);
 const _Map = Map;
 const _MapGet = Map.prototype.get;
@@ -119,8 +149,31 @@ const _SetSizeGet = _ObjectGetOwnPropertyDescriptor(Set.prototype, "size")?.get;
 const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
 const _WeakMapSet = WeakMap.prototype.set;
-const _WeakMapHas = WeakMap.prototype.has;
+const _WeakSet = WeakSet;
+const _WeakSetAdd = WeakSet.prototype.add;
+const _WeakSetHas = WeakSet.prototype.has;
 const _EventTargetAddEventListener = EventTarget.prototype.addEventListener;
+const _AudioNodeContextGet =
+  typeof AudioNode !== "undefined" ? _ObjectGetOwnPropertyDescriptor(AudioNode.prototype, "context")?.get : undefined;
+const _AudioNodeDisconnect =
+  typeof AudioNode !== "undefined" && typeof AudioNode.prototype.disconnect === "function"
+    ? AudioNode.prototype.disconnect
+    : undefined;
+const _AudioContextClose =
+  typeof AudioContext !== "undefined" && typeof AudioContext.prototype.close === "function"
+    ? AudioContext.prototype.close
+    : undefined;
+const _BaseAudioContextWorkletGet =
+  typeof BaseAudioContext !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(BaseAudioContext.prototype, "audioWorklet")?.get
+    : undefined;
+const _AbortController = typeof AbortController === "function" ? AbortController : null;
+const _AbortControllerAbort = _AbortController
+  ? (_ObjectGetOwnPropertyDescriptor(_AbortController.prototype, "abort")?.value as (() => void) | undefined)
+  : undefined;
+const _AbortControllerSignalGet = _AbortController
+  ? _ObjectGetOwnPropertyDescriptor(_AbortController.prototype, "signal")?.get
+  : undefined;
 const _mapSize = <K, V>(m: Map<K, V>): number => (_MapSizeGet ? (_ReflectApply(_MapSizeGet, m, []) as number) : m.size);
 const _sleep = (ms: number): Promise<void> => new _Promise<void>((resolve) => { _setTimeout(resolve, ms); });
 // Trusted voice-handle capture populated exclusively by hardenSuperdoughSoundMap()'s wrapped
@@ -134,6 +187,14 @@ const captureTrustedVoiceHandle = (handle: unknown): void => {
 };
 let origPatternSeedFn: ((this: StrudelPattern, seed: number) => StrudelPattern) | null = null;
 const _OfflineAudioContext = globalThis.OfflineAudioContext;
+const _oacSuspend =
+  _OfflineAudioContext?.prototype && typeof _OfflineAudioContext.prototype.suspend === "function"
+    ? _OfflineAudioContext.prototype.suspend
+    : undefined;
+const _oacResume =
+  _OfflineAudioContext?.prototype && typeof _OfflineAudioContext.prototype.resume === "function"
+    ? _OfflineAudioContext.prototype.resume
+    : undefined;
 const _MathImul = Math.imul;
 const _MathMax = Math.max;
 const _MathMin = Math.min;
@@ -148,23 +209,356 @@ const _Uint8Array = Uint8Array;
 const _f32Subarray = Float32Array.prototype.subarray;
 const _f32Slice = Float32Array.prototype.slice;
 const _u8Subarray = Uint8Array.prototype.subarray;
-const _reseed = window.__omnisynthReseed;
+const _reseed: ((seed: number) => void) | undefined =
+  typeof window.__omnisynthClaimReseed === "function" ? (window.__omnisynthClaimReseed() ?? undefined) : undefined;
+if (_reseed) sealFunctionObject(_reseed);
+const _workletControl: WorkletGuardController | null =
+  typeof window.__omnisynthClaimWorkletControl === "function" ? window.__omnisynthClaimWorkletControl() : null;
+const trustedRenderWorklets = new _WeakSet<object>();
+const markTrustedRenderContextWorklet = (ctx: BaseAudioContext | null | undefined): void => {
+  if (!ctx || !_BaseAudioContextWorkletGet) return;
+  try {
+    const w = _ReflectApply(_BaseAudioContextWorkletGet, ctx, []) as object | undefined;
+    if (w && typeof w === "object") {
+      _ReflectApply(_WeakSetAdd, trustedRenderWorklets, [w]);
+      _workletControl?.markTrustedWorklet(w);
+    }
+  } catch {
+    /* ignore */
+  }
+};
 let _chordFn: ((s: string) => { voicing(): StrudelPattern }) | undefined;
 const awaitingIR = new _Set<ConvolverNode>();
+
+// Reused CLI render-page evaluation-epoch isolation (matching desktop strudel/main.ts):
+// prevents untrusted Strudel timers, listeners, observers, AudioContexts, OfflineAudioContexts,
+// WebGL shaders, and `extras` mutators from leaking across check()/renderStrudel()/stem passes.
+let evalEpoch = 0;
+let evalActive = true;
+let evalExecutionActive = false;
+let inHostReverbCreate = 0;
+let inQueryArcDepth = 0;
+let trackUntrustedContexts = false;
+const untrustedAudioContexts = new _Map<AudioContext, (() => void) | undefined>();
+const untrustedOfflineDrains = new _Map<OfflineAudioContext, () => void>();
+const activeWorkletNodes = new _Set<AudioWorkletNode>();
+let globalBaselineScrubber: GlobalBaselineScrubber | null = null;
+let globalDefineGuard: { enable(): void; scrubBlockedProtos(): void } | null = null;
+const MAX_EVAL_TIMERS = 64;
+const evalTimeouts = new _Map<number, number>();
+const evalIntervals = new _Map<number, number>();
+const evalRafs = new _Map<number, number>();
+let pendingEvalTimeouts = 0;
+let pendingEvalIntervals = 0;
+let pendingEvalRafs = 0;
+
+const cliAsyncEpoch = {
+  getEpoch: () => evalEpoch,
+  isActive: () => evalActive,
+};
+_workletControl?.setAsyncEpoch(cliAsyncEpoch);
+
 // Lock realm/DOM escape surfaces, cap graphics/WebGL/WASM memory, and bound untrusted script
 // AudioBuffer/OfflineAudioContext/decodeAudioData/Delay/Convolver/WaveShaper/PeriodicWave/AudioContext
 // allocations under a cumulative live 32M-sample budget (preserving @strudel/soundfonts null-on-error
 // callback behavior, captured `_OfflineAudioContext` for renderVoices()/renderTone(), and `awaitingIR` tracking).
-installUntrustedFrameSandbox({ label: "the render host" });
-installGraphicsAllocationGuards();
+installUntrustedFrameSandbox({
+  label: "the render host",
+  asyncEpoch: cliAsyncEpoch,
+  isTrustedWorklet: (w) => Boolean(w && typeof w === "object" && _ReflectApply(_WeakSetHas, trustedRenderWorklets, [w])),
+});
+const graphicsGuards = installGraphicsAllocationGuards({
+  disableElementAnimate: true,
+  allowWebglContext: () => false,
+  asyncEpoch: cliAsyncEpoch,
+});
 installAudioAllocationGuards({
   soundfontNullOnError: true,
   OfflineAudioContextCtor: _OfflineAudioContext,
   blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS,
+  allowUntrustedContext: () => (evalExecutionActive || inHostReverbCreate > 0 || activeToneContext !== null) && inQueryArcDepth === 0,
+  disableOfflineSuspend: true,
+  asyncEpoch: cliAsyncEpoch,
+  onAudioContextCreated: (ctx, releaseSlot) => {
+    if (!trackUntrustedContexts) return;
+    _ReflectApply(_MapSet, untrustedAudioContexts, [ctx, releaseSlot]);
+  },
+  onOfflineAudioContextCreated: (ctx, drainUntrusted) => {
+    if (!trackUntrustedContexts || !drainUntrusted) return;
+    _ReflectApply(_MapSet, untrustedOfflineDrains, [ctx, drainUntrusted]);
+  },
+  onWorkletNodeCreated: (_name, node) => {
+    _ReflectApply(_SetAdd, activeWorkletNodes, [node]);
+  },
   onConvolverBufferSet(node, value) {
     if (value) _ReflectApply(_SetDelete, awaitingIR, [node]);
   },
+  onConvolverBufferError(node) {
+    _ReflectApply(_SetDelete, awaitingIR, [node]);
+  },
 });
+// Register the host's own strudel.log listener BEFORE installScopedEventListeners so epoch resets never remove it.
+const results = new _Map<string, Rendered>();
+let storedFrames = 0;
+const logs: string[] = [];
+const MAX_LOG_ENTRY_CHARS = 2048;
+const pushLog = (message: string) => {
+  if (logs.length >= 500) return;
+  const str = typeof message === "string" ? message : String(message);
+  const bounded = str.length > MAX_LOG_ENTRY_CHARS ? `${str.slice(0, MAX_LOG_ENTRY_CHARS)}…` : str;
+  _ReflectApply(_arrayPush, logs, [bounded]);
+};
+_ReflectApply(_EventTargetAddEventListener, document, [
+  "strudel.log",
+  (event: Event) => {
+    const detail = (event as CustomEvent<{ message?: string; type?: string }>).detail;
+    if (detail?.message && (detail.type === "error" || detail.type === "warning" || /error|not found|failed/i.test(detail.message))) pushLog(detail.message);
+  },
+]);
+let scopedListeners: { activate: () => void; resetEpoch: () => void } = { activate: () => {}, resetEpoch: () => {} };
+
+function stopAndClearCliWorkletNodes(): void {
+  const iter = _ReflectApply(_SetValues, activeWorkletNodes, []) as IterableIterator<AudioWorkletNode>;
+  const snapshot: AudioWorkletNode[] = [];
+  for (;;) {
+    const step = _ReflectApply(_SetIterNext, iter, []) as IteratorResult<AudioWorkletNode>;
+    if (step.done) break;
+    if (step.value) snapshot[snapshot.length] = step.value;
+  }
+  _ReflectApply(_SetClear, activeWorkletNodes, []);
+  for (let i = 0; i < snapshot.length; i++) {
+    const node = snapshot[i];
+    let stopped = false;
+    try {
+      stopped = superdoughNodeLifecycle.stopWorkletNode(node);
+    } catch {
+      stopped = false;
+    }
+    if (!stopped) {
+      try {
+        if (_AudioNodeDisconnect) _ReflectApply(_AudioNodeDisconnect, node, []);
+      } catch {
+        /* ignore */
+      }
+      postHostWorkletStop(node);
+    }
+  }
+}
+
+function closeUntrustedCliContexts(): void {
+  stopAndClearCliWorkletNodes();
+  const iter = _ReflectApply(_MapEntries, untrustedAudioContexts, []) as IterableIterator<[AudioContext, (() => void) | undefined]>;
+  for (;;) {
+    const step = _ReflectApply(_MapIterNext, iter, []) as IteratorResult<[AudioContext, (() => void) | undefined]>;
+    if (step.done) break;
+    const [ctx, releaseSlot] = step.value;
+    if (ctx && _AudioContextClose) {
+      try {
+        const p = _ReflectApply(_AudioContextClose, ctx, []) as Promise<void> | undefined;
+        if (p && typeof p === "object") _ReflectApply(_PromiseCatch, p, [() => {}]);
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      releaseSlot?.();
+    } catch {
+      /* ignore */
+    }
+  }
+  _ReflectApply(_MapClear, untrustedAudioContexts, []);
+  const offIter = _ReflectApply(_MapEntries, untrustedOfflineDrains, []) as IterableIterator<[OfflineAudioContext, () => void]>;
+  for (;;) {
+    const step = _ReflectApply(_MapIterNext, offIter, []) as IteratorResult<[OfflineAudioContext, () => void]>;
+    if (step.done) break;
+    const [, drainUntrusted] = step.value;
+    try {
+      drainUntrusted();
+    } catch {
+      /* ignore */
+    }
+  }
+  _ReflectApply(_MapClear, untrustedOfflineDrains, []);
+}
+
+let globalScrubCorrupted = false;
+
+function scrubUntrustedCliGlobals(): void {
+  globalDefineGuard?.scrubBlockedProtos();
+  if (globalBaselineScrubber && !globalBaselineScrubber.scrub()) {
+    globalScrubCorrupted = true;
+  }
+}
+
+function drainCliEvalTimers(): void {
+  const drain = (map: Map<number, number>, cancel: (id: number) => void) => {
+    const iter = _ReflectApply(_MapEntries, map, []) as IterableIterator<[number, number]>;
+    for (;;) {
+      const step = _ReflectApply(_MapIterNext, iter, []) as IteratorResult<[number, number]>;
+      if (step.done) break;
+      try {
+        cancel(step.value[0]);
+      } catch {
+        /* ignore */
+      }
+    }
+    _ReflectApply(_MapClear, map, []);
+  };
+  drain(evalTimeouts, (id) => _clearTimeout(id));
+  drain(evalIntervals, (id) => _clearInterval(id));
+  if (_cancelAnimationFrame) drain(evalRafs, (id) => _cancelAnimationFrame(id));
+}
+
+let evalLoaderAbortCtrl: AbortController | null = null;
+function currentEvalLoaderSignal(): AbortSignal | undefined {
+  if (!_AbortController) return undefined;
+  if (!evalLoaderAbortCtrl) evalLoaderAbortCtrl = new _AbortController();
+  return _AbortControllerSignalGet
+    ? (_ReflectApply(_AbortControllerSignalGet, evalLoaderAbortCtrl, []) as AbortSignal)
+    : evalLoaderAbortCtrl.signal;
+}
+function abortCliEvalLoaderFetches(): void {
+  const prev = evalLoaderAbortCtrl;
+  evalLoaderAbortCtrl = null;
+  if (prev) {
+    try {
+      if (_AbortControllerAbort) _ReflectApply(_AbortControllerAbort, prev, []);
+      else prev.abort();
+    } catch {
+      /* ignore */
+    }
+  }
+  resetStrudelSoundMapLoadQueue(webaudio.soundMap as SuperdoughSoundMapLike);
+}
+
+function resetCliEvalIsolation(): void {
+  scopedListeners.resetEpoch();
+  evalEpoch++;
+  evalExecutionActive = false;
+  evalActive = false;
+  abortCliEvalLoaderFetches();
+  resetStrudelCutGroups();
+  drainCliEvalTimers();
+  closeUntrustedCliContexts();
+  graphicsGuards.revokeTrackedBlobUrls();
+  scrubUntrustedCliGlobals();
+}
+
+function installCliEvalTimers(): void {
+  const defineTimer = (name: string, fn: (...args: unknown[]) => unknown) => {
+    const desc = _ObjectGetOwnPropertyDescriptor(globalThis, name);
+    if (desc && desc.configurable === false) return;
+    _ObjectDefineProperty(globalThis, name, {
+      configurable: false,
+      writable: false,
+      enumerable: desc?.enumerable ?? true,
+      value: fn,
+    });
+  };
+  defineTimer("setTimeout", function setTimeout(cb: unknown, delay?: unknown, ...rest: unknown[]) {
+    if (typeof cb !== "function") throw new _Error("Render host setTimeout() requires a function callback.");
+    if (inQueryArcDepth > 0 || (!evalExecutionActive && activeToneContext === null)) {
+      throw new _Error("Render host setTimeout() is disabled outside active evaluation.");
+    }
+    const msRaw = _Number(delay ?? 0);
+    const ms = _isFinite(msRaw) && msRaw > 0 ? _MathMin(msRaw, 60_000) : 0;
+    if (_mapSize(evalTimeouts) + pendingEvalTimeouts >= MAX_EVAL_TIMERS) {
+      throw new _Error("Render host setTimeout() active timer limit exceeded.");
+    }
+    const ownerEpoch = evalEpoch;
+    let handle = 0;
+    pendingEvalTimeouts++;
+    try {
+      handle = _setTimeout(() => {
+        _ReflectApply(_MapDelete, evalTimeouts, [handle]);
+        if (ownerEpoch !== evalEpoch || inQueryArcDepth > 0 || (!evalExecutionActive && activeToneContext === null)) return;
+        _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
+      }, ms) as unknown as number;
+    } finally {
+      pendingEvalTimeouts--;
+    }
+    _ReflectApply(_MapSet, evalTimeouts, [handle, ownerEpoch]);
+    return handle;
+  });
+  defineTimer("clearTimeout", function clearTimeout(id?: unknown) {
+    const n = _Number(id);
+    if (_ReflectApply(_MapHas, evalTimeouts, [n]) as boolean) {
+      _ReflectApply(_MapDelete, evalTimeouts, [n]);
+      _clearTimeout(n);
+    }
+  });
+  defineTimer("setInterval", function setInterval(cb: unknown, delay?: unknown, ...rest: unknown[]) {
+    if (typeof cb !== "function") throw new _Error("Render host setInterval() requires a function callback.");
+    if (inQueryArcDepth > 0 || (!evalExecutionActive && activeToneContext === null)) {
+      throw new _Error("Render host setInterval() is disabled outside active evaluation.");
+    }
+    const msRaw = _Number(delay ?? 0);
+    const ms = _isFinite(msRaw) && msRaw > 0 ? _MathMax(16, _MathMin(msRaw, 60_000)) : 16;
+    if (_mapSize(evalIntervals) + pendingEvalIntervals >= MAX_EVAL_TIMERS) {
+      throw new _Error("Render host setInterval() active timer limit exceeded.");
+    }
+    const ownerEpoch = evalEpoch;
+    let handle = 0;
+    pendingEvalIntervals++;
+    try {
+      handle = _setInterval(() => {
+        if (ownerEpoch !== evalEpoch || inQueryArcDepth > 0 || (!evalExecutionActive && activeToneContext === null)) {
+          _ReflectApply(_MapDelete, evalIntervals, [handle]);
+          _clearInterval(handle);
+          return;
+        }
+        _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
+      }, ms) as unknown as number;
+    } finally {
+      pendingEvalIntervals--;
+    }
+    _ReflectApply(_MapSet, evalIntervals, [handle, ownerEpoch]);
+    return handle;
+  });
+  defineTimer("clearInterval", function clearInterval(id?: unknown) {
+    const n = _Number(id);
+    if (_ReflectApply(_MapHas, evalIntervals, [n]) as boolean) {
+      _ReflectApply(_MapDelete, evalIntervals, [n]);
+      _clearInterval(n);
+    }
+  });
+  if (_requestAnimationFrame && _cancelAnimationFrame) {
+    const scopedRaf = function requestAnimationFrame(cb: unknown) {
+      if (typeof cb !== "function") throw new _Error("Render host requestAnimationFrame() requires a function callback.");
+      if (inQueryArcDepth > 0 || (!evalExecutionActive && activeToneContext === null)) {
+        throw new _Error("Render host requestAnimationFrame() is disabled outside active evaluation.");
+      }
+      if (_mapSize(evalRafs) + pendingEvalRafs >= MAX_EVAL_TIMERS) {
+        throw new _Error("Render host requestAnimationFrame() active callback limit exceeded.");
+      }
+      const ownerEpoch = evalEpoch;
+      let handle = 0;
+      pendingEvalRafs++;
+      try {
+        handle = _requestAnimationFrame((ts: number) => {
+          _ReflectApply(_MapDelete, evalRafs, [handle]);
+          if (ownerEpoch !== evalEpoch || inQueryArcDepth > 0 || (!evalExecutionActive && activeToneContext === null)) return;
+          _ReflectApply(cb as (t: number) => unknown, undefined, [ts]);
+        });
+      } finally {
+        pendingEvalRafs--;
+      }
+      _ReflectApply(_MapSet, evalRafs, [handle, ownerEpoch]);
+      return handle;
+    };
+    const scopedCancelRaf = function cancelAnimationFrame(id?: unknown) {
+      const n = _Number(id);
+      if (_ReflectApply(_MapHas, evalRafs, [n]) as boolean) {
+        _ReflectApply(_MapDelete, evalRafs, [n]);
+        _cancelAnimationFrame(n);
+      }
+    };
+    defineTimer("requestAnimationFrame", scopedRaf);
+    defineTimer("cancelAnimationFrame", scopedCancelRaf);
+    if ("webkitRequestAnimationFrame" in globalThis) defineTimer("webkitRequestAnimationFrame", scopedRaf);
+    if ("webkitCancelAnimationFrame" in globalThis) defineTimer("webkitCancelAnimationFrame", scopedCancelRaf);
+  }
+}
 // `lockSandboxBuiltins()` inside `init()` installs override-safe `Object.prototype.then` /
 // `Array.prototype.then` locks before evaluating any untrusted Strudel code.
 
@@ -187,21 +581,18 @@ const MAX_PAGE_STORED_RESULTS = 2;
 const MAX_PAGE_STORED_FRAMES = MAX_PAGE_STEREO_FRAMES;
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const METER_UNITS = new Set([1, 2, 4, 8, 16, 32]);
+const MAX_RENDER_SBD_TRIGGERS = 2048;
+let renderZzfxSecondsUsed = 0;
+let renderSbdTriggersUsed = 0;
+let renderCrackleTriggersUsed = 0;
+let renderPeriodicWaveHarmonicsUsed = 0;
+let renderReversedSampleTriggersUsed = 0;
+let resetCoreTimelines: () => void = () => {};
 
 function lookupKnown<T>(map: Record<string, T> | null | undefined, name: string): T | undefined {
   return map && _ObjectHasOwn(map, name) ? map[name] : undefined;
 }
 
-const results = new _Map<string, Rendered>();
-let storedFrames = 0;
-const logs: string[] = [];
-const pushLog = (message: string) => {
-  if (logs.length < 500) _ReflectApply(_arrayPush, logs, [message]);
-};
-document.addEventListener("strudel.log", (event) => {
-  const detail = (event as CustomEvent<{ message?: string; type?: string }>).detail;
-  if (detail?.message && (detail.type === "error" || detail.type === "warning" || /error|not found|failed/i.test(detail.message))) pushLog(detail.message);
-});
 const warn = console.warn.bind(console);
 console.warn = (...args: unknown[]) => {
   pushLog(args.map((a) => (a instanceof Error ? a.message : String(a))).join(" "));
@@ -228,9 +619,24 @@ const unpure = (value: unknown): number => {
   const v = value as { _Pattern?: boolean; __pure?: number } | number;
   return typeof v === "object" && v?._Pattern ? _Number(v.__pure) : _Number(v);
 };
-const track = <T>(promise: Promise<T>): Promise<T> => {
-  _ReflectApply(_arrayPush, pendingLoads, [promise]);
-  return promise;
+const track = <T>(promise: Promise<T>, isStillValid?: () => boolean): Promise<T> => {
+  const gated = isStillValid
+    ? new _Promise<T>((resolve, reject) => {
+        _ReflectApply(_PromiseThen, promise, [
+          (val: T) => {
+            if (!isStillValid()) return;
+            resolve(val);
+          },
+          (err: unknown) => {
+            if (!isStillValid()) return;
+            reject(err);
+          },
+        ]);
+      })
+    : promise;
+  _ReflectApply(_PromiseThen, gated, [() => {}, () => {}]);
+  _ReflectApply(_arrayPush, pendingLoads, [gated]);
+  return gated;
 };
 const resetScope = () => {
   _ReflectApply(_MapClear, pPatterns, []);
@@ -245,27 +651,29 @@ function init(): Promise<void> {
     mini.miniAllStrings();
     const extras = {
       setcps: (v: unknown) => {
-        if (!cpsLocked) cps = unpure(v);
+        if (evalExecutionActive && !cpsLocked) cps = unpure(v);
         return core.silence;
       },
       setcpm: (v: unknown) => {
-        if (!cpsLocked) cps = unpure(v) / 60;
+        if (evalExecutionActive && !cpsLocked) cps = unpure(v) / 60;
         return core.silence;
       },
       hush: () => {
-        resetScope();
+        if (evalExecutionActive) resetScope();
         return core.silence;
       },
       all: (transform: (p: StrudelPattern) => StrudelPattern) => {
+        if (!evalExecutionActive) return core.silence;
         if (allTransforms.length >= MAX_PAGE_ALL_TRANSFORMS) throw new _Error(`too many all() transforms (limit ${MAX_PAGE_ALL_TRANSFORMS})`);
         _ReflectApply(_arrayPush, allTransforms, [transform]);
         return core.silence;
       },
       each: (transform: (p: StrudelPattern) => StrudelPattern) => {
-        eachTransform = transform;
+        if (evalExecutionActive) eachTransform = transform;
         return core.silence;
       },
       setMeter: (beats: unknown, unit?: unknown) => {
+        if (!evalExecutionActive) return core.silence;
         const m = typeof beats === "string" ? /^\s*(\d+)\s*\/\s*(\d+)\s*$/.exec(beats) : null;
         const b = m ? _Number(m[1]) : _MathFloor(unpure(beats));
         const u = m ? _Number(m[2]) : _MathFloor(unpure(unit ?? 4));
@@ -297,6 +705,7 @@ function init(): Promise<void> {
         return core.arrange(...sections);
       },
       setMaxPolyphony: (n: unknown) => {
+        if (!evalExecutionActive) return core.silence;
         const v = _MathFloor(unpure(n));
         userPolyphony = _isFinite(v) && v > 0 ? _MathMin(1024, v) : undefined;
         return core.silence;
@@ -308,10 +717,16 @@ function init(): Promise<void> {
           onVoiceHandle: captureTrustedVoiceHandle,
         },
         fetchRemoteSampleMapJson: true,
+        getSignal: () => currentEvalLoaderSignal(),
         beforeCall: () => {
+          if (!evalExecutionActive) {
+            throw new _Error("samples() is only permitted during active pattern evaluation.");
+          }
           if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) {
             throw new _Error(`too many samples() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
           }
+          const callEpoch = evalEpoch;
+          return () => evalEpoch === callEpoch && evalActive;
         },
         trackPromise: track,
       }),
@@ -322,10 +737,16 @@ function init(): Promise<void> {
           onVoiceHandle: captureTrustedVoiceHandle,
         },
         fetchRemoteAliasJson: true,
+        getSignal: () => currentEvalLoaderSignal(),
         beforeCall: () => {
+          if (!evalExecutionActive) {
+            throw new _Error("aliasBank() is only permitted during active pattern evaluation.");
+          }
           if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) {
             throw new _Error(`too many aliasBank() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
           }
+          const callEpoch = evalEpoch;
+          return () => evalEpoch === callEpoch && evalActive;
         },
         trackPromise: track,
       }),
@@ -372,11 +793,72 @@ function init(): Promise<void> {
       return pat._fast(value / 60 / cps);
     });
     core.setTime(() => 0);
+    const _resetTimelines =
+      typeof (core as unknown as { reset_timelines?: () => void }).reset_timelines === "function"
+        ? (core as unknown as { reset_timelines: () => void }).reset_timelines
+        : null;
+    const _resetVoicings =
+      typeof (tonal as unknown as { resetVoicings?: () => void }).resetVoicings === "function"
+        ? (tonal as unknown as { resetVoicings: () => void }).resetVoicings
+        : null;
+    resetCoreTimelines = () => {
+      if (_resetTimelines) {
+        try {
+          _ReflectApply(_resetTimelines, undefined, []);
+        } catch {
+          /* ignore */
+        }
+      }
+      if (_resetVoicings) {
+        try {
+          _ReflectApply(_resetVoicings, undefined, []);
+        } catch {
+          /* ignore */
+        }
+      }
+    };
     webaudio.registerSynthSounds();
     webaudio.registerZZFXSounds?.();
     soundfonts.registerSoundfonts();
     hardenSuperdoughSoundMap(webaudio.soundMap as SuperdoughSoundMapLike, {
       getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+      consumeZzfxSeconds: (sec) => {
+        if (!_isFinite(sec) || sec < 0 || renderZzfxSecondsUsed + sec > MAX_STRUDEL_CUMULATIVE_ZZFX_SECONDS) {
+          return false;
+        }
+        renderZzfxSecondsUsed += sec;
+        return true;
+      },
+      beforeVoiceTrigger: (_t, val, soundName, meta) => {
+        if (soundName === "sbd") {
+          if (++renderSbdTriggersUsed > MAX_RENDER_SBD_TRIGGERS) {
+            throw new _Error(`sbd trigger count exceeds per-render safety limit (${MAX_RENDER_SBD_TRIGGERS}).`);
+          }
+        } else if (soundName === "crackle") {
+          if (++renderCrackleTriggersUsed > MAX_STRUDEL_CRACKLE_TRIGGERS) {
+            throw new _Error(`crackle trigger count exceeds per-render safety limit (${MAX_STRUDEL_CRACKLE_TRIGGERS}).`);
+          }
+        }
+        const harmonics = countStrudelPeriodicWaveHarmonics(val, soundName);
+        if (harmonics > 0) {
+          renderPeriodicWaveHarmonicsUsed += harmonics;
+          if (renderPeriodicWaveHarmonicsUsed > MAX_STRUDEL_PERIODIC_WAVE_HARMONICS) {
+            throw new _Error(
+              `custom waveform harmonic synthesis exceeds per-render safety limit (${MAX_STRUDEL_PERIODIC_WAVE_HARMONICS}).`,
+            );
+          }
+        }
+        if (meta?.isSample && val && typeof val === "object") {
+          const speed = (val as Record<string, unknown>).speed;
+          if (typeof speed === "number" && _isFinite(speed) && speed < 0) {
+            if (++renderReversedSampleTriggersUsed > MAX_STRUDEL_REVERSED_SAMPLE_TRIGGERS) {
+              throw new _Error(
+                `reversed sample trigger count exceeds per-render safety limit (${MAX_STRUDEL_REVERSED_SAMPLE_TRIGGERS}).`,
+              );
+            }
+          }
+        }
+      },
       onVoiceHandle: captureTrustedVoiceHandle,
     });
     captureStrudelSoundMapBaseline(webaudio.soundMap as SuperdoughSoundMapLike);
@@ -398,12 +880,51 @@ function init(): Promise<void> {
         core.Hap?.prototype,
         core.TimeSpan?.prototype,
         core.Fraction?.prototype,
+        (core.Fraction as { _original?: { prototype?: unknown } } | undefined)?._original?.prototype,
+        (() => {
+          if (typeof core.Fraction !== "function") return undefined;
+          try {
+            const inst = (core.Fraction as (n: number) => unknown)(0);
+            return inst && typeof inst === "object" ? Object.getPrototypeOf(inst) : undefined;
+          } catch {
+            return undefined;
+          }
+        })(),
       ],
     });
+    // Disable reused-frame observers/animation/idle APIs inside init() (after Playwright's
+    // openPage() waitForFunction has completed, which needs MutationObserver, and before any
+    // untrusted Strudel code can ever execute).
+    for (let i = 0; i < REUSED_FRAME_BLOCKED_OBSERVERS.length; i++) {
+      const k = REUSED_FRAME_BLOCKED_OBSERVERS[i];
+      try {
+        _ObjectDefineProperty(globalThis, k, {
+          value: undefined,
+          writable: false,
+          configurable: false,
+          enumerable: false,
+        });
+      } catch {
+        /* ignore non-configurable host global */
+      }
+    }
     // Seal JS built-in constructors, prototypes (including String.prototype after miniAllStrings(),
     // Object/Array/Map/Set/WeakRef/Promise/Function/Number/RegExp/Math/JSON/Error/TypedArray),
     // and iterator prototypes before any untrusted Strudel code executes.
+    installReusedFrameAsyncGuards({
+      label: "the render host",
+      getEpoch: () => evalEpoch,
+      isActive: () => evalActive,
+      scopeFetch: true,
+    });
+    installCliEvalTimers();
+    scopedListeners.activate();
+    globalDefineGuard = installGlobalDefineGuard({ label: "the render host" });
+    installDynamicImportGuard({ label: "the render host" });
     lockSandboxBuiltins();
+    globalBaselineScrubber = createGlobalBaselineScrubber();
+    globalDefineGuard.enable();
+    trackUntrustedContexts = true;
   })().catch((error) => {
     // A failed setup must not poison later calls: let the next init() retry.
     initialized = null;
@@ -413,6 +934,16 @@ function init(): Promise<void> {
 
 async function evaluateCode(code: string, cpsOverride?: number): Promise<{ pattern: StrudelPattern | null; error: string | null; cps: number }> {
   await init();
+  resetCliEvalIsolation();
+  if (globalScrubCorrupted) {
+    return { pattern: null, error: "Render host sandbox globals could not be restored; reload required.", cps: 0.5 };
+  }
+  resetCoreTimelines();
+  renderZzfxSecondsUsed = 0;
+  renderSbdTriggersUsed = 0;
+  renderCrackleTriggersUsed = 0;
+  renderPeriodicWaveHarmonicsUsed = 0;
+  renderReversedSampleTriggersUsed = 0;
   resetStrudelSoundMapToBaseline(webaudio.soundMap as SuperdoughSoundMapLike);
   resetScope();
   cps = 0.5;
@@ -426,10 +957,13 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
     cpsLocked = true;
   }
   pendingLoads.length = 0;
+  evalActive = true;
+  evalExecutionActive = true;
   try {
     recording = true;
     let pattern: StrudelPattern;
     try {
+      assertNoDynamicImport(code, "the render host");
       ({ pattern } = (await core.evaluate(code, transpilerModule.transpiler)) as { pattern: StrudelPattern });
     } finally {
       recording = false;
@@ -467,6 +1001,9 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
     let message = error instanceof _Error ? error.message : _String(error);
     if (/\[mini\] parse error/.test(message)) message += ' Hint: double quotes and backticks are mini-notation in Strudel; use single quotes for plain JS strings (labels, string concatenation).';
     return nullProto({ pattern: null, error: message, cps });
+  } finally {
+    // Immediately revoke untrusted timers/listeners/contexts/globals before queryArc/renderVoices runs.
+    resetCliEvalIsolation();
   }
 }
 
@@ -578,6 +1115,7 @@ function onsetHapsBounded(pattern: StrudelPattern, begin: number, end: number, c
   activeSpanBudget = _MathMax(65_536, maxHaps * 16);
   activeOpBudget = _MathMax(250_000, maxHaps * 32);
   activeBudgetError = null;
+  inQueryArcDepth++;
   try {
     for (let c = begin; c < end; ) {
       const next = _MathMin(end, c + 1);
@@ -585,17 +1123,19 @@ function onsetHapsBounded(pattern: StrudelPattern, begin: number, end: number, c
         const probe = pattern.queryArc(c, c + PROBE_SLICE_CYCLES, { _cps: cpsValue });
         if (activeBudgetError) throw activeBudgetError;
         if (!_ArrayIsArray(probe)) throw new EventCapError(maxHaps);
-        // Bound raw overlapping haps generously (above onset cap) while keeping sustained chords safe.
-        if (probe.length > _MathMax(perSliceProbeCap * 2, 16384)) throw new EventCapError(maxHaps);
-        let probeOnsets = 0;
-        for (let i = 0; i < probe.length; i++) {
-          const hap = probe[i];
-          if (hap && typeof hap.hasOnset === "function" && hap.hasOnset()) {
-            probeOnsets++;
-            if (out.length + probeOnsets > maxHaps) throw new EventCapError(maxHaps);
-          }
+        // Materialize probe slice via single-pass bounded snapshot so Proxy `.length` TOCTOU
+        // or hostile `hasOnset` getters cannot bypass per-slice probe caps.
+        const probeCap = _MathMin(perSliceProbeCap, _MathMax(0, maxHaps - out.length));
+        const probeMat = materializeGuardedStrudelHaps(probe, {
+          maxHaps: probeCap,
+          maxRawHaps: _MathMax(perSliceProbeCap * 2, 16384),
+          onlyOnsets: true,
+          hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
+        });
+        if (!probeMat.ok) {
+          if (probeMat.reason === "limit") throw new EventCapError(maxHaps);
+          throw new _Error(probeMat.message);
         }
-        if (probeOnsets > perSliceProbeCap) throw new EventCapError(maxHaps);
       }
       const raw = pattern.queryArc(c, next, { _cps: cpsValue });
       if (activeBudgetError) throw activeBudgetError;
@@ -617,6 +1157,7 @@ function onsetHapsBounded(pattern: StrudelPattern, begin: number, end: number, c
       c = next;
     }
   } finally {
+    inQueryArcDepth--;
     activeCapMaxHaps = prevCapMax;
     activeSingleSpanCap = prevSingleCap;
     activeSpanBudget = prevSpanBudget;
@@ -707,7 +1248,12 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
           sounds.set(name, stat);
         }
         if (stat) stat.events++;
-        if (c < 32 && fontChecks.size < 48 && entry?.data?.type === "soundfont") {
+        if (
+          c < 32 &&
+          fontChecks.size < 48 &&
+          entry?.data?.type === "soundfont" &&
+          (value.note === undefined || typeof value.note === "string" || typeof value.note === "number")
+        ) {
           const note = value.note ?? value.freq ?? value.n;
           const key = `${name}|${String(note)}|${String(value.n ?? 0)}`;
           if (!fontChecks.has(key)) fontChecks.set(key, { name, note: value.note ?? (value.freq ? undefined : "c3"), n: _Number(value.n ?? 0) || 0 });
@@ -776,18 +1322,26 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
     }
   }
   if (unknownChords.length) warnings.push(`chord symbols the voicing dictionary does not know (they voice to nothing): ${unknownChords.join(", ")}. Use iReal spellings such as C^7, Cm9, C7sus, C9sus, C13sus, C7#9, C7b13, C^7#11, C7alt, Cm7b5, Co7`);
+  // Scrub any globals, DOM mutations, or queued side effects left by untrusted Pattern queryArc callbacks
+  // before `fontChecks` flips `evalActive = true` for async soundfont decoding.
+  resetCliEvalIsolation();
   // Soundfont zones that do not decode are played from another font variant by render; say so here.
   if (fontChecks.size && !truncatedByEventCap) {
-    const ac = new _OfflineAudioContext(1, 128, 44100);
-    for (const { name, note, n } of fontChecks.values()) {
-      const fonts = lookupKnown(known, name)?.data?.fonts ?? [];
-      const font = fonts[positiveIndex(n, fonts.length)];
-      if (!font || note === undefined) continue;
-      try {
-        await soundfonts.getFontBufferSource(font, { note }, ac);
-      } catch {
-        warnings.push(`${name} note ${String(note)} does not decode in font variant n=${n} (${font}); render plays it from the next font variant (set .n() to choose one)`);
+    evalActive = true;
+    try {
+      const ac = new _OfflineAudioContext(1, 128, 44100);
+      for (const { name, note, n } of fontChecks.values()) {
+        const fonts = lookupKnown(known, name)?.data?.fonts ?? [];
+        const font = fonts[positiveIndex(n, fonts.length)];
+        if (!font || note === undefined) continue;
+        try {
+          await soundfonts.getFontBufferSource(font, { note }, ac);
+        } catch {
+          warnings.push(`${name} note ${String(note)} does not decode in font variant n=${n} (${font}); render plays it from the next font variant (set .n() to choose one)`);
+        }
       }
+    } finally {
+      evalActive = false;
     }
   }
   const soundsRecord: Record<string, { events: number; type: string }> = {};
@@ -846,20 +1400,26 @@ async function loadBanks(banks: string[]): Promise<void> {
   if (banks.length > MAX_PAGE_PENDING_LOADS) {
     throw new _Error(`too many sample banks (limit ${MAX_PAGE_PENDING_LOADS})`);
   }
-  let addedAny = false;
-  for (let i = 0; i < banks.length; i++) {
-    const spec = banks[i];
-    if (_ReflectApply(_SetHas, loadedBanks, [spec])) continue;
-    if (!addedAny) {
-      resetStrudelSoundMapToBaseline(webaudio.soundMap as SuperdoughSoundMapLike);
+  const prevActive = evalActive;
+  evalActive = true;
+  try {
+    let addedAny = false;
+    for (let i = 0; i < banks.length; i++) {
+      const spec = banks[i];
+      if (_ReflectApply(_SetHas, loadedBanks, [spec])) continue;
+      if (!addedAny) {
+        resetStrudelSoundMapToBaseline(webaudio.soundMap as SuperdoughSoundMapLike);
+      }
+      const isAlias = spec.startsWith("alias:");
+      const url = isAlias ? spec.slice(6) : spec;
+      if (isAlias) await loadBankAlias(url);
+      else await loadBankSamples(url);
+      _ReflectApply(_SetAdd, loadedBanks, [spec]);
+      addedAny = true;
+      captureStrudelSoundMapBaseline(webaudio.soundMap as SuperdoughSoundMapLike, { updateBaselineOnly: true });
     }
-    const isAlias = spec.startsWith("alias:");
-    const url = isAlias ? spec.slice(6) : spec;
-    if (isAlias) await loadBankAlias(url);
-    else await loadBankSamples(url);
-    _ReflectApply(_SetAdd, loadedBanks, [spec]);
-    addedAny = true;
-    captureStrudelSoundMapBaseline(webaudio.soundMap as SuperdoughSoundMapLike, { updateBaselineOnly: true });
+  } finally {
+    evalActive = prevActive;
   }
 }
 
@@ -876,8 +1436,34 @@ async function loadBanks(banks: string[]): Promise<void> {
 const SUSPEND_EVERY_SECONDS = 0.1;
 const endedQueue: Array<() => void> = [];
 let deferEnded = false;
+// Populated immediately after `installScopedEventListeners()` runs below so
+// `AudioScheduledSourceNode.prototype.{addEventListener,onended}` routes all
+// non-host-node and non-`"ended"` registrations through the epoch-scoped guard.
+let scopedAddEventListener: typeof EventTarget.prototype.addEventListener = _EventTargetAddEventListener;
 (() => {
   const proto = AudioScheduledSourceNode.prototype;
+  const origOnendedGet = _ObjectGetOwnPropertyDescriptor(proto, "onended")?.get;
+  const isAudioScheduledSourceNode = (node: unknown): node is AudioScheduledSourceNode => {
+    if (!node || typeof node !== "object") return false;
+    if (origOnendedGet) {
+      try {
+        _ReflectApply(origOnendedGet, node, []);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return node instanceof AudioScheduledSourceNode;
+  };
+  const isHostAudioNode = (node: unknown): boolean => {
+    if (!node || typeof node !== "object" || !_AudioNodeContextGet) return false;
+    try {
+      const ctx = _ReflectApply(_AudioNodeContextGet, node, []);
+      return Boolean(ctx && (ctx === activeRenderContext || ctx === activeToneContext));
+    } catch {
+      return false;
+    }
+  };
   const defer = (run: () => void) => {
     if (deferEnded) _ReflectApply(_arrayPush, endedQueue, [run]);
     else run();
@@ -887,34 +1473,59 @@ let deferEnded = false;
     writable: false,
     enumerable: true,
     value(this: AudioScheduledSourceNode, type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions) {
-      if (type !== "ended" || !listener) return _ReflectApply(_EventTargetAddEventListener, this, [type, listener, options]);
+      if (!isAudioScheduledSourceNode(this) || type !== "ended" || !listener) {
+        return _ReflectApply(scopedAddEventListener, this, [type, listener, options]);
+      }
+      const trustedNode = isHostAudioNode(this);
+      const ownerEpoch = evalEpoch;
       const wrapped = function (this: AudioScheduledSourceNode, event: Event) {
+        if (!trustedNode && (ownerEpoch !== evalEpoch || !evalActive)) return;
         defer(() => (typeof listener === "function" ? _ReflectApply(listener, this, [event]) : listener.handleEvent(event)));
       };
-      return _ReflectApply(_EventTargetAddEventListener, this, [type, wrapped, options]);
+      const addFn = trustedNode ? _EventTargetAddEventListener : scopedAddEventListener;
+      return _ReflectApply(addFn, this, [type, wrapped, options]);
     },
   });
-  const handlers = new _WeakMap<object, ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null>();
+  const handlers = new _WeakMap<
+    object,
+    { fn: ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null; epoch: number; trusted: boolean; listenerEpoch: number }
+  >();
   _ObjectDefineProperty(proto, "onended", {
     configurable: false,
     enumerable: true,
     get(this: AudioScheduledSourceNode) {
-      return (_ReflectApply(_WeakMapGet, handlers, [this]) as ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null | undefined) ?? null;
+      if (!isAudioScheduledSourceNode(this)) throw new _TypeError("Illegal invocation");
+      const entry = _ReflectApply(_WeakMapGet, handlers, [this]) as
+        | { fn: ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null; epoch: number; trusted: boolean; listenerEpoch: number }
+        | undefined;
+      if (!entry || (!entry.trusted && entry.epoch !== evalEpoch)) return null;
+      return entry.fn ?? null;
     },
     set(this: AudioScheduledSourceNode, fn: ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null) {
-      if (!_ReflectApply(_WeakMapHas, handlers, [this])) {
-        _ReflectApply(_EventTargetAddEventListener, this, [
+      if (!isAudioScheduledSourceNode(this)) throw new _TypeError("Illegal invocation");
+      const trusted = isHostAudioNode(this);
+      const prev = _ReflectApply(_WeakMapGet, handlers, [this]) as
+        | { fn: ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null; epoch: number; trusted: boolean; listenerEpoch: number }
+        | undefined;
+      const needsListener = !prev || (!trusted && prev.listenerEpoch !== evalEpoch);
+      if (needsListener) {
+        const addFn = trusted ? _EventTargetAddEventListener : scopedAddEventListener;
+        _ReflectApply(addFn, this, [
           "ended",
           (event: Event) => {
-            const handler = _ReflectApply(_WeakMapGet, handlers, [this]) as
-              | ((this: AudioScheduledSourceNode, ev: Event) => unknown)
-              | null
+            const entry = _ReflectApply(_WeakMapGet, handlers, [this]) as
+              | { fn: ((this: AudioScheduledSourceNode, ev: Event) => unknown) | null; epoch: number; trusted: boolean; listenerEpoch: number }
               | undefined;
-            if (handler) defer(() => _ReflectApply(handler, this, [event]));
+            if (!entry?.fn) return;
+            if (!entry.trusted && (entry.epoch !== evalEpoch || !evalActive)) return;
+            defer(() => _ReflectApply(entry.fn!, this, [event]));
           },
         ]);
       }
-      _ReflectApply(_WeakMapSet, handlers, [this, fn]);
+      _ReflectApply(_WeakMapSet, handlers, [
+        this,
+        { fn: typeof fn === "function" ? fn : null, epoch: evalEpoch, trusted, listenerEpoch: evalEpoch },
+      ]);
     },
   });
 })();
@@ -925,8 +1536,11 @@ let deferEnded = false;
  * their IR so a render starts only once every IR is in place (otherwise the
  * reverb switches on at an arbitrary frame).
  */
-const MAX_REVERB_SECONDS = 20;
+const MAX_REVERB_SECONDS = 10;
 const MAX_REVERB_FADE_SECONDS = 10;
+const MAX_RENDER_REVERB_GENERATIONS = 24;
+const MAX_CONVOLVER_REVERB_GENERATIONS = 8;
+let renderReverbGenerations = 0;
 const clampReverbDuration = (d: unknown): unknown => {
   if (d === undefined) return undefined;
   const n = _Number(d);
@@ -937,14 +1551,21 @@ const clampReverbFade = (f: unknown): unknown => {
   const n = _Number(f);
   return _isFinite(n) ? _MathMax(0, _MathMin(MAX_REVERB_FADE_SECONDS, n)) : 0.1;
 };
+const clampReverbFreq = (hz: unknown, fallback: number): unknown => {
+  if (hz === undefined) return undefined;
+  const n = _Number(hz);
+  return _isFinite(n) ? _MathMax(20, _MathMin(24000, n)) : fallback;
+};
 
 let activeRenderContext: BaseAudioContext | null = null;
+let activeToneContext: OfflineAudioContext | null = null;
 (() => {
   type ReverbNode = ConvolverNode & { duration?: unknown; fade?: unknown; generate(...g: unknown[]): void };
   type ReverbContext = BaseAudioContext & { createReverb?: (...args: unknown[]) => ReverbNode };
   const proto = BaseAudioContext.prototype as ReverbContext;
   const create = proto.createReverb;
   if (!create) return;
+  const origCreateConvolver = proto.createConvolver;
   _ObjectDefineProperty(proto, "createReverb", {
     configurable: false,
     writable: false,
@@ -954,29 +1575,72 @@ let activeRenderContext: BaseAudioContext | null = null;
       const rawFade = args[1];
       args[0] = clampReverbDuration(rawDuration);
       args[1] = clampReverbFade(rawFade);
+      if (args.length > 2 && args[2] !== undefined) args[2] = clampReverbFreq(args[2], 10000);
+      if (args.length > 3 && args[3] !== undefined) args[3] = clampReverbFreq(args[3], 5000);
       const isHostContext = this === activeRenderContext;
-      const convolver = _ReflectApply(create, this, args);
+      // Enforce the per-render IR generation cap BEFORE `create` invokes the unwrapped initial
+      // `convolver.generate(...)` so per-hap FX reverbs and 256-orbit sweeps cannot bypass the cap
+      // with main-thread CPU storms or repeated side `OfflineAudioContext` renders.
+      if (renderReverbGenerations >= MAX_RENDER_REVERB_GENERATIONS && typeof origCreateConvolver === "function") {
+        const silent = _ReflectApply(origCreateConvolver, this, []) as ReverbNode;
+        if (rawDuration !== undefined) silent.duration = args[0];
+        if (rawFade !== undefined) silent.fade = args[1];
+        _ObjectDefineProperty(silent, "generate", {
+          configurable: false,
+          writable: false,
+          enumerable: true,
+          value() {},
+        });
+        return silent;
+      }
+      renderReverbGenerations++;
+      if (isHostContext) inHostReverbCreate++;
+      let convolver: ReverbNode;
+      try {
+        convolver = _ReflectApply(create, this, args);
+      } finally {
+        if (isHostContext) inHostReverbCreate--;
+      }
       if (rawDuration !== undefined) convolver.duration = args[0];
       if (rawFade !== undefined) convolver.fade = args[1];
       if (isHostContext && !args[4] && !convolver.buffer) _ReflectApply(_SetAdd, awaitingIR, [convolver]);
       const generate = convolver.generate;
+      let convolverGenerations = 1;
       if (typeof generate === "function") {
         _ObjectDefineProperty(convolver, "generate", {
           configurable: false,
           writable: false,
           enumerable: true,
           value(...g: unknown[]) {
+            // Unconditionally enforce per-convolver and per-render IR regeneration caps
+            // (even when prior `convolver.buffer` assignments were rejected and left `buffer === null`)
+            // so per-hap parameter churn or repeated budget failures cannot trigger CPU/OfflineAudioContext storms.
+            // The per-convolver cap preserves headroom for other orbits' initial IR generation.
+            if (
+              convolverGenerations >= MAX_CONVOLVER_REVERB_GENERATIONS ||
+              renderReverbGenerations >= MAX_RENDER_REVERB_GENERATIONS
+            ) {
+              if (isHostContext) _ReflectApply(_SetDelete, awaitingIR, [convolver]);
+              return;
+            }
+            convolverGenerations++;
+            renderReverbGenerations++;
             const gDur = g[0];
             const gFade = g[1];
             g[0] = clampReverbDuration(gDur);
             g[1] = clampReverbFade(gFade);
+            if (g.length > 2 && g[2] !== undefined) g[2] = clampReverbFreq(g[2], 10000);
+            if (g.length > 3 && g[3] !== undefined) g[3] = clampReverbFreq(g[3], 5000);
             const trackIR = isHostContext && !g[4];
             if (trackIR) _ReflectApply(_SetAdd, awaitingIR, [convolver]);
+            if (isHostContext) inHostReverbCreate++;
             try {
               _ReflectApply(generate, convolver, g);
             } catch (err) {
               if (trackIR) _ReflectApply(_SetDelete, awaitingIR, [convolver]);
               throw err;
+            } finally {
+              if (isHostContext) inHostReverbCreate--;
             }
             if (gDur !== undefined) convolver.duration = g[0];
             if (gFade !== undefined) convolver.fade = g[1];
@@ -988,8 +1652,33 @@ let activeRenderContext: BaseAudioContext | null = null;
     },
   });
 })();
+// Install epoch-scoped EventTarget listener & inline-handler teardown after AudioScheduledSourceNode
+// onended/addEventListener hooks and before lockWebAudioPrototypes() seals EventTarget.prototype.
+scopedListeners = installScopedEventListeners({
+  label: "the render host",
+  initialBypass: true,
+  pruneAddedDomNodes: true,
+  allowUntrustedRegistration: () => (evalExecutionActive || inHostReverbCreate > 0 || activeToneContext !== null) && inQueryArcDepth === 0,
+  allowAudioNodeEnded: (receiver) => {
+    if (!receiver || typeof receiver !== "object" || !_AudioNodeContextGet) return false;
+    try {
+      const ctx = _ReflectApply(_AudioNodeContextGet, receiver, []);
+      return Boolean(ctx && (ctx === activeRenderContext || ctx === activeToneContext));
+    } catch {
+      return false;
+    }
+  },
+});
+scopedAddEventListener = EventTarget.prototype.addEventListener;
+// Harden Superdough bus-modulator fan-out teardown and disable cross-context nodePools reuse
+// BEFORE lockWebAudioPrototypes() seals AudioNode.prototype.{connect,disconnect}.
+const superdoughNodeLifecycle = installSuperdoughAudioNodeLifecycleGuards(globalThis as unknown as Record<string, unknown>, {
+  onWorkletDisconnected: (node) => {
+    _ReflectApply(_SetDelete, activeWorkletNodes, [node]);
+  },
+});
 // Seal Web Audio constructors, prototypes, and EventTarget listener hooks after all host
-// wrappers (`installAudioAllocationGuards`, `onended`/`addEventListener`, `createReverb`) are installed.
+// wrappers (`installAudioAllocationGuards`, `onended`/`addEventListener`, `createReverb`, `superdoughNodeLifecycle`) are installed.
 lockWebAudioPrototypes();
 
 async function impulseResponsesReady(timeoutMs = 30000): Promise<void> {
@@ -1019,13 +1708,20 @@ async function renderDeterministically<T>(context: OfflineAudioContext, start: (
     for (let i = 0; i < 2; i++) await _sleep(0);
   };
   for (let t = step; t < context.length / context.sampleRate; t += step) {
-    _ReflectApply(_PromiseThen, context.suspend(t), [async () => {
+    const suspendPromise = _oacSuspend
+      ? (_ReflectApply(_oacSuspend, context, [t]) as Promise<void>)
+      : context.suspend(t);
+    _ReflectApply(_PromiseThen, suspendPromise, [async () => {
       try {
         // Let already-posted `ended` events reach the queue, then apply them here.
         await settle();
         flushEnded();
       } finally {
-        await context.resume();
+        if (_oacResume) {
+          await (_ReflectApply(_oacResume, context, []) as Promise<void>);
+        } else {
+          await context.resume();
+        }
       }
     }]);
   }
@@ -1102,17 +1798,29 @@ const orbitOf = (hap: Hap) => {
  * from --max-polyphony or setMaxPolyphony() is applied here against the
  * voices actually sounding at each onset.
  */
+/** Internal safety ceiling on simultaneous voices during offline CLI rendering when user polyphony is unset. */
+const MAX_OFFLINE_RENDER_POLYPHONY = 512;
+
 async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { scheduled: number; stolen: number; skipped: number }> {
   _reseed?.(o.seed);
+  evalActive = true;
   const duration = o.seconds + o.tail;
   const frames = _MathMax(1, _MathCeil(duration * o.sampleRate));
   const context = new _OfflineAudioContext(2, frames, o.sampleRate);
+  markTrustedRenderContextWorklet(context);
   activeRenderContext = context;
+  renderReverbGenerations = 0;
   _ReflectApply(_SetClear, awaitingIR, []);
+  renderZzfxSecondsUsed = 0;
+  renderSbdTriggersUsed = 0;
+  renderCrackleTriggersUsed = 0;
+  renderPeriodicWaveHarmonicsUsed = 0;
+  renderReversedSampleTriggersUsed = 0;
   try {
   webaudio.setAudioContext(context);
   webaudio.setSuperdoughAudioController(null);
   webaudio.resetGlobalEffects();
+  resetStrudelCutGroups();
   await webaudio.initAudio({ maxPolyphony: 1e9 });
   webaudio.setMaxPolyphony(1e9);
   const quantum = 128 / o.sampleRate;
@@ -1145,6 +1853,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
     }
   }
   const controller = (webaudio as unknown as { getSuperdoughAudioController?: () => { getOrbit: (n: number, channels: number[]) => unknown } }).getSuperdoughAudioController?.();
+  superdoughNodeLifecycle.trackBusController(controller);
   const sortedOrbits: number[] = [];
   const orbitIter = _ReflectApply(_SetValues, orbitNums, []) as IterableIterator<number>;
   for (;;) {
@@ -1156,6 +1865,8 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   for (let oi = 0; oi < sortedOrbits.length; oi++) controller?.getOrbit(sortedOrbits[oi], [0, 1]);
   const active: Array<{ end: number; handle: { node?: { gain?: AudioParam }; stop?: (t: number) => void } }> = [];
   let next = 0;
+  const effectiveMaxPolyphony = o.maxPolyphony ?? MAX_OFFLINE_RENDER_POLYPHONY;
+  const trackStolen = effectiveMaxPolyphony > 0;
   let stolen = 0;
   let skipped = 0;
   const schedule = async (until: number) => {
@@ -1172,9 +1883,9 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
       // Each voice draws from its own random stream (seed, voice index), so voices that use
       // randomness (noise, crackle) do not depend on how async work interleaves.
       _reseed?.(_MathImul(o.seed + 1, 0x9e3779b1) ^ _MathImul(index, 0x85ebca6b));
-      if (o.maxPolyphony) {
+      if (effectiveMaxPolyphony > 0) {
         for (let i = active.length - 1; i >= 0; i--) if (active[i].end <= onset) _ReflectApply(_arraySplice, active, [i, 1]);
-        while (active.length >= o.maxPolyphony) {
+        while (active.length >= effectiveMaxPolyphony) {
           const victim = _ReflectApply(_arrayShift, active, []) as (typeof active)[number];
           const gain = victim.handle.node?.gain;
           try {
@@ -1184,11 +1895,11 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
           } catch {
             /* already stopped */
           }
-          stolen++;
+          if (trackStolen) stolen++;
         }
       }
       const captured: unknown[] = [];
-      if (o.maxPolyphony) {
+      if (effectiveMaxPolyphony > 0) {
         activeVoiceHandleCapture = captured;
       }
       const rawVoiceDur = hap.duration.valueOf() / o.tempo;
@@ -1210,7 +1921,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
       } finally {
         activeVoiceHandleCapture = null;
       }
-      if (o.maxPolyphony) {
+      if (effectiveMaxPolyphony > 0) {
         _ReflectApply(_arrayReverse, captured, []);
         const handle = _ReflectApply(_arrayFind, captured, [(c: unknown) => c && typeof c === "object" && ("node" in c || "stop" in c)]) as
           | ((typeof active)[number]["handle"] & {
@@ -1230,7 +1941,9 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
         const rawNudge = value.nudge !== undefined && value.nudge !== null ? _Number(value.nudge) : 0;
         const posNudge = _isFinite(rawNudge) && rawNudge > 0 ? _MathMin(2, rawNudge) : 0;
         let sampleSliceSpan = 0;
-        if (value.clip == null && value.loop == null && value.release == null) {
+        const hasActiveClip = typeof value.clip === "number" && _isFinite(value.clip) && value.clip > 0;
+        const hasActiveLoop = Boolean(value.loop);
+        if (!hasActiveClip && !hasActiveLoop && value.release == null) {
           const src = handle?.nodes?.source?.[0];
           const bufDur = src?.buffer?.duration;
           const rate = src?.playbackRate?.value;
@@ -1253,7 +1966,10 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   await schedule(ahead);
   await impulseResponsesReady();
   for (let t = step; t < duration; t += step) {
-    _ReflectApply(_PromiseThen, context.suspend(t), [async () => {
+    const suspendPromise = _oacSuspend
+      ? (_ReflectApply(_oacSuspend, context, [t]) as Promise<void>)
+      : context.suspend(t);
+    _ReflectApply(_PromiseThen, suspendPromise, [async () => {
       try {
         await settle();
         flushEnded();
@@ -1262,7 +1978,11 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
       } catch (error) {
         pushLog(`render step at ${t.toFixed(2)}s: ${error instanceof _Error ? error.message : _String(error)}`);
       } finally {
-        await context.resume();
+        if (_oacResume) {
+          await (_ReflectApply(_oacResume, context, []) as Promise<void>);
+        } else {
+          await context.resume();
+        }
       }
     }]);
   }
@@ -1274,10 +1994,22 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
     deferEnded = false;
     flushEnded();
   }
-  webaudio.resetGlobalEffects();
   return nullProto({ channels: [buffer.getChannelData(0), buffer.getChannelData(1)], sampleRate: buffer.sampleRate, scheduled: next, stolen, skipped });
   } finally {
+    try {
+      webaudio.resetGlobalEffects();
+    } catch {
+      /* ignore reset failure */
+    }
+    try {
+      webaudio.setSuperdoughAudioController(null);
+    } catch {
+      /* ignore controller clear failure */
+    }
+    resetStrudelCutGroups();
+    evalActive = false;
     activeRenderContext = null;
+    activeVoiceHandleCapture = null;
     _ReflectApply(_SetClear, awaitingIR, []);
   }
 }
@@ -1391,8 +2123,12 @@ async function renderStrudel(opts: {
   try {
     haps = onsetHapsBounded(pattern, 0, endCycle, tempo, MAX_PAGE_HAPS);
   } catch (err) {
+    resetCliEvalIsolation();
     return nullProto({ ok: false, error: err instanceof Error ? err.message : String(err), logs: [...logs] });
   }
+  // Scrub any globals, DOM mutations, or queued side effects left by untrusted Pattern queryArc callbacks
+  // before `renderVoices()` flips `evalActive = true` and runs host OfflineAudioContext rendering.
+  resetCliEvalIsolation();
   if (haps.length > MAX_PAGE_HAPS) {
     return nullProto({ ok: false, error: `pattern produced ${haps.length} events, exceeding limit of ${MAX_PAGE_HAPS}`, logs: [...logs] });
   }
@@ -1449,7 +2185,10 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
   }
   _reseed?.(opts.seed);
   // A native OfflineAudioContext (rather than Tone's wrapped one) so the render can be suspended deterministically.
+  evalActive = true;
   const raw = new _OfflineAudioContext(2, _MathMax(1, _MathCeil(opts.seconds * opts.sampleRate)), opts.sampleRate);
+  activeToneContext = raw;
+  markTrustedRenderContextWorklet(raw);
   const context = new Tone.OfflineContext(raw);
   Tone.setContext(context);
   // Reverb impulse responses render asynchronously; wait for them before the clock runs.
@@ -1479,6 +2218,8 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
     } catch {
       /* ignore draw cleanup errors */
     }
+    activeToneContext = null;
+    resetCliEvalIsolation();
   }
 }
 
@@ -1565,10 +2306,31 @@ async function runHostOp<T>(fn: () => Promise<T> | T): Promise<T> {
 
 const internalApi = nullProto({
   init: () => runHostOp(() => init()),
-  check: (opts: Parameters<typeof check>[0]) => runHostOp(() => check(opts)),
-  renderStrudel: (opts: Parameters<typeof renderStrudel>[0]) => runHostOp(() => renderStrudel(opts)),
+  check: (opts: Parameters<typeof check>[0]) =>
+    runHostOp(async () => {
+      try {
+        return await check(opts);
+      } finally {
+        resetCliEvalIsolation();
+      }
+    }),
+  renderStrudel: (opts: Parameters<typeof renderStrudel>[0]) =>
+    runHostOp(async () => {
+      try {
+        return await renderStrudel(opts);
+      } finally {
+        resetCliEvalIsolation();
+      }
+    }),
   renderTone: (opts: Parameters<typeof renderTone>[0]) => runHostOp(() => renderTone(opts)),
-  listSounds: (opts: Parameters<typeof listSounds>[0]) => runHostOp(() => listSounds(opts)),
+  listSounds: (opts: Parameters<typeof listSounds>[0]) =>
+    runHostOp(async () => {
+      try {
+        return await listSounds(opts);
+      } finally {
+        resetCliEvalIsolation();
+      }
+    }),
   chunk: (id: string, channel: number, start: number, length: number) => chunk(id, channel, start, length),
   release: (id: string) => release(id),
   toneInstruments: () => toneInstruments(),
@@ -1595,39 +2357,41 @@ function invoke(token: string, method: string, args: unknown[] = []): unknown {
   return _ReflectApply(fn, undefined, _ArrayIsArray(args) ? args : []);
 }
 
-const api = _ObjectFreeze(
-  nullProto({
-    init: initHost,
-    invoke,
-    check: (opts: Parameters<typeof check>[0]) => {
-      assertUnsealedAndIdle();
-      return internalApi.check(opts);
-    },
-    renderStrudel: (opts: Parameters<typeof renderStrudel>[0]) => {
-      assertUnsealedAndIdle();
-      return internalApi.renderStrudel(opts);
-    },
-    renderTone: (opts: Parameters<typeof renderTone>[0]) => {
-      assertUnsealedAndIdle();
-      return internalApi.renderTone(opts);
-    },
-    listSounds: (opts: Parameters<typeof listSounds>[0]) => {
-      assertUnsealedAndIdle();
-      return internalApi.listSounds(opts);
-    },
-    chunk: (id: string, channel: number, start: number, length: number) => {
-      assertUnsealedAndIdle();
-      return internalApi.chunk(id, channel, start, length);
-    },
-    release: (id: string) => {
-      assertUnsealedAndIdle();
-      return internalApi.release(id);
-    },
-    toneInstruments: () => {
-      assertUnsealedAndIdle();
-      return internalApi.toneInstruments();
-    },
-  }),
-);
+const apiObj = nullProto({
+  init: initHost,
+  invoke,
+  check: (opts: Parameters<typeof check>[0]) => {
+    assertUnsealedAndIdle();
+    return internalApi.check(opts);
+  },
+  renderStrudel: (opts: Parameters<typeof renderStrudel>[0]) => {
+    assertUnsealedAndIdle();
+    return internalApi.renderStrudel(opts);
+  },
+  renderTone: (opts: Parameters<typeof renderTone>[0]) => {
+    assertUnsealedAndIdle();
+    return internalApi.renderTone(opts);
+  },
+  listSounds: (opts: Parameters<typeof listSounds>[0]) => {
+    assertUnsealedAndIdle();
+    return internalApi.listSounds(opts);
+  },
+  chunk: (id: string, channel: number, start: number, length: number) => {
+    assertUnsealedAndIdle();
+    return internalApi.chunk(id, channel, start, length);
+  },
+  release: (id: string) => {
+    assertUnsealedAndIdle();
+    return internalApi.release(id);
+  },
+  toneInstruments: () => {
+    assertUnsealedAndIdle();
+    return internalApi.toneInstruments();
+  },
+});
+for (const k of _ObjectKeys(apiObj)) {
+  sealFunctionObject((apiObj as Record<string, unknown>)[k]);
+}
+const api = _ObjectFreeze(apiObj);
 _ObjectDefineProperty(window, "omnisynthRender", { value: api, writable: false, configurable: false, enumerable: true });
 document.title = "omnisynth-render-ready";

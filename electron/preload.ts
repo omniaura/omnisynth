@@ -1,5 +1,5 @@
-import { contextBridge, ipcRenderer, webUtils } from "electron";
-import { IPC, type Attachment, type BridgeCall, type BridgeGenerateArgs, type DittoDeviceCode, type OmniSynthBridge } from "../shared/ipc";
+import { contextBridge, ipcRenderer } from "electron";
+import { IPC, type BridgeCall, type BridgeGenerateArgs, type DittoDeviceCode, type OmniSynthBridge } from "../shared/ipc";
 
 // Generate requests (deep links) can arrive after did-finish-load but before the
 // renderer subscribes; buffer them here, from preload time, until a handler exists.
@@ -13,23 +13,6 @@ ipcRenderer.on(IPC.bridgeGenerateRequest, (_e: unknown, args: BridgeGenerateArgs
     for (const handler of generateHandlers) handler(args);
   }
 });
-
-// Dropped files: the isolated preload world sees the real drop event before the
-// page does and tells the main process which paths the user dropped. Pages can't
-// forge a drop of arbitrary local files (constructed File objects have no path),
-// so files:readPaths serves only what arrived this way.
-let pendingGrant: Promise<unknown> = Promise.resolve();
-window.addEventListener(
-  "drop",
-  (event) => {
-    if (!event.isTrusted) return;
-    const paths = Array.from(event.dataTransfer?.files ?? [])
-      .map((file) => webUtils.getPathForFile(file))
-      .filter(Boolean);
-    if (paths.length) pendingGrant = ipcRenderer.invoke(IPC.filesGrantDropped, paths);
-  },
-  true,
-);
 
 const bridge: OmniSynthBridge = {
   artifacts: (request) => ipcRenderer.invoke(IPC.artifacts, request),
@@ -80,15 +63,6 @@ const bridge: OmniSynthBridge = {
   },
   files: {
     pick: (kinds) => ipcRenderer.invoke(IPC.filesPick, kinds),
-    readDropped: async (files) => {
-      await pendingGrant.catch(() => {});
-      // Results line up with `files` (null where main did not read the file).
-      const paths = files.map((file) => webUtils.getPathForFile(file));
-      const wanted = paths.filter(Boolean);
-      const read: Array<Attachment | null> = wanted.length ? await ipcRenderer.invoke(IPC.filesReadPaths, wanted) : [];
-      let next = 0;
-      return paths.map((p) => (p ? (read[next++] ?? null) : null));
-    },
     saveJson: (name, json) => ipcRenderer.invoke(IPC.filesSaveJson, name, json),
     openJson: () => ipcRenderer.invoke(IPC.filesOpenJson),
   },

@@ -47,6 +47,10 @@ const _Map = Map;
 const _MapGet = Map.prototype.get;
 const _MapSet = Map.prototype.set;
 const _MapClear = Map.prototype.clear;
+const _SetClear = Set.prototype.clear;
+const _SetSizeGet = _ObjectGetOwnPropertyDescriptor(Set.prototype, "size")?.get;
+const _ArraySplice = Array.prototype.splice;
+const _Symbol = Symbol;
 const _ObjectPreventExtensions = Object.preventExtensions;
 const _ReflectApply = Reflect.apply;
 const _ReflectDeleteProperty = Reflect.deleteProperty;
@@ -457,30 +461,62 @@ let cutGroupEpoch = 0;
 export function resetStrudelCutGroups(): void {
   cutGroupEpoch++;
   _ReflectApply(_MapClear, activeCutGroups, []);
+  _ReflectApply(_SetClear, activeWavetableTriggerIds, []);
+  pendingWavetableWorklets.length = 0;
 }
 
-// Track `wavetable-oscillator-processor` AudioWorkletNodes created during Superdough wavetable
-// triggers so if `onTriggerSynth` aborts early (`ac.currentTime > t` in `wavetable.mjs:253`) or
-// fails/is rejected after constructing and initializing the worklet, the orphaned worklet is
-// immediately stopped and disconnected instead of burning audio-thread CPU for up to 120.5 s.
-const claimedWavetableWorklets = new _WeakSet<object>();
-let activeWavetableTriggers = 0;
+// Track `wavetable-oscillator-processor` AudioWorkletNodes against the exact wavetable triggers
+// in flight when each node was created. A node is stopped and disconnected ONLY once every
+// wavetable trigger that was in flight at its creation has settled without claiming it — so
+// delayed successful wavetable triggers are never prematurely cut off, and a never-settling
+// trigger cannot cause later unrelated worklets to be stopped.
+interface PendingWavetableWorklet {
+  node: AudioWorkletNode;
+  stopAndDisconnect: (n: AudioWorkletNode) => void;
+  owners: Set<symbol>;
+}
+const activeWavetableTriggerIds = new _Set<symbol>();
+const pendingWavetableWorklets: PendingWavetableWorklet[] = [];
 
 function claimHandleWavetableWorklets(handle: unknown): void {
-  if (!handle || typeof handle !== "object") return;
-  const nodesMap = (handle as { nodes?: unknown }).nodes;
-  if (!nodesMap || typeof nodesMap !== "object") return;
+  if (!handle || typeof handle !== "object" || pendingWavetableWorklets.length === 0) return;
+  const claimed = new _WeakSet<object>();
   const visit = (item: unknown, depth: number): void => {
     if (!item || typeof item !== "object" || depth > 4) return;
     if (_ArrayIsArray(item)) {
       for (let i = 0; i < item.length; i++) visit(item[i], depth + 1);
       return;
     }
-    _ReflectApply(_WeakSetAdd, claimedWavetableWorklets, [item]);
+    _ReflectApply(_WeakSetAdd, claimed, [item]);
   };
-  const keys = _ObjectKeys(nodesMap as Record<string, unknown>);
-  for (let i = 0; i < keys.length; i++) {
-    visit((nodesMap as Record<string, unknown>)[keys[i]], 0);
+  const nodesMap = (handle as { nodes?: unknown }).nodes;
+  if (nodesMap && typeof nodesMap === "object") {
+    const keys = _ObjectKeys(nodesMap as Record<string, unknown>);
+    for (let i = 0; i < keys.length; i++) {
+      visit((nodesMap as Record<string, unknown>)[keys[i]], 0);
+    }
+  }
+  for (let i = pendingWavetableWorklets.length - 1; i >= 0; i--) {
+    if (_ReflectApply(_WeakSetHas, claimed, [pendingWavetableWorklets[i].node])) {
+      _ReflectApply(_ArraySplice, pendingWavetableWorklets, [i, 1]);
+    }
+  }
+}
+
+function settleWavetableTrigger(triggerId: symbol): void {
+  _ReflectApply(_SetDelete, activeWavetableTriggerIds, [triggerId]);
+  for (let i = pendingWavetableWorklets.length - 1; i >= 0; i--) {
+    const entry = pendingWavetableWorklets[i];
+    _ReflectApply(_SetDelete, entry.owners, [triggerId]);
+    const remaining = _SetSizeGet ? (_ReflectApply(_SetSizeGet, entry.owners, []) as number) : entry.owners.size;
+    if (remaining === 0) {
+      _ReflectApply(_ArraySplice, pendingWavetableWorklets, [i, 1]);
+      try {
+        entry.stopAndDisconnect(entry.node);
+      } catch {
+        /* ignore */
+      }
+    }
   }
 }
 
@@ -488,24 +524,19 @@ export function noteStrudelWavetableWorkletCreated(
   node: AudioWorkletNode,
   stopAndDisconnect: (n: AudioWorkletNode) => void,
 ): void {
-  if (!node || typeof node !== "object" || activeWavetableTriggers <= 0) return;
-  // Two primordial microtask hops guarantee `wrapped`'s `.then()` (which claims admitted handles)
-  // executes before we decide whether `node` was orphaned by an early `return` or rejection.
-  _ReflectApply(_PromiseThen, _PromiseResolve(), [
-    () => {
-      _ReflectApply(_PromiseThen, _PromiseResolve(), [
-        () => {
-          if (!_ReflectApply(_WeakSetHas, claimedWavetableWorklets, [node])) {
-            try {
-              stopAndDisconnect(node);
-            } catch {
-              /* ignore */
-            }
-          }
-        },
-      ]);
-    },
-  ]);
+  if (!node || typeof node !== "object") return;
+  const activeCount = _SetSizeGet
+    ? (_ReflectApply(_SetSizeGet, activeWavetableTriggerIds, []) as number)
+    : activeWavetableTriggerIds.size;
+  if (activeCount === 0) return;
+  const owners = new _Set<symbol>();
+  const iter = _ReflectApply(_SetValues, activeWavetableTriggerIds, []) as IterableIterator<symbol>;
+  for (;;) {
+    const step = _ReflectApply(_SetIterNext, iter, []) as IteratorResult<symbol>;
+    if (step.done) break;
+    _ReflectApply(_SetAdd, owners, [step.value]);
+  }
+  pendingWavetableWorklets[pendingWavetableWorklets.length] = { node, stopAndDisconnect, owners };
 }
 
 const wrappedSoundTriggers = new _WeakSet<object>();
@@ -3510,12 +3541,13 @@ function sanitizeSoundMapEntry(
                 return resNode;
               }
             : onended;
-        if (isWavetableEntry) activeWavetableTriggers++;
-        let wtReleased = false;
+        const wtTriggerId = isWavetableEntry ? _Symbol("wt-trigger") : null;
+        if (wtTriggerId) _ReflectApply(_SetAdd, activeWavetableTriggerIds, [wtTriggerId]);
+        let wtSettled = false;
         const releaseWavetableTrigger = () => {
-          if (!isWavetableEntry || wtReleased) return;
-          wtReleased = true;
-          if (activeWavetableTriggers > 0) activeWavetableTriggers--;
+          if (!wtTriggerId || wtSettled) return;
+          wtSettled = true;
+          settleWavetableTrigger(wtTriggerId);
         };
         let res: unknown;
         try {
@@ -3529,6 +3561,7 @@ function sanitizeSoundMapEntry(
         const onAdmissionHandle = hooks?.onHandle;
         const finalizeHandle = (h: unknown, isAsync: boolean): unknown => {
           if (!h || typeof h !== "object") {
+            releaseWavetableTrigger();
             finishAdmission();
             return h;
           }
@@ -3545,26 +3578,28 @@ function sanitizeSoundMapEntry(
               } catch {
                 /* ignore */
               }
+              releaseWavetableTrigger();
               finishAdmission();
               return undefined;
             }
           }
           const admitted = onAdmissionHandle ? onAdmissionHandle(h) !== false : true;
           if (!admitted) {
+            releaseWavetableTrigger();
             finishAdmission();
             return undefined;
           }
-          if (isWavetableEntry) claimHandleWavetableWorklets(h);
+          if (isWavetableEntry) {
+            claimHandleWavetableWorklets(h);
+            releaseWavetableTrigger();
+          }
           applyManagedCutGroup(h);
           if (onHandle) onHandle(h);
           return h;
         };
         if (res && typeof (res as PromiseLike<unknown>).then === "function") {
           return _ReflectApply(_PromiseThen, res as Promise<unknown>, [
-            (h: unknown) => {
-              releaseWavetableTrigger();
-              return finalizeHandle(h, true);
-            },
+            (h: unknown) => finalizeHandle(h, true),
             (err: unknown) => {
               releaseWavetableTrigger();
               finishAdmission();
@@ -3572,7 +3607,6 @@ function sanitizeSoundMapEntry(
             },
           ]);
         }
-        releaseWavetableTrigger();
         return finalizeHandle(res, false);
       };
       _ReflectApply(_WeakSetAdd, wrappedSoundTriggers, [wrapped]);

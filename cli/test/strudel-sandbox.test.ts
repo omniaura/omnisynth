@@ -5444,9 +5444,39 @@ test("Pass 77: worklet MessagePort/processorOptions payload caps, ImageData rgba
           },
         };
         assert.throws(() => inst.port.postMessage({ ok: 1 }, hostileTransfer), /transfer exceeds limit/i);
-        inst.port.postMessage({ ok: 1 });
+
+        // Reentrant transfer-list iterator attempting to bypass the 64-message cap MUST still be capped.
+        let reentrantSent = 0;
+        let reentrantBlocked = false;
+        const reentrantTransfer = {
+          [Symbol.iterator]() {
+            let done = false;
+            return {
+              next() {
+                if (done) return { value: undefined, done: true };
+                done = true;
+                for (let k = 0; k < 70; k++) {
+                  try {
+                    inst.port.postMessage({ nested: k });
+                    reentrantSent++;
+                  } catch (err) {
+                    if (/limit exceeded/i.test(String(err))) {
+                      reentrantBlocked = true;
+                      break;
+                    }
+                    throw err;
+                  }
+                }
+                return { value: undefined, done: true };
+              },
+            };
+          },
+        };
+        inst.port.postMessage({ outer: 1 }, reentrantTransfer);
+        assert.equal(reentrantBlocked, true, "reentrant port.postMessage inside transfer iterator must hit 64-message cap");
+        assert.equal(reentrantSent, 63, "outer + nested reentrant messages must total exactly 64");
       \`, ctx);
-      assert.equal(sent.length, 1, "only the small valid worklet message may reach portPost");
+      assert.equal(sent.length, 64, "at most 64 worklet messages (including reentrant calls) may reach portPost");
     }
 
     // 2b. Main-thread worklet port payload cap + processorOptions cap + ImageData rgba-float32 16 BPP.
@@ -5577,6 +5607,7 @@ test("Pass 77: worklet MessagePort/processorOptions payload caps, ImageData rgba
   let lateStopCalledAt: number | null = null;
   let doneCount = 0;
   const voiceHandlesSeen: unknown[] = [];
+  const delayedWtNode = { id: "delayed-wt" } as unknown as AudioWorkletNode;
 
   const mockMap: Record<string, unknown> = {
     sawtooth: {
@@ -5600,6 +5631,16 @@ test("Pass 77: worklet MessagePort/processorOptions payload caps, ImageData rgba
         if (t === 30) {
           // Simulate wavetable.mjs:253 early return undefined AFTER creating worklet.
           return Promise.resolve(undefined);
+        }
+        if (t === 31) {
+          // Simulate a delayed wavetable trigger resolving many microtask/timer hops after creating its node.
+          return new Promise((r) => {
+            setTimeout(() => r({ node: {}, nodes: { source: [delayedWtNode] }, stop() {} }), 15);
+          });
+        }
+        if (t === 32) {
+          // Simulate a hung wavetable trigger that never settles.
+          return new Promise(() => {});
         }
         const claimedNode = { id: "claimed-wt" };
         return Promise.resolve({ node: {}, nodes: { source: [claimedNode] }, stop() {} });
@@ -5665,11 +5706,25 @@ test("Pass 77: worklet MessagePort/processorOptions payload caps, ImageData rgba
   const orphanNode = { id: "orphan-wt" } as unknown as AudioWorkletNode;
   noteStrudelWavetableWorkletCreated(orphanNode, (n) => orphanStops.push(n));
   await pOrphan;
-  await Promise.resolve();
-  await Promise.resolve();
   assert.deepEqual(orphanStops, [orphanNode], "orphaned wavetable worklet must be stopped when onTrigger returns undefined");
 
-  // 3e. Static wiring verification for strudel/main.ts and cli/render-page/main.ts.
+  // 3e. Delayed successful wavetable trigger (> 2 microtasks / timer hop) MUST NOT be stopped as an orphan.
+  const delayedStops: unknown[] = [];
+  const pDelayed = (smLike.get().wt_digital as { onTrigger: (...a: unknown[]) => Promise<unknown> }).onTrigger(31, {});
+  noteStrudelWavetableWorkletCreated(delayedWtNode, (n) => delayedStops.push(n));
+  await pDelayed;
+  assert.deepEqual(delayedStops, [], "delayed successful wavetable worklet must not be stopped prematurely");
+
+  // 3f. A hung (never-settling) wavetable trigger MUST NOT cause later unrelated worklets to be stopped.
+  const unrelatedStops: unknown[] = [];
+  void (smLike.get().wt_digital as { onTrigger: (...a: unknown[]) => Promise<unknown> }).onTrigger(32, {});
+  const unrelatedNode = { id: "unrelated-wt" } as unknown as AudioWorkletNode;
+  noteStrudelWavetableWorkletCreated(unrelatedNode, (n) => unrelatedStops.push(n));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(unrelatedStops, [], "hung wavetable trigger must not stop unrelated worklets");
+  resetStrudelCutGroups();
+
+  // 3g. Static wiring verification for strudel/main.ts and cli/render-page/main.ts.
   const strudelSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
   const cliRenderSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
   assert.match(strudelSrc, /noteStrudelWavetableWorkletCreated\(/);

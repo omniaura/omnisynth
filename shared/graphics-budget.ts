@@ -9385,8 +9385,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             const bridgedTarget = resolveWorkletPostTarget(this);
             const isWorkletPort = Boolean(bridgedTarget) || isProtectedWorkletPort(this);
             let workletCountKey: object | null = null;
-            let workletPrevCount = 0;
-            let workletPrevBytes = 0;
+            let workletSlotReserved = false;
+            let workletSent = false;
             if (isWorkletPort) {
               if (_ReflectApply(_WeakSetHas, closedWorkletPorts, [this])) return;
               if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) return;
@@ -9398,61 +9398,70 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                 }
               }
               workletCountKey = bridgedTarget ?? this;
-              workletPrevCount = (_ReflectApply(_WeakMapGet, workletPortPostCounts, [workletCountKey]) as number | undefined) ?? 0;
-              if (workletPrevCount >= MAX_WORKLET_PORT_MESSAGES) {
+              const prevCount = (_ReflectApply(_WeakMapGet, workletPortPostCounts, [workletCountKey]) as number | undefined) ?? 0;
+              if (prevCount >= MAX_WORKLET_PORT_MESSAGES) {
                 throw new _RangeError(
                   `AudioWorkletNode.port.postMessage() exceeds maximum ${MAX_WORKLET_PORT_MESSAGES} messages per node.`,
                 );
               }
-              workletPrevBytes = (_ReflectApply(_WeakMapGet, workletPortPostBytes, [workletCountKey]) as number | undefined) ?? 0;
-              const preBytes = estimateWorkletPayloadBytes(message, MAX_WORKLET_PORT_MSG_BYTES, 4096, 8);
-              if (preBytes > MAX_WORKLET_PORT_MSG_BYTES) {
-                throw new _RangeError(
-                  `AudioWorkletNode.port.postMessage() payload exceeds maximum ${MAX_WORKLET_PORT_MSG_BYTES} bytes.`,
-                );
-              }
-              if (workletPrevBytes + preBytes > MAX_WORKLET_PORT_TOTAL_BYTES) {
-                throw new _RangeError(
-                  `AudioWorkletNode.port.postMessage() cumulative payload exceeds maximum ${MAX_WORKLET_PORT_TOTAL_BYTES} bytes per node.`,
-                );
-              }
-              const latestPreCount =
-                (_ReflectApply(_WeakMapGet, workletPortPostCounts, [workletCountKey]) as number | undefined) ?? 0;
-              if (latestPreCount >= MAX_WORKLET_PORT_MESSAGES) {
-                throw new _RangeError(
-                  `AudioWorkletNode.port.postMessage() exceeds maximum ${MAX_WORKLET_PORT_MESSAGES} messages per node.`,
-                );
-              }
-              _ReflectApply(_WeakMapSet, workletPortPostCounts, [workletCountKey, latestPreCount + 1]);
+              // Reserve the message slot BEFORE running any user-observable property reads
+              // (`estimateWorkletPayloadBytes` / `cloneAndValidateTransfer`) so re-entrant
+              // getters cannot bypass `MAX_WORKLET_PORT_MESSAGES`.
+              _ReflectApply(_WeakMapSet, workletPortPostCounts, [workletCountKey, prevCount + 1]);
+              workletSlotReserved = true;
             }
-            const { cloned, outTransfer } = cloneAndValidateTransfer(
-              message,
-              safeTransfer,
-              "MessagePort.postMessage",
-              true,
-            );
-            if (isWorkletPort && workletCountKey) {
-              const msgBytes = estimateWorkletPayloadBytes(cloned, MAX_WORKLET_PORT_MSG_BYTES, 4096, 8);
-              const latestBytes =
-                (_ReflectApply(_WeakMapGet, workletPortPostBytes, [workletCountKey]) as number | undefined) ?? 0;
-              if (msgBytes > MAX_WORKLET_PORT_MSG_BYTES) {
-                throw new _RangeError(
-                  `AudioWorkletNode.port.postMessage() payload exceeds maximum ${MAX_WORKLET_PORT_MSG_BYTES} bytes.`,
-                );
+            try {
+              if (isWorkletPort && workletCountKey) {
+                const prevBytes =
+                  (_ReflectApply(_WeakMapGet, workletPortPostBytes, [workletCountKey]) as number | undefined) ?? 0;
+                const preBytes = estimateWorkletPayloadBytes(message, MAX_WORKLET_PORT_MSG_BYTES, 4096, 8);
+                if (preBytes > MAX_WORKLET_PORT_MSG_BYTES) {
+                  throw new _RangeError(
+                    `AudioWorkletNode.port.postMessage() payload exceeds maximum ${MAX_WORKLET_PORT_MSG_BYTES} bytes.`,
+                  );
+                }
+                if (prevBytes + preBytes > MAX_WORKLET_PORT_TOTAL_BYTES) {
+                  throw new _RangeError(
+                    `AudioWorkletNode.port.postMessage() cumulative payload exceeds maximum ${MAX_WORKLET_PORT_TOTAL_BYTES} bytes per node.`,
+                  );
+                }
               }
-              if (latestBytes + msgBytes > MAX_WORKLET_PORT_TOTAL_BYTES) {
-                throw new _RangeError(
-                  `AudioWorkletNode.port.postMessage() cumulative payload exceeds maximum ${MAX_WORKLET_PORT_TOTAL_BYTES} bytes per node.`,
-                );
+              const { cloned, outTransfer } = cloneAndValidateTransfer(
+                message,
+                safeTransfer,
+                "MessagePort.postMessage",
+                true,
+              );
+              if (isWorkletPort && workletCountKey) {
+                const msgBytes = estimateWorkletPayloadBytes(cloned, MAX_WORKLET_PORT_MSG_BYTES, 4096, 8);
+                const latestBytes =
+                  (_ReflectApply(_WeakMapGet, workletPortPostBytes, [workletCountKey]) as number | undefined) ?? 0;
+                if (msgBytes > MAX_WORKLET_PORT_MSG_BYTES) {
+                  throw new _RangeError(
+                    `AudioWorkletNode.port.postMessage() payload exceeds maximum ${MAX_WORKLET_PORT_MSG_BYTES} bytes.`,
+                  );
+                }
+                if (latestBytes + msgBytes > MAX_WORKLET_PORT_TOTAL_BYTES) {
+                  throw new _RangeError(
+                    `AudioWorkletNode.port.postMessage() cumulative payload exceeds maximum ${MAX_WORKLET_PORT_TOTAL_BYTES} bytes per node.`,
+                  );
+                }
+                _ReflectApply(_WeakMapSet, workletPortPostBytes, [workletCountKey, latestBytes + msgBytes]);
               }
-              _ReflectApply(_WeakMapSet, workletPortPostBytes, [workletCountKey, latestBytes + msgBytes]);
+              const targetPort = bridgedTarget ?? this;
+              workletSent = true;
+              return _ReflectApply(
+                origMpPost,
+                targetPort,
+                outTransfer.length > 0 ? [cloned, outTransfer] : [cloned],
+              );
+            } finally {
+              if (workletSlotReserved && !workletSent && workletCountKey) {
+                const cur =
+                  (_ReflectApply(_WeakMapGet, workletPortPostCounts, [workletCountKey]) as number | undefined) ?? 0;
+                _ReflectApply(_WeakMapSet, workletPortPostCounts, [workletCountKey, cur > 0 ? cur - 1 : 0]);
+              }
             }
-            const targetPort = bridgedTarget ?? this;
-            return _ReflectApply(
-              origMpPost,
-              targetPort,
-              outTransfer.length > 0 ? [cloned, outTransfer] : [cloned],
-            );
           },
         });
       }

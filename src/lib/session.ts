@@ -41,11 +41,13 @@ function watchSession() {
 }
 
 export async function resumeSession() {
+  let readable = false;
   try {
     const raw = localStorage.getItem(sessionKey);
     if (raw !== null) {
       if (raw.length > maxChars) throw Error("Session too large");
       const project = readProject(raw);
+      readable = true;
       // The text editor persists each keystroke. Keep any newer draft after
       // an abrupt exit between an edit and the debounced snapshot.
       const draft = strudel.captureProject();
@@ -61,6 +63,12 @@ export async function resumeSession() {
       projectHistory.clear();
     }
   } catch {
+    if (readable) {
+      // Leave the last good copy for a retry. In particular, don't register
+      // an exit handler that would overwrite it with a half-loaded project.
+      store.showToast("Recovery paused. Previous session kept for retry. Save new work before quitting.");
+      return;
+    }
     try { localStorage.removeItem(sessionKey); } catch { /* storage unavailable */ }
     store.showToast("Could not reopen the previous session. Open your saved project to continue.");
   }

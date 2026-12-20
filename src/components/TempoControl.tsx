@@ -22,8 +22,8 @@ export default function TempoControl() {
       void strudel.setTempo(value).catch((error: Error) => store.showToast(error.message));
     } else {
       const previous = engine.bpm;
-      engine.setBPM(value);
-      projectHistory.record(previous, engine.bpm, (tempo) => engine.setBPM(tempo));
+      store.setToneBpm(value);
+      projectHistory.record(previous, engine.bpm, store.setToneBpm);
     }
   }
 

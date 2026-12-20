@@ -5023,6 +5023,7 @@ test("Pass 76: WORKLET_LOCKDOWN_PRELUDE closes processor port on stop & blocks s
     get port() { return this._port; }
   }
   const sandbox = vm.createContext({
+    Blob,
     Event: MockEvent,
     MessageEvent: MockMessageEvent,
     EventTarget: MockEventTarget,
@@ -5077,6 +5078,11 @@ test("Pass 76: WORKLET_LOCKDOWN_PRELUDE closes processor port on stop & blocks s
     () => proc.port.postMessage(new Map([["k", new Uint8Array(65537)]])),
     /payload exceeds limit/i,
     "worklet-side postMessage hiding oversized payload inside Map must throw",
+  );
+  assert.throws(
+    () => proc.port.postMessage(new Blob([new Uint8Array(65537)])),
+    /payload exceeds limit/i,
+    "worklet-side postMessage with oversized Blob must throw",
   );
   for (let i = 0; i < 64; i++) {
     proc.port.postMessage({ i });

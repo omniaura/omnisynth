@@ -432,7 +432,6 @@ function ensureWorkletPortBridge(node: object, realPort: MessagePort): MessagePo
       if (msgBytes > MAX_WORKLET_TO_MAIN_MSG_BYTES || fromWorkletBytes + msgBytes > MAX_WORKLET_TO_MAIN_TOTAL_BYTES) {
         return;
       }
-      fromWorkletCount++;
       fromWorkletBytes += msgBytes;
       _ReflectApply(_MessagePortPostMessage, bridgePort, [data]);
     } catch {

@@ -99,7 +99,10 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
     const r = req as Partial<ArtifactRequest> & Record<string, unknown>;
     switch (r.action) {
       case "begin": {
+        const gen = ++sessionGeneration;
+        pending = undefined;
         const nextPending = await deps.files.beginSignIn();
+        if (gen !== sessionGeneration) return;
         const safeUrl = validateArtifactSignInUrl(nextPending?.url);
         pending = nextPending;
         await deps.openExternal(safeUrl);
@@ -113,13 +116,27 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
         }
         const request = pending;
         pending = undefined;
+        const gen = sessionGeneration;
+        let cancelled = false;
         try {
           await deps.files.finishSignIn(request, response);
-          sessionGeneration++;
+          if (gen !== sessionGeneration) {
+            cancelled = true;
+            try {
+              deps.files.signOut();
+            } catch {
+              /* ignore signOut cleanup error */
+            }
+          } else {
+            sessionGeneration++;
+          }
         } catch {
           throw Error("Sign-in expired or was declined. Please start again.");
         } finally {
           if (deps.clipboard.readText().trim() === response) deps.clipboard.clear();
+        }
+        if (cancelled) {
+          throw Error("Sign-in was cancelled. Please start again.");
         }
         return;
       }

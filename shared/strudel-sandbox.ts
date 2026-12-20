@@ -5423,6 +5423,67 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     } catch {
       /* ignore non-constructible or stopped-epoch ReadableStream */
     }
+    // Probe distinct WebIDL iterable / maplike / setlike iterator prototypes
+    // (URLSearchParams, Headers, FormData, FontFaceSet, StylePropertyMapReadOnly, EventCounts,
+    // HighlightRegistry, NodeList, DOMTokenList) so untrusted code cannot plant persistent
+    // cross-epoch expandos or hijack `.next` on WebIDL iterator prototypes.
+    for (const webIdlIterCtorName of ["URLSearchParams", "Headers", "FormData"] as const) {
+      try {
+        const Ctor = target[webIdlIterCtorName] as (new () => { entries?: () => unknown }) | undefined;
+        if (typeof Ctor === "function") {
+          const inst = new Ctor();
+          if (typeof inst?.entries === "function") sampleIters[sampleIters.length] = inst.entries();
+        }
+      } catch {
+        /* ignore unavailable or non-constructible WebIDL iterable */
+      }
+    }
+    try {
+      const docRec = target.document as {
+        fonts?: { entries?: () => unknown };
+        childNodes?: { entries?: () => unknown };
+        documentElement?: {
+          classList?: { entries?: () => unknown };
+          attributeStyleMap?: { entries?: () => unknown };
+          computedStyleMap?: () => { entries?: () => unknown };
+        };
+      } | undefined;
+      if (docRec && typeof docRec === "object") {
+        try {
+          if (typeof docRec.fonts?.entries === "function") sampleIters[sampleIters.length] = docRec.fonts.entries();
+        } catch { /* ignore */ }
+        try {
+          if (typeof docRec.childNodes?.entries === "function") sampleIters[sampleIters.length] = docRec.childNodes.entries();
+        } catch { /* ignore */ }
+        const docEl = docRec.documentElement;
+        if (docEl && typeof docEl === "object") {
+          try {
+            if (typeof docEl.classList?.entries === "function") sampleIters[sampleIters.length] = docEl.classList.entries();
+          } catch { /* ignore */ }
+          try {
+            if (typeof docEl.attributeStyleMap?.entries === "function") {
+              sampleIters[sampleIters.length] = docEl.attributeStyleMap.entries();
+            }
+          } catch { /* ignore */ }
+          try {
+            const csm = typeof docEl.computedStyleMap === "function" ? docEl.computedStyleMap() : null;
+            if (typeof csm?.entries === "function") sampleIters[sampleIters.length] = csm.entries();
+          } catch { /* ignore */ }
+        }
+      }
+    } catch { /* ignore */ }
+    try {
+      const perfRec = target.performance as { eventCounts?: { entries?: () => unknown } } | undefined;
+      if (typeof perfRec?.eventCounts?.entries === "function") {
+        sampleIters[sampleIters.length] = perfRec.eventCounts.entries();
+      }
+    } catch { /* ignore */ }
+    try {
+      const cssRec = target.CSS as { highlights?: { entries?: () => unknown } } | undefined;
+      if (typeof cssRec?.highlights?.entries === "function") {
+        sampleIters[sampleIters.length] = cssRec.highlights.entries();
+      }
+    } catch { /* ignore */ }
     for (let i = 0; i < sampleIters.length; i++) {
       const iter = sampleIters[i];
       if (iter && typeof iter === "object") {
@@ -6007,7 +6068,10 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
   }
   const lockHostSingletonGlobal = (key: string): void => {
     const desc = _ObjectGetOwnPropertyDescriptor(target, key);
-    if (!desc || desc.configurable === false) return;
+    if (!desc) return;
+    if (typeof desc.get === "function") sealFunctionObject(desc.get);
+    if (typeof desc.set === "function") sealFunctionObject(desc.set);
+    if (desc.configurable === false) return;
     try {
       if ("value" in desc) {
         _ObjectDefineProperty(target, key, {
@@ -6118,6 +6182,18 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     lockHostSingletonGlobal("CSS");
     try { sealHostSingleton((cssObj as Record<string, unknown>).highlights); } catch { /* ignore */ }
     sealHostSingleton(cssObj);
+  }
+
+  // Seal every own accessor getter/setter Function object on `target` (`window`), including
+  // `[LegacyUnforgeable]` slots (`document`, `window`, `location`, `top`) and WebIDL accessors
+  // (`navigator`, `screen`, `self`, `devicePixelRatio`, `on*`, etc.), so untrusted code cannot
+  // plant permanent non-configurable cross-epoch expandos on native Window getter/setter functions.
+  const targetOwnAccessorKeys = _ReflectOwnKeys(target);
+  for (let i = 0; i < targetOwnAccessorKeys.length; i++) {
+    const desc = _ObjectGetOwnPropertyDescriptor(target, targetOwnAccessorKeys[i]);
+    if (!desc) continue;
+    if (typeof desc.get === "function") sealFunctionObject(desc.get);
+    if (typeof desc.set === "function") sealFunctionObject(desc.set);
   }
 
   for (const ctor of ctorsToSeal) {

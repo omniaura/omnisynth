@@ -6152,4 +6152,196 @@ test("Pass 79: bills ResizableArrayBuffer maxByteLength in worklet caps, hardens
   assert.equal("__p79_expando" in locProxy, false, "configurable expando on location must be scrubbed across epochs");
 });
 
+test("Pass 80: WORKLET_LOCKDOWN_PRELUDE resists Uint8Array.prototype.buffer hijack and lazy Error/DOMException stack amplification", async () => {
+  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
+  const posted: Array<{ val: unknown; tr: unknown; stackLen: number }> = [];
+  class FakeEventTarget {
+    addEventListener() {}
+    removeEventListener() {}
+    dispatchEvent() {}
+  }
+  class FakeMessagePort extends FakeEventTarget {
+    start() {}
+    close() {}
+    postMessage(val: unknown, tr?: unknown) {
+      const stackVal = val && typeof val === "object" && "stack" in val ? (val as { stack?: unknown }).stack : undefined;
+      posted.push({ val, tr, stackLen: typeof stackVal === "string" ? stackVal.length : 0 });
+    }
+  }
+  class FakeAWP {
+    port = new FakeMessagePort();
+  }
+  const registered: Record<string, new () => unknown> = {};
+  const ctx = vm.createContext({
+    EventTarget: FakeEventTarget,
+    MessagePort: FakeMessagePort,
+    AudioWorkletProcessor: FakeAWP,
+    MessageEvent: class {
+      get data() {
+        return undefined;
+      }
+      get ports() {
+        return [];
+      }
+    },
+    Event: class {
+      stopImmediatePropagation() {}
+      stopPropagation() {}
+    },
+    DOMException,
+    registerProcessor(name: string, ctor: new () => unknown) {
+      registered[name] = ctor;
+    },
+  });
+  vm.runInContext(WORKLET_LOCKDOWN_PRELUDE, ctx);
+  vm.runInContext(
+    `
+    let procA, procB;
+    registerProcessor("p80-a", class extends AudioWorkletProcessor {
+      constructor() { super(); procA = this; }
+      process() { return true; }
+    });
+    registerProcessor("p80-b", class extends AudioWorkletProcessor {
+      constructor() { super(); procB = this; }
+      process() { return true; }
+    });
+  `,
+    ctx,
+  );
+  new registered["p80-a"]();
+  new registered["p80-b"]();
+
+  // 1. Hijacking Uint8Array.prototype.buffer must NOT substitute sibling MessagePort or oversized ArrayBuffer.
+  vm.runInContext(
+    `
+    const big = new ArrayBuffer(1024 * 1024);
+    const tiny = new ArrayBuffer(1);
+    Object.defineProperty(Uint8Array.prototype, "buffer", {
+      get() { return procB.port; },
+      configurable: true,
+    });
+    procA.port.postMessage(tiny, [tiny]);
+    Object.defineProperty(Uint8Array.prototype, "buffer", {
+      get() { return big; },
+      configurable: true,
+    });
+    procA.port.postMessage(tiny, [tiny]);
+  `,
+    ctx,
+  );
+  const CtxAB = vm.runInContext("ArrayBuffer", ctx) as typeof ArrayBuffer;
+  assert.equal(posted.length, 2);
+  assert.equal(posted[0].val instanceof CtxAB, true, "u8.buffer hijack must not substitute MessagePort in payload");
+  assert.equal((posted[0].val as ArrayBuffer).byteLength, 1);
+  assert.equal(((posted[0].tr as ArrayBuffer[])[0] instanceof CtxAB), true, "u8.buffer hijack must not substitute MessagePort in transfer list");
+  assert.equal((posted[0].tr as ArrayBuffer[])[0].byteLength, 1);
+  assert.equal((posted[1].val as ArrayBuffer).byteLength, 1, "u8.buffer hijack must not substitute 1 MiB ArrayBuffer in payload");
+  assert.equal((posted[1].tr as ArrayBuffer[])[0].byteLength, 1, "u8.buffer hijack must not substitute 1 MiB ArrayBuffer in transfer list");
+
+  // 2. Deleting err.stack or sending DOMException with Error.prepareStackTrace must not amplify post-snapshot stack.
+  vm.runInContext(
+    `
+    Error.prepareStackTrace = () => "X".repeat(256 * 1024);
+    const e = new Error("a");
+    delete e.stack;
+    procA.port.postMessage(e);
+  `,
+    ctx,
+  );
+  assert.equal(posted.length, 3);
+  assert.equal(posted[2].stackLen, 0, "Error with deleted stack must have plain empty stack data property on snapshot");
+  const descErrStack = Object.getOwnPropertyDescriptor(posted[2].val as object, "stack");
+  assert.ok(descErrStack && "value" in descErrStack && descErrStack.value === "");
+
+  // DOMException with oversized stack getter must be rejected during snapshotMsg billing.
+  assert.throws(
+    () =>
+      vm.runInContext(
+        `
+        const de = new DOMException("a", "Error");
+        Object.defineProperty(de, "stack", { get() { return "Y".repeat(256 * 1024); }, configurable: true });
+        procA.port.postMessage(de);
+      `,
+        ctx,
+      ),
+    { name: "RangeError", message: /payload exceeds limit/ },
+  );
+});
+
+test("Pass 80: lockSandboxBuiltins seals Window own accessor functions and WebIDL iterable/maplike iterator prototypes", () => {
+  const vmTarget = vm.runInNewContext("this") as Record<string, unknown>;
+  let docReads = 0;
+  let nameVal = "init";
+  Object.defineProperty(vmTarget, "document", {
+    get() {
+      docReads++;
+      return fakeDoc;
+    },
+    configurable: false,
+    enumerable: true,
+  });
+  Object.defineProperty(vmTarget, "name", {
+    get() {
+      return nameVal;
+    },
+    set(v: string) {
+      nameVal = v;
+    },
+    configurable: true,
+    enumerable: true,
+  });
+  const makeIterProto = (tag: string) => {
+    const proto: Record<PropertyKey, unknown> = {
+      next() {
+        return { done: true, value: undefined };
+      },
+      [Symbol.toStringTag]: tag,
+    };
+    return proto;
+  };
+  const fontsIterProto = makeIterProto("FontFaceSet Iterator");
+  const styleIterProto = makeIterProto("StylePropertyMapReadOnly Iterator");
+  const eventCountsIterProto = makeIterProto("EventCounts Iterator");
+  const fakeDoc = {
+    fonts: { entries: () => Object.create(fontsIterProto) },
+    documentElement: {
+      attributeStyleMap: { entries: () => Object.create(styleIterProto) },
+    },
+  };
+  vmTarget.performance = {
+    now: () => 0,
+    eventCounts: { entries: () => Object.create(eventCountsIterProto) },
+  };
+  vmTarget.URLSearchParams = URLSearchParams;
+  vmTarget.Headers = Headers;
+  vmTarget.FormData = FormData;
+
+  lockSandboxBuiltins({ target: vmTarget });
+
+  const docGet = Object.getOwnPropertyDescriptor(vmTarget, "document")?.get;
+  assert.ok(typeof docGet === "function");
+  assert.equal(Object.isExtensible(docGet), false, "non-configurable Window getter function must be sealed");
+  const nameDesc = Object.getOwnPropertyDescriptor(vmTarget, "name");
+  assert.ok(typeof nameDesc?.get === "function" && typeof nameDesc?.set === "function");
+  assert.equal(Object.isExtensible(nameDesc.get), false, "Window accessor getter function must be sealed");
+  assert.equal(Object.isExtensible(nameDesc.set), false, "Window accessor setter function must be sealed");
+  // Accessor still functions normally.
+  assert.equal(vmTarget.name, "init");
+  vmTarget.name = "next";
+  assert.equal(vmTarget.name, "next");
+  assert.ok(docReads >= 1);
+
+  for (const [label, proto] of [
+    ["FontFaceSet Iterator", fontsIterProto],
+    ["StylePropertyMapReadOnly Iterator", styleIterProto],
+    ["EventCounts Iterator", eventCountsIterProto],
+    ["URLSearchParams Iterator", Object.getPrototypeOf(new URLSearchParams().entries())],
+    ["Headers Iterator", Object.getPrototypeOf(new Headers().entries())],
+    ["FormData Iterator", Object.getPrototypeOf(new FormData().entries())],
+  ] as const) {
+    assert.equal(Object.isExtensible(proto), false, `${label} prototype must be sealed`);
+    assert.equal(Object.isExtensible((proto as { next: unknown }).next), false, `${label}.next must be sealed`);
+  }
+});
+
 

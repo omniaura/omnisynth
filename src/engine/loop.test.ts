@@ -64,6 +64,12 @@ test("privateProjectData rejects DAG amplification, cycles, arrays, non-own vers
   // Control characters amplify 6x in JSON ("\u0000")
   assert.throws(() => privateProjectData({ version: 3, pad: "\x00".repeat(200_000) }), /1 MB/);
 
+  // TypedArrays and non-plain objects must be rejected immediately without Object.entries() heap amplification
+  const tTyped = Date.now();
+  assert.throws(() => privateProjectData({ version: 3, buf: new Uint8Array(2_000_000) }), /Unsupported/);
+  assert.ok(Date.now() - tTyped < 100, "TypedArray must fail fast without enumerating elements");
+  assert.throws(() => privateProjectData({ version: 3, map: new Map([["a", 1]]) }), /Unsupported/);
+
   // Circular reference
   const cyclic: Record<string, unknown> = { version: 3 };
   cyclic.self = cyclic;

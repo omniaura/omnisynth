@@ -1,12 +1,59 @@
-import { execFile } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
+import { rmSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { promisify } from "node:util";
 import { app, dialog, type BrowserWindow } from "electron";
 import { writeOutputFileAtomic } from "../cli/fs-safe";
-import { sanitizeSuggestedFilename } from "./ipc-guard";
+import { resolveTrustedUserHome, sanitizeSuggestedFilename } from "./ipc-guard";
 
 let rendering = false;
+let activeChild: ChildProcess | null = null;
+let activeTempDir: string | null = null;
+let activeAbort: (() => void) | null = null;
+
+function terminateChild(child: ChildProcess | null): void {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    child.kill("SIGTERM");
+  } catch {
+    /* ignore */
+  }
+  const killTimer = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* ignore */
+      }
+    }
+  }, 1500);
+  killTimer.unref?.();
+}
+
+/** Abort any in-flight project WAV export and delete its temporary directory (safe in `before-quit`). */
+export function cleanupProjectWaveExports(): void {
+  const abort = activeAbort;
+  activeAbort = null;
+  if (abort) {
+    try {
+      abort();
+    } catch {
+      /* ignore */
+    }
+  }
+  const child = activeChild;
+  activeChild = null;
+  terminateChild(child);
+  const dir = activeTempDir;
+  activeTempDir = null;
+  if (dir) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}
 
 // Use the bundled renderer with fixed arguments. Neither project data nor the
 // chosen destination belongs on a Chromium command line.
@@ -25,13 +72,23 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
       detail: (useCode ? "This runs the selected Strudel sketch offline. Only render code you trust. " : "") +
         "Anyone with the file can extract all tracks, muted parts, code and visuals. Review the source first. Nothing is uploaded.",
     });
-    if (answer.response !== 1) return false;
+    if (answer.response !== 1 || parent.isDestroyed()) return false;
     const dest = await dialog.showSaveDialog(parent, {
       defaultPath: sanitizeSuggestedFilename(song.name, "Song").slice(0, 80) + ".omnisynth.wav",
       filters: [{ name: "OmniSynth project WAV", extensions: ["wav"] }],
     });
-    if (dest.canceled || !dest.filePath) return false;
+    if (dest.canceled || !dest.filePath || parent.isDestroyed()) return false;
     const dir = await mkdtemp(join(app.getPath("temp"), "omnisynth-wave-"));
+    activeTempDir = dir;
+    let aborted = false;
+    const onParentClosed = () => {
+      aborted = true;
+      terminateChild(activeChild);
+    };
+    parent.once("closed", onParentClosed);
+    activeAbort = () => {
+      aborted = true;
+    };
     try {
       const input = join(dir, "song.omnisynth.json");
       const output = join(dir, "song.wav");
@@ -39,18 +96,41 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
       const args = ["render", input, "--engine", useCode ? "strudel" : "tone", "--out", output,
         "--embed-project", "--offline", "--normalize", "-16", "--seed", "11"];
       if (useCode) args.push("--cycles", String(cycles));
-      const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", HOME: app.getPath("home"), TMPDIR: app.getPath("temp") };
+      const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", HOME: resolveTrustedUserHome(), TMPDIR: app.getPath("temp") };
       args.forEach((arg, i) => { env["OMNISYNTH_CLI_ARG_" + i] = arg; });
       env.OMNISYNTH_CLI_ARGC = String(args.length);
       try {
-        await promisify(execFile)(process.execPath, [...(app.isPackaged ? [] : [app.getAppPath()]), "--omnisynth-cli"],
-          { env, cwd: dir, timeout: 900000, maxBuffer: 4 * 1024 * 1024 });
+        await new Promise<void>((resolve, reject) => {
+          if (aborted || parent.isDestroyed()) {
+            aborted = true;
+            reject(Error("Export cancelled."));
+            return;
+          }
+          const child = execFile(
+            process.execPath,
+            [...(app.isPackaged ? [] : [app.getAppPath()]), "--omnisynth-cli"],
+            { env, cwd: dir, timeout: 900000, maxBuffer: 4 * 1024 * 1024 },
+            (err) => {
+              if (activeChild === child) activeChild = null;
+              if (err) reject(err);
+              else resolve();
+            },
+          );
+          activeChild = child;
+        });
       } catch {
+        if (aborted || parent.isDestroyed()) return false;
         throw Error("Offline render failed. Check the selected engine and local sounds, or try fewer cycles.");
       }
+      if (aborted || parent.isDestroyed()) return false;
       writeOutputFileAtomic(dest.filePath, await readFile(output), { mode: 0o600 });
       return true;
     } finally {
+      parent.removeListener("closed", onParentClosed);
+      activeAbort = null;
+      terminateChild(activeChild);
+      activeChild = null;
+      if (activeTempDir === dir) activeTempDir = null;
       await rm(dir, { recursive: true, force: true });
     }
   } finally {

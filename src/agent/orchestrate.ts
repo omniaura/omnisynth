@@ -284,7 +284,7 @@ export async function orchestrate(opts: {
         } else {
           result = await executeTool(name, args, {
             ...opts.ctx,
-            confirmProjectTool: opts.confirmProjectTool,
+             confirmProjectTool: opts.confirmProjectTool ?? opts.ctx.confirmProjectTool,
             projectToolActor: "Producer",
           });
         }

@@ -213,7 +213,7 @@ export default function DittoFiles() {
               </button>
             </Show>
           </fieldset>
-          <p role="status">{busy() ? "Connecting…" : message()}</p>
+          <p role="status">{busy() ? "Working…" : message()}</p>
         </dialog>
       </Portal>
     </>

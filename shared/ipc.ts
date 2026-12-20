@@ -218,6 +218,7 @@ export interface OmniSynthBridge {
   };
   files: {
     pick(kinds: Array<"image" | "audio" | "text">): Promise<Attachment[]>;
+    exportWave(json: string, cycles: number): Promise<boolean>;
     saveJson(suggestedName: string, json: string): Promise<string | null>;
     openJson(): Promise<string | null>;
   };
@@ -254,6 +255,7 @@ export const IPC = {
   dittoCreateEndpoint: "ditto:createEndpoint",
   dittoUseEndpoint: "ditto:useEndpoint",
   filesPick: "files:pick",
+  filesExportWave: "files:exportWave",
   filesSaveJson: "files:saveJson",
   filesOpenJson: "files:openJson",
   projectHistory: "project:history",

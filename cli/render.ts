@@ -12,6 +12,7 @@ import { fetchChannels, invokeRender, openRenderHost, type RenderHost } from "./
 import { applyFades, clampFiniteSample, integratedLoudness, round, samplePeak, toDb } from "./dsp.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { directiveBanks, renderUrlPolicy, resolveBanks } from "./samples.ts";
+import { projectWave } from "./project-wave.ts";
 import { encodeWav, type BitDepth } from "./wav.ts";
 import { applyFx, directiveMix, hasOrbitFx, type MixConfig } from "./mixchain.ts";
 import { monoBelow, normalizeForExport } from "./master.ts";
@@ -147,11 +148,12 @@ function readRegularFileBounded(file: string, maxBytes: number, opts: { noFollow
   }
 }
 
-export function loadInput(file: string, engine?: "tone" | "strudel"): LoadedInput {
+export function loadInput(file: string, engine?: "tone" | "strudel", capture?: (value: { text: string; json: boolean }) => void): LoadedInput {
   const ext = extname(file).toLowerCase();
   const isJson = ext === ".json" || file.endsWith(".omnisynth.json");
   const maxBytes = isJson ? MAX_SONG_FILE_BYTES : MAX_STRUDEL_FILE_BYTES;
   const text = readRegularFileBounded(file, maxBytes);
+  capture?.({ text, json: isJson });
   if (isJson) {
     let song: ProjectFile;
     try {
@@ -423,6 +425,7 @@ export async function checkStrudel(code: string, opts: CheckOptions = {}): Promi
 }
 
 export interface RenderOptions {
+  embeddedSource?: { text: string; json: boolean };
   out: string;
   seconds?: number;
   cycles?: number;
@@ -514,6 +517,7 @@ export async function withWatchdog<T>(work: Promise<T>, opts: RenderOptions, wha
 }
 
 export interface FileReport {
+  embeddedSource?: "project" | "strudel";
   path: string;
   durationSec: number;
   sampleRate: number;
@@ -571,10 +575,12 @@ function finish(channels: Float32Array[], sampleRate: number, path: string, opts
   // written as 32-bit float instead; the report says so.
   let bitDepth: BitDepth = opts.bitDepth ?? 16;
   if (bitDepth !== 32 && samplePeak(channels) > 1) bitDepth = 32;
-  writeOutputFileAtomic(path, encodeWav(channels, sampleRate, bitDepth));
+  const wav = encodeWav(channels, sampleRate, bitDepth);
+  writeOutputFileAtomic(path, !master && opts.embeddedSource ? projectWave(wav, opts.embeddedSource) : wav);
   return {
     report: {
       path,
+      ...(!master && opts.embeddedSource ? { embeddedSource: opts.embeddedSource.json ? "project" as const : "strudel" as const } : {}),
       durationSec: round(channels[0].length / sampleRate, 3),
       sampleRate,
       channels: channels.length,

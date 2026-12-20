@@ -2,6 +2,7 @@ import { createSignal, For, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 import type { Artifact, ArtifactSummary } from "@heyditto/sdk/artifacts";
 import { exportProject, importProject, projectContainsUntrustedCode } from "../lib/songs";
+import { strudel } from "../engine/strudel";
 import { store } from "../stores/app";
 import { projectHistory } from "../lib/history";
 import { LOOP, PROJECT, names, loopSong, projectLoop, type Loop } from "../../shared/loops";
@@ -10,6 +11,7 @@ import "./DittoFiles.css";
 export default function DittoFiles() {
   let dialog!: HTMLDialogElement;
   const app = window.omnisynth!;
+  const [cycles, setCycles] = createSignal(8);
   const [busy, setBusy] = createSignal(false);
   const [disabled, setDisabled] = createSignal(false);
   const [connected, setConnected] = createSignal(false);
@@ -109,6 +111,19 @@ export default function DittoFiles() {
             </button>
           </header>
           <fieldset disabled={busy() || projectHistory.busy()}>
+            <section>
+              <h3>Share a full project</h3>
+              <p>One playable WAV with all tracks and editable source. Offline export includes muted parts and code. No upload or sign-in.</p>
+              <Show when={strudel.selected() === "strudel"}>
+                <label>Cycles <input type="number" min="1" max="256" value={cycles()}
+                  onInput={(e) => setCycles(e.currentTarget.valueAsNumber)} /></label>
+              </Show>
+              <button onClick={() => void run(async () => {
+                setMessage("Rendering the selected engine…");
+                const saved = await app.files.exportWave(JSON.stringify(exportProject(title())), strudel.selected() === "strudel" ? cycles() : 8);
+                setMessage(saved ? "Project WAV saved. Send the original file to keep the source intact." : "Export cancelled.");
+              })}>Export project WAV</button>
+            </section>
             <Show when={!disabled()} fallback={<p>Ditto Files is disabled in packaged QA sessions.</p>}>
             <Show
               when={connected()}

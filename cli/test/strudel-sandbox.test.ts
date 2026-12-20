@@ -5407,6 +5407,7 @@ test("Pass 77: worklet MessagePort/processorOptions payload caps, ImageData rgba
       const inst = new registeredCtor();
       sandbox.inst = inst;
       sandbox.assert = assert;
+      sandbox.sent = sent;
 
       vm.runInContext(\`
         const bigAb = new ArrayBuffer(2 * 1024 * 1024);
@@ -5425,7 +5426,12 @@ test("Pass 77: worklet MessagePort/processorOptions payload caps, ImageData rgba
             return reads === 1 ? 0 : new Uint8Array(2 * 1024 * 1024);
           },
         };
-        assert.throws(() => inst.port.postMessage(toctouObj), /payload exceeds limit/i);
+        const sentBefore = sent.length;
+        inst.port.postMessage(toctouObj);
+        assert.equal(reads, 1, "single-pass snapshot must evaluate getter at most once (zero TOCTOU)");
+        assert.equal(sent.length, sentBefore + 1);
+        assert.equal(sent[sent.length - 1].msg.payload, 0);
+        assert.throws(() => inst.port.postMessage({ get payload() { return new Uint8Array(2 * 1024 * 1024); } }), /payload exceeds limit/i);
 
         const rab = new ArrayBuffer(1, { maxByteLength: 2 * 1024 * 1024 });
         const hostileTransfer = {
@@ -5474,7 +5480,7 @@ test("Pass 77: worklet MessagePort/processorOptions payload caps, ImageData rgba
         };
         inst.port.postMessage({ outer: 1 }, reentrantTransfer);
         assert.equal(reentrantBlocked, true, "reentrant port.postMessage inside transfer iterator must hit 64-message cap");
-        assert.equal(reentrantSent, 63, "outer + nested reentrant messages must total exactly 64");
+        assert.equal(reentrantSent, 62, "prior safe message + outer + nested reentrant messages must total exactly 64");
       \`, ctx);
       assert.equal(sent.length, 64, "at most 64 worklet messages (including reentrant calls) may reach portPost");
     }
@@ -5732,3 +5738,157 @@ test("Pass 77: worklet MessagePort/processorOptions payload caps, ImageData rgba
   assert.match(cliRenderSrc, /engine\?\.clear\(\)/);
   assert.match(cliRenderSrc, /context\.dispose\(\)/);
 });
+
+test("Pass 78: estimateWorkletPayloadBytes bills keys/Blob.type/File.name/reparented errors, WORKLET_LOCKDOWN_PRELUDE snapshots without structuredClone & blocks Web Streams, and CustomElementRegistry getters/prototype are locked", async () => {
+  // 1. estimateWorkletPayloadBytes covers object property keys, File.name, Blob.type, and reparented Error/AggregateError/DOMException.
+  const { estimateWorkletPayloadBytes } = await import("../../shared/graphics-budget.ts");
+  assert.ok(
+    estimateWorkletPayloadBytes({ ["K".repeat(40_000)]: 1 }, 65_536) > 65_536,
+    "estimateWorkletPayloadBytes must bill own object property keys",
+  );
+  if (typeof File === "function") {
+    const bigFile = new File([], "F".repeat(40_000), { type: "t".repeat(10_000) });
+    assert.ok(
+      estimateWorkletPayloadBytes(bigFile, 65_536) > 65_536,
+      "estimateWorkletPayloadBytes must bill File.name and Blob.type",
+    );
+  }
+  const repErr = new Error("E".repeat(40_000));
+  Object.setPrototypeOf(repErr, null);
+  assert.ok(
+    estimateWorkletPayloadBytes(repErr, 65_536) > 65_536,
+    "estimateWorkletPayloadBytes must bill reparented Error via internal brand",
+  );
+  const repAgg = new AggregateError(["A".repeat(40_000)], "short");
+  Object.setPrototypeOf(repAgg, null);
+  assert.ok(
+    estimateWorkletPayloadBytes(repAgg, 65_536) > 65_536,
+    "estimateWorkletPayloadBytes must bill reparented AggregateError.errors",
+  );
+  if (typeof DOMException === "function") {
+    const repDe = new DOMException("D".repeat(40_000), "N".repeat(10_000));
+    Object.setPrototypeOf(repDe, null);
+    assert.ok(
+      estimateWorkletPayloadBytes(repDe, 65_536) > 65_536,
+      "estimateWorkletPayloadBytes must bill reparented DOMException via brand-checked getters",
+    );
+  }
+
+  // 2. WORKLET_LOCKDOWN_PRELUDE with structuredClone === undefined (matching Chromium AudioWorkletGlobalScope):
+  //    single-pass snapshot defeats getter TOCTOU, huge keys, reparented errors, and Web Streams transfers.
+  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
+  const posted: Array<{ msg: unknown; tr: unknown }> = [];
+  class MockEventTarget {
+    addEventListener() {}
+    removeEventListener() {}
+    dispatchEvent() { return true; }
+  }
+  class MockMessagePort extends MockEventTarget {
+    start() {}
+    close() {}
+    get onmessage() {
+      if (!(this instanceof MockMessagePort)) throw new TypeError("Illegal invocation");
+      return null;
+    }
+    postMessage(msg: unknown, tr?: unknown) {
+      posted.push({ msg, tr });
+    }
+  }
+  class MockAudioWorkletProcessor {
+    #port = new MockMessagePort();
+    get port() { return this.#port; }
+  }
+  const ctors: Record<string, new () => { port: MockMessagePort; process: () => boolean }> = {};
+  const ctx = vm.createContext({
+    EventTarget: MockEventTarget,
+    MessagePort: MockMessagePort,
+    MessageEvent: class {},
+    Event: class {},
+    AudioWorkletProcessor: MockAudioWorkletProcessor,
+    DOMException,
+    ReadableStream,
+    WritableStream,
+    TransformStream,
+    structuredClone: undefined,
+    registerProcessor(name: string, ctor: new () => { port: MockMessagePort; process: () => boolean }) {
+      ctors[name] = ctor;
+    },
+  });
+  vm.runInContext(WORKLET_LOCKDOWN_PRELUDE, ctx);
+  vm.runInContext(
+    `
+    globalThis.__results = {};
+    registerProcessor("p78-vm", class extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        // Getter TOCTOU: must read once and post getter-free snapshot ("")
+        let calls = 0;
+        const evil = { get payload() { return ++calls === 1 ? "" : new Uint8Array(256 * 1024); } };
+        this.port.postMessage({ o: evil });
+        globalThis.__results.getterCalls = calls;
+
+        // Huge object property key must throw
+        try { this.port.postMessage({ ["K".repeat(40000)]: 1 }); globalThis.__results.keyBlocked = false; }
+        catch { globalThis.__results.keyBlocked = true; }
+
+        // Reparented Error must throw
+        const re = new Error("E".repeat(40000));
+        Object.setPrototypeOf(re, null);
+        try { this.port.postMessage(re); globalThis.__results.repErrBlocked = false; }
+        catch { globalThis.__results.repErrBlocked = true; }
+
+        // Reparented DOMException must throw
+        const rde = new DOMException("D".repeat(40000), "CustomErr");
+        Object.setPrototypeOf(rde, null);
+        try { this.port.postMessage(rde); globalThis.__results.repDeBlocked = false; }
+        catch { globalThis.__results.repDeBlocked = true; }
+
+        // ReadableStream transfer & value must throw
+        const rs = new ReadableStream();
+        try { this.port.postMessage({ rs }, [rs]); globalThis.__results.rsTransferBlocked = false; }
+        catch { globalThis.__results.rsTransferBlocked = true; }
+        try { this.port.postMessage({ rs }); globalThis.__results.rsValBlocked = false; }
+        catch { globalThis.__results.rsValBlocked = true; }
+
+        // WritableStream / TransformStream transfer must throw
+        const ws = new WritableStream();
+        try { this.port.postMessage(null, [ws]); globalThis.__results.wsBlocked = false; }
+        catch { globalThis.__results.wsBlocked = true; }
+        const ts = new TransformStream();
+        try { this.port.postMessage(null, [ts]); globalThis.__results.tsBlocked = false; }
+        catch { globalThis.__results.tsBlocked = true; }
+
+        // Valid small TypedArray + ArrayBuffer transfer still succeeds
+        const f32 = new Float32Array([0.25, -0.5]);
+        this.port.postMessage({ ok: true, samples: f32 }, [f32.buffer]);
+      }
+      process() { return false; }
+    });
+    new (globalThis.__ctor = null || (function(){}) )();
+    `,
+    ctx,
+  );
+  new ctors["p78-vm"]();
+  const r = ctx.__results as Record<string, unknown>;
+  assert.equal(r.getterCalls, 1, "snapshotMsg must invoke getter at most once");
+  assert.equal(r.keyBlocked, true, "huge object key must be rejected");
+  assert.equal(r.repErrBlocked, true, "reparented Error must be rejected");
+  assert.equal(r.repDeBlocked, true, "reparented DOMException must be rejected");
+  assert.equal(r.rsTransferBlocked, true, "ReadableStream transfer must be rejected");
+  assert.equal(r.rsValBlocked, true, "ReadableStream value must be rejected");
+  assert.equal(r.wsBlocked, true, "WritableStream transfer must be rejected");
+  assert.equal(r.tsBlocked, true, "TransformStream transfer must be rejected");
+  assert.equal(posted.length, 2, "only the 2 valid messages should reach native portPost");
+  assert.equal(JSON.stringify(posted[0].msg), JSON.stringify({ o: { payload: "" } }));
+  const second = posted[1].msg as { ok: boolean; samples: Float32Array };
+  assert.equal(second.ok, true);
+  assert.equal(second.samples[0], 0.25);
+  assert.equal(second.samples[1], -0.5);
+
+  // 3. Static verification: frame-sandbox locks CustomElementRegistry.prototype & scoped getters.
+  const frameSrc = readFileSync(resolve(process.cwd(), "shared", "frame-sandbox.ts"), "utf8");
+  assert.match(frameSrc, /if \(customElementsBlockedByExtra\)/);
+  assert.match(frameSrc, /_ObjectDefineProperty\(hostProto, "customElementRegistry"/);
+  assert.match(frameSrc, /CustomElementRegistry\.\$\{ck\} is disabled/);
+});
+

@@ -6200,3 +6200,113 @@ test("Pass 77 (Chromium): guards document.all, CSSStyleDeclaration accessors, bl
     await host.close();
   }
 });
+
+test("Pass 78 (Chromium): blocks scoped document/element customElementRegistry, worklet getter TOCTOU without structuredClone, huge keys/File.name/reparented errors, and Web Stream transfers", async () => {
+  const host = await openRenderHost({ offline: true, seed: 1 });
+  try {
+    await invokeRender(host.page, "init");
+    const res = (await invokeRender(host.page, "check", {
+      code: `
+        // 1. Scoped CustomElementRegistry must be unreachable from document and elements.
+        if (typeof customElements !== 'undefined') throw new Error('LEAKED_GLOBAL_CE');
+        if (typeof CustomElementRegistry !== 'undefined') throw new Error('LEAKED_GLOBAL_CE_CTOR');
+        if (document.customElementRegistry !== undefined) throw new Error('LEAKED_DOC_CER');
+        if (document.body.customElementRegistry !== undefined) throw new Error('LEAKED_BODY_CER');
+        const el = document.createElement('div');
+        if (el.customElementRegistry !== undefined) throw new Error('LEAKED_EL_CER');
+
+        // 2. Main -> Worklet processorOptions & port.postMessage must bill huge keys, File.name/Blob.type, and reparented errors.
+        const oac = new OfflineAudioContext(1, 128, 44100);
+        const procSrc = [
+          'registerProcessor(\\'p78-live\\', class extends AudioWorkletProcessor {',
+          '  constructor() {',
+          '    super();',
+          '    let calls = 0;',
+          '    const evil = { get payload() { return ++calls === 1 ? \\'\\' : new Uint8Array(256 * 1024); } };',
+          '    this.port.postMessage({ kind: \\'toctou\\', o: evil });',
+          '    let keyBlocked = false;',
+          '    try { this.port.postMessage({ [\\'K\\'.repeat(40000)]: 1 }); } catch { keyBlocked = true; }',
+          '    let repErrBlocked = false;',
+          '    const re = new Error(\\'E\\'.repeat(40000));',
+          '    Object.setPrototypeOf(re, null);',
+          '    try { this.port.postMessage(re); } catch { repErrBlocked = true; }',
+          '    let repDeBlocked = true;',
+          '    if (typeof DOMException === \\'function\\') {',
+          '      repDeBlocked = false;',
+          '      const rde = new DOMException(\\'D\\'.repeat(40000), \\'CustomErr\\');',
+          '      Object.setPrototypeOf(rde, null);',
+          '      try { this.port.postMessage(rde); } catch { repDeBlocked = true; }',
+          '    }',
+          '    let rsBlocked = false;',
+          '    const rs = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(256 * 1024)); c.close(); } });',
+          '    try { this.port.postMessage({ rs }, [rs]); } catch { rsBlocked = true; }',
+          '    this.port.postMessage({ kind: \\'summary\\', calls, hasSC: typeof structuredClone, keyBlocked, repErrBlocked, repDeBlocked, rsBlocked });',
+          '  }',
+          '  process() { return false; }',
+          '});',
+        ].join('\\n');
+        const modUrl = URL.createObjectURL(new Blob([procSrc], { type: 'text/javascript' }));
+        await oac.audioWorklet.addModule(modUrl);
+
+        // Main -> Worklet processorOptions checks (> 4 MiB)
+        let poKeyBlocked = false;
+        try {
+          new AudioWorkletNode(oac, 'p78-live', { processorOptions: { ['K'.repeat(2_500_000)]: 1 } });
+        } catch { poKeyBlocked = true; }
+        if (!poKeyBlocked) throw new Error('PO_KEY_UNBLOCKED');
+
+        let poFileBlocked = false;
+        try {
+          const bigFile = new File([], 'F'.repeat(2_500_000), { type: 'text/plain' });
+          new AudioWorkletNode(oac, 'p78-live', { processorOptions: { f: bigFile } });
+        } catch { poFileBlocked = true; }
+        if (!poFileBlocked) throw new Error('PO_FILE_UNBLOCKED');
+
+        let poRepErrBlocked = false;
+        try {
+          const re = new Error('X'.repeat(2_500_000));
+          Object.setPrototypeOf(re, null);
+          new AudioWorkletNode(oac, 'p78-live', { processorOptions: { e: re } });
+        } catch { poRepErrBlocked = true; }
+        if (!poRepErrBlocked) throw new Error('PO_REP_ERR_UNBLOCKED');
+
+        let poRepDeBlocked = false;
+        try {
+          const rde = new DOMException('D'.repeat(2_500_000), 'CustomErr');
+          Object.setPrototypeOf(rde, null);
+          new AudioWorkletNode(oac, 'p78-live', { processorOptions: { d: rde } });
+        } catch { poRepDeBlocked = true; }
+        if (!poRepDeBlocked) throw new Error('PO_REP_DE_UNBLOCKED');
+
+        // Live AudioWorklet -> Main messages verification
+        const node = new AudioWorkletNode(oac, 'p78-live');
+        const msgs = [];
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('WORKLET_MSG_TIMEOUT')), 4000);
+          node.port.onmessage = (ev) => {
+            msgs.push(ev.data);
+            if (ev.data && ev.data.kind === 'summary') {
+              clearTimeout(t);
+              resolve();
+            }
+          };
+          oac.startRendering().catch(() => {});
+        });
+        const toctou = msgs.find((m) => m && m.kind === 'toctou');
+        const summary = msgs.find((m) => m && m.kind === 'summary');
+        if (!toctou || toctou.o.payload !== '') throw new Error('TOCTOU_LEAKED:' + typeof (toctou && toctou.o && toctou.o.payload));
+        if (!summary || summary.calls !== 1) throw new Error('GETTER_CALLED_TWICE:' + (summary && summary.calls));
+        if (!summary.keyBlocked) throw new Error('WORKLET_KEY_UNBLOCKED');
+        if (!summary.repErrBlocked) throw new Error('WORKLET_REP_ERR_UNBLOCKED');
+        if (!summary.repDeBlocked) throw new Error('WORKLET_REP_DE_UNBLOCKED');
+        if (!summary.rsBlocked) throw new Error('WORKLET_RS_UNBLOCKED');
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(res.ok, true, `Pass 78 Chromium regression failed: ${res.error ?? ""}`);
+  } finally {
+    await host.close();
+  }
+});
+

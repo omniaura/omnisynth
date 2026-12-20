@@ -32,6 +32,7 @@ import {
   installReusedFrameAsyncGuards,
   installScopedEventListeners,
   installUntrustedFrameSandbox,
+  lockCustomElementRegistry,
 } from "../../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts";
 import {
@@ -916,6 +917,7 @@ function init(): Promise<void> {
     // Disable reused-frame observers/animation/idle APIs inside init() (after Playwright's
     // openPage() waitForFunction has completed, which needs MutationObserver, and before any
     // untrusted Strudel code can ever execute).
+    lockCustomElementRegistry("the render host");
     for (let i = 0; i < REUSED_FRAME_BLOCKED_OBSERVERS.length; i++) {
       const k = REUSED_FRAME_BLOCKED_OBSERVERS[i];
       try {

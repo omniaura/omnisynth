@@ -517,6 +517,129 @@ export interface UntrustedFrameSandboxOptions {
   beforeAddModule?: (worklet: unknown) => void;
 }
 
+export function lockCustomElementRegistry(label = "this sandboxed frame"): void {
+  // Capture and lock CustomElementRegistry.prototype and scoped customElementRegistry getters
+  // BEFORE deleting globalThis.customElements / globalThis.CustomElementRegistry so untrusted
+  // code cannot reach the live registry via `document.customElementRegistry`,
+  // `Element.prototype.customElementRegistry`, or `ShadowRoot.prototype.customElementRegistry`,
+  // resurrect `new reg.constructor()`, or install persistent cross-epoch custom elements.
+  let ceProto: Record<string, unknown> | null = null;
+  if (typeof (globalThis as unknown as { CustomElementRegistry?: { prototype?: Record<string, unknown> } }).CustomElementRegistry === "function") {
+    ceProto = (globalThis as unknown as { CustomElementRegistry: { prototype?: Record<string, unknown> } }).CustomElementRegistry.prototype ?? null;
+  }
+  if (!ceProto && typeof document !== "undefined" && document && typeof document === "object") {
+    try {
+      const reg = (document as unknown as { customElementRegistry?: unknown }).customElementRegistry;
+      if (reg && typeof reg === "object") {
+        const proto = _ObjectGetPrototypeOf(reg) as Record<string, unknown> | null;
+        if (proto && proto !== _ObjectProto) ceProto = proto;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  if (!ceProto && typeof (globalThis as unknown as { customElements?: unknown }).customElements === "object") {
+    try {
+      const reg = (globalThis as unknown as { customElements?: unknown }).customElements;
+      if (reg && typeof reg === "object") {
+        const proto = _ObjectGetPrototypeOf(reg) as Record<string, unknown> | null;
+        if (proto && proto !== _ObjectProto) ceProto = proto;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  if (ceProto) {
+    const ceKeys = _ReflectOwnKeys(ceProto);
+    for (let ci = 0; ci < ceKeys.length; ci++) {
+      const ck = ceKeys[ci];
+      if (typeof ck !== "string" || ck === "constructor") continue;
+      const cd = _ObjectGetOwnPropertyDescriptor(ceProto, ck);
+      if (!cd || cd.configurable === false || typeof cd.value !== "function") continue;
+      try {
+        _ObjectDefineProperty(ceProto, ck, {
+          configurable: false,
+          writable: false,
+          enumerable: cd.enumerable ?? true,
+          value() {
+            throw new _Error(`CustomElementRegistry.${ck} is disabled in ${label}.`);
+          },
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    const ctorDesc = _ObjectGetOwnPropertyDescriptor(ceProto, "constructor");
+    if (!ctorDesc || ctorDesc.configurable !== false) {
+      try {
+        _ObjectDefineProperty(ceProto, "constructor", {
+          value: undefined,
+          writable: false,
+          configurable: false,
+          enumerable: false,
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    for (let ci = 0; ci < ceKeys.length; ci++) {
+      const ck = ceKeys[ci];
+      const cd = _ObjectGetOwnPropertyDescriptor(ceProto, ck);
+      if (!cd || cd.configurable === false) continue;
+      try {
+        if ("get" in cd || "set" in cd) {
+          _ObjectDefineProperty(ceProto, ck, {
+            configurable: false,
+            enumerable: cd.enumerable ?? false,
+            get: cd.get,
+            set: cd.set,
+          });
+        } else {
+          _ObjectDefineProperty(ceProto, ck, {
+            configurable: false,
+            writable: false,
+            enumerable: cd.enumerable ?? false,
+            value: cd.value,
+          });
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      if (_ObjectIsExtensible(ceProto)) _ObjectPreventExtensions(ceProto);
+    } catch {
+      /* ignore */
+    }
+  }
+  const cerHosts: Array<object | undefined> = [
+    typeof Document !== "undefined" ? Document.prototype : undefined,
+    typeof Element !== "undefined" ? Element.prototype : undefined,
+    typeof ShadowRoot !== "undefined" ? ShadowRoot.prototype : undefined,
+    typeof DocumentFragment !== "undefined" ? DocumentFragment.prototype : undefined,
+    typeof Node !== "undefined" ? Node.prototype : undefined,
+    typeof document !== "undefined" && document && typeof document === "object" ? document : undefined,
+  ];
+  for (let hi = 0; hi < cerHosts.length; hi++) {
+    const hostProto = cerHosts[hi];
+    if (!hostProto) continue;
+    const cerDesc = _ObjectGetOwnPropertyDescriptor(hostProto, "customElementRegistry");
+    if (cerDesc && cerDesc.configurable !== false) {
+      try {
+        _ObjectDefineProperty(hostProto, "customElementRegistry", {
+          configurable: false,
+          enumerable: cerDesc.enumerable ?? true,
+          get() {
+            return undefined;
+          },
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
 /**
  * Install idempotent, non-configurable realm and DOM sandbox guards.
  * Safe to invoke even if a host `initScript` already locked a subset of globals/methods.
@@ -547,9 +670,11 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   // their global constructors are deleted.
   let workletBlockedByExtra = false;
   let animationBlockedByExtra = false;
+  let customElementsBlockedByExtra = false;
   for (let i = 0; i < extra.length; i++) {
     if (extra[i] === "Worklet") workletBlockedByExtra = true;
     if (extra[i] === "Animation") animationBlockedByExtra = true;
+    if (extra[i] === "CustomElementRegistry" || extra[i] === "customElements") customElementsBlockedByExtra = true;
   }
   if (typeof (globalThis as unknown as { Animation?: { prototype?: Record<string, unknown> } }).Animation === "function") {
     const proto = (globalThis as unknown as { Animation: { prototype?: Record<string, unknown> } }).Animation.prototype ?? null;
@@ -793,6 +918,9 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         }
       }
     }
+  }
+  if (customElementsBlockedByExtra) {
+    lockCustomElementRegistry(label);
   }
   if (animationBlockedByExtra && typeof Element !== "undefined") {
     // Disable Element.prototype.animate BEFORE installGraphicsAllocationGuards() runs so the

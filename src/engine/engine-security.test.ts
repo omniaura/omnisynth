@@ -1579,4 +1579,89 @@ describe("importSong validation", () => {
       /follower: unknown track "nonexistent"/,
     );
   });
+
+  test("Pass 78: importSong strips extra track keys, sanitizes instrument/name, guards INSTRUMENT_PRESETS, and external imports defer visuals + disable redo auto-play", async () => {
+    const prevContext = Tone.getContext();
+    const fakeTransport = { bpm: { value: 120 }, timeSignature: [4, 4], stop() {}, position: 0 };
+    Tone.setContext({ transport: fakeTransport, state: "running" } as unknown as Tone.BaseContext);
+    try {
+      const engine = new AudioEngine();
+      (engine as unknown as { init: () => Promise<void> }).init = async () => {
+        (engine as unknown as { started: boolean }).started = true;
+      };
+      (engine as unknown as { stop: () => void }).stop = () => {};
+      (engine as unknown as { setMasterFx: () => void }).setMasterFx = () => {};
+      (engine as unknown as { addTrack: (cfg: import("./engine").TrackConfig) => unknown }).addTrack = (cfg) => {
+        (engine.tracks as unknown as Map<string, unknown>).set(cfg.id, {
+          config: cfg,
+          current: cfg.pattern,
+          seed: cfg.pattern.notes,
+          muted: false,
+          solo: false,
+          rules: [],
+          fxSlots: [],
+          isDrum: false,
+          dispose() {},
+        });
+      };
+      await engine.importSong({
+        version: 3,
+        name: "Sanitized",
+        timestamp: 0,
+        bpm: 120,
+        timeSignature: [4, 4],
+        key: "C",
+        scale: "minor",
+        customPatches: [],
+        sections: [],
+        arrangement: [],
+        tracks: [
+          {
+            id: "t1",
+            name: "N".repeat(500),
+            instrument: "toString",
+            volume: -6,
+            pan: 0,
+            pattern: { subdivision: "16n", notes: [{ note: "C4" }] },
+            extraJunk: "should-be-stripped",
+          } as never,
+          {
+            id: "t2",
+            name: 42,
+            instrument: { bad: true },
+            volume: -6,
+            pan: 0,
+            pattern: { subdivision: "16n", notes: [{ note: "E4" }] },
+          } as never,
+        ],
+      });
+      const state = engine.getState();
+      const t1 = state.tracks.find((t) => t.id === "t1")!;
+      const t2 = state.tracks.find((t) => t.id === "t2")!;
+      assert.equal(t1.name.length, 128);
+      assert.deepEqual(t1.fx, [], "trackState must not read inherited Object.prototype properties from INSTRUMENT_PRESETS");
+      assert.equal(t2.name, "t2");
+      assert.equal(t2.instrument, "synth");
+      const exported = engine.exportSong("Sanitized");
+      assert.equal(Object.hasOwn(exported.tracks[0], "extraJunk"), false, "importSong must strip arbitrary extra track properties");
+    } finally {
+      Tone.setContext(prevContext);
+    }
+
+    // Verify external import paths (DittoFiles.tsx and songs.ts importSongFile) gate code behind
+    // confirmation, stage visuals in visualsDraft instead of auto-executing HydraCanvas, and disable
+    // history-redo auto-resume for untrusted Strudel code.
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const dittoFilesSrc = readFileSync(resolve(process.cwd(), "src/components/DittoFiles.tsx"), "utf8");
+    const songsSrc = readFileSync(resolve(process.cwd(), "src/lib/songs.ts"), "utf8");
+    const appSrc = readFileSync(resolve(process.cwd(), "src/App.tsx"), "utf8");
+    assert.match(dittoFilesSrc, /projectContainsUntrustedCode\(data\)/);
+    assert.match(dittoFilesSrc, /importProject\(data, file\.title, \{ deferVisuals: true, noAutoResume: true \}\)/);
+    assert.match(songsSrc, /projectContainsUntrustedCode\(file\)/);
+    assert.match(songsSrc, /importProject\(file, "Imported", \{ deferVisuals: true, noAutoResume: true \}\)/);
+    assert.match(songsSrc, /store\.setVisualsDraft\(file\.visuals\)/);
+    assert.match(songsSrc, /if \(wasPlaying && !value\.noAutoResume\)/);
+    assert.match(appSrc, /const pendingDraft = store\.visualsDraft\(\);/);
+  });
 });

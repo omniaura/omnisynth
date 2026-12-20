@@ -3,14 +3,140 @@ import type { SongFile } from "../src/engine/engine";
 
 export const PROJECT = "music.omnisynth.project";
 export const LOOP = "music.omnisynth.loop";
+export const MAX_PRIVATE_PROJECT_BYTES = 1_048_576;
+const MAX_PRIVATE_PROJECT_DEPTH = 32;
+
+function consumeJsonStringBytes(str: string, budget: { remaining: number }): boolean {
+  budget.remaining -= 2;
+  if (budget.remaining < 0) return true;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    let cost: number;
+    if (code === 0x22 || code === 0x5c || code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) {
+      cost = 2;
+    } else if (code < 0x20) {
+      cost = 6;
+    } else if (code < 0x80) {
+      cost = 1;
+    } else if (code < 0x800) {
+      cost = 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          cost = 4;
+          i++;
+        } else {
+          cost = 6;
+        }
+      } else {
+        cost = 6;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      cost = 6;
+    } else {
+      cost = 3;
+    }
+    budget.remaining -= cost;
+    if (budget.remaining < 0) return true;
+  }
+  return false;
+}
+
+function measureJsonValue(
+  value: unknown,
+  budget: { remaining: number },
+  ancestors: Set<object>,
+  depth = 0,
+): "ok" | "too-large" | "unsupported" {
+  if (depth > MAX_PRIVATE_PROJECT_DEPTH) return "unsupported";
+  if (value === null || value === undefined) {
+    budget.remaining -= 4;
+    return budget.remaining < 0 ? "too-large" : "ok";
+  }
+  const t = typeof value;
+  if (t === "string") {
+    return consumeJsonStringBytes(value as string, budget) ? "too-large" : "ok";
+  }
+  if (t === "number") {
+    budget.remaining -= Number.isFinite(value) ? String(value).length : 4;
+    return budget.remaining < 0 ? "too-large" : "ok";
+  }
+  if (t === "boolean") {
+    budget.remaining -= value ? 4 : 5;
+    return budget.remaining < 0 ? "too-large" : "ok";
+  }
+  if (t === "bigint") return "unsupported";
+  if (t !== "object") {
+    budget.remaining -= 4;
+    return budget.remaining < 0 ? "too-large" : "ok";
+  }
+  const obj = value as object;
+  if (ancestors.has(obj)) return "unsupported";
+  if (typeof (obj as { toJSON?: unknown }).toJSON === "function") {
+    if (obj instanceof Date) {
+      budget.remaining -= 26;
+      return budget.remaining < 0 ? "too-large" : "ok";
+    }
+    return "unsupported";
+  }
+  ancestors.add(obj);
+  try {
+    if (Array.isArray(obj)) {
+      budget.remaining -= 2;
+      if (budget.remaining < 0) return "too-large";
+      for (let i = 0; i < obj.length; i++) {
+        if (i > 0) {
+          budget.remaining -= 1;
+          if (budget.remaining < 0) return "too-large";
+        }
+        const elem = obj[i];
+        if (elem === undefined || typeof elem === "function" || typeof elem === "symbol") {
+          budget.remaining -= 4;
+          if (budget.remaining < 0) return "too-large";
+          continue;
+        }
+        const res = measureJsonValue(elem, budget, ancestors, depth + 1);
+        if (res !== "ok") return res;
+      }
+      return "ok";
+    }
+    budget.remaining -= 2;
+    if (budget.remaining < 0) return "too-large";
+    let first = true;
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
+      if (!first) {
+        budget.remaining -= 1;
+        if (budget.remaining < 0) return "too-large";
+      }
+      first = false;
+      if (consumeJsonStringBytes(k, budget)) return "too-large";
+      budget.remaining -= 1;
+      if (budget.remaining < 0) return "too-large";
+      const res = measureJsonValue(v, budget, ancestors, depth + 1);
+      if (res !== "ok") return res;
+    }
+    return "ok";
+  } finally {
+    ancestors.delete(obj);
+  }
+}
+
 /** Use the same JSON representation as a local project. Electron IPC keeps
- * optional undefined properties that the Files SDK cannot accept as JSON. */
+ * optional undefined properties that the Files SDK cannot accept as JSON.
+ * Bounds serialized UTF-8 byte cost BEFORE calling JSON.stringify so DAG or
+ * control-character amplification cannot OOM the main process. */
 export function privateProjectData(data: unknown) {
-  if (!data || typeof data !== "object" || !("version" in data) || data.version !== 3) {
+  if (!data || typeof data !== "object" || Array.isArray(data) || !Object.hasOwn(data, "version") || (data as { version?: unknown }).version !== 3) {
     throw Error("Unsupported project.");
   }
+  const budget = { remaining: MAX_PRIVATE_PROJECT_BYTES };
+  const measured = measureJsonValue(data, budget, new Set<object>());
+  if (measured === "too-large") throw Error("Project exceeds 1 MB.");
+  if (measured === "unsupported") throw Error("Unsupported project.");
   const json = JSON.stringify(data);
-  if (new TextEncoder().encode(json).length > 1048576) throw Error("Project exceeds 1 MB.");
+  if (new TextEncoder().encode(json).length > MAX_PRIVATE_PROJECT_BYTES) throw Error("Project exceeds 1 MB.");
   return JSON.parse(json);
 }
 
@@ -40,7 +166,8 @@ export function projectLoop(file: SongFile): Loop {
     const { subdivision, notes } = track.pattern;
     if (subdivision === "32n") throw Error("The web kit supports quarter, eighth and sixteenth notes.");
     const stride = { "4n": 4, "8n": 2, "16n": 1 }[subdivision];
-    const preferred = names.find((n) => track.id === n) ?? names.find((n) => track.instrument.includes(n));
+    const instrument = typeof track.instrument === "string" ? track.instrument : "";
+    const preferred = names.find((n) => track.id === n) ?? names.find((n) => instrument.includes(n));
     const row = preferred && available.has(preferred) ? preferred : names.find((n) => available.has(n))!;
     available.delete(row);
     rows[row] = Array.from({ length: 16 }, (_, i) => {

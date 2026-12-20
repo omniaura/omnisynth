@@ -1,5 +1,5 @@
 import { engine, type SongFile } from "../engine/engine";
-import { store } from "../stores/app";
+import { DEFAULT_VISUALS, store } from "../stores/app";
 import { bridge } from "../agent/client";
 import type { ToolContext } from "../agent/tools";
 import { strudel, type StrudelProject } from "../engine/strudel";
@@ -11,16 +11,31 @@ export function isValidSongKey(key: unknown): key is string {
   return typeof key === "string" && key.startsWith("omnisynth.song.") && key.length > "omnisynth.song.".length && key.length <= 256;
 }
 
-type ProjectFile = SongFile & { strudel?: StrudelProject };
-export function exportProject(name: string): ProjectFile {
-  return { ...engine.exportSong(name, store.visuals()), strudel: strudel.captureProject() };
+export function projectContainsUntrustedCode(file: { visuals?: unknown; strudel?: { code?: unknown } } | null | undefined): boolean {
+  if (!file || typeof file !== "object") return false;
+  const hasVisuals = typeof file.visuals === "string" && file.visuals.trim() !== "" && file.visuals.trim() !== DEFAULT_VISUALS.trim();
+  const hasStrudel = typeof file.strudel?.code === "string" && file.strudel.code.trim() !== "";
+  return hasVisuals || hasStrudel;
 }
-function captureProject(): string {
+
+type ProjectFile = SongFile & { strudel?: StrudelProject };
+export interface ImportProjectOptions {
+  /** Stage non-default visuals in the editor draft instead of executing them immediately in HydraCanvas. */
+  deferVisuals?: boolean;
+  /** Prevent history undo/redo from auto-resuming Strudel playback for externally imported projects. */
+  noAutoResume?: boolean;
+}
+export function exportProject(name: string): ProjectFile {
+  return { ...engine.exportSong(name, store.visualsDraft() ?? store.visuals()), strudel: strudel.captureProject() };
+}
+function captureProject(opts: { noAutoResume?: boolean } = {}): string {
   return JSON.stringify({
     tone: engine.captureEditState(),
     name: store.songName(),
     visuals: store.visuals(),
+    visualsDraft: store.visualsDraft(),
     strudel: strudel.captureProject(),
+    noAutoResume: opts.noAutoResume === true,
   });
 }
 
@@ -31,11 +46,12 @@ async function restoreProject(snapshot: string): Promise<void> {
   await engine.restoreEditState(value.tone);
   await strudel.restoreProject(value.strudel);
   store.setVisuals(value.visuals, false);
+  store.setVisualsDraft(typeof value.visualsDraft === "string" ? value.visualsDraft : null);
   store.setSongName(value.name, false);
-  if (wasPlaying) await strudel.resumeAfterHistory().catch((error) => store.showToast(error.message));
+  if (wasPlaying && !value.noAutoResume) await strudel.resumeAfterHistory().catch((error) => store.showToast(error.message));
 }
 
-export async function importProject(file: ProjectFile, fallbackName: string): Promise<string> {
+export async function importProject(file: ProjectFile, fallbackName: string, opts: ImportProjectOptions = {}): Promise<string> {
   if (!file || typeof file !== "object" || Array.isArray(file)) {
     throw new Error("song file must be a JSON object");
   }
@@ -54,9 +70,18 @@ export async function importProject(file: ProjectFile, fallbackName: string): Pr
       selected: file.strudel?.selected === true,
       tempo: validCode ? file.strudel?.tempo : undefined,
     });
-    if (typeof file.visuals === "string") store.setVisuals(file.visuals, false);
+    if (typeof file.visuals === "string") {
+      if (opts.deferVisuals && file.visuals.trim() !== "" && file.visuals.trim() !== DEFAULT_VISUALS.trim()) {
+        store.setVisuals(DEFAULT_VISUALS, false);
+        store.setVisualsDraft(file.visuals);
+      } else {
+        store.setVisuals(file.visuals, false);
+      }
+    } else if (opts.deferVisuals) {
+      store.setVisualsDraft(null);
+    }
     store.setSongName(name, false);
-    const after = captureProject();
+    const after = captureProject({ noAutoResume: opts.noAutoResume === true && validCode });
     recordEdit(before, after, restoreProject);
     return name;
   });
@@ -224,7 +249,14 @@ export async function importSongFile(): Promise<void> {
     const json = await b.files.openJson();
     if (!json) return;
     const file = JSON.parse(json) as ProjectFile;
-    const name = await importProject(file, "Imported");
+    if (
+      projectContainsUntrustedCode(file) &&
+      typeof confirm === "function" &&
+      !confirm("This song file contains code. Only load code you trust. Playback and visuals will stay stopped until you run them.")
+    ) {
+      return;
+    }
+    const name = await importProject(file, "Imported", { deferVisuals: true, noAutoResume: true });
     store.showToast(`Imported "${name}"`);
   } catch (err) {
     store.showToast(`Could not import song file: ${err instanceof Error ? err.message : String(err)}`);

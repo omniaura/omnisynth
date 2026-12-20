@@ -1,7 +1,7 @@
 import { createSignal, For, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 import type { Artifact, ArtifactSummary } from "@heyditto/sdk/artifacts";
-import { exportProject, importProject } from "../lib/songs";
+import { exportProject, importProject, projectContainsUntrustedCode } from "../lib/songs";
 import { store } from "../stores/app";
 import { projectHistory } from "../lib/history";
 import { LOOP, PROJECT, names, loopSong, projectLoop, type Loop } from "../../shared/loops";
@@ -32,7 +32,8 @@ export default function DittoFiles() {
     } catch (err) {
       const text = err instanceof Error ? err.message : "Unable to complete the request.";
       setMessage(text.includes("(403)") ? "Set a public handle in Ditto before sharing." : text);
-      if (!(await app.artifacts({ action: "status" }))) {
+      const signed = await app.artifacts({ action: "status" }).catch(() => false);
+      if (!signed) {
         setConnected(false);
         setItems([]);
       }
@@ -49,11 +50,11 @@ export default function DittoFiles() {
         ? loopSong(file.data, file.title)
         : (file.data as unknown as ReturnType<typeof exportProject>);
     if (data?.version !== 3 || !Array.isArray(data.tracks)) throw Error("Unsupported project.");
-    if (data.visuals || data.strudel?.code) {
-      if (!confirm("This private project contains code. Only load code you trust. Playback will stay stopped.")) return;
+    if (projectContainsUntrustedCode(data)) {
+      if (!confirm("This private project contains code. Only load code you trust. Playback and visuals will stay stopped until you run them.")) return;
       store.setVisualsOpen(false);
     }
-    await importProject(data, file.title);
+    await importProject(data, file.title, { deferVisuals: true, noAutoResume: true });
     dialog.close();
   }
   async function save() {

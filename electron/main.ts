@@ -35,6 +35,7 @@ import {
   resolveDisposableQaProfileDir,
   isLaunchServicesManagedProcess,
   isLoopbackServiceUrl,
+  isPackagedQaArtifactsAllowed,
   isPackagedQaCapabilityBlocked,
   isPackagedQaDittoAllowed,
   isPackagedQaFileReadBlocked,
@@ -652,7 +653,13 @@ function registerIpc(): void {
 
   ipcMain.handle(IPC.artifacts, (e, request) => {
     assertMainFrame(e);
-    return runArtifactRequest(request);
+    if (!isPackagedQaArtifactsAllowed({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) {
+      if (request && typeof request === "object" && !Array.isArray(request) && (request as { action?: unknown }).action === "status") {
+        return false;
+      }
+      throw new Error("Ditto Files is disabled in packaged QA sessions.");
+    }
+    return runArtifactRequest(request, { parentWindow: win ?? undefined });
   });
   ipcMain.handle(IPC.dittoStatus, (e) => {
     assertMainFrame(e);

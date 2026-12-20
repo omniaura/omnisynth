@@ -1046,6 +1046,19 @@ export function isPackagedQaDittoAllowed(opts: {
 }
 
 /**
+ * Block Ditto Files / Artifacts IPC (which talks to hardcoded `https://api.heyditto.ai`,
+ * opens external sign-in URLs via `shell.openExternal`, reads/clears the OS clipboard, and
+ * pops native confirmation dialogs) during packaged QA / CDP sessions.
+ */
+export function isPackagedQaArtifactsAllowed(opts: {
+  isPackaged: boolean;
+  qaPort: string | null;
+  qaConsentAllowed: boolean;
+}): boolean {
+  return !isPackagedQaFileReadBlocked(opts);
+}
+
+/**
  * Parse NUL-separated `KEY=VALUE` output so multiline variable values cannot forge new env keys.
  * When `marker` is provided, extracts only the slice framed by exact `<marker>\0` start and end
  * sentinels and returns `null` if framing is missing or ambiguous so callers do not cache partial reads.

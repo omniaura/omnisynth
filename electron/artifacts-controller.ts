@@ -1,0 +1,196 @@
+import type { PendingSignIn } from "@heyditto/sdk/artifacts";
+import { LOOP, PROJECT, loopSchema, privateProjectData } from "../shared/loops.ts";
+import type { ArtifactRequest } from "../shared/ipc.ts";
+
+export const DITTO_FILES_ORIGIN = "https://share.omnisynth.music";
+const AUTH_ORIGIN = "https://api.heyditto.ai";
+const AUTH_PATHNAME = "/authorize";
+const ARTIFACT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const MAX_TITLE_CHARS = 80;
+const MAX_CALLBACK_CHARS = 4096;
+
+export interface ArtifactDialogOptions {
+  type: "question";
+  buttons: string[];
+  cancelId: number;
+  defaultId: number;
+  message: string;
+  detail: string;
+}
+
+export interface ArtifactClient {
+  readonly signedIn: boolean;
+  beginSignIn(): Promise<PendingSignIn>;
+  finishSignIn(pending: PendingSignIn, callbackURL: string): Promise<void>;
+  signOut(): void;
+  list(): Promise<unknown>;
+  open(id: string): Promise<unknown>;
+  save(input: { format: string; title: string; data: unknown }): Promise<unknown>;
+  share(input: { format: string; title: string; data: unknown }): Promise<unknown>;
+  revoke(shareId: string): Promise<void>;
+}
+
+export interface ArtifactControllerDeps<W = unknown> {
+  files: ArtifactClient;
+  clipboard: { readText(): string; clear(): void };
+  openExternal(url: string): Promise<void>;
+  showMessageBox(options: ArtifactDialogOptions, parentWindow?: W): Promise<{ response: number }>;
+}
+
+export function validateArtifactSignInUrl(raw: unknown): string {
+  if (typeof raw !== "string") throw Error("Invalid Ditto sign-in URL.");
+  const u = URL.parse(raw);
+  if (!u || u.protocol !== "https:" || u.origin !== AUTH_ORIGIN || u.pathname !== AUTH_PATHNAME || u.username || u.password) {
+    throw Error("Invalid Ditto sign-in URL.");
+  }
+  return u.href;
+}
+
+export function validateArtifactId(raw: unknown): string {
+  if (typeof raw !== "string" || !ARTIFACT_ID_RE.test(raw)) {
+    throw Error("Invalid Ditto Files identifier.");
+  }
+  return raw;
+}
+
+export function validateArtifactTitle(raw: unknown): string {
+  if (typeof raw !== "string") throw Error("Title is required.");
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, " ")
+    .trim();
+  if (!cleaned || cleaned.length > MAX_TITLE_CHARS) {
+    throw Error(`Title must be between 1 and ${MAX_TITLE_CHARS} characters.`);
+  }
+  return cleaned;
+}
+
+// Only the main process holds the verifier and tokens. Public-client PKCE
+// uses the system browser and a single-use response from the verified domain.
+export function createArtifactController<W = unknown>(deps: ArtifactControllerDeps<W>) {
+  let pending: PendingSignIn | undefined;
+  let sessionGeneration = 0;
+  let dialogOpen = false;
+
+  async function confirmWithSessionGuard(
+    options: ArtifactDialogOptions,
+    parentWindow: W | undefined,
+  ): Promise<boolean> {
+    if (!deps.files.signedIn) throw Error("Sign in to Ditto Files first.");
+    if (dialogOpen) throw Error("Another Ditto Files confirmation is already open.");
+    const gen = sessionGeneration;
+    dialogOpen = true;
+    let response: number;
+    try {
+      ({ response } = await deps.showMessageBox(options, parentWindow));
+    } finally {
+      dialogOpen = false;
+    }
+    if (response !== 1) return false;
+    if (gen !== sessionGeneration || !deps.files.signedIn) {
+      throw Error("Ditto Files session changed while awaiting confirmation. Please try again.");
+    }
+    return true;
+  }
+
+  return async function runRequest(req: unknown, opts: { parentWindow?: W } = {}) {
+    if (!req || typeof req !== "object" || Array.isArray(req)) {
+      throw Error("Invalid Ditto Files request.");
+    }
+    const r = req as Partial<ArtifactRequest> & Record<string, unknown>;
+    switch (r.action) {
+      case "begin": {
+        const nextPending = await deps.files.beginSignIn();
+        const safeUrl = validateArtifactSignInUrl(nextPending?.url);
+        pending = nextPending;
+        await deps.openExternal(safeUrl);
+        return;
+      }
+      case "connect": {
+        if (!pending) throw Error("Copy the response from the Ditto sign-in page first.");
+        const response = deps.clipboard.readText().trim();
+        if (!response.startsWith(DITTO_FILES_ORIGIN + "/desktop?") || response.length > MAX_CALLBACK_CHARS) {
+          throw Error("Copy the response from the Ditto sign-in page first.");
+        }
+        const request = pending;
+        pending = undefined;
+        try {
+          await deps.files.finishSignIn(request, response);
+          sessionGeneration++;
+        } catch {
+          throw Error("Sign-in expired or was declined. Please start again.");
+        } finally {
+          if (deps.clipboard.readText().trim() === response) deps.clipboard.clear();
+        }
+        return;
+      }
+      case "logout":
+        pending = undefined;
+        sessionGeneration++;
+        deps.files.signOut();
+        return;
+      case "status":
+        return deps.files.signedIn;
+      case "list":
+        return deps.files.list();
+      case "open": {
+        const id = validateArtifactId(r.id);
+        return deps.files.open(id);
+      }
+      case "save": {
+        const title = validateArtifactTitle(r.title);
+        const data = privateProjectData(r.data);
+        const approved = await confirmWithSessionGuard(
+          {
+            type: "question",
+            buttons: ["Cancel", "Save privately"],
+            cancelId: 0,
+            defaultId: 0,
+            message: `Save "${title}" in Ditto Files?`,
+            detail:
+              "Includes your tracks, settings, Strudel and visuals code. Producer chats and API keys stay on this Mac.",
+          },
+          opts.parentWindow,
+        );
+        if (!approved) return;
+        return deps.files.save({ format: PROJECT, title, data });
+      }
+      case "share": {
+        const title = validateArtifactTitle(r.title);
+        const data = loopSchema.parse(r.data);
+        const approved = await confirmWithSessionGuard(
+          {
+            type: "question",
+            buttons: ["Cancel", "Create link"],
+            cancelId: 0,
+            defaultId: 0,
+            message: `Share "${title}" with anyone who has the link?`,
+            detail:
+              "Anyone can play and keep a remix of the title, tempo and four patterns. Revocation stops future access. Saved copies remain.",
+          },
+          opts.parentWindow,
+        );
+        if (!approved) return;
+        return deps.files.share({ format: LOOP, title, data });
+      }
+      case "revoke": {
+        const id = validateArtifactId(r.id);
+        const approved = await confirmWithSessionGuard(
+          {
+            type: "question",
+            buttons: ["Cancel", "Revoke"],
+            cancelId: 0,
+            defaultId: 0,
+            message: `Stop access to shared link "${id}"?`,
+            detail: "Existing saved copies will remain.",
+          },
+          opts.parentWindow,
+        );
+        if (!approved) return false;
+        await deps.files.revoke(id);
+        return true;
+      }
+      default:
+        throw Error("Unsupported Ditto Files action.");
+    }
+  };
+}

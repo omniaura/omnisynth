@@ -24,7 +24,7 @@ import * as soundfonts from "@strudel/soundfonts";
 import * as Tone from "tone";
 import { AudioEngine, type SongFile } from "../../src/engine/engine";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS } from "../../src/engine/presets";
-import { installAudioAllocationGuards, lockWebAudioPrototypes } from "../../shared/audio-budget.ts";
+import { installAudioAllocationGuards, lockWebAudioPrototypes, postHostWorkletStop } from "../../shared/audio-budget.ts";
 import {
   REUSED_FRAME_BLOCKED_OBSERVERS,
   installGlobalDefineGuard,
@@ -59,6 +59,8 @@ import {
   lockdownStrudelPatternPrototype,
   lockdownStrudelScope,
   materializeGuardedStrudelHaps,
+  resetStrudelCutGroups,
+  resetStrudelSoundMapLoadQueue,
   sealFunctionObject,
   resetStrudelSoundMapToBaseline,
   sanitizeStrudelHapValue,
@@ -157,14 +159,6 @@ const _AudioNodeDisconnect =
   typeof AudioNode !== "undefined" && typeof AudioNode.prototype.disconnect === "function"
     ? AudioNode.prototype.disconnect
     : undefined;
-const _AudioWorkletNodePortGet =
-  typeof AudioWorkletNode !== "undefined"
-    ? _ObjectGetOwnPropertyDescriptor(AudioWorkletNode.prototype, "port")?.get
-    : undefined;
-const _MessagePortPostMessage =
-  typeof MessagePort !== "undefined" && typeof MessagePort.prototype.postMessage === "function"
-    ? MessagePort.prototype.postMessage
-    : undefined;
 const _AudioContextClose =
   typeof AudioContext !== "undefined" && typeof AudioContext.prototype.close === "function"
     ? AudioContext.prototype.close
@@ -173,6 +167,13 @@ const _BaseAudioContextWorkletGet =
   typeof BaseAudioContext !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(BaseAudioContext.prototype, "audioWorklet")?.get
     : undefined;
+const _AbortController = typeof AbortController === "function" ? AbortController : null;
+const _AbortControllerAbort = _AbortController
+  ? (_ObjectGetOwnPropertyDescriptor(_AbortController.prototype, "abort")?.value as (() => void) | undefined)
+  : undefined;
+const _AbortControllerSignalGet = _AbortController
+  ? _ObjectGetOwnPropertyDescriptor(_AbortController.prototype, "signal")?.get
+  : undefined;
 const _mapSize = <K, V>(m: Map<K, V>): number => (_MapSizeGet ? (_ReflectApply(_MapSizeGet, m, []) as number) : m.size);
 const _sleep = (ms: number): Promise<void> => new _Promise<void>((resolve) => { _setTimeout(resolve, ms); });
 // Trusted voice-handle capture populated exclusively by hardenSuperdoughSoundMap()'s wrapped
@@ -327,20 +328,19 @@ function stopAndClearCliWorkletNodes(): void {
   _ReflectApply(_SetClear, activeWorkletNodes, []);
   for (let i = 0; i < snapshot.length; i++) {
     const node = snapshot[i];
+    let stopped = false;
     try {
-      if (_AudioNodeDisconnect) _ReflectApply(_AudioNodeDisconnect, node, []);
+      stopped = superdoughNodeLifecycle.stopWorkletNode(node);
     } catch {
-      /* ignore */
+      stopped = false;
     }
-    try {
-      const port = _AudioWorkletNodePortGet
-        ? (_ReflectApply(_AudioWorkletNodePortGet, node, []) as MessagePort | undefined)
-        : undefined;
-      if (port && _MessagePortPostMessage) {
-        _ReflectApply(_MessagePortPostMessage, port, ["__omnisynth_stop__"]);
+    if (!stopped) {
+      try {
+        if (_AudioNodeDisconnect) _ReflectApply(_AudioNodeDisconnect, node, []);
+      } catch {
+        /* ignore */
       }
-    } catch {
-      /* ignore */
+      postHostWorkletStop(node);
     }
   }
 }
@@ -409,11 +409,35 @@ function drainCliEvalTimers(): void {
   if (_cancelAnimationFrame) drain(evalRafs, (id) => _cancelAnimationFrame(id));
 }
 
+let evalLoaderAbortCtrl: AbortController | null = null;
+function currentEvalLoaderSignal(): AbortSignal | undefined {
+  if (!_AbortController) return undefined;
+  if (!evalLoaderAbortCtrl) evalLoaderAbortCtrl = new _AbortController();
+  return _AbortControllerSignalGet
+    ? (_ReflectApply(_AbortControllerSignalGet, evalLoaderAbortCtrl, []) as AbortSignal)
+    : evalLoaderAbortCtrl.signal;
+}
+function abortCliEvalLoaderFetches(): void {
+  const prev = evalLoaderAbortCtrl;
+  evalLoaderAbortCtrl = null;
+  if (prev) {
+    try {
+      if (_AbortControllerAbort) _ReflectApply(_AbortControllerAbort, prev, []);
+      else prev.abort();
+    } catch {
+      /* ignore */
+    }
+  }
+  resetStrudelSoundMapLoadQueue(webaudio.soundMap as SuperdoughSoundMapLike);
+}
+
 function resetCliEvalIsolation(): void {
   scopedListeners.resetEpoch();
   evalEpoch++;
   evalExecutionActive = false;
   evalActive = false;
+  abortCliEvalLoaderFetches();
+  resetStrudelCutGroups();
   drainCliEvalTimers();
   closeUntrustedCliContexts();
   graphicsGuards.revokeTrackedBlobUrls();
@@ -595,9 +619,24 @@ const unpure = (value: unknown): number => {
   const v = value as { _Pattern?: boolean; __pure?: number } | number;
   return typeof v === "object" && v?._Pattern ? _Number(v.__pure) : _Number(v);
 };
-const track = <T>(promise: Promise<T>): Promise<T> => {
-  _ReflectApply(_arrayPush, pendingLoads, [promise]);
-  return promise;
+const track = <T>(promise: Promise<T>, isStillValid?: () => boolean): Promise<T> => {
+  const gated = isStillValid
+    ? new _Promise<T>((resolve, reject) => {
+        _ReflectApply(_PromiseThen, promise, [
+          (val: T) => {
+            if (!isStillValid()) return;
+            resolve(val);
+          },
+          (err: unknown) => {
+            if (!isStillValid()) return;
+            reject(err);
+          },
+        ]);
+      })
+    : promise;
+  _ReflectApply(_PromiseThen, gated, [() => {}, () => {}]);
+  _ReflectApply(_arrayPush, pendingLoads, [gated]);
+  return gated;
 };
 const resetScope = () => {
   _ReflectApply(_MapClear, pPatterns, []);
@@ -678,6 +717,7 @@ function init(): Promise<void> {
           onVoiceHandle: captureTrustedVoiceHandle,
         },
         fetchRemoteSampleMapJson: true,
+        getSignal: () => currentEvalLoaderSignal(),
         beforeCall: () => {
           if (!evalExecutionActive) {
             throw new _Error("samples() is only permitted during active pattern evaluation.");
@@ -685,6 +725,8 @@ function init(): Promise<void> {
           if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) {
             throw new _Error(`too many samples() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
           }
+          const callEpoch = evalEpoch;
+          return () => evalEpoch === callEpoch && evalActive;
         },
         trackPromise: track,
       }),
@@ -695,6 +737,7 @@ function init(): Promise<void> {
           onVoiceHandle: captureTrustedVoiceHandle,
         },
         fetchRemoteAliasJson: true,
+        getSignal: () => currentEvalLoaderSignal(),
         beforeCall: () => {
           if (!evalExecutionActive) {
             throw new _Error("aliasBank() is only permitted during active pattern evaluation.");
@@ -702,6 +745,8 @@ function init(): Promise<void> {
           if (pendingLoads.length >= MAX_PAGE_PENDING_LOADS) {
             throw new _Error(`too many aliasBank() calls (limit ${MAX_PAGE_PENDING_LOADS})`);
           }
+          const callEpoch = evalEpoch;
+          return () => evalEpoch === callEpoch && evalActive;
         },
         trackPromise: track,
       }),
@@ -1775,6 +1820,7 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
   webaudio.setAudioContext(context);
   webaudio.setSuperdoughAudioController(null);
   webaudio.resetGlobalEffects();
+  resetStrudelCutGroups();
   await webaudio.initAudio({ maxPolyphony: 1e9 });
   webaudio.setMaxPolyphony(1e9);
   const quantum = 128 / o.sampleRate;
@@ -1948,9 +1994,19 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
     deferEnded = false;
     flushEnded();
   }
-  webaudio.resetGlobalEffects();
   return nullProto({ channels: [buffer.getChannelData(0), buffer.getChannelData(1)], sampleRate: buffer.sampleRate, scheduled: next, stolen, skipped });
   } finally {
+    try {
+      webaudio.resetGlobalEffects();
+    } catch {
+      /* ignore reset failure */
+    }
+    try {
+      webaudio.setSuperdoughAudioController(null);
+    } catch {
+      /* ignore controller clear failure */
+    }
+    resetStrudelCutGroups();
     evalActive = false;
     activeRenderContext = null;
     activeVoiceHandleCapture = null;

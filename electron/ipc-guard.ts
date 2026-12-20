@@ -41,6 +41,7 @@ import {
   isInternalIp,
   isLoopbackOrUnspecifiedIp,
   maxWireBytesForEncoding,
+  normalizeBoundedMaxBytes,
   parseResponseContentEncoding,
   readBoundedIncomingBody,
   type FetchMemoryBudget,
@@ -2389,11 +2390,12 @@ function fetchSinglePinnedHttpsHop(
           done(new Error("unsupported or stacked Content-Encoding"));
           return;
         }
+        const limit = normalizeBoundedMaxBytes(opts.maxBytes);
         const declaredLen = Number(res.headers["content-length"]);
-        const maxWireBytes = maxWireBytesForEncoding(opts.maxBytes, encoding);
+        const maxWireBytes = maxWireBytesForEncoding(limit, encoding);
         if (Number.isFinite(declaredLen) && declaredLen > maxWireBytes) {
           res.destroy();
-          done(new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`));
+          done(new Error(`response exceeds maximum size of ${limit} bytes`));
           return;
         }
         if (
@@ -2424,9 +2426,9 @@ function fetchSinglePinnedHttpsHop(
 
         readBoundedIncomingBody(res, {
           encoding,
-          maxBytes: opts.maxBytes,
+          maxBytes: limit,
           budget: opts.budget,
-          makeSizeError: () => new Error(`response exceeds maximum size of ${opts.maxBytes} bytes`),
+          makeSizeError: () => new Error(`response exceeds maximum size of ${limit} bytes`),
           makeBudgetError: (err) =>
             err instanceof Error ? err : new Error("aggregate pinned HTTPS memory budget exceeded"),
           makePrematureCloseError: () => new Error("response stream closed prematurely"),
@@ -2469,7 +2471,7 @@ function fetchSinglePinnedHttpsHop(
 export async function fetchPinnedPublicHttps(url: string, opts: PinnedHttpsFetchOptions = {}): Promise<PinnedHttpsFetchResult> {
   const initial = URL.parse(url);
   if (!initial) throw new Error(`invalid URL: ${url}`);
-  const maxBytes = opts.maxBytes ?? MAX_DESKTOP_HTTPS_BYTES;
+  const maxBytes = opts.maxBytes === undefined ? MAX_DESKTOP_HTTPS_BYTES : normalizeBoundedMaxBytes(opts.maxBytes);
   const maxRedirects = opts.maxRedirects ?? 5;
   const timeoutMs = opts.timeoutMs ?? 30_000;
   const budget = opts.budget;

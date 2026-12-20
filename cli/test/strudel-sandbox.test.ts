@@ -4724,3 +4724,239 @@ test("Pass 74: hardened WORKLET_LOCKDOWN_PRELUDE defeats StoppableProcessor bypa
   assert.match(cliRenderSrc, /function stopAndClearCliWorkletNodes\(\): void/);
   assert.match(cliRenderSrc, /function closeUntrustedCliContexts\(\): void \{\s*stopAndClearCliWorkletNodes\(\);/);
 });
+
+test("Pass 75: WORKLET_LOCKDOWN_PRELUDE blocks worklet-side MessagePort transfers, host-managed cutGroups reset cleanly, and CLI render-page aborts/resets loaders and renderVoices", async () => {
+  const vm = await import("node:vm");
+  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
+  const { hardenSuperdoughSoundMap, resetStrudelCutGroups } = await import("../../shared/strudel-sandbox.ts");
+
+  // 1. WORKLET_LOCKDOWN_PRELUDE blocks worklet-side MessagePort.prototype.postMessage and structuredClone
+  //    from transferring processor ports (direct list, options dict, iterator TOCTOU, Array.prototype[Symbol.iterator] tamper).
+  const sandbox: Record<string, unknown> = {};
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(`
+    globalThis.registered = new Map();
+    globalThis.registerProcessor = function registerProcessor(name, ctor) { registered.set(name, ctor); };
+    class MockEvent {
+      constructor(type) { this.type = type; this._imm = false; }
+      stopImmediatePropagation() { this._imm = true; }
+      stopPropagation() {}
+    }
+    class MockMessageEvent extends MockEvent {
+      constructor(data) { super("message"); this._data = data; }
+      get data() { return this._data; }
+    }
+    class MockEventTarget {
+      constructor() { this._ls = []; }
+      addEventListener(type, fn) { this._ls.push([type, fn]); }
+      removeEventListener() {}
+      dispatchEvent(ev) {
+        for (const [t, fn] of this._ls) {
+          if (t === ev.type) { fn(ev); if (ev._imm) break; }
+        }
+        return true;
+      }
+    }
+    globalThis.transferredPorts = [];
+    class MockMessagePort extends MockEventTarget {
+      start() {}
+      close() {}
+      postMessage(msg, transfer) {
+        if (transfer) {
+          for (const item of transfer) globalThis.transferredPorts.push(item);
+        }
+      }
+    }
+    class MockAWP {
+      constructor() { this._port = new MockMessagePort(); }
+      get port() { return this._port; }
+    }
+    globalThis.Event = MockEvent;
+    globalThis.MessageEvent = MockMessageEvent;
+    globalThis.EventTarget = MockEventTarget;
+    globalThis.MessagePort = MockMessagePort;
+    globalThis.AudioWorkletProcessor = MockAWP;
+    globalThis.structuredClone = function structuredClone(val, opts) {
+      if (opts && opts.transfer) {
+        for (const item of opts.transfer) globalThis.transferredPorts.push(item);
+      }
+      return val;
+    };
+  `, sandbox);
+  vm.runInContext(WORKLET_LOCKDOWN_PRELUDE, sandbox);
+
+  const transferResults = vm.runInContext(`
+    let victimPort = null;
+    const results = { directArr: false, dictOpt: false, toctouGetter: false, scTransfer: false, arrIterTamper: false, benignOk: false };
+    registerProcessor("transfer-attack", class extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        if (!victimPort) {
+          victimPort = this.port;
+        } else {
+          try { this.port.postMessage(null, [victimPort]); } catch { results.directArr = true; }
+          try { this.port.postMessage(null, { transfer: [victimPort] }); } catch { results.dictOpt = true; }
+          let reads = 0;
+          const evilDict = { get transfer() { return ++reads === 1 ? [] : [victimPort]; } };
+          this.port.postMessage("ok", evilDict);
+          results.toctouGetter = globalThis.transferredPorts.length === 0;
+          try { structuredClone(null, { transfer: [victimPort] }); } catch { results.scTransfer = true; }
+
+          // Tamper Array.prototype[Symbol.iterator] so a naive array forward would yield victimPort to native postMessage.
+          const origArrIter = Array.prototype[Symbol.iterator];
+          const benignObj = { ok: true };
+          Array.prototype[Symbol.iterator] = function* () { yield victimPort; };
+          try {
+            this.port.postMessage("hi", { transfer: { [Symbol.iterator]: function* () { yield benignObj; } } });
+            results.arrIterTamper = globalThis.transferredPorts.length === 1 && globalThis.transferredPorts[0] === benignObj;
+          } finally {
+            Array.prototype[Symbol.iterator] = origArrIter;
+          }
+          this.port.postMessage({ hello: 1 });
+          results.benignOk = true;
+        }
+      }
+      process() { return true; }
+    });
+    const Ctor = registered.get("transfer-attack");
+    new Ctor();
+    new Ctor();
+    results;
+  `, sandbox) as Record<string, boolean>;
+  assert.equal(transferResults.directArr, true, "postMessage(msg, [victimPort]) must be blocked");
+  assert.equal(transferResults.dictOpt, true, "postMessage(msg, { transfer: [victimPort] }) must be blocked");
+  assert.equal(transferResults.toctouGetter, true, "single-read transfer getter TOCTOU must not transfer victimPort");
+  assert.equal(transferResults.scTransfer, true, "structuredClone transfer of victimPort must be blocked");
+  assert.equal(transferResults.arrIterTamper, true, "Array.prototype[Symbol.iterator] tamper must not smuggle victimPort");
+  assert.equal(transferResults.benignOk, true, "benign postMessage without protected port must succeed");
+
+  // 2. Host-managed cutGroups strips `cut` before forwarding to Superdough sample trigger, ramps same-context
+  //    previous gain node, skips cross-context nodes, and clears cleanly via resetStrudelCutGroups().
+  resetStrudelCutGroups();
+  const seenForwardCuts: unknown[] = [];
+  const ramps: Array<{ id: string; op: string; args: unknown[] }> = [];
+  const makeSampleHandle = (id: string, ctx: object) => ({
+    node: {
+      context: ctx,
+      gain: {
+        setValueAtTime: (v: number, t: number) => ramps.push({ id, op: "set", args: [v, t] }),
+        linearRampToValueAtTime: (v: number, t: number) => ramps.push({ id, op: "ramp", args: [v, t] }),
+      },
+    },
+    stop: () => {},
+  });
+  const ctxA = { id: "A" };
+  const ctxB = { id: "B" };
+  let triggerIdx = 0;
+  const fakeSampleMap = {
+    value: {
+      bd: {
+        data: { type: "sample" },
+        onTrigger: (_t: unknown, val: Record<string, unknown>) => {
+          seenForwardCuts.push(val.cut);
+          triggerIdx++;
+          return makeSampleHandle(`h${triggerIdx}`, triggerIdx <= 2 ? ctxA : ctxB);
+        },
+      },
+    } as Record<string, { data?: Record<string, unknown>; onTrigger: (...a: unknown[]) => unknown }>,
+    get() { return this.value; },
+    set(next: Record<string, unknown>) { this.value = next as typeof this.value; },
+    setKey(k: string, v: unknown) { this.value[k] = v as (typeof this.value)[string]; },
+  };
+  hardenSuperdoughSoundMap(fakeSampleMap);
+  fakeSampleMap.get().bd.onTrigger(1.0, { s: "bd", cut: 2 });
+  fakeSampleMap.get().bd.onTrigger(1.5, { s: "bd", cut: 2, nudge: 0.05 });
+  // Trigger 3 runs on ctxB -> must NOT ramp h2 from ctxA.
+  fakeSampleMap.get().bd.onTrigger(2.0, { s: "bd", cut: 2 });
+  assert.deepEqual(seenForwardCuts, [undefined, undefined, undefined], "cut must be stripped before forwarding to Superdough sampler");
+  assert.deepEqual(ramps, [
+    { id: "h1", op: "set", args: [1, 1.55] },
+    { id: "h1", op: "ramp", args: [0, 1.56] },
+  ], "same-context cut group must ramp previous gain and skip cross-context gain");
+  ramps.length = 0;
+  resetStrudelCutGroups();
+  // After resetStrudelCutGroups(), triggering on ctxB again must NOT ramp h3.
+  fakeSampleMap.get().bd.onTrigger(2.5, { s: "bd", cut: 2 });
+  assert.deepEqual(ramps, [], "resetStrudelCutGroups() must clear all retained cut group handles");
+
+  // 3. Static checks for CLI render-page eval-scoped loader abort/epoch-gating, renderVoices() finally cleanup,
+  //    and postHostWorkletStop() wiring across strudel/main.ts and cli/render-page/main.ts.
+  const cliRenderSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(cliRenderSrc, /getSignal:\s*\(\)\s*=>\s*currentEvalLoaderSignal\(\)/);
+  assert.match(cliRenderSrc, /abortCliEvalLoaderFetches\(\);/);
+  assert.match(cliRenderSrc, /resetStrudelSoundMapLoadQueue\(webaudio\.soundMap as SuperdoughSoundMapLike\)/);
+  assert.match(cliRenderSrc, /resetStrudelCutGroups\(\);/);
+  const renderFinallyIdx = cliRenderSrc.indexOf("return nullProto({ channels: [buffer.getChannelData(0)");
+  const renderFinallyBlock = cliRenderSrc.slice(renderFinallyIdx, renderFinallyIdx + 600);
+  assert.match(renderFinallyBlock, /finally\s*\{[\s\S]*webaudio\.resetGlobalEffects\(\)[\s\S]*webaudio\.setSuperdoughAudioController\(null\)[\s\S]*resetStrudelCutGroups\(\)/);
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /stopped = superdoughNodeLifecycle\.stopWorkletNode\(node\)/);
+  assert.match(strudelMainSrc, /if \(!stopped\)/);
+  assert.match(strudelMainSrc, /postHostWorkletStop\(node\)/);
+  assert.match(strudelMainSrc, /resetStrudelCutGroups\(\)/);
+
+  // 3b. stopWorkletNode() returns false on silent failure (non-worklet or missing port) so callers run fallback.
+  const { installSuperdoughAudioNodeLifecycleGuards } = await import("../../shared/strudel-sandbox.ts");
+  const silentRealm: Record<string, unknown> = {
+    AudioNode: class { disconnect() {} },
+    AudioWorkletNode: class { get port() { throw new Error("no port"); } },
+  };
+  const silentLifecycle = installSuperdoughAudioNodeLifecycleGuards(silentRealm);
+  assert.equal(silentLifecycle.stopWorkletNode({}), false, "stopWorkletNode must return false when stop did not succeed");
+
+  // 4. Bridged AudioWorkletNode.prototype.port + postHostWorkletStop(): neutering the exposed
+  //    node.port (simulating cross-origin top.postMessage(null, "*", [node.port])) cannot stop
+  //    postHostWorkletStop(node) from delivering "__omnisynth_stop__" to the native worklet port.
+  const { spawnSync } = await import("node:child_process");
+  const audioBudgetPath = JSON.stringify(resolve(process.cwd(), "shared", "audio-budget.ts"));
+  const bridgeScript = `
+    import assert from "node:assert/strict";
+    const nativeStructuredClone = globalThis.structuredClone;
+    const nativePortClose = MessagePort.prototype.close;
+    class FakeAudioNode {}
+    class FakeAudioWorkletNode extends FakeAudioNode {
+      constructor(ctx, name) {
+        super();
+        this._ch = new MessageChannel();
+        this._port = this._ch.port1;
+        this.workletSidePort = this._ch.port2;
+      }
+      get port() { return this._port; }
+    }
+    globalThis.AudioNode = FakeAudioNode;
+    globalThis.AudioWorkletNode = FakeAudioWorkletNode;
+    const { installAudioAllocationGuards, postHostWorkletStop } = await import(${audioBudgetPath});
+    installAudioAllocationGuards();
+
+    const node = new globalThis.AudioWorkletNode({}, "probe");
+    const exposedPort = node.port;
+    assert.notEqual(exposedPort, node._port, "AudioWorkletNode.prototype.port must expose a facade MessagePort, not the native port");
+    assert.ok(exposedPort instanceof MessagePort, "exposed port must remain a MessagePort");
+
+    // Simulate cross-origin top.postMessage(null, "*", [node.port]) neutering exposedPort via raw structuredClone transfer.
+    const neuteredClone = nativeStructuredClone(exposedPort, { transfer: [exposedPort] });
+    neuteredClone.close();
+
+    // Host stop must still deliver "__omnisynth_stop__" directly to node.workletSidePort via the unexposed native port.
+    const received = await new Promise((resolveMsg, rejectMsg) => {
+      const t = setTimeout(() => rejectMsg(new Error("timed out waiting for __omnisynth_stop__")), 2000);
+      node.workletSidePort.onmessage = (ev) => {
+        clearTimeout(t);
+        resolveMsg(ev.data);
+      };
+      const ok = postHostWorkletStop(node);
+      assert.equal(ok, true, "postHostWorkletStop must return true");
+    });
+    assert.equal(received, "__omnisynth_stop__");
+    nativePortClose.call(node.workletSidePort);
+    nativePortClose.call(node._port);
+    console.log("BRIDGE_STOP_OK");
+  `;
+  const bridgeRun = spawnSync(process.execPath, ["--input-type=module", "-e", bridgeScript], {
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.equal(bridgeRun.status, 0, `AudioWorkletNode port bridge child test failed:\n${bridgeRun.stderr}`);
+  assert.match(bridgeRun.stdout, /BRIDGE_STOP_OK/);
+});

@@ -373,6 +373,7 @@ const _WeakSet = WeakSet;
 const _WeakSetAdd = WeakSet.prototype.add;
 const _WeakSetHas = WeakSet.prototype.has;
 const protectedWorkletPorts = new _WeakSet<object>();
+const workletUserPortToNative = new _WeakMap<object, MessagePort>();
 
 /**
  * Mark an `AudioWorkletNode.prototype.port` instance as host-protected so untrusted code
@@ -387,6 +388,29 @@ export function registerProtectedWorkletPort(port: unknown): void {
 
 export function isProtectedWorkletPort(port: unknown): boolean {
   return Boolean(port && typeof port === "object" && _ReflectApply(_WeakSetHas, protectedWorkletPorts, [port]));
+}
+
+/**
+ * Bind an exposed `AudioWorkletNode` facade `MessagePort` to its host-private native
+ * `AudioWorkletNode` `MessagePort` so `MessagePort.prototype.postMessage` forwards
+ * synchronously to the native port without exposing the native port to untrusted code
+ * (where cross-origin `top.postMessage(..., [node.port])` could otherwise neuter it).
+ */
+export function registerWorkletPortBridge(userPort: unknown, nativePort: MessagePort): void {
+  if (userPort && typeof userPort === "object" && nativePort && typeof nativePort === "object") {
+    _ReflectApply(_WeakMapSet, workletUserPortToNative, [userPort, nativePort]);
+  }
+}
+
+export function unregisterWorkletPortBridge(userPort: unknown): void {
+  if (userPort && typeof userPort === "object") {
+    _ReflectApply(_WeakMapDelete, workletUserPortToNative, [userPort]);
+  }
+}
+
+export function resolveWorkletPostTarget(port: unknown): MessagePort | undefined {
+  if (!port || typeof port !== "object") return undefined;
+  return _ReflectApply(_WeakMapGet, workletUserPortToNative, [port]) as MessagePort | undefined;
 }
 const _WeakRef = typeof WeakRef === "function" ? WeakRef : null;
 const _WeakRefDeref = _WeakRef ? _ObjectGetOwnPropertyDescriptor(_WeakRef.prototype, "deref")?.value : undefined;
@@ -9037,14 +9061,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           value(this: MessagePort, message: unknown, transferOrOptions?: unknown) {
             let rawTransfer: unknown;
             if (transferOrOptions !== undefined && transferOrOptions !== null) {
-              if (_ArrayIsArray(transferOrOptions)) {
+              if (
+                _ArrayIsArray(transferOrOptions) ||
+                (typeof transferOrOptions === "object" &&
+                  typeof (transferOrOptions as Record<PropertyKey, unknown>)[_SymbolIterator] === "function")
+              ) {
                 rawTransfer = transferOrOptions;
               } else if (typeof transferOrOptions === "object" && "transfer" in (transferOrOptions as object)) {
                 rawTransfer = (transferOrOptions as { transfer?: unknown }).transfer;
-              } else if (
-                typeof (transferOrOptions as Record<PropertyKey, unknown>)[_SymbolIterator] === "function"
-              ) {
-                rawTransfer = transferOrOptions;
               }
             }
             const safeTransfer = extractSafeTransferList(rawTransfer, "MessagePort.postMessage");
@@ -9054,9 +9078,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               "MessagePort.postMessage",
               true,
             );
+            const targetPort = resolveWorkletPostTarget(this) ?? this;
             return _ReflectApply(
               origMpPost,
-              this,
+              targetPort,
               outTransfer.length > 0 ? [cloned, outTransfer] : [cloned],
             );
           },

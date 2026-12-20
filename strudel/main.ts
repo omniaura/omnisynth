@@ -1,3 +1,4 @@
+import { monitorCurve } from "../shared/monitor";
 import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById, getSuperdoughAudioController, resetGlobalEffects as rawResetGlobalEffects, reset_timelines } from "@strudel/web";
 import {
   createLiveCycleOnsetTracker,
@@ -1017,12 +1018,29 @@ function stopAndClearWorkletNodes(): void {
   }
 }
 
+// SuperDough replaces the output gain on reset. Attach only to its current
+// stereo monitor. Offline renders retain their full floating-point headroom.
+const curve = monitorCurve();
+let monitored: GainNode | undefined;
+function trackController() {
+  const controller = getSuperdoughAudioController() as { output?: { destinationGain?: GainNode } } | undefined;
+  superdoughNodeLifecycle.trackBusController(controller);
+  const output = controller?.output?.destinationGain;
+  if (!output || monitored === output) return;
+  const trim = new GainNode(output.context, { gain: 0.25 });
+  const shaper = new WaveShaperNode(output.context, { curve, oversample: "4x" });
+  trim.connect(shaper).connect(output.context.destination);
+  output.connect(trim);
+  output.disconnect(output.context.destination);
+  monitored = output;
+}
+
 function resetGlobalEffects(): void {
   try {
     rawResetGlobalEffects();
   } finally {
     try {
-      superdoughNodeLifecycle.trackBusController(getSuperdoughAudioController());
+      trackController();
     } catch {
       /* AudioController may not be initialized yet */
     }
@@ -1333,7 +1351,7 @@ const initialization = initializationRaw.then(async (repl) => {
     throw new _Error("Strudel REPL lockdown bootstrap failed.");
   }
   try {
-    superdoughNodeLifecycle.trackBusController(getSuperdoughAudioController());
+    trackController();
   } catch {
     /* AudioController may initialize lazily on first trigger */
   }

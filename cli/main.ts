@@ -502,7 +502,7 @@ async function run(argv: string[]): Promise<number> {
       for (const k of ["cycles", "bpm", "cps"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
       let cps = num(flags, "cps");
       if (cps === undefined && num(flags, "bpm") !== undefined) cps = bpmToCps(num(flags, "bpm")!, meter ?? [4, 4]);
-      const report = await checkStrudel(input.code, { cps, meter, cycles: num(flags, "cycles"), samples: list(flags, "samples"), seed, offline: bool(flags, "offline"), log });
+      const report = await checkStrudel(input.code, { cps: cps ?? input.projectCps, meter, cycles: num(flags, "cycles"), samples: list(flags, "samples"), seed, offline: bool(flags, "offline"), log });
       const payload = { engine: "strudel", input: file, ...report };
       if (!report.ok) throw new Fail(`check failed: ${report.error}`, payload);
       out(json, payload, () =>

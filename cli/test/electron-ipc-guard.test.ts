@@ -21884,3 +21884,122 @@ test("Pass 78: Ditto Files / Artifacts IPC enforces packaged QA blocks, input va
   assert.equal(savedCalls.length, 0, "stale confirmation must never write into the new account");
 });
 
+test("Pass 80: Ditto Files begin/connect vs logout race cannot resurrect session or open stale auth URL", async () => {
+  const { createArtifactController } = await import("../../electron/artifacts-controller.ts");
+  let signedIn = false;
+  let signOutCalls = 0;
+  let openedUrls: string[] = [];
+  let clipText = "";
+  let resolveBegin: ((v: { url: string; state: string; verifier: string; createdAt: number }) => void) | null = null;
+  let resolveFinish: (() => void) | null = null;
+
+  const controller = createArtifactController({
+    files: {
+      get signedIn() {
+        return signedIn;
+      },
+      beginSignIn: () =>
+        new Promise((resolve) => {
+          resolveBegin = resolve;
+        }),
+      finishSignIn: async () => {
+        await new Promise<void>((resolve) => {
+          resolveFinish = resolve;
+        });
+        signedIn = true;
+      },
+      signOut() {
+        signOutCalls++;
+        signedIn = false;
+      },
+      async list() {
+        return [];
+      },
+      async open() {
+        return {};
+      },
+      async save() {
+        return {};
+      },
+      async share() {
+        return {};
+      },
+      async revoke() {},
+    },
+    clipboard: {
+      readText: () => clipText,
+      clear() {
+        clipText = "";
+      },
+    },
+    openExternal: async (url) => {
+      openedUrls.push(url);
+    },
+    showMessageBox: async () => ({ response: 0 }),
+  });
+
+  // 1. logout during in-flight begin must not set pending or call openExternal
+  const beginPromise = controller({ action: "begin" });
+  await Promise.resolve();
+  await controller({ action: "logout" });
+  resolveBegin!({ url: "https://api.heyditto.ai/authorize?state=stale", state: "stale", verifier: "v", createdAt: Date.now() });
+  await beginPromise;
+  assert.equal(openedUrls.length, 0, "stale begin must not open browser after logout");
+  await assert.rejects(() => controller({ action: "connect" }), /Copy the response/);
+
+  // 2. logout during in-flight connect (finishSignIn) must immediately signOut and reject
+  const begin2 = controller({ action: "begin" });
+  await Promise.resolve();
+  resolveBegin!({ url: "https://api.heyditto.ai/authorize?state=s2", state: "s2", verifier: "v2", createdAt: Date.now() });
+  await begin2;
+  assert.equal(openedUrls.length, 1);
+  clipText = "https://share.omnisynth.music/desktop?code=c2&state=s2";
+  const connectPromise = controller({ action: "connect" });
+  await Promise.resolve();
+  await controller({ action: "logout" });
+  const signOutsBeforeFinish = signOutCalls;
+  resolveFinish!();
+  await assert.rejects(connectPromise, /Sign-in was cancelled/);
+  assert.equal(signedIn, false, "logout during finishSignIn must not resurrect signed-in session");
+  assert.equal(signOutCalls, signOutsBeforeFinish + 1, "cancelled finishSignIn must invoke signOut()");
+  assert.equal(clipText, "", "cancelled connect must still clear OAuth callback from clipboard");
+});
+
+test("Pass 80: buildBoundedChatBody rejects TypedArray/non-plain objects without Object.entries amplification, sanitizeSuggestedFilename strips bidi controls, and project-wave/filesSaveJson harden lifecycle & writes", () => {
+  const t0 = Date.now();
+  assert.throws(
+    () =>
+      buildBoundedChatBody({
+        provider: "custom",
+        model: "m",
+        messages: [{ role: "user", content: new Uint8Array(2_000_000) as unknown as string }],
+      }),
+    /maximum payload size/,
+  );
+  assert.ok(Date.now() - t0 < 100, "buildBoundedChatBody must reject TypedArray in O(1)");
+  assert.throws(
+    () =>
+      buildBoundedChatBody({
+        provider: "custom",
+        model: "m",
+        messages: [{ role: "user", content: new Map([["k", "v"]]) as unknown as string }],
+      }),
+    /maximum payload size/,
+  );
+
+  // Bidi spoofing characters stripped from Save As filenames
+  assert.equal(sanitizeSuggestedFilename("track\u202evaw.exe"), "trackvaw.exe");
+  assert.equal(sanitizeSuggestedFilename("\u2066\u200f\u061cmy song\u2069"), "my song");
+
+  // Static invariants on electron/project-wave.ts and electron/main.ts
+  const projectWaveSrc = readFileSync(resolve(process.cwd(), "electron/project-wave.ts"), "utf8");
+  const mainSrc = readFileSync(resolve(process.cwd(), "electron/main.ts"), "utf8");
+  assert.match(projectWaveSrc, /export async function cleanupProjectWaveExports\(\): Promise<void>/);
+  assert.match(projectWaveSrc, /await terminateChildAndWait\(child\)/);
+  assert.match(projectWaveSrc, /parent\.once\("closed", onParentClosed\)/);
+  assert.match(projectWaveSrc, /HOME: resolveTrustedUserHome\(\)/);
+  assert.match(mainSrc, /hasActiveProjectWaveExport\(\)/);
+  assert.match(mainSrc, /cleanupProjectWaveExports\(\)/);
+  assert.match(mainSrc, /writeOutputFileAtomic\(result\.filePath, json, \{ mode: 0o600 \}\)/);
+});
+

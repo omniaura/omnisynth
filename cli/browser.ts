@@ -210,6 +210,31 @@ export function initScript(seed: number): string {
   const _reflectOwnKeys = Reflect.ownKeys;
   const _isExtensible = Object.isExtensible;
   const _preventExtensions = Object.preventExtensions;
+  const _sealBlockedFn = (fn) => {
+    if (typeof fn !== "function") return;
+    const fKeys = _reflectOwnKeys(fn);
+    for (let fi = 0; fi < fKeys.length; fi++) {
+      const fk = fKeys[fi];
+      const fd = _getOwnProp(fn, fk);
+      if (!fd || fd.configurable === false) continue;
+      try {
+        if ("get" in fd || "set" in fd) {
+          _defineProperty(fn, fk, { configurable: false, enumerable: fd.enumerable !== undefined ? fd.enumerable : false, get: fd.get, set: fd.set });
+        } else {
+          _defineProperty(fn, fk, { configurable: false, writable: false, enumerable: fd.enumerable !== undefined ? fd.enumerable : false, value: fd.value });
+        }
+      } catch {}
+    }
+    const fpDesc = _getOwnProp(fn, "prototype");
+    if (fpDesc && "value" in fpDesc && fpDesc.value && typeof fpDesc.value === "object") {
+      try {
+        if (_isExtensible(fpDesc.value)) _preventExtensions(fpDesc.value);
+      } catch {}
+    }
+    try {
+      if (_isExtensible(fn)) _preventExtensions(fn);
+    } catch {}
+  };
   const _sealBlockedProto = (proto) => {
     if (!proto || typeof proto !== "object") return;
     const ctorDesc = _getOwnProp(proto, "constructor");
@@ -227,7 +252,11 @@ export function initScript(seed: number): string {
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
       const d = _getOwnProp(proto, k);
-      if (!d || d.configurable === false) continue;
+      if (!d) continue;
+      _sealBlockedFn(d.value);
+      _sealBlockedFn(d.get);
+      _sealBlockedFn(d.set);
+      if (d.configurable === false) continue;
       try {
         if ("get" in d || "set" in d) {
           _defineProperty(proto, k, { configurable: false, enumerable: d.enumerable !== undefined ? d.enumerable : false, get: d.get, set: d.set });

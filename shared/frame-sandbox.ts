@@ -582,10 +582,45 @@ export function lockCustomElementRegistry(label = "this sandboxed frame"): void 
         /* ignore */
       }
     }
+    const sealCerFn = (fn: unknown): void => {
+      if (typeof fn !== "function") return;
+      const fKeys = _ReflectOwnKeys(fn);
+      for (let fi = 0; fi < fKeys.length; fi++) {
+        const fk = fKeys[fi];
+        const fd = _ObjectGetOwnPropertyDescriptor(fn, fk);
+        if (!fd || fd.configurable === false) continue;
+        try {
+          if ("get" in fd || "set" in fd) {
+            _ObjectDefineProperty(fn, fk, { configurable: false, enumerable: fd.enumerable ?? false, get: fd.get, set: fd.set });
+          } else {
+            _ObjectDefineProperty(fn, fk, { configurable: false, writable: false, enumerable: fd.enumerable ?? false, value: fd.value });
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      const fpDesc = _ObjectGetOwnPropertyDescriptor(fn, "prototype");
+      if (fpDesc && "value" in fpDesc && fpDesc.value && typeof fpDesc.value === "object") {
+        try {
+          if (_ObjectIsExtensible(fpDesc.value)) _ObjectPreventExtensions(fpDesc.value);
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        if (_ObjectIsExtensible(fn)) _ObjectPreventExtensions(fn);
+      } catch {
+        /* ignore */
+      }
+    };
     for (let ci = 0; ci < ceKeys.length; ci++) {
       const ck = ceKeys[ci];
       const cd = _ObjectGetOwnPropertyDescriptor(ceProto, ck);
-      if (!cd || cd.configurable === false) continue;
+      if (!cd) continue;
+      sealCerFn(cd.value);
+      sealCerFn(cd.get);
+      sealCerFn(cd.set);
+      if (cd.configurable === false) continue;
       try {
         if ("get" in cd || "set" in cd) {
           _ObjectDefineProperty(ceProto, ck, {
@@ -620,6 +655,14 @@ export function lockCustomElementRegistry(label = "this sandboxed frame"): void 
     typeof Node !== "undefined" ? Node.prototype : undefined,
     typeof document !== "undefined" && document && typeof document === "object" ? document : undefined,
   ];
+  const blockedCerGetter = function customElementRegistry() {
+    return undefined;
+  };
+  try {
+    if (_ObjectIsExtensible(blockedCerGetter)) _ObjectPreventExtensions(blockedCerGetter);
+  } catch {
+    /* ignore */
+  }
   for (let hi = 0; hi < cerHosts.length; hi++) {
     const hostProto = cerHosts[hi];
     if (!hostProto) continue;
@@ -629,9 +672,7 @@ export function lockCustomElementRegistry(label = "this sandboxed frame"): void 
         _ObjectDefineProperty(hostProto, "customElementRegistry", {
           configurable: false,
           enumerable: cerDesc.enumerable ?? true,
-          get() {
-            return undefined;
-          },
+          get: blockedCerGetter,
         });
       } catch {
         /* ignore */
@@ -733,7 +774,77 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   // CSS `@font-face` rules (which still populate `document.fonts`) cannot resurrect the FontFace
   // constructor via `[...document.fonts][0].constructor`, invoke ungated `load()`/`loaded`
   // Promises across epochs, or smuggle cross-epoch state on an unsealed `FontFace.prototype`.
-  const sealCapturedProto = (proto: Record<string, unknown> | null, scrubConstructor: boolean): void => {
+  const sealProtoFn = (fn: unknown): void => {
+    if (typeof fn !== "function") return;
+    const fKeys = _ReflectOwnKeys(fn);
+    for (let fi = 0; fi < fKeys.length; fi++) {
+      const fk = fKeys[fi];
+      const fd = _ObjectGetOwnPropertyDescriptor(fn, fk);
+      if (!fd || fd.configurable === false) continue;
+      try {
+        if ("get" in fd || "set" in fd) {
+          _ObjectDefineProperty(fn, fk, {
+            configurable: false,
+            enumerable: fd.enumerable ?? false,
+            get: fd.get,
+            set: fd.set,
+          });
+        } else {
+          _ObjectDefineProperty(fn, fk, {
+            configurable: false,
+            writable: false,
+            enumerable: fd.enumerable ?? false,
+            value: fd.value,
+          });
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    const fpDesc = _ObjectGetOwnPropertyDescriptor(fn, "prototype");
+    if (fpDesc && "value" in fpDesc && fpDesc.value && typeof fpDesc.value === "object") {
+      const fpKeys = _ReflectOwnKeys(fpDesc.value);
+      for (let pi = 0; pi < fpKeys.length; pi++) {
+        const pk = fpKeys[pi];
+        const pd = _ObjectGetOwnPropertyDescriptor(fpDesc.value, pk);
+        if (!pd || pd.configurable === false) continue;
+        try {
+          if ("get" in pd || "set" in pd) {
+            _ObjectDefineProperty(fpDesc.value, pk, {
+              configurable: false,
+              enumerable: pd.enumerable ?? false,
+              get: pd.get,
+              set: pd.set,
+            });
+          } else {
+            _ObjectDefineProperty(fpDesc.value, pk, {
+              configurable: false,
+              writable: false,
+              enumerable: pd.enumerable ?? false,
+              value: pd.value,
+            });
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        if (_ObjectIsExtensible(fpDesc.value)) _ObjectPreventExtensions(fpDesc.value);
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      if (_ObjectIsExtensible(fn)) _ObjectPreventExtensions(fn);
+    } catch {
+      /* ignore */
+    }
+  };
+  const sealCapturedProto = (
+    proto: Record<string, unknown> | null,
+    scrubConstructor: boolean,
+    skipOnHandlers = false,
+  ): void => {
     if (!proto) return;
     if (scrubConstructor) {
       const ctorDesc = _ObjectGetOwnPropertyDescriptor(proto, "constructor");
@@ -754,7 +865,18 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
       const d = _ObjectGetOwnPropertyDescriptor(proto, k);
-      if (!d || d.configurable === false) continue;
+      if (!d) continue;
+      // Seal method and accessor Function objects even on non-configurable descriptors (and on
+      // deferred `on*` handlers before `installScopedEventListeners()` wraps and locks them) so
+      // detached/deleted-global prototypes (e.g. `FontFace.prototype`, `RemotePlayback.prototype`)
+      // cannot retain cross-epoch expandos.
+      sealProtoFn(d.value);
+      sealProtoFn(d.get);
+      sealProtoFn(d.set);
+      if (skipOnHandlers && typeof k === "string" && k.length > 2 && _ReflectApply(_StringStartsWith, k, ["on"])) {
+        continue;
+      }
+      if (d.configurable === false) continue;
       try {
         if ("get" in d || "set" in d) {
           _ObjectDefineProperty(proto, k, {
@@ -918,6 +1040,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         }
       }
     }
+    sealCapturedProto(_capturedRemotePlaybackProto, true, true);
   }
   if (customElementsBlockedByExtra) {
     lockCustomElementRegistry(label);
@@ -4042,6 +4165,41 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         : null;
     if (msgPortProto) {
       wrapInlineHandlerProps(msgPortProto, ["onmessage", "onmessageerror"]);
+    }
+    // Lock any remaining configurable `on*` properties on detached `_capturedRemotePlaybackProto`
+    // (properties with setters were already locked `configurable: false` with sealed getter/setter
+    // by `wrapInlineHandlerProps` above).
+    if (target === globalThis && _capturedRemotePlaybackProto) {
+      const rpKeys = _ReflectOwnKeys(_capturedRemotePlaybackProto);
+      for (let ri = 0; ri < rpKeys.length; ri++) {
+        const rk = rpKeys[ri];
+        const rd = _ObjectGetOwnPropertyDescriptor(_capturedRemotePlaybackProto, rk);
+        if (!rd || rd.configurable === false) continue;
+        try {
+          if ("get" in rd || "set" in rd) {
+            _ObjectDefineProperty(_capturedRemotePlaybackProto, rk, {
+              configurable: false,
+              enumerable: rd.enumerable ?? false,
+              get: rd.get,
+              set: rd.set,
+            });
+          } else {
+            _ObjectDefineProperty(_capturedRemotePlaybackProto, rk, {
+              configurable: false,
+              writable: false,
+              enumerable: rd.enumerable ?? false,
+              value: rd.value,
+            });
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        if (_ObjectIsExtensible(_capturedRemotePlaybackProto)) _ObjectPreventExtensions(_capturedRemotePlaybackProto);
+      } catch {
+        /* ignore */
+      }
     }
   }
 

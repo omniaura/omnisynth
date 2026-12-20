@@ -36,7 +36,7 @@ function captureProject(opts: { noAutoResume?: boolean } = {}): string {
     visuals: store.visuals(),
     visualsDraft: store.visualsDraft(),
     strudel: strudel.captureProject(),
-    noAutoResume: opts.noAutoResume === true,
+    noAutoResume: opts.noAutoResume === true || strudel.isUntrustedDraft(),
   });
 }
 
@@ -45,7 +45,9 @@ async function restoreProject(snapshot: string): Promise<void> {
   const wasPlaying = engine.isPlaying || strudel.status().playing;
   await strudel.stop();
   await engine.restoreEditState(value.tone);
-  await strudel.restoreProject(value.strudel);
+  await strudel.restoreProject(
+    value.noAutoResume === true ? { ...value.strudel, noAutoResume: true } : value.strudel,
+  );
   store.setVisuals(value.visuals, false);
   store.setVisualsDraft(typeof value.visualsDraft === "string" ? value.visualsDraft : null);
   store.setSongName(value.name, false);
@@ -66,10 +68,12 @@ export async function importProject(file: ProjectFile, fallbackName: string, opt
     await engine.importSong(file);
     const validCode = typeof file.strudel?.code === "string" && file.strudel.code.length <= 32000;
     if (typeof file.strudel?.code === "string" && !validCode) store.showToast(`Strudel code from "${name}" could not be loaded.`);
+    const noAutoResume = (opts.noAutoResume === true && validCode) || (!validCode && strudel.isUntrustedDraft());
     await strudel.restoreProject({
       code: validCode ? file.strudel!.code : strudel.code(),
       selected: file.strudel?.selected === true,
       tempo: validCode ? file.strudel?.tempo : undefined,
+      noAutoResume,
     });
     if (typeof file.visuals === "string") {
       if (opts.deferVisuals && file.visuals.trim() !== "" && file.visuals.trim() !== DEFAULT_VISUALS.trim()) {
@@ -82,7 +86,7 @@ export async function importProject(file: ProjectFile, fallbackName: string, opt
       store.setVisualsDraft(null);
     }
     store.setSongName(name, false);
-    const after = captureProject({ noAutoResume: opts.noAutoResume === true && validCode });
+    const after = captureProject({ noAutoResume });
     recordEdit(before, after, restoreProject);
     return name;
   });

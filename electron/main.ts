@@ -1,9 +1,10 @@
-import { exportProjectWave } from "./project-wave";
+import { cleanupProjectWaveExports, exportProjectWave, hasActiveProjectWaveExport } from "./project-wave";
 import { createUpdates } from "./updates";
 import { app, autoUpdater, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
-import { mkdirSync, readFileSync, existsSync, writeFileSync, writeSync } from "node:fs";
+import { mkdirSync, readFileSync, existsSync, writeSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { writeOutputFileAtomic } from "../cli/fs-safe";
 import { applyCliLink, planCliLink } from "./cli-link";
 import { dittoApiBase, dittoRouterBase } from "../shared/ditto-cli-login";
 import { errorMessage } from "../shared/errors";
@@ -840,7 +841,7 @@ function registerIpc(): void {
     const directory = projectsDirectory();
     const result = await dialog.showSaveDialog(win!, { defaultPath: directory ? join(directory, safeName) : safeName, filters: [{ name: "OmniSynth project", extensions: ["omnisynth"] }] });
     if (result.canceled || !result.filePath) return null;
-    writeFileSync(result.filePath, json);
+    writeOutputFileAtomic(result.filePath, json, { mode: 0o600 });
     return result.filePath;
   });
   ipcMain.handle(IPC.filesOpenJson, async (e) => {
@@ -1117,7 +1118,19 @@ app.whenReady().then(async () => {
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
-app.on("before-quit", () => bridge.stop());
+let quittingAfterWaveCleanup = false;
+app.on("before-quit", (event) => {
+  if (!quittingAfterWaveCleanup && hasActiveProjectWaveExport()) {
+    event.preventDefault();
+    quittingAfterWaveCleanup = true;
+    void cleanupProjectWaveExports().finally(() => {
+      bridge.stop();
+      app.quit();
+    });
+    return;
+  }
+  bridge.stop();
+});
 if (!cliMode) {
   process.once("SIGTERM", () => app.quit());
 }

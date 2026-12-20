@@ -6110,6 +6110,7 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     sealProtoAndObject(target.viewport);
   }
   if (target.location && typeof target.location === "object") {
+    lockHostSingletonGlobal("location");
     sealProtoAndObject(target.location);
   }
   const cssObj = target.CSS;

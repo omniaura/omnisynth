@@ -250,7 +250,13 @@ function estimateWorkletMessageBytes(root: unknown, limit: number): number {
   let visited = 0;
   const seen = new _WeakSet<object>();
   const walk = (v: unknown, depth: number): void => {
-    if (total > limit || ++visited > 64 || depth > 4 || v === null || v === undefined) return;
+    if (v === null || v === undefined) return;
+    if (++visited > 64 || depth > 4) {
+      // The walk did not measure the complete payload; fail closed.
+      total = limit + 1;
+      return;
+    }
+    if (total > limit) return;
     if (typeof v === "string") {
       total += v.length * 2;
       return;

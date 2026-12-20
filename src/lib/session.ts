@@ -1,0 +1,63 @@
+import { readProject } from "../../shared/project";
+import { strudel } from "../engine/strudel";
+import { projectHistory } from "./history";
+import { openProject, snapshot } from "./projects";
+import { store } from "../stores/app";
+
+const sessionKey = "omnisynth.lastSession";
+const maxChars = 1_000_000;
+const warning = "Session recovery unavailable. Use Save project to keep your work.";
+
+// A single desktop recovery slot, never a write to a user's project file.
+// Debounce grouped edits so fader motion and playback don't serialize on every tick.
+function watchSession() {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let warned = false;
+  function remember() {
+    clearTimeout(timer);
+    if (projectHistory.busy()) {
+      timer = setTimeout(remember, 300);
+      return;
+    }
+    try {
+      const json = JSON.stringify(snapshot());
+      if (json.length > maxChars) throw Error("Session too large");
+      localStorage.setItem(sessionKey, json);
+      warned = false;
+    } catch {
+      try { localStorage.removeItem(sessionKey); } catch { /* storage unavailable */ }
+      if (!warned) store.showToast(warning);
+      warned = true;
+    }
+  }
+  projectHistory.onEdit(() => {
+    clearTimeout(timer);
+    timer = setTimeout(remember, 300);
+  });
+  window.addEventListener("beforeunload", remember);
+  window.addEventListener("pagehide", remember);
+}
+
+export async function resumeSession() {
+  try {
+    const raw = localStorage.getItem(sessionKey);
+    if (raw !== null) {
+      if (raw.length > maxChars) throw Error("Session too large");
+      const project = readProject(raw);
+      // The text editor persists each keystroke. Keep any newer draft after
+      // an abrupt exit between an edit and the debounced snapshot.
+      const draft = strudel.captureProject();
+      if (project.strudel && localStorage.getItem("omnisynth.strudel.code") !== null) project.strudel = draft;
+      const activeVisuals = store.visuals();
+      await openProject(project);
+      // Only reuse the visuals already selected by desktop preferences.
+      // Unexecuted imports stay staged in the editor.
+      if (project.visuals === activeVisuals) store.setVisuals(activeVisuals, false);
+      projectHistory.clear();
+    }
+  } catch {
+    try { localStorage.removeItem(sessionKey); } catch { /* storage unavailable */ }
+    store.showToast("Could not reopen the previous session. Open your saved project to continue.");
+  }
+  watchSession();
+}

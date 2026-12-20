@@ -73,3 +73,18 @@ test("grouped history counts the first and last snapshots against the storage bu
   assert.equal(value, large);
   assert.equal(history.canUndo(), false);
 });
+
+test("session checkpoints follow edits, undo and redo and reset after startup", async () => {
+  const history = createHistory();
+  let count = 0;
+  history.onEdit(() => count++);
+  history.record(1, 1, () => {});
+  assert.equal(count, 0);
+  history.record(1, 2, () => {});
+  await history.undo();
+  await history.redo();
+  assert.equal(count, 3);
+  history.clear();
+  assert.equal(history.canUndo(), false);
+  assert.equal(history.canRedo(), false);
+});

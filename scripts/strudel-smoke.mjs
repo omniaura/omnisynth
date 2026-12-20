@@ -132,6 +132,21 @@ try {
   }
   assert.equal(tone.musicEngine, "tone");
   assert.ok(tone.tracks.some((track) => track.id === "tone-retained"));
+  await tool("play_studio", { style: "afterglow", section: "song" });
+  await tool("mix_studio", { solo: ["keys"] });
+  await page.getByTestId("song-name").fill("Sunset test");
+  await page.getByTestId("song-name").press("Tab");
+  const beforeReload = JSON.parse(await tool("get_project"));
+  await page.reload();
+  await page.getByTestId("app").waitFor();
+  const reopened = JSON.parse(await tool("get_project"));
+  assert.equal(reopened.name, "Sunset test");
+  assert.deepEqual(reopened.strudel, beforeReload.strudel);
+  assert.equal(reopened.visuals, beforeReload.visuals);
+  assert.ok(reopened.tracks.some(track => track.id === "tone-retained"));
+  assert.equal((await studioState()).playing, false);
+  assert.ok(await page.getByTestId("undo").isDisabled());
+  await page.getByRole("button", { name: "solo keys", pressed: true }).waitFor();
   assert.deepEqual(errors, []);
   writeFileSync(join(out, "proof.json"), JSON.stringify({ passed: true, active, tonePreserved: true, checks: ["agent evaluation", "syntax error recovery", "measured audio", "cross-origin isolation", "no preload in frame", "Tone transport stopped", "Tone tracks preserved", "project save/load", "engine switch", "stop"], limitations: ["Direct protocol client, no model inference", "Linux virtual device capture, not physical speakers"] }, null, 2));
   console.log("Strudel native audio and coexistence smoke passed.");

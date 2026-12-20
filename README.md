@@ -165,3 +165,9 @@ omnisynth studio afterglow --section song --clips 20,31,48,63,29,49,63,18 \
 
 Each clip mask adds the parts you want. Kick is 1, snap 2, hats 4, bass 8,
 keys 16 and hook 32. A silent section is 0 and the full ensemble is 63.
+
+On desktop, reopening OmniSynth restores a local recovery copy with playback
+stopped. Imported visuals remain in the editor until you run them. Use Save
+project for a permanent file. Recovery keeps one session up to one million
+JSON characters when local storage has room. Recent edits can be lost on a
+crash. Web share links open their own projects.

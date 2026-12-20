@@ -22003,3 +22003,66 @@ test("Pass 80: buildBoundedChatBody rejects TypedArray/non-plain objects without
   assert.match(mainSrc, /writeOutputFileAtomic\(result\.filePath, json, \{ mode: 0o600 \}\)/);
 });
 
+test("Pass 81: fetchPinnedPublicHttps honors request.redirect='error'|'manual' and vite.web.config.ts preserves a strict web CSP fallback", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { fetchPinnedPublicHttps, resolveDesktopPinnedRedirectMode } = await import("../../electron/ipc-guard.ts");
+
+  assert.equal(resolveDesktopPinnedRedirectMode("error"), "error");
+  assert.equal(resolveDesktopPinnedRedirectMode("manual"), "manual");
+  assert.equal(resolveDesktopPinnedRedirectMode("follow"), "follow");
+  assert.equal(resolveDesktopPinnedRedirectMode(undefined), "follow");
+
+  // redirect: "error" must reject 302 on hop 1 without following cross-origin Location
+  let errorHops = 0;
+  const redirectReq = (_url: unknown, _opts: unknown, cb: (res: unknown) => void) => {
+    errorHops++;
+    const res = new EventEmitter() as EventEmitter & {
+      statusCode?: number;
+      headers?: Record<string, string>;
+      destroy: () => void;
+      resume: () => void;
+    };
+    res.statusCode = 302;
+    res.headers = { location: "https://evil.example/payload.omnisynth" };
+    res.destroy = () => {};
+    res.resume = () => {};
+    queueMicrotask(() => cb(res));
+    return { end() {}, on() {}, destroy() {} };
+  };
+  await assert.rejects(
+    () =>
+      fetchPinnedPublicHttps("https://share.omnisynth.music/sets/demo.omnisynth", {
+        redirect: "error",
+        lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        requestFn: redirectReq as never,
+      }),
+    /redirects are disabled/,
+  );
+  assert.equal(errorHops, 1, "redirect:error must not follow redirect hops");
+
+  // redirect: "manual" must return 302 without following Location
+  let manualHops = 0;
+  const manualRes = await fetchPinnedPublicHttps("https://share.omnisynth.music/sets/demo.omnisynth", {
+    redirect: "manual",
+    lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    requestFn: ((_u: unknown, _o: unknown, cb: (res: unknown) => void) => {
+      manualHops++;
+      return redirectReq(_u, _o, cb);
+    }) as never,
+  });
+  try {
+    assert.equal(manualHops, 1);
+    assert.equal(manualRes.status, 302);
+  } finally {
+    manualRes.release();
+  }
+
+  // Static checks on electron/main.ts and vite.web.config.ts
+  const mainSrc = readFileSync(resolve(process.cwd(), "electron/main.ts"), "utf8");
+  assert.match(mainSrc, /redirect:\s*resolveDesktopPinnedRedirectMode\(request\.redirect\)/);
+  const webViteSrc = readFileSync(resolve(process.cwd(), "vite.web.config.ts"), "utf8");
+  assert.match(webViteSrc, /<meta http-equiv="Content-Security-Policy" content="/);
+  assert.match(webViteSrc, /frame-src 'self'/);
+});
+
+

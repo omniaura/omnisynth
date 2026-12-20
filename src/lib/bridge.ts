@@ -1,7 +1,7 @@
 import type { Attachment, BridgeCall, BridgeGenerateArgs } from "../../shared/ipc";
 import { formatGenerateConsent } from "../../shared/consent";
 import { bridge as desktopBridge } from "../agent/client";
-import { compactState, executeTool, toolDefinitions } from "../agent/tools";
+import { compactState, confirmProjectTool, executeTool, toolDefinitions } from "../agent/tools";
 import { engine } from "../engine/engine";
 import { DEFAULT_STRUDEL, strudel } from "../engine/strudel";
 import { DEFAULT_VISUALS, store } from "../stores/app";
@@ -9,6 +9,18 @@ import { runGenerate } from "./run";
 import { toolContext } from "./songs";
 
 const privateHistoryTool = (name: string) => name === "search_conversation_history" || name === "read_conversation_turn";
+
+/** Require interactive user confirmation for destructive or external-fetch project actions dispatched via the bridge. */
+export function confirmBridgeToolCall(
+  name: string,
+  args: Record<string, unknown>,
+  confirmFn?: (message: string) => boolean,
+): void {
+  if (name !== "new_project" && name !== "import_project_link") return;
+  if (!confirmProjectTool(name, args, confirmFn, "An external bridge client")) {
+    throw new Error("Declined in OmniSynth: the user did not approve this project action.");
+  }
+}
 
 /**
  * Renderer side of the OmniSynth bridge: executes requests that arrive from
@@ -160,7 +172,20 @@ export function installBridgeHandlers(): () => void {
           if (externalGeneratePending > 0 || store.running() !== "idle") {
             throw new Error("OmniSynth is generating; tool calls are accepted when the current run finishes.");
           }
-          const execPromise = executeTool(call.name ?? "", (call.args as Record<string, unknown>) ?? {}, toolContext);
+          const toolName = call.name ?? "";
+          const toolArgs = (call.args as Record<string, unknown>) ?? {};
+          let bridgeProjectActionApproved = false;
+          confirmBridgeToolCall(toolName, toolArgs, (prompt) => {
+            const approved =
+              typeof window !== "undefined" && typeof window.confirm === "function" && window.confirm(prompt) === true;
+            bridgeProjectActionApproved = approved;
+            return approved;
+          });
+          const execPromise = executeTool(toolName, toolArgs, {
+            ...toolContext,
+            confirmProjectTool: () => bridgeProjectActionApproved,
+            projectToolActor: "An external bridge client",
+          });
           if (call.name === "evaluate_strudel") {
             activeStrudelEvals.add(execPromise);
             try {

@@ -34,6 +34,7 @@ import {
   isBlockedLoopbackPortUrl,
   isBlockedPackagedCliLaunch,
   isDisposableQaProfileDir,
+  resolveDesktopPinnedRedirectMode,
   resolveDisposableQaProfileDir,
   isLaunchServicesManagedProcess,
   isLoopbackServiceUrl,
@@ -1070,6 +1071,7 @@ app.whenReady().then(async () => {
       const res = await fetchPinnedPublicHttps(request.url, {
         method,
         headers: reqHeaders,
+        redirect: resolveDesktopPinnedRedirectMode(request.redirect),
         signal: request.signal,
         budget: pinnedHttpsBudget,
       });

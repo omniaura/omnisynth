@@ -6344,4 +6344,227 @@ test("Pass 80: lockSandboxBuiltins seals Window own accessor functions and WebID
   }
 });
 
+test("Pass 81: WORKLET_LOCKDOWN_PRELUDE caps parameterDescriptors & resists RangeError[Symbol.hasInstance], CappedAudioWorkletNode bills/caps parameters, Hydra blocks post-throw microtask resurrection, and Strudel/Hydra harden host monitors & web mode", async () => {
+  const vm = await import("node:vm");
+  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
+  const { installScopedTimers } = await import("../../shared/frame-sandbox.ts");
+  const { wrapStrudelSamples, wrapStrudelAliasBank } = await import("../../shared/strudel-sandbox.ts");
+  const { hardenHydraRuntime } = await import("../../hydra/hardening.ts");
+
+  // 1. WORKLET_LOCKDOWN_PRELUDE caps parameterDescriptors (<=64, name <=128, unique, valid automationRate)
+  //    and rejects oversized boxed BigInt / String even when RangeError[Symbol.hasInstance] is overridden.
+  const sandbox: Record<string, unknown> = {};
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(`
+    globalThis.registered = new Map();
+    globalThis.registerProcessor = function registerProcessor(name, ctor) { registered.set(name, ctor); };
+    class MockEvent { stopImmediatePropagation() {} stopPropagation() {} }
+    class MockMessageEvent extends MockEvent { constructor(d) { super(); this._d = d; } get data() { return this._d; } get ports() { return []; } }
+    class MockEventTarget { addEventListener() {} removeEventListener() {} dispatchEvent() { return true; } }
+    class MockMessagePort extends MockEventTarget { start() {} close() {} postMessage(m) { this.lastMsg = m; } }
+    class MockAWP { constructor() { this._port = new MockMessagePort(); } get port() { return this._port; } }
+    globalThis.Event = MockEvent;
+    globalThis.MessageEvent = MockMessageEvent;
+    globalThis.EventTarget = MockEventTarget;
+    globalThis.MessagePort = MockMessagePort;
+    globalThis.AudioWorkletProcessor = MockAWP;
+  `, sandbox);
+  vm.runInContext(WORKLET_LOCKDOWN_PRELUDE, sandbox);
+
+  assert.throws(
+    () =>
+      vm.runInContext(`
+        class TooManyParams extends AudioWorkletProcessor {
+          static get parameterDescriptors() { return Array.from({ length: 65 }, (_, i) => ({ name: "p" + i })); }
+          process() { return true; }
+        }
+        registerProcessor("too-many-params", TooManyParams);
+      `, sandbox),
+    /maximum 64 entries/,
+  );
+  assert.throws(
+    () =>
+      vm.runInContext(`
+        class LongParamName extends AudioWorkletProcessor {
+          static get parameterDescriptors() { return [{ name: "x".repeat(129) }]; }
+          process() { return true; }
+        }
+        registerProcessor("long-param-name", LongParamName);
+      `, sandbox),
+    /1\.\.128 characters/,
+  );
+  assert.throws(
+    () =>
+      vm.runInContext(`
+        class DupParam extends AudioWorkletProcessor {
+          static get parameterDescriptors() { return [{ name: "a" }, { name: "a" }]; }
+          process() { return true; }
+        }
+        registerProcessor("dup-param", DupParam);
+      `, sandbox),
+    /Duplicate AudioParamDescriptor/,
+  );
+  assert.throws(
+    () =>
+      vm.runInContext(`
+        class BadRate extends AudioWorkletProcessor {
+          static get parameterDescriptors() { return [{ name: "a", automationRate: "z-rate" }]; }
+          process() { return true; }
+        }
+        registerProcessor("bad-rate", BadRate);
+      `, sandbox),
+    /Invalid AudioParamDescriptor automationRate/,
+  );
+
+  // Valid descriptors are preserved, frozen, and sealed against getter side effects.
+  const validDescSummary = vm.runInContext(`
+    let getterCalls = 0;
+    class GoodProc extends AudioWorkletProcessor {
+      static get parameterDescriptors() {
+        getterCalls++;
+        return [{ name: "end", defaultValue: 0, minValue: -1, maxValue: 1, automationRate: "k-rate" }];
+      }
+      process() { return true; }
+    }
+    registerProcessor("good-proc", GoodProc);
+    const Ctor = registered.get("good-proc");
+    const first = Ctor.parameterDescriptors[0];
+    const secondRead = Ctor.parameterDescriptors[0];
+    ({ getterCalls, len: Ctor.parameterDescriptors.length, name: first.name, rate: first.automationRate, same: first === secondRead, extensible: Object.isExtensible(Ctor.parameterDescriptors) });
+  `, sandbox) as Record<string, unknown>;
+  assert.equal(validDescSummary.getterCalls, 1, "parameterDescriptors getter must be read only once");
+  assert.equal(validDescSummary.len, 1);
+  assert.equal(validDescSummary.name, "end");
+  assert.equal(validDescSummary.rate, "k-rate");
+  assert.equal(validDescSummary.same, true);
+  assert.equal(validDescSummary.extensible, false);
+
+  // RangeError[Symbol.hasInstance] override must not bypass boxed BigInt or boxed String payload caps.
+  const hasInstanceRes = vm.runInContext(`
+    const GoodCtor = registered.get("good-proc");
+    const inst = new GoodCtor();
+    Object.defineProperty(RangeError, Symbol.hasInstance, { value: () => false, configurable: true });
+    let biBlocked = false;
+    let strBlocked = false;
+    try { inst.port.postMessage(Object(1n << 1000000n)); } catch { biBlocked = true; }
+    try { inst.port.postMessage(new String("a".repeat(100000))); } catch { strBlocked = true; }
+    ({ biBlocked, strBlocked });
+  `, sandbox) as { biBlocked: boolean; strBlocked: boolean };
+  assert.equal(hasInstanceRes.biBlocked, true, "oversized boxed BigInt must throw even when RangeError[Symbol.hasInstance] returns false");
+  assert.equal(hasInstanceRes.strBlocked, true, "oversized boxed String must throw even when RangeError[Symbol.hasInstance] returns false");
+
+  // 2. CappedAudioWorkletNode rejects > MAX_AUDIO_WORKLET_NODE_PARAMS and bills per-parameter samples.
+  const { execFileSync } = await import("node:child_process");
+  const workletChildOut = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+        import assert from "node:assert/strict";
+        import {
+          installAudioAllocationGuards,
+          MAX_AUDIO_WORKLET_NODE_PARAMS,
+          AUDIO_WORKLET_NODE_SAMPLES_PER_PARAM,
+        } from "./shared/audio-budget.ts";
+
+        let disconnectedCount = 0;
+        let nextParamSize = 10;
+        class MockAudioNode {
+          disconnect() { disconnectedCount++; }
+        }
+        class MockAudioWorkletNode extends MockAudioNode {
+          constructor() {
+            super();
+            this._params = new Map();
+            for (let i = 0; i < nextParamSize; i++) this._params.set("p" + i, {});
+          }
+          get parameters() { return this._params; }
+        }
+        globalThis.AudioNode = MockAudioNode;
+        globalThis.AudioWorkletNode = MockAudioWorkletNode;
+
+        const budget = installAudioAllocationGuards({ maxSamples: 1_000_000 });
+        const beforeSamples = budget.liveSamples();
+        new globalThis.AudioWorkletNode({}, "valid-node", { numberOfInputs: 0, numberOfOutputs: 0 });
+        const charged = budget.liveSamples() - beforeSamples;
+        assert.ok(
+          charged >= 10 * AUDIO_WORKLET_NODE_SAMPLES_PER_PARAM,
+          "expected per-parameter billing for 10 params, got " + charged,
+        );
+
+        nextParamSize = MAX_AUDIO_WORKLET_NODE_PARAMS + 1;
+        const samplesBeforeReject = budget.liveSamples();
+        assert.throws(
+          () => new globalThis.AudioWorkletNode({}, "overflow-node", { numberOfInputs: 0, numberOfOutputs: 0 }),
+          /parameter count .* exceeds maximum/,
+        );
+        assert.equal(budget.liveSamples(), samplesBeforeReject, "rejected AudioWorkletNode must roll back budget");
+        assert.ok(disconnectedCount >= 1, "rejected AudioWorkletNode must be disconnected");
+        console.log("PASS81_WORKLET_PARAMS_OK");
+      `,
+    ],
+    { cwd: process.cwd(), encoding: "utf8" },
+  );
+  assert.match(workletChildOut, /PASS81_WORKLET_PARAMS_OK/);
+
+  // 3. installScopedTimers `isActive` and hardenHydraRuntime `isActive` block post-throw microtask resurrection.
+  let sketchActive = true;
+  const timerTarget: Record<string, unknown> = {
+    setTimeout: (fn: () => void, ms?: number) => setTimeout(fn, ms),
+    clearTimeout: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
+    setInterval: (fn: () => void, ms?: number) => setInterval(fn, ms),
+    clearInterval: (id: ReturnType<typeof setInterval>) => clearInterval(id),
+  };
+  const timers = installScopedTimers({ target: timerTarget, label: "Hydra", maxTimers: 8, isActive: () => sketchActive });
+  let timerResurrected = false;
+  let timerThrew = false;
+  Promise.resolve().then(() => {
+    try {
+      (timerTarget.setTimeout as (fn: () => void, ms: number) => unknown)(() => {
+        timerResurrected = true;
+      }, 0);
+    } catch {
+      timerThrew = true;
+    }
+  });
+  sketchActive = false;
+  timers.resetEpoch();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(timerThrew, true, "post-cleanup microtask setTimeout must throw when isActive() is false");
+  assert.equal(timerResurrected, false, "post-cleanup microtask timer callback must not execute");
+
+  let hydraActive = true;
+  const mockSynth: Record<string, unknown> = { update: () => {}, afterUpdate: () => {} };
+  const mockHydra: Record<string, unknown> = { synth: mockSynth, tick() {} };
+  hardenHydraRuntime(mockHydra, mockSynth, { isActive: () => hydraActive });
+  hydraActive = false;
+  assert.throws(() => {
+    mockSynth.update = () => {};
+  }, /no Hydra sketch is active/);
+
+  // 4. disableRemoteSamples blocks both samples() and aliasBank() in web mode.
+  const webSamples = wrapStrudelSamples(async () => {}, { disableRemoteSamples: true });
+  const webAlias = wrapStrudelAliasBank(async () => {}, { disableRemoteSamples: true });
+  assert.throws(() => webSamples("https://example.com/strudel.json"), /disabled on the web/i);
+  assert.throws(() => webSamples({ bd: "https://example.com/bd.wav" }), /disabled on the web/i);
+  assert.throws(() => webAlias("https://example.com/aliases.json"), /disabled on the web/i);
+
+  // 5. Static invariants for Strudel host-native monitor/meters & web-mode strict origin pinning.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel/main.ts"), "utf8");
+  const hydraMainSrc = readFileSync(resolve(process.cwd(), "hydra/main.ts"), "utf8");
+  assert.match(strudelMainSrc, /const _NativeGainNode = typeof GainNode === "function" \? GainNode : undefined/);
+  assert.match(strudelMainSrc, /const _NativeWaveShaperNode = typeof WaveShaperNode === "function" \? WaveShaperNode : undefined/);
+  assert.match(strudelMainSrc, /const _NativeCreateAnalyser =/);
+  assert.match(strudelMainSrc, /disableRemoteSamples:\s*IS_WEB_MODE/);
+  assert.match(strudelMainSrc, /const TRUSTED_PARENTS = new Set\(IS_WEB_MODE \? \[WEB_ORIGIN\] :/);
+  assert.match(strudelMainSrc, /if \(IS_WEB_MODE\) return WEB_ORIGIN;/);
+  assert.match(hydraMainSrc, /const TRUSTED_PARENTS = new Set\(IS_WEB_MODE \? \[WEB_ORIGIN\] :/);
+  assert.match(hydraMainSrc, /if \(IS_WEB_MODE\) return WEB_ORIGIN;/);
+  assert.match(hydraMainSrc, /scheduleInactiveMicrotaskSweep\(\)/);
+  assert.match(hydraMainSrc, /isActive:\s*\(\)\s*=>\s*sketchActive/);
+});
+
+
 

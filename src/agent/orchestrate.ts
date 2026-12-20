@@ -3,7 +3,7 @@ import { feedback } from "../lib/feedback";
 import { engine } from "../engine/engine";
 import { cancelChat, chat, newRequestId } from "./client";
 import { briefToText, type Brief } from "./perceive";
-import { compactState, executeTool, toolDefinitions, type ToolContext } from "./tools";
+import { compactState, confirmProjectTool, executeTool, formatProjectToolConfirm, toolDefinitions, type ToolContext } from "./tools";
 import { KNOWLEDGE } from "../library/knowledge";
 import { strudel } from "../engine/strudel";
 import { STRUDEL_SYSTEM, SYSTEM } from "./instructions";
@@ -143,14 +143,26 @@ const READ_ONLY_TOOL = /^(get|list|read|search)_/;
 /** Transport controls change playback, not the song. */
 const TRANSPORT_TOOL = new Set(["play", "stop"]);
 
-/** Tools withheld from external jobs (`omnisynth://generate` deep links and bridge `/generate`) to isolate private chat history and saved songs. */
+/**
+ * Tools withheld from external jobs (`omnisynth://generate` deep links and bridge `/generate`)
+ * to isolate private chat history, saved songs, and project replacement/link-fetch actions.
+ * Direct bridge `tools/call` and local Producer dispatches also require interactive `window.confirm`
+ * approval inside `executeTool()` (`src/agent/tools.ts`) and `src/lib/bridge.ts`.
+ */
 export const EXTERNAL_JOB_BLOCKED_TOOLS = new Set([
   "search_conversation_history",
   "read_conversation_turn",
   "list_songs",
   "load_song",
   "save_song",
+  "new_project",
+  "get_project",
+  "project_link",
+  "import_project_link",
 ]);
+
+export { formatProjectToolConfirm };
+export const confirmOrchestrateProjectTool = confirmProjectTool;
 
 export function orchestrateToolsForSession(allowHistory = true) {
   return allowHistory === false
@@ -170,6 +182,7 @@ export async function orchestrate(opts: {
   history?: ChatMessage[];
   allowHistory?: boolean;
   onMessages?: (messages: ChatMessage[]) => void;
+  confirmProjectTool?: (message: string) => boolean;
 }): Promise<string> {
   const { onEvent, handle } = opts;
   const messages = buildMessages(opts.brief, opts.prompt, opts.history ?? [], opts.allowHistory);
@@ -274,7 +287,11 @@ export async function orchestrate(opts: {
             feedbackOpenedThisRun = true;
           }
         } else {
-          result = await executeTool(name, args, opts.ctx);
+          result = await executeTool(name, args, {
+            ...opts.ctx,
+            confirmProjectTool: opts.confirmProjectTool ?? opts.ctx.confirmProjectTool,
+            projectToolActor: "Producer",
+          });
         }
         ok = !result.startsWith("Error");
       } catch (err) {

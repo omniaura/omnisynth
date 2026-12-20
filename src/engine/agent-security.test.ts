@@ -608,4 +608,149 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     assert.match(bridgeSrc, /await strudel\.reset\(\)/);
     assert.match(bridgeSrc, /store\.setVisuals\(DEFAULT_VISUALS,\s*false\)/);
   });
+
+  test("Pass 81: project tools are blocked from external jobs and require interactive user confirmation in local Producer", async () => {
+    const {
+      EXTERNAL_JOB_BLOCKED_TOOLS,
+      orchestrateToolsForSession,
+      formatProjectToolConfirm,
+      confirmOrchestrateProjectTool,
+    } = await import("../agent/orchestrate");
+    const { executeTool } = await import("../agent/tools");
+    for (const blocked of ["new_project", "get_project", "project_link", "import_project_link"]) {
+      assert.ok(EXTERNAL_JOB_BLOCKED_TOOLS.has(blocked), `Expected ${blocked} in EXTERNAL_JOB_BLOCKED_TOOLS`);
+    }
+    const externalNames = new Set(orchestrateToolsForSession(false).map((t) => t.function.name));
+    for (const blocked of ["new_project", "get_project", "project_link", "import_project_link"]) {
+      assert.equal(externalNames.has(blocked), false, `External jobs must not expose ${blocked}`);
+    }
+    const localNames = new Set(orchestrateToolsForSession(true).map((t) => t.function.name));
+    for (const tool of ["new_project", "get_project", "project_link", "import_project_link"]) {
+      assert.ok(localNames.has(tool), `Local Producer retains ${tool}`);
+    }
+    const linkPrompt = formatProjectToolConfirm("import_project_link", {
+      confirm: true,
+      link: "https://share.omnisynth.music/project/test\u202e-bidi",
+    });
+    assert.ok(linkPrompt && linkPrompt.includes("https://share.omnisynth.music/project/test-bidi"));
+    assert.ok(!linkPrompt.includes("\u202e"), "bidi override characters must be stripped from confirmation prompt");
+    assert.equal(
+      confirmOrchestrateProjectTool("import_project_link", { confirm: true, link: "https://share.omnisynth.music/project/test" }),
+      false,
+      "missing confirm dialog must fail closed",
+    );
+    assert.equal(
+      confirmOrchestrateProjectTool(
+        "new_project",
+        { confirm: true },
+        (msg) => msg.includes("start a new empty project"),
+      ),
+      true,
+    );
+    assert.equal(
+      confirmOrchestrateProjectTool(
+        "import_project_link",
+        { confirm: true, link: "https://share.omnisynth.music/project/test" },
+        () => false,
+      ),
+      false,
+    );
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const { confirmBridgeToolCall, installBridgeHandlers } = await import("../lib/bridge");
+    const longLink = `https://share.omnisynth.music/project/#p=${"a".repeat(600)}`;
+    const fullLinkPrompt = formatProjectToolConfirm("import_project_link", { confirm: true, link: longLink });
+    assert.ok(fullLinkPrompt && fullLinkPrompt.includes(longLink), "confirmation prompt must display the complete project link without truncation");
+    assert.throws(
+      () => confirmBridgeToolCall("new_project", { confirm: true }),
+      /did not approve this project action/i,
+      "bridge new_project must fail closed without user confirmation",
+    );
+    assert.throws(
+      () => confirmBridgeToolCall("import_project_link", { confirm: true, link: longLink }),
+      /did not approve this project action/i,
+      "bridge import_project_link must fail closed without user confirmation",
+    );
+    assert.throws(
+      () => confirmBridgeToolCall("import_project_link", { confirm: true, link: longLink }, () => false),
+      /did not approve this project action/i,
+    );
+    let sawFullBridgePrompt = "";
+    confirmBridgeToolCall("import_project_link", { confirm: true, link: longLink }, (msg) => {
+      sawFullBridgePrompt = msg;
+      return true;
+    });
+    assert.ok(sawFullBridgePrompt.includes("An external bridge client") && sawFullBridgePrompt.includes(longLink));
+    const bridgeSrc = readFileSync(resolve(process.cwd(), "src", "lib", "bridge.ts"), "utf8");
+    assert.match(bridgeSrc, /confirmBridgeToolCall\(toolName,\s*toolArgs,/);
+    assert.match(bridgeSrc, /projectToolActor:\s*"An external bridge client"/);
+
+    const { engine } = await import("./engine");
+    const origInit = engine.init.bind(engine);
+    engine.init = async () => {};
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const prevFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    try {
+      globalThis.fetch = (async () => {
+        fetchCalls++;
+        throw new Error("unexpected fetch");
+      }) as unknown as typeof fetch;
+
+      // Direct executeTool calls must also fail closed without interactive user confirmation.
+      const missingLink = await executeTool("import_project_link", { confirm: true }, {} as never);
+      assert.match(missingLink, /project link required/i);
+      const declinedNew = await executeTool("new_project", { confirm: true }, {} as never);
+      assert.match(declinedNew, /did not approve this project action/i);
+      const declinedImport = await executeTool(
+        "import_project_link",
+        { confirm: true, link: "https://share.omnisynth.music/project/murmur" },
+        {} as never,
+      );
+      assert.match(declinedImport, /did not approve this project action/i);
+      assert.equal(fetchCalls, 0, "declined import_project_link must not perform outbound fetch");
+
+      // End-to-end bridge dispatch through installBridgeHandlers() must enforce user confirmation.
+      let onCallHandler: ((call: unknown) => Promise<unknown>) | null = null;
+      let confirmPrompt = "";
+      (globalThis as Record<string, unknown>).window = {
+        confirm: (msg: string) => {
+          confirmPrompt = msg;
+          return false;
+        },
+        omnisynth: {
+          bridge: {
+            onCall: (fn: (call: unknown) => Promise<unknown>) => {
+              onCallHandler = fn;
+              return () => {};
+            },
+            onGenerateRequest: () => () => {},
+          },
+        },
+      };
+      const uninstall = installBridgeHandlers();
+      try {
+        assert.ok(onCallHandler, "installBridgeHandlers must register onCall");
+        await assert.rejects(
+          () => onCallHandler!({ kind: "tool", name: "new_project", args: { confirm: true } }),
+          /did not approve this project action/i,
+        );
+        assert.ok(confirmPrompt.includes("An external bridge client"));
+        confirmPrompt = "";
+        await assert.rejects(
+          () => onCallHandler!({ kind: "tool", name: "import_project_link", args: { confirm: true, link: longLink } }),
+          /did not approve this project action/i,
+        );
+        assert.ok(confirmPrompt.includes("An external bridge client") && confirmPrompt.includes(longLink));
+        assert.equal(fetchCalls, 0, "declined bridge import_project_link must not perform outbound fetch");
+      } finally {
+        uninstall();
+      }
+    } finally {
+      engine.init = origInit;
+      globalThis.fetch = prevFetch;
+      if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  });
 });

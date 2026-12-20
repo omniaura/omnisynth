@@ -3915,6 +3915,8 @@ export interface StrudelLoaderWrapperOptions {
   fetchRemoteAliasJson?: boolean;
   /** Fetch and validate remote `samples(url)` JSON with byte & entry caps before invoking Superdough. */
   fetchRemoteSampleMapJson?: boolean;
+  /** Disable external sample bank / alias loading (used in public web builds). */
+  disableRemoteSamples?: boolean;
 }
 
 const MAX_REMOTE_SAMPLE_MAP_BYTES = 2 * 1024 * 1024;
@@ -4389,6 +4391,9 @@ export function wrapStrudelSamples(
   opts: StrudelLoaderWrapperOptions = {},
 ): (...args: unknown[]) => Promise<unknown> {
   return function samples(sampleMap: unknown, baseUrl?: unknown, options?: unknown): Promise<unknown> {
+    if (opts.disableRemoteSamples) {
+      throw new _TypeError("External sample banks are disabled on the web.");
+    }
     const isStillValid = opts.beforeCall?.();
     const callSignal = opts.getSignal?.();
     const existingKeys = snapshotSoundMapKeys(opts.getSoundMap);
@@ -4622,6 +4627,9 @@ export function wrapStrudelAliasBank(
   opts: StrudelLoaderWrapperOptions = {},
 ): (...args: unknown[]) => Promise<unknown> {
   return function aliasBank(...args: unknown[]): Promise<unknown> {
+    if (opts.disableRemoteSamples) {
+      throw new _TypeError("External sample banks are disabled on the web.");
+    }
     const isStillValid = opts.beforeCall?.();
     const callSignal = opts.getSignal?.();
     if (args.length !== 1 && args.length !== 2) {

@@ -1667,12 +1667,14 @@ describe("importSong validation", () => {
     assert.match(appSrc, /const pendingDraft = store\.visualsDraft\(\);/);
   });
 
-  test("untrusted imported Strudel draft does not auto-execute on Undo after subsequent Studio/evaluateStrudel", async () => {
+  test("untrusted imported Strudel draft does not auto-execute on Undo after subsequent Studio/evaluateStrudel and persists across restarts", async () => {
     const { readFileSync } = await import("node:fs");
     const { resolve } = await import("node:path");
     const strudelSrc = readFileSync(resolve(process.cwd(), "src/engine/strudel.ts"), "utf8");
     const songsSrc = readFileSync(resolve(process.cwd(), "src/lib/songs.ts"), "utf8");
-    assert.match(strudelSrc, /let untrustedDraft = false;/);
+    assert.match(strudelSrc, /const UNTRUSTED_DRAFT_KEY = "omnisynth\.strudel\.untrusted";/);
+    assert.match(strudelSrc, /let untrustedDraft = storageGet\(UNTRUSTED_DRAFT_KEY\) === "1";/);
+    assert.match(strudelSrc, /function setUntrustedDraft\(value: boolean\): void/);
     assert.match(strudelSrc, /function captureHistorySnapshot\(\): StrudelHistorySnapshot/);
     assert.match(strudelSrc, /const blockAutoResume = value\.noAutoResume === true;/);
     assert.match(strudelSrc, /if \(changedEngine \|\| \(replay && \(blockAutoResume \|\| evaluating\(\)\)\)\)/);

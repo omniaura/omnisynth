@@ -74,6 +74,7 @@ export default function Transport(props: { onToggleView: () => void }) {
           {song.isPlaying || strudel.status().playing ? <Icon.stop /> : <Icon.play />}
         </button>
         <TempoControl />
+        <Show when={strudel.selected() === "tone"}>
         <label class="field">
           <span>Key</span>
           <select disabled={strudel.selected() === "strudel" || projectHistory.busy()} value={song.key} onChange={(e) => editTone(() => engine.setKey(e.currentTarget.value, song.scale))} data-testid="key">
@@ -103,7 +104,8 @@ export default function Transport(props: { onToggleView: () => void }) {
             ))}
           </select>
         </label>
-        <Show when={song.currentSection}>
+        </Show>
+        <Show when={strudel.selected() === "tone" && song.currentSection}>
           <span class="section-pill" data-testid="current-section">
             ▸ {song.currentSection}
           </span>

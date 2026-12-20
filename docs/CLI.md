@@ -1014,3 +1014,40 @@ runs against a local mock of Ditto Router and spends no credits.
 - `compose` quality depends on the model; it always returns code that passes
   `check`, which is not proof that it sounds good. Listen, or use `analyze` as a
   proxy (loudness, energy curve, silence).
+
+### Start with a playable sketch
+
+Run these without a model, samples or a network connection. The first command
+writes a 48-bar arrangement. The second renders it with six separate stems.
+
+```sh
+omnisynth studio gallop --variation 2 > song.strudel
+omnisynth render song.strudel --cycles 48 --stems --offline --out song.wav
+omnisynth studio house --section drop --solo kick,bass --play
+```
+
+The last command replaces the open Strudel draft and plays a loop. Undo restores
+the previous draft. The desktop sketch buttons start at the drop. Choose Full
+song to hear the arrangement. Mixer changes regenerate the code and restart
+playback. Hand edits detach the mixer to preserve your work. Run
+`omnisynth studio --help` for all controls. Producer uses `play_studio` with
+the same options. Read the current settings in the first line of
+`omnisynth call strudel_status`'s code field.
+
+### Compare Producer takes
+
+Use this fixed brief with `compose` and the same settings per model
+(`--meter 7/8 --bpm 148 --seconds 45.405 --seed 0`). Composition spends
+Router credits. Keep failed attempts and record model, turns and cost.
+
+> Make a fierce but danceable 7/8 electronic gallop in F minor grouped 2+2+3,
+> 148 quarter BPM. 32 bars, a four-bar hook with a different reply, breakdown,
+> snare pickup and second drop. Six separate orbits, no samples or network.
+
+From a scratch directory run `node /path/to/scripts/studio-eval.mjs *.strudel`
+with a packaged CLI on PATH. The offline check returns nonzero for failed
+renders, tempo, duration, orbit count, silence, clipping or less than 1 dB
+of true-peak headroom. Orbit count alone cannot prove stem content.
+Listen to the numbered WAVs before reading results.json. Score each 0 (absent),
+1 (partial) or 2 (clear) for 2+2+3 pulse, hook and reply, breakdown and return,
+pickup, and kick/bass separation. Check phone playback separately.

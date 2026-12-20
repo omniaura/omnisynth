@@ -1,3 +1,4 @@
+import { readStudio } from "../../shared/studio";
 import { createMemo, createRoot, createSignal } from "solid-js";
 import { bridge } from "../agent/client";
 import { engine } from "./engine";
@@ -373,7 +374,8 @@ export async function setStrudelTempo(bpm: number): Promise<void> {
     if (selected() !== "strudel" || Math.abs(bpm - getTempo()) < 0.00001) return;
     const before = override();
     const source = sourceTempo();
-    const after = { bpm, beats: source && (status().playing || source.code === code()) ? source.beats : DEFAULT_BEATS_PER_CYCLE };
+    const draftBeats = readStudio(code())?.style === "gallop" ? 3.5 : DEFAULT_BEATS_PER_CYCLE;
+    const after = { bpm, beats: source && (status().playing || source.code === code()) ? source.beats : draftBeats };
     await applyTempo(after);
     recordEdit(before, after, applyTempo);
   });

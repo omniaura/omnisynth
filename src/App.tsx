@@ -1,3 +1,4 @@
+import Studio from "./components/Studio";
 import { createEffect, Show, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import "./App.css";
 import HydraCanvas from "./components/HydraCanvas";
@@ -150,10 +151,12 @@ export default function App() {
           <Transport onToggleView={toggleView} />
           <main class={`workspace ${store.composerOpen() ? "" : "composer-hidden"}`}>
             <div class="center">
-              <Show when={strudel.selected() === "strudel"}><StrudelPanel /></Show>
+              <Studio />
+              <Show when={strudel.selected() === "tone"} fallback={<StrudelPanel />}>
               <Arrangement />
               <TrackList />
               <ModPanel />
+              </Show>
               <Show when={store.visualsOpen()}>
                 <section class="panel visuals-panel" data-testid="visuals">
                   <div class="panel-head">

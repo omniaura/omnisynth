@@ -293,7 +293,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("new_project", "Start an empty project. Pass confirm=true after saving.", { confirm: { type: "boolean" } }, ["confirm"]),
     def("get_project", "Return the editable .omnisynth project JSON.", {}),
     def("project_link", "Make an editable snapshot URL including both engines and visuals. No upload.", {}),
-    def("import_project_link", "Open a trusted OmniSynth link with playback stopped.", { link: { type: "string" } }, ["link"]),
+    def("import_project_link", "Open a trusted OmniSynth link with playback stopped. Confirm replacement first.", { link: { type: "string" }, confirm: { type: "boolean" } }, ["link", "confirm"]),
     def("save_song", "Save the current song.", { name: { type: "string" } }, ["name"]),
     def("list_songs", "List saved songs.", {}),
     def("load_song", "Load a saved song by key.", { key: { type: "string" } }, ["key"]),
@@ -436,6 +436,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     if (name === "get_project") return JSON.stringify(projects.snapshot());
     if (name === "project_link") return projects.share();
     if (name === "new_project") return args.confirm === true ? projects.fresh() : "Error: confirm=true required";
+    if (args.confirm !== true) return "Error: confirm=true required to replace the current project";
     return projects.paste(String(args.link ?? ""));
   }
   if (name === "load_song") {

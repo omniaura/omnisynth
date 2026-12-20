@@ -2,11 +2,14 @@ import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import { bridge } from "../agent/client";
 import { fresh, openProject, paste, share } from "../lib/projects";
 import { exportSongFile, importSongFile } from "../lib/songs";
-import { maxBytes, readProject, site } from "../../shared/project";
+import { fromLink, maxBytes, readProject, site } from "../../shared/project";
 import { store } from "../stores/app";
 import { projectHistory } from "../lib/history";
 
 const web = import.meta.env.MODE === "web";
+// Studio controls remount after the full-screen visualizer. The landing URL
+// belongs to this page load and must never replace a subsequent remix.
+let handledLanding = false;
 export default function Projects() {
   let picker!: HTMLInputElement;
   let dialog!: HTMLDialogElement;
@@ -48,10 +51,13 @@ export default function Projects() {
   onMount(() => {
     const off = bridge()?.onProjectAction?.(action);
     if (off) onCleanup(off);
-    if (web && (location.hash || (!["/project", "/project/"].includes(location.pathname) && location.pathname !== new URL(import.meta.env.BASE_URL, location.origin).pathname))) {
+    if (!web || handledLanding) return;
+    handledLanding = true;
+    if (location.hash || /^\/project\/[^/]/.test(location.pathname)) {
       void run(async () => {
-        if (!replace()) return;
-        await paste(site + location.pathname + location.hash);
+        const file = await fromLink(site + location.pathname + location.hash);
+        if ((projectHistory.canUndo() || store.songName() !== "Untitled") && !replace()) return;
+        await openProject(file);
         document.title = store.songName() + " · OmniSynth";
       });
     }
@@ -64,6 +70,7 @@ export default function Projects() {
     <button class="btn-primary" onClick={() => action("share")}>Share</button>
     <Show when={web}>
       <span>Play runs project code. Only run music you trust.</span>
+      <a href="/workstation/NOTICES.txt">Licenses</a>
       <a href="/workstation/source.tar.gz" download="omnisynth-source.tar.gz">Source · AGPLv3</a>
     </Show>
     <Show when={busy()}>Working…</Show>

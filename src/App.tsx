@@ -43,7 +43,7 @@ export default function App() {
   };
   const runDraft = () => {
     try {
-      store.setVisuals(draft());
+      store.setVisuals(draft()); // Also clears the staged draft in the store.
       setDraftDirty(false);
     } catch (err) {
       store.showToast(errorMessage(err));

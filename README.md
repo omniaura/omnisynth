@@ -138,7 +138,7 @@ With the app running, the CLI uses the same project operations.
 ```sh
 omnisynth call get_project > draft.omnisynth
 omnisynth call project_link
-omnisynth call import_project_link --args '{"link":"https://share.omnisynth.music/project/murmur"}'
+omnisynth call import_project_link --args '{"confirm":true,"link":"https://share.omnisynth.music/project/murmur"}'
 omnisynth call new_project --args '{"confirm":true}'
 ```
 

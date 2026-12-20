@@ -814,9 +814,14 @@ function registerIpc(): void {
   // Dropped files are read directly from browser-granted File objects inside the sandboxed
   // renderer (Composer.tsx) rather than accepting renderer-asserted paths in the main process.
   function projectsDirectory() {
-    const directory = join(app.getPath("music"), "OmniSynth", "Projects");
-    mkdirSync(directory, { recursive: true });
-    return directory;
+    try {
+      const directory = join(app.getPath("music"), "OmniSynth", "Projects");
+      mkdirSync(directory, { recursive: true });
+      return directory;
+    } catch {
+      // Sandboxed, offline or read-only Music volumes must not block the picker.
+      return undefined;
+    }
   }
   const MAX_SONG_JSON_BYTES = 16 * 1024 * 1024;
   ipcMain.handle(IPC.filesExportWave, (e, json: string, cycles: number) => {
@@ -832,7 +837,8 @@ function registerIpc(): void {
       throw new Error(`song file exceeds maximum size of ${MAX_SONG_JSON_BYTES / 1024 / 1024} MB`);
     }
     const safeName = sanitizeSuggestedFilename(suggestedName);
-    const result = await dialog.showSaveDialog(win!, { defaultPath: join(projectsDirectory(), safeName), filters: [{ name: "OmniSynth project", extensions: ["omnisynth"] }] });
+    const directory = projectsDirectory();
+    const result = await dialog.showSaveDialog(win!, { defaultPath: directory ? join(directory, safeName) : safeName, filters: [{ name: "OmniSynth project", extensions: ["omnisynth"] }] });
     if (result.canceled || !result.filePath) return null;
     writeFileSync(result.filePath, json);
     return result.filePath;

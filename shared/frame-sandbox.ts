@@ -864,16 +864,18 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     const keys = _ReflectOwnKeys(proto);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
-      if (skipOnHandlers && typeof k === "string" && k.length > 2 && _ReflectApply(_StringStartsWith, k, ["on"])) {
-        continue;
-      }
       const d = _ObjectGetOwnPropertyDescriptor(proto, k);
       if (!d) continue;
-      // Seal method and accessor Function objects even on non-configurable descriptors so
-      // detached/deleted-global prototypes (e.g. `FontFace.prototype`) cannot retain cross-epoch expandos.
+      // Seal method and accessor Function objects even on non-configurable descriptors (and on
+      // deferred `on*` handlers before `installScopedEventListeners()` wraps and locks them) so
+      // detached/deleted-global prototypes (e.g. `FontFace.prototype`, `RemotePlayback.prototype`)
+      // cannot retain cross-epoch expandos.
       sealProtoFn(d.value);
       sealProtoFn(d.get);
       sealProtoFn(d.set);
+      if (skipOnHandlers && typeof k === "string" && k.length > 2 && _ReflectApply(_StringStartsWith, k, ["on"])) {
+        continue;
+      }
       if (d.configurable === false) continue;
       try {
         if ("get" in d || "set" in d) {
@@ -1038,7 +1040,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         }
       }
     }
-    sealCapturedProto(_capturedRemotePlaybackProto, true);
+    sealCapturedProto(_capturedRemotePlaybackProto, true, true);
   }
   if (customElementsBlockedByExtra) {
     lockCustomElementRegistry(label);
@@ -4163,6 +4165,41 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
         : null;
     if (msgPortProto) {
       wrapInlineHandlerProps(msgPortProto, ["onmessage", "onmessageerror"]);
+    }
+    // Lock any remaining configurable `on*` properties on detached `_capturedRemotePlaybackProto`
+    // (properties with setters were already locked `configurable: false` with sealed getter/setter
+    // by `wrapInlineHandlerProps` above).
+    if (target === globalThis && _capturedRemotePlaybackProto) {
+      const rpKeys = _ReflectOwnKeys(_capturedRemotePlaybackProto);
+      for (let ri = 0; ri < rpKeys.length; ri++) {
+        const rk = rpKeys[ri];
+        const rd = _ObjectGetOwnPropertyDescriptor(_capturedRemotePlaybackProto, rk);
+        if (!rd || rd.configurable === false) continue;
+        try {
+          if ("get" in rd || "set" in rd) {
+            _ObjectDefineProperty(_capturedRemotePlaybackProto, rk, {
+              configurable: false,
+              enumerable: rd.enumerable ?? false,
+              get: rd.get,
+              set: rd.set,
+            });
+          } else {
+            _ObjectDefineProperty(_capturedRemotePlaybackProto, rk, {
+              configurable: false,
+              writable: false,
+              enumerable: rd.enumerable ?? false,
+              value: rd.value,
+            });
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        if (_ObjectIsExtensible(_capturedRemotePlaybackProto)) _ObjectPreventExtensions(_capturedRemotePlaybackProto);
+      } catch {
+        /* ignore */
+      }
     }
   }
 

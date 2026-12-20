@@ -1,5 +1,4 @@
 import { execFile, type ChildProcess } from "node:child_process";
-import { rmSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { app, dialog, type BrowserWindow } from "electron";
@@ -11,27 +10,48 @@ let activeChild: ChildProcess | null = null;
 let activeTempDir: string | null = null;
 let activeAbort: (() => void) | null = null;
 
-function terminateChild(child: ChildProcess | null): void {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  try {
-    child.kill("SIGTERM");
-  } catch {
-    /* ignore */
-  }
-  const killTimer = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null) {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        /* ignore */
-      }
+function terminateChildAndWait(child: ChildProcess | null, waitMs = 3000): Promise<void> {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(killTimer);
+      clearTimeout(giveUpTimer);
+      child.removeListener("exit", done);
+      child.removeListener("close", done);
+      resolve();
+    };
+    child.once("exit", done);
+    child.once("close", done);
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      done();
+      return;
     }
-  }, 1500);
-  killTimer.unref?.();
+    const killTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          done();
+        }
+      }
+    }, 1500);
+    killTimer.unref?.();
+    const giveUpTimer = setTimeout(done, waitMs);
+    giveUpTimer.unref?.();
+  });
 }
 
-/** Abort any in-flight project WAV export and delete its temporary directory (safe in `before-quit`). */
-export function cleanupProjectWaveExports(): void {
+export function hasActiveProjectWaveExport(): boolean {
+  return activeChild !== null || activeTempDir !== null;
+}
+
+/** Abort any in-flight project WAV export, wait for the child to exit, and remove its temp directory. */
+export async function cleanupProjectWaveExports(): Promise<void> {
   const abort = activeAbort;
   activeAbort = null;
   if (abort) {
@@ -43,12 +63,12 @@ export function cleanupProjectWaveExports(): void {
   }
   const child = activeChild;
   activeChild = null;
-  terminateChild(child);
+  await terminateChildAndWait(child);
   const dir = activeTempDir;
   activeTempDir = null;
   if (dir) {
     try {
-      rmSync(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true });
     } catch {
       /* ignore */
     }
@@ -83,7 +103,7 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
     let aborted = false;
     const onParentClosed = () => {
       aborted = true;
-      terminateChild(activeChild);
+      void terminateChildAndWait(activeChild);
     };
     parent.once("closed", onParentClosed);
     activeAbort = () => {
@@ -128,8 +148,9 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
     } finally {
       parent.removeListener("closed", onParentClosed);
       activeAbort = null;
-      terminateChild(activeChild);
+      const leftover = activeChild;
       activeChild = null;
+      await terminateChildAndWait(leftover);
       if (activeTempDir === dir) activeTempDir = null;
       await rm(dir, { recursive: true, force: true });
     }

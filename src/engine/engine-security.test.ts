@@ -1675,8 +1675,9 @@ describe("importSong validation", () => {
     assert.match(strudelSrc, /let untrustedDraft = false;/);
     assert.match(strudelSrc, /function captureHistorySnapshot\(\): StrudelHistorySnapshot/);
     assert.match(strudelSrc, /const blockAutoResume = value\.noAutoResume === true;/);
+    assert.match(strudelSrc, /if \(changedEngine \|\| \(replay && \(blockAutoResume \|\| evaluating\(\)\)\)\)/);
     assert.match(strudelSrc, /if \(replay && wasPlaying && !blockAutoResume\)/);
-    assert.match(songsSrc, /noAutoResume: opts\.noAutoResume === true && validCode/);
+    assert.match(songsSrc, /const noAutoResume = \(opts\.noAutoResume === true && validCode\) \|\| \(!validCode && strudel\.isUntrustedDraft\(\)\);/);
     assert.match(songsSrc, /noAutoResume: opts\.noAutoResume === true \|\| strudel\.isUntrustedDraft\(\)/);
   });
 });

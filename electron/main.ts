@@ -1,4 +1,4 @@
-import { cleanupProjectWaveExports, exportProjectWave } from "./project-wave";
+import { cleanupProjectWaveExports, exportProjectWave, hasActiveProjectWaveExport } from "./project-wave";
 import { createUpdates } from "./updates";
 import { app, autoUpdater, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
 import { mkdirSync, readFileSync, existsSync, writeSync } from "node:fs";
@@ -1118,8 +1118,17 @@ app.whenReady().then(async () => {
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
-app.on("before-quit", () => {
-  cleanupProjectWaveExports();
+let quittingAfterWaveCleanup = false;
+app.on("before-quit", (event) => {
+  if (!quittingAfterWaveCleanup && hasActiveProjectWaveExport()) {
+    event.preventDefault();
+    quittingAfterWaveCleanup = true;
+    void cleanupProjectWaveExports().finally(() => {
+      bridge.stop();
+      app.quit();
+    });
+    return;
+  }
   bridge.stop();
 });
 if (!cliMode) {

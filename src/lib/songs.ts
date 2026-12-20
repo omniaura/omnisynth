@@ -68,11 +68,12 @@ export async function importProject(file: ProjectFile, fallbackName: string, opt
     await engine.importSong(file);
     const validCode = typeof file.strudel?.code === "string" && file.strudel.code.length <= 32000;
     if (typeof file.strudel?.code === "string" && !validCode) store.showToast(`Strudel code from "${name}" could not be loaded.`);
+    const noAutoResume = (opts.noAutoResume === true && validCode) || (!validCode && strudel.isUntrustedDraft());
     await strudel.restoreProject({
       code: validCode ? file.strudel!.code : strudel.code(),
       selected: file.strudel?.selected === true,
       tempo: validCode ? file.strudel?.tempo : undefined,
-      noAutoResume: opts.noAutoResume === true && validCode,
+      noAutoResume,
     });
     if (typeof file.visuals === "string") {
       if (opts.deferVisuals && file.visuals.trim() !== "" && file.visuals.trim() !== DEFAULT_VISUALS.trim()) {
@@ -85,7 +86,7 @@ export async function importProject(file: ProjectFile, fallbackName: string, opt
       store.setVisualsDraft(null);
     }
     store.setSongName(name, false);
-    const after = captureProject({ noAutoResume: opts.noAutoResume === true && validCode });
+    const after = captureProject({ noAutoResume });
     recordEdit(before, after, restoreProject);
     return name;
   });

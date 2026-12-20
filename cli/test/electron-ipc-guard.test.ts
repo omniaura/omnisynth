@@ -21994,9 +21994,11 @@ test("Pass 80: buildBoundedChatBody rejects TypedArray/non-plain objects without
   // Static invariants on electron/project-wave.ts and electron/main.ts
   const projectWaveSrc = readFileSync(resolve(process.cwd(), "electron/project-wave.ts"), "utf8");
   const mainSrc = readFileSync(resolve(process.cwd(), "electron/main.ts"), "utf8");
-  assert.match(projectWaveSrc, /export function cleanupProjectWaveExports\(\)/);
+  assert.match(projectWaveSrc, /export async function cleanupProjectWaveExports\(\): Promise<void>/);
+  assert.match(projectWaveSrc, /await terminateChildAndWait\(child\)/);
   assert.match(projectWaveSrc, /parent\.once\("closed", onParentClosed\)/);
   assert.match(projectWaveSrc, /HOME: resolveTrustedUserHome\(\)/);
+  assert.match(mainSrc, /hasActiveProjectWaveExport\(\)/);
   assert.match(mainSrc, /cleanupProjectWaveExports\(\)/);
   assert.match(mainSrc, /writeOutputFileAtomic\(result\.filePath, json, \{ mode: 0o600 \}\)/);
 });

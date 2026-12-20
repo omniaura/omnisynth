@@ -17,6 +17,7 @@ export function createHistory() {
   const future: Entry[] = [];
   const [counts, setCounts] = createSignal([0, 0]);
   const [busy, setBusy] = createSignal(false);
+  let beforeExclusive: (() => void) | undefined;
   let onEdit: (() => void) | undefined;
   const publish = () => {
     setCounts([past.length, future.length]);
@@ -57,6 +58,7 @@ export function createHistory() {
 
   async function exclusive<T>(work: (recordEdit: typeof append) => Promise<T>): Promise<T> {
     check();
+    beforeExclusive?.();
     let active = true;
     const recordEdit: typeof append = (...args) => {
       if (!active) throw new Error("The project change has already finished.");
@@ -83,7 +85,10 @@ export function createHistory() {
 
   return {
     check, exclusive, record, busy,
-    onEdit(listener: () => void) { onEdit = listener; },
+    onEdit(listener: () => void, flush?: () => void) {
+      onEdit = listener;
+      beforeExclusive = flush;
+    },
     clear() {
       check();
       past.length = future.length = 0;

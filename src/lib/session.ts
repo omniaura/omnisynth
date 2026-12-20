@@ -15,10 +15,10 @@ function watchSession() {
   let warned = false;
   function remember() {
     clearTimeout(timer);
-    if (projectHistory.busy()) {
-      timer = setTimeout(remember, 300);
-      return;
-    }
+    timer = undefined;
+    // Pending edits were flushed before the exclusive operation. Never
+    // overwrite that complete state with a partially imported project.
+    if (projectHistory.busy()) return;
     try {
       const json = JSON.stringify(snapshot());
       if (json.length > maxChars) throw Error("Session too large");
@@ -33,6 +33,8 @@ function watchSession() {
   projectHistory.onEdit(() => {
     clearTimeout(timer);
     timer = setTimeout(remember, 300);
+  }, () => {
+    if (timer !== undefined) remember();
   });
   window.addEventListener("beforeunload", remember);
   window.addEventListener("pagehide", remember);
@@ -52,7 +54,10 @@ export async function resumeSession() {
       await openProject(project);
       // Only reuse the visuals already selected by desktop preferences.
       // Unexecuted imports stay staged in the editor.
-      if (project.visuals === activeVisuals) store.setVisuals(activeVisuals, false);
+      store.setVisuals(activeVisuals, false);
+      if (project.visuals !== undefined && project.visuals !== activeVisuals) {
+        store.setVisualsDraft(project.visuals);
+      }
       projectHistory.clear();
     }
   } catch {

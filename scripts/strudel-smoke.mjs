@@ -136,6 +136,7 @@ try {
   await tool("mix_studio", { solo: ["keys"] });
   await page.getByTestId("song-name").fill("Sunset test");
   await page.getByTestId("song-name").press("Tab");
+  await tool("set_visuals", { code: "osc(4,0.1,0.3).out()" });
   const beforeReload = JSON.parse(await tool("get_project"));
   await page.reload();
   await page.getByTestId("app").waitFor();

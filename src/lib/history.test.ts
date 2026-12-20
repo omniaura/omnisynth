@@ -88,3 +88,12 @@ test("session checkpoints follow edits, undo and redo and reset after startup", 
   assert.equal(history.canUndo(), false);
   assert.equal(history.canRedo(), false);
 });
+
+test("pending session changes flush before an async project replacement begins", async () => {
+  const history = createHistory();
+  const events: string[] = [];
+  history.onEdit(() => events.push("edited"), () => events.push(history.busy() ? "busy" : "flush"));
+  history.record(1, 2, () => {});
+  await history.exclusive(async () => { events.push("import"); });
+  assert.deepEqual(events, ["edited", "flush", "import"]);
+});

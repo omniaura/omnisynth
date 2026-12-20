@@ -674,13 +674,17 @@ export function estimateWorkletPayloadBytes(
       /* not a Set */
     }
     let isDomEx = false;
+    let domExNameWalked = false;
+    let domExMsgWalked = false;
     if (_DOMExceptionNameGet) {
       try {
         const deName = _ReflectApply(_DOMExceptionNameGet, v, []);
         isDomEx = true;
+        domExNameWalked = true;
         walk(deName, depth + 1);
         if (total > limit) return;
         if (_DOMExceptionMessageGet) {
+          domExMsgWalked = true;
           walk(_ReflectApply(_DOMExceptionMessageGet, v, []), depth + 1);
           if (total > limit) return;
         }
@@ -722,6 +726,7 @@ export function estimateWorkletPayloadBytes(
         const errProps = ["name", "message", "stack", "cause", "errors"] as const;
         for (let ei = 0; ei < errProps.length; ei++) {
           const ep = errProps[ei];
+          if ((ep === "name" && domExNameWalked) || (ep === "message" && domExMsgWalked)) continue;
           const desc = _ObjectGetOwnPropertyDescriptor(v, ep);
           if (desc) {
             if ("value" in desc) {

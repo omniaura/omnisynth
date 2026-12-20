@@ -655,7 +655,7 @@ function registerIpc(): void {
     assertMainFrame(e);
     if (!isPackagedQaArtifactsAllowed({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) {
       if (request && typeof request === "object" && !Array.isArray(request) && (request as { action?: unknown }).action === "status") {
-        return false;
+        return "disabled";
       }
       throw new Error("Ditto Files is disabled in packaged QA sessions.");
     }

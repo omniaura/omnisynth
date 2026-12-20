@@ -5772,6 +5772,13 @@ test("Pass 78: estimateWorkletPayloadBytes bills keys/Blob.type/File.name/repare
       estimateWorkletPayloadBytes(repDe, 65_536) > 65_536,
       "estimateWorkletPayloadBytes must bill reparented DOMException via brand-checked getters",
     );
+    // A native DOMException whose name + message is ~40 KiB (with empty stack) must NOT be double-counted past 64 KiB.
+    const fittingDe = new DOMException("M".repeat(15_000), "N".repeat(5_000));
+    Object.defineProperty(fittingDe, "stack", { value: "", configurable: true });
+    assert.ok(
+      estimateWorkletPayloadBytes(fittingDe, 65_536) <= 65_536,
+      "estimateWorkletPayloadBytes must not double-count DOMException name and message",
+    );
   }
 
   // 2. WORKLET_LOCKDOWN_PRELUDE with structuredClone === undefined (matching Chromium AudioWorkletGlobalScope):

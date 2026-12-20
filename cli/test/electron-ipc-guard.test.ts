@@ -21724,6 +21724,7 @@ test("Pass 78: Ditto Files / Artifacts IPC enforces packaged QA blocks, input va
 
   const mainSrc = readFileSync(resolve(process.cwd(), "electron/main.ts"), "utf8");
   assert.match(mainSrc, /isPackagedQaArtifactsAllowed\(\{ isPackaged: app\.isPackaged, qaPort, qaConsentAllowed \}\)/);
+  assert.match(mainSrc, /return "disabled";/);
   assert.match(mainSrc, /runArtifactRequest\(request, \{ parentWindow: win \?\? undefined \}\)/);
 
   const { createArtifactController, validateArtifactSignInUrl } = await import("../../electron/artifacts-controller.ts");

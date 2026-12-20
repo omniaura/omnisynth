@@ -26,7 +26,7 @@ export interface ImportProjectOptions {
   noAutoResume?: boolean;
 }
 export function exportProject(name: string): ProjectFile {
-  return { ...engine.exportSong(name, store.visualsDraft() ?? store.visuals()), strudel: strudel.captureProject() };
+  return { ...engine.exportSong(name, store.visuals()), strudel: strudel.captureProject() };
 }
 function captureProject(opts: { noAutoResume?: boolean } = {}): string {
   return JSON.stringify({

@@ -3354,6 +3354,7 @@ test("Pass 75: Hydra propagates per-frame sandbox violations out of tickFrame(),
     const { hardenHydraRuntime } = await import(${JSON.stringify(hardeningUrl)});
 
     let failNextTex = false;
+    let failNextSubimage = false;
     let clearCalls = 0;
     const makeTex = (opts = {}) => {
       if (failNextTex) {
@@ -3363,7 +3364,12 @@ test("Pass 75: Hydra propagates per-frame sandbox violations out of tickFrame(),
       const tex = Object.assign(() => {}, {
         width: opts.width ?? 512,
         height: opts.height ?? 512,
-        subimage() {},
+        subimage() {
+          if (failNextSubimage) {
+            failNextSubimage = false;
+            throw new Error("ordinary WebGL texture upload error");
+          }
+        },
         resize(w, h) { this.width = w; this.height = h; },
         destroy() {},
       });
@@ -3478,10 +3484,16 @@ test("Pass 75: Hydra propagates per-frame sandbox violations out of tickFrame(),
       };
       assert.throws(() => tickFrame(16), /cannot be called inside per-frame render callbacks/i);
 
-      // 3c. Dynamic canvas resized > 4 MiB after init triggering dynamic budget failure inside s0.tick()
+      // 3c. Ordinary tex.subimage() error inside s0.tick() stays contained by HydraRenderer.tick(),
+      //     whereas a dynamic canvas resized > 4 MiB triggers a sandbox violation escaping tickFrame().
       resetSketch();
       const dynCanvas = new HTMLCanvasElement(512, 512);
       synth.s0.init({ src: dynCanvas, dynamic: true });
+      failNextSubimage = true;
+      assert.doesNotThrow(
+        () => tickFrame(16),
+        "ordinary tex.subimage() errors must stay contained by HydraRenderer.tick() instead of tearing down sketch",
+      );
       dynCanvas.width = 2048;
       dynCanvas.height = 2048;
       assert.throws(() => tickFrame(16), /exceeds maximum per-frame upload limit/i);

@@ -5988,7 +5988,7 @@ export function installSuperdoughAudioNodeLifecycleGuards(
 ): {
   trackBusController: (controller: unknown) => void;
   registerBusNode: (node: unknown) => void;
-  stopWorkletNode: (node: unknown) => void;
+  stopWorkletNode: (node: unknown) => boolean;
 } {
   const busNodes = new _WeakSet<object>();
   const incomingBusSenders = new _WeakMap<object, Set<object>>();
@@ -6073,7 +6073,7 @@ export function installSuperdoughAudioNodeLifecycleGuards(
   const bufferSourceBufferGet = bufferSourceBufferDesc?.get;
   const bufferSourceBufferSet = bufferSourceBufferDesc?.set;
 
-  const stopDisconnectedWorklet = (node: object): void => {
+  const stopDisconnectedWorklet = (node: object): boolean => {
     let port: unknown = undefined;
     let params: unknown = undefined;
     let isWorklet = false;
@@ -6099,7 +6099,7 @@ export function installSuperdoughAudioNodeLifecycleGuards(
       port = (node as { port?: unknown }).port;
       params = (node as { parameters?: unknown }).parameters;
     }
-    if (!isWorklet) return;
+    if (!isWorklet) return false;
     if (params && typeof params === "object") {
       try {
         let now = 0;
@@ -6155,11 +6155,15 @@ export function installSuperdoughAudioNodeLifecycleGuards(
         /* ignore */
       }
     }
-    if (!postHostWorkletStop(node) && port && typeof port === "object") {
+    let stopped = postHostWorkletStop(node);
+    if (!stopped && port && typeof port === "object") {
       try {
-        if (messagePortPost) _ReflectApply(messagePortPost, port, ["__omnisynth_stop__"]);
-        else if (typeof (port as { postMessage?: (m: unknown) => void }).postMessage === "function") {
+        if (messagePortPost) {
+          _ReflectApply(messagePortPost, port, ["__omnisynth_stop__"]);
+          stopped = true;
+        } else if (typeof (port as { postMessage?: (m: unknown) => void }).postMessage === "function") {
           (port as { postMessage: (m: unknown) => void }).postMessage("__omnisynth_stop__");
+          stopped = true;
         }
       } catch {
         /* ignore */
@@ -6172,6 +6176,7 @@ export function installSuperdoughAudioNodeLifecycleGuards(
         /* ignore */
       }
     }
+    return stopped;
   };
 
   const detachDisconnectedBufferSource = (node: object): void => {
@@ -6330,15 +6335,20 @@ export function installSuperdoughAudioNodeLifecycleGuards(
     }
   };
 
-  const stopWorkletNode = (node: unknown): void => {
-    if (!node || typeof node !== "object") return;
+  const stopWorkletNode = (node: unknown): boolean => {
+    if (!node || typeof node !== "object") return false;
+    let disconnected = false;
     try {
-      if (origDisconnectRef) _ReflectApply(origDisconnectRef, node, []);
+      if (origDisconnectRef) {
+        _ReflectApply(origDisconnectRef, node, []);
+        disconnected = true;
+      }
     } catch {
       /* ignore */
     }
     stripNodePoolKey(node);
-    stopDisconnectedWorklet(node);
+    const stopped = stopDisconnectedWorklet(node);
+    return disconnected && stopped;
   };
 
   return { trackBusController, registerBusNode, stopWorkletNode };

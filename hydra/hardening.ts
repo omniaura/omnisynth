@@ -2321,8 +2321,13 @@ export function hardenHydraRuntime(
             const src = _ReflectApply(_WeakMapGet, sourceSrcMap, [this]) as object | null | undefined;
             const dyn = _ReflectApply(_WeakMapGet, sourceDynamicMap, [this]) as boolean | undefined;
             if (!src || dyn !== true) return;
-            assertSafeHydraSourceSrc(src, "Hydra source.tick() src");
-            assertHydraDynamicSourceBudget(this, src, true, "Hydra source.tick() src");
+            try {
+              assertSafeHydraSourceSrc(src, "Hydra source.tick() src");
+              assertHydraDynamicSourceBudget(this, src, true, "Hydra source.tick() src");
+            } catch (guardErr) {
+              if (guardErr instanceof _Error) recordFrameViolation(guardErr);
+              throw guardErr;
+            }
             const tex = _ReflectApply(_WeakMapGet, sourceTexMap, [this]) as
               | { width?: unknown; height?: unknown; resize?: (w: unknown, h: unknown) => void; subimage?: (s: unknown) => void }
               | null
@@ -2333,16 +2338,29 @@ export function hardenHydraRuntime(
               tex.resize(dims.w, dims.h ?? tex.height);
             }
             if (typeof tex.subimage === "function") {
-              const imgSnap = snapshotHydraImageData(src, "Hydra source.tick() src", MAX_HYDRA_DYNAMIC_SOURCE_BYTES, this);
-              const uploadSrc = imgSnap
-                ? imgSnap.data
-                : _isArrayBufferView(src)
-                  ? snapshotHydraTypedArray(src, "Hydra source.tick() src", MAX_HYDRA_DYNAMIC_SOURCE_BYTES, this)
-                  : src;
+              let uploadSrc: unknown;
+              try {
+                const imgSnap = snapshotHydraImageData(src, "Hydra source.tick() src", MAX_HYDRA_DYNAMIC_SOURCE_BYTES, this);
+                uploadSrc = imgSnap
+                  ? imgSnap.data
+                  : _isArrayBufferView(src)
+                    ? snapshotHydraTypedArray(src, "Hydra source.tick() src", MAX_HYDRA_DYNAMIC_SOURCE_BYTES, this)
+                    : src;
+              } catch (guardErr) {
+                if (guardErr instanceof _Error) recordFrameViolation(guardErr);
+                throw guardErr;
+              }
               tex.subimage(uploadSrc);
             }
           } catch (err) {
-            if (!inHostResetSketch && tickFrameDepth > 0 && frameTickViolation === null) {
+            if (
+              !inHostResetSketch &&
+              tickFrameDepth > 0 &&
+              frameTickViolation === null &&
+              err &&
+              typeof err === "object" &&
+              (_ReflectApply(_WeakSetHas, frameSandboxViolations, [err]) as boolean)
+            ) {
               frameTickViolation = err;
             }
             throw err;

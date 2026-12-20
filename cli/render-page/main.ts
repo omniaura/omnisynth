@@ -328,9 +328,13 @@ function stopAndClearCliWorkletNodes(): void {
   _ReflectApply(_SetClear, activeWorkletNodes, []);
   for (let i = 0; i < snapshot.length; i++) {
     const node = snapshot[i];
+    let stopped = false;
     try {
-      superdoughNodeLifecycle.stopWorkletNode(node);
+      stopped = superdoughNodeLifecycle.stopWorkletNode(node);
     } catch {
+      stopped = false;
+    }
+    if (!stopped) {
       try {
         if (_AudioNodeDisconnect) _ReflectApply(_AudioNodeDisconnect, node, []);
       } catch {

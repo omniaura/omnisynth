@@ -4891,9 +4891,19 @@ test("Pass 75: WORKLET_LOCKDOWN_PRELUDE blocks worklet-side MessagePort transfer
   const renderFinallyBlock = cliRenderSrc.slice(renderFinallyIdx, renderFinallyIdx + 600);
   assert.match(renderFinallyBlock, /finally\s*\{[\s\S]*webaudio\.resetGlobalEffects\(\)[\s\S]*webaudio\.setSuperdoughAudioController\(null\)[\s\S]*resetStrudelCutGroups\(\)/);
   const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
-  assert.match(strudelMainSrc, /superdoughNodeLifecycle\.stopWorkletNode\(node\)/);
+  assert.match(strudelMainSrc, /stopped = superdoughNodeLifecycle\.stopWorkletNode\(node\)/);
+  assert.match(strudelMainSrc, /if \(!stopped\)/);
   assert.match(strudelMainSrc, /postHostWorkletStop\(node\)/);
   assert.match(strudelMainSrc, /resetStrudelCutGroups\(\)/);
+
+  // 3b. stopWorkletNode() returns false on silent failure (non-worklet or missing port) so callers run fallback.
+  const { installSuperdoughAudioNodeLifecycleGuards } = await import("../../shared/strudel-sandbox.ts");
+  const silentRealm: Record<string, unknown> = {
+    AudioNode: class { disconnect() {} },
+    AudioWorkletNode: class { get port() { throw new Error("no port"); } },
+  };
+  const silentLifecycle = installSuperdoughAudioNodeLifecycleGuards(silentRealm);
+  assert.equal(silentLifecycle.stopWorkletNode({}), false, "stopWorkletNode must return false when stop did not succeed");
 
   // 4. Bridged AudioWorkletNode.prototype.port + postHostWorkletStop(): neutering the exposed
   //    node.port (simulating cross-origin top.postMessage(null, "*", [node.port])) cannot stop

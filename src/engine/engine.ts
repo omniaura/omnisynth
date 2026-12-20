@@ -673,7 +673,7 @@ export class AudioEngine {
   }
 
   async init(resume = true): Promise<void> {
-    if (resume && (!this.started || Tone.getContext().state === "suspended")) await Tone.start();
+    if (resume && (!this.started || Tone.getContext().state !== "running")) await Tone.start();
     this.prepareGraph();
   }
 

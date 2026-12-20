@@ -48,8 +48,9 @@ export default function Projects() {
   onMount(() => {
     const off = bridge()?.onProjectAction?.(action);
     if (off) onCleanup(off);
-    if (web && (location.hash || !["/project", "/project/"].includes(location.pathname))) {
+    if (web && (location.hash || (!["/project", "/project/"].includes(location.pathname) && location.pathname !== new URL(import.meta.env.BASE_URL, location.origin).pathname))) {
       void run(async () => {
+        if (!replace()) return;
         await paste(site + location.pathname + location.hash);
         document.title = store.songName() + " · OmniSynth";
       });

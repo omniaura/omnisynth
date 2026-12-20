@@ -1022,17 +1022,26 @@ function stopAndClearWorkletNodes(): void {
 // stereo monitor. Offline renders retain their full floating-point headroom.
 const curve = monitorCurve();
 let monitored: GainNode | undefined;
+let monitorTrim: GainNode | undefined;
+let monitorShaper: WaveShaperNode | undefined;
 function trackController() {
   const controller = getSuperdoughAudioController() as { output?: { destinationGain?: GainNode } } | undefined;
   superdoughNodeLifecycle.trackBusController(controller);
   const output = controller?.output?.destinationGain;
   if (!output || monitored === output) return;
+  if (monitored && monitorTrim && monitorShaper) {
+    try { monitored.disconnect(monitorTrim); } catch { /* already detached */ }
+    try { monitorTrim.disconnect(); } catch { /* already detached */ }
+    try { monitorShaper.disconnect(); } catch { /* already detached */ }
+  }
   const trim = new GainNode(output.context, { gain: 0.25 });
   const shaper = new WaveShaperNode(output.context, { curve, oversample: "4x" });
   trim.connect(shaper).connect(output.context.destination);
   output.connect(trim);
-  output.disconnect(output.context.destination);
   monitored = output;
+  monitorTrim = trim;
+  monitorShaper = shaper;
+  output.disconnect(output.context.destination);
 }
 
 function resetGlobalEffects(): void {

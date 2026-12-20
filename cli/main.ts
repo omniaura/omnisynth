@@ -4,6 +4,7 @@
  * composition on Ditto Router credits, and control of the running app
  * through its local bridge. See docs/CLI.md.
  */
+import { patches, defaults, instruments } from "../shared/voices.ts";
 import { parts, sections, styles, sketch, studioCode, fromBrief, type Sketch } from "../shared/studio.ts";
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, resolve, sep } from "node:path";
@@ -62,6 +63,8 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
       drums: { type: "string", description: "three comma-separated 16-step x/- rows for kick, snap, hats (14 steps for gallop)" },
       bpm: tempo.bpm,
       variation: { type: "number", description: "hook 0–3" },
+      ...Object.fromEntries(instruments.map(part => [part, { type: "string" as const, description: patches[part].join(", ") }])),
+      ...Object.fromEntries(Object.entries(defaults).map(([name, v]) => [name, { type: "number" as const, description: name === "reply" ? "hook octave answer 0–100 in drop loop or second song drop" : "sound 0–100 (default " + v + ")" }])),
       brightness: { type: "number", description: "tone 0–100" },
       levels: { type: "string", description: "comma-separated percentages 0–150 for " + parts.join(", ") },
       mute: { type: "string", description: "comma-separated parts" },
@@ -69,7 +72,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
       play: { type: "boolean", description: "replace the open Strudel draft and play (undoable)" },
       ...common,
     },
-    notes: "Try omnisynth studio --brief 'dreamy house 120 bpm' --play. Then use omnisynth call mix_studio --args '{\"solo\":[\"bass\",\"kick\"]}'.",
+    notes: "Try omnisynth studio --brief 'dreamy house 120 bpm' --bass reese --keys velvet --hook prism --bite 58 --play. Modify the active sketch with omnisynth call shape_studio --args '{\"part\":\"hook\",\"reply\":60}'. Then use omnisynth call mix_studio --args '{\"solo\":[\"bass\",\"kick\"]}'.",
   },
   render: {
     usage: "omnisynth render <file.strudel|.js|.omnisynth|.omnisynth.json> --out track.wav [flags]",
@@ -354,6 +357,8 @@ async function run(argv: string[]): Promise<number> {
         const section = (str(flags, "section") ?? prompt?.section ?? "song") as Sketch["section"];
         if (str(flags, "clips") !== undefined && section !== "song") throw Error("--clips requires --section song.");
         config = sketch({
+          ...Object.fromEntries(instruments.map(part => [part, str(flags, part) ?? prompt?.[part]])),
+          ...Object.fromEntries(Object.keys(defaults).map(name => [name, num(flags, name)])),
           style: prompt?.style ?? positionals[0] as Sketch["style"], section,
           bpm: num(flags, "bpm") ?? prompt?.bpm, variation: num(flags, "variation") ?? prompt?.variation, brightness: num(flags, "brightness") ?? prompt?.brightness,
           clips: str(flags, "clips")?.split(",").map(x => x.trim() ? Number(x) : NaN),

@@ -21,3 +21,12 @@
 .studio .studio-mix span { font:11px ui-monospace,monospace; }
 @media(max-width:1050px) { .studio .studio-mix {grid-template-columns:repeat(3,minmax(0,1fr));} }
 @media(max-width:640px) { .studio .studio-mix {padding:0 5px;} .studio .studio-mix>div {padding:6px 2px;} .studio .session-scroll button { min-height:32px; } }
+.studio .voice-rack {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,185px),1fr));gap:8px;padding:0 14px 12px;}
+.studio .voice {border-top:2px solid var(--lane);background:#ffffff07;padding:10px 12px;border-radius:6px;}
+.studio .voice label {display:flex;align-items:center;gap:8px;min-height:29px;text-transform:capitalize;font-size:12px;}
+.studio .voice strong {color:var(--lane);text-transform:uppercase;letter-spacing:.08em;font-size:11px;}
+.studio .voice select {margin-left:auto;text-transform:capitalize;min-width:90px;}
+.studio .voice span {width:42px;}
+.studio .voice input {flex:1;min-width:0;width:100%;accent-color:var(--lane);}
+.studio .voice output {width:25px;text-align:right;color:var(--lane);font:11px ui-monospace,monospace;}
+.studio .voice small {display:block;color:#b8b4c6;font-size:11px;line-height:1.3;margin-top:5px;}

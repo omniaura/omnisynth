@@ -1,3 +1,5 @@
+import { instruments as studioParts, patches, defaults } from "../../shared/voices";
+import { shapeStudio } from "../engine/strudel";
 import { parts, sections, styles, studioCode, readStudio, fromBrief } from "../../shared/studio";
 import { editTone } from "../lib/tone-history";
 import type { ChatToolDefinition } from "../../shared/ipc";
@@ -54,8 +56,15 @@ export function toolDefinitions(): ChatToolDefinition[] {
       mute: { type: "array", items: { type: "string", enum: parts } },
       solo: { type: "array", items: { type: "string", enum: parts } },
     }),
+    def("shape_studio", "Change a Studio voice, preserving the score and mix. Restarts active playback. Bass uses weight and bite, keys width and bloom, hook strike, echo and reply (octave answer in the drop loop or second song drop). Use original alone to reset a voice.", {
+      part: { type: "string", enum: studioParts },
+      patch: { type: "string", enum: ["original", ...Object.values(patches).flat()] },
+      ...Object.fromEntries(Object.keys(defaults).map(k => [k, { type: "number", minimum: 0, maximum: 100 }])),
+    }, ["part"]),
     def("studio_brief", "Play an offline sketch from keywords like warm, 7/8, lofi, 120 bpm, full song, no hats.", { text: { type: "string" } }, ["text"]),
     def("play_studio", "Replace the Strudel draft with an editable six-part sketch and play. Gallop is 7/8. Song is 48 bars. Supply full settings on each call. Read them in the first line of strudel_status code.", {
+      ...Object.fromEntries(studioParts.map(k => [k, { type: "string", enum: patches[k] }])),
+      ...Object.fromEntries(Object.keys(defaults).map(k => [k, { type: "number", minimum: 0, maximum: 100 }])),
       clips: { type: "array", description: "Eight song masks for 4,8,4,8,8,4,8,4 bars. Kick 1, snap 2, hats 4, bass 8, keys 16, hook 32.", items: { type: "integer", minimum: 0, maximum: 63 } },
       drums: { type: "array", description: "Kick, snap, hats strings, x or -, 16 steps (14 for gallop)", items: { type: "string" } },
       style: { type: "string", enum: styles }, section: { type: "string", enum: sections },
@@ -414,6 +423,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     await mixStudio(args);
     return JSON.stringify({ mix: readStudio(strudel.code()), transport: strudel.status() });
   }
+  if (name === "shape_studio") return JSON.stringify(await shapeStudio(args));
   if (name === "studio_brief") return strudel.evaluate(studioCode(fromBrief(String(args.text ?? ""))));
   if (name === "play_studio") {
     try { return await strudel.evaluate(studioCode(args)); } catch (error) { return `Error: ${errorMessage(error)}`; }

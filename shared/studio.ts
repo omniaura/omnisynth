@@ -1,8 +1,10 @@
+import { design, readSounds, instruments, patches, type Sounds } from "./voices.ts";
+
 // Offline sketches. The draft is the source of truth, including after undo or import.
 export const styles = ["house", "broken", "gallop", "afterglow"] as const;
 export const parts = ["kick", "snap", "hats", "bass", "keys", "hook"] as const;
 export const sections = ["song", "intro", "groove", "break", "drop", "outro"] as const;
-export type Sketch = {
+export type Sketch = Sounds & {
   style: typeof styles[number]; section: typeof sections[number]; bpm: number;
   clips?: number[]; drums?: string[];
   brightness: number; variation: number; levels: number[]; mute: string[]; solo: string[];
@@ -28,7 +30,7 @@ export function sketch(input: Partial<Sketch> = {}): Sketch {
     !drums.every(row => typeof row === "string" && row.length === (style === "gallop" ? 14 : 16) && /^[x-]+$/.test(row))))
     throw Error("Give kick, snap and hats grids using x for a hit and - for a rest (14 steps for gallop, otherwise 16).");
   return { style, section, bpm, brightness, variation, levels, mute, solo,
-    ...(clips && { clips }), ...(drums && { drums }) };
+    ...(clips && { clips }), ...(drums && { drums }), ...readSounds(input) };
 }
 
 export const blocks = ["Intro", "Groove", "Break", "Drop", "Groove", "Break", "Drop", "Outro"];
@@ -53,7 +55,9 @@ export function fromBrief(text: string): Sketch {
   const style = /7\/8|gallop|\bodd\b/.test(brief) ? "gallop" : /broken|hip.?hop|lo.?fi|downtempo/.test(brief)
     ? "broken" : /classic|jackin|house/.test(brief) ? "house" : "afterglow";
   const tempo = brief.match(/\b(\d{1,4})\s*bpm/);
-  return sketch({ style, bpm: tempo ? Number(tempo[1]) : undefined,
+  const sounds: Sounds = {};
+  for (const part of instruments) sounds[part] = patches[part].find(p => brief.split(/[^a-z]+/).includes(p));
+  return sketch({ ...sounds, style, bpm: tempo ? Number(tempo[1]) : undefined,
     section: /song|arrange|full/.test(brief) ? "song" : /intro/.test(brief) ? "intro" : "drop",
     brightness: /dark|warm|soft/.test(brief) ? 24 : /bright|shiny/.test(brief) ? 87 : 55,
     variation: /dream|float/.test(brief) ? 2 : /drive|club/.test(brief) ? 1 : 0,
@@ -80,6 +84,8 @@ export function studioCode(input: Partial<Sketch>): string {
   const lead = `<[${hook}] [${phrase(["eb5","c5","bb4","g4"])}] [${hook}] [${phrase(["ab4","g4","eb4","f4"])}]>`;
   const pickup = grid(odd ? [0,4,7,8,12] : slow ? [0,3,6,11,13] : [0,4,8,12,15], "sbd");
   const cutoff = 650 + brightness * 46;
+  let hookNotes = lead;
+  const chordNotes = 'note("<[ab3,c4,eb4,g4] [g3,bb3,d4,f4] [f3,ab3,c4,eb4] [g3,bb3,c4,eb4]>")';
   const voices = [
     `s("<[${kick}] [${kick}] [${kick}] [${pickup}]>").gain(.48)`,
     `stack(s("${grid(back,"white")}").hpf(1250).decay(.11).sustain(0).gain(.42), note("${grid(back,"d3")}").s("sine").decay(.085).sustain(0).gain(.29)).room(.1)`,
@@ -93,6 +99,7 @@ export function studioCode(input: Partial<Sketch>): string {
     const motif = ["c5 eb5 ab4 g4", "ab4 c5 f5 eb5", "g4 bb4 eb5 c5", "eb5 c5 ab4 f4"][variation].split(" ");
     const [a,b,c,d] = motif;
     const riff = `<[~ ~ ${a}@2 ~ ${b} ~ ${c}@2 ~ ~ ${d} ~ ~ ~ ~] [~ ${a}@2 ~ ~ ~ ${d} ~ ~ ${c}@3 ~ ~ ~ ~] [~ ~ ${a}@2 ~ ${b} ~ ${c}@2 ~ ~ ${d} ~ ~ ${b} ~] [${c}@3 ~ ~ ~ ${d} ~ ~ ~ f4@4 ~ ~]>`;
+    hookNotes = riff;
     voices[0] = 'stack(s("sbd*4").gain(.58),note("f1*4").s("sine").penv(17).pdecay(.026).decay(.125).sustain(0).gain(.38),s("white*4").hpf(1800).lpf(5100).decay(.007).sustain(0).gain(.18))';
     voices[1] = 'stack(s("~ white ~ white").hpf(980).lpf(7200).decay(.13).sustain(0).gain(.42),s("~ [white white white]@0.25 ~@0.75 ~ [white white white]@0.25 ~@0.75").bandf(1600).bpq(1.1).decay(.036).sustain(0).gain(.29),note("~ d3 ~ d3").s("triangle").decay(.11).sustain(0).gain(.24)).room(.18)';
     voices[2] = 'stack(s("white*16").hpf(7900).decay(".012 .017 .095 .019").sustain(0).pan(".44 .32 .55 .67").gain(".065 .048 .21 .055"),note("~ ~ ~ [d6 ~ a6 ~]").s("square").fm(4.2).fmh(3.74).hpf(5500).decay(.046).sustain(0).pan(.7).gain(.057))';
@@ -127,24 +134,33 @@ export function studioCode(input: Partial<Sketch>): string {
     }
     if (hits[1] > 4) voices[1] += `.mul(gain(${Math.sqrt(3 / hits[1])}))`;
   }
+  design(voices, config, "chords", "motif", bpm, cutoff);
   const lines = voices.map((voice, i) => {
     const name = parts[i];
     const level = mute.includes(name) || (solo.length && !solo.includes(name)) ? 0 : levels[i] / 100;
     return `const lane${i} = ${voice}.mul(gain(${level})).orbit(${i}) // ${name}`;
   });
   const scenes = ["24", "01234", "45", "012345", "124"];
-  const scene = (id: string) => "stack(" + [...id].map(i => "lane" + i).join(",") + ")";
+  const scene = (id: string, finalDrop: boolean = false) => {
+    const lanes = [...id].map(i => "lane" + i);
+    if (finalDrop && config.reply && id.includes("5")) {
+      // Use the hook's orbit and gain, including mute/solo and live fader moves.
+      lanes.push(`lane5.add(note(12)).late(${odd ? "3/14" : "3/16"}).mul(gain(${config.reply / 250}))`);
+    }
+    return "stack(" + lanes.join(",") + ")";
+  };
   const play = section === "song" && config.clips ?
     "arrange(" + config.clips.map((mask, i) => {
       const lanes = parts.map((_, j) => mask & (1 << j) ? String(j) : "").join("");
-      return `[${bars[i]}, ${lanes ? scene(lanes) : "silence"}]`;
+      return `[${bars[i]}, ${lanes ? scene(lanes, i === 6) : "silence"}]`;
     }).join(",\n  ") + ")" : section === "song" ?
-    "arrange(" + [0,1,2,3,1,2,3,4].map(i => `[${[4,8,4,8,4][i]}, ${scene(scenes[i])}]`).join(",\n  ") + ")" :
-    scene(scenes[sections.indexOf(section)-1]);
+    "arrange(" + [0,1,2,3,1,2,3,4].map((i, block) => `[${[4,8,4,8,4][i]}, ${scene(scenes[i], block === 6)}]`).join(",\n  ") + ")" :
+    scene(scenes[sections.indexOf(section)-1], section === "drop");
   return [prefix + JSON.stringify(config), odd ? "// @meter 7/8" : "// @meter 4/4", `setcpm(${bpm}/${odd ? 3.5 : 4})`, ...(style === "afterglow" ? [
     'const root = note("<[~ ~ f1 ~ ~ c2 f2 ~ ~ ~ f1 ~ ~ eb2 ~ c2] [~ ~ db2 ~ ~ ab1 db2 ~ ~ ~ db2 ~ ~ c2 ~ ab1] [~ ~ ab1 ~ ~ eb2 ab2 ~ ~ ~ ab1 ~ ~ c2 ~ eb2] [~ ~ eb2 ~ ~ bb1 eb2 ~ ~ ~ eb2 ~ ~ g1 ~ c2]>")',
     'const chords = note("<[ab3,c4,eb4,g4] [ab3,c4,db4,f4] [g3,bb3,c4,eb4] [g3,bb3,d4,f4]>").struct("<[~ ~ x ~ ~ ~ x ~ ~ ~ x ~ ~ x ~ ~] [~ ~ x ~ ~ x ~ ~ ~ ~ x ~ ~ ~ ~ ~] [~ ~ x ~ ~ ~ x ~ ~ x ~ ~ ~ ~ x ~] [~ ~ x ~ ~ ~ ~ ~ ~ ~ x ~ ~ x ~ ~]>")',
-  ] : [`const root = note("${bass}")`]), ...lines, play].join("\n");
+  ] : [`const root = note("${bass}")`, ...(config.keys ? ["const chords = " + chordNotes] : [])]),
+    ...(config.hook ? [`const motif = note("${hookNotes}")`] : []), ...lines, play].join("\n");
 }
 
 export function readStudio(code: string): Sketch | undefined {

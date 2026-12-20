@@ -1,3 +1,4 @@
+import { reshape } from "../../shared/voices";
 import { readStudio, sketch, studioCode, gains, type Sketch } from "../../shared/studio";
 import { createMemo, createRoot, createSignal } from "solid-js";
 import { bridge } from "../agent/client";
@@ -435,6 +436,18 @@ function dryScore(s: Sketch) {
   return studioCode({ ...s, levels: s.levels.map(() => 100), mute: [], solo: [] });
 }
 let runningScore = "";
+
+export async function shapeStudio(change: Record<string, unknown>) {
+  projectHistory.check();
+  const current = readStudio(code());
+  if (!current || selected() !== "strudel" || evaluating()) throw Error("Select a Studio sketch first.");
+  const next = studioCode({ ...reshape(current, change), bpm: override()?.bpm ?? current.bpm });
+  if (next !== code()) {
+    if (status().playing) await evaluateStrudel(next);
+    else setStrudelCode(next);
+  }
+  return readStudio(next);
+}
 
 export function mixStudio(change: Pick<Partial<Sketch>, "levels" | "mute" | "solo">, group?: object) {
   projectHistory.check();

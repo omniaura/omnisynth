@@ -41,3 +41,26 @@ test("house briefs respect the selected style and reject unused clip masks", () 
   assert.equal(config?.style, "house");
   assert.throws(() => execFileSync(process.execPath, [...args, "--clips", "1,2,3,4,5,6,7,8"], {stdio:"pipe"}), /requires --section song/);
 });
+
+test("Studio voice flags and keywords make the same editable score", async () => {
+  const { reshape } = await import("../../shared/voices.ts");
+  const cli = (...args: string[]) => execFileSync(process.execPath, ["cli/omnisynth.mjs", "studio", ...args], { encoding: "utf8" }).trimEnd();
+  const knobs = ["--weight", "66", "--strike", "0", "--reply", "70"];
+  const code = cli("afterglow", "--bass", "reese", "--keys", "tines", "--hook", "ember", ...knobs);
+  assert.equal(code, cli("--brief", "full afterglow reese tines ember", ...knobs));
+  const config = readStudio(code)!;
+  assert.equal(config.strike, 0);
+  assert.equal(config.weight, 66);
+  assert.equal(config.keys, "tines");
+  assert.equal(code.match(/late\(3\/16\)/g)?.length, 1);
+  const original = sketch({ style:"afterglow" });
+  const reset = ["bass","keys","hook"].reduce((s, part) => reshape(s, {part, patch:"original"}), config);
+  assert.equal(studioCode(reset), studioCode(original));
+  assert.throws(() => reshape(config, {part:"bass", width:100}));
+  assert.throws(() => sketch({hook:"sine"}));
+  assert.throws(() => sketch({bite:-1}));
+  assert.throws(() => sketch({width:101}));
+  assert.throws(() => sketch({echo:NaN}));
+  assert.throws(() => sketch({reply:Infinity}));
+  assert.equal(sketch({bloom:0}).keys, "velvet");
+});

@@ -171,3 +171,25 @@ stopped. Imported visuals remain in the editor until you run them. Use Save
 project for a permanent file. Recovery keeps one session up to one million
 JSON characters when local storage has room. Recent edits can be lost on a
 crash. Web share links open their own projects.
+
+## Shape a Studio sound
+
+Open **Sound** on a sketch. Select a patch to unlock its controls. **Original**
+restores that part's original instrument. Sound edits restart an active pattern.
+Faders, mute and solo still move without restarting.
+
+| Part | Patches | Controls |
+| --- | --- | --- |
+| Bass | Rubber, Reese, Hollow | Weight sets the centered sub level. Bite controls the filter envelope and Rubber's FM attack. |
+| Keys | Velvet, Tines, Choir | Width spreads and detunes two layers. Bloom shapes the filter swell, release and room. |
+| Hook | Prism, Reed, Ember | Strike mixes in a short FM transient. Echo sends to a dotted eighth delay. Reply adds an octave answer three sixteenths later in the drop loop or second song drop. |
+
+Try **reese tines ember 126 bpm** in Sketch keywords, or use the same names
+with the CLI. All controls range from 0 to 100. A control without a patch
+selects the first patch for that part.
+
+```sh
+omnisynth studio afterglow --section drop --bass reese --bite 67 --keys tines --hook ember --reply 83 --play
+omnisynth call shape_studio --args '{"part":"keys","bloom":70,"width":85}'
+omnisynth call shape_studio --args '{"part":"keys","patch":"original"}'
+```

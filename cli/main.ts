@@ -351,11 +351,13 @@ async function run(argv: string[]): Promise<number> {
         const brief = str(flags, "brief");
         const prompt = brief === undefined ? undefined : fromBrief(brief);
         if (prompt && positionals.length) throw Error("Choose a style or --brief.");
+        const section = (str(flags, "section") ?? prompt?.section ?? "song") as Sketch["section"];
+        if (str(flags, "clips") !== undefined && section !== "song") throw Error("--clips requires --section song.");
         config = sketch({
-          style: prompt?.style ?? positionals[0] as Sketch["style"], section: (str(flags, "section") ?? prompt?.section) as Sketch["section"],
+          style: prompt?.style ?? positionals[0] as Sketch["style"], section,
           bpm: num(flags, "bpm") ?? prompt?.bpm, variation: num(flags, "variation") ?? prompt?.variation, brightness: num(flags, "brightness") ?? prompt?.brightness,
           clips: str(flags, "clips")?.split(",").map(x => x.trim() ? Number(x) : NaN),
-          drums: str(flags, "drums")?.split(","),
+          drums: str(flags, "drums")?.split(",").map(row => row.trim()),
           levels: str(flags, "levels")?.split(",").map(x => x.trim() ? Number(x) : NaN) ?? prompt?.levels,
           mute: str(flags, "mute")?.split(",") ?? prompt?.mute, solo: str(flags, "solo")?.split(","),
         });

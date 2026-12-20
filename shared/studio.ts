@@ -51,7 +51,7 @@ export function fromBrief(text: string): Sketch {
   const brief = text.toLowerCase().trim();
   if (!brief || brief.length > 240) throw Error("Describe a beat in 1–240 characters.");
   const style = /7\/8|gallop|odd/.test(brief) ? "gallop" : /broken|hip.?hop|lo.?fi|downtempo/.test(brief)
-    ? "broken" : /classic|jackin/.test(brief) ? "house" : "afterglow";
+    ? "broken" : /classic|jackin|house/.test(brief) ? "house" : "afterglow";
   const tempo = brief.match(/\b(\d{1,4})\s*bpm/);
   return sketch({ style, bpm: tempo ? Number(tempo[1]) : undefined,
     section: /song|arrange|full/.test(brief) ? "song" : /intro/.test(brief) ? "intro" : "drop",

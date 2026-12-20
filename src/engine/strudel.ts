@@ -124,7 +124,8 @@ function update(value: Record<string, unknown>): void {
   setStatus((previous) => ({
     ...previous,
     cycle: typeof value.cycle === "number" && Number.isFinite(value.cycle) ? Math.max(0, value.cycle) : previous.cycle,
-    meters: Array.isArray(value.meters) && value.meters.length === 6 && value.meters.every(x => Number.isFinite(x) && x >= 0) ? value.meters : [],
+    meters: value.playing === false ? [] : value.meters === undefined ? previous.meters :
+      Array.isArray(value.meters) && value.meters.length === 6 && value.meters.every(x => Number.isFinite(x) && x >= 0) ? value.meters : [],
     playing: typeof value.playing === "boolean" ? value.playing : previous.playing,
     cps: typeof value.cps === "number" && value.cps >= 1 / 60 && value.cps <= 32 ? value.cps : previous.cps,
     error: value.error === null ? null : typeof value.error === "string" ? value.error.slice(0, 2000) : previous.error,

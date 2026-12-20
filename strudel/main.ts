@@ -1050,11 +1050,18 @@ function trackController() {
 
 type Strip = { node: GainNode; meter: AnalyserNode };
 let strips: Strip[] = [];
+function disconnectMeters() {
+  for (const { node, meter } of strips) {
+    try { node.disconnect(meter); } catch { /* orbit already detached */ }
+  }
+  strips = [];
+}
 function setMix(levels: unknown, initial: boolean) {
   if (!Array.isArray(levels) || levels.length !== 6 || !levels.every(x => typeof x === "number" && _isFinite(x) && x >= 0 && x <= 1.5))
     throw new _Error("Expected six channel levels.");
   if (initial) {
     const controller = getSuperdoughAudioController() as { getOrbit(id: number, channels: number[]): { output: GainNode } };
+    disconnectMeters();
     strips = levels.map((_, i) => {
       const node = controller.getOrbit(i, [0, 1]).output;
       const meter = node.context.createAnalyser();
@@ -1071,7 +1078,7 @@ function setMix(levels: unknown, initial: boolean) {
 }
 
 function resetGlobalEffects(): void {
-  strips = [];
+  disconnectMeters();
   try {
     rawResetGlobalEffects();
   } finally {

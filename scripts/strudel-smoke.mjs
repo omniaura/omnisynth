@@ -46,7 +46,7 @@ try {
   const uiCode = JSON.parse(await tool("strudel_status")).code;
   const agent = JSON.parse(await tool("play_studio", { style: "gallop", section: "song", mute: ["keys"] }));
   assert.equal(agent.code, uiCode);
-  await tool("studio_brief", { text: "warm house 122 bpm" });
+  await tool("studio_brief", { text: "warm afterglow 122 bpm" });
   const studioState = async () => JSON.parse(await tool("strudel_status"));
   await page.waitForTimeout(2800);
   const beforeSolo = await studioState();

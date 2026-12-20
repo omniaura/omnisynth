@@ -26,11 +26,18 @@ test("all sketches round trip and reject malformed controls", () => {
 test("offline briefs, drum grids and clip edits survive a CLI round trip", () => {
   const drums = ["x-----x---x-x---", "----x-------x--x", "x-x-x-x-x-x-x-x-"];
   const clips = [20,31,48,63,27,32,61,18];
-  const code = execFileSync(process.execPath, ["cli/omnisynth.mjs", "studio", "--brief", "warm dreamy house full song 118 bpm no hats", "--clips", clips.join(","), "--drums", drums.join(",")], { encoding: "utf8" });
+  const code = execFileSync(process.execPath, ["cli/omnisynth.mjs", "studio", "--brief", "warm dreamy afterglow full song 118 bpm no hats", "--clips", clips.join(","), "--drums", drums.join(", ")], { encoding: "utf8" });
   assert.deepEqual(readStudio(code), sketch({ style: "afterglow", section: "song", bpm: 118, brightness: 24, variation: 2, mute: ["hats"], clips, drums }));
   assert.match(code, /penv\(17\)/);
   assert.throws(() => sketch({ clips: [64,...clips.slice(1)] }));
   assert.throws(() => sketch({ clips: [] }));
   assert.throws(() => sketch({ style: "gallop", drums }));
   assert.throws(() => sketch({ drums: drums.map(x => x.replace("x","?")) }));
+});
+
+test("house briefs respect the selected style and reject unused clip masks", () => {
+  const args = ["cli/omnisynth.mjs", "studio", "--brief", "dreamy house 120 bpm"];
+  const config = readStudio(execFileSync(process.execPath, args, { encoding: "utf8" }));
+  assert.equal(config?.style, "house");
+  assert.throws(() => execFileSync(process.execPath, [...args, "--clips", "1,2,3,4,5,6,7,8"], {stdio:"pipe"}), /requires --section song/);
 });

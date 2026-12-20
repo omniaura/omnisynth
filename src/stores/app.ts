@@ -226,6 +226,12 @@ export const store = createRoot(() => {
     setComposerOpen,
     songName,
     setSongName,
+    setToneBpm(value: number) {
+      engine.setBPM(value);
+      // A commit and its Undo can fit inside one 48 ms engine notification.
+      // In that case reconciliation sees no change and leaves the typed text.
+      setSong("bpm", engine.bpm);
+    },
     toast,
     showToast,
     view,

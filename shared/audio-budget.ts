@@ -428,6 +428,7 @@ function ensureWorkletPortBridge(node: object, realPort: MessagePort): MessagePo
       if (fromWorkletCount >= MAX_WORKLET_TO_MAIN_MESSAGES) return;
       const data = _MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, ev, []) : (ev as MessageEvent).data;
       const msgBytes = estimateWorkletMessageBytes(data, MAX_WORKLET_TO_MAIN_MSG_BYTES);
+      fromWorkletCount++;
       if (msgBytes > MAX_WORKLET_TO_MAIN_MSG_BYTES || fromWorkletBytes + msgBytes > MAX_WORKLET_TO_MAIN_TOTAL_BYTES) {
         return;
       }

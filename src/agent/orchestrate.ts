@@ -164,8 +164,8 @@ export function formatProjectToolConfirm(name: string, args: Record<string, unkn
   if (name === "import_project_link" && args.confirm === true) {
     const rawLink = typeof args.link === "string" ? args.link.trim() : "";
     if (!rawLink) return null;
-    const display = rawLink.replace(/[\u0000-\u001f\u007f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, "").slice(0, 240);
-    const suffix = rawLink.length > 240 ? "…" : "";
+    const display = rawLink.replace(/[\u0000-\u001f\u007f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, "");
+    const suffix = "";
     return (
       `Producer wants to open an OmniSynth project link and replace the current project:\n\n${display}${suffix}\n\n` +
       "Hosted links fetch data from share.omnisynth.music. Only approve links you trust. Playback and visuals will stay stopped until you run them."

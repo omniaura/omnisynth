@@ -3318,4 +3318,9 @@ test("Pass 74: Hydra gates o0/s0.tick() behind host tickFrame(), caps static sou
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
   assert.equal(run.status, 0, `Hydra Pass 74 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /HYDRA_PASS74_OK/);
+
+  // Verify hydra/main.ts defers locking source.resize so hardenHydraRuntime() wraps & accounts s0..s3.resize().
+  const hydraMainSrc = read("hydra/main.ts");
+  assert.match(hydraMainSrc, /capResize\(synth\[`s\$\{i\}`\] as object \| undefined, true\)/);
+  assert.match(hydraMainSrc, /for \(const targets of \[hydraRec\.s, synth\.s\]\) \{\s*if \(_isArray\(targets\)\) targets\.forEach\(\(t\) => capResize\(t as object, true\)\);/);
 });

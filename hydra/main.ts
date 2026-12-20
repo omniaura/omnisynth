@@ -404,6 +404,10 @@ const wrapMethodCapped = (target: object, method: "resize" | "setResolution", lo
   if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
   const orig = desc.value as (this: unknown, w: number, h: number) => unknown;
   const wrappedMethod = function (this: unknown, w: unknown, h: unknown) {
+    // Check per-sketch/per-frame resize budget before `setResolution()` mutates `canvas.width/height`.
+    // Individual `o0..o3.resize()` and `s0..s3.resize()` calls are wrapped and accounted by
+    // `hardenHydraRuntime()` (with `deferLock = true` below); internal `fbo.resize()` handles are
+    // hidden behind `hostOutputResourceDepth` and invoked only from accounted `output.resize()`.
     if (method === "setResolution") checkResizeAllowed?.("Hydra setResolution()");
     return _ReflectApply(orig, this, [capDim(w, readCanvasWidth()), capDim(h, readCanvasHeight())]);
   };
@@ -420,11 +424,11 @@ const wrapMethodCapped = (target: object, method: "resize" | "setResolution", lo
   }
   seen.add(method);
 };
-const capResize = (obj: object | null | undefined, deferOutputLock = false) => {
+const capResize = (obj: object | null | undefined, deferLock = false) => {
   if (!obj || typeof obj !== "object") return;
   const proto = _ObjectGetPrototypeOf(obj) as object | null;
-  if (proto && proto !== Object.prototype) wrapMethodCapped(proto, "resize", !deferOutputLock);
-  wrapMethodCapped(obj, "resize", !deferOutputLock);
+  if (proto && proto !== Object.prototype) wrapMethodCapped(proto, "resize", !deferLock);
+  wrapMethodCapped(obj, "resize", !deferLock);
   const fbos = (obj as { fbos?: unknown }).fbos;
   if (_isArray(fbos)) {
     for (let i = 0; i < fbos.length; i++) {

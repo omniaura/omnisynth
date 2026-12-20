@@ -1662,7 +1662,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
   const eventSource = _MessageEventSourceGet ? _ReflectApply(_MessageEventSourceGet, msgEvent, []) : msgEvent.source;
   const eventOrigin = _MessageEventOriginGet ? (_ReflectApply(_MessageEventOriginGet, msgEvent, []) as string) : msgEvent.origin;
   const eventData = (_MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, msgEvent, []) : msgEvent.data) as
-    | { channel?: unknown; id?: unknown; action?: unknown; code?: unknown; operation?: unknown; cps?: unknown }
+    | { channel?: unknown; id?: unknown; action?: unknown; code?: unknown; operation?: unknown; cps?: unknown; allowBudgetReset?: unknown }
     | null
     | undefined;
   if (
@@ -1673,7 +1673,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
     return;
   }
   if (_ReflectApply(_SetHas, DEV_PARENTS, [eventOrigin]) as boolean) replyOrigin = eventOrigin;
-  const { id, action, code, operation, cps } = eventData;
+  const { id, action, code, operation, cps, allowBudgetReset } = eventData;
   if (typeof id !== "number" || !_isSafeInteger(id) || typeof operation !== "number" || !_isSafeInteger(operation)) return;
   if (action === "dispose") {
     _ReflectApply(_PromiseThen, dispose(), [
@@ -1756,6 +1756,9 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       }
       if (globalScrubCorrupted) {
         throw new PatternSafetyError("Strudel sandbox globals could not be restored; frame reset required.");
+      }
+      if (allowBudgetReset === true && preEvalBudgetHigh) {
+        throw new PatternSafetyError("Strudel audio budget exhausted by prior evaluation; frame reset required.");
       }
       lastEditedPattern = null;
       loaderCallsInEval = 0;

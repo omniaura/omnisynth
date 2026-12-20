@@ -272,7 +272,13 @@ function resetFrame(ownedFrame: HTMLIFrameElement | null, operation: number, rea
   setStatus((state) => ({ ...state, playing: false, rms: 0, bands: [0, 0, 0, 0] }));
 }
 
-async function request(action: "evaluate" | "stop" | "tempo", source?: string, operation = revision, cps?: number | null): Promise<unknown> {
+async function request(
+  action: "evaluate" | "stop" | "tempo",
+  source?: string,
+  operation = revision,
+  cps?: number | null,
+  allowBudgetReset?: boolean,
+): Promise<unknown> {
   await initialize();
   if (operation !== revision) throw new Error("Superseded by a newer transport command.");
   const id = ++nextID;
@@ -287,7 +293,10 @@ async function request(action: "evaluate" | "stop" | "tempo", source?: string, o
       reject(error);
     }, action === "stop" ? 2000 : 15000);
     pending.set(id, { operation, resolve, reject, timer });
-    ownedFrame.contentWindow!.postMessage({ channel: "omnisynth-strudel", id, operation, action, code: source, cps }, origin);
+    ownedFrame.contentWindow!.postMessage(
+      { channel: "omnisynth-strudel", id, operation, action, code: source, cps, allowBudgetReset },
+      origin,
+    );
   });
 }
 
@@ -402,7 +411,7 @@ async function runCode(): Promise<string> {
     if (ticket !== revision) throw new Error("Strudel evaluation was cancelled.");
     let reply: { sourceCps?: number };
     try {
-      reply = await request("evaluate", value, ticket, tempo ? tempo.bpm / (60 * tempo.beats) : undefined) as { sourceCps?: number };
+      reply = await request("evaluate", value, ticket, tempo ? tempo.bpm / (60 * tempo.beats) : undefined, true) as { sourceCps?: number };
     } catch (firstErr) {
       const flagged = firstErr as (Error & { resetRequired?: boolean }) | null;
       // If a *previous* timed-out evaluation wedged the old iframe (`evalInFlight > 0`), or
@@ -416,7 +425,7 @@ async function runCode(): Promise<string> {
       ) {
         await initialize();
         if (ticket !== revision) throw new Error("Strudel evaluation was cancelled.");
-        reply = await request("evaluate", value, ticket, tempo ? tempo.bpm / (60 * tempo.beats) : undefined) as { sourceCps?: number };
+        reply = await request("evaluate", value, ticket, tempo ? tempo.bpm / (60 * tempo.beats) : undefined, false) as { sourceCps?: number };
       } else {
         throw firstErr;
       }

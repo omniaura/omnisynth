@@ -372,6 +372,22 @@ const _WeakMapDelete = WeakMap.prototype.delete;
 const _WeakSet = WeakSet;
 const _WeakSetAdd = WeakSet.prototype.add;
 const _WeakSetHas = WeakSet.prototype.has;
+const protectedWorkletPorts = new _WeakSet<object>();
+
+/**
+ * Mark an `AudioWorkletNode.prototype.port` instance as host-protected so untrusted code
+ * cannot disentangle it via `MessagePort.prototype.close()` or `structuredClone` /
+ * `postMessage` transfer lists before epoch teardown posts `"__omnisynth_stop__"`.
+ */
+export function registerProtectedWorkletPort(port: unknown): void {
+  if (port && typeof port === "object") {
+    _ReflectApply(_WeakSetAdd, protectedWorkletPorts, [port]);
+  }
+}
+
+export function isProtectedWorkletPort(port: unknown): boolean {
+  return Boolean(port && typeof port === "object" && _ReflectApply(_WeakSetHas, protectedWorkletPorts, [port]));
+}
 const _WeakRef = typeof WeakRef === "function" ? WeakRef : null;
 const _WeakRefDeref = _WeakRef ? _ObjectGetOwnPropertyDescriptor(_WeakRef.prototype, "deref")?.value : undefined;
 const _FinalizationRegistry = typeof FinalizationRegistry === "function" ? FinalizationRegistry : null;
@@ -8435,7 +8451,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   // JS `MessagePort.prototype.postMessage` guards and clones `ImageBitmap`/`ImageData` chunks
   // outside `graphicsBudget`.
   const isBlockedTransferItem = (v: unknown): boolean =>
-    isBlockedGraphicsCloneSurface(v) || isNativeTransferableStream(v);
+    isBlockedGraphicsCloneSurface(v) || isNativeTransferableStream(v) || isProtectedWorkletPort(v);
 
   const releaseClonedGraphicsSurface = (v: unknown): void => {
     if (isNativeImageBitmap(v) && origImageBitmapClose) {

@@ -153,6 +153,18 @@ const _WeakSetHas = WeakSet.prototype.has;
 const _EventTargetAddEventListener = EventTarget.prototype.addEventListener;
 const _AudioNodeContextGet =
   typeof AudioNode !== "undefined" ? _ObjectGetOwnPropertyDescriptor(AudioNode.prototype, "context")?.get : undefined;
+const _AudioNodeDisconnect =
+  typeof AudioNode !== "undefined" && typeof AudioNode.prototype.disconnect === "function"
+    ? AudioNode.prototype.disconnect
+    : undefined;
+const _AudioWorkletNodePortGet =
+  typeof AudioWorkletNode !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(AudioWorkletNode.prototype, "port")?.get
+    : undefined;
+const _MessagePortPostMessage =
+  typeof MessagePort !== "undefined" && typeof MessagePort.prototype.postMessage === "function"
+    ? MessagePort.prototype.postMessage
+    : undefined;
 const _AudioContextClose =
   typeof AudioContext !== "undefined" && typeof AudioContext.prototype.close === "function"
     ? AudioContext.prototype.close
@@ -228,6 +240,7 @@ let inQueryArcDepth = 0;
 let trackUntrustedContexts = false;
 const untrustedAudioContexts = new _Map<AudioContext, (() => void) | undefined>();
 const untrustedOfflineDrains = new _Map<OfflineAudioContext, () => void>();
+const activeWorkletNodes = new _Set<AudioWorkletNode>();
 let globalBaselineScrubber: GlobalBaselineScrubber | null = null;
 let globalDefineGuard: { enable(): void; scrubBlockedProtos(): void } | null = null;
 const MAX_EVAL_TIMERS = 64;
@@ -273,6 +286,9 @@ installAudioAllocationGuards({
     if (!trackUntrustedContexts || !drainUntrusted) return;
     _ReflectApply(_MapSet, untrustedOfflineDrains, [ctx, drainUntrusted]);
   },
+  onWorkletNodeCreated: (_name, node) => {
+    _ReflectApply(_SetAdd, activeWorkletNodes, [node]);
+  },
   onConvolverBufferSet(node, value) {
     if (value) _ReflectApply(_SetDelete, awaitingIR, [node]);
   },
@@ -300,7 +316,37 @@ _ReflectApply(_EventTargetAddEventListener, document, [
 ]);
 let scopedListeners: { activate: () => void; resetEpoch: () => void } = { activate: () => {}, resetEpoch: () => {} };
 
+function stopAndClearCliWorkletNodes(): void {
+  const iter = _ReflectApply(_SetValues, activeWorkletNodes, []) as IterableIterator<AudioWorkletNode>;
+  const snapshot: AudioWorkletNode[] = [];
+  for (;;) {
+    const step = _ReflectApply(_SetIterNext, iter, []) as IteratorResult<AudioWorkletNode>;
+    if (step.done) break;
+    if (step.value) snapshot[snapshot.length] = step.value;
+  }
+  _ReflectApply(_SetClear, activeWorkletNodes, []);
+  for (let i = 0; i < snapshot.length; i++) {
+    const node = snapshot[i];
+    try {
+      if (_AudioNodeDisconnect) _ReflectApply(_AudioNodeDisconnect, node, []);
+    } catch {
+      /* ignore */
+    }
+    try {
+      const port = _AudioWorkletNodePortGet
+        ? (_ReflectApply(_AudioWorkletNodePortGet, node, []) as MessagePort | undefined)
+        : undefined;
+      if (port && _MessagePortPostMessage) {
+        _ReflectApply(_MessagePortPostMessage, port, ["__omnisynth_stop__"]);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 function closeUntrustedCliContexts(): void {
+  stopAndClearCliWorkletNodes();
   const iter = _ReflectApply(_MapEntries, untrustedAudioContexts, []) as IterableIterator<[AudioContext, (() => void) | undefined]>;
   for (;;) {
     const step = _ReflectApply(_MapIterNext, iter, []) as IteratorResult<[AudioContext, (() => void) | undefined]>;
@@ -1581,7 +1627,11 @@ scopedListeners = installScopedEventListeners({
 scopedAddEventListener = EventTarget.prototype.addEventListener;
 // Harden Superdough bus-modulator fan-out teardown and disable cross-context nodePools reuse
 // BEFORE lockWebAudioPrototypes() seals AudioNode.prototype.{connect,disconnect}.
-const superdoughNodeLifecycle = installSuperdoughAudioNodeLifecycleGuards();
+const superdoughNodeLifecycle = installSuperdoughAudioNodeLifecycleGuards(globalThis as unknown as Record<string, unknown>, {
+  onWorkletDisconnected: (node) => {
+    _ReflectApply(_SetDelete, activeWorkletNodes, [node]);
+  },
+});
 // Seal Web Audio constructors, prototypes, and EventTarget listener hooks after all host
 // wrappers (`installAudioAllocationGuards`, `onended`/`addEventListener`, `createReverb`, `superdoughNodeLifecycle`) are installed.
 lockWebAudioPrototypes();

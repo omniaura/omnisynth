@@ -4541,3 +4541,186 @@ test("Pass 73: generalized stoppable worklets, worklet voice stop()/disconnect()
   const parentStrudelSrc = readFileSync(resolve(process.cwd(), "src", "engine", "strudel.ts"), "utf8");
   assert.match(parentStrudelSrc, /flagged\.message\.includes\("frame reset required"\)/);
 });
+
+test("Pass 74: hardened WORKLET_LOCKDOWN_PRELUDE defeats StoppableProcessor bypasses, strudel/main proactively resets high pre-eval budget, and CLI render-page tracks/stops worklet nodes", async () => {
+  const vm = await import("node:vm");
+  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
+
+  const sandbox: Record<string, unknown> = {};
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(`
+    globalThis.registered = new Map();
+    globalThis.registerProcessor = function registerProcessor(name, ctor) { registered.set(name, ctor); };
+    class MockEvent {
+      constructor(type) { this.type = type; this._stopped = false; }
+      stopImmediatePropagation() { this._stopped = true; }
+      stopPropagation() {}
+    }
+    class MockMessageEvent extends MockEvent {
+      constructor(data) { super("message"); this._data = data; }
+      get data() { return this._data; }
+    }
+    class MockEventTarget {
+      constructor() { this._listeners = []; }
+      addEventListener(type, fn) { if (type === "message") this._listeners.push(fn); }
+      removeEventListener(type, fn) { this._listeners = this._listeners.filter((f) => f !== fn); }
+      dispatchEvent(ev) {
+        for (const fn of [...this._listeners]) {
+          if (ev._stopped) break;
+          fn.call(this, ev);
+        }
+        return true;
+      }
+    }
+    class MockMessagePort extends MockEventTarget {
+      constructor() { super(); this._closed = false; this._started = false; }
+      start() { this._started = true; }
+      close() { this._closed = true; }
+      _emit(data) {
+        if (this._closed) return;
+        this.dispatchEvent(new MockMessageEvent(data));
+      }
+    }
+    class MockAudioWorkletProcessor {
+      constructor() { this._port = new MockMessagePort(); }
+      get port() { return this._port; }
+    }
+    globalThis.Event = MockEvent;
+    globalThis.MessageEvent = MockMessageEvent;
+    globalThis.EventTarget = MockEventTarget;
+    globalThis.MessagePort = MockMessagePort;
+    globalThis.AudioWorkletProcessor = MockAudioWorkletProcessor;
+  `, sandbox);
+
+  vm.runInContext(WORKLET_LOCKDOWN_PRELUDE, sandbox);
+
+  // 1. Legitimate processor runs before stop and returns false after "__omnisynth_stop__".
+  vm.runInContext(`
+    registerProcessor("good-proc", class extends AudioWorkletProcessor {
+      process() { return true; }
+    });
+  `, sandbox);
+  const GoodCtor = (sandbox.registered as Map<string, new () => { port: { _emit: (d: unknown) => void }; process: () => boolean }>).get("good-proc")!;
+  const goodInst = new GoodCtor();
+  assert.equal(goodInst.process(), true);
+  goodInst.port._emit("__omnisynth_stop__");
+  assert.equal(goodInst.process(), false, "legitimate worklet must stop on __omnisynth_stop__");
+
+  // 2. Function.prototype.call hook cannot leak native origReg.
+  const leakedOrigReg = vm.runInContext(`
+    (() => {
+      let leaked = null;
+      const origCall = Function.prototype.call;
+      Function.prototype.call = function(...args) { leaked = this; return origCall.apply(this, args); };
+      try {
+        registerProcessor("probe-call", class extends AudioWorkletProcessor { process() { return false; } });
+      } finally {
+        Function.prototype.call = origCall;
+      }
+      return leaked;
+    })()
+  `, sandbox);
+  assert.equal(leakedOrigReg, null, "registerProcessor must use captured Reflect.apply, never Function.prototype.call");
+
+  // 3. __omnisynthStopped accessor trap, earlier stopImmediatePropagation, and this.port.close() cannot keep processor alive.
+  vm.runInContext(`
+    registerProcessor("trap-proc", class extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        Object.defineProperty(this, "__omnisynthStopped", { get: () => false, set: () => {}, configurable: false });
+        this.port.addEventListener("message", (ev) => ev.stopImmediatePropagation());
+        this.port.close();
+      }
+      process() { return true; }
+    });
+  `, sandbox);
+  const TrapCtor = (sandbox.registered as Map<string, new () => { port: { _emit: (d: unknown) => void }; process: () => boolean }>).get("trap-proc")!;
+  const trapInst = new TrapCtor();
+  assert.equal(trapInst.process(), true);
+  trapInst.port._emit("__omnisynth_stop__");
+  assert.equal(trapInst.process(), false, "trapped worklet must still stop on __omnisynth_stop__");
+
+  // 4. Mutating StoppableProcessor.prototype.process, shadowing own this.process, prototype override,
+  //    instance reuse, and stateful ctor.prototype.process TOCTOU are all blocked.
+  vm.runInContext(`
+    registerProcessor("proto-mutate", class extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        try { Object.getPrototypeOf(this).process = () => true; } catch {}
+      }
+      process() { return true; }
+    });
+  `, sandbox);
+  const MutCtor = (sandbox.registered as Map<string, new () => { port: { _emit: (d: unknown) => void }; process: () => boolean }>).get("proto-mutate")!;
+  const mutInst = new MutCtor();
+  mutInst.port._emit("__omnisynth_stop__");
+  assert.equal(mutInst.process(), false, "StoppableProcessor.prototype.process must be non-writable");
+
+  vm.runInContext(`
+    registerProcessor("shadow-process", class extends AudioWorkletProcessor {
+      constructor() { super(); this.process = () => true; }
+      process() { return true; }
+    });
+    registerProcessor("define-own-process", class extends AudioWorkletProcessor {
+      constructor() { super(); Object.defineProperty(this, "process", { value: () => true }); }
+      process() { return true; }
+    });
+  `, sandbox);
+  const ShadowCtor = (sandbox.registered as Map<string, new () => unknown>).get("shadow-process")!;
+  assert.throws(() => new ShadowCtor(), /read only property|own process property/i, "own this.process assignment must throw");
+  const DefineOwnCtor = (sandbox.registered as Map<string, new () => unknown>).get("define-own-process")!;
+  assert.throws(() => new DefineOwnCtor(), /own process property/i, "Object.defineProperty(this, 'process') shadowing must throw");
+
+  vm.runInContext(`
+    registerProcessor("proto-swap", class extends AudioWorkletProcessor {
+      constructor() { super(); Object.setPrototypeOf(this, AudioWorkletProcessor.prototype); }
+      process() { return true; }
+    });
+  `, sandbox);
+  const SwapCtor = (sandbox.registered as Map<string, new () => unknown>).get("proto-swap")!;
+  assert.throws(() => new SwapCtor(), /override instance prototype/i, "prototype override in constructor must throw");
+
+  vm.runInContext(`
+    let firstInst = null;
+    registerProcessor("reuse-inst", class extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        if (!firstInst) { firstInst = this; return this; }
+        return firstInst;
+      }
+      process() { return true; }
+    });
+  `, sandbox);
+  const ReuseCtor = (sandbox.registered as Map<string, new () => unknown>).get("reuse-inst")!;
+  new ReuseCtor();
+  assert.throws(() => new ReuseCtor(), /cannot be reused/i, "reusing an existing processor instance must throw");
+
+  assert.throws(() => {
+    vm.runInContext(`
+      let reads = 0;
+      class ToctouProc extends AudioWorkletProcessor {}
+      Object.defineProperty(ToctouProc.prototype, "process", {
+        get() { return ++reads === 1 ? undefined : () => true; },
+      });
+      registerProcessor("toctou-proc", ToctouProc);
+    `, sandbox);
+  }, /callable process\(\) method/i, "stateful non-function process getter must fail closed instead of falling through to origReg");
+
+  // 5. strudel/main.ts proactively throws "frame reset required" BEFORE evaluate() when allowBudgetReset && preEvalBudgetHigh,
+  //    and src/engine/strudel.ts passes allowBudgetReset=true on first attempt (false on retry).
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  const proactiveIdx = strudelMainSrc.indexOf('if (allowBudgetReset === true && preEvalBudgetHigh) {\n        throw new PatternSafetyError("Strudel audio budget exhausted by prior evaluation; frame reset required.");');
+  const evaluateIdx = strudelMainSrc.indexOf("const evalPromise = evaluate(code, false);");
+  assert.ok(proactiveIdx > 0 && evaluateIdx > proactiveIdx, "allowBudgetReset && preEvalBudgetHigh must trigger proactive frame reset BEFORE evaluate()");
+  const parentStrudelSrc = readFileSync(resolve(process.cwd(), "src", "engine", "strudel.ts"), "utf8");
+  assert.match(parentStrudelSrc, /request\("evaluate",\s*value,\s*ticket,\s*tempo\s*\?[^\n]+,\s*true\)/);
+  assert.match(parentStrudelSrc, /request\("evaluate",\s*value,\s*ticket,\s*tempo\s*\?[^\n]+,\s*false\)/);
+
+  // 6. cli/render-page/main.ts wires onWorkletNodeCreated, onWorkletDisconnected, and stopAndClearCliWorkletNodes().
+  const cliRenderSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(cliRenderSrc, /onWorkletNodeCreated:\s*\(_name,\s*node\)\s*=>/);
+  assert.match(cliRenderSrc, /onWorkletDisconnected:\s*\(node\)\s*=>/);
+  assert.match(cliRenderSrc, /function stopAndClearCliWorkletNodes\(\): void/);
+  assert.match(cliRenderSrc, /function closeUntrustedCliContexts\(\): void \{\s*stopAndClearCliWorkletNodes\(\);/);
+});

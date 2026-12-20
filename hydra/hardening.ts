@@ -758,6 +758,11 @@ const MAX_HYDRA_USER_ARGS = 32;
 const MAX_HYDRA_UNIFORM_ARRAY_LEN = 16;
 export const MAX_HYDRA_OUT_COMPILATIONS_PER_SKETCH = 32;
 export const MAX_HYDRA_TOTAL_OUT_COMPILATIONS = 256;
+export const MAX_HYDRA_SOURCE_INIT_CALLS_PER_SKETCH = 32;
+export const MAX_HYDRA_SOURCE_INIT_TOTAL_CALLS = 256;
+export const MAX_HYDRA_SOURCE_INIT_BYTES_PER_SKETCH = 128 * 1024 * 1024;
+export const MAX_HYDRA_SOURCE_INIT_TOTAL_BYTES = 512 * 1024 * 1024;
+export const MAX_HYDRA_OUTPUT_RESIZE_CALLS_PER_SKETCH = 64;
 
 export const BLOCKED_SYNTH_KEYS: ReadonlySet<string> = new _Set(["screencap", "loadScript", "tick"]);
 
@@ -765,6 +770,8 @@ export interface HardenedHydraRuntime {
   resetSketch: () => void;
   tickFrame: (dt: number) => void;
   needsFrameReset: () => boolean;
+  assertResizeAllowed: (label?: string) => void;
+  runHostResize: <T>(fn: () => T) => T;
 }
 
 const _ObjectProtoRef = Object.prototype;
@@ -1037,8 +1044,62 @@ export function hardenHydraRuntime(
   // thrash GPU shader compilation and permanently leak `regl` program/string caches.
   let tickFrameDepth = 0;
   let inHostResetSketch = false;
+  let inHostResizeDepth = 0;
   let sketchOutCompilations = 0;
   let totalOutCompilations = 0;
+  let sketchSourceInitCalls = 0;
+  let totalSourceInitCalls = 0;
+  let sketchSourceInitBytes = 0;
+  let totalSourceInitBytes = 0;
+  let sourceInitBudgetExhausted = false;
+  let sketchResizeCalls = 0;
+  const assertResizeAllowed = (label = "Hydra output.resize()"): void => {
+    if (inHostResizeDepth > 0 || inHostResetSketch) return;
+    if (tickFrameDepth > 0) {
+      throw new _RangeError(`${label} cannot be called inside per-frame render callbacks.`);
+    }
+    if (sketchResizeCalls >= MAX_HYDRA_OUTPUT_RESIZE_CALLS_PER_SKETCH) {
+      throw new _RangeError(
+        `Hydra sketch exceeded maximum ${MAX_HYDRA_OUTPUT_RESIZE_CALLS_PER_SKETCH} framebuffer resize operations.`,
+      );
+    }
+  };
+  const runHostResize = <T>(fn: () => T): T => {
+    inHostResizeDepth++;
+    try {
+      return fn();
+    } finally {
+      inHostResizeDepth--;
+    }
+  };
+  const assertSourceInitBudget = (uploadBytes: number, label: string): void => {
+    if (inHostResetSketch) return;
+    if (tickFrameDepth > 0) {
+      throw new _RangeError(`${label} cannot be called inside per-frame render callbacks.`);
+    }
+    if (sketchSourceInitCalls >= MAX_HYDRA_SOURCE_INIT_CALLS_PER_SKETCH) {
+      throw new _RangeError(
+        `Hydra sketch exceeded maximum ${MAX_HYDRA_SOURCE_INIT_CALLS_PER_SKETCH} source texture initializations.`,
+      );
+    }
+    if (totalSourceInitCalls >= MAX_HYDRA_SOURCE_INIT_TOTAL_CALLS) {
+      sourceInitBudgetExhausted = true;
+      throw new _RangeError(
+        `Hydra frame reached maximum ${MAX_HYDRA_SOURCE_INIT_TOTAL_CALLS} cumulative source texture initializations; resetting visuals frame.`,
+      );
+    }
+    if (uploadBytes > 0 && sketchSourceInitBytes + uploadBytes > MAX_HYDRA_SOURCE_INIT_BYTES_PER_SKETCH) {
+      throw new _RangeError(
+        `Hydra sketch exceeded maximum ${MAX_HYDRA_SOURCE_INIT_BYTES_PER_SKETCH} cumulative source upload bytes.`,
+      );
+    }
+    if (uploadBytes > 0 && totalSourceInitBytes + uploadBytes > MAX_HYDRA_SOURCE_INIT_TOTAL_BYTES) {
+      sourceInitBudgetExhausted = true;
+      throw new _RangeError(
+        `Hydra frame reached maximum ${MAX_HYDRA_SOURCE_INIT_TOTAL_BYTES} cumulative source upload bytes; resetting visuals frame.`,
+      );
+    }
+  };
   const wrapUntrustedCallback = (fn: (...args: unknown[]) => unknown): ((...args: unknown[]) => unknown) =>
     function wrappedHydraUserCallback(this: unknown, ...args: unknown[]) {
       const savedDepth = hostOutputResourceDepth;
@@ -1619,6 +1680,9 @@ export function hardenHydraRuntime(
       if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, hardenedSources, [this])) {
         throw new _TypeError("Hydra source.clear() requires a valid Hydra source.");
       }
+      if (!inHostResetSketch && tickFrameDepth > 0) {
+        throw new _RangeError("Hydra source.clear() cannot be called inside per-frame render callbacks.");
+      }
       const savedDepth = hostOutputResourceDepth;
       hostOutputResourceDepth = 0;
       try {
@@ -2015,6 +2079,9 @@ export function hardenHydraRuntime(
           if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, hardenedSources, [this])) {
             throw new _TypeError("Hydra source.init() requires a valid Hydra source.");
           }
+          if (!inHostResetSketch && tickFrameDepth > 0) {
+            throw new _RangeError("Hydra source.init() cannot be called inside per-frame render callbacks.");
+          }
           if (!opts || typeof opts !== "object") {
             throw new _TypeError("Hydra source.init() options must be an object.");
           }
@@ -2075,6 +2142,21 @@ export function hardenHydraRuntime(
                 throw new _RangeError("Hydra source.init() does not allow mipmap minification on dynamic sources.");
               }
               assertHydraDynamicSourceBudget(this, srcVal, effectiveDynamic, "Hydra source.init() src");
+              const paramBytes =
+                typeof cleanParams.width === "number" && typeof cleanParams.height === "number"
+                  ? cleanParams.width * cleanParams.height * 4
+                  : 0;
+              const baseUploadBytes = _MathMax(readHydraDynamicSourceBytes(srcVal), paramBytes);
+              const uploadBytes = hasMipmapMin ? _MathFloor((baseUploadBytes * 4 + 2) / 3) : baseUploadBytes;
+              assertSourceInitBudget(uploadBytes, "Hydra source.init()");
+              if (!inHostResetSketch) {
+                sketchSourceInitCalls++;
+                totalSourceInitCalls++;
+                if (uploadBytes > 0) {
+                  sketchSourceInitBytes += uploadBytes;
+                  totalSourceInitBytes += uploadBytes;
+                }
+              }
               const snapLimit = effectiveDynamic ? MAX_HYDRA_DYNAMIC_SOURCE_BYTES : MAX_HYDRA_SOURCE_TYPED_ARRAY_BYTES;
               const imgSnap =
                 srcVal && typeof srcVal === "object"
@@ -2128,6 +2210,9 @@ export function hardenHydraRuntime(
           if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, hardenedSources, [this])) {
             throw new _TypeError("Hydra source.initCanvas() requires a valid Hydra source.");
           }
+          if (!inHostResetSketch && tickFrameDepth > 0) {
+            throw new _RangeError("Hydra source.initCanvas() cannot be called inside per-frame render callbacks.");
+          }
           const w = _Number(width);
           const h = _Number(height);
           if (
@@ -2147,9 +2232,40 @@ export function hardenHydraRuntime(
           // `HydraSource.prototype.initCanvas()` (`hydra-synth/src/hydra-source.js:116`)
           // unconditionally sets `this.dynamic = true` after `this.init({ src: canvas })`, so it
           // always creates a dynamic canvas regardless of any prior `source.dynamic = false` state.
-          // Enforce the dynamic byte budget upfront before allocating the backing canvas/texture.
-          assertHydraDynamicBytesBudget(this, fw * fh * 4, "Hydra source.initCanvas()");
+          // Enforce the dynamic byte budget and per-sketch upload budget upfront before allocating
+          // the backing canvas/texture (`origInitCanvas` commits the init counters inside `init()`).
+          const canvasBytes = fw * fh * 4;
+          assertHydraDynamicBytesBudget(this, canvasBytes, "Hydra source.initCanvas()");
+          assertSourceInitBudget(canvasBytes, "Hydra source.initCanvas()");
           return _ReflectApply(origInitCanvas, this, [fw, fh]);
+        },
+      });
+    }
+    const srcResizeDesc = _ObjectGetOwnPropertyDescriptor(sourceProto, "resize");
+    if (srcResizeDesc && typeof srcResizeDesc.value === "function" && srcResizeDesc.configurable !== false) {
+      const origSrcResize = srcResizeDesc.value as (this: object, ...a: unknown[]) => unknown;
+      _ObjectDefineProperty(sourceProto, "resize", {
+        configurable: false,
+        writable: false,
+        enumerable: srcResizeDesc.enumerable ?? false,
+        value(this: object, ...args: unknown[]) {
+          if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, hardenedSources, [this])) {
+            throw new _TypeError("Hydra source.resize() requires a valid Hydra source.");
+          }
+          assertResizeAllowed("Hydra source.resize()");
+          const savedDepth = hostOutputResourceDepth;
+          hostOutputResourceDepth = 0;
+          let coercedArgs: unknown[];
+          try {
+            coercedArgs = args.length === 0 ? [] : args.length === 1 ? [_Number(args[0])] : [_Number(args[0]), _Number(args[1])];
+          } finally {
+            hostOutputResourceDepth = savedDepth;
+          }
+          assertResizeAllowed("Hydra source.resize()");
+          if (inHostResizeDepth <= 0 && !inHostResetSketch) {
+            sketchResizeCalls++;
+          }
+          return _ReflectApply(origSrcResize, this, coercedArgs);
         },
       });
     }
@@ -2160,6 +2276,9 @@ export function hardenHydraRuntime(
         writable: false,
         enumerable: srcTickDesc.enumerable ?? false,
         value(this: object) {
+          if (hostOutputResourceDepth <= 0) {
+            throw new _Error("Hydra source.tick() cannot be called directly in this sandboxed frame.");
+          }
           const savedDepth = hostOutputResourceDepth;
           hostOutputResourceDepth = 0;
           try {
@@ -2217,6 +2336,40 @@ export function hardenHydraRuntime(
     }
   }
 
+  for (let i = 0; i < 4; i++) {
+    const srcObj = synth[`s${i}`] as object | undefined;
+    if (!srcObj || typeof srcObj !== "object") continue;
+    const ownSrcResizeDesc = _ObjectGetOwnPropertyDescriptor(srcObj, "resize");
+    if (ownSrcResizeDesc && typeof ownSrcResizeDesc.value === "function" && ownSrcResizeDesc.configurable !== false) {
+      const origOwnSrcResize = ownSrcResizeDesc.value as (this: object, ...a: unknown[]) => unknown;
+      _ObjectDefineProperty(srcObj, "resize", {
+        configurable: false,
+        writable: false,
+        enumerable: ownSrcResizeDesc.enumerable ?? false,
+        value(this: object, ...args: unknown[]) {
+          if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, hardenedSources, [this])) {
+            throw new _TypeError("Hydra source.resize() requires a valid Hydra source.");
+          }
+          assertResizeAllowed("Hydra source.resize()");
+          const savedDepth = hostOutputResourceDepth;
+          hostOutputResourceDepth = 0;
+          let coercedArgs: unknown[];
+          try {
+            coercedArgs = args.length === 0 ? [] : args.length === 1 ? [_Number(args[0])] : [_Number(args[0]), _Number(args[1])];
+          } finally {
+            hostOutputResourceDepth = savedDepth;
+          }
+          assertResizeAllowed("Hydra source.resize()");
+          if (inHostResizeDepth <= 0 && !inHostResetSketch) {
+            sketchResizeCalls++;
+          }
+          return _ReflectApply(origOwnSrcResize, this, coercedArgs);
+        },
+      });
+    } else {
+      lockOwnOrInheritedMethod(srcObj, sourceProto, "resize");
+    }
+  }
   for (const method of ["clear", "tick", "getTexture", "init", "initCanvas", "resize"]) {
     if (sourceProto && sourceProto !== Object.prototype) lockOwnOrInheritedMethod(sourceProto, null, method);
     for (let i = 0; i < 4; i++) {
@@ -2733,6 +2886,9 @@ export function hardenHydraRuntime(
           if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, validOutputs, [this])) {
             throw new _TypeError("Invalid Hydra output receiver.");
           }
+          if (hostOutputResourceDepth <= 0) {
+            throw new _Error("Hydra output.tick() cannot be called directly in this sandboxed frame.");
+          }
           const fn = _ReflectApply(_WeakMapGet, outputDrawFns, [this]) as ((p: unknown) => unknown) | undefined;
           if (typeof fn !== "function") return undefined;
           // Snapshot untrusted `props` with `hostOutputResourceDepth === 0` so attacker-defined
@@ -2781,6 +2937,7 @@ export function hardenHydraRuntime(
           if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, validOutputs, [this])) {
             throw new _TypeError("Invalid Hydra output receiver.");
           }
+          assertResizeAllowed("Hydra output.resize()");
           // Coerce width/height BEFORE elevating `hostOutputResourceDepth` so hostile valueOf()
           // arguments cannot run while `o0.fbos` / `o0.positionBuffer` / `s0.tex` are accessible.
           const savedDepth = hostOutputResourceDepth;
@@ -2790,6 +2947,10 @@ export function hardenHydraRuntime(
             coercedArgs = args.length === 0 ? [] : args.length === 1 ? [_Number(args[0])] : [_Number(args[0]), _Number(args[1])];
           } finally {
             hostOutputResourceDepth = savedDepth;
+          }
+          assertResizeAllowed("Hydra output.resize()");
+          if (inHostResizeDepth <= 0 && !inHostResetSketch) {
+            sketchResizeCalls++;
           }
           hostOutputResourceDepth++;
           try {
@@ -2832,6 +2993,7 @@ export function hardenHydraRuntime(
           if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, validOutputs, [this])) {
             throw new _TypeError("Invalid Hydra output receiver.");
           }
+          assertResizeAllowed("Hydra output.resize()");
           const savedDepth = hostOutputResourceDepth;
           hostOutputResourceDepth = 0;
           let coercedArgs: unknown[];
@@ -2839,6 +3001,10 @@ export function hardenHydraRuntime(
             coercedArgs = args.length === 0 ? [] : args.length === 1 ? [_Number(args[0])] : [_Number(args[0]), _Number(args[1])];
           } finally {
             hostOutputResourceDepth = savedDepth;
+          }
+          assertResizeAllowed("Hydra output.resize()");
+          if (inHostResizeDepth <= 0 && !inHostResetSketch) {
+            sketchResizeCalls++;
           }
           hostOutputResourceDepth++;
           try {
@@ -3971,6 +4137,9 @@ export function hardenHydraRuntime(
     _ReflectApply(_MapClear, customFnExpandedCost, []);
     _ReflectApply(_MapClear, activeCustomTransforms, []);
     sketchOutCompilations = 0;
+    sketchSourceInitCalls = 0;
+    sketchSourceInitBytes = 0;
+    sketchResizeCalls = 0;
     synthSpeed = 1;
     synthBpm = 30;
     synthFps = undefined;
@@ -4060,8 +4229,13 @@ export function hardenHydraRuntime(
   }
 
   function needsFrameReset(): boolean {
-    return totalOutCompilations >= MAX_HYDRA_TOTAL_OUT_COMPILATIONS;
+    return (
+      totalOutCompilations >= MAX_HYDRA_TOTAL_OUT_COMPILATIONS ||
+      totalSourceInitCalls >= MAX_HYDRA_SOURCE_INIT_TOTAL_CALLS ||
+      totalSourceInitBytes >= MAX_HYDRA_SOURCE_INIT_TOTAL_BYTES ||
+      sourceInitBudgetExhausted
+    );
   }
 
-  return { resetSketch, tickFrame, needsFrameReset };
+  return { resetSketch, tickFrame, needsFrameReset, assertResizeAllowed, runHostResize };
 }

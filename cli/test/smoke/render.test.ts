@@ -351,3 +351,15 @@ test("project WAV keeps full selected and inactive source without changing PCM o
     assert.deepEqual(decodeWav(embedded).channels, decodeWav(plain).channels);
   }
 });
+
+test("native project uses desktop tempo unless the command overrides it", async () => {
+  const file = join(dir, "edit.omnisynth");
+  writeFileSync(file, JSON.stringify({
+    version: 3, tracks: [], strudel: { code: SYNTH, selected: true, tempo: { bpm: 91, beats: 3.5 } },
+  }));
+  const input = loadInput(file);
+  const result = await renderInput(input, { out: join(dir, "edit.wav"), cycles: 1, host });
+  assert.ok(Math.abs((result.cps ?? 0) - 91 / 210) < 1e-6);
+  const override = await renderInput(input, { out: join(dir, "override.wav"), cycles: 1, host, bpm: 120 });
+  assert.equal(override.cps, 0.5);
+});

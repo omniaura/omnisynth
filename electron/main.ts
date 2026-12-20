@@ -1,7 +1,7 @@
 import { cleanupProjectWaveExports, exportProjectWave } from "./project-wave";
 import { createUpdates } from "./updates";
 import { app, autoUpdater, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
-import { readFileSync, existsSync, writeSync } from "node:fs";
+import { mkdirSync, readFileSync, existsSync, writeSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { writeOutputFileAtomic } from "../cli/fs-safe";
@@ -814,6 +814,16 @@ function registerIpc(): void {
   });
   // Dropped files are read directly from browser-granted File objects inside the sandboxed
   // renderer (Composer.tsx) rather than accepting renderer-asserted paths in the main process.
+  function projectsDirectory() {
+    try {
+      const directory = join(app.getPath("music"), "OmniSynth", "Projects");
+      mkdirSync(directory, { recursive: true });
+      return directory;
+    } catch {
+      // Sandboxed, offline or read-only Music volumes must not block the picker.
+      return undefined;
+    }
+  }
   const MAX_SONG_JSON_BYTES = 16 * 1024 * 1024;
   ipcMain.handle(IPC.filesExportWave, (e, json: string, cycles: number) => {
     assertMainFrame(e);
@@ -828,7 +838,8 @@ function registerIpc(): void {
       throw new Error(`song file exceeds maximum size of ${MAX_SONG_JSON_BYTES / 1024 / 1024} MB`);
     }
     const safeName = sanitizeSuggestedFilename(suggestedName);
-    const result = await dialog.showSaveDialog(win!, { defaultPath: safeName, filters: [{ name: "OmniSynth song", extensions: ["omnisynth.json", "json"] }] });
+    const directory = projectsDirectory();
+    const result = await dialog.showSaveDialog(win!, { defaultPath: directory ? join(directory, safeName) : safeName, filters: [{ name: "OmniSynth project", extensions: ["omnisynth"] }] });
     if (result.canceled || !result.filePath) return null;
     writeOutputFileAtomic(result.filePath, json, { mode: 0o600 });
     return result.filePath;
@@ -836,7 +847,7 @@ function registerIpc(): void {
   ipcMain.handle(IPC.filesOpenJson, async (e) => {
     assertMainFrame(e);
     if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return null;
-    const result = await dialog.showOpenDialog(win!, { properties: ["openFile"], filters: [{ name: "OmniSynth song", extensions: ["json"] }] });
+    const result = await dialog.showOpenDialog(win!, { defaultPath: projectsDirectory(), properties: ["openFile"], filters: [{ name: "OmniSynth project", extensions: ["omnisynth", "json"] }] });
     if (result.canceled || !result.filePaths[0]) return null;
     const filePath = result.filePaths[0];
     try {
@@ -931,7 +942,20 @@ function installMenu(): void {
         { role: "quit" },
       ],
     },
-    { role: "fileMenu" },
+    { label: "File", submenu: [
+      ...[
+        ["New Project", "Command+N", "new"],
+        ["Open Project…", "Command+O", "open"],
+        ["Import Share Link…", "Command+Shift+O", "import"],
+        ["Save Project…", "Command+S", "save"],
+        ["Share Project…", "Command+Shift+S", "share"],
+      ].map(([label, accelerator, action]) => ({
+        label, accelerator, click: () => {
+          if (win && !win.isDestroyed()) win.webContents.send(IPC.projectAction, action);
+        },
+      })),
+      { type: "separator" }, { role: "close" },
+    ] },
     {
       label: "Edit",
       submenu: [

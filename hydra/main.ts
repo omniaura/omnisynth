@@ -227,7 +227,7 @@ const _CanvasHeightGet = _CanvasHeightDesc?.get;
 const _CanvasHeightSet = _CanvasHeightDesc?.set;
 // Only the app may drive this frame: its file:// window in production or the
 // Vite dev server. The asset server's CSP frame-ancestors allows the same set.
-const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420"]);
+const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420", ...(import.meta.env.MODE === "web" ? ["https://share.omnisynth.music"] : [])]);
 const TRUSTED_PARENTS = new Set(["file://", "null", ...DEV_PARENTS]);
 function initialReplyOrigin(): string {
   try {

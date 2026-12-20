@@ -101,7 +101,7 @@ function defaultSettings(): Settings {
 export const store = createRoot(() => {
   const [song, setSong] = createStore<SongState>(engine.getState());
   const [currentStep, setCurrentStep] = createStore<Record<string, number>>({});
-  const savedVisuals = storageGet("omnisynth.visuals");
+  const savedVisuals = import.meta.env?.MODE === "web" ? null : storageGet("omnisynth.visuals");
   const [visuals, setVisualsSignal] = createSignal(savedVisuals !== null && savedVisuals.length <= 32_000 ? savedVisuals : DEFAULT_VISUALS);
   const [visualsDraft, setVisualsDraftSignal] = createSignal<string | null>(null);
   const [attachments, setAttachments] = createSignal<Attachment[]>([]);
@@ -160,7 +160,7 @@ export const store = createRoot(() => {
     if (code.length > 32_000) throw new Error("Visuals code exceeds 32,000 characters.");
     setVisualsDraftSignal(null);
     setVisualsSignal(code);
-    storageSet("omnisynth.visuals", code);
+    if (import.meta.env?.MODE !== "web") storageSet("omnisynth.visuals", code);
     if (record) projectHistory.record(before, code, (value) => setVisuals(value, false));
   }
 

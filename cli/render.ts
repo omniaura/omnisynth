@@ -102,10 +102,10 @@ const BUILTIN_INSTRUMENT_SET = new Set(Object.keys(INSTRUMENT_PRESETS));
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export type LoadedInput =
-  | { kind: "strudel"; code: string; source: string }
+  | { kind: "strudel"; code: string; source: string; projectCps?: number }
   | { kind: "tone"; song: SongFile; source: string };
 
-type ProjectFile = SongFile & { strudel?: { code?: string; selected?: boolean } };
+type ProjectFile = SongFile & { strudel?: { code?: string; selected?: boolean; tempo?: { bpm: number; beats: number } } };
 
 const MAX_CHORD_SYMBOLS = 256;
 const MAX_STALE_MANIFEST_BYTES = 1024 * 1024;
@@ -150,7 +150,7 @@ function readRegularFileBounded(file: string, maxBytes: number, opts: { noFollow
 
 export function loadInput(file: string, engine?: "tone" | "strudel", capture?: (value: { text: string; json: boolean }) => void): LoadedInput {
   const ext = extname(file).toLowerCase();
-  const isJson = ext === ".json" || file.endsWith(".omnisynth.json");
+  const isJson = ext === ".omnisynth" || ext === ".json" || file.endsWith(".omnisynth.json");
   const maxBytes = isJson ? MAX_SONG_FILE_BYTES : MAX_STRUDEL_FILE_BYTES;
   const text = readRegularFileBounded(file, maxBytes);
   capture?.({ text, json: isJson });
@@ -169,7 +169,11 @@ export function loadInput(file: string, engine?: "tone" | "strudel", capture?: (
       if (Buffer.byteLength(song.strudel!.code!, "utf8") > MAX_STRUDEL_FILE_BYTES) {
         throw new Error(`${file}: song.strudel.code exceeds maximum size of ${Math.round(MAX_STRUDEL_FILE_BYTES / (1024 * 1024))} MiB`);
       }
-      return { kind: "strudel", code: song.strudel!.code!, source: file };
+      const tempo = song.strudel?.tempo;
+      const projectCps = tempo && typeof tempo.bpm === "number" && tempo.bpm >= 40 && tempo.bpm <= 300 &&
+        typeof tempo.beats === "number" && tempo.beats >= 0.5 && tempo.beats <= 32
+        ? tempo.bpm / (60 * tempo.beats) : undefined;
+      return { kind: "strudel", code: song.strudel!.code!, source: file, projectCps };
     }
     if (!Array.isArray(song.tracks)) throw new Error(`${file} is not an OmniSynth song (no tracks array)`);
     return { kind: "tone", song, source: file };
@@ -907,6 +911,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
         const meter = opts.meter ?? [4, 4];
         cps = opts.bpm / 60 / ((meter[0] * 4) / meter[1]);
       }
+      cps ??= input.projectCps;
       const start = startSeconds(opts, cps);
       if (start !== undefined && (!Number.isFinite(start) || start < 0 || start > MAX_RENDER_SECONDS)) {
         throw new Error(`--from-cycle resolves to invalid start ${start} s (expected 0..${MAX_RENDER_SECONDS})`);

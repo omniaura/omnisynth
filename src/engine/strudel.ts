@@ -13,6 +13,7 @@ stack(
   note("c4 [eb4 g4] bb4 g4").s("sine").slow(2).room(0.3).gain(0.2)
 )`;
 function storageGet(key: string): string | null {
+  if (import.meta.env?.MODE === "web") return null;
   try {
     return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
   } catch {
@@ -21,6 +22,7 @@ function storageGet(key: string): string | null {
 }
 
 function storageSet(key: string, value: string): void {
+  if (import.meta.env?.MODE === "web") return;
   try {
     if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
   } catch {
@@ -139,12 +141,14 @@ async function initialize(): Promise<void> {
   if (ready) return ready;
   ready = (async () => {
     const info = await bridge()?.bridge.info();
-    if (!info?.port) throw new Error("Strudel needs the OmniSynth desktop bridge.");
-    const url = `http://127.0.0.1:${info.port}/strudel/index.html`;
-    origin = new URL(url).origin;
+    const web = import.meta.env.MODE === "web";
+    if (!web && !info?.port) throw new Error("Strudel needs the OmniSynth desktop bridge.");
+    const url = web ? "/workstation/strudel/index.html" : `http://127.0.0.1:${info!.port}/strudel/index.html`;
+    origin = web ? "null" : new URL(url).origin;
     frame = document.createElement("iframe");
     frame.title = "Isolated Strudel audio engine";
-    frame.sandbox.add("allow-scripts", "allow-same-origin");
+    frame.sandbox.add("allow-scripts");
+    if (!web) frame.sandbox.add("allow-same-origin");
     frame.allow = "autoplay";
     frame.style.cssText = "position:fixed;width:1px;height:1px;left:-10000px;border:0";
     frame.setAttribute("aria-hidden", "true");
@@ -268,7 +272,7 @@ function resetFrame(ownedFrame: HTMLIFrameElement | null, operation: number, rea
     };
     const timer = setTimeout(finish, 1000);
     window.addEventListener("message", receive);
-    try { ownedFrame.contentWindow?.postMessage({ channel: "omnisynth-strudel", action: "dispose", operation: Number.MAX_SAFE_INTEGER, id }, ownedOrigin); }
+    try { ownedFrame.contentWindow?.postMessage({ channel: "omnisynth-strudel", action: "dispose", operation: Number.MAX_SAFE_INTEGER, id }, ownedOrigin === "null" ? "*" : ownedOrigin); }
     catch { finish(); }
   }
   frame = null;
@@ -299,7 +303,7 @@ async function request(
     pending.set(id, { operation, resolve, reject, timer });
     ownedFrame.contentWindow!.postMessage(
       { channel: "omnisynth-strudel", id, operation, action, code: source, cps, allowBudgetReset },
-      origin,
+      origin === "null" ? "*" : origin,
     );
   });
 }

@@ -1,3 +1,4 @@
+import { monitorCurve } from "../shared/monitor";
 import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById, getSuperdoughAudioController, resetGlobalEffects as rawResetGlobalEffects, reset_timelines } from "@strudel/web";
 import {
   createLiveCycleOnsetTracker,
@@ -480,7 +481,7 @@ const superdoughNodeLifecycle = installSuperdoughAudioNodeLifecycleGuards(global
 // wrappers (`installAudioAllocationGuards`, `createReverb`, `scopedListeners`, `superdoughNodeLifecycle`) are installed.
 lockWebAudioPrototypes();
 
-const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420"]);
+const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420", ...(import.meta.env.MODE === "web" ? ["https://share.omnisynth.music"] : [])]);
 function initialReplyOrigin(): string {
   try {
     const refOrigin = document.referrer ? new URL(document.referrer).origin : "";
@@ -1017,12 +1018,38 @@ function stopAndClearWorkletNodes(): void {
   }
 }
 
+// SuperDough replaces the output gain on reset. Attach only to its current
+// stereo monitor. Offline renders retain their full floating-point headroom.
+const curve = monitorCurve();
+let monitored: GainNode | undefined;
+let monitorTrim: GainNode | undefined;
+let monitorShaper: WaveShaperNode | undefined;
+function trackController() {
+  const controller = getSuperdoughAudioController() as { output?: { destinationGain?: GainNode } } | undefined;
+  superdoughNodeLifecycle.trackBusController(controller);
+  const output = controller?.output?.destinationGain;
+  if (!output || monitored === output) return;
+  if (monitored && monitorTrim && monitorShaper) {
+    try { monitored.disconnect(monitorTrim); } catch { /* already detached */ }
+    try { monitorTrim.disconnect(); } catch { /* already detached */ }
+    try { monitorShaper.disconnect(); } catch { /* already detached */ }
+  }
+  const trim = new GainNode(output.context, { gain: 0.25 });
+  const shaper = new WaveShaperNode(output.context, { curve, oversample: "4x" });
+  trim.connect(shaper).connect(output.context.destination);
+  output.connect(trim);
+  monitored = output;
+  monitorTrim = trim;
+  monitorShaper = shaper;
+  output.disconnect(output.context.destination);
+}
+
 function resetGlobalEffects(): void {
   try {
     rawResetGlobalEffects();
   } finally {
     try {
-      superdoughNodeLifecycle.trackBusController(getSuperdoughAudioController());
+      trackController();
     } catch {
       /* AudioController may not be initialized yet */
     }
@@ -1333,7 +1360,7 @@ const initialization = initializationRaw.then(async (repl) => {
     throw new _Error("Strudel REPL lockdown bootstrap failed.");
   }
   try {
-    superdoughNodeLifecycle.trackBusController(getSuperdoughAudioController());
+    trackController();
   } catch {
     /* AudioController may initialize lazily on first trigger */
   }
@@ -1681,7 +1708,7 @@ scopedListeners.addHostListener(window, "unload", (event: Event) => {
 // Only the app may drive this frame: its file:// window in production or the
 // Vite dev server. The asset server's CSP frame-ancestors allows the same set,
 // so no other page can embed the frame in the first place.
-const TRUSTED_PARENTS = new Set(["file://", "null", "http://localhost:1420", "http://127.0.0.1:1420"]);
+const TRUSTED_PARENTS = new Set(["file://", "null", "http://localhost:1420", "http://127.0.0.1:1420", ...(import.meta.env.MODE === "web" ? ["https://share.omnisynth.music"] : [])]);
 
 scopedListeners.addHostListener(window, "message", (event: Event) => {
   if (!isTrustedEvent(event)) return;

@@ -1,0 +1,24 @@
+import { fromLink, projectLink, type Project } from "../../shared/project";
+import { importProject, exportProject } from "./songs";
+import { DEFAULT_VISUALS, store } from "../stores/app";
+
+export const snapshot = () => exportProject(store.songName());
+export const share = () => projectLink(snapshot());
+export function fresh() {
+  return openProject({
+    version: 3, timestamp: Date.now(), name: "Untitled", bpm: 120,
+    timeSignature: [4, 4], key: "C", scale: "minor", tracks: [], sections: [],
+    arrangement: [], customPatches: [], visuals: DEFAULT_VISUALS,
+    strudel: { code: "", selected: false },
+  });
+}
+
+export async function openProject(project: Project) {
+  return importProject({ ...project, visuals: project.visuals ?? DEFAULT_VISUALS,
+    strudel: project.strudel ?? { code: "", selected: false } },
+    "Untitled", { deferVisuals: true, noAutoResume: true });
+}
+
+export async function paste(link: string) {
+  return openProject(await fromLink(link));
+}

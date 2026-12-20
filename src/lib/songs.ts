@@ -1,3 +1,4 @@
+import { readProject } from "../../shared/project";
 import { engine, type SongFile } from "../engine/engine";
 import { DEFAULT_VISUALS, store } from "../stores/app";
 import { bridge } from "../agent/client";
@@ -26,7 +27,7 @@ export interface ImportProjectOptions {
   noAutoResume?: boolean;
 }
 export function exportProject(name: string): ProjectFile {
-  return { ...engine.exportSong(name, store.visuals()), strudel: strudel.captureProject() };
+  return { ...engine.exportSong(name, store.visualsDraft() ?? store.visuals()), strudel: strudel.captureProject() };
 }
 function captureProject(opts: { noAutoResume?: boolean } = {}): string {
   return JSON.stringify({
@@ -206,7 +207,7 @@ export async function loadSong(key: string): Promise<string> {
   const raw = localStorage.getItem(key);
   if (!raw) throw new Error(`song "${key}" not found`);
   const file = JSON.parse(raw) as ProjectFile;
-  const name = await importProject(file, "Untitled");
+  const name = await importProject(file, "Untitled", { deferVisuals: true, noAutoResume: true });
   return `Loaded "${name}" (${Array.isArray(file.tracks) ? file.tracks.length : 0} tracks, ${file.bpm ?? "?"} BPM).`;
 }
 
@@ -226,7 +227,7 @@ export function deleteSong(key: string): void {
 export async function exportSongFile(): Promise<void> {
   const file = exportProject(store.songName());
   const json = JSON.stringify(file, null, 2);
-  const fileName = sanitizeSongFileName(store.songName());
+  const fileName = sanitizeSongFileName(store.songName()).slice(0, -5);
   const b = bridge();
   if (b) {
     const path = await b.files.saveJson(fileName, json);
@@ -251,11 +252,14 @@ export async function importSongFile(): Promise<void> {
   try {
     const json = await b.files.openJson();
     if (!json) return;
-    const file = JSON.parse(json) as ProjectFile;
+    const file = readProject(json);
+    file.strudel ??= { code: "", selected: false };
+    file.visuals ??= DEFAULT_VISUALS;
     if (
-      projectContainsUntrustedCode(file) &&
       typeof confirm === "function" &&
-      !confirm("This song file contains code. Only load code you trust. Playback and visuals will stay stopped until you run them.")
+      !confirm(projectContainsUntrustedCode(file)
+        ? "Replace the current project? This file contains code. Playback and visuals will stay stopped until you run them."
+        : "Replace the current project? You can undo to return to it.")
     ) {
       return;
     }

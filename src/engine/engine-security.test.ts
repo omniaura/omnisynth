@@ -1659,7 +1659,7 @@ describe("importSong validation", () => {
     assert.match(dittoFilesSrc, /projectContainsUntrustedCode\(data\)/);
     assert.match(dittoFilesSrc, /importProject\(data, file\.title, \{ deferVisuals: true, noAutoResume: true \}\)/);
     assert.match(dittoFilesSrc, /state === "disabled"/);
-    assert.match(songsSrc, /export function exportProject\(name: string\): ProjectFile \{\s*return \{ \.\.\.engine\.exportSong\(name, store\.visuals\(\)\), strudel: strudel\.captureProject\(\) \};/);
+    assert.match(songsSrc, /export function exportProject\(name: string\): ProjectFile \{\s*return \{ \.\.\.engine\.exportSong\(name, store\.visualsDraft\(\) \?\? store\.visuals\(\)\), strudel: strudel\.captureProject\(\) \};/);
     assert.match(songsSrc, /projectContainsUntrustedCode\(file\)/);
     assert.match(songsSrc, /importProject\(file, "Imported", \{ deferVisuals: true, noAutoResume: true \}\)/);
     assert.match(songsSrc, /store\.setVisualsDraft\(file\.visuals\)/);

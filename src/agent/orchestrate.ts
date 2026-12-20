@@ -143,7 +143,12 @@ const READ_ONLY_TOOL = /^(get|list|read|search)_/;
 /** Transport controls change playback, not the song. */
 const TRANSPORT_TOOL = new Set(["play", "stop"]);
 
-/** Tools withheld from external jobs (`omnisynth://generate` deep links and bridge `/generate`) to isolate private chat history, saved songs, and project replacement/link-fetch actions. */
+/**
+ * Tools withheld from external jobs (`omnisynth://generate` deep links and bridge `/generate`)
+ * to isolate private chat history, saved songs, and project replacement/link-fetch actions.
+ * Direct bridge `tools/call` and local Producer dispatches also require interactive `window.confirm`
+ * approval inside `executeTool()` (`src/agent/tools.ts`) and `src/lib/bridge.ts`.
+ */
 export const EXTERNAL_JOB_BLOCKED_TOOLS = new Set([
   "search_conversation_history",
   "read_conversation_turn",
@@ -284,7 +289,7 @@ export async function orchestrate(opts: {
         } else {
           result = await executeTool(name, args, {
             ...opts.ctx,
-             confirmProjectTool: opts.confirmProjectTool ?? opts.ctx.confirmProjectTool,
+            confirmProjectTool: opts.confirmProjectTool ?? opts.ctx.confirmProjectTool,
             projectToolActor: "Producer",
           });
         }

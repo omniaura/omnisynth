@@ -176,6 +176,8 @@ export function installBridgeHandlers(): () => void {
           const toolArgs = (call.args as Record<string, unknown>) ?? {};
           const execPromise = executeTool(toolName, toolArgs, {
             ...toolContext,
+            confirmProjectTool: (prompt) =>
+              typeof window !== "undefined" && typeof window.confirm === "function" && window.confirm(prompt) === true,
             projectToolActor: "An external bridge client",
           });
           if (call.name === "evaluate_strudel") {

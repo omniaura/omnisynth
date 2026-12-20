@@ -30,6 +30,17 @@ function storageSet(key: string, value: string): void {
   }
 }
 
+function storageRemove(key: string): void {
+  if (import.meta.env?.MODE === "web") return;
+  try {
+    if (typeof localStorage !== "undefined") localStorage.removeItem(key);
+  } catch {
+    /* ignore storage unavailable errors */
+  }
+}
+
+const UNTRUSTED_DRAFT_KEY = "omnisynth.strudel.untrusted";
+
 const savedStrudelCode = storageGet("omnisynth.strudel.code");
 const [code, setCodeSignal] = createSignal(savedStrudelCode ?? DEFAULT_STRUDEL);
 const codeBpm = createRoot(() => createMemo(() => declaredBpm(code())));
@@ -53,8 +64,14 @@ const [override, setOverride] = createSignal<TempoOverride | undefined>(savedTem
 const [sourceTempo, setSourceTempo] = createSignal<{ code: string; bpm: number; beats: number }>();
 const [evaluating, setEvaluating] = createSignal(false);
 // True while the active Strudel draft originated from an unexecuted external import
-// (Ditto Files or local `.omnisynth.json`), preventing Undo/Redo from auto-running it.
-let untrustedDraft = false;
+// (Ditto Files, local `.omnisynth`, or share link), preventing Undo/Redo from auto-running it.
+// Persisted alongside `omnisynth.strudel.code` so large/unrecoverable sessions cannot drop it on restart.
+let untrustedDraft = storageGet(UNTRUSTED_DRAFT_KEY) === "1";
+function setUntrustedDraft(value: boolean): void {
+  untrustedDraft = value;
+  if (value) storageSet(UNTRUSTED_DRAFT_KEY, "1");
+  else storageRemove(UNTRUSTED_DRAFT_KEY);
+}
 const [status, setStatus] = createSignal({ cycle: 0, meters: [] as number[], playing: false, error: null as string | null, events: 0, cps: 0.5, rms: 0, bands: [0, 0, 0, 0], audioContext: "uninitialized" });
 let frame: HTMLIFrameElement | null = null;
 let ready: Promise<void> | null = null;
@@ -366,7 +383,7 @@ async function restoreProject(value: StrudelHistorySnapshot, replay = false): Pr
   const blockAutoResume = value.noAutoResume === true;
   writeCode(value.code);
   writeOverride(readTempo(value.tempo));
-  untrustedDraft = blockAutoResume;
+  setUntrustedDraft(blockAutoResume);
   if (changedEngine || (replay && (blockAutoResume || evaluating()))) {
     engine.stop();
     await stopStrudel();
@@ -424,7 +441,7 @@ export async function evaluateStrudel(value = code()): Promise<string> {
   const before = captureHistorySnapshot();
   writeCode(value);
   writeSelection("strudel");
-  untrustedDraft = false;
+  setUntrustedDraft(false);
   recordProject(before, undefined, true);
   return runCode();
 }
@@ -538,7 +555,7 @@ export async function resetStrudelDraft(): Promise<void> {
   writeCode(DEFAULT_STRUDEL);
   writeOverride(undefined);
   setSourceTempo(undefined);
-  untrustedDraft = false;
+  setUntrustedDraft(false);
   recordProject(before);
 }
 export const strudel = { code, selected, status, captureProject, restoreProject, resumeAfterHistory, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, reset: resetStrudelDraft, play: playSelected, select: selectEngine, isUntrustedDraft: () => untrustedDraft };

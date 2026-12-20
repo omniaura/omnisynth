@@ -1027,7 +1027,9 @@ const sweepExtraOwnKeys = (target: object | null | undefined, keep: Set<string>)
 export function hardenHydraRuntime(
   hydra: Record<string, unknown>,
   synth: Record<string, unknown>,
+  opts?: { isActive?: () => boolean },
 ): HardenedHydraRuntime {
+  const isSketchActive = opts?.isActive;
   const hydraProto = _ObjectGetPrototypeOf(hydra) as object | null;
   const origHydraTick =
     typeof hydra.tick === "function"
@@ -1067,6 +1069,9 @@ export function hardenHydraRuntime(
   let sketchResizeCalls = 0;
   const assertResizeAllowed = (label = "Hydra output.resize()"): void => {
     if (inHostResizeDepth > 0 || inHostResetSketch) return;
+    if (isSketchActive && !isSketchActive()) {
+      throw new _Error(`${label} is disabled while no Hydra sketch is active.`);
+    }
     if (tickFrameDepth > 0) {
       recordFrameViolation(new _RangeError(`${label} cannot be called inside per-frame render callbacks.`));
     }
@@ -1088,6 +1093,9 @@ export function hardenHydraRuntime(
   };
   const assertSourceInitBudget = (uploadBytes: number, label: string): void => {
     if (inHostResetSketch) return;
+    if (isSketchActive && !isSketchActive()) {
+      throw new _Error(`${label} is disabled while no Hydra sketch is active.`);
+    }
     if (tickFrameDepth > 0) {
       recordFrameViolation(new _RangeError(`${label} cannot be called inside per-frame render callbacks.`));
     }
@@ -2109,6 +2117,9 @@ export function hardenHydraRuntime(
           if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, hardenedSources, [this])) {
             throw new _TypeError("Hydra source.init() requires a valid Hydra source.");
           }
+          if (!inHostResetSketch && isSketchActive && !isSketchActive()) {
+            throw new _Error("Hydra source.init() is disabled while no Hydra sketch is active.");
+          }
           if (!inHostResetSketch && tickFrameDepth > 0) {
             recordFrameViolation(new _RangeError("Hydra source.init() cannot be called inside per-frame render callbacks."));
           }
@@ -2389,6 +2400,9 @@ export function hardenHydraRuntime(
         enumerable: true,
         get: getFn,
         set(v: unknown) {
+          if (!inHostResetSketch && isSketchActive && !isSketchActive()) {
+            throw new _Error(`Hydra synth.${prop} cannot be set while no Hydra sketch is active.`);
+          }
           setFn(typeof v === "function" ? wrapUntrustedCallback(v as (...args: unknown[]) => unknown) : noopUpdate);
         },
       });
@@ -2858,6 +2872,9 @@ export function hardenHydraRuntime(
     if (renderDesc && typeof renderDesc.value === "function" && renderDesc.configurable !== false) {
       const origOutRender = renderDesc.value as (this: object, passes: unknown) => unknown;
       wrappedOutRender = function render(this: object, passes: unknown) {
+        if (!inHostResetSketch && isSketchActive && !isSketchActive()) {
+          throw new _Error("Hydra output.render() is disabled while no Hydra sketch is active.");
+        }
         if (!inHostResetSketch && tickFrameDepth > 0) {
           recordFrameViolation(new _RangeError("Hydra output.render() cannot be called inside per-frame render callbacks."));
         }
@@ -3375,6 +3392,9 @@ export function hardenHydraRuntime(
   const guardedGlslOut = origGlslOut
     ? function out(this: object, output?: unknown) {
         if (!inHostResetSketch) {
+          if (isSketchActive && !isSketchActive()) {
+            throw new _Error("Hydra .out() is disabled while no Hydra sketch is active.");
+          }
           if (tickFrameDepth > 0) {
             recordFrameViolation(new _RangeError("Hydra .out() cannot be called inside per-frame render callbacks."));
           }

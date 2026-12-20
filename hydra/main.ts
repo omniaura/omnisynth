@@ -49,6 +49,8 @@ const _MathMax = Math.max;
 const _MathMin = Math.min;
 const _MathFloor = Math.floor;
 const _Function = Function;
+const _PromiseResolve = Promise.resolve.bind(Promise);
+const _PromiseThen = Promise.prototype.then;
 const _ReflectApply = Reflect.apply;
 const _requestAnimationFrame = requestAnimationFrame.bind(globalThis);
 const _performanceNow = performance.now.bind(performance);
@@ -226,10 +228,13 @@ const _CanvasWidthSet = _CanvasWidthDesc?.set;
 const _CanvasHeightGet = _CanvasHeightDesc?.get;
 const _CanvasHeightSet = _CanvasHeightDesc?.set;
 // Only the app may drive this frame: its file:// window in production or the
-// Vite dev server. The asset server's CSP frame-ancestors allows the same set.
-const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420", ...(import.meta.env.MODE === "web" ? ["https://share.omnisynth.music"] : [])]);
-const TRUSTED_PARENTS = new Set(["file://", "null", ...DEV_PARENTS]);
+// Vite dev server (or the dedicated share origin in public web builds).
+const IS_WEB_MODE = import.meta.env.MODE === "web";
+const WEB_ORIGIN = "https://share.omnisynth.music";
+const DEV_PARENTS = new Set(IS_WEB_MODE ? [WEB_ORIGIN] : ["http://localhost:1420", "http://127.0.0.1:1420"]);
+const TRUSTED_PARENTS = new Set(IS_WEB_MODE ? [WEB_ORIGIN] : ["file://", "null", "http://localhost:1420", "http://127.0.0.1:1420"]);
 function initialReplyOrigin(): string {
+  if (IS_WEB_MODE) return WEB_ORIGIN;
   try {
     const refOrigin = document.referrer ? new URL(document.referrer).origin : "";
     if (DEV_PARENTS.has(refOrigin)) return refOrigin;
@@ -468,9 +473,12 @@ for (let i = 0; i < 4; i++) {
   capResize(synth[`o${i}`] as object | undefined, true);
   capResize(synth[`s${i}`] as object | undefined, true);
 }
+let sketchActive = false;
+let postMicrotaskCleanupQueued = false;
 const { resetSketch, tickFrame, needsFrameReset, assertResizeAllowed, runHostResize } = hardenHydraRuntime(
   hydraRec,
   synth as unknown as Record<string, unknown>,
+  { isActive: () => sketchActive },
 );
 checkResizeAllowed = assertResizeAllowed;
 hostRunResize = runHostResize;
@@ -588,6 +596,7 @@ const runFrameLoop = (now: number) => {
     // `output.render()` called from a uniform/update callback) so it cannot throw uncaught on
     // every 60 Hz animation frame, and report the failure once to the parent.
     cleanupSketchState();
+    scheduleInactiveMicrotaskSweep();
     if (activeEvalId !== null) {
       const failedId = activeEvalId;
       activeEvalId = null;
@@ -605,16 +614,18 @@ _requestAnimationFrame(runFrameLoop);
 // Track and revoke sketch-scheduled timers, animation frames, and event listeners on every
 // sketch reset (and block window "message" listeners / EventTarget.prototype.when / onmessage)
 // so an untrusted song's visuals cannot persist, intercept future code, or hijack subsequent sketches.
-const scopedTimers = installScopedTimers({ label: "Hydra", maxTimers: 128 });
+const scopedTimers = installScopedTimers({ label: "Hydra", maxTimers: 128, isActive: () => sketchActive });
 const scopedListeners = installScopedEventListeners({
   label: "Hydra",
   maxListeners: 128,
   pruneAddedDomNodes: true,
+  allowUntrustedRegistration: () => sketchActive,
 });
 installReusedFrameAsyncGuards({
   label: "Hydra",
   getEpoch: () => scopedTimers.getEpoch(),
   scopeFetch: true,
+  isActive: () => sketchActive,
 });
 
 // Seal core JS built-in constructors, prototypes (including Object.prototype, Array.prototype
@@ -748,6 +759,7 @@ function clearSketchTimers(): void {
 }
 
 function cleanupSketchState(): void {
+  sketchActive = false;
   try {
     clearSketchTimers();
   } catch {
@@ -775,6 +787,17 @@ function cleanupSketchState(): void {
   }
 }
 
+function scheduleInactiveMicrotaskSweep(): void {
+  if (postMicrotaskCleanupQueued) return;
+  postMicrotaskCleanupQueued = true;
+  _ReflectApply(_PromiseThen, _PromiseResolve(), [
+    () => {
+      postMicrotaskCleanupQueued = false;
+      if (!sketchActive) cleanupSketchState();
+    },
+  ]);
+}
+
 function evaluate(code: string): void {
   // Clear prior sketch timers, listeners, Blob URLs, DOM/style/resolution mutations, added globals, and outputs first
   // so a stale chain never keeps rendering under (or instead of) the new sketch.
@@ -784,6 +807,7 @@ function evaluate(code: string): void {
   }
   if (!(_ReflectApply(_StringTrim, code, []) as string)) return;
   assertNoDynamicImport(code, "Hydra sketches");
+  sketchActive = true;
   new _Function("__omnisynthHydraScope", `with (__omnisynthHydraScope) {\n${code}\n}`)(scope);
 }
 
@@ -835,6 +859,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       // Tear down any timers, rAF loops, GPU outputs/sources, DOM mutations, Blob URLs, and
       // globals installed before the sketch threw so a failed evaluation leaves no live side effects.
       cleanupSketchState();
+      scheduleInactiveMicrotaskSweep();
       post({
         type: "result",
         id: data.id,

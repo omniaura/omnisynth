@@ -450,7 +450,8 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     if (name === "project_link") return projects.share();
     if (name === "new_project") return args.confirm === true ? projects.fresh() : "Error: confirm=true required";
     if (args.confirm !== true) return "Error: confirm=true required to replace the current project";
-    return projects.paste(String(args.link ?? ""));
+    if (typeof args.link !== "string" || !args.link.trim()) return "Error: project link required";
+    return projects.paste(args.link);
   }
   if (name === "load_song") {
     if (typeof args.key !== "string" || !args.key.trim()) return "Error: song key required";

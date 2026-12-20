@@ -2259,6 +2259,8 @@ export interface PinnedHttpsFetchOptions {
   headers?: Record<string, string>;
   maxBytes?: number;
   maxRedirects?: number;
+  /** Honor Fetch `request.redirect` semantics (`"error"` rejects 3xx, `"manual"` returns 3xx without following). */
+  redirect?: "follow" | "error" | "manual";
   timeoutMs?: number;
   signal?: AbortSignal;
   /** Shared concurrency and aggregate in-flight byte budget across concurrent requests. */
@@ -2267,6 +2269,12 @@ export interface PinnedHttpsFetchOptions {
   lookup?: (hostname: string) => Promise<LookupAddress[]>;
   /** Optional HTTPS request function override for deterministic unit tests. */
   requestFn?: typeof httpsRequest;
+}
+
+export function resolveDesktopPinnedRedirectMode(raw: unknown): "follow" | "error" | "manual" {
+  if (raw === "error") return "error";
+  if (raw === "manual") return "manual";
+  return "follow";
 }
 
 export interface PinnedHttpsFetchResult {
@@ -2500,7 +2508,8 @@ export async function fetchPinnedPublicHttps(url: string, opts: PinnedHttpsFetch
   const initial = URL.parse(url);
   if (!initial) throw new Error(`invalid URL: ${url}`);
   const maxBytes = opts.maxBytes === undefined ? MAX_DESKTOP_HTTPS_BYTES : normalizeBoundedMaxBytes(opts.maxBytes);
-  const maxRedirects = opts.maxRedirects ?? 5;
+  const redirectMode = resolveDesktopPinnedRedirectMode(opts.redirect);
+  const maxRedirects = redirectMode === "follow" ? (opts.maxRedirects ?? 5) : 0;
   const timeoutMs = opts.timeoutMs ?? 30_000;
   const budget = opts.budget;
   const lookup = opts.lookup ?? ((hostname: string) => dnsLookup(hostname, { all: true, verbatim: true }));
@@ -2520,14 +2529,21 @@ export async function fetchPinnedPublicHttps(url: string, opts: PinnedHttpsFetch
         lookup,
         requestFn,
       });
-      if ([301, 302, 303, 307, 308].includes(res.status) && res.location) {
-        if (budget && res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
-        if (hop === maxRedirects) throw new Error("too many redirects");
-        const next = URL.parse(res.location, current.href);
-        if (!next) throw new Error("invalid redirect target");
-        if (res.status === 303 && method !== "HEAD") method = "GET";
-        current = next;
-        continue;
+      const isRedirectStatus = [301, 302, 303, 307, 308].includes(res.status);
+      if (isRedirectStatus) {
+        if (redirectMode === "error") {
+          if (budget && res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
+          throw new Error("redirects are disabled for this request");
+        }
+        if (redirectMode === "follow" && res.location) {
+          if (budget && res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
+          if (hop === maxRedirects) throw new Error("too many redirects");
+          const next = URL.parse(res.location, current.href);
+          if (!next) throw new Error("invalid redirect target");
+          if (res.status === 303 && method !== "HEAD") method = "GET";
+          current = next;
+          continue;
+        }
       }
       if (res.status < 200 || res.status > 599) {
         if (budget && res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);

@@ -103,6 +103,7 @@ const _setInterval = setInterval.bind(globalThis);
 const _clearInterval = clearInterval.bind(globalThis);
 const _requestAnimationFrame = typeof requestAnimationFrame === "function" ? requestAnimationFrame.bind(globalThis) : null;
 const _cancelAnimationFrame = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame.bind(globalThis) : null;
+const _ArrayIsArray = Array.isArray;
 const _ArrayPush = Array.prototype.push;
 const _ArrayIndexOf = Array.prototype.indexOf;
 const _ArraySplice = Array.prototype.splice;
@@ -128,9 +129,39 @@ const _MapSizeGet = _ObjectGetOwnPropertyDescriptor(Map.prototype, "size")?.get;
 const _MapIterNext = (_ObjectGetPrototypeOf(new _Map().entries()) as { next: () => IteratorResult<[unknown, unknown]> }).next;
 const _AudioNodeContextGet =
   typeof AudioNode !== "undefined" ? _ObjectGetOwnPropertyDescriptor(AudioNode.prototype, "context")?.get : undefined;
+const _AudioNodeConnect =
+  typeof AudioNode !== "undefined" && typeof AudioNode.prototype.connect === "function"
+    ? AudioNode.prototype.connect
+    : undefined;
 const _AudioNodeDisconnect =
   typeof AudioNode !== "undefined" && typeof AudioNode.prototype.disconnect === "function"
     ? AudioNode.prototype.disconnect
+    : undefined;
+const _NativeGainNode = typeof GainNode === "function" ? GainNode : undefined;
+const _NativeWaveShaperNode = typeof WaveShaperNode === "function" ? WaveShaperNode : undefined;
+const _NativeCreateAnalyser =
+  typeof BaseAudioContext !== "undefined" && typeof BaseAudioContext.prototype.createAnalyser === "function"
+    ? BaseAudioContext.prototype.createAnalyser
+    : undefined;
+const _NativeBaseAudioContextDestGet =
+  typeof BaseAudioContext !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(BaseAudioContext.prototype, "destination")?.get
+    : undefined;
+const _NativeBaseAudioContextCurrentTimeGet =
+  typeof BaseAudioContext !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(BaseAudioContext.prototype, "currentTime")?.get
+    : undefined;
+const _NativeAnalyserFftSizeSet =
+  typeof AnalyserNode !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(AnalyserNode.prototype, "fftSize")?.set
+    : undefined;
+const _NativeGainParamGet =
+  typeof GainNode !== "undefined" ? _ObjectGetOwnPropertyDescriptor(GainNode.prototype, "gain")?.get : undefined;
+const _NativeAudioParamValueSet =
+  typeof AudioParam !== "undefined" ? _ObjectGetOwnPropertyDescriptor(AudioParam.prototype, "value")?.set : undefined;
+const _NativeAudioParamSetTargetAtTime =
+  typeof AudioParam !== "undefined" && typeof AudioParam.prototype.setTargetAtTime === "function"
+    ? AudioParam.prototype.setTargetAtTime
     : undefined;
 const _AudioContextClose =
   typeof AudioContext !== "undefined" && typeof AudioContext.prototype.close === "function"
@@ -481,8 +512,11 @@ const superdoughNodeLifecycle = installSuperdoughAudioNodeLifecycleGuards(global
 // wrappers (`installAudioAllocationGuards`, `createReverb`, `scopedListeners`, `superdoughNodeLifecycle`) are installed.
 lockWebAudioPrototypes();
 
-const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420", ...(import.meta.env.MODE === "web" ? ["https://share.omnisynth.music"] : [])]);
+const IS_WEB_MODE = import.meta.env.MODE === "web";
+const WEB_ORIGIN = "https://share.omnisynth.music";
+const DEV_PARENTS = new Set(IS_WEB_MODE ? [WEB_ORIGIN] : ["http://localhost:1420", "http://127.0.0.1:1420"]);
 function initialReplyOrigin(): string {
+  if (IS_WEB_MODE) return WEB_ORIGIN;
   try {
     const refOrigin = document.referrer ? new URL(document.referrer).origin : "";
     if (DEV_PARENTS.has(refOrigin)) return refOrigin;
@@ -1019,62 +1053,124 @@ function stopAndClearWorkletNodes(): void {
 }
 
 // SuperDough replaces the output gain on reset. Attach only to its current
-// stereo monitor. Offline renders retain their full floating-point headroom.
+// stereo monitor using captured native Web Audio constructors/methods so untrusted
+// audio-budget exhaustion can never bypass the monitor limiter or double-route audio.
 const curve = monitorCurve();
 let monitored: GainNode | undefined;
 let monitorTrim: GainNode | undefined;
 let masterMeter: AnalyserNode | undefined;
 let monitorShaper: WaveShaperNode | undefined;
+function hostConnectNode(src: AudioNode, dst: AudioNode): AudioNode {
+  if (_AudioNodeConnect) return _ReflectApply(_AudioNodeConnect, src, [dst]) as AudioNode;
+  return src.connect(dst);
+}
+function hostDisconnectNode(src: AudioNode, dst?: AudioNode): void {
+  if (_AudioNodeDisconnect) {
+    _ReflectApply(_AudioNodeDisconnect, src, dst ? [dst] : []);
+  } else if (dst) {
+    src.disconnect(dst);
+  } else {
+    src.disconnect();
+  }
+}
+function hostCreateAnalyser(ctx: BaseAudioContext): AnalyserNode {
+  const meter = _NativeCreateAnalyser
+    ? (_ReflectApply(_NativeCreateAnalyser, ctx, []) as AnalyserNode)
+    : ctx.createAnalyser();
+  if (_NativeAnalyserFftSizeSet) _ReflectApply(_NativeAnalyserFftSizeSet, meter, [1024]);
+  else meter.fftSize = 1024;
+  return meter;
+}
 function trackController() {
   const controller = getSuperdoughAudioController() as { output?: { destinationGain?: GainNode } } | undefined;
   superdoughNodeLifecycle.trackBusController(controller);
   const output = controller?.output?.destinationGain;
   if (!output || monitored === output) return;
+  const ctx = _AudioNodeContextGet ? (_ReflectApply(_AudioNodeContextGet, output, []) as BaseAudioContext) : output.context;
+  const dest = _NativeBaseAudioContextDestGet
+    ? (_ReflectApply(_NativeBaseAudioContextDestGet, ctx, []) as AudioDestinationNode)
+    : ctx.destination;
+  const trim = _NativeGainNode ? new _NativeGainNode(ctx, { gain: 0.25 }) : new GainNode(ctx, { gain: 0.25 });
+  const shaper = _NativeWaveShaperNode
+    ? new _NativeWaveShaperNode(ctx, { curve, oversample: "4x" })
+    : new WaveShaperNode(ctx, { curve, oversample: "4x" });
+  const nextMeter = hostCreateAnalyser(ctx);
   if (monitored && monitorTrim && monitorShaper) {
-    try { monitored.disconnect(monitorTrim); } catch { /* already detached */ }
-    try { monitorTrim.disconnect(); } catch { /* already detached */ }
-    try { monitorShaper.disconnect(); } catch { /* already detached */ }
+    try { hostDisconnectNode(monitored, monitorTrim); } catch { /* already detached */ }
+    try { hostDisconnectNode(monitorTrim); } catch { /* already detached */ }
+    try { hostDisconnectNode(monitorShaper); } catch { /* already detached */ }
   }
-  const trim = new GainNode(output.context, { gain: 0.25 });
-  const shaper = new WaveShaperNode(output.context, { curve, oversample: "4x" });
-  trim.connect(shaper).connect(output.context.destination);
-  output.connect(trim);
+  hostConnectNode(trim, shaper);
+  hostConnectNode(shaper, dest);
+  hostConnectNode(shaper, nextMeter);
+  hostConnectNode(output, trim);
+  try { hostDisconnectNode(output, dest); } catch { /* already detached */ }
   monitored = output;
   monitorTrim = trim;
   monitorShaper = shaper;
-  masterMeter = output.context.createAnalyser();
-  masterMeter.fftSize = 1024;
-  shaper.connect(masterMeter);
-  output.disconnect(output.context.destination);
+  masterMeter = nextMeter;
 }
 
 type Strip = { node: GainNode; meter: AnalyserNode };
 let strips: Strip[] = [];
 function disconnectMeters() {
-  for (const { node, meter } of strips) {
-    try { node.disconnect(meter); } catch { /* orbit already detached */ }
+  for (let i = 0; i < strips.length; i++) {
+    const { node, meter } = strips[i];
+    try { hostDisconnectNode(node, meter); } catch { /* orbit already detached */ }
   }
   strips = [];
 }
 function setMix(levels: unknown, initial: boolean) {
-  if (!Array.isArray(levels) || levels.length !== 6 || !levels.every(x => typeof x === "number" && _isFinite(x) && x >= 0 && x <= 1.5))
+  if (!_ArrayIsArray(levels) || levels.length !== 6) {
     throw new _Error("Expected six channel levels.");
+  }
+  const cleanLevels: number[] = [];
+  for (let i = 0; i < 6; i++) {
+    const x = levels[i];
+    if (typeof x !== "number" || !_isFinite(x) || x < 0 || x > 1.5) {
+      throw new _Error("Expected six channel levels.");
+    }
+    cleanLevels[i] = x;
+  }
   if (initial) {
     const controller = getSuperdoughAudioController() as { getOrbit(id: number, channels: number[]): { output: GainNode } };
     disconnectMeters();
-    strips = levels.map((_, i) => {
-      const node = controller.getOrbit(i, [0, 1]).output;
-      const meter = node.context.createAnalyser();
-      meter.fftSize = 1024;
-      node.connect(meter);
-      return { node, meter };
-    });
+    const created: Strip[] = [];
+    try {
+      for (let i = 0; i < 6; i++) {
+        const node = controller.getOrbit(i, [0, 1]).output;
+        const ctx = _AudioNodeContextGet ? (_ReflectApply(_AudioNodeContextGet, node, []) as BaseAudioContext) : node.context;
+        const meter = hostCreateAnalyser(ctx);
+        hostConnectNode(node, meter);
+        created[i] = { node, meter };
+      }
+    } catch (err) {
+      for (let i = 0; i < created.length; i++) {
+        try { hostDisconnectNode(created[i].node, created[i].meter); } catch { /* ignore */ }
+      }
+      throw err;
+    }
+    strips = created;
   }
   if (strips.length !== 6) throw new _Error("Start a studio score before mixing.");
-  strips.forEach(({ node }, i) => {
-    if (initial) node.gain.value = levels[i];
-    else node.gain.setTargetAtTime(levels[i], node.context.currentTime, .009);
-  });
+  for (let i = 0; i < 6; i++) {
+    const { node } = strips[i];
+    const gainParam = _NativeGainParamGet ? (_ReflectApply(_NativeGainParamGet, node, []) as AudioParam) : node.gain;
+    if (initial) {
+      if (_NativeAudioParamValueSet) _ReflectApply(_NativeAudioParamValueSet, gainParam, [cleanLevels[i]]);
+      else gainParam.value = cleanLevels[i];
+    } else {
+      const ctx = _AudioNodeContextGet ? (_ReflectApply(_AudioNodeContextGet, node, []) as BaseAudioContext) : node.context;
+      const now = _NativeBaseAudioContextCurrentTimeGet
+        ? (_ReflectApply(_NativeBaseAudioContextCurrentTimeGet, ctx, []) as number)
+        : ctx.currentTime;
+      if (_NativeAudioParamSetTargetAtTime) {
+        _ReflectApply(_NativeAudioParamSetTargetAtTime, gainParam, [cleanLevels[i], now, 0.009]);
+      } else {
+        gainParam.setTargetAtTime(cleanLevels[i], now, 0.009);
+      }
+    }
+  }
 }
 
 function resetGlobalEffects(): void {
@@ -1443,6 +1539,7 @@ const initialization = initializationRaw.then(async (repl) => {
       getSoundMap: () => capturedSoundMap,
       hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
       fetchRemoteSampleMapJson: true,
+      disableRemoteSamples: IS_WEB_MODE,
       getSignal: () => currentEvalLoaderSignal(),
       trackPromise: gateLoaderPromise,
       beforeCall: () => {
@@ -1472,6 +1569,7 @@ const initialization = initializationRaw.then(async (repl) => {
       getSoundMap: () => capturedSoundMap,
       hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
       fetchRemoteAliasJson: true,
+      disableRemoteSamples: IS_WEB_MODE,
       getSignal: () => currentEvalLoaderSignal(),
       trackPromise: gateLoaderPromise,
       beforeCall: () => {
@@ -1740,9 +1838,8 @@ scopedListeners.addHostListener(window, "unload", (event: Event) => {
 });
 
 // Only the app may drive this frame: its file:// window in production or the
-// Vite dev server. The asset server's CSP frame-ancestors allows the same set,
-// so no other page can embed the frame in the first place.
-const TRUSTED_PARENTS = new Set(["file://", "null", "http://localhost:1420", "http://127.0.0.1:1420", ...(import.meta.env.MODE === "web" ? ["https://share.omnisynth.music"] : [])]);
+// Vite dev server (or the dedicated share origin in public web builds).
+const TRUSTED_PARENTS = new Set(IS_WEB_MODE ? [WEB_ORIGIN] : ["file://", "null", "http://localhost:1420", "http://127.0.0.1:1420"]);
 
 scopedListeners.addHostListener(window, "message", (event: Event) => {
   if (!isTrustedEvent(event)) return;

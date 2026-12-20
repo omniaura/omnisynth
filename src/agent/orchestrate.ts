@@ -143,14 +143,48 @@ const READ_ONLY_TOOL = /^(get|list|read|search)_/;
 /** Transport controls change playback, not the song. */
 const TRANSPORT_TOOL = new Set(["play", "stop"]);
 
-/** Tools withheld from external jobs (`omnisynth://generate` deep links and bridge `/generate`) to isolate private chat history and saved songs. */
+/** Tools withheld from external jobs (`omnisynth://generate` deep links and bridge `/generate`) to isolate private chat history, saved songs, and project replacement/link-fetch actions. */
 export const EXTERNAL_JOB_BLOCKED_TOOLS = new Set([
   "search_conversation_history",
   "read_conversation_turn",
   "list_songs",
   "load_song",
   "save_song",
+  "new_project",
+  "get_project",
+  "project_link",
+  "import_project_link",
 ]);
+
+/** Build a user-facing confirmation prompt for destructive/external LLM project actions, or null if not applicable. */
+export function formatProjectToolConfirm(name: string, args: Record<string, unknown>): string | null {
+  if (name === "new_project" && args.confirm === true) {
+    return "Producer wants to start a new empty project and replace the current project. Continue? You can undo to return to it.";
+  }
+  if (name === "import_project_link" && args.confirm === true) {
+    const rawLink = typeof args.link === "string" ? args.link.trim() : "";
+    if (!rawLink) return null;
+    const display = rawLink.replace(/[\u0000-\u001f\u007f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, "").slice(0, 240);
+    const suffix = rawLink.length > 240 ? "…" : "";
+    return (
+      `Producer wants to open an OmniSynth project link and replace the current project:\n\n${display}${suffix}\n\n` +
+      "Hosted links fetch data from share.omnisynth.music. Only approve links you trust. Playback and visuals will stay stopped until you run them."
+    );
+  }
+  return null;
+}
+
+export function confirmOrchestrateProjectTool(
+  name: string,
+  args: Record<string, unknown>,
+  confirmFn?: (message: string) => boolean,
+): boolean {
+  const prompt = formatProjectToolConfirm(name, args);
+  if (!prompt) return true;
+  if (confirmFn) return confirmFn(prompt) === true;
+  if (typeof window !== "undefined" && typeof window.confirm === "function") return window.confirm(prompt) === true;
+  return false;
+}
 
 export function orchestrateToolsForSession(allowHistory = true) {
   return allowHistory === false
@@ -170,6 +204,7 @@ export async function orchestrate(opts: {
   history?: ChatMessage[];
   allowHistory?: boolean;
   onMessages?: (messages: ChatMessage[]) => void;
+  confirmProjectTool?: (message: string) => boolean;
 }): Promise<string> {
   const { onEvent, handle } = opts;
   const messages = buildMessages(opts.brief, opts.prompt, opts.history ?? [], opts.allowHistory);
@@ -273,6 +308,11 @@ export async function orchestrate(opts: {
             result = feedback.execute(args);
             feedbackOpenedThisRun = true;
           }
+        } else if (
+          (name === "new_project" || name === "import_project_link") &&
+          !confirmOrchestrateProjectTool(name, args, opts.confirmProjectTool)
+        ) {
+          result = "Error: Declined by user.";
         } else {
           result = await executeTool(name, args, opts.ctx);
         }

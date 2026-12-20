@@ -608,4 +608,61 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     assert.match(bridgeSrc, /await strudel\.reset\(\)/);
     assert.match(bridgeSrc, /store\.setVisuals\(DEFAULT_VISUALS,\s*false\)/);
   });
+
+  test("Pass 81: project tools are blocked from external jobs and require interactive user confirmation in local Producer", async () => {
+    const {
+      EXTERNAL_JOB_BLOCKED_TOOLS,
+      orchestrateToolsForSession,
+      formatProjectToolConfirm,
+      confirmOrchestrateProjectTool,
+    } = await import("../agent/orchestrate");
+    const { executeTool } = await import("../agent/tools");
+    for (const blocked of ["new_project", "get_project", "project_link", "import_project_link"]) {
+      assert.ok(EXTERNAL_JOB_BLOCKED_TOOLS.has(blocked), `Expected ${blocked} in EXTERNAL_JOB_BLOCKED_TOOLS`);
+    }
+    const externalNames = new Set(orchestrateToolsForSession(false).map((t) => t.function.name));
+    for (const blocked of ["new_project", "get_project", "project_link", "import_project_link"]) {
+      assert.equal(externalNames.has(blocked), false, `External jobs must not expose ${blocked}`);
+    }
+    const localNames = new Set(orchestrateToolsForSession(true).map((t) => t.function.name));
+    for (const tool of ["new_project", "get_project", "project_link", "import_project_link"]) {
+      assert.ok(localNames.has(tool), `Local Producer retains ${tool}`);
+    }
+    const linkPrompt = formatProjectToolConfirm("import_project_link", {
+      confirm: true,
+      link: "https://share.omnisynth.music/project/test\u202e-bidi",
+    });
+    assert.ok(linkPrompt && linkPrompt.includes("https://share.omnisynth.music/project/test-bidi"));
+    assert.ok(!linkPrompt.includes("\u202e"), "bidi override characters must be stripped from confirmation prompt");
+    assert.equal(
+      confirmOrchestrateProjectTool("import_project_link", { confirm: true, link: "https://share.omnisynth.music/project/test" }),
+      false,
+      "missing confirm dialog must fail closed",
+    );
+    assert.equal(
+      confirmOrchestrateProjectTool(
+        "new_project",
+        { confirm: true },
+        (msg) => msg.includes("start a new empty project"),
+      ),
+      true,
+    );
+    assert.equal(
+      confirmOrchestrateProjectTool(
+        "import_project_link",
+        { confirm: true, link: "https://share.omnisynth.music/project/test" },
+        () => false,
+      ),
+      false,
+    );
+    const { engine } = await import("./engine");
+    const origInit = engine.init.bind(engine);
+    engine.init = async () => {};
+    try {
+      const missingLink = await executeTool("import_project_link", { confirm: true }, {} as never);
+      assert.match(missingLink, /project link required/i);
+    } finally {
+      engine.init = origInit;
+    }
+  });
 });

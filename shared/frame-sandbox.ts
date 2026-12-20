@@ -2736,6 +2736,8 @@ export interface InstallScopedTimersOptions {
   label: string;
   /** Maximum concurrently active handles per timer family (default 128). */
   maxTimers?: number;
+  /** Optional predicate returning false when the sandboxed sketch/evaluation is inactive or torn down. */
+  isActive?: () => boolean;
 }
 
 /**
@@ -2748,6 +2750,7 @@ export function installScopedTimers(opts: InstallScopedTimersOptions): ScopedTim
   const target = opts.target ?? (globalThis as Record<string, unknown>);
   const label = opts.label;
   const maxTimers = opts.maxTimers ?? 128;
+  const isActive = opts.isActive;
 
   const rawSetTimeout = typeof target.setTimeout === "function" ? (target.setTimeout as (...a: unknown[]) => unknown) : null;
   const rawClearTimeout = typeof target.clearTimeout === "function" ? (target.clearTimeout as (id?: unknown) => unknown) : null;
@@ -2798,6 +2801,9 @@ export function installScopedTimers(opts: InstallScopedTimersOptions): ScopedTim
       if (typeof cb !== "function") throw new _Error(`${label} setTimeout() requires a function callback.`);
       // Coerce delay BEFORE checking capacity so re-entrant `delay.valueOf()` cannot bypass `maxTimers`.
       const safeDelay = delay === undefined ? 0 : _Number(delay);
+      if (isActive && !isActive()) {
+        throw new _Error(`${label} setTimeout() is disabled while inactive.`);
+      }
       if (setSize(timeouts) + pendingTimeouts >= maxTimers) {
         throw new _Error(`${label} setTimeout() active timer limit exceeded.`);
       }
@@ -2808,7 +2814,7 @@ export function installScopedTimers(opts: InstallScopedTimersOptions): ScopedTim
         handle = _ReflectApply(rawSetTimeout, target, [
           () => {
             _ReflectApply(_SetDelete, timeouts, [handle]);
-            if (ownerEpoch !== epoch) return;
+            if (ownerEpoch !== epoch || (isActive && !isActive())) return;
             _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
           },
           safeDelay,
@@ -2838,6 +2844,9 @@ export function installScopedTimers(opts: InstallScopedTimersOptions): ScopedTim
       if (typeof cb !== "function") throw new _Error(`${label} setInterval() requires a function callback.`);
       // Coerce delay BEFORE checking capacity so re-entrant `delay.valueOf()` cannot bypass `maxTimers`.
       const safeDelay = delay === undefined ? 0 : _Number(delay);
+      if (isActive && !isActive()) {
+        throw new _Error(`${label} setInterval() is disabled while inactive.`);
+      }
       if (setSize(intervals) + pendingIntervals >= maxTimers) {
         throw new _Error(`${label} setInterval() active timer limit exceeded.`);
       }
@@ -2847,7 +2856,7 @@ export function installScopedTimers(opts: InstallScopedTimersOptions): ScopedTim
       try {
         handle = _ReflectApply(rawSetInterval, target, [
           () => {
-            if (ownerEpoch !== epoch) {
+            if (ownerEpoch !== epoch || (isActive && !isActive())) {
               _ReflectApply(_SetDelete, intervals, [handle]);
               _ReflectApply(rawClearInterval, target, [handle]);
               return;
@@ -2879,6 +2888,9 @@ export function installScopedTimers(opts: InstallScopedTimersOptions): ScopedTim
   if (rawRaf && rawCancelRaf) {
     const scopedRaf = function requestAnimationFrame(cb: unknown) {
       if (typeof cb !== "function") throw new _Error(`${label} requestAnimationFrame() requires a function callback.`);
+      if (isActive && !isActive()) {
+        throw new _Error(`${label} requestAnimationFrame() is disabled while inactive.`);
+      }
       if (setSize(rafs as Set<unknown>) + pendingRafs >= maxTimers) {
         throw new _Error(`${label} requestAnimationFrame() active callback limit exceeded.`);
       }
@@ -2889,7 +2901,7 @@ export function installScopedTimers(opts: InstallScopedTimersOptions): ScopedTim
         handle = _ReflectApply(rawRaf, target, [
           (ts: number) => {
             _ReflectApply(_SetDelete, rafs, [handle]);
-            if (ownerEpoch !== epoch) return;
+            if (ownerEpoch !== epoch || (isActive && !isActive())) return;
             _ReflectApply(cb as (t: number) => unknown, undefined, [ts]);
           },
         ]) as number;

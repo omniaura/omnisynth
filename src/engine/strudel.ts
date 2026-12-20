@@ -1,4 +1,4 @@
-import { readStudio } from "../../shared/studio";
+import { readStudio, sketch, studioCode, gains, type Sketch } from "../../shared/studio";
 import { createMemo, createRoot, createSignal } from "solid-js";
 import { bridge } from "../agent/client";
 import { engine } from "./engine";
@@ -55,7 +55,7 @@ const [evaluating, setEvaluating] = createSignal(false);
 // True while the active Strudel draft originated from an unexecuted external import
 // (Ditto Files or local `.omnisynth.json`), preventing Undo/Redo from auto-running it.
 let untrustedDraft = false;
-const [status, setStatus] = createSignal({ playing: false, error: null as string | null, events: 0, cps: 0.5, rms: 0, bands: [0, 0, 0, 0], audioContext: "uninitialized" });
+const [status, setStatus] = createSignal({ cycle: 0, meters: [] as number[], playing: false, error: null as string | null, events: 0, cps: 0.5, rms: 0, bands: [0, 0, 0, 0], audioContext: "uninitialized" });
 let frame: HTMLIFrameElement | null = null;
 let ready: Promise<void> | null = null;
 let origin = "";
@@ -126,6 +126,9 @@ export function createStrudelMessageReceiver(opts: {
 function update(value: Record<string, unknown>): void {
   setStatus((previous) => ({
     ...previous,
+    cycle: typeof value.cycle === "number" && Number.isFinite(value.cycle) ? Math.max(0, value.cycle) : previous.cycle,
+    meters: value.playing === false ? [] : value.meters === undefined ? previous.meters :
+      Array.isArray(value.meters) && value.meters.length === 6 && value.meters.every(x => Number.isFinite(x) && x >= 0) ? value.meters : [],
     playing: typeof value.playing === "boolean" ? value.playing : previous.playing,
     cps: typeof value.cps === "number" && value.cps >= 1 / 60 && value.cps <= 32 ? value.cps : previous.cps,
     error: value.error === null ? null : typeof value.error === "string" ? value.error.slice(0, 2000) : previous.error,
@@ -281,11 +284,12 @@ function resetFrame(ownedFrame: HTMLIFrameElement | null, operation: number, rea
 }
 
 async function request(
-  action: "evaluate" | "stop" | "tempo",
+  action: "evaluate" | "stop" | "tempo" | "mix",
   source?: string,
   operation = revision,
   cps?: number | null,
   allowBudgetReset?: boolean,
+  mix?: number[],
 ): Promise<unknown> {
   await initialize();
   if (operation !== revision) throw new Error("Superseded by a newer transport command.");
@@ -302,7 +306,7 @@ async function request(
     }, action === "stop" ? 2000 : 15000);
     pending.set(id, { operation, resolve, reject, timer });
     ownedFrame.contentWindow!.postMessage(
-      { channel: "omnisynth-strudel", id, operation, action, code: source, cps, allowBudgetReset },
+      { channel: "omnisynth-strudel", id, operation, action, code: source, cps, allowBudgetReset, mix },
       origin === "null" ? "*" : origin,
     );
   });
@@ -351,6 +355,13 @@ function recordProject(before: StrudelHistorySnapshot, group?: object, replay = 
 
 async function restoreProject(value: StrudelHistorySnapshot, replay = false): Promise<void> {
   const wasPlaying = engine.isPlaying || status().playing;
+  const session = replay && !value.noAutoResume && !untrustedDraft && value.selected && status().playing && !evaluating() && readStudio(value.code);
+  if (session && runningScore === dryScore(session) && JSON.stringify(value.tempo) === JSON.stringify(override())) {
+    writeCode(value.code);
+    writeOverride(readTempo(value.tempo));
+    await request("mix", undefined, revision, undefined, undefined, gains(session));
+    return;
+  }
   const changedEngine = value.selected !== (selected() === "strudel");
   const blockAutoResume = value.noAutoResume === true;
   writeCode(value.code);
@@ -418,8 +429,32 @@ export async function evaluateStrudel(value = code()): Promise<string> {
   return runCode();
 }
 
+// Live playback uses unity stems. The exported score always includes the mix
+// so the file remains playable without the studio, including in the offline CLI.
+function dryScore(s: Sketch) {
+  return studioCode({ ...s, levels: s.levels.map(() => 100), mute: [], solo: [] });
+}
+let runningScore = "";
+
+export function mixStudio(change: Pick<Partial<Sketch>, "levels" | "mute" | "solo">, group?: object) {
+  projectHistory.check();
+  const current = readStudio(code());
+  if (!current || selected() !== "strudel" || evaluating()) throw Error("Select a Studio sketch first.");
+  const next = sketch({ ...current, levels: change.levels ?? current.levels,
+    mute: change.mute ?? current.mute, solo: change.solo ?? current.solo });
+  if (status().playing && runningScore !== dryScore(next)) throw Error("Evaluate the edited score before mixing.");
+  const before = captureHistorySnapshot();
+  writeCode(studioCode(next));
+  writeOverride(before.tempo);
+  recordProject(before, group, true);
+  return status().playing ? request("mix", undefined, revision, undefined, undefined, gains(next)) : Promise.resolve();
+}
+
 async function runCode(): Promise<string> {
   const value = code();
+  const session = readStudio(value);
+  const source = session ? dryScore(session) : value;
+  const mix = session ? gains(session) : undefined;
   const tempo = override();
   const ticket = ++revision;
   engine.stop();
@@ -429,7 +464,7 @@ async function runCode(): Promise<string> {
     if (ticket !== revision) throw new Error("Strudel evaluation was cancelled.");
     let reply: { sourceCps?: number };
     try {
-      reply = await request("evaluate", value, ticket, tempo ? tempo.bpm / (60 * tempo.beats) : undefined, true) as { sourceCps?: number };
+      reply = await request("evaluate", source, ticket, tempo ? tempo.bpm / (60 * tempo.beats) : undefined, true, mix) as { sourceCps?: number };
     } catch (firstErr) {
       const flagged = firstErr as (Error & { resetRequired?: boolean }) | null;
       // If a *previous* timed-out evaluation wedged the old iframe (`evalInFlight > 0`), or
@@ -443,12 +478,13 @@ async function runCode(): Promise<string> {
       ) {
         await initialize();
         if (ticket !== revision) throw new Error("Strudel evaluation was cancelled.");
-        reply = await request("evaluate", value, ticket, tempo ? tempo.bpm / (60 * tempo.beats) : undefined, false) as { sourceCps?: number };
+        reply = await request("evaluate", source, ticket, tempo ? tempo.bpm / (60 * tempo.beats) : undefined, false, mix) as { sourceCps?: number };
       } else {
         throw firstErr;
       }
     }
     if (ticket !== revision) throw new Error("Strudel evaluation was cancelled.");
+    runningScore = source;
     const cps = reply?.sourceCps;
     if (typeof cps === "number" && cps >= 1 / 60 && cps <= 32) {
       const beats = tempo?.beats ?? beatsPerCycle(value, cps, value === code() ? codeBpm() : undefined);

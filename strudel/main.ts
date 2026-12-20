@@ -515,7 +515,7 @@ function setHostCps(value: number): void {
 }
 const message = (value: Record<string, unknown>) =>
   _postMessage({ channel: "omnisynth-strudel", token: FRAME_TOKEN, operation: generation, ...value }, replyOrigin);
-const state = () => ({ playing, error, events, cps: replHandle?.scheduler.cps, audioContext: getAudioContext().state });
+const state = () => ({ cycle: playing ? replHandle?.scheduler.now?.() : 0, playing, error, events, cps: replHandle?.scheduler.cps, audioContext: getAudioContext().state });
 
 function validTempo(value: unknown): value is number {
   return typeof value === "number" && _isFinite(value) && value >= MIN_STRUDEL_CPS && value <= MAX_STRUDEL_CPS;
@@ -566,7 +566,7 @@ function guardLivePattern(pattern: Pattern): Pattern {
     playing = false;
     error = msg;
     clearEvalEffects(evalInFlight > 0 ? "prior-only" : "all");
-    message({ type: "meter", rms: 0, bands: [0, 0, 0, 0], ...state() });
+    message({ type: "meter", meters: [], rms: 0, bands: [0, 0, 0, 0], ...state() });
     // Defer hush() until after zyklus's synchronous `while (phase < lookahead)` tick exits;
     // calling clock.stop() synchronously resets `phase = 0` mid-loop and hangs the frame.
     _setTimeout(() => {
@@ -1023,6 +1023,7 @@ function stopAndClearWorkletNodes(): void {
 const curve = monitorCurve();
 let monitored: GainNode | undefined;
 let monitorTrim: GainNode | undefined;
+let masterMeter: AnalyserNode | undefined;
 let monitorShaper: WaveShaperNode | undefined;
 function trackController() {
   const controller = getSuperdoughAudioController() as { output?: { destinationGain?: GainNode } } | undefined;
@@ -1041,10 +1042,43 @@ function trackController() {
   monitored = output;
   monitorTrim = trim;
   monitorShaper = shaper;
+  masterMeter = output.context.createAnalyser();
+  masterMeter.fftSize = 1024;
+  shaper.connect(masterMeter);
   output.disconnect(output.context.destination);
 }
 
+type Strip = { node: GainNode; meter: AnalyserNode };
+let strips: Strip[] = [];
+function disconnectMeters() {
+  for (const { node, meter } of strips) {
+    try { node.disconnect(meter); } catch { /* orbit already detached */ }
+  }
+  strips = [];
+}
+function setMix(levels: unknown, initial: boolean) {
+  if (!Array.isArray(levels) || levels.length !== 6 || !levels.every(x => typeof x === "number" && _isFinite(x) && x >= 0 && x <= 1.5))
+    throw new _Error("Expected six channel levels.");
+  if (initial) {
+    const controller = getSuperdoughAudioController() as { getOrbit(id: number, channels: number[]): { output: GainNode } };
+    disconnectMeters();
+    strips = levels.map((_, i) => {
+      const node = controller.getOrbit(i, [0, 1]).output;
+      const meter = node.context.createAnalyser();
+      meter.fftSize = 1024;
+      node.connect(meter);
+      return { node, meter };
+    });
+  }
+  if (strips.length !== 6) throw new _Error("Start a studio score before mixing.");
+  strips.forEach(({ node }, i) => {
+    if (initial) node.gain.value = levels[i];
+    else node.gain.setTargetAtTime(levels[i], node.context.currentTime, .009);
+  });
+}
+
 function resetGlobalEffects(): void {
+  disconnectMeters();
   try {
     rawResetGlobalEffects();
   } finally {
@@ -1716,7 +1750,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
   const eventSource = _MessageEventSourceGet ? _ReflectApply(_MessageEventSourceGet, msgEvent, []) : msgEvent.source;
   const eventOrigin = _MessageEventOriginGet ? (_ReflectApply(_MessageEventOriginGet, msgEvent, []) as string) : msgEvent.origin;
   const eventData = (_MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, msgEvent, []) : msgEvent.data) as
-    | { channel?: unknown; id?: unknown; action?: unknown; code?: unknown; operation?: unknown; cps?: unknown; allowBudgetReset?: unknown }
+    | { channel?: unknown; id?: unknown; action?: unknown; code?: unknown; operation?: unknown; mix?: unknown; cps?: unknown; allowBudgetReset?: unknown }
     | null
     | undefined;
   if (
@@ -1753,6 +1787,8 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       try { resetGlobalEffects(); } catch { /* ignore */ }
       resetStrudelTimelines();
       playing = false;
+    } else if (action === "mix") {
+      setMix(eventData.mix, false);
     } else if (action === "tempo") {
       if (cps !== null && !validTempo(cps)) throw new _Error("Strudel tempo is outside the scheduler limits.");
       tempoOverride = cps ?? undefined;
@@ -1897,6 +1933,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       setHostCps(tempoOverride ?? sourceCps);
       if (replHandle) {
         try {
+          if (eventData.mix !== undefined) setMix(eventData.mix, true);
           await replHandle.start();
         } catch (err) {
           abortFailedEval();
@@ -1943,7 +1980,7 @@ let meter: ReturnType<typeof setInterval> | undefined;
 meter = _setInterval(() => {
   if (disposal) { if (meter !== undefined) _clearInterval(meter); return; }
   if (!ready) return;
-  const node = getAnalyserById(1, 1024);
+  const node = strips.length && masterMeter ? masterMeter : getAnalyserById(1, 1024);
   if (!node) return;
   node.getFloatTimeDomainData(samples);
   node.getByteFrequencyData(spectrum);
@@ -1957,5 +1994,11 @@ meter = _setInterval(() => {
     for (let i = lo; i < hi; i++) sum += spectrum[i];
     bands[b] = sum / (hi - lo) / 255;
   }
-  message({ type: "meter", rms: _MathSqrt(energy / samples.length), bands, ...state() });
+  const meters = strips.map(({ meter }) => {
+    meter.getFloatTimeDomainData(samples);
+    let power = 0;
+    for (let i = 0; i < samples.length; i++) power += samples[i] * samples[i];
+    return _MathSqrt(power / samples.length);
+  });
+  message({ type: "meter", meters, rms: _MathSqrt(energy / samples.length), bands, ...state() });
 }, 100);

@@ -4,7 +4,7 @@
  * composition on Ditto Router credits, and control of the running app
  * through its local bridge. See docs/CLI.md.
  */
-import { parts, sections, styles, sketch, studioCode, type Sketch } from "../shared/studio.ts";
+import { parts, sections, styles, sketch, studioCode, fromBrief, type Sketch } from "../shared/studio.ts";
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, resolve, sep } from "node:path";
 import { analyzeFile, decodeAudioFile, decodedPcmBytes, formatAnalyze, maxDecodedBytes } from "./analyze.ts";
@@ -53,10 +53,13 @@ const assets: FlagSpecs = {
 
 const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; notes?: string }> = {
   studio: {
-    usage: "omnisynth studio [house|broken|gallop] [flags] > song.strudel",
+    usage: "omnisynth studio [house|broken|gallop|afterglow] [flags] > song.strudel",
     summary: "make an editable six-stem track offline or play it in the open app",
     flags: {
       section: { type: "string", description: sections.join(", ") },
+      brief: { type: "string", description: "offline style keywords, e.g. warm dreamy house 118 bpm, no hats" },
+      clips: { type: "string", description: "eight comma-separated 6-bit masks for a song, kick=1 snap=2 hats=4 bass=8 keys=16 hook=32" },
+      drums: { type: "string", description: "three comma-separated 16-step x/- rows for kick, snap, hats (14 steps for gallop)" },
       bpm: tempo.bpm,
       variation: { type: "number", description: "hook 0–3" },
       brightness: { type: "number", description: "tone 0–100" },
@@ -66,7 +69,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
       play: { type: "boolean", description: "replace the open Strudel draft and play (undoable)" },
       ...common,
     },
-    notes: "Try omnisynth studio gallop --section drop --solo bass,kick --play",
+    notes: "Try omnisynth studio --brief 'dreamy house 120 bpm' --play. Then use omnisynth call mix_studio --args '{\"solo\":[\"bass\",\"kick\"]}'.",
   },
   render: {
     usage: "omnisynth render <file.strudel|.js|.omnisynth|.omnisynth.json> --out track.wav [flags]",
@@ -345,11 +348,18 @@ async function run(argv: string[]): Promise<number> {
       if (positionals.length > 1) throw new ArgError("Choose one style: " + styles.join(", "));
       let config: Sketch;
       try {
+        const brief = str(flags, "brief");
+        const prompt = brief === undefined ? undefined : fromBrief(brief);
+        if (prompt && positionals.length) throw Error("Choose a style or --brief.");
+        const section = (str(flags, "section") ?? prompt?.section ?? "song") as Sketch["section"];
+        if (str(flags, "clips") !== undefined && section !== "song") throw Error("--clips requires --section song.");
         config = sketch({
-          style: positionals[0] as Sketch["style"], section: str(flags, "section") as Sketch["section"],
-          bpm: num(flags, "bpm"), variation: num(flags, "variation"), brightness: num(flags, "brightness"),
-          levels: str(flags, "levels")?.split(",").map(x => x.trim() ? Number(x) : NaN),
-          mute: str(flags, "mute")?.split(","), solo: str(flags, "solo")?.split(","),
+          style: prompt?.style ?? positionals[0] as Sketch["style"], section,
+          bpm: num(flags, "bpm") ?? prompt?.bpm, variation: num(flags, "variation") ?? prompt?.variation, brightness: num(flags, "brightness") ?? prompt?.brightness,
+          clips: str(flags, "clips")?.split(",").map(x => x.trim() ? Number(x) : NaN),
+          drums: str(flags, "drums")?.split(",").map(row => row.trim()),
+          levels: str(flags, "levels")?.split(",").map(x => x.trim() ? Number(x) : NaN) ?? prompt?.levels,
+          mute: str(flags, "mute")?.split(",") ?? prompt?.mute, solo: str(flags, "solo")?.split(","),
         });
       } catch (error) { throw new ArgError((error as Error).message); }
       const code = studioCode(config);

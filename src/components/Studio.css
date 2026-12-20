@@ -1,0 +1,23 @@
+.studio .brief { display:flex; gap:8px; padding:10px 14px 0; }
+.studio .brief input { flex:1; min-width:0; }
+.studio .bar-counter { margin-left:auto; color:#69f5c7; font:12px ui-monospace,monospace; }
+.studio .edit-tabs { padding-top:0; }
+.studio .session-scroll { overflow-x:auto; margin:0 14px 12px; }
+.studio .session-scroll strong { font-size:11px; text-transform:capitalize; color:var(--lane,#aaa); position:sticky; left:0; background:#171722; padding:4px; z-index:1; }
+.studio .clip-grid>div,.studio .beats>div { display:grid; align-items:stretch; gap:3px; margin-bottom:3px; font-size:10px; text-align:center; }
+.studio .clip-grid>div { grid-template-columns:56px repeat(8,minmax(52px,1fr)); min-width:508px; }
+.studio .clip-grid span { padding:4px 0; color:#c4c3d2; white-space:nowrap; }
+.studio .beats>div { grid-template-columns:56px repeat(var(--steps),minmax(29px,1fr)); min-width:580px; }
+.studio .session-scroll button { background:#292938; border:0; padding:0; border-radius:3px; min-height:21px; }
+.studio .beats button { min-height:44px; color:#cbcbdc; }
+.studio .beats button:nth-child(4n+2) { border-left:2px solid #ffffff70; }
+.studio .session-scroll button[aria-pressed=true] { background:var(--lane); color:#151520; }
+.studio .session-scroll .pulse { box-shadow:inset 0 0 0 2px white; color:white; }
+.studio .studio-mix { grid-template-columns:repeat(6,minmax(0,1fr)); }
+.studio .studio-mix strong { color:var(--lane); }
+.studio .studio-mix .meter { background:#393844; height:4px; margin-top:7px; border-radius:4px; overflow:hidden; }
+.studio .meter i { display:block; height:100%; background:var(--lane); transition:width 90ms linear; }
+.studio .studio-mix input { accent-color:var(--lane); }
+.studio .studio-mix span { font:11px ui-monospace,monospace; }
+@media(max-width:1050px) { .studio .studio-mix {grid-template-columns:repeat(3,minmax(0,1fr));} }
+@media(max-width:640px) { .studio .studio-mix {padding:0 5px;} .studio .studio-mix>div {padding:6px 2px;} .studio .session-scroll button { min-height:32px; } }

@@ -2,7 +2,7 @@ declare module "@strudel/web" {
   export const Pattern: { prototype?: Record<string, unknown> };
   export const TimeSpan: { prototype?: Record<string, unknown> };
   export function initStrudel(options?: Record<string, unknown>): Promise<{
-    scheduler: { cps: number; setCps(cps: number): void; start(): Promise<void>; stop(): void };
+    scheduler: { now(): number; cps: number; setCps(cps: number): void; start(): Promise<void>; stop(): void };
     start(): Promise<void>;
     stop(): void;
   }>;

@@ -143,3 +143,25 @@ omnisynth call new_project --args '{"confirm":true}'
 ```
 
 Build the browser editor and both isolated frames with `bun run build:web`. Serve dist-web at /workstation/ with /project/** mapped to its index on share.omnisynth.music. Provide the corresponding source archive at /workstation/source.tar.gz. Frame assets require anonymous CORS, CSP sandbox allow-scripts, and script permission for the frame bundle and evaluation. Keep the parent script policy restricted to self.
+
+## Make a beat in Studio
+
+Click **Afterglow** to start a six-part loop, or type **warm dreamy house
+118 bpm no hats**. The offline sketcher recognizes style, tempo, brightness,
+variation and instrument keywords. Use Producer for open-ended instructions.
+Solo the bass, bring the kick back in and ride the faders while the loop runs.
+In Clips, switch parts on or off across eight sections. Drums uses 16 steps
+per bar, or 14 in Gallop. Score edits restart active playback. Mix moves keep
+time. Save the project to reopen the controls. Editing the generated source
+directly switches to freeform Strudel.
+
+```sh
+omnisynth studio --brief "warm dreamy house 118 bpm no hats" --play
+omnisynth call mix_studio --args '{"solo":["kick","bass"]}'
+omnisynth call strudel_status
+omnisynth studio afterglow --section song --clips 20,31,48,63,29,49,63,18 \
+  --drums x---x---x---x---,----x-------x---,xxxxxxxxxxxxxxxx > song.strudel
+```
+
+Each clip mask adds the parts you want. Kick is 1, snap 2, hats 4, bass 8,
+keys 16 and hook 32. A silent section is 0 and the full ensemble is 63.

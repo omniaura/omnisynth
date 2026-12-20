@@ -290,3 +290,15 @@ test("render-page blocks Object.prototype.then result forgery and disables REPL/
   assert.equal(rendered.events, 1);
   assert.equal(decodeWav(new Uint8Array(readFileSync(outWav))).channels[0].length, 6000);
 });
+
+test("MetalSynth hits follow the step grid instead of using velocity as time", async () => {
+  const song = JSON.parse(readFileSync(resolve("cli/test/fixtures/meter-tempo-click.omnisynth.json"), "utf8"));
+  song.tracks[0].instrument = "hihat";
+  const out = join(dir, "hats.wav");
+  const r = await renderInput({ kind: "tone", song, source: "hats" }, { out, seconds: 2, host, seed: 1 });
+  assert.equal(r.ok, true, r.error ?? "");
+  const wav = decodeWav(new Uint8Array(readFileSync(out)));
+  const hits = onsets(wav.channels[0], wav.sampleRate);
+  assert.equal(hits.length, 8, JSON.stringify(hits));
+  for (let i = 1; i < hits.length; i++) assert.ok(Math.abs(hits[i] - hits[i-1] - .25) < .015);
+});

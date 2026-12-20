@@ -199,6 +199,10 @@ export default function HydraCanvas(props: { onError: (msg: string | null) => vo
       cancelAnimationFrame(raf);
     });
     void (async () => {
+      if (import.meta.env.MODE === "web") {
+        setFrameMount({ gen: 1, url: "/workstation/hydra/index.html" });
+        return;
+      }
       const info = await bridge()?.bridge.info();
       if (!info?.port) throw new Error("Visuals need the OmniSynth desktop bridge.");
       setFrameMount({ gen: 1, url: `http://127.0.0.1:${info.port}/hydra/index.html` });

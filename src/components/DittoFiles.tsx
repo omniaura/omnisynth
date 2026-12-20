@@ -112,8 +112,8 @@ export default function DittoFiles() {
           </header>
           <fieldset disabled={busy() || projectHistory.busy()}>
             <section>
-              <h3>Share a full project</h3>
-              <p>One playable WAV with all tracks and editable source. Offline export includes muted parts and code. No upload or sign-in.</p>
+              <h3>Export an audio mix</h3>
+              <p>For editable web playback, use Share in the studio. This WAV contains an audio mix and embedded source. Offline export includes muted parts and code. No upload or sign-in.</p>
               <Show when={strudel.selected() === "strudel"}>
                 <label>Cycles <input type="number" min="1" max="256" value={cycles()}
                   onInput={(e) => setCycles(e.currentTarget.valueAsNumber)} /></label>

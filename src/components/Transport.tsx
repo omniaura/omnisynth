@@ -4,7 +4,7 @@ import { engine } from "../engine/engine";
 import { store } from "../stores/app";
 import { strudel } from "../engine/strudel";
 import { NOTE_NAMES, SCALE_NAMES } from "../engine/presets";
-import { exportSongFile, importSongFile, saveSong } from "../lib/songs";
+import { saveSong } from "../lib/songs";
 
 import DittoFiles from "./DittoFiles";
 import TempoControl from "./TempoControl";
@@ -118,13 +118,7 @@ export default function Transport(props: { onToggleView: () => void }) {
         <button class="btn-ghost" disabled={!projectHistory.canUndo()} onClick={() => void projectHistory.undo().catch((error) => store.showToast(error.message))} aria-label="Undo" title="Undo" data-testid="undo">↶</button>
         <button class="btn-ghost" disabled={!projectHistory.canRedo()} onClick={() => void projectHistory.redo().catch((error) => store.showToast(error.message))} aria-label="Redo" title="Redo" data-testid="redo">↷</button>
         <button class="btn-ghost" disabled={projectHistory.busy()} onClick={() => { try { saveSong(store.songName() || "Untitled"); } catch { store.showToast("Could not save song (storage unavailable or full)"); } }} title="Save to library">
-          Save
-        </button>
-        <button class="btn-ghost" onClick={() => void exportSongFile().catch((error) => store.showToast(`Export failed: ${error instanceof Error ? error.message : String(error)}`))} title="Export .omnisynth.json">
-          Export
-        </button>
-        <button class="btn-ghost" disabled={projectHistory.busy()} onClick={() => void importSongFile()} title="Import song file">
-          Import
+          Library save
         </button>
         <button class={`btn-ghost ${store.visualsOpen() ? "active" : ""}`} onClick={() => store.setVisualsOpen(!store.visualsOpen())} title="Visuals code">
           Visuals

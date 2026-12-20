@@ -1,6 +1,6 @@
 import { clipboard, dialog, shell } from "electron";
 import { DittoArtifacts, type PendingSignIn } from "@heyditto/sdk/artifacts";
-import { LOOP, PROJECT, loopSchema } from "../shared/loops";
+import { LOOP, PROJECT, loopSchema, privateProjectData } from "../shared/loops";
 import type { ArtifactRequest } from "../shared/ipc";
 
 const origin = "https://share.omnisynth.music";
@@ -40,15 +40,7 @@ export async function runArtifactRequest(req: ArtifactRequest) {
     case "open":
       return files.open(req.id);
     case "save": {
-      const data = req.data;
-      if (
-        !data ||
-        typeof data !== "object" ||
-        !("version" in data) ||
-        data.version !== 3 ||
-        Buffer.byteLength(JSON.stringify(data), "utf8") > 1048576
-      )
-        throw Error("Unsupported project or project exceeds 1 MB.");
+      const data = privateProjectData(req.data);
       if (
         (
           await dialog.showMessageBox({

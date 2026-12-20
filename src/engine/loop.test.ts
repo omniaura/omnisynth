@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { projectLoop, loopSong, LOOP, loopSchema } from "../../shared/loops";
+import { projectLoop, loopSong, LOOP, loopSchema, privateProjectData } from "../../shared/loops";
 const loop = {
   format: LOOP,
   version: 1,
@@ -35,4 +35,19 @@ test("web exports reject a conditional or uncertain rhythm", () => {
   }
   song.tracks[0].pattern.notes[1] = { note: "F4", prob: 1 };
   assert.deepEqual(projectLoop(song), loop);
+});
+
+test("private project saves match local JSON when optional tempo is absent", () => {
+  const project = {
+    ...loopSong(loop, "新しい歌"),
+    strudel: { code: 's("sbd*4")', tempo: undefined },
+    visuals: "osc().out()",
+  };
+  const saved = privateProjectData(project);
+  assert.deepEqual(saved, JSON.parse(JSON.stringify(project)));
+  assert.equal(Object.hasOwn(saved.strudel, "tempo"), false);
+  assert.equal(Object.hasOwn(project.strudel, "tempo"), true);
+  assert.equal(privateProjectData({ version: 3, strudel: { tempo: 112 } }).strudel.tempo, 112);
+  assert.throws(() => privateProjectData({ version: 2 }), /Unsupported/);
+  assert.throws(() => privateProjectData({ version: 3, code: "歌".repeat(350000) }), /1 MB/);
 });

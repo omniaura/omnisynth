@@ -1,3 +1,4 @@
+import { parts, sections, styles, studioCode } from "../../shared/studio";
 import { editTone } from "../lib/tone-history";
 import type { ChatToolDefinition } from "../../shared/ipc";
 import { AudioEngine, engine, type SongState } from "../engine/engine";
@@ -48,6 +49,14 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("search_conversation_history", "Search this local conversation for an earlier idea or constraint. Returns matches and nextBefore; if more history remains, pass nextBefore as before to continue. Each call scans at most 200 turns.", { query: { type: "string", maxLength: 200 }, before: { type: "number", minimum: 0 } }, ["query"]),
     def("read_conversation_turn", "Read a previous local conversation turn by id. Long turns return nextOffset; pass it as offset to continue reading.", { id: { type: "string" }, offset: { type: "integer", minimum: 0 } }, ["id"]),
     def("get_audio_status", "Inspect Tone audio-context state and measured per-track output, mute/solo, actual volume and last playback error. Use this to diagnose missing instruments; track presence alone does not prove audible output.", {}),
+    def("play_studio", "Replace the Strudel draft with an editable six-part sketch and play. Gallop is 7/8. Song is 48 bars. Supply full settings on each call. Read them in the first line of strudel_status code.", {
+      style: { type: "string", enum: styles }, section: { type: "string", enum: sections },
+      bpm: { type: "number", minimum: 40, maximum: 300 },
+      brightness: { type: "number", minimum: 0, maximum: 100 }, variation: { type: "integer", minimum: 0, maximum: 3 },
+      levels: { type: "array", description: parts.join(", ") + " in percent", items: { type: "number", minimum: 0, maximum: 150 } },
+      mute: { type: "array", items: { type: "string", enum: parts } },
+      solo: { type: "array", items: { type: "string", enum: parts } },
+    }, ["style"]),
     def("evaluate_strudel", "Write and play upstream Strudel live code. Supports mini notation, stack, patterns, synths, effects and samples(). Selects Strudel and stops Tone playback without deleting Tone tracks. Returns evaluation errors for correction; use strudel_status to verify audio energy. No external samples are preloaded: start with sbd, sine, sawtooth, white. Example: setcpm(30); stack(s('sbd*4').gain(0.5), note('c3 eb3 g3 bb3').s('sine').gain(0.2))", { code: { type: "string", maxLength: 32000 } }, ["code"]),
     def("strudel_status", "Read the Strudel draft, evaluation/scheduler error, playing state, events per cycle, audio-context state, measured RMS and four frequency bands.", {}),
     def("select_music_engine", "Stop playback and choose Strudel live code or the existing Tone DAW. Switching preserves Tone tracks and the Strudel draft.", { engine: { type: "string", enum: ["tone", "strudel"] } }, ["engine"]),
@@ -388,6 +397,9 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     const offset = Number(args.offset ?? 0);
     if (!Number.isSafeInteger(offset) || offset < 0) return "Error: offset must be a non-negative integer.";
     return conversation.read(String(args.id ?? ""), offset);
+  }
+  if (name === "play_studio") {
+    try { return await strudel.evaluate(studioCode(args)); } catch (error) { return `Error: ${errorMessage(error)}`; }
   }
   if (name === "evaluate_strudel") {
     if (typeof args.code !== "string") return "Error: Strudel code is required.";

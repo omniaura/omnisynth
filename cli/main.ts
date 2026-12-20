@@ -4,6 +4,7 @@
  * composition on Ditto Router credits, and control of the running app
  * through its local bridge. See docs/CLI.md.
  */
+import { parts, sections, styles, sketch, studioCode, type Sketch } from "../shared/studio.ts";
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, resolve, sep } from "node:path";
 import { analyzeFile, decodeAudioFile, decodedPcmBytes, formatAnalyze, maxDecodedBytes } from "./analyze.ts";
@@ -51,6 +52,22 @@ const assets: FlagSpecs = {
 };
 
 const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; notes?: string }> = {
+  studio: {
+    usage: "omnisynth studio [house|broken|gallop] [flags] > song.strudel",
+    summary: "make an editable six-stem track offline or play it in the open app",
+    flags: {
+      section: { type: "string", description: sections.join(", ") },
+      bpm: tempo.bpm,
+      variation: { type: "number", description: "hook 0–3" },
+      brightness: { type: "number", description: "tone 0–100" },
+      levels: { type: "string", description: "comma-separated percentages 0–150 for " + parts.join(", ") },
+      mute: { type: "string", description: "comma-separated parts" },
+      solo: { type: "string", description: "comma-separated parts (mute wins)" },
+      play: { type: "boolean", description: "replace the open Strudel draft and play (undoable)" },
+      ...common,
+    },
+    notes: "Try omnisynth studio gallop --section drop --solo bass,kick --play",
+  },
   render: {
     usage: "omnisynth render <file.strudel|.js|.omnisynth.json> --out track.wav [flags]",
     summary: "render Strudel code or an OmniSynth song to WAV, headless and faster than real time",
@@ -129,6 +146,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
       render: { type: "string", value: "WAV", description: "also render the full track" },
       normalize: { type: "number", value: "LUFS", description: "loudness target for --render (default -14)" },
       model: { type: "string", value: "ID", description: "Ditto Router model (default anthropic/claude-sonnet-5.5)" },
+      "keep-draft": { type: "boolean", description: "on turn limit, write the last checked draft to --out and exit with failure" },
       "max-turns": { type: "number", description: "producer turns (default 16)" },
       ...assets,
       ...common,
@@ -239,7 +257,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
   },
 };
 
-const ORDER = ["render", "check", "analyze", "normalize", "mixcheck", "phone", "master", "listen", "describe", "sounds", "compose", "remember", "doctor", "setup", "status", "tools", "call", "state", "generate"];
+const ORDER = ["studio", "render", "check", "analyze", "normalize", "mixcheck", "phone", "master", "listen", "describe", "sounds", "compose", "remember", "doctor", "setup", "status", "tools", "call", "state", "generate"];
 
 function mainHelp(): string {
   return [
@@ -322,6 +340,25 @@ async function run(argv: string[]): Promise<number> {
   const seed = num(flags, "seed");
 
   switch (command) {
+    case "studio": {
+      if (positionals.length > 1) throw new ArgError("Choose one style: " + styles.join(", "));
+      let config: Sketch;
+      try {
+        config = sketch({
+          style: positionals[0] as Sketch["style"], section: str(flags, "section") as Sketch["section"],
+          bpm: num(flags, "bpm"), variation: num(flags, "variation"), brightness: num(flags, "brightness"),
+          levels: str(flags, "levels")?.split(",").map(x => x.trim() ? Number(x) : NaN),
+          mute: str(flags, "mute")?.split(","), solo: str(flags, "solo")?.split(","),
+        });
+      } catch (error) { throw new ArgError((error as Error).message); }
+      const code = studioCode(config);
+      if (bool(flags, "play")) {
+        const result = await bridgeCall("evaluate_strudel", { code });
+        if (!result.ok) throw new Fail(result.error || "Studio playback failed", result);
+      }
+      out(json, { config, code }, () => code);
+      return 0;
+    }
     case "render": {
       const file = needFile(positionals[0], "input file");
       const outPath = str(flags, "out");
@@ -848,6 +885,7 @@ async function run(argv: string[]): Promise<number> {
         normalize,
         model: str(flags, "model"),
         maxTurns,
+        keepDraft: bool(flags, "keep-draft"),
         seed,
         samples,
         offline: bool(flags, "offline"),

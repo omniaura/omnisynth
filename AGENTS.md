@@ -33,3 +33,11 @@ release environment. Never expose signing material to PR jobs.
 - Follow [recovery](docs/MACOS_RELEASE.md#recovery) for failed runs. Keep
   existing tags and drafts intact. Update the runbook and tests alongside
   changes to `scripts/semantic-release.mjs` or the release workflow.
+
+## Keep the UI and CLI in sync
+
+Ship every musical action in the desktop UI and the omnisynth CLI together.
+Use a shared implementation and expose live actions to Producer through the
+bridge. Include inspection, editable parameters, errors, examples in CLI help
+and a parity test in the same PR. Check matching musical output and project
+round trips. Document any OS-only interaction such as choosing a file.

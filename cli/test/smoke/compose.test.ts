@@ -79,3 +79,19 @@ test("compose repairs errors from check before accepting a submission", async ()
   assert.equal(rendered.output.durationSec, 4);
   assert.equal((report.analyze as { silent: boolean }).silent, false);
 });
+
+test("turn exhaustion can preserve the last checked draft without reporting submission", async () => {
+  const { compose } = await import("../../compose.ts");
+  const logs: string[] = [];
+  requests.length = 0;
+  const out = join(dir, "partial.strudel");
+  const result = await compose({ brief: "test groove", engine: "strudel", out, seconds: 4,
+    maxTurns: 3, keepDraft: true, render: join(dir, "unfinished.wav"), log: message => logs.push(message) });
+  assert.equal(result.ok, false);
+  assert.equal(result.draft, true);
+  assert.equal(result.render, undefined);
+  assert.match(result.error ?? "", /unfinished draft/);
+  assert.ok(readFileSync(out, "utf8").includes(FIXED));
+  assert.ok(logs.some(line => line.includes("Producer turn 3/3")));
+  assert.match(requests[2].body.messages.at(-1)?.content ?? "", /Final turn/);
+});

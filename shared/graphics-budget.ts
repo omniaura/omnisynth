@@ -95,6 +95,7 @@ const _StringPrototype = String.prototype;
 const _StringValueOf = String.prototype.valueOf;
 const _BigIntValueOf = typeof BigInt !== "undefined" ? BigInt.prototype.valueOf : undefined;
 const _BigIntToString = typeof BigInt !== "undefined" ? BigInt.prototype.toString : undefined;
+const _BIGINT_ZERO = typeof BigInt === "function" ? BigInt(0) : null;
 const _BIGINT_MAX_WORKLET_ABS = typeof BigInt === "function" ? (BigInt(1) << BigInt(65536)) : null;
 const _BlobSizeGet =
   typeof Blob !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Blob.prototype, "size")?.get : undefined;
@@ -474,7 +475,11 @@ export function estimateWorkletPayloadBytes(
   let visited = 0;
   const seen = new _WeakSet<object>();
   const addBigInt = (bi: bigint): void => {
-    const abs = bi < BigInt(0) ? -bi : bi;
+    if (_BIGINT_ZERO === null) {
+      total = limit + 1;
+      return;
+    }
+    const abs = bi < _BIGINT_ZERO ? -bi : bi;
     if (_BIGINT_MAX_WORKLET_ABS !== null && abs >= _BIGINT_MAX_WORKLET_ABS) {
       total = limit + 1;
       return;
@@ -491,27 +496,41 @@ export function estimateWorkletPayloadBytes(
     }
     total = limit + 1;
   };
+  const readBufferBytes = (
+    buf: unknown,
+    lenGet: ((this: unknown) => unknown) | undefined,
+    maxLenGet: ((this: unknown) => unknown) | undefined,
+  ): number | null => {
+    if (!lenGet) return null;
+    try {
+      const len = _ReflectApply(lenGet, buf, []) as number;
+      let cost = _isFinite(len) && len > 0 ? len : 0;
+      if (maxLenGet) {
+        try {
+          const maxLen = _ReflectApply(maxLenGet, buf, []) as number;
+          if (_isFinite(maxLen) && maxLen > cost) cost = maxLen;
+        } catch {
+          /* fixed-length or unsupported maxByteLength */
+        }
+      }
+      return cost;
+    } catch {
+      return null;
+    }
+  };
   const billBackingBuffer = (buf: unknown): boolean => {
     if (!buf || typeof buf !== "object") return false;
     if (_ReflectApply(_WeakSetHas, seen, [buf as object])) return true;
     _ReflectApply(_WeakSetAdd, seen, [buf as object]);
-    if (_abByteLengthGet) {
-      try {
-        const abLen = _ReflectApply(_abByteLengthGet, buf, []) as number;
-        if (_isFinite(abLen) && abLen > 0) total += abLen;
-        return true;
-      } catch {
-        /* not an ArrayBuffer */
-      }
+    const abCost = readBufferBytes(buf, _abByteLengthGet, _abMaxByteLengthGet);
+    if (abCost !== null) {
+      total += abCost;
+      return true;
     }
-    if (_sabByteLengthGet) {
-      try {
-        const sabLen = _ReflectApply(_sabByteLengthGet, buf, []) as number;
-        if (_isFinite(sabLen) && sabLen > 0) total += sabLen;
-        return true;
-      } catch {
-        /* not a SharedArrayBuffer */
-      }
+    const sabCost = readBufferBytes(buf, _sabByteLengthGet, _sabMaxByteLengthGet);
+    if (sabCost !== null) {
+      total += sabCost;
+      return true;
     }
     return false;
   };
@@ -533,23 +552,15 @@ export function estimateWorkletPayloadBytes(
     if (typeof v !== "object") return;
     if (_ReflectApply(_WeakSetHas, seen, [v as object])) return;
     _ReflectApply(_WeakSetAdd, seen, [v as object]);
-    if (_abByteLengthGet) {
-      try {
-        const abLen = _ReflectApply(_abByteLengthGet, v, []) as number;
-        if (_isFinite(abLen) && abLen > 0) total += abLen;
-        return;
-      } catch {
-        /* not an ArrayBuffer */
-      }
+    const abCost = readBufferBytes(v, _abByteLengthGet, _abMaxByteLengthGet);
+    if (abCost !== null) {
+      total += abCost;
+      return;
     }
-    if (_sabByteLengthGet) {
-      try {
-        const sabLen = _ReflectApply(_sabByteLengthGet, v, []) as number;
-        if (_isFinite(sabLen) && sabLen > 0) total += sabLen;
-        return;
-      } catch {
-        /* not a SharedArrayBuffer */
-      }
+    const sabCost = readBufferBytes(v, _sabByteLengthGet, _sabMaxByteLengthGet);
+    if (sabCost !== null) {
+      total += sabCost;
+      return;
     }
     if (_typedArrayByteLengthGet) {
       try {
@@ -783,9 +794,15 @@ const _frRegister = _FinalizationRegistry ? _FinalizationRegistry.prototype.regi
 const _frUnregister = _FinalizationRegistry ? _FinalizationRegistry.prototype.unregister : null;
 const _abByteLengthGet =
   typeof ArrayBuffer !== "undefined" ? _ObjectGetOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get : undefined;
+const _abMaxByteLengthGet =
+  typeof ArrayBuffer !== "undefined" ? _ObjectGetOwnPropertyDescriptor(ArrayBuffer.prototype, "maxByteLength")?.get : undefined;
 const _sabByteLengthGet =
   typeof SharedArrayBuffer !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength")?.get
+    : undefined;
+const _sabMaxByteLengthGet =
+  typeof SharedArrayBuffer !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(SharedArrayBuffer.prototype, "maxByteLength")?.get
     : undefined;
 const _typedArrayProto = typeof Uint8Array !== "undefined" ? (_ObjectGetPrototypeOf(Uint8Array.prototype) as object | null) : null;
 const _typedArrayByteLengthGet = _typedArrayProto

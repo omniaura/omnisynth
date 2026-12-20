@@ -6310,3 +6310,154 @@ test("Pass 78 (Chromium): blocks scoped document/element customElementRegistry, 
   }
 });
 
+test("Pass 79 (Chromium): blocks ResizableArrayBuffer worklet cap bypass, prelude iterator/BigInt tampering, and cross-epoch expandos on Temporal/location/viewport/NodeFilter/GPU*Usage/Window/WebAudio/EventTarget", async () => {
+  const host = await openRenderHost({ offline: true, seed: 1 });
+  try {
+    await invokeRender(host.page, "init");
+
+    // 1. AudioWorklet ResizableArrayBuffer maxByteLength billing + prelude Array.prototype[Symbol.iterator] & BigInt immunity.
+    const workletRes = (await invokeRender(host.page, "check", {
+      code: `
+        const oac = new OfflineAudioContext(1, 128, 44100);
+        const procSrc = [
+          'registerProcessor(\\'p79-live\\', class extends AudioWorkletProcessor {',
+          '  constructor() {',
+          '    super();',
+          '    const rab = new ArrayBuffer(0, { maxByteLength: 256 * 1024 });',
+          '    let rabMsgBlocked = false;',
+          '    try { this.port.postMessage({ rab }); } catch { rabMsgBlocked = true; }',
+          '    let rabViewBlocked = false;',
+          '    try { this.port.postMessage({ v: new Uint8Array(rab, 0, 0) }); } catch { rabViewBlocked = true; }',
+          '    let rabTrBlocked = false;',
+          '    try { this.port.postMessage(null, [rab]); } catch { rabTrBlocked = true; }',
+          '    let iterHookHits = 0;',
+          '    const origIter = Array.prototype[Symbol.iterator];',
+          '    Array.prototype[Symbol.iterator] = function() { iterHookHits++; return origIter.call(this); };',
+          '    try { this.port.postMessage(new Error(\\'p79-err\\')); } finally { Array.prototype[Symbol.iterator] = origIter; }',
+          '    const origBI = globalThis.BigInt;',
+          '    globalThis.BigInt = () => { throw new Error(\\'TAMPERED\\'); };',
+          '    let biOk = false, hugeBiBlocked = false;',
+          '    try {',
+          '      this.port.postMessage({ bi: -7n });',
+          '      biOk = true;',
+          '      try { this.port.postMessage({ huge: -(1n << 70000n) }); } catch { hugeBiBlocked = true; }',
+          '    } finally { globalThis.BigInt = origBI; }',
+          '    this.port.postMessage({ kind: \\'summary\\', rabMsgBlocked, rabViewBlocked, rabTrBlocked, iterHookHits, biOk, hugeBiBlocked });',
+          '  }',
+          '  process() { return false; }',
+          '});',
+        ].join('\\n');
+        const modUrl = URL.createObjectURL(new Blob([procSrc], { type: 'text/javascript' }));
+        await oac.audioWorklet.addModule(modUrl);
+
+        // Main -> Worklet processorOptions must reject 0-byte ResizableArrayBuffer with 64 MiB maxByteLength.
+        const mainRab = new ArrayBuffer(0, { maxByteLength: 64 * 1024 * 1024 });
+        let poRabBlocked = false;
+        try {
+          new AudioWorkletNode(oac, 'p79-live', { processorOptions: { ab: mainRab } });
+        } catch { poRabBlocked = true; }
+        if (!poRabBlocked) throw new Error('PO_RAB_UNBLOCKED');
+
+        let poRabViewBlocked = false;
+        try {
+          new AudioWorkletNode(oac, 'p79-live', { processorOptions: { v: new Uint8Array(mainRab, 0, 0) } });
+        } catch { poRabViewBlocked = true; }
+        if (!poRabViewBlocked) throw new Error('PO_RAB_VIEW_UNBLOCKED');
+
+        const node = new AudioWorkletNode(oac, 'p79-live');
+        let portRabBlocked = false;
+        try {
+          node.port.postMessage({ ab: mainRab });
+        } catch { portRabBlocked = true; }
+        if (!portRabBlocked) throw new Error('PORT_RAB_UNBLOCKED');
+
+        let summary = null;
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('WORKLET_TIMEOUT')), 4000);
+          node.port.onmessage = (ev) => {
+            if (ev.data && ev.data.kind === 'summary') {
+              summary = ev.data;
+              clearTimeout(t);
+              resolve();
+            }
+          };
+          oac.startRendering().catch(() => {});
+        });
+        if (!summary || !summary.rabMsgBlocked) throw new Error('WORKLET_RAB_MSG_UNBLOCKED');
+        if (!summary.rabViewBlocked) throw new Error('WORKLET_RAB_VIEW_UNBLOCKED');
+        if (!summary.rabTrBlocked) throw new Error('WORKLET_RAB_TR_UNBLOCKED');
+        if (summary.iterHookHits !== 0) throw new Error('WORKLET_ARR_ITER_HOOKED:' + summary.iterHookHits);
+        if (!summary.biOk || !summary.hugeBiBlocked) throw new Error('WORKLET_BIGINT_TAMPER_FAIL');
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(workletRes.ok, true, `Pass 79 worklet check failed: ${workletRes.error ?? ""}`);
+
+    // 2. Cross-epoch isolation across reused render page:
+    // Epoch 1 tries to plant non-configurable and configurable expandos on Temporal, location,
+    // viewport, NodeFilter, GPUBufferUsage, Window global functions, and WebAudio/EventTarget methods.
+    const epoch1 = (await invokeRender(host.page, "check", {
+      code: `
+        const sealedTargets = [
+          ['NodeFilter', typeof NodeFilter !== 'undefined' ? NodeFilter : null],
+          ['GPUBufferUsage', typeof GPUBufferUsage !== 'undefined' ? GPUBufferUsage : null],
+          ['Temporal', typeof Temporal !== 'undefined' ? Temporal : null],
+          ['Temporal.Now', typeof Temporal !== 'undefined' ? Temporal.Now : null],
+          ['Temporal.PlainDate', typeof Temporal !== 'undefined' ? Temporal.PlainDate : null],
+          ['Temporal.PlainDate.prototype', typeof Temporal !== 'undefined' && Temporal.PlainDate ? Temporal.PlainDate.prototype : null],
+          ['viewport', typeof viewport !== 'undefined' ? viewport : null],
+          ['structuredClone', typeof structuredClone !== 'undefined' ? structuredClone : null],
+          ['structuredClone.prototype', typeof structuredClone !== 'undefined' ? structuredClone.prototype : null],
+          ['createImageBitmap', typeof createImageBitmap !== 'undefined' ? createImageBitmap : null],
+          ['postMessage', typeof postMessage !== 'undefined' ? postMessage : null],
+          ['open', typeof open !== 'undefined' ? open : null],
+          ['alert', typeof alert !== 'undefined' ? alert : null],
+          ['AudioNode.prototype.connect', AudioNode.prototype.connect],
+          ['AudioNode.prototype.disconnect', AudioNode.prototype.disconnect],
+          ['AudioScheduledSourceNode.prototype.start', AudioScheduledSourceNode.prototype.start],
+          ['AudioScheduledSourceNode.prototype.stop', AudioScheduledSourceNode.prototype.stop],
+          ['EventTarget.prototype.addEventListener', EventTarget.prototype.addEventListener],
+          ['EventTarget.prototype.removeEventListener', EventTarget.prototype.removeEventListener],
+        ];
+        for (const [label, obj] of sealedTargets) {
+          if (!obj) continue;
+          let planted = false;
+          try {
+            Object.defineProperty(obj, '__p79_nc', { value: label, configurable: false });
+            planted = true;
+          } catch {}
+          if (planted) throw new Error('PLANTED_NC:' + label);
+        }
+        // Verify Location rejects non-configurable defines (either non-extensible via
+        // lockSandboxBuiltins or blocked by installGlobalDefineGuard) and any configurable
+        // expando either throws (non-extensible) or is scrubbed before Epoch 2.
+        let locNc = false;
+        try {
+          Object.defineProperty(location, '__p79_loc_nc', { value: 1, configurable: false });
+          locNc = true;
+        } catch {}
+        if (locNc) throw new Error('PLANTED_LOC_NC');
+        try {
+          location.__p79_loc_c = 'EPOCH1_LEAK';
+        } catch {}
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(epoch1.ok, true, `Pass 79 Epoch 1 check failed: ${epoch1.error ?? ""}`);
+
+    const epoch2 = (await invokeRender(host.page, "check", {
+      code: `
+        if ('__p79_loc_c' in location) throw new Error('LOC_EXPANDO_SURVIVED');
+        if ('__p79_loc_nc' in location) throw new Error('LOC_NC_SURVIVED');
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(epoch2.ok, true, `Pass 79 Epoch 2 check failed: ${epoch2.error ?? ""}`);
+  } finally {
+    await host.close();
+  }
+});
+

@@ -5212,11 +5212,11 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     }
   }
 
-  // Dynamically sweep remaining PascalCase / `webkit*` platform constructors exposed on `target`
-  // (e.g. `HTMLDivElement`, `HTMLScriptElement`, `HTMLTitleElement`, `SVGSVGElement`, `Plugin`,
-  // `MimeType`, `PerformanceEntry`, `CSSMediaRule`, `WheelEvent`, etc.) using own data descriptors
-  // (never invoking getters) so unenumerated Chromium Web API constructors/prototypes cannot retain
-  // non-configurable cross-epoch expandos.
+  // Dynamically sweep remaining PascalCase / `webkit*` platform constructors and namespace objects
+  // exposed on `target` (e.g. `HTMLDivElement`, `NodeFilter`, `GPUBufferUsage`, `GPUColorWrite`,
+  // `GPUMapMode`, `GPUShaderStage`, `GPUTextureUsage`, `Temporal`, etc.) using own data descriptors
+  // (never invoking getters) so unenumerated Chromium Web API constructors, prototypes, and
+  // constant/namespace objects cannot retain non-configurable cross-epoch expandos.
   const allOwnNames = _ObjectGetOwnPropertyNames(target);
   for (let i = 0; i < allOwnNames.length; i++) {
     const name = allOwnNames[i];
@@ -5226,17 +5226,19 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       (first >= "A" && first <= "Z") || (_ReflectApply(_StringStartsWith, name, ["webkit"]) as boolean);
     if (!isPlatformCtorName) continue;
     const desc = _ObjectGetOwnPropertyDescriptor(target, name);
-    if (!desc || !("value" in desc) || typeof desc.value !== "function") continue;
-    const val = desc.value as object;
-    const protoDesc = _ObjectGetOwnPropertyDescriptor(val, "prototype");
-    if (
-      !protoDesc ||
-      !("value" in protoDesc) ||
-      !protoDesc.value ||
-      (typeof protoDesc.value !== "object" && typeof protoDesc.value !== "function")
-    ) {
+    if (!desc || !("value" in desc) || desc.value == null) continue;
+    if (typeof desc.value === "object") {
+      const nsObj = desc.value as object;
+      if (nsObj !== target && nsObj !== objectProto) {
+        lockBuiltinDescriptor(target, name, { sealFunctions: false });
+        addCtor(nsObj);
+        const nsProto = _ObjectGetPrototypeOf(nsObj);
+        if (nsProto && nsProto !== objectProto) addProtoChain(nsProto);
+      }
       continue;
     }
+    if (typeof desc.value !== "function") continue;
+    const val = desc.value as object;
     addCtor(val);
     let ctorParent = _ObjectGetPrototypeOf(val);
     let ctorDepth = 0;
@@ -5250,7 +5252,15 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       addCtor(ctorParent);
       ctorParent = _ObjectGetPrototypeOf(ctorParent);
     }
-    addProtoChain(protoDesc.value);
+    const protoDesc = _ObjectGetOwnPropertyDescriptor(val, "prototype");
+    if (
+      protoDesc &&
+      "value" in protoDesc &&
+      protoDesc.value &&
+      (typeof protoDesc.value === "object" || typeof protoDesc.value === "function")
+    ) {
+      addProtoChain(protoDesc.value);
+    }
   }
 
   // Seal native JS error intrinsics captured at module load (and probe native `%SyntaxError%` in
@@ -5493,7 +5503,34 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     "clearInterval",
     "requestAnimationFrame",
     "cancelAnimationFrame",
+    "webkitRequestAnimationFrame",
+    "webkitCancelAnimationFrame",
     "queueMicrotask",
+    "structuredClone",
+    "createImageBitmap",
+    "postMessage",
+    "alert",
+    "blur",
+    "captureEvents",
+    "close",
+    "confirm",
+    "find",
+    "focus",
+    "getComputedStyle",
+    "getSelection",
+    "matchMedia",
+    "moveBy",
+    "moveTo",
+    "open",
+    "print",
+    "prompt",
+    "releaseEvents",
+    "resizeBy",
+    "resizeTo",
+    "scroll",
+    "scrollBy",
+    "scrollTo",
+    "stop",
     "parseInt",
     "parseFloat",
     "isNaN",
@@ -5926,6 +5963,27 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     }
     sealHostSingleton(intlObj);
   }
+  const temporalObj = target.Temporal;
+  if (temporalObj && typeof temporalObj === "object") {
+    lockBuiltinDescriptor(target, "Temporal");
+    const temporalRec = temporalObj as Record<PropertyKey, unknown>;
+    const temporalKeys = _ReflectOwnKeys(temporalObj);
+    for (let i = 0; i < temporalKeys.length; i++) {
+      const sub = temporalRec[temporalKeys[i]];
+      if (typeof sub === "function") {
+        const subProto = (sub as { prototype?: unknown }).prototype;
+        if (subProto && typeof subProto === "object" && subProto !== objectProto) {
+          sealHostSingleton(subProto);
+        }
+        sealHostSingleton(sub);
+      } else if (sub && typeof sub === "object" && sub !== objectProto) {
+        const subProto = _ObjectGetPrototypeOf(sub) as object | null;
+        if (subProto && subProto !== objectProto) sealHostSingleton(subProto);
+        sealHostSingleton(sub);
+      }
+    }
+    sealHostSingleton(temporalObj);
+  }
   if (perfObj && typeof perfObj === "object") {
     const perfRec = perfObj as Record<string, unknown>;
     try { sealHostSingleton(perfRec.timing); } catch { /* ignore */ }
@@ -6046,6 +6104,14 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
   if (target.visualViewport && typeof target.visualViewport === "object") {
     lockHostSingletonGlobal("visualViewport");
     sealHostSingleton(target.visualViewport);
+  }
+  if (target.viewport && typeof target.viewport === "object") {
+    lockHostSingletonGlobal("viewport");
+    sealProtoAndObject(target.viewport);
+  }
+  if (target.location && typeof target.location === "object") {
+    lockHostSingletonGlobal("location");
+    sealProtoAndObject(target.location);
   }
   const cssObj = target.CSS;
   if (cssObj && (typeof cssObj === "object" || typeof cssObj === "function")) {

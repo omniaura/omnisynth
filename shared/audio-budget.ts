@@ -7047,6 +7047,54 @@ export function lockWebAudioPrototypes(opts: LockWebAudioPrototypesOptions = {})
     lockOwnDescriptor(fnCtor.prototype, _SymbolHasInstance);
   }
 
+  const sealLockedFn = (fn: unknown): void => {
+    if (typeof fn !== "function") return;
+    try {
+      const fnKeys = _ReflectOwnKeys(fn);
+      for (let i = 0; i < fnKeys.length; i++) {
+        const fk = fnKeys[i];
+        const fd = _ObjectGetOwnPropertyDescriptor(fn, fk);
+        if (!fd) continue;
+        if (fk === "prototype" && "value" in fd && fd.value && (typeof fd.value === "object" || typeof fd.value === "function")) {
+          const fnProto = fd.value as object;
+          if (fnProto !== Object.prototype && fnProto !== Function.prototype && !_ReflectApply(_SetHas, lockedProtos, [fnProto])) {
+            try {
+              const pKeys = _ReflectOwnKeys(fnProto);
+              for (let pi = 0; pi < pKeys.length; pi++) lockOwnDescriptor(fnProto, pKeys[pi]);
+              _ObjectPreventExtensions(fnProto);
+            } catch {
+              /* ignore exotic prototype */
+            }
+          }
+        }
+        if (fd.configurable !== false || ("value" in fd && fd.writable !== false)) {
+          try {
+            if ("value" in fd) {
+              _ObjectDefineProperty(fn, fk, {
+                value: fd.value,
+                writable: false,
+                configurable: false,
+                enumerable: fd.enumerable ?? false,
+              });
+            } else {
+              _ObjectDefineProperty(fn, fk, {
+                get: fd.get,
+                set: fd.set,
+                configurable: false,
+                enumerable: fd.enumerable ?? false,
+              });
+            }
+          } catch {
+            /* ignore non-redefinable property */
+          }
+        }
+      }
+      _ObjectPreventExtensions(fn);
+    } catch {
+      /* ignore non-extensible function */
+    }
+  };
+
   const lockPrototypeMethodAllowingInstanceOverride = (
     proto: object,
     key: string,
@@ -7055,23 +7103,26 @@ export function lockWebAudioPrototypes(opts: LockWebAudioPrototypesOptions = {})
     const desc = _ObjectGetOwnPropertyDescriptor(proto, key);
     if (!desc || desc.configurable === false || typeof desc.value !== "function") return;
     const orig = desc.value;
+    sealLockedFn(orig);
+    const getter = () => orig;
+    const setter = function (this: unknown, value: unknown) {
+      if (!this || typeof this !== "object" || !isAllowedInstance(this)) {
+        throw new _TypeError(`Cannot assign to read-only property '${key}'.`);
+      }
+      _ObjectDefineProperty(this, key, {
+        value,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    };
+    sealLockedFn(getter);
+    sealLockedFn(setter);
     _ObjectDefineProperty(proto, key, {
       configurable: false,
       enumerable: desc.enumerable ?? true,
-      get() {
-        return orig;
-      },
-      set(this: unknown, value: unknown) {
-        if (!this || typeof this !== "object" || !isAllowedInstance(this)) {
-          throw new _TypeError(`Cannot assign to read-only property '${key}'.`);
-        }
-        _ObjectDefineProperty(this, key, {
-          value,
-          writable: true,
-          configurable: true,
-          enumerable: true,
-        });
-      },
+      get: getter,
+      set: setter,
     });
   };
 

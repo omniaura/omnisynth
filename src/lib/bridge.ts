@@ -174,10 +174,16 @@ export function installBridgeHandlers(): () => void {
           }
           const toolName = call.name ?? "";
           const toolArgs = (call.args as Record<string, unknown>) ?? {};
+          let bridgeProjectActionApproved = false;
+          confirmBridgeToolCall(toolName, toolArgs, (prompt) => {
+            const approved =
+              typeof window !== "undefined" && typeof window.confirm === "function" && window.confirm(prompt) === true;
+            bridgeProjectActionApproved = approved;
+            return approved;
+          });
           const execPromise = executeTool(toolName, toolArgs, {
             ...toolContext,
-            confirmProjectTool: (prompt) =>
-              typeof window !== "undefined" && typeof window.confirm === "function" && window.confirm(prompt) === true,
+            confirmProjectTool: () => bridgeProjectActionApproved,
             projectToolActor: "An external bridge client",
           });
           if (call.name === "evaluate_strudel") {

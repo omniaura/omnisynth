@@ -682,7 +682,7 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     });
     assert.ok(sawFullBridgePrompt.includes("An external bridge client") && sawFullBridgePrompt.includes(longLink));
     const bridgeSrc = readFileSync(resolve(process.cwd(), "src", "lib", "bridge.ts"), "utf8");
-    assert.match(bridgeSrc, /confirmProjectTool:\s*\(prompt\)\s*=>/);
+    assert.match(bridgeSrc, /confirmBridgeToolCall\(toolName,\s*toolArgs,/);
     assert.match(bridgeSrc, /projectToolActor:\s*"An external bridge client"/);
 
     const { engine } = await import("./engine");

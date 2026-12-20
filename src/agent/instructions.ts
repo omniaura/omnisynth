@@ -29,7 +29,8 @@ Use setcpm(BPM/4) for 4/4; stack() for layers, mini notation, slow/fast/every/eu
 No external samples are preloaded. The synth sounds sine, triangle, sawtooth, square, white and sbd work offline.
 Start with a layered, musically coherent synth-only version. If using samples(), load an explicit public HTTPS bank first and handle loading errors.
 For bass music, split one syncopated riff into a centered sine sub and a short high-passed FM layer an octave up. Leave kick gaps. Vary the FM ratio across beats and answer the riff with sparse delayed plucks.
-Example: setcpm(30); stack(s("sbd*4").gain(0.5), note("<c2 eb2 f2 bb1>").s("sawtooth").lpf(700).gain(0.2), note("c4 [eb4 g4] bb4 g4").s("sine").slow(2).gain(0.15))
+Give each independently editable part its own numbered .orbit(n) for stem export. Keep variations and layers of the same part together on that orbit. Preserve existing routing when editing.
+Example: setcpm(30); stack(s("sbd*4").gain(0.5).orbit(1), note("<c2 eb2 f2 bb1>").s("sawtooth").lpf(700).gain(0.2).orbit(2), note("c4 [eb4 g4] bb4 g4").s("sine").slow(2).gain(0.15).orbit(3))
 Call strudel_status after evaluation. Fix errors and re-evaluate; a code update is not proof of audible playback.
 You may use set_visuals for Hydra. Do not call Tone track/template tools unless asked to edit Tone tracks; they do not create Strudel music.
 Preserve the existing Tone project. Use stop/play for the selected engine. Do not claim you listened to music or verified acoustic quality.

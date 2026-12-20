@@ -315,3 +315,12 @@ test("Tone discovers and renders the desktop 909 patch without synth fallback", 
   const wav = decodeWav(new Uint8Array(readFileSync(out)));
   assert.ok(wav.channels[0].some(sample => Math.abs(sample) > 0.01));
 });
+
+test("the shared Producer example renders drums, bass and lead on separate orbits", async () => {
+  const { STRUDEL_SYSTEM } = await import("../../../src/agent/instructions.ts");
+  const code = STRUDEL_SYSTEM.split("\n").find(line => line.startsWith("Example: "))?.slice(9);
+  assert.ok(code);
+  const check = await checkStrudel(code, { host, cycles: 4, seed: 1 });
+  assert.ok(check.ok, check.error ?? "");
+  assert.deepEqual(check.orbits, [1, 2, 3]);
+});

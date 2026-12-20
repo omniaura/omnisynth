@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { execFileSync } from "node:child_process";
 import { analyzeFile } from "../../analyze.ts";
-import { openRenderHost, type RenderHost } from "../../browser.ts";
+import { invokeRender, openRenderHost, type RenderHost } from "../../browser.ts";
 import { checkStrudel, loadInput, renderInput } from "../../render.ts";
 import { decodeWav } from "../../wav.ts";
 
@@ -301,4 +301,17 @@ test("MetalSynth hits follow the step grid instead of using velocity as time", a
   const hits = onsets(wav.channels[0], wav.sampleRate);
   assert.equal(hits.length, 8, JSON.stringify(hits));
   for (let i = 1; i < hits.length; i++) assert.ok(Math.abs(hits[i] - hits[i-1] - .25) < .015);
+});
+
+test("Tone discovers and renders the desktop 909 patch without synth fallback", async () => {
+  const instruments = await invokeRender(host.page, "toneInstruments") as { all: string[] };
+  assert.ok(instruments.all.includes("kick-909"));
+  const song = JSON.parse(readFileSync(resolve("cli/test/fixtures/meter-tempo-click.omnisynth.json"), "utf8"));
+  song.tracks[0].instrument = "kick-909";
+  const out = join(dir, "909.wav");
+  const result = await renderInput({ kind: "tone", song, source: "909" }, { out, seconds: 2, host, seed: 1 });
+  assert.equal(result.ok, true, result.error ?? "");
+  assert.doesNotMatch((result.logs ?? []).join("\n"), /unsupported instrument/i);
+  const wav = decodeWav(new Uint8Array(readFileSync(out)));
+  assert.ok(wav.channels[0].some(sample => Math.abs(sample) > 0.01));
 });

@@ -24,6 +24,7 @@ import * as soundfonts from "@strudel/soundfonts";
 import * as Tone from "tone";
 import { AudioEngine, type SongFile } from "../../src/engine/engine";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS } from "../../src/engine/presets";
+import { registerLibraryPatches } from "../../src/library";
 import { installAudioAllocationGuards, lockWebAudioPrototypes, postHostWorkletStop } from "../../shared/audio-budget.ts";
 import {
   REUSED_FRAME_BLOCKED_OBSERVERS,
@@ -87,6 +88,9 @@ interface Rendered {
   channels: Float32Array[];
   sampleRate: number;
 }
+
+// Match the desktop registry before discovery, validation and offline rendering.
+registerLibraryPatches();
 
 const _Number = Number;
 const _String = String;

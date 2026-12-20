@@ -642,3 +642,109 @@ test("Pass 67: readNegative rejects non-404/410 HTTP statuses and future timesta
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Pass 74: createBoundedDecompressor enforces streaming maxBytes, fetchPinnedAsset normalizes NaN/negative maxBytes, and bridgeCall rejects dot segments", async () => {
+  const { gzipSync, brotliCompressSync, deflateSync, deflateRawSync } = await import("node:zlib");
+  const { EventEmitter } = await import("node:events");
+  const { createBoundedDecompressor } = await import("../../shared/net.ts");
+  const { cachedFetch } = await import("../samples.ts");
+  const { bridgeCall } = await import("../bridge-client.ts");
+  const freshStats = (): CacheStats => ({ hits: 0, misses: 0, failures: [], cacheWarnings: [] });
+
+  // 1. Streaming createBoundedDecompressor enforces maxBytes on gzip, br, deflate, and raw deflate.
+  const bomb = Buffer.alloc(128 * 1024, 0x41);
+  for (const [enc, payload] of [
+    ["gzip", gzipSync(bomb)],
+    ["br", brotliCompressSync(bomb)],
+    ["deflate", deflateSync(bomb)],
+    ["deflate", deflateRawSync(bomb)],
+  ] as const) {
+    const dec = createBoundedDecompressor(enc, 1024);
+    let emitted = 0;
+    let errCode: string | undefined;
+    await new Promise<void>((resolveDone) => {
+      dec.on("data", (chunk: Buffer) => {
+        emitted += chunk.length;
+      });
+      dec.on("error", (err: Error & { code?: string }) => {
+        errCode = err.code;
+        resolveDone();
+      });
+      dec.on("end", () => resolveDone());
+      dec.end(payload);
+    });
+    assert.equal(errCode, "ERR_BUFFER_TOO_LARGE", `${enc} stream must fail with ERR_BUFFER_TOO_LARGE`);
+    assert.ok(emitted <= 1024, `${enc} stream must not emit past cap (got ${emitted})`);
+  }
+
+  // Valid small payload within cap succeeds cleanly.
+  const smallOk = Buffer.from("hello bounded decompressor");
+  const okDec = createBoundedDecompressor("gzip", 1024);
+  const okChunks: Buffer[] = [];
+  await new Promise<void>((resolveDone, rejectDone) => {
+    okDec.on("data", (c: Buffer) => okChunks.push(c));
+    okDec.on("error", rejectDone);
+    okDec.on("end", () => resolveDone());
+    okDec.end(gzipSync(smallOk));
+  });
+  assert.deepEqual(Buffer.concat(okChunks), smallOk);
+
+  // 2. cachedFetch -> fetchPinnedAsset normalizes negative maxBytes to 0 (rejecting 4-byte body) and NaN to MAX_ASSET_BYTES (rejecting >50 MiB).
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-p74-maxbytes-"));
+  const prevCache = process.env.OMNISYNTH_CACHE_DIR;
+  process.env.OMNISYNTH_CACHE_DIR = dir;
+  const makeMockRequest = (contentLength: number, body: Buffer) =>
+    ((_url: unknown, _opts: unknown, onRes: (res: unknown) => void) => {
+      const req = Object.assign(new EventEmitter(), {
+        destroy() {},
+        end() {
+          const res = Object.assign(new EventEmitter(), {
+            statusCode: 200,
+            headers: { "content-type": "application/octet-stream", "content-length": String(contentLength) },
+            destroyed: false,
+            destroy() { this.destroyed = true; },
+          });
+          onRes(res);
+          if (body.length > 0 && !res.destroyed) res.emit("data", body);
+          if (!res.destroyed) res.emit("end");
+        },
+      });
+      return req;
+    }) as never;
+
+  try {
+    await assert.rejects(
+      () =>
+        cachedFetch("https://example.com/p74-neg.wav", false, freshStats(), {
+          maxBytes: -10,
+          lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+          requestFn: makeMockRequest(4, Buffer.from("test")),
+        }),
+      /too large|exceed/i,
+      "negative opts.maxBytes must normalize to 0 and reject non-empty bodies",
+    );
+    await assert.rejects(
+      () =>
+        cachedFetch("https://example.com/p74-nan.wav", false, freshStats(), {
+          maxBytes: Number.NaN,
+          lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+          requestFn: makeMockRequest(60 * 1024 * 1024, Buffer.alloc(0)),
+        }),
+      /too large|exceed/i,
+      "NaN opts.maxBytes must normalize to MAX_ASSET_BYTES instead of disabling the size cap",
+    );
+  } finally {
+    if (prevCache === undefined) delete process.env.OMNISYNTH_CACHE_DIR;
+    else process.env.OMNISYNTH_CACHE_DIR = prevCache;
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3. bridgeCall rejects RFC 3986 dot segments before issuing any HTTP request.
+  for (const badTool of [".", "..", "a/b", "a\\b", ""]) {
+    await assert.rejects(
+      () => bridgeCall(badTool, {}),
+      /invalid tool name/i,
+      `bridgeCall(${JSON.stringify(badTool)}) must be rejected`,
+    );
+  }
+});

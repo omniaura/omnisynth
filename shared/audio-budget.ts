@@ -4,7 +4,11 @@
  * and headless CLI renders (`cli/render-page/main.ts`).
  */
 
-import { sanitizeUntrustedStructuredClone } from "./graphics-budget.ts";
+import {
+  isProtectedWorkletPort,
+  registerProtectedWorkletPort,
+  sanitizeUntrustedStructuredClone,
+} from "./graphics-budget.ts";
 
 // 32M float32 samples (~128 MiB) live budget: covers ~6 min stereo @ 44.1 kHz while blocking GiB audio OOMs.
 export const MAX_UNTRUSTED_AUDIO_SAMPLES = 32_000_000;
@@ -6143,6 +6147,26 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   // --- AudioWorkletNode constructor (cap multi-bus channel allocation under cumulative budget) ---
 
   const NativeAudioWorkletNode = typeof AudioWorkletNode !== "undefined" ? AudioWorkletNode : undefined;
+  const _AudioWorkletNodePortGet = NativeAudioWorkletNode
+    ? _ObjectGetOwnPropertyDescriptor(NativeAudioWorkletNode.prototype, "port")?.get
+    : undefined;
+  if (typeof MessagePort !== "undefined") {
+    const closeDesc = _ObjectGetOwnPropertyDescriptor(MessagePort.prototype, "close");
+    if (closeDesc && typeof closeDesc.value === "function" && closeDesc.configurable !== false) {
+      const origClose = closeDesc.value as (this: MessagePort) => void;
+      _ObjectDefineProperty(MessagePort.prototype, "close", {
+        configurable: false,
+        writable: false,
+        enumerable: closeDesc.enumerable ?? true,
+        value(this: MessagePort) {
+          if (isProtectedWorkletPort(this)) {
+            throw new _Error("Closing an AudioWorkletNode MessagePort is disabled in untrusted audio sandboxes.");
+          }
+          return _ReflectApply(origClose, this, []);
+        },
+      });
+    }
+  }
   if (NativeAudioWorkletNode) {
     const sanitizeOutputChannelCount = (raw: unknown): { list: number[]; total: number } => {
       const list: number[] = [];
@@ -6300,6 +6324,14 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         const rollback = budget.reserve(samples, "AudioWorkletNode");
         try {
           const node = _ReflectConstruct(target, fwd, nt) as AudioWorkletNode;
+          if (_AudioWorkletNodePortGet) {
+            try {
+              const port = _ReflectApply(_AudioWorkletNodePortGet, node, []);
+              registerProtectedWorkletPort(port);
+            } catch {
+              /* ignore */
+            }
+          }
           budget.commitObject(node, samples, rollback);
           _ReflectApply(_WeakMapSet, workletMeta, [
             node,

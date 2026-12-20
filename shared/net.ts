@@ -337,20 +337,47 @@ function isLikelyZlibHeader(b0: number, b1: number): boolean {
 export function createBoundedDecompressor(
   encoding: Exclude<SupportedContentEncoding, "identity">,
   maxBytes: number,
-): Gunzip | Inflate | InflateRaw | BrotliDecompress | Transform {
-  const opts = { maxOutputLength: maxBytes };
-  if (encoding === "gzip") return createGunzip(opts);
-  if (encoding === "br") return createBrotliDecompress(opts);
-  // Auto-detect zlib-wrapped vs raw DEFLATE on the first 2 bytes.
-  let inner: Inflate | InflateRaw | null = null;
+): Transform {
+  const limit = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0;
+  const opts = { maxOutputLength: limit };
+  let inner: Gunzip | Inflate | InflateRaw | BrotliDecompress | null =
+    encoding === "gzip"
+      ? createGunzip(opts)
+      : encoding === "br"
+        ? createBrotliDecompress(opts)
+        : null;
   let head: Buffer = Buffer.alloc(0);
-  const attachInner = (stream: Transform, dec: Inflate | InflateRaw) => {
+  let emitted = 0;
+  let exceeded = false;
+  const makeTooLargeError = () => {
+    const err = new RangeError(`Decompressed output exceeded maximum ${limit} bytes`) as RangeError & { code?: string };
+    err.code = "ERR_BUFFER_TOO_LARGE";
+    return err;
+  };
+  const attachInner = (stream: Transform, dec: Gunzip | Inflate | InflateRaw | BrotliDecompress) => {
     inner = dec;
-    dec.on("data", (chunk: Buffer) => stream.push(chunk));
-    dec.on("error", (err) => stream.destroy(err));
+    dec.on("data", (chunk: Buffer) => {
+      if (exceeded || stream.destroyed) return;
+      emitted += chunk.length;
+      if (emitted > limit) {
+        exceeded = true;
+        const err = makeTooLargeError();
+        dec.destroy();
+        stream.destroy(err);
+        return;
+      }
+      stream.push(chunk);
+    });
+    dec.on("error", (err) => {
+      if (!exceeded && !stream.destroyed) stream.destroy(err);
+    });
   };
   const wrapper = new Transform({
     transform(chunk: Buffer, _enc, cb) {
+      if (exceeded || wrapper.destroyed) {
+        cb();
+        return;
+      }
       if (inner) {
         if (!inner.write(chunk)) inner.once("drain", cb);
         else cb();
@@ -370,6 +397,10 @@ export function createBoundedDecompressor(
       else cb();
     },
     flush(cb) {
+      if (exceeded || wrapper.destroyed) {
+        cb();
+        return;
+      }
       if (!inner) {
         if (head.length === 0) {
           cb();
@@ -377,12 +408,16 @@ export function createBoundedDecompressor(
         }
         const dec = createInflateRaw(opts);
         attachInner(wrapper, dec);
-        dec.once("end", cb);
+        dec.once("end", () => {
+          if (!exceeded && !wrapper.destroyed) cb();
+        });
         dec.end(head);
         head = Buffer.alloc(0);
         return;
       }
-      inner.once("end", cb);
+      inner.once("end", () => {
+        if (!exceeded && !wrapper.destroyed) cb();
+      });
       inner.end();
     },
     destroy(err, cb) {
@@ -390,6 +425,7 @@ export function createBoundedDecompressor(
       cb(err);
     },
   });
+  if (inner) attachInner(wrapper, inner);
   return wrapper;
 }
 

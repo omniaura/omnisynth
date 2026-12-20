@@ -154,8 +154,14 @@ function readRegularNoFollow(file: string, maxBytes: number): Buffer | null {
   }
 }
 
+function normalizeAssetMaxBytes(maxBytes?: number): number {
+  return typeof maxBytes === "number" && Number.isFinite(maxBytes)
+    ? Math.min(MAX_ASSET_BYTES, Math.max(0, Math.floor(maxBytes)))
+    : MAX_ASSET_BYTES;
+}
+
 export function readCache(url: string, budget?: AssetFetchBudget, maxBytes = MAX_ASSET_BYTES): CacheEntry | null {
-  const limit = Number.isFinite(maxBytes) ? Math.min(MAX_ASSET_BYTES, Math.max(0, Math.floor(maxBytes))) : MAX_ASSET_BYTES;
+  const limit = normalizeAssetMaxBytes(maxBytes);
   const { dir, file, meta } = keyFor(url);
   if (!isSafeCacheDir(dir)) return null;
   try {
@@ -396,7 +402,7 @@ function fetchPinnedAsset(url: string, opts: CachedFetchOptions): Promise<HttpFe
       return Promise.reject(new PolicyError(`blocked internal host ${sniHost || bareHost} for ${url}`));
     }
   }
-  const maxBytes = opts.maxBytes ?? MAX_ASSET_BYTES;
+  const maxBytes = normalizeAssetMaxBytes(opts.maxBytes);
   const timeoutMs = opts.timeoutMs ?? 30_000;
   const budget = opts.budget;
   const resolveAddresses = opts.lookup ?? ((hostname: string) => dnsLookup(hostname, { all: true, verbatim: true }));

@@ -342,10 +342,13 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
     loadScript() {}
     canvasToImage() {}
     getScreenImage() {}
+    tick(dt: number) {
+      (o0.tick as (props: unknown) => void)({ time: dt, resolution: [64, 64] });
+    }
   }
   const hydra = new MockHydra() as unknown as Record<string, unknown>;
 
-  const { resetSketch } = hardenHydraRuntime(hydra, synth);
+  const { resetSketch, tickFrame } = hardenHydraRuntime(hydra, synth);
   const o0 = outputs[0];
   const s0 = sources[0];
   const solid = synth.solid as (r: number, g: number, b: number, a: number) => { out: (o: unknown) => void; constructor: { prototype: object } };
@@ -382,7 +385,7 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
     o0.draw = () => {};
   }, /cannot be modified directly/);
   osc().out(o0);
-  (o0.tick as (props: unknown) => void)({ time: 0, resolution: [64, 64] });
+  tickFrame(0);
   assert.equal(drawCalls, 1);
   assert.equal(lastDrawTag, "custom");
 
@@ -408,13 +411,13 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   assert.doesNotThrow(() => resetSketch());
   assert.equal(s0.src, null, "poisoned source must still be cleared on reset");
   const callsBeforeTick = drawCalls;
-  (o0.tick as (props: unknown) => void)({ time: 1, resolution: [64, 64] });
+  tickFrame(1);
   assert.equal(drawCalls, callsBeforeTick, "stale draw function must not run when reset .out() throws");
 
   // 6. Normal resetSketch() restores a clean blank solid() draw on o0.
   failReglDraw = false;
   assert.doesNotThrow(() => resetSketch());
-  (o0.tick as (props: unknown) => void)({ time: 2, resolution: [64, 64] });
+  tickFrame(2);
   assert.equal(drawCalls, callsBeforeTick + 1);
   assert.equal(lastDrawTag, "solid");
   assert.equal(typeof solid, "function");
@@ -523,7 +526,7 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
     .rotate(0.5)
     .kaleid(4);
   chained.out(o0);
-  (o0.tick as (props: unknown) => void)({ time: 4, resolution: [64, 64] });
+  tickFrame(4);
   assert.equal(lastDrawTag, "custom", "chained multi-transform Hydra sketch must still render cleanly");
 
   // 9. Intermediate prototype shadowing compile/glsl on .out(), mutable transform descriptors,
@@ -710,7 +713,7 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   // 14. Non-configurable property on s0.canvases must NOT abort resetSketch() or survive reset,
   // and a pinned property on synth must not stop sweeping later configurable extra keys.
   osc().out(o0);
-  (o0.tick as (p: unknown) => void)({});
+  tickFrame(5);
   assert.equal(lastDrawTag, "custom");
   Object.defineProperty(s0.canvases as object, "lock", { value: 1, enumerable: true, configurable: false });
   Object.defineProperty(synth, "__pinnedExtra", { value: 1, enumerable: true, configurable: false });
@@ -726,7 +729,7 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   assert.equal((s0.canvases as Record<string, unknown>).lock, undefined, "resetSketch must replace s0.canvases with a fresh map");
   assert.equal(Object.hasOwn(synth, "__laterExtra"), false, "later extra key must still be swept after a pinned key");
   assert.ok(warnedPinned.some((w) => w.includes("synth.__pinnedExtra")), "resetSketch must report pinned keys");
-  (o0.tick as (p: unknown) => void)({});
+  tickFrame(6);
   assert.equal(lastDrawTag, "solid", "o0 draw must still be reset to blank solid() after poisoned s0.canvases");
 
   // 15. Exponential GLSL DAG expansion is rejected before generateGlsl allocates huge strings.
@@ -753,7 +756,7 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   assert.throws(() => replacedChain.out(o0), /defaultUniforms/i);
   const dynamicChain = (synth.osc as (f: unknown) => { out: (o: unknown) => void })(trap);
   dynamicChain.out(o0);
-  (o0.tick as (p: unknown) => void)({});
+  tickFrame(7);
   assert.equal(hijackedUniformDraw, false, "uniform callback wrapper must prevent _reglType getter hijack during render");
 
   // Oversized GLSL in pass[1] must be rejected by Output.prototype.render.
@@ -867,8 +870,18 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
     render: () => {},
     solid: () => new StrictGlslSub(),
   };
-  hardenHydraRuntime(
-    { o: strictO, s: strictS, regl: liveRegl, synth: strictSynth, generator: { sourceClass: StrictGlslSub } },
+  let lastStrictTickResult: unknown;
+  const { tickFrame: strictTickFrame } = hardenHydraRuntime(
+    {
+      o: strictO,
+      s: strictS,
+      regl: liveRegl,
+      synth: strictSynth,
+      generator: { sourceClass: StrictGlslSub },
+      tick() {
+        lastStrictTickResult = strictO0.tick();
+      },
+    },
     strictSynth,
   );
   // o/s arrays are frozen and cannot have persistent { tick() } hooks pushed.
@@ -905,7 +918,8 @@ test("hardenHydraRuntime blocks shadowing, direct draw writes, and generator byp
   new StrictGlslSub().out(strictO0);
   reglCompileCallback = null;
   assert.match(midCompileDrawErr, /cannot be modified directly/, "o0.draw must reject writes while regl() is compiling");
-  assert.equal(strictO0.tick(), "compiled-draw", "legitimate compiled draw must still install cleanly");
+  strictTickFrame(16);
+  assert.equal(lastStrictTickResult, "compiled-draw", "legitimate compiled draw must still install cleanly");
   void hRec; void sRec;
 
   // 19. Forged step.transform descriptors (not registered via built-ins or setFunction), non-array
@@ -1275,9 +1289,11 @@ test("Pass 35: Hydra hides callable o0 regl FBO/buffer handles from sketches and
     let hydraTickSawFbo = false;
     const hydraObj = {
       o: outputs, s: sources, regl: fakeRegl, generator: gen, synth, hush() {},
-      tick() {
+      tick(dt) {
         synth.update();
+        sources[0].tick(dt);
         outputs[0].tick({ time: 1, resolution: [64, 64] });
+        outputs[1].tick({ time: 1, resolution: [64, 64] });
         hydraTickSawFbo = typeof outputs[0].getCurrent() === "function";
         synth.afterUpdate();
       },
@@ -1312,7 +1328,7 @@ test("Pass 35: Hydra hides callable o0 regl FBO/buffer handles from sketches and
       },
       dynamic: true,
     });
-    sources[0].tick(16);
+    tickFrame(16);
     // Video source with intrinsic dimensions differing from element width/height attributes
     // must resize to videoWidth/videoHeight once and remain stable on subsequent ticks.
     const prevSrc = sources[0].src;
@@ -1321,15 +1337,15 @@ test("Pass 35: Hydra hides callable o0 regl FBO/buffer handles from sketches and
       src: { videoWidth: 128, videoHeight: 72, width: 64, height: 36 },
       dynamic: true,
     });
-    sources[0].tick(16);
-    sources[0].tick(32);
+    tickFrame(16);
+    tickFrame(32);
     assert.deepEqual(texResizeLog, [[128, 72]], "video tick must resize to videoWidth/videoHeight once without oscillating to width/height attributes");
     // Updating only dynamic via init({ dynamic: false }) preserves existing src (upstream hydra-synth parity).
     sources[0].init({ dynamic: false });
     assert.ok(sources[0].src && sources[0].src.videoWidth === 128, "init({ dynamic: false }) must preserve existing src");
     assert.equal(sources[0].dynamic, false, "init({ dynamic: false }) must update dynamic flag");
     sources[0].init({ src: prevSrc, dynamic: true });
-    sources[0].tick(48);
+    tickFrame(48);
     synth.update = () => {
       if (outputs[0].fbos !== undefined || outputs[0].positionBuffer !== undefined || sources[0].tex !== undefined) callbackLeaked = true;
       try { outputs[0].getCurrent(); callbackLeaked = true; } catch {}
@@ -1349,7 +1365,6 @@ test("Pass 35: Hydra hides callable o0 regl FBO/buffer handles from sketches and
     }).out(outputs[0]);
     uniformCalls = 0;
     tickFrame(16);
-    outputs[1].tick({ time: 1, resolution: [64, 64] });
     assert.ok(uniformCalls >= 2, "tickFrame must invoke both prevBuffer and user uniform callbacks");
     assert.equal(hydraTickSawFbo, true, "host tickFrame must retain access to o0.getCurrent()");
     assert.equal(callbackLeaked, false, "untrusted update/afterUpdate/uniform/source-src callbacks must not observe regl handles");
@@ -1437,8 +1452,12 @@ test("Pass 36: Hydra o0.resize/o0.tick reject fake receivers and hostile getters
       changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
     });
     synth.setFunction = gen.setFunction.bind(gen);
-    const hydraObj = { o: outputs, s: sources, regl: fakeRegl, generator: gen, synth, hush() {}, tick() {} };
-    hardenHydraRuntime(hydraObj, synth);
+    let pendingTickProps = null;
+    const hydraObj = {
+      o: outputs, s: sources, regl: fakeRegl, generator: gen, synth, hush() {},
+      tick() { if (pendingTickProps) outputs[0].tick(pendingTickProps); },
+    };
+    const { tickFrame } = hardenHydraRuntime(hydraObj, synth);
     synth.osc(10).out(outputs[0]);
 
     // 1. o0.resize.call(fakeThis) must throw TypeError before elevating hostOutputResourceDepth.
@@ -1466,10 +1485,11 @@ test("Pass 36: Hydra o0.resize/o0.tick reject fake receivers and hostile getters
     }, 16);
     assert.equal(leakedFromResizeArg, false, "o0.resize argument coercion must not observe hostOutputResourceDepth");
 
-    // 3. o0.tick(evilProps) must snapshot props with hostOutputResourceDepth === 0 and reject fake receivers.
+    // 3. o0.tick(evilProps) must reject direct untrusted calls and fake receivers, and even inside host tickFrame must snapshot props with hostOutputResourceDepth === 0.
     assert.throws(() => outputs[0].tick.call({}, {}), TypeError);
+    assert.throws(() => outputs[0].tick({ time: 1, resolution: [64, 64] }), /cannot be called directly/);
     let leakedFromTickProps = false;
-    outputs[0].tick({
+    pendingTickProps = {
       get time() {
         if (outputs[0].fbos !== undefined || outputs[0].positionBuffer !== undefined || sources[0].tex !== undefined) {
           leakedFromTickProps = true;
@@ -1479,7 +1499,8 @@ test("Pass 36: Hydra o0.resize/o0.tick reject fake receivers and hostile getters
         return 1;
       },
       resolution: [64, 64],
-    });
+    };
+    tickFrame(16);
     assert.equal(leakedFromTickProps, false, "o0.tick props getter must not observe hostOutputResourceDepth");
 
     // 4. HydraSource.prototype.initCanvas and s0/o0 instances must be locked/non-extensible.
@@ -1548,8 +1569,11 @@ test("Pass 37: Hydra guardedGlslOut defeats transforms getter TOCTOU and wrapUnt
       changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
     });
     synth.setFunction = gen.setFunction.bind(gen);
-    const hydraObj = { o: outputs, s: sources, regl: fakeRegl, generator: gen, synth, hush() {}, tick() {} };
-    hardenHydraRuntime(hydraObj, synth);
+    const hydraObj = {
+      o: outputs, s: sources, regl: fakeRegl, generator: gen, synth, hush() {},
+      tick() { outputs[0].tick({ time: 1, bpm: 120, resolution: [64, 64] }); },
+    };
+    const { tickFrame } = hardenHydraRuntime(hydraObj, synth);
 
     // 1. TOCTOU getter on GlslSource.transforms returning undefined on 1st read and forged transforms
     //    on 2nd read must never bypass snapshotSafeHydraGraph() or invoke raw this.transforms twice.
@@ -1588,7 +1612,7 @@ test("Pass 37: Hydra guardedGlslOut defeats transforms getter TOCTOU and wrapUnt
         return 10;
       },
     })).out(outputs[0]);
-    outputs[0].tick({ time: 1, bpm: 120, resolution: [64, 64] });
+    tickFrame(16);
     assert.equal(leakedFromValueOf, false, "uniform callback return valueOf() must execute with hostOutputResourceDepth === 0");
 
     const seqArr = [1, 2];
@@ -1603,7 +1627,7 @@ test("Pass 37: Hydra guardedGlslOut defeats transforms getter TOCTOU and wrapUnt
       },
     });
     synth.osc(seqArr).out(outputs[0]);
-    outputs[0].tick({ time: 1, bpm: 120, resolution: [64, 64] });
+    tickFrame(16);
     assert.equal(leakedFromEase, false, "array-utils _ease return valueOf() must execute with hostOutputResourceDepth === 0");
 
     // 3. Proxy-wrapped array with NaN length returned from a callback must fail closed (RangeError).
@@ -1616,7 +1640,7 @@ test("Pass 37: Hydra guardedGlslOut defeats transforms getter TOCTOU and wrapUnt
     };
     try {
       synth.osc(() => new Proxy([1, 2], { get(t, p, r) { return p === "length" ? NaN : Reflect.get(t, p, r); } })).out(outputs[0]);
-      outputs[0].tick({ time: 1, bpm: 120, resolution: [64, 64] });
+      tickFrame(16);
     } finally {
       console.warn = origWarn;
     }
@@ -1898,7 +1922,7 @@ test("Pass 40: Hydra setFunction blocks prototype-chain setter escape leaking hy
     const fakeCanvas = { width: 64, height: 64 };
     const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
     const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
-    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() { sources.forEach((s) => s.tick()); } };
     const synth = {
       o: outputs, s: sources,
       o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
@@ -1913,7 +1937,7 @@ test("Pass 40: Hydra setFunction blocks prototype-chain setter escape leaking hy
     hydraObj.generator = gen;
     hydraObj.synth = synth;
     synth.setFunction = gen.setFunction.bind(gen);
-    const { resetSketch } = hardenHydraRuntime(hydraObj, synth);
+    const { resetSketch, tickFrame } = hardenHydraRuntime(hydraObj, synth);
 
     // 1. Installing a prototype setter on gen.glslTransforms must NOT let setFunction() run it re-entrantly
     //    or install a pre-placed attacker function onto hydra.synth via changeListener().
@@ -1979,7 +2003,7 @@ test("Pass 45: Hydra blocks setFunction redefinition shader explosion, prices bu
     const fakeCanvas = { width: 64, height: 64 };
     const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
     const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
-    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() { sources.forEach((s) => s.tick()); } };
     const synth = {
       o: outputs, s: sources,
       o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
@@ -1994,7 +2018,7 @@ test("Pass 45: Hydra blocks setFunction redefinition shader explosion, prices bu
     hydraObj.generator = gen;
     hydraObj.synth = synth;
     synth.setFunction = gen.setFunction.bind(gen);
-    const { resetSketch } = hardenHydraRuntime(hydraObj, synth);
+    const { resetSketch, tickFrame } = hardenHydraRuntime(hydraObj, synth);
 
     // 1. Stale-transform redefinition shader explosion must be blocked: redefining f0 invalidates
     //    previously captured transform objects in chain c so c.out(o0) rejects them.
@@ -2034,7 +2058,7 @@ test("Pass 45: Hydra blocks setFunction redefinition shader explosion, prices bu
     }, /dynamic source exceeds maximum per-frame upload limit/i);
     synth.s0.src = { width: 99999, height: 1 };
     synth.s0.dynamic = true;
-    synth.s0.tick();
+    tickFrame(16);
     assert.deepEqual(resizeCalls[resizeCalls.length - 1], [4096, 1]);
 
     resetSketch();
@@ -2081,7 +2105,7 @@ test("Pass 46: Hydra blocks zero-cost GLSL body/ALU amplification, builtin name 
     const fakeCanvas = { width: 64, height: 64 };
     const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
     const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
-    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() { sources.forEach((s) => s.tick()); } };
     const synth = {
       o: outputs, s: sources,
       o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
@@ -2096,7 +2120,7 @@ test("Pass 46: Hydra blocks zero-cost GLSL body/ALU amplification, builtin name 
     hydraObj.generator = gen;
     hydraObj.synth = synth;
     synth.setFunction = gen.setFunction.bind(gen);
-    const { resetSketch } = hardenHydraRuntime(hydraObj, synth);
+    const { resetSketch, tickFrame } = hardenHydraRuntime(hydraObj, synth);
 
     // 1. Massive loop-free mat4 * vec4 arithmetic body (0 priced calls) must be rejected by body complexity pricing.
     const heavyBody = "vec4 v = _c0; mat4 m = mat4(v, v.yzwx, v.zwxy, v.wxyz); " +
@@ -2182,7 +2206,7 @@ test("Pass 49: Hydra freezes regl DynamicVariable objects and prototypes in o0..
     const fakeCanvas = { width: 64, height: 64 };
     const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
     const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
-    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() { sources.forEach((s) => s.tick()); } };
     const synth = {
       o: outputs, s: sources,
       o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
@@ -2197,7 +2221,7 @@ test("Pass 49: Hydra freezes regl DynamicVariable objects and prototypes in o0..
     hydraObj.generator = gen;
     hydraObj.synth = synth;
     synth.setFunction = gen.setFunction.bind(gen);
-    const { resetSketch } = hardenHydraRuntime(hydraObj, synth);
+    const { resetSketch, tickFrame } = hardenHydraRuntime(hydraObj, synth);
 
     // Every default uniform DynamicVariable and its prototype must be frozen against mutation.
     assert.equal(Object.isFrozen(DynamicVariable.prototype), true, "DynamicVariable.prototype must be frozen");
@@ -2392,7 +2416,7 @@ test("Pass 66: HydraSource init() params getter and tick() own-getter TOCTOU can
     const fakeCanvas = { width: 64, height: 64 };
     const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
     const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
-    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() { sources.forEach((s) => s.tick()); } };
     const synth = {
       o: outputs, s: sources,
       o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
@@ -2407,7 +2431,7 @@ test("Pass 66: HydraSource init() params getter and tick() own-getter TOCTOU can
     hydraObj.generator = gen;
     hydraObj.synth = synth;
     synth.setFunction = gen.setFunction.bind(gen);
-    hardenHydraRuntime(hydraObj, synth);
+    const { tickFrame } = hardenHydraRuntime(hydraObj, synth);
 
     // Vector A: params.width getter reparents ta and attaches NDArray shape before assertSafeHydraSourceSrc.
     const taA = new Uint8Array([1, 2, 3, 4]);
@@ -2448,7 +2472,7 @@ test("Pass 66: HydraSource init() params getter and tick() own-getter TOCTOU can
         return 1;
       },
     });
-    synth.s1.tick();
+    tickFrame(16);
     assert.equal(tickGetterRan, false, "tick() must never invoke untrusted videoWidth getters on src");
     assert.equal(uploadedSub.length, 1);
     assert.notEqual(uploadedSub[0], taB, "tick() must pass a private TypedArray snapshot to tex.subimage()");
@@ -2514,7 +2538,7 @@ test("Pass 67: Hydra rejects shadowed own data/options on ImageData, snapshots I
     const fakeCanvas = new FakeHTMLCanvasElement();
     const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
     const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
-    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() { sources.forEach((s) => s.tick()); } };
     const synth = {
       o: outputs, s: sources,
       o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
@@ -2529,7 +2553,7 @@ test("Pass 67: Hydra rejects shadowed own data/options on ImageData, snapshots I
     hydraObj.generator = gen;
     hydraObj.synth = synth;
     synth.setFunction = gen.setFunction.bind(gen);
-    hardenHydraRuntime(hydraObj, synth);
+    const { tickFrame } = hardenHydraRuntime(hydraObj, synth);
 
     // 1. Own shadowed data (NDArray or cyclic array) or type/copy option on native ImageData must be rejected.
     const imgNd = new ImageData(1, 1);
@@ -2553,14 +2577,14 @@ test("Pass 67: Hydra rejects shadowed own data/options on ImageData, snapshots I
     assert.notEqual(uploadedInit[0].data, imgOk.data, "init() snapshot must copy pixels into a private buffer");
     assert.equal(uploadedInit[0].width, 2);
     assert.equal(uploadedInit[0].height, 2);
-    synth.s0.tick();
+    tickFrame(16);
     assert.equal(uploadedSub.length, 1);
     assert.ok(uploadedSub[0] instanceof Uint8ClampedArray, "tick() must pass private Uint8ClampedArray to tex.subimage()");
     assert.notEqual(uploadedSub[0], imgOk.data);
 
     // 3. Post-init shadowing of imgOk.data must be caught on tick().
     Object.defineProperty(imgOk, "data", { value: cyc });
-    assert.throws(() => synth.s0.tick(), /shadowed texture properties|NDArray/i);
+    assert.throws(() => tickFrame(16), /shadowed texture properties|NDArray/i);
 
     console.log("HYDRA_PASS67_OK");
   `;
@@ -2838,8 +2862,9 @@ test("Pass 70: Hydra assertSafeHydraSourceSrc rejects reparented native canvas/m
       synth, regl: fakeRegl,
       generator: { glslTransforms: {}, defaultUniforms: {}, setFunction() {} },
       o: outputs, s: sources, width: 64, height: 64,
+      tick() { sources.forEach((s) => s.tick()); },
     };
-    hardenHydraRuntime(hydra, synth);
+    const { tickFrame } = hardenHydraRuntime(hydra, synth);
 
     // 1. Reparented HTMLCanvasElement with a Symbol.toStringTag TOCTOU getter that attempts to
     //    attach NDArray { data, shape, stride, offset } onto itself must be rejected BEFORE the
@@ -2880,7 +2905,7 @@ test("Pass 70: Hydra assertSafeHydraSourceSrc rejects reparented native canvas/m
     subimageCalls = 0;
     synth.s0.init({ src: genuine, dynamic: true });
     assert.equal(texCalls, 1, "genuine HTMLCanvasElement must upload via regl.texture");
-    synth.s0.tick();
+    tickFrame(16);
     assert.equal(subimageCalls, 1, "genuine HTMLCanvasElement must subimage on tick()");
 
     // 4. Genuine canvas with own offset/radius expando must be rejected.
@@ -2936,7 +2961,7 @@ test("Pass 72: Hydra bounds dynamic TypedArray/ImageData 60 Hz source.tick() upl
     const fakeCanvas = { width: 64, height: 64 };
     const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
     const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
-    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() { sources.forEach((s) => s.tick()); } };
     const synth = {
       o: outputs, s: sources,
       o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
@@ -2951,14 +2976,14 @@ test("Pass 72: Hydra bounds dynamic TypedArray/ImageData 60 Hz source.tick() upl
     hydraObj.generator = gen;
     hydraObj.synth = synth;
     synth.setFunction = gen.setFunction.bind(gen);
-    hardenHydraRuntime(hydraObj, synth);
+    const { tickFrame } = hardenHydraRuntime(hydraObj, synth);
 
     // 1. TypedArray source.init() without explicit dynamic defaults to dynamic = false so 60 Hz tick() does not re-upload 16 MiB/frame.
     const bigBuf = new Uint8Array(16 * 1024 * 1024);
     synth.s0.init({ src: bigBuf }, { width: 2048, height: 2048 });
     assert.equal(synth.s0.dynamic, false, "TypedArray source.init() must default dynamic to false");
     subimageCalls = 0;
-    synth.s0.tick();
+    tickFrame(16);
     assert.equal(subimageCalls, 0, "static TypedArray source must not re-upload on tick()");
 
     // 2. Opting into dynamic: true for an oversized (>4 MiB) TypedArray must throw RangeError on init() and on .dynamic = true.
@@ -2980,11 +3005,12 @@ test("Pass 72: Hydra bounds dynamic TypedArray/ImageData 60 Hz source.tick() upl
     );
 
     // 4. Small dynamic TypedArray ticks cleanly and reuses its private staging ArrayBuffer across ticks.
+    synth.s1.clear();
     const small = new Uint8Array(64 * 1024);
     synth.s0.init({ src: small, dynamic: true }, { width: 128, height: 128 });
     uploadedBufs.length = 0;
-    synth.s0.tick();
-    synth.s0.tick();
+    tickFrame(16);
+    tickFrame(16);
     assert.equal(uploadedBufs.length, 2);
     assert.equal(uploadedBufs[0], uploadedBufs[1], "source.tick() must reuse its staging ArrayBuffer across frames");
     assert.notEqual(uploadedBufs[0], small.buffer, "staging buffer must remain isolated from user buffer");
@@ -2994,8 +3020,8 @@ test("Pass 72: Hydra bounds dynamic TypedArray/ImageData 60 Hz source.tick() upl
     synth.s3.init({ src: small }, { width: 128, height: 128 });
     assert.equal(synth.s3.dynamic, true, "explicit prior source.dynamic = true must be preserved on raw init()");
     subimageCalls = 0;
-    synth.s3.tick();
-    assert.equal(subimageCalls, 1, "explicitly opted-in dynamic TypedArray source must re-upload on tick()");
+    tickFrame(16);
+    assert.ok(subimageCalls >= 1, "explicitly opted-in dynamic TypedArray source must re-upload on tick()");
 
     console.log("HYDRA_PASS72_OK");
   `;
@@ -3037,7 +3063,7 @@ test("Pass 73: Hydra bounds dynamic canvas/media sources across init/initCanvas/
     const fakeCanvas = { width: 64, height: 64 };
     const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
     const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
-    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() {} };
+    const hydraObj = { canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {}, tick() { sources.forEach((s) => s.tick()); } };
     const synth = {
       o: outputs, s: sources,
       o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
@@ -3052,7 +3078,7 @@ test("Pass 73: Hydra bounds dynamic canvas/media sources across init/initCanvas/
     hydraObj.generator = gen;
     hydraObj.synth = synth;
     synth.setFunction = gen.setFunction.bind(gen);
-    const { resetSketch } = hardenHydraRuntime(hydraObj, synth);
+    const { resetSketch, tickFrame } = hardenHydraRuntime(hydraObj, synth);
 
     // 1. Oversized dynamic canvas (>4 MiB, e.g. 2048x2048 = 16 MiB) rejected on init(), initCanvas(), and dynamic=true,
     //    while static dynamic:false canvas of 2048x2048 remains allowed.
@@ -3102,7 +3128,7 @@ test("Pass 73: Hydra bounds dynamic canvas/media sources across init/initCanvas/
     growCanvas.height = 4096;
     resizeCalls.length = 0;
     subimageCalls = 0;
-    assert.throws(() => synth.s0.tick(), /dynamic source exceeds maximum per-frame upload limit/i);
+    assert.throws(() => tickFrame(16), /dynamic source exceeds maximum per-frame upload limit/i);
     assert.equal(resizeCalls.length, 0, "tick() must reject oversized resized canvas BEFORE tex.resize()");
     assert.equal(subimageCalls, 0, "tick() must not call tex.subimage() for oversized resized canvas");
 
@@ -3126,4 +3152,162 @@ test("Pass 73: Hydra bounds dynamic canvas/media sources across init/initCanvas/
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
   assert.equal(run.status, 0, `Hydra Pass 73 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /HYDRA_PASS73_OK/);
+});
+
+test("Pass 74: Hydra gates o0/s0.tick() behind host tickFrame(), caps static source.init()/initCanvas() upload churn, and bounds output.resize()/setResolution()", () => {
+  const hydraHardeningUrl = pathToFileURL(resolve(ROOT, "hydra/hardening.ts")).href;
+  const hydraSourceUrl = pathToFileURL(resolve(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href;
+  const outputUrl = pathToFileURL(resolve(ROOT, "node_modules/hydra-synth/src/output.js")).href;
+  const genFactoryUrl = pathToFileURL(resolve(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import {
+      hardenHydraRuntime,
+      MAX_HYDRA_SOURCE_INIT_CALLS_PER_SKETCH,
+      MAX_HYDRA_OUTPUT_RESIZE_CALLS_PER_SKETCH,
+    } from ${JSON.stringify(hydraHardeningUrl)};
+    import HydraSource from ${JSON.stringify(hydraSourceUrl)};
+    import Output from ${JSON.stringify(outputUrl)};
+    import GeneratorFactory from ${JSON.stringify(genFactoryUrl)};
+
+    let texCreates = 0;
+    let subimages = 0;
+    let fboResizes = 0;
+    const fakeRegl = Object.assign(() => () => {}, {
+      buffer: () => Object.assign(() => {}, { destroy() {}, subdata() {} }),
+      texture: (opts) => {
+        texCreates++;
+        return Object.assign(() => {}, {
+          destroy() {},
+          subimage() { subimages++; },
+          resize() {},
+          width: opts?.width ?? 64,
+          height: opts?.height ?? 64,
+        });
+      },
+      framebuffer: (opts) => Object.assign(() => {}, {
+        color: [opts.color],
+        destroy() {},
+        use() {},
+        resize() { fboResizes++; },
+      }),
+      prop: (k) => ({ __prop: k }),
+      clear() {},
+      frame() { return { cancel() {} }; },
+      destroy() {},
+      on() {},
+    });
+    const fakeCanvas = { width: 64, height: 64 };
+    const outputs = Array.from({ length: 4 }, (_, i) => new Output({ regl: fakeRegl, width: 64, height: 64, label: "o" + i }));
+    const sources = Array.from({ length: 4 }, (_, i) => new HydraSource({ regl: fakeRegl, width: 64, height: 64, label: "s" + i }));
+    const synth = {
+      o: outputs, s: sources,
+      o0: outputs[0], o1: outputs[1], o2: outputs[2], o3: outputs[3],
+      s0: sources[0], s1: sources[1], s2: sources[2], s3: sources[3],
+      render() {}, hush() {}, update: () => {}, afterUpdate: () => {},
+    };
+    const hydraObj = {
+      canvas: fakeCanvas, o: outputs, s: sources, regl: fakeRegl, _render() {}, hush() {},
+      tick() {
+        synth.update();
+        for (const s of sources) s.tick();
+        for (const o of outputs) o.tick({ time: 1, resolution: [64, 64] });
+      },
+    };
+    const gen = new GeneratorFactory({
+      defaultOutput: outputs[0],
+      defaultUniforms: outputs[0].uniforms,
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    hydraObj.generator = gen;
+    hydraObj.synth = synth;
+    synth.setFunction = gen.setFunction.bind(gen);
+    const { resetSketch, tickFrame, needsFrameReset, runHostResize } = hardenHydraRuntime(hydraObj, synth);
+
+    // 1. Direct untrusted o0.tick() and s0.tick() calls must throw while host tickFrame() succeeds.
+    assert.throws(() => synth.o0.tick({ time: 1, resolution: [64, 64] }), /cannot be called directly/);
+    assert.throws(() => synth.s0.tick(), /cannot be called directly/);
+    synth.s0.init({ src: new Uint8Array(64), dynamic: true }, { width: 4, height: 4 });
+    subimages = 0;
+    tickFrame(16);
+    assert.equal(subimages, 1, "host tickFrame() must still tick dynamic sources");
+
+    // 2. Per-frame callbacks inside tickFrame() cannot call s0.init(), s0.initCanvas(), s0.clear(), or o0.resize().
+    const callbackErrors = [];
+    synth.update = () => {
+      for (const fn of [
+        () => synth.s0.init({ src: new Uint8Array(64), dynamic: false }, { width: 4, height: 4 }),
+        () => synth.s0.initCanvas(16, 16),
+        () => synth.s0.clear(),
+        () => synth.o0.resize(64, 64),
+      ]) {
+        try {
+          fn();
+          callbackErrors.push("UNBLOCKED");
+        } catch (err) {
+          callbackErrors.push(err instanceof RangeError ? "BLOCKED" : String(err));
+        }
+      }
+    };
+    tickFrame(16);
+    assert.deepEqual(callbackErrors, ["BLOCKED", "BLOCKED", "BLOCKED", "BLOCKED"]);
+    synth.update = () => {};
+
+    // 3. Static source.init({ dynamic: false }, { min: "mipmap" }) enforces cumulative upload byte cap
+    //    (128 MiB/sketch) and call-count cap (32/sketch), and triggers needsFrameReset() across sketches.
+    resetSketch();
+    const bigStatic = new Uint8Array(48 * 1024 * 1024);
+    texCreates = 0;
+    // With mipmap (4/3x), each 48 MiB init bills 64 MiB -> 2 calls = 128 MiB ok, 3rd call exceeds 128 MiB/sketch.
+    synth.s0.init({ src: bigStatic, dynamic: false }, { width: 4096, height: 3072, min: "mipmap" });
+    synth.s0.init({ src: bigStatic, dynamic: false }, { width: 4096, height: 3072, min: "mipmap" });
+    assert.throws(
+      () => synth.s0.init({ src: bigStatic, dynamic: false }, { width: 4096, height: 3072, min: "mipmap" }),
+      /cumulative source upload bytes/i,
+    );
+    assert.equal(texCreates, 2, "rejected static init must not allocate WebGL texture");
+
+    // Per-sketch call count cap (32) and resetSketch() restoration.
+    resetSketch();
+    const tiny = new Uint8Array(16);
+    for (let i = 0; i < MAX_HYDRA_SOURCE_INIT_CALLS_PER_SKETCH; i++) {
+      synth.s0.init({ src: tiny, dynamic: false }, { width: 2, height: 2 });
+    }
+    assert.throws(
+      () => synth.s0.init({ src: tiny, dynamic: false }, { width: 2, height: 2 }),
+      /source texture initializations/i,
+    );
+
+    // Exhausting cumulative 512 MiB frame upload bytes throws and sets needsFrameReset().
+    let hitCumulativeBytes = false;
+    for (let round = 0; round < 4 && !hitCumulativeBytes; round++) {
+      resetSketch();
+      for (let k = 0; k < 2; k++) {
+        try {
+          synth.s0.init({ src: bigStatic, dynamic: false }, { width: 4096, height: 3072, min: "mipmap" });
+        } catch (err) {
+          assert.match(String(err), /resetting visuals frame/i);
+          hitCumulativeBytes = true;
+          break;
+        }
+      }
+    }
+    assert.equal(hitCumulativeBytes, true, "repeated static uploads across sketches must hit cumulative 512 MiB frame cap");
+    assert.equal(needsFrameReset(), true, "exhausting cumulative source upload byte budget must require frame reset");
+
+    // 4. Untrusted o0.resize() enforces MAX_HYDRA_OUTPUT_RESIZE_CALLS_PER_SKETCH, while host runHostResize() bypasses it.
+    resetSketch();
+    for (let i = 0; i < MAX_HYDRA_OUTPUT_RESIZE_CALLS_PER_SKETCH; i++) {
+      synth.o0.resize(64, 64);
+    }
+    assert.throws(() => synth.o0.resize(64, 64), /framebuffer resize operations/i);
+    const beforeHost = fboResizes;
+    runHostResize(() => synth.o0.resize(128, 128));
+    assert.ok(fboResizes > beforeHost, "host runHostResize() must bypass untrusted per-sketch resize cap");
+
+    console.log("HYDRA_PASS74_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 74 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS74_OK/);
 });

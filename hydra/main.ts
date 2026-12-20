@@ -347,12 +347,15 @@ delete (canvas as { addEventListener?: unknown }).addEventListener;
 allowHostWebglContext = false;
 sealWebglPrototypes(hostGl);
 let hostSetResolution: ((w: number, h: number) => unknown) | null = null;
+let hostRunResize: (<T>(fn: () => T) => T) | null = null;
+let checkResizeAllowed: ((label?: string) => void) | null = null;
 window.addEventListener("resize", (event) => {
   if (!isTrustedEvent(event)) return;
   const w = capDim(readInnerWidth(), 1);
   const h = capDim(readInnerHeight(), 1);
   writeCanvasDimensions(w, h);
-  hostSetResolution?.(w, h);
+  if (hostRunResize) hostRunResize(() => hostSetResolution?.(w, h));
+  else hostSetResolution?.(w, h);
 });
 
 // Standard sketches call a.setBins()/a.setSmooth()/a.show(); our bands are fixed, so these are no-ops.
@@ -401,6 +404,7 @@ const wrapMethodCapped = (target: object, method: "resize" | "setResolution", lo
   if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
   const orig = desc.value as (this: unknown, w: number, h: number) => unknown;
   const wrappedMethod = function (this: unknown, w: unknown, h: unknown) {
+    checkResizeAllowed?.(method === "setResolution" ? "Hydra setResolution()" : "Hydra resize()");
     return _ReflectApply(orig, this, [capDim(w, readCanvasWidth()), capDim(h, readCanvasHeight())]);
   };
   sealFunctionObject(wrappedMethod);
@@ -446,7 +450,12 @@ for (let i = 0; i < 4; i++) {
   capResize(synth[`o${i}`] as object | undefined, true);
   capResize(synth[`s${i}`] as object | undefined, false);
 }
-const { resetSketch, tickFrame, needsFrameReset } = hardenHydraRuntime(hydraRec, synth as unknown as Record<string, unknown>);
+const { resetSketch, tickFrame, needsFrameReset, assertResizeAllowed, runHostResize } = hardenHydraRuntime(
+  hydraRec,
+  synth as unknown as Record<string, unknown>,
+);
+checkResizeAllowed = assertResizeAllowed;
+hostRunResize = runHostResize;
 hostSetResolution =
   typeof hydra.setResolution === "function"
     ? (_ReflectApply(_FunctionBind, hydra.setResolution, [hydra]) as (w: number, h: number) => unknown)
@@ -541,7 +550,7 @@ const restoreHydraSurface = (): void => {
     const w = capDim(readInnerWidth(), 1);
     const h = capDim(readInnerHeight(), 1);
     writeCanvasDimensions(w, h);
-    hostSetResolution?.(w, h);
+    runHostResize(() => hostSetResolution?.(w, h));
   } catch {
     /* ignore surface restoration failure */
   }

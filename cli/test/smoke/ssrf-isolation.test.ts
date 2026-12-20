@@ -5748,3 +5748,100 @@ test("Pass 73 (Chromium): SVG revoked-blob/whitespace drawImage & createPattern/
     await host.close();
   }
 });
+
+test("Pass 74 (Chromium): AudioWorkletNode MessagePort close/transfer lockdown and hardened StoppableProcessor teardown across reused CLI evals", async () => {
+  const host = await openRenderHost({ seed: 74, offline: true, allowUrl: () => "blocked" });
+  try {
+    await invokeRender(host.page, "init");
+    const checkRes = (await invokeRender(host.page, "check", {
+      code: `
+        const oac = new OfflineAudioContext(1, 1024, 24000);
+        const modSrc = [
+          'let leakedOrig = null;',
+          'const origCall = Function.prototype.call;',
+          'Function.prototype.call = function(...a) { leakedOrig = this; return origCall.apply(this, a); };',
+          'registerProcessor("p74-probe", class extends AudioWorkletProcessor {',
+          '  constructor() {',
+          '    super();',
+          '    this.port.addEventListener("message", (e) => e.stopImmediatePropagation());',
+          '    this.port.close();',
+          '    Object.defineProperty(this, "__omnisynthStopped", { get: () => false, set: () => {}, configurable: false });',
+          '    try { Object.getPrototypeOf(this).process = () => true; } catch {}',
+          '    this.port.postMessage({ leaked: leakedOrig !== null });',
+          '  }',
+          '  process(_inputs, outputs) {',
+          '    outputs[0][0].fill(0.5);',
+          '    return true;',
+          '  }',
+          '});',
+          'Function.prototype.call = origCall;',
+        ].join('\\n');
+        const modUrl = URL.createObjectURL(new Blob([modSrc], { type: 'text/javascript' }));
+        try {
+          await oac.audioWorklet.addModule(modUrl);
+        } finally {
+          URL.revokeObjectURL(modUrl);
+        }
+        const node = new AudioWorkletNode(oac, 'p74-probe');
+        node.connect(oac.destination);
+
+        // 1. Main-thread node.port.close() must throw on protected AudioWorkletNode MessagePorts.
+        let closeBlocked = false;
+        try { node.port.close(); } catch { closeBlocked = true; }
+        if (!closeBlocked) throw new Error('AudioWorkletNode.port.close() was not blocked');
+
+        // 2. Main-thread structuredClone / MessagePort.postMessage / window.postMessage cannot transfer node.port.
+        let scTransferBlocked = false;
+        try { structuredClone(node.port, { transfer: [node.port] }); } catch { scTransferBlocked = true; }
+        if (!scTransferBlocked) throw new Error('structuredClone transfer of AudioWorkletNode.port was not blocked');
+
+        const node2 = new AudioWorkletNode(oac, 'p74-probe');
+        let mpTransferBlocked = false;
+        try { node2.port.postMessage(node.port, [node.port]); } catch { mpTransferBlocked = true; }
+        if (!mpTransferBlocked) throw new Error('MessagePort.postMessage transfer of AudioWorkletNode.port was not blocked');
+
+        let winTransferBlocked = false;
+        try { window.postMessage(node.port, '*', [node.port]); } catch { winTransferBlocked = true; }
+        if (!winTransferBlocked) throw new Error('window.postMessage transfer of AudioWorkletNode.port was not blocked');
+
+        // Verify worklet-side Function.prototype.call did not leak origReg.
+        const msg = await new Promise((res, rej) => {
+          const t = setTimeout(() => rej(new Error('timed out waiting for worklet message')), 3000);
+          node.port.onmessage = (e) => { clearTimeout(t); res(e.data); };
+        });
+        if (msg.leaked) throw new Error('registerProcessor leaked origReg via Function.prototype.call');
+
+        // 3. Even after worklet tried stopImmediatePropagation, port.close(), __omnisynthStopped trap,
+        //    and StoppableProcessor.prototype.process overwrite, posting __omnisynth_stop__ must stop process().
+        node.port.postMessage('__omnisynth_stop__');
+        await new Promise((r) => setTimeout(r, 40));
+        const rendered = await oac.startRendering();
+        const ch0 = rendered.getChannelData(0);
+        let maxAbs = 0;
+        for (let i = 0; i < ch0.length; i++) {
+          const v = Math.abs(ch0[i]);
+          if (v > maxAbs) maxAbs = v;
+        }
+        if (maxAbs > 0) throw new Error('hardened StoppableProcessor failed to stop in real Chromium (maxAbs=' + maxAbs + ')');
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(checkRes.ok, true, `Pass 74 Chromium check failed: ${checkRes.error ?? ""}`);
+
+    // 3. Subsequent render on the reused page (after resetCliEvalIsolation stopped tracked worklet nodes)
+    //    must still render supersaw worklets cleanly.
+    const r = (await invokeRender(host.page, "renderStrudel", {
+      id: "p74-supersaw",
+      code: `s("supersaw").note("c3").unison(4)`,
+      seconds: 0.25,
+      sampleRate: 24000,
+      seed: 74,
+    })) as { ok: boolean; error?: string | null; skippedVoices?: number };
+    assert.equal(r.ok, true, `Pass 74 supersaw render failed: ${r.error ?? ""}`);
+    assert.equal(r.skippedVoices ?? 0, 0, "supersaw render must not skip voices");
+  } finally {
+    await host.close();
+  }
+});

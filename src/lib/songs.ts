@@ -12,7 +12,7 @@ export function isValidSongKey(key: unknown): key is string {
 }
 
 type ProjectFile = SongFile & { strudel?: StrudelProject };
-function exportProject(name: string): ProjectFile {
+export function exportProject(name: string): ProjectFile {
   return { ...engine.exportSong(name, store.visuals()), strudel: strudel.captureProject() };
 }
 function captureProject(): string {
@@ -35,7 +35,7 @@ async function restoreProject(snapshot: string): Promise<void> {
   if (wasPlaying) await strudel.resumeAfterHistory().catch((error) => store.showToast(error.message));
 }
 
-async function importProject(file: ProjectFile, fallbackName: string): Promise<string> {
+export async function importProject(file: ProjectFile, fallbackName: string): Promise<string> {
   if (!file || typeof file !== "object" || Array.isArray(file)) {
     throw new Error("song file must be a JSON object");
   }

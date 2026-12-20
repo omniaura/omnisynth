@@ -87,6 +87,10 @@ const _typedArrayLenGet = _typedArrayProto ? _ObjectGetOwnPropertyDescriptor(_ty
 const _typedArrayByteLengthGet = _typedArrayProto ? _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "byteLength")?.get : undefined;
 const _dvByteLengthGet =
   typeof DataView !== "undefined" ? _ObjectGetOwnPropertyDescriptor(DataView.prototype, "byteLength")?.get : undefined;
+const _BlobSizeGet =
+  typeof Blob !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Blob.prototype, "size")?.get : undefined;
+const _ErrorProto = Error.prototype;
+const _ObjectIsPrototypeOf = Object.prototype.isPrototypeOf;
 const _BaseAudioContextWorkletGet =
   typeof BaseAudioContext !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(BaseAudioContext.prototype, "audioWorklet")?.get
@@ -297,18 +301,81 @@ function estimateWorkletMessageBytes(root: unknown, limit: number): number {
         /* not a DataView */
       }
     }
+    if (_BlobSizeGet) {
+      try {
+        const blobSize = _ReflectApply(_BlobSizeGet, v, []) as number;
+        if (_isFinite(blobSize) && blobSize > 0) {
+          total += blobSize;
+          return;
+        }
+      } catch {
+        /* not a Blob */
+      }
+    }
+    if (_MapSizeGet) {
+      try {
+        const mSize = _ReflectApply(_MapSizeGet, v, []) as number;
+        if (mSize > 64) {
+          total = limit + 1;
+          return;
+        }
+        const mIter = _ReflectApply(_MapEntries, v, []) as IterableIterator<[unknown, unknown]>;
+        for (;;) {
+          const step = _ReflectApply(_MapIterNext, mIter, []) as IteratorResult<[unknown, unknown]>;
+          if (step.done) break;
+          walk(step.value[0], depth + 1);
+          if (total > limit) return;
+          walk(step.value[1], depth + 1);
+          if (total > limit) return;
+        }
+      } catch {
+        /* not a Map */
+      }
+    }
+    try {
+      const sIter = _ReflectApply(_SetValues, v, []) as IterableIterator<unknown>;
+      let sCount = 0;
+      for (;;) {
+        const step = _ReflectApply(_SetIterNext, sIter, []) as IteratorResult<unknown>;
+        if (step.done) break;
+        if (++sCount > 64) {
+          total = limit + 1;
+          return;
+        }
+        walk(step.value, depth + 1);
+        if (total > limit) return;
+      }
+    } catch {
+      /* not a Set */
+    }
+    if (_ReflectApply(_ObjectIsPrototypeOf, _ErrorProto, [v])) {
+      try {
+        walk((v as Error).message, depth + 1);
+        walk((v as Error).stack, depth + 1);
+        walk((v as Error & { cause?: unknown }).cause, depth + 1);
+      } catch {
+        total = limit + 1;
+        return;
+      }
+      if (total > limit) return;
+    }
     let keys: string[];
     try {
       keys = _ObjectKeys(v);
     } catch {
+      total = limit + 1;
       return;
     }
-    const n = _MathMin(64, keys.length);
-    for (let i = 0; i < n; i++) {
+    if (keys.length > 64) {
+      total = limit + 1;
+      return;
+    }
+    for (let i = 0; i < keys.length; i++) {
       try {
         walk((v as Record<string, unknown>)[keys[i]], depth + 1);
       } catch {
-        /* ignore */
+        total = limit + 1;
+        return;
       }
       if (total > limit) return;
     }

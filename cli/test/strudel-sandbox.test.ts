@@ -5056,11 +5056,27 @@ test("Pass 76: WORKLET_LOCKDOWN_PRELUDE closes processor port on stop & blocks s
   assert.equal(smuggledPort.closed, true, "WORKLET_LOCKDOWN_PRELUDE must close any smuggled MessagePort in ev.ports");
   assert.equal(proc.userMessages.length, 0, "smuggled MessagePort message must not reach user onmessage");
 
-  // 1b. Worklet-side oversized postMessage & postMessage count cap are enforced.
+  // 1b. Worklet-side oversized, traversal-limit-exceeding, Map-wrapped postMessage & count cap are enforced.
   assert.throws(
     () => proc.port.postMessage(new Uint8Array(65537)),
     /payload exceeds limit/i,
     "worklet-side postMessage > 64 KiB must throw",
+  );
+  const widePayload = Array.from({ length: 65 }, (_, idx) => (idx === 64 ? new Uint8Array(65537) : 1));
+  assert.throws(
+    () => proc.port.postMessage(widePayload),
+    /payload exceeds limit/i,
+    "worklet-side postMessage hitting 64-node traversal limit must fail closed",
+  );
+  assert.throws(
+    () => proc.port.postMessage({ a: { b: { c: { d: { e: new Uint8Array(65537) } } } } }),
+    /payload exceeds limit/i,
+    "worklet-side postMessage exceeding depth-4 traversal limit must fail closed",
+  );
+  assert.throws(
+    () => proc.port.postMessage(new Map([["k", new Uint8Array(65537)]])),
+    /payload exceeds limit/i,
+    "worklet-side postMessage hiding oversized payload inside Map must throw",
   );
   for (let i = 0; i < 64; i++) {
     proc.port.postMessage({ i });
@@ -5189,7 +5205,31 @@ test("Pass 76: WORKLET_LOCKDOWN_PRELUDE closes processor port on stop & blocks s
     );
     active = true;
 
-    // 2f. postHostWorkletStop delivers __omnisynth_stop__ and closes realPort.
+    // 2f. Bridge worklet->main forwarding fails closed on payloads exceeding 64-node/depth-4/Map bounds.
+    const forwardedFromWorklet = [];
+    const doneForwarded = new Promise((resolveMsg, rejectMsg) => {
+      const t = setTimeout(() => rejectMsg(new Error("timed out waiting for bridge sentinel")), 2000);
+      node.port.onmessage = (ev) => {
+        forwardedFromWorklet.push(ev.data);
+        if (ev.data === "sentinel-ok") {
+          clearTimeout(t);
+          resolveMsg(true);
+        }
+      };
+    });
+    const wideDrop = Array.from({ length: 65 }, (_, idx) => (idx === 64 ? "x".repeat(40000) : 1));
+    node.workletSidePort.postMessage(wideDrop);
+    node.workletSidePort.postMessage({ a: { b: { c: { d: { e: "deep-drop" } } } } });
+    node.workletSidePort.postMessage(new Map([["k", new Uint8Array(70000)]]));
+    node.workletSidePort.postMessage("sentinel-ok");
+    await doneForwarded;
+    assert.deepEqual(
+      forwardedFromWorklet,
+      ["sentinel-ok"],
+      "worklet->main bridge must drop payloads that hit traversal limits or exceed byte bounds inside Map",
+    );
+
+    // 2g. postHostWorkletStop delivers __omnisynth_stop__ and closes realPort.
     const gotStop = await new Promise((resolveMsg, rejectMsg) => {
       const t = setTimeout(() => rejectMsg(new Error("timed out")), 2000);
       node.workletSidePort.onmessage = (ev) => {

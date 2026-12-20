@@ -95,3 +95,21 @@ test("turn exhaustion can preserve the last checked draft without reporting subm
   assert.ok(logs.some(line => line.includes("Producer turn 3/3")));
   assert.match(requests[2].body.messages.at(-1)?.content ?? "", /Final turn/);
 });
+
+test("Tone accepts a structured song for check, preview and submission", async () => {
+  const { compose } = await import("../../compose.ts");
+  const song = JSON.parse(readFileSync(new URL("../fixtures/meter-tempo-click.omnisynth.json", import.meta.url), "utf8"));
+  const out = join(dir, "structured.omnisynth.json");
+  requests.length = 0;
+  script.splice(0, script.length,
+    () => ({ content: null, tool_calls: [call("a", "check_song", { song }), call("b", "render_preview", { song, seconds: 2 })] }),
+    () => ({ content: null, tool_calls: [call("c", "submit", { song, title: "Click" })] }),
+  );
+  const result = await compose({ brief: "meter change", engine: "tone", out, seconds: 9,
+    maxTurns: 2, log: () => {} });
+  assert.equal(result.ok, true, result.error);
+  const replies = requests[1].body.messages.filter(m => m.role === "tool");
+  assert.equal(replies.length, 2);
+  for (const reply of replies) assert.equal(JSON.parse(reply.content!).ok, true);
+  assert.deepEqual(JSON.parse(readFileSync(out, "utf8")).sections, song.sections);
+});

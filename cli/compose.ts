@@ -154,10 +154,21 @@ function strudelTools(maxPreview: number): ToolDefinition[] {
 }
 
 function toneTools(maxPreview: number): ToolDefinition[] {
+  const song = {
+    type: "object", description: "SongFile v3 as an object, without JSON string escaping. Maximum 120000 serialized characters.",
+    properties: {
+      version: { type: "integer", enum: [3] }, name: { type: "string" }, timestamp: { type: "number" },
+      bpm: { type: "number" }, timeSignature: { type: "array", items: { type: "integer" } },
+      key: { type: "string" }, scale: { type: "string" },
+      tracks: { type: "array", items: { type: "object" } }, sections: { type: "array", items: { type: "object" } },
+      arrangement: { type: "array", items: { type: "string" } },
+      customPatches: { type: "array", items: { type: "object" } }, masterFx: { type: "array", items: { type: "object" } },
+    }, required: ["version", "bpm", "timeSignature", "tracks"],
+  };
   return [
-    tool("check_song", "Validate an OmniSynth song file (JSON string, SongFile v3) and load it into the real engine offline. Returns structural errors, unknown instruments, the section timeline and engine errors.", { song_json: { type: "string", maxLength: 120000 } }, ["song_json"]),
-    tool("render_preview", `Render up to ${maxPreview} s of the song offline with the Tone engine and measure it (LUFS, peak, BPM estimate, energy per second).`, { song_json: { type: "string", maxLength: 120000 }, seconds: { type: "number", minimum: 2, maximum: maxPreview } }, ["song_json"]),
-    tool("submit", "Submit the final song JSON. It is validated again; errors come back to fix.", { song_json: { type: "string", maxLength: 120000 }, title: { type: "string", maxLength: 80 }, notes: { type: "string", maxLength: 600 } }, ["song_json", "title"]),
+    tool("check_song", "Validate an OmniSynth song file (SongFile v3) and load it into the real engine offline. Returns structural errors, unknown instruments, the section timeline and engine errors.", { song }, ["song"]),
+    tool("render_preview", `Render up to ${maxPreview} s of the song offline with the Tone engine and measure it (LUFS, peak, BPM estimate, energy per second).`, { song, seconds: { type: "number", minimum: 2, maximum: maxPreview } }, ["song"]),
+    tool("submit", "Submit the final song JSON. It is validated again; errors come back to fix.", { song, title: { type: "string", maxLength: 80 }, notes: { type: "string", maxLength: 600 } }, ["song", "title"]),
   ];
 }
 
@@ -197,7 +208,7 @@ HEADLESS CLI SESSION. There is no running DAW and no DAW tools. Instead, write t
 Step: {"note":"C3","duration":"8n","velocity":0.8} | {"note":["C4","Eb4","G4"],"duration":"4n"} | {"hit":true,"velocity":0.9} | {"rest":true}; optional prob, ratchet, nudge (ms), cond ("1:4").
 A bar of 16n steps has 16*beats/unit steps (7/8 → 14, 5/4 → 20, 11/8 → 22). Patterns loop; a section's trackPatterns override the track pattern while that section plays; omit a track from a section's trackPatterns to keep its main pattern, give it all rests to mute it.
 Effect types: reverb, freeverb, delay, pingpong, chorus, vibrato, distortion, saturation, phaser, tremolo, bitcrusher, autofilter, autopanner, autowah, stereowidener, pitchshift, eq, compressor, limiter, gate, filter, gain.
-Tools: check_song(song_json) (must pass), render_preview(song_json, seconds), submit(song_json, title, notes). Never ask questions.`;
+Pass the song as a nested object, never a string. Tools: check_song(song) (must pass), render_preview(song, seconds), submit(song, title, notes). Never ask questions.`;
 
 /** @internal Filter provider tool calls to object entries with a non-empty string id so assistant messages and tool replies always pair. */
 export function filterToolCalls(calls: unknown): ToolCall[] {
@@ -308,7 +319,10 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
         }
         const reply = async (): Promise<string> => {
           const name = call.function.name;
-          const payload = String(isStrudel ? (args.code ?? "") : (args.song_json ?? ""));
+          // Older Router responses may still use song_json. Both forms go through
+          // the same byte-independent character limit, sanitizer and engine validation.
+          const payload = isStrudel ? String(args.code ?? "") :
+            args.song !== undefined ? JSON.stringify(args.song) : String(args.song_json ?? "");
           if (!payload.trim()) return "Error: empty code.";
           if (payload.length > maxPayloadLength) return `Error: payload exceeds maximum of ${maxPayloadLength} characters.`;
           if (name === "check_strudel" || name === "check_song" || name === "submit") {

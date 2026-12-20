@@ -1,3 +1,5 @@
+import { registerLibraryPatches } from "./register";
+export { registerLibraryPatches };
 import { INSTRUMENT_PRESETS, SCALE_INTERVALS } from "../engine/presets";
 import { engine } from "../engine/engine";
 import { scaleNotes, type Step } from "../engine/patterns";
@@ -11,12 +13,6 @@ import { ARRANGEMENT_BY_ID, ARRANGEMENTS, PROGRESSION_BY_ID, PROGRESSIONS, chord
  * step arrays (optionally pitched to the key), progressions become voiced
  * chord notes per bar, templates become sections + arrangement.
  */
-
-export function registerLibraryPatches(): void {
-  for (const p of PATCH_LIBRARY) {
-    if (!Object.hasOwn(INSTRUMENT_PRESETS, p.id)) INSTRUMENT_PRESETS[p.id] = { type: p.type, options: p.options, effects: p.effects, name: p.id, custom: false };
-  }
-}
 
 export function usePatch(id: string, as?: string): { instrument: string; patch: LibraryPatch } {
   const patch = Object.hasOwn(PATCH_BY_ID, id) ? PATCH_BY_ID[id] : undefined;

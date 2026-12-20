@@ -6,7 +6,8 @@
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, rmSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
-import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS, SYNTH_TYPES } from "../src/engine/presets.ts";
+import { registerLibraryPatches } from "../src/library/register.ts";
+import { INSTRUMENT_PRESETS, SYNTH_TYPES } from "../src/engine/presets.ts";
 import { fetchChannels, invokeRender, openRenderHost, type RenderHost } from "./browser.ts";
 import { applyFades, clampFiniteSample, integratedLoudness, normalizeLoudness, round, samplePeak, toDb, type NormalizeReport } from "./dsp.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
@@ -95,7 +96,8 @@ const MIN_TONE_BPM = 40;
 const MAX_TONE_BPM = 300;
 const isValidToneBpm = (bpm: unknown): bpm is number => typeof bpm === "number" && Number.isFinite(bpm) && bpm >= MIN_TONE_BPM && bpm <= MAX_TONE_BPM;
 const ALLOWED_SYNTH_TYPES = new Set<string>(SYNTH_TYPES);
-const BUILTIN_INSTRUMENT_SET = new Set<string>(BUILTIN_INSTRUMENTS);
+registerLibraryPatches();
+const BUILTIN_INSTRUMENT_SET = new Set(Object.keys(INSTRUMENT_PRESETS));
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export type LoadedInput =
@@ -1095,7 +1097,7 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
   if (song.customPatches != null && !Array.isArray(song.customPatches)) errors.push("customPatches must be an array");
   const patches = (Array.isArray(song.customPatches) ? song.customPatches : []) as unknown[];
   if (patches.length > MAX_CUSTOM_PATCHES) errors.push(`customPatches exceeds maximum of ${MAX_CUSTOM_PATCHES}`);
-  const known = new Set<string>(instruments);
+  const known = new Set([...BUILTIN_INSTRUMENT_SET, ...instruments]);
   const patchFxMap = new Map<string, { effects: unknown; type: string }>();
   patches.slice(0, MAX_CUSTOM_PATCHES).forEach((p, i) => {
     if (!p || typeof p !== "object" || Array.isArray(p)) {

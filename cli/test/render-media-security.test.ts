@@ -424,6 +424,16 @@ test("songLength, withSongTempo, validateSong, and loadInput reject malformed/un
   assert.equal(overrideBuiltin.ok, false);
   assert.ok(overrideBuiltin.errors.some((e) => /cannot override built-in instrument/.test(e)));
 
+  const libraryTrack = { ...baseSong.tracks[0], instrument: "kick-909" };
+  assert.equal(validateSong({ ...baseSong, tracks: [libraryTrack] }, []).ok, true);
+  const shadow = validateSong({ ...baseSong, customPatches: [{ id: "kick-909", type: "Synth", options: {} }] }, []);
+  assert.ok(shadow.errors.some(e => e.includes("cannot override built-in instrument")));
+  // Two preset effects plus two track effects per kick cross the 192-effect limit at 49 tracks.
+  const dense = Array.from({ length: 49 }, (_, i) => ({
+    ...libraryTrack, id: "kick" + i, fx: [{ type: "compressor" }, { type: "compressor" }],
+  }));
+  assert.ok(validateSong({ ...baseSong, tracks: dense }, ["kick-909"]).errors.some(e => e.includes("live effects (196)")));
+
   const floodedTrackPatterns: Record<string, Array<{ hit: boolean }>> = {};
   for (let i = 0; i < 200; i++) floodedTrackPatterns[`ghost_${i}`] = [{ hit: true }];
   const floodedSection = validateSong(

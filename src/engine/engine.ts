@@ -1553,7 +1553,11 @@ export class AudioEngine {
               const drumDurRaw = ratchet > 1 ? dur : (step.duration ?? (isMetal ? "32n" : "16n"));
               const drumDurSec = typeof drumDurRaw === "number" ? drumDurRaw : Tone.Time(drumDurRaw).toSeconds();
               const drumDur = Number.isFinite(drumDurSec) ? Math.max(0.005, Math.min(30, drumDurSec)) : 0.125;
-              synth.triggerAttackRelease?.(drumDur, t, vel);
+              // MetalSynth inherits Instrument's pitched signature. NoiseSynth omits the pitch.
+              if (isMetal) {
+                const pitch = Array.isArray(step.note) ? step.note[0] : step.note;
+                synth.triggerAttackRelease?.(pitch ?? 200, drumDur, t, vel);
+              } else synth.triggerAttackRelease?.(drumDur, t, vel);
             } else synth.triggerAttackRelease?.(step.note ?? "C2", dur, t, vel);
           } else if (step.note) {
             synth.triggerAttackRelease?.(step.note, dur, t, vel);

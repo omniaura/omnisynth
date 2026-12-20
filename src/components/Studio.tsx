@@ -1,6 +1,7 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { bars, blocks, defaultClips, drumGrid, fromBrief, parts, readStudio, sections, sketch, studioCode, styles, type Sketch } from "../../shared/studio";
-import { DEFAULT_STRUDEL, mixStudio, strudel } from "../engine/strudel";
+import { controls, defaults, patches, instruments, type Instrument } from "../../shared/voices";
+import { DEFAULT_STRUDEL, mixStudio, shapeStudio, strudel } from "../engine/strudel";
 import { projectHistory } from "../lib/history";
 import { store } from "../stores/app";
 import "./Studio.css";
@@ -14,7 +15,7 @@ export default function Studio() {
   const current = createMemo(() => readStudio(strudel.code()));
   const active = () => strudel.selected() === "strudel" && current();
   const [brief, setBrief] = createSignal("");
-  const [tab, setTab] = createSignal<"Clips" | "Drums">("Clips");
+  const [tab, setTab] = createSignal<"Clips" | "Drums" | "Sound">("Clips");
   const busy = () => projectHistory.busy() || strudel.evaluating();
   const phase = () => strudel.status().playing ? strudel.status().cycle : 0;
   const position = () => Math.floor(phase() % 48);
@@ -42,6 +43,9 @@ export default function Studio() {
   async function mix(change: Partial<Sketch>, group?: object) {
     try { await mixStudio(change, group); }
     catch (error) { store.showToast(String(error)); }
+  }
+  function shape(part: Instrument, change: Record<string, unknown>) {
+    void shapeStudio({ part, ...change }).catch(error => store.showToast(error.message));
   }
   function toggle(group: "mute" | "solo", name: string) {
     const list = current()![group];
@@ -82,11 +86,31 @@ export default function Studio() {
         <span class="bar-counter">{value().section === "song" ? "Bar " + (position()+1) + " / 48" : "Loop · " + (1 + position()%4)}</span>
       </div>
       <div class="studio-row edit-tabs">
-        <For each={["Clips","Drums"] as const}>{name =>
+        <For each={["Clips","Drums","Sound"] as const}>{name =>
           <button aria-pressed={tab() === name} onClick={() => setTab(name)}>{name}</button>}
         </For>
-        <span class="muted tiny">{tab() === "Clips" ? "Toggle a clip to arrange the full song." : "Tap a step to add or remove a hit."} Score edits restart playback.</span>
+        <span class="muted tiny">{tab() === "Clips" ? "Toggle a clip to arrange the full song." : tab() === "Drums" ? "Tap a step to add or remove a hit." : "Choose a patch, then shape its sound."} Score edits restart playback.</span>
       </div>
+      <Show when={tab() !== "Sound"} fallback={
+        <div class="voice-rack">
+          <For each={instruments}>{(part, i) => <div class="voice" style={{"--lane":palette[i()+3]}}>
+            <label><strong>{part}</strong>
+              <select aria-label={part + " sound"} value={value()[part] ?? "original"} disabled={busy()}
+                onChange={e => shape(part, {patch:e.currentTarget.value})}>
+                <For each={["original", ...patches[part]]}>{name => <option value={name}>{name}</option>}</For>
+              </select>
+            </label>
+            <For each={controls[part]}>{knob => <label>
+              <span>{knob}</span>
+              <input type="range" min="0" max="100" disabled={busy() || !value()[part]} aria-label={part + " " + knob}
+                value={value()[knob] ?? defaults[knob]} onChange={e => shape(part, { [knob]: e.currentTarget.valueAsNumber })}/>
+              <output>{value()[part] ? value()[knob] : "–"}</output>
+            </label>}</For>
+            <small>{part === "hook" ? "Reply adds an octave in the drop loop or second drop." :
+              part === "bass" ? "Weight sets the sub. Bite opens the filter." : "Bloom shapes the swell and release."}</small>
+          </div>}</For>
+        </div>
+      }>
       <div class="session-scroll">
         <Show when={tab() === "Clips"} fallback={
           <div class="beats" style={{"--steps": drums()[0].length}}>
@@ -112,6 +136,7 @@ export default function Studio() {
           </div>
         </Show>
       </div>
+      </Show>
       <div class="studio-mix">
         <For each={parts}>{(name, i) => <div style={{"--lane":palette[i()]}}>
           <strong>{name}</strong>

@@ -389,3 +389,24 @@ test("a 48-bar 7/8 roll finishes without losing the last bars", async () => {
   assert.equal(result.events, 4632);
   assert.ok(analyzeFile(out).peakDb < -0.5);
 });
+
+test("Studio voices render with stereo separation and usable mono signal", async () => {
+  const { studioCode } = await import("../../../shared/studio.ts");
+  const file = join(dir, "voices.strudel");
+  const out = join(dir, "voices.wav");
+  for (const [bass, keys, hook] of [["rubber","velvet","prism"], ["reese","tines","reed"], ["hollow","choir","ember"]]) {
+    writeFileSync(file, studioCode({ style:"afterglow", section:"drop", bass, keys, hook, reply:60 }));
+    const result = await renderInput(loadInput(file), { out, cycles:4, host, seed:7 });
+    assert.equal(result.ok, true, result.error ?? "");
+    assert.deepEqual(result.logs, []);
+    const {peakDb, lufs} = analyzeFile(out);
+    assert.ok(peakDb < 0 && lufs > -19 && lufs < -12, JSON.stringify({bass, peakDb, lufs}));
+    const [left,right] = decodeWav(readFileSync(out)).channels;
+    let side = 0, mid = 0;
+    for (let i = 0; i < left.length; i++) {
+      side += (left[i] - right[i]) ** 2;
+      mid += (left[i] + right[i]) ** 2;
+    }
+    assert.ok(side > .001 * mid && side < mid, JSON.stringify({keys,side,mid}));
+  }
+});

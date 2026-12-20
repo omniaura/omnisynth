@@ -94,6 +94,19 @@ const _NumberValueOf = Number.prototype.valueOf;
 const _StringPrototype = String.prototype;
 const _StringValueOf = String.prototype.valueOf;
 const _BigIntValueOf = typeof BigInt !== "undefined" ? BigInt.prototype.valueOf : undefined;
+const _BigIntToString = typeof BigInt !== "undefined" ? BigInt.prototype.toString : undefined;
+const _BIGINT_MAX_WORKLET_ABS = typeof BigInt === "function" ? (BigInt(1) << BigInt(65536)) : null;
+const _BlobSizeGet =
+  typeof Blob !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Blob.prototype, "size")?.get : undefined;
+const _ErrorProto = Error.prototype;
+const _ObjectIsPrototypeOf = Object.prototype.isPrototypeOf;
+const _DOMExceptionProto = typeof DOMException !== "undefined" ? DOMException.prototype : null;
+const _DOMExceptionNameGet = _DOMExceptionProto
+  ? _ObjectGetOwnPropertyDescriptor(_DOMExceptionProto, "name")?.get
+  : undefined;
+const _DOMExceptionMessageGet = _DOMExceptionProto
+  ? _ObjectGetOwnPropertyDescriptor(_DOMExceptionProto, "message")?.get
+  : undefined;
 const _Proxy = Proxy;
 const _ReflectApply = Reflect.apply;
 const _ReflectConstruct = Reflect.construct;
@@ -376,7 +389,11 @@ const protectedWorkletPorts = new _WeakSet<object>();
 const closedWorkletPorts = new _WeakSet<object>();
 const workletUserPortToNative = new _WeakMap<object, MessagePort>();
 const workletPortPostCounts = new _WeakMap<object, number>();
+const workletPortPostBytes = new _WeakMap<object, number>();
 export const MAX_WORKLET_PORT_MESSAGES = 128;
+export const MAX_WORKLET_PORT_MSG_BYTES = 16 * 1024 * 1024;
+export const MAX_WORKLET_PORT_TOTAL_BYTES = 32 * 1024 * 1024;
+export const MAX_WORKLET_PROCESSOR_OPTIONS_BYTES = 4 * 1024 * 1024;
 const _MessagePortOnMessageGet =
   typeof MessagePort !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(MessagePort.prototype, "onmessage")?.get
@@ -426,6 +443,262 @@ export function unregisterWorkletPortBridge(userPort: unknown): void {
     _ReflectApply(_WeakMapDelete, workletUserPortToNative, [userPort]);
     _ReflectApply(_WeakSetAdd, closedWorkletPorts, [userPort]);
   }
+}
+
+/**
+ * Estimate the structured-clone byte footprint of an AudioWorklet `MessagePort` or
+ * `processorOptions` payload. Deduplicates shared backing `ArrayBuffer`s across
+ * `TypedArray`/`DataView` sub-views (matching HTML `StructuredSerializeInternal` so a
+ * 0- or 1-byte sub-view over a multi-MiB backing buffer bills the full backing buffer once,
+ * while multi-frame wavetable arrays sharing one buffer are not over-billed), accounts for
+ * `string`, `BigInt`, boxed `String`/`BigInt`, `Blob`, `RegExp.source`, `Error`/`DOMException`
+ * (`name`/`message`/`stack`/`cause`), `Map`, `Set`, and plain object/array properties, and
+ * fails closed (`limit + 1`) when traversal or collection bounds are exceeded.
+ */
+export function estimateWorkletPayloadBytes(
+  root: unknown,
+  limit: number,
+  maxNodes = 64,
+  maxDepth = 4,
+): number {
+  let total = 0;
+  let visited = 0;
+  const seen = new _WeakSet<object>();
+  const addBigInt = (bi: bigint): void => {
+    const abs = bi < BigInt(0) ? -bi : bi;
+    if (_BIGINT_MAX_WORKLET_ABS !== null && abs >= _BIGINT_MAX_WORKLET_ABS) {
+      total = limit + 1;
+      return;
+    }
+    if (_BigIntToString) {
+      try {
+        const hex = _ReflectApply(_BigIntToString, abs, [16]) as string;
+        total += _MathCeil(hex.length / 2);
+        return;
+      } catch {
+        total = limit + 1;
+        return;
+      }
+    }
+    total = limit + 1;
+  };
+  const billBackingBuffer = (buf: unknown): boolean => {
+    if (!buf || typeof buf !== "object") return false;
+    if (_ReflectApply(_WeakSetHas, seen, [buf as object])) return true;
+    _ReflectApply(_WeakSetAdd, seen, [buf as object]);
+    if (_abByteLengthGet) {
+      try {
+        const abLen = _ReflectApply(_abByteLengthGet, buf, []) as number;
+        if (_isFinite(abLen) && abLen > 0) total += abLen;
+        return true;
+      } catch {
+        /* not an ArrayBuffer */
+      }
+    }
+    if (_sabByteLengthGet) {
+      try {
+        const sabLen = _ReflectApply(_sabByteLengthGet, buf, []) as number;
+        if (_isFinite(sabLen) && sabLen > 0) total += sabLen;
+        return true;
+      } catch {
+        /* not a SharedArrayBuffer */
+      }
+    }
+    return false;
+  };
+  const walk = (v: unknown, depth: number): void => {
+    if (v === null || v === undefined) return;
+    if (++visited > maxNodes || depth > maxDepth) {
+      total = limit + 1;
+      return;
+    }
+    if (total > limit) return;
+    if (typeof v === "string") {
+      total += v.length * 2;
+      return;
+    }
+    if (typeof v === "bigint") {
+      addBigInt(v);
+      return;
+    }
+    if (typeof v !== "object") return;
+    if (_ReflectApply(_WeakSetHas, seen, [v as object])) return;
+    _ReflectApply(_WeakSetAdd, seen, [v as object]);
+    if (_abByteLengthGet) {
+      try {
+        const abLen = _ReflectApply(_abByteLengthGet, v, []) as number;
+        if (_isFinite(abLen) && abLen > 0) total += abLen;
+        return;
+      } catch {
+        /* not an ArrayBuffer */
+      }
+    }
+    if (_sabByteLengthGet) {
+      try {
+        const sabLen = _ReflectApply(_sabByteLengthGet, v, []) as number;
+        if (_isFinite(sabLen) && sabLen > 0) total += sabLen;
+        return;
+      } catch {
+        /* not a SharedArrayBuffer */
+      }
+    }
+    if (_typedArrayByteLengthGet) {
+      try {
+        const taLen = _ReflectApply(_typedArrayByteLengthGet, v, []) as number;
+        let billedBuf = false;
+        if (_typedArrayBufferGet) {
+          try {
+            const buf = _ReflectApply(_typedArrayBufferGet, v, []);
+            billedBuf = billBackingBuffer(buf);
+          } catch {
+            /* ignore */
+          }
+        }
+        if (!billedBuf && _isFinite(taLen) && taLen > 0) total += taLen;
+        return;
+      } catch {
+        /* not a TypedArray */
+      }
+    }
+    if (_dataViewByteLengthGet) {
+      try {
+        const dvLen = _ReflectApply(_dataViewByteLengthGet, v, []) as number;
+        let billedBuf = false;
+        if (_dataViewBufferGet) {
+          try {
+            const buf = _ReflectApply(_dataViewBufferGet, v, []);
+            billedBuf = billBackingBuffer(buf);
+          } catch {
+            /* ignore */
+          }
+        }
+        if (!billedBuf && _isFinite(dvLen) && dvLen > 0) total += dvLen;
+        return;
+      } catch {
+        /* not a DataView */
+      }
+    }
+    if (_BlobSizeGet) {
+      try {
+        const blobSize = _ReflectApply(_BlobSizeGet, v, []) as number;
+        if (_isFinite(blobSize) && blobSize > 0) total += blobSize;
+        return;
+      } catch {
+        /* not a Blob */
+      }
+    }
+    if (_RegExpSourceGet) {
+      try {
+        const src = _ReflectApply(_RegExpSourceGet, v, []) as string;
+        if (typeof src === "string") total += src.length * 2;
+        return;
+      } catch {
+        /* not a RegExp */
+      }
+    }
+    try {
+      const sv = _ReflectApply(_StringValueOf, v, []) as string;
+      if (typeof sv === "string") total += sv.length * 2;
+      return;
+    } catch {
+      /* not a boxed String */
+    }
+    if (_BigIntValueOf) {
+      try {
+        const bi = _ReflectApply(_BigIntValueOf, v, []) as bigint;
+        if (typeof bi === "bigint") addBigInt(bi);
+        return;
+      } catch {
+        /* not a boxed BigInt */
+      }
+    }
+    if (_MapSizeGet) {
+      try {
+        const mSize = _ReflectApply(_MapSizeGet, v, []) as number;
+        if (mSize > maxNodes) {
+          total = limit + 1;
+          return;
+        }
+        const mIter = _ReflectApply(_MapEntries, v, []) as IterableIterator<[unknown, unknown]>;
+        for (;;) {
+          const step = _ReflectApply(_MapEntriesIterNext, mIter, []) as IteratorResult<[unknown, unknown]>;
+          if (step.done) break;
+          walk(step.value[0], depth + 1);
+          if (total > limit) return;
+          walk(step.value[1], depth + 1);
+          if (total > limit) return;
+        }
+      } catch {
+        /* not a Map */
+      }
+    }
+    try {
+      const sIter = _ReflectApply(_SetValues, v, []) as IterableIterator<unknown>;
+      let sCount = 0;
+      for (;;) {
+        const step = _ReflectApply(_SetIterNext, sIter, []) as IteratorResult<unknown>;
+        if (step.done) break;
+        if (++sCount > maxNodes) {
+          total = limit + 1;
+          return;
+        }
+        walk(step.value, depth + 1);
+        if (total > limit) return;
+      }
+    } catch {
+      /* not a Set */
+    }
+    let isDomEx = false;
+    if (_DOMExceptionProto && _ReflectApply(_ObjectIsPrototypeOf, _DOMExceptionProto, [v])) {
+      isDomEx = true;
+      try {
+        if (_DOMExceptionNameGet) walk(_ReflectApply(_DOMExceptionNameGet, v, []), depth + 1);
+        if (total > limit) return;
+        if (_DOMExceptionMessageGet) walk(_ReflectApply(_DOMExceptionMessageGet, v, []), depth + 1);
+        if (total > limit) return;
+      } catch {
+        total = limit + 1;
+        return;
+      }
+    }
+    if (isDomEx || _ReflectApply(_ObjectIsPrototypeOf, _ErrorProto, [v])) {
+      try {
+        walk((v as Error).name, depth + 1);
+        if (total > limit) return;
+        walk((v as Error).message, depth + 1);
+        if (total > limit) return;
+        walk((v as Error).stack, depth + 1);
+        if (total > limit) return;
+        walk((v as Error & { cause?: unknown }).cause, depth + 1);
+      } catch {
+        total = limit + 1;
+        return;
+      }
+      if (total > limit) return;
+    }
+    let keys: string[];
+    try {
+      keys = _ObjectKeys(v);
+    } catch {
+      total = limit + 1;
+      return;
+    }
+    if (keys.length > maxNodes) {
+      total = limit + 1;
+      return;
+    }
+    for (let i = 0; i < keys.length; i++) {
+      try {
+        walk((v as Record<string, unknown>)[keys[i]], depth + 1);
+      } catch {
+        total = limit + 1;
+        return;
+      }
+      if (total > limit) return;
+    }
+  };
+  walk(root, 0);
+  return total;
 }
 
 export function resolveWorkletPostTarget(port: unknown): MessagePort | undefined {
@@ -6618,7 +6891,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const pixelFormat = typeof rec?.pixelFormat === "string"
       ? (_ReflectApply(_StringToLowerCase, rec.pixelFormat, []) as string)
       : "";
-    const colorBpp = pixelFormat === "float16" ? 8 : 4;
+    const colorBpp =
+      pixelFormat === "float32" || pixelFormat === "rgba-float32"
+        ? 16
+        : pixelFormat === "float16" || pixelFormat === "rgba-float16"
+          ? 8
+          : 4;
     const isWebgl =
       lowerId === "webgl" ||
       lowerId === "webgl2" ||
@@ -6995,7 +7273,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       try {
         const pf = _ReflectApply(origImageDataPixelFormatGet, source, []);
         recognized = true;
+        if (pf === "rgba-float32") return 16;
         if (pf === "rgba-float16") return 8;
+        if (typeof pf === "string" && pf !== "rgba-unorm8") return 16;
       } catch {
         /* not an ImageData instance (or getter threw) */
       }
@@ -7004,7 +7284,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       try {
         const sf = _ReflectApply(origImageDataStorageFormatGet, source, []);
         recognized = true;
+        if (sf === "float32") return 16;
         if (sf === "float16") return 8;
+        if (typeof sf === "string" && sf !== "uint8" && sf !== "unorm8") return 16;
       } catch {
         /* not an ImageData instance */
       }
@@ -7016,7 +7298,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         if (data && typeof data === "object" && _typedArrayByteLengthGet && _typedArrayLenGet) {
           const bl = _Number(_ReflectApply(_typedArrayByteLengthGet, data, []));
           const ln = _Number(_ReflectApply(_typedArrayLenGet, data, []));
-          if (_isFinite(bl) && _isFinite(ln) && ln > 0 && bl / ln >= 2) return 8;
+          if (_isFinite(bl) && _isFinite(ln) && ln > 0) {
+            const elemBytes = bl / ln;
+            if (elemBytes >= 4) return 16;
+            if (elemBytes >= 2) return 8;
+          }
         }
       } catch {
         /* not an ImageData instance */
@@ -7038,13 +7324,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     if (rawPixelFormat !== undefined) {
       const pf = _String(rawPixelFormat);
       clean.pixelFormat = pf;
-      if (pf === "rgba-float16") bpp = 8;
+      if (pf === "rgba-float32") bpp = _MathMax(bpp, 16);
+      else if (pf === "rgba-float16") bpp = _MathMax(bpp, 8);
+      else if (pf !== "rgba-unorm8") bpp = _MathMax(bpp, 16);
     }
     const rawStorageFormat = rec.storageFormat;
     if (rawStorageFormat !== undefined) {
       const sf = _String(rawStorageFormat);
       clean.storageFormat = sf;
-      if (sf === "float16") bpp = 8;
+      if (sf === "float32") bpp = _MathMax(bpp, 16);
+      else if (sf === "float16") bpp = _MathMax(bpp, 8);
+      else if (sf !== "uint8" && sf !== "unorm8") bpp = _MathMax(bpp, 16);
     }
     return { settings: clean, bpp };
   };
@@ -7215,7 +7505,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           }
           const bpp =
             origImageDataPixelFormatGet || origImageDataStorageFormatGet || origImageDataDataGet
-              ? (readImageDataColorBpp(args[0], 8) ?? 8)
+              ? (readImageDataColorBpp(args[0], 16) ?? 16)
               : 4;
           const bytes = _isFinite(w) && _isFinite(h) && w > 0 && h > 0 ? _MathMin(w, maxDim) * _MathMin(h, maxDim) * bpp : 0;
           const rollback = graphicsBudget.reserve(bytes, "createImageData");
@@ -9094,6 +9384,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             const safeTransfer = extractSafeTransferList(rawTransfer, "MessagePort.postMessage");
             const bridgedTarget = resolveWorkletPostTarget(this);
             const isWorkletPort = Boolean(bridgedTarget) || isProtectedWorkletPort(this);
+            let workletCountKey: object | null = null;
+            let workletPrevCount = 0;
+            let workletPrevBytes = 0;
             if (isWorkletPort) {
               if (_ReflectApply(_WeakSetHas, closedWorkletPorts, [this])) return;
               if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) return;
@@ -9104,14 +9397,33 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                   }
                 }
               }
-              const countKey = bridgedTarget ?? this;
-              const prevCount = (_ReflectApply(_WeakMapGet, workletPortPostCounts, [countKey]) as number | undefined) ?? 0;
-              if (prevCount >= MAX_WORKLET_PORT_MESSAGES) {
+              workletCountKey = bridgedTarget ?? this;
+              workletPrevCount = (_ReflectApply(_WeakMapGet, workletPortPostCounts, [workletCountKey]) as number | undefined) ?? 0;
+              if (workletPrevCount >= MAX_WORKLET_PORT_MESSAGES) {
                 throw new _RangeError(
                   `AudioWorkletNode.port.postMessage() exceeds maximum ${MAX_WORKLET_PORT_MESSAGES} messages per node.`,
                 );
               }
-              _ReflectApply(_WeakMapSet, workletPortPostCounts, [countKey, prevCount + 1]);
+              workletPrevBytes = (_ReflectApply(_WeakMapGet, workletPortPostBytes, [workletCountKey]) as number | undefined) ?? 0;
+              const preBytes = estimateWorkletPayloadBytes(message, MAX_WORKLET_PORT_MSG_BYTES, 4096, 8);
+              if (preBytes > MAX_WORKLET_PORT_MSG_BYTES) {
+                throw new _RangeError(
+                  `AudioWorkletNode.port.postMessage() payload exceeds maximum ${MAX_WORKLET_PORT_MSG_BYTES} bytes.`,
+                );
+              }
+              if (workletPrevBytes + preBytes > MAX_WORKLET_PORT_TOTAL_BYTES) {
+                throw new _RangeError(
+                  `AudioWorkletNode.port.postMessage() cumulative payload exceeds maximum ${MAX_WORKLET_PORT_TOTAL_BYTES} bytes per node.`,
+                );
+              }
+              const latestPreCount =
+                (_ReflectApply(_WeakMapGet, workletPortPostCounts, [workletCountKey]) as number | undefined) ?? 0;
+              if (latestPreCount >= MAX_WORKLET_PORT_MESSAGES) {
+                throw new _RangeError(
+                  `AudioWorkletNode.port.postMessage() exceeds maximum ${MAX_WORKLET_PORT_MESSAGES} messages per node.`,
+                );
+              }
+              _ReflectApply(_WeakMapSet, workletPortPostCounts, [workletCountKey, latestPreCount + 1]);
             }
             const { cloned, outTransfer } = cloneAndValidateTransfer(
               message,
@@ -9119,6 +9431,22 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               "MessagePort.postMessage",
               true,
             );
+            if (isWorkletPort && workletCountKey) {
+              const msgBytes = estimateWorkletPayloadBytes(cloned, MAX_WORKLET_PORT_MSG_BYTES, 4096, 8);
+              const latestBytes =
+                (_ReflectApply(_WeakMapGet, workletPortPostBytes, [workletCountKey]) as number | undefined) ?? 0;
+              if (msgBytes > MAX_WORKLET_PORT_MSG_BYTES) {
+                throw new _RangeError(
+                  `AudioWorkletNode.port.postMessage() payload exceeds maximum ${MAX_WORKLET_PORT_MSG_BYTES} bytes.`,
+                );
+              }
+              if (latestBytes + msgBytes > MAX_WORKLET_PORT_TOTAL_BYTES) {
+                throw new _RangeError(
+                  `AudioWorkletNode.port.postMessage() cumulative payload exceeds maximum ${MAX_WORKLET_PORT_TOTAL_BYTES} bytes per node.`,
+                );
+              }
+              _ReflectApply(_WeakMapSet, workletPortPostBytes, [workletCountKey, latestBytes + msgBytes]);
+            }
             const targetPort = bridgedTarget ?? this;
             return _ReflectApply(
               origMpPost,

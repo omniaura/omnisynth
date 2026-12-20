@@ -60,6 +60,7 @@ import {
   lockdownStrudelPatternPrototype,
   lockdownStrudelScope,
   materializeGuardedStrudelHaps,
+  noteStrudelWavetableWorkletCreated,
   resetStrudelCutGroups,
   resetStrudelSoundMapLoadQueue,
   sealFunctionObject,
@@ -292,8 +293,23 @@ installAudioAllocationGuards({
     if (!trackUntrustedContexts || !drainUntrusted) return;
     _ReflectApply(_MapSet, untrustedOfflineDrains, [ctx, drainUntrusted]);
   },
-  onWorkletNodeCreated: (_name, node) => {
+  onWorkletNodeCreated: (name, node) => {
     _ReflectApply(_SetAdd, activeWorkletNodes, [node]);
+    if (name === "wavetable-oscillator-processor") {
+      noteStrudelWavetableWorkletCreated(node, (n) => {
+        try {
+          superdoughNodeLifecycle.stopWorkletNode(n);
+        } catch {
+          /* ignore */
+        }
+        try {
+          n.disconnect();
+        } catch {
+          /* ignore */
+        }
+        _ReflectApply(_SetDelete, activeWorkletNodes, [n]);
+      });
+    }
   },
   onConvolverBufferSet(node, value) {
     if (value) _ReflectApply(_SetDelete, awaitingIR, [node]);
@@ -2204,8 +2220,9 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
     reverbReady.push(promise);
     return promise;
   };
+  let engine: AudioEngine | null = null;
   try {
-    const engine = new AudioEngine();
+    engine = new AudioEngine();
     await engine.importSong(opts.song);
     await _PromiseAll(reverbReady);
     await engine.play();
@@ -2218,6 +2235,16 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
     return nullProto({ ok: false, error: error instanceof _Error ? error.message : _String(error), logs: _ReflectApply(_arraySlice, logs, []) as string[] });
   } finally {
     Tone.Reverb.prototype.generate = generate;
+    try {
+      engine?.clear();
+    } catch {
+      /* ignore engine cleanup errors */
+    }
+    try {
+      context.dispose();
+    } catch {
+      /* ignore context disposal errors */
+    }
     try {
       Tone.getDraw().cancel(0);
     } catch {

@@ -2241,6 +2241,34 @@ export function hardenHydraRuntime(
         },
       });
     }
+    const srcResizeDesc = _ObjectGetOwnPropertyDescriptor(sourceProto, "resize");
+    if (srcResizeDesc && typeof srcResizeDesc.value === "function" && srcResizeDesc.configurable !== false) {
+      const origSrcResize = srcResizeDesc.value as (this: object, ...a: unknown[]) => unknown;
+      _ObjectDefineProperty(sourceProto, "resize", {
+        configurable: false,
+        writable: false,
+        enumerable: srcResizeDesc.enumerable ?? false,
+        value(this: object, ...args: unknown[]) {
+          if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, hardenedSources, [this])) {
+            throw new _TypeError("Hydra source.resize() requires a valid Hydra source.");
+          }
+          assertResizeAllowed("Hydra source.resize()");
+          const savedDepth = hostOutputResourceDepth;
+          hostOutputResourceDepth = 0;
+          let coercedArgs: unknown[];
+          try {
+            coercedArgs = args.length === 0 ? [] : args.length === 1 ? [_Number(args[0])] : [_Number(args[0]), _Number(args[1])];
+          } finally {
+            hostOutputResourceDepth = savedDepth;
+          }
+          assertResizeAllowed("Hydra source.resize()");
+          if (inHostResizeDepth <= 0 && !inHostResetSketch) {
+            sketchResizeCalls++;
+          }
+          return _ReflectApply(origSrcResize, this, coercedArgs);
+        },
+      });
+    }
     const srcTickDesc = _ObjectGetOwnPropertyDescriptor(sourceProto, "tick");
     if (srcTickDesc && typeof srcTickDesc.value === "function" && srcTickDesc.configurable !== false) {
       _ObjectDefineProperty(sourceProto, "tick", {
@@ -2308,6 +2336,40 @@ export function hardenHydraRuntime(
     }
   }
 
+  for (let i = 0; i < 4; i++) {
+    const srcObj = synth[`s${i}`] as object | undefined;
+    if (!srcObj || typeof srcObj !== "object") continue;
+    const ownSrcResizeDesc = _ObjectGetOwnPropertyDescriptor(srcObj, "resize");
+    if (ownSrcResizeDesc && typeof ownSrcResizeDesc.value === "function" && ownSrcResizeDesc.configurable !== false) {
+      const origOwnSrcResize = ownSrcResizeDesc.value as (this: object, ...a: unknown[]) => unknown;
+      _ObjectDefineProperty(srcObj, "resize", {
+        configurable: false,
+        writable: false,
+        enumerable: ownSrcResizeDesc.enumerable ?? false,
+        value(this: object, ...args: unknown[]) {
+          if (!this || typeof this !== "object" || !_ReflectApply(_WeakSetHas, hardenedSources, [this])) {
+            throw new _TypeError("Hydra source.resize() requires a valid Hydra source.");
+          }
+          assertResizeAllowed("Hydra source.resize()");
+          const savedDepth = hostOutputResourceDepth;
+          hostOutputResourceDepth = 0;
+          let coercedArgs: unknown[];
+          try {
+            coercedArgs = args.length === 0 ? [] : args.length === 1 ? [_Number(args[0])] : [_Number(args[0]), _Number(args[1])];
+          } finally {
+            hostOutputResourceDepth = savedDepth;
+          }
+          assertResizeAllowed("Hydra source.resize()");
+          if (inHostResizeDepth <= 0 && !inHostResetSketch) {
+            sketchResizeCalls++;
+          }
+          return _ReflectApply(origOwnSrcResize, this, coercedArgs);
+        },
+      });
+    } else {
+      lockOwnOrInheritedMethod(srcObj, sourceProto, "resize");
+    }
+  }
   for (const method of ["clear", "tick", "getTexture", "init", "initCanvas", "resize"]) {
     if (sourceProto && sourceProto !== Object.prototype) lockOwnOrInheritedMethod(sourceProto, null, method);
     for (let i = 0; i < 4; i++) {

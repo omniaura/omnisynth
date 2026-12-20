@@ -677,6 +677,37 @@ test("Pass 74: createBoundedDecompressor enforces streaming maxBytes, fetchPinne
     assert.ok(emitted <= 1024, `${enc} stream must not emit past cap (got ${emitted})`);
   }
 
+  // Backpressure write-callback settlement: large chunk that triggers inner.write() === false
+  // and exceeds maxBytes must settle BOTH the write callback and stream error exactly once.
+  const largeCompressed = gzipSync(Buffer.alloc(2 * 1024 * 1024, 0x42));
+  const paddedLarge = Buffer.concat([largeCompressed, Buffer.alloc(64 * 1024, 0)]);
+  const bpDec = createBoundedDecompressor("gzip", 1024);
+  let writeCbCount = 0;
+  let errorCount = 0;
+  let errorCode: string | undefined;
+  await new Promise<void>((resolveDone, rejectDone) => {
+    const timer = setTimeout(() => rejectDone(new Error("backpressure write callback hung")), 3000);
+    const checkDone = () => {
+      if (writeCbCount >= 1 && errorCount >= 1) {
+        clearTimeout(timer);
+        setTimeout(resolveDone, 20);
+      }
+    };
+    bpDec.on("error", (err: Error & { code?: string }) => {
+      errorCount++;
+      errorCode = err.code;
+      checkDone();
+    });
+    bpDec.resume();
+    bpDec.write(paddedLarge, () => {
+      writeCbCount++;
+      checkDone();
+    });
+  });
+  assert.equal(writeCbCount, 1, "write callback must settle exactly once under backpressure overflow");
+  assert.equal(errorCount, 1, "stream error must emit exactly once under backpressure overflow");
+  assert.equal(errorCode, "ERR_BUFFER_TOO_LARGE");
+
   // Valid small payload within cap succeeds cleanly.
   const smallOk = Buffer.from("hello bounded decompressor");
   const okDec = createBoundedDecompressor("gzip", 1024);

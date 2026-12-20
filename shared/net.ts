@@ -349,6 +349,22 @@ export function createBoundedDecompressor(
   let head: Buffer = Buffer.alloc(0);
   let emitted = 0;
   let exceeded = false;
+  let pendingCb: ((err?: Error | null) => void) | null = null;
+  let pendingDrain: (() => void) | null = null;
+  let pendingEnd: (() => void) | null = null;
+  const settlePending = (err?: Error | null) => {
+    if (inner && pendingDrain) {
+      inner.removeListener("drain", pendingDrain);
+      pendingDrain = null;
+    }
+    if (inner && pendingEnd) {
+      inner.removeListener("end", pendingEnd);
+      pendingEnd = null;
+    }
+    const cb = pendingCb;
+    pendingCb = null;
+    if (cb) cb(err);
+  };
   const makeTooLargeError = () => {
     const err = new RangeError(`Decompressed output exceeded maximum ${limit} bytes`) as RangeError & { code?: string };
     err.code = "ERR_BUFFER_TOO_LARGE";
@@ -363,14 +379,38 @@ export function createBoundedDecompressor(
         exceeded = true;
         const err = makeTooLargeError();
         dec.destroy();
+        settlePending(err);
         stream.destroy(err);
         return;
       }
       stream.push(chunk);
     });
     dec.on("error", (err) => {
-      if (!exceeded && !stream.destroyed) stream.destroy(err);
+      if (exceeded || stream.destroyed) {
+        settlePending();
+        return;
+      }
+      settlePending(err);
+      stream.destroy(err);
     });
+  };
+  const writeToInner = (
+    dec: Gunzip | Inflate | InflateRaw | BrotliDecompress,
+    data: Buffer,
+    cb: (err?: Error | null) => void,
+  ) => {
+    pendingCb = cb;
+    const ok = dec.write(data);
+    if (exceeded || wrapper.destroyed) {
+      settlePending();
+      return;
+    }
+    if (ok) {
+      settlePending();
+    } else if (pendingCb !== null) {
+      pendingDrain = () => settlePending();
+      dec.once("drain", pendingDrain);
+    }
   };
   const wrapper = new Transform({
     transform(chunk: Buffer, _enc, cb) {
@@ -379,8 +419,7 @@ export function createBoundedDecompressor(
         return;
       }
       if (inner) {
-        if (!inner.write(chunk)) inner.once("drain", cb);
-        else cb();
+        writeToInner(inner, chunk, cb);
         return;
       }
       head = head.length ? Buffer.concat([head, chunk]) : chunk;
@@ -393,8 +432,7 @@ export function createBoundedDecompressor(
       attachInner(wrapper, dec);
       const initial = head;
       head = Buffer.alloc(0);
-      if (!dec.write(initial)) dec.once("drain", cb);
-      else cb();
+      writeToInner(dec, initial, cb);
     },
     flush(cb) {
       if (exceeded || wrapper.destroyed) {
@@ -408,20 +446,24 @@ export function createBoundedDecompressor(
         }
         const dec = createInflateRaw(opts);
         attachInner(wrapper, dec);
-        dec.once("end", () => {
-          if (!exceeded && !wrapper.destroyed) cb();
-        });
-        dec.end(head);
+        pendingCb = cb;
+        pendingEnd = () => settlePending();
+        dec.once("end", pendingEnd);
+        const tail = head;
         head = Buffer.alloc(0);
+        dec.end(tail);
+        if (exceeded || wrapper.destroyed) settlePending();
         return;
       }
-      inner.once("end", () => {
-        if (!exceeded && !wrapper.destroyed) cb();
-      });
+      pendingCb = cb;
+      pendingEnd = () => settlePending();
+      inner.once("end", pendingEnd);
       inner.end();
+      if (exceeded || wrapper.destroyed) settlePending();
     },
     destroy(err, cb) {
       inner?.destroy();
+      settlePending();
       cb(err);
     },
   });

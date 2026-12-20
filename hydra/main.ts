@@ -404,7 +404,7 @@ const wrapMethodCapped = (target: object, method: "resize" | "setResolution", lo
   if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
   const orig = desc.value as (this: unknown, w: number, h: number) => unknown;
   const wrappedMethod = function (this: unknown, w: unknown, h: unknown) {
-    checkResizeAllowed?.(method === "setResolution" ? "Hydra setResolution()" : "Hydra resize()");
+    if (method === "setResolution") checkResizeAllowed?.("Hydra setResolution()");
     return _ReflectApply(orig, this, [capDim(w, readCanvasWidth()), capDim(h, readCanvasHeight())]);
   };
   sealFunctionObject(wrappedMethod);
@@ -444,11 +444,11 @@ for (const targets of [hydraRec.o, synth.o]) {
   if (_isArray(targets)) targets.forEach((t) => capResize(t as object, true));
 }
 for (const targets of [hydraRec.s, synth.s]) {
-  if (_isArray(targets)) targets.forEach((t) => capResize(t as object, false));
+  if (_isArray(targets)) targets.forEach((t) => capResize(t as object, true));
 }
 for (let i = 0; i < 4; i++) {
   capResize(synth[`o${i}`] as object | undefined, true);
-  capResize(synth[`s${i}`] as object | undefined, false);
+  capResize(synth[`s${i}`] as object | undefined, true);
 }
 const { resetSketch, tickFrame, needsFrameReset, assertResizeAllowed, runHostResize } = hardenHydraRuntime(
   hydraRec,

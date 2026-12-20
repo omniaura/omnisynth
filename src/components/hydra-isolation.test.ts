@@ -3295,7 +3295,8 @@ test("Pass 74: Hydra gates o0/s0.tick() behind host tickFrame(), caps static sou
     assert.equal(hitCumulativeBytes, true, "repeated static uploads across sketches must hit cumulative 512 MiB frame cap");
     assert.equal(needsFrameReset(), true, "exhausting cumulative source upload byte budget must require frame reset");
 
-    // 4. Untrusted o0.resize() enforces MAX_HYDRA_OUTPUT_RESIZE_CALLS_PER_SKETCH, while host runHostResize() bypasses it.
+    // 4. Untrusted o0.resize() and s0.resize() both enforce MAX_HYDRA_OUTPUT_RESIZE_CALLS_PER_SKETCH,
+    //    while host runHostResize() bypasses it.
     resetSketch();
     for (let i = 0; i < MAX_HYDRA_OUTPUT_RESIZE_CALLS_PER_SKETCH; i++) {
       synth.o0.resize(64, 64);
@@ -3304,6 +3305,13 @@ test("Pass 74: Hydra gates o0/s0.tick() behind host tickFrame(), caps static sou
     const beforeHost = fboResizes;
     runHostResize(() => synth.o0.resize(128, 128));
     assert.ok(fboResizes > beforeHost, "host runHostResize() must bypass untrusted per-sketch resize cap");
+
+    resetSketch();
+    for (let i = 0; i < MAX_HYDRA_OUTPUT_RESIZE_CALLS_PER_SKETCH; i++) {
+      synth.s0.resize(64, 64);
+    }
+    assert.throws(() => synth.s0.resize(64, 64), /framebuffer resize operations/i);
+    assert.doesNotThrow(() => runHostResize(() => synth.s0.resize(128, 128)), "host runHostResize() must exempt source.resize()");
 
     console.log("HYDRA_PASS74_OK");
   `;

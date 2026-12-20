@@ -150,7 +150,7 @@ function readRegularFileBounded(file: string, maxBytes: number, opts: { noFollow
 
 export function loadInput(file: string, engine?: "tone" | "strudel", capture?: (value: { text: string; json: boolean }) => void): LoadedInput {
   const ext = extname(file).toLowerCase();
-  const isJson = ext === ".json" || file.endsWith(".omnisynth.json");
+  const isJson = ext === ".omnisynth" || ext === ".json" || file.endsWith(".omnisynth.json");
   const maxBytes = isJson ? MAX_SONG_FILE_BYTES : MAX_STRUDEL_FILE_BYTES;
   const text = readRegularFileBounded(file, maxBytes);
   capture?.({ text, json: isJson });

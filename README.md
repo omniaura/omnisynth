@@ -126,3 +126,20 @@ hardware controllers ([omnisynth-dev](https://github.com/omniaura/omnisynth-dev)
 [omnisynth-dsp](https://github.com/omniaura/omnisynth-dsp)). The engine and
 agent tool surface here are ported from
 [MIDI Gen](https://github.com/omarzanji/midi-gen).
+
+### Editable projects on Mac and web
+
+File → New Project (⌘N) starts an empty set. Save Project (⌘S) writes a version 3 JSON document with the extension `.omnisynth` under Music/OmniSynth/Projects by default. Open Project (⌘O) also accepts existing JSON exports. The OS handles the file chooser. Library save is separate local browser storage.
+
+Use Share to copy a compressed snapshot. Open it on the web or paste it into File → Import Share Link (⇧⌘O). Play starts the selected engine. Check the source before running a stranger’s project. Open Visuals and press Run to start imported Hydra. Edits stay local until you save or share again. Links include inactive code, comments and muted material. They cannot be revoked. Large projects need a file. Some messengers truncate long links. External samples are unavailable on the web.
+
+With the app running, the CLI uses the same project operations.
+
+```sh
+omnisynth call get_project > draft.omnisynth
+omnisynth call project_link
+omnisynth call import_project_link --args '{"link":"https://share.omnisynth.music/project/murmur"}'
+omnisynth call new_project --args '{"confirm":true}'
+```
+
+Build the browser editor and both isolated frames with `bun run build:web`. Serve dist-web at /workstation/ with /project/** mapped to its index on share.omnisynth.music. Provide the corresponding source archive at /workstation/source.tar.gz. Frame assets require anonymous CORS, CSP sandbox allow-scripts, and script permission for the frame bundle and evaluation. Keep the parent script policy restricted to self.

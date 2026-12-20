@@ -29,6 +29,6 @@ export default function StrudelPanel() {
     <div class="strudel-status" role="status" data-testid="strudel-status">
       {strudel.status().error || `${strudel.status().playing ? "Playing" : "Stopped"} · ${strudel.status().events} events/cycle · RMS ${strudel.status().rms.toFixed(3)} · audio ${strudel.status().audioContext}`}
     </div>
-    <p class="muted tiny">Synth demo works without samples. Load public HTTPS sample banks with samples(). Drafts are saved locally; Generate shares project context with your chosen producer. Switching engines stops playback.</p>
+    <p class="muted tiny">{import.meta.env.MODE === "web" ? "Edit the score, then Evaluate & play. External sample banks are disabled on the web." : "Load public HTTPS sample banks with samples(). Generate shares project context with your chosen producer. Switching engines stops playback."}</p>
   </section>;
 }

@@ -672,9 +672,15 @@ export class AudioEngine {
     );
   }
 
-  async init(): Promise<void> {
+  async init(resume = true): Promise<void> {
+    if (resume && (!this.started || Tone.getContext().state === "suspended")) await Tone.start();
+    this.prepareGraph();
+  }
+
+  // A browser may suspend audio until the first gesture. Opening a link must
+  // still populate the editors before that gesture, without starting audio.
+  private prepareGraph(): void {
     if (this.started) return;
-    await Tone.start();
     this.limiter = new Tone.Limiter(-1).toDestination();
     this.master = new Tone.Gain(0.8);
     this.master.connect(this.limiter);
@@ -2304,7 +2310,7 @@ export class AudioEngine {
     if (totalImportFx.worklets > MAX_TOTAL_WORKLETS) {
       throw new Error(`song exceeds maximum of ${MAX_TOTAL_WORKLETS} live AudioWorklet nodes (${totalImportFx.worklets})`);
     }
-    await this.init();
+    await this.init(false);
     this.stop();
     this.mods.clear();
     this.mods.macros.clear();

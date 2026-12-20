@@ -480,7 +480,7 @@ const superdoughNodeLifecycle = installSuperdoughAudioNodeLifecycleGuards(global
 // wrappers (`installAudioAllocationGuards`, `createReverb`, `scopedListeners`, `superdoughNodeLifecycle`) are installed.
 lockWebAudioPrototypes();
 
-const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420"]);
+const DEV_PARENTS = new Set(["http://localhost:1420", "http://127.0.0.1:1420", ...(import.meta.env.MODE === "web" ? ["https://share.omnisynth.music"] : [])]);
 function initialReplyOrigin(): string {
   try {
     const refOrigin = document.referrer ? new URL(document.referrer).origin : "";
@@ -1681,7 +1681,7 @@ scopedListeners.addHostListener(window, "unload", (event: Event) => {
 // Only the app may drive this frame: its file:// window in production or the
 // Vite dev server. The asset server's CSP frame-ancestors allows the same set,
 // so no other page can embed the frame in the first place.
-const TRUSTED_PARENTS = new Set(["file://", "null", "http://localhost:1420", "http://127.0.0.1:1420"]);
+const TRUSTED_PARENTS = new Set(["file://", "null", "http://localhost:1420", "http://127.0.0.1:1420", ...(import.meta.env.MODE === "web" ? ["https://share.omnisynth.music"] : [])]);
 
 scopedListeners.addHostListener(window, "message", (event: Event) => {
   if (!isTrustedEvent(event)) return;

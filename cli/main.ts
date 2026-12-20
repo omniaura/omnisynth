@@ -69,7 +69,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
     notes: "Try omnisynth studio gallop --section drop --solo bass,kick --play",
   },
   render: {
-    usage: "omnisynth render <file.strudel|.js|.omnisynth.json> --out track.wav [flags]",
+    usage: "omnisynth render <file.strudel|.js|.omnisynth|.omnisynth.json> --out track.wav [flags]",
     summary: "render Strudel code or an OmniSynth song to WAV, headless and faster than real time",
     flags: {
       out: { type: "string", value: "FILE", description: "output WAV (required)" },
@@ -242,7 +242,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
   tools: { usage: "omnisynth tools [--json]", summary: "list the running app's DAW tools (bridge GET /tools)", flags: { ...common } },
   call: {
     usage: "omnisynth call <tool> --args '{\"bpm\":112}' [--json]",
-    summary: "run one DAW tool in the running app (bridge POST /tools/:name)",
+    summary: "run a DAW tool, e.g. omnisynth call project_link or omnisynth call get_project > song.omnisynth",
     flags: { args: { type: "string", value: "JSON", description: "tool arguments as a JSON object (default {})" }, ...common },
   },
   state: { usage: "omnisynth state [--json]", summary: "the running app's compact song state (bridge GET /state)", flags: { ...common } },
@@ -915,7 +915,7 @@ async function run(argv: string[]): Promise<number> {
       const file = needFile(positionals[0], "file");
       const note = str(flags, "note");
       let facts = "";
-      if (file.endsWith(".strudel") || file.endsWith(".js") || file.endsWith(".omnisynth.json")) {
+      if (file.endsWith(".strudel") || file.endsWith(".js") || file.endsWith(".omnisynth") || file.endsWith(".omnisynth.json")) {
         const input = loadInput(file);
         facts =
           input.kind === "tone"

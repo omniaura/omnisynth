@@ -10,6 +10,7 @@
     "omnisynth": "cli/omnisynth.mjs"
   },
   "scripts": {
+    "build:web": "vite build --mode web --config vite.web.config.ts && vite build --mode web --config vite.strudel.config.ts --outDir ../dist-web/strudel && vite build --mode web --config vite.hydra.config.ts --outDir ../dist-web/hydra",
     "dev": "vite",
     "build": "tsc --noEmit -p tsconfig.json && vite build && vite build --config vite.strudel.config.ts && vite build --config vite.hydra.config.ts",
     "preview": "vite preview",

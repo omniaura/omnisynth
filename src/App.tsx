@@ -1,3 +1,4 @@
+import Projects from "./components/Projects";
 import Studio from "./components/Studio";
 import { createEffect, Show, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import "./App.css";
@@ -38,6 +39,7 @@ export default function App() {
   const applyDraft = (code: string) => {
     setDraft(code);
     setDraftDirty(code !== store.visuals());
+    if (untrack(store.visualsDraft) !== code) store.setVisualsDraft(code === store.visuals() ? null : code);
   };
   const runDraft = () => {
     try {
@@ -103,7 +105,7 @@ export default function App() {
       if (store.view() === "visualizer") store.setView("studio");
       store.setSettingsOpen(false);
     }
-    if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+    if (bridge() && (e.metaKey || e.ctrlKey) && e.key === ",") {
       e.preventDefault();
       store.setSettingsOpen(true);
     }
@@ -135,7 +137,10 @@ export default function App() {
     if (unsubHistory) onCleanup(unsubHistory);
     document.addEventListener("keydown", onKeyDown);
     document.addEventListener("pointermove", onPointerMove);
-    void refreshProviders().catch((error) => store.showToast(errorMessage(error)));
+    if (import.meta.env.MODE === "web") {
+      document.body.classList.add("web");
+      store.setComposerOpen(false);
+    } else void refreshProviders().catch((error) => store.showToast(errorMessage(error)));
     // Resume the audio context on first interaction so Play is instant.
     const resume = () => void engine.init().catch((error) => store.showToast(errorMessage(error)));
     window.addEventListener("pointerdown", resume, { once: true });
@@ -156,6 +161,7 @@ export default function App() {
       <Show when={store.view() === "studio"}>
         <div class="chrome">
           <Transport onToggleView={toggleView} />
+          <Projects />
           <main class={`workspace ${store.composerOpen() ? "" : "composer-hidden"}`}>
             <div class="center">
               <Studio />

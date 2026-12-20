@@ -6461,3 +6461,126 @@ test("Pass 79 (Chromium): blocks ResizableArrayBuffer worklet cap bypass, prelud
   }
 });
 
+test("Pass 80 (Chromium): blocks AudioWorklet u8.buffer hijack & lazy stack amplification, seals Window accessors, WebIDL iterators, AudioParamMap Iterator, and FontFace.prototype methods", async () => {
+  const host = await openRenderHost({ offline: true, seed: 1 });
+  try {
+    await invokeRender(host.page, "init");
+
+    // 1. Live AudioWorklet u8.buffer hijack, Error/DOMException lazy stack amplification, and AudioParamMap Iterator sealing.
+    const workletRes = (await invokeRender(host.page, "check", {
+      code: `
+        const oac = new OfflineAudioContext(1, 128, 44100);
+        const procSrc = [
+          'let procA, procB;',
+          'registerProcessor(\\'p80-a\\', class extends AudioWorkletProcessor {',
+          '  constructor() {',
+          '    super();',
+          '    procA = this;',
+          '  }',
+          '  process() { return false; }',
+          '});',
+          'registerProcessor(\\'p80-b\\', class extends AudioWorkletProcessor {',
+          '  constructor() {',
+          '    super();',
+          '    procB = this;',
+          '    const origBufDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), \\'buffer\\');',
+          '    const big = new ArrayBuffer(512 * 1024);',
+          '    const tiny = new ArrayBuffer(1);',
+          '    Object.defineProperty(Uint8Array.prototype, \\'buffer\\', { get() { return procA.port; }, configurable: true });',
+          '    procB.port.postMessage({ kind: \\'hijack-port\\', ab: tiny }, [tiny]);',
+          '    const tiny2 = new ArrayBuffer(1);',
+          '    Object.defineProperty(Uint8Array.prototype, \\'buffer\\', { get() { return big; }, configurable: true });',
+          '    procB.port.postMessage({ kind: \\'hijack-big\\', ab: tiny2 }, [tiny2]);',
+          '    delete Uint8Array.prototype.buffer;',
+          '    Error.prepareStackTrace = () => \\'X\\'.repeat(256 * 1024);',
+          '    const err = new Error(\\'p80\\');',
+          '    delete err.stack;',
+          '    procB.port.postMessage({ kind: \\'del-stack\\', err });',
+          '    let domExBlocked = false;',
+          '    try { procB.port.postMessage({ kind: \\'domex\\', de: new DOMException(\\'p80\\', \\'Error\\') }); } catch { domExBlocked = true; }',
+          '    Error.prepareStackTrace = undefined;',
+          '    procB.port.postMessage({ kind: \\'done\\', domExBlocked });',
+          '  }',
+          '  process() { return false; }',
+          '});',
+        ].join('\\n');
+        const modUrl = URL.createObjectURL(new Blob([procSrc], { type: 'text/javascript' }));
+        await oac.audioWorklet.addModule(modUrl);
+        const nodeA = new AudioWorkletNode(oac, 'p80-a');
+        const nodeB = new AudioWorkletNode(oac, 'p80-b');
+        // AudioParamMap Iterator prototype and .next must be sealed on first AudioWorkletNode construction.
+        const apmIterProto = Object.getPrototypeOf(nodeA.parameters.entries());
+        if (Object.isExtensible(apmIterProto)) throw new Error('APM_ITER_EXTENSIBLE');
+        if (Object.isExtensible(apmIterProto.next)) throw new Error('APM_ITER_NEXT_EXTENSIBLE');
+
+        const seen = [];
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('WORKLET_TIMEOUT')), 4000);
+          nodeB.port.onmessage = (ev) => {
+            seen.push(ev.data);
+            if (ev.data && ev.data.kind === 'done') {
+              clearTimeout(t);
+              resolve();
+            }
+          };
+          oac.startRendering().catch(() => {});
+        });
+        const hp = seen.find((m) => m && m.kind === 'hijack-port');
+        if (!hp || !(hp.ab instanceof ArrayBuffer) || hp.ab.byteLength !== 1) throw new Error('HIJACK_PORT_BYPASS');
+        const hb = seen.find((m) => m && m.kind === 'hijack-big');
+        if (!hb || !(hb.ab instanceof ArrayBuffer) || hb.ab.byteLength !== 1) throw new Error('HIJACK_BIG_BYPASS');
+        const ds = seen.find((m) => m && m.kind === 'del-stack');
+        if (!ds || !ds.err || (typeof ds.err.stack === 'string' && ds.err.stack.length > 64)) throw new Error('DEL_STACK_AMPLIFIED');
+        const dn = seen.find((m) => m && m.kind === 'done');
+        if (!dn || !dn.domExBlocked) throw new Error('DOMEX_STACK_NOT_BLOCKED');
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(workletRes.ok, true, `Pass 80 worklet check failed: ${workletRes.error ?? ""}`);
+
+    // 2. Window own getter/setter functions, WebIDL iterator prototypes, and FontFace.prototype methods/accessors must be sealed.
+    const sealRes = (await invokeRender(host.page, "check", {
+      code: `
+        for (const k of Object.getOwnPropertyNames(window)) {
+          const d = Object.getOwnPropertyDescriptor(window, k);
+          if (!d) continue;
+          if (typeof d.get === 'function' && Object.isExtensible(d.get)) throw new Error('WIN_GET_EXT:' + k);
+          if (typeof d.set === 'function' && Object.isExtensible(d.set)) throw new Error('WIN_SET_EXT:' + k);
+        }
+        const iterTargets = [
+          ['URLSearchParams', () => new URLSearchParams().entries()],
+          ['Headers', () => new Headers().entries()],
+          ['FormData', () => new FormData().entries()],
+          ['FontFaceSet', () => document.fonts.entries()],
+          ['StylePropertyMapReadOnly', () => document.documentElement.attributeStyleMap.entries()],
+          ['ComputedStyleMap', () => document.documentElement.computedStyleMap().entries()],
+          ['EventCounts', () => performance.eventCounts.entries()],
+        ];
+        for (const [label, mk] of iterTargets) {
+          const it = mk();
+          const proto = Object.getPrototypeOf(it);
+          if (Object.isExtensible(proto)) throw new Error('ITER_EXT:' + label);
+          if (Object.isExtensible(proto.next)) throw new Error('ITER_NEXT_EXT:' + label);
+        }
+        const st = document.createElement('style');
+        st.textContent = '@font-face { font-family: p80check; src: local(Arial); }';
+        document.head.appendChild(st);
+        const ff = [...document.fonts][0];
+        if (ff) {
+          const ffp = Object.getPrototypeOf(ff);
+          if (typeof ffp.load === 'function' && Object.isExtensible(ffp.load)) throw new Error('FF_LOAD_EXT');
+          const famGet = Object.getOwnPropertyDescriptor(ffp, 'family')?.get;
+          if (typeof famGet === 'function' && Object.isExtensible(famGet)) throw new Error('FF_FAM_GET_EXT');
+        }
+        st.remove();
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(sealRes.ok, true, `Pass 80 sealing check failed: ${sealRes.error ?? ""}`);
+  } finally {
+    await host.close();
+  }
+});
+

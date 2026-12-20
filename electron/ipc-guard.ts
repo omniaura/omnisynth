@@ -344,13 +344,14 @@ function estimateJsonSizeExceeded(value: unknown, budget: { remaining: number },
     return consumeJsonStringBytes(value as string, budget);
   }
   if (t === "number") {
-    budget.remaining -= String(value).length;
+    budget.remaining -= Number.isFinite(value) ? String(value).length : 4;
     return budget.remaining < 0;
   }
   if (t === "boolean") {
     budget.remaining -= value ? 4 : 5;
     return budget.remaining < 0;
   }
+  if (t === "bigint") return true;
   if (Array.isArray(value)) {
     budget.remaining -= 2;
     if (budget.remaining < 0) return true;
@@ -364,10 +365,24 @@ function estimateJsonSizeExceeded(value: unknown, budget: { remaining: number },
     return false;
   }
   if (t === "object") {
+    const obj = value as object;
+    if (ArrayBuffer.isView(obj)) return true;
+    if (typeof (obj as { toJSON?: unknown }).toJSON === "function") {
+      if (obj instanceof Date) {
+        budget.remaining -= 26;
+        return budget.remaining < 0;
+      }
+      return true;
+    }
+    const proto = Object.getPrototypeOf(obj);
+    if (proto !== Object.prototype && proto !== null) return true;
     budget.remaining -= 2;
     if (budget.remaining < 0) return true;
     let first = true;
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const rec = obj as Record<string, unknown>;
+    for (const k in rec) {
+      if (!Object.hasOwn(rec, k)) continue;
+      const v = rec[k];
       if (v === undefined) continue;
       if (!first) {
         budget.remaining -= 1; // comma
@@ -1614,11 +1629,11 @@ export function isSafeExternalUrl(raw: unknown): raw is string {
   return normalizeSafeExternalUrl(raw) !== null;
 }
 
-/** Strip directory separators, traversal and control characters from a suggested Save As filename. */
+/** Strip directory separators, traversal, ASCII controls, and bidi overrides from a suggested Save As filename. */
 export function sanitizeSuggestedFilename(raw: unknown, fallback = "song.omnisynth.json"): string {
   if (typeof raw !== "string") return fallback;
   const base = basename(raw.replaceAll("\\", "/"))
-    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/[\u0000-\u001f\u007f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, "")
     .replace(/^\.+/, "")
     .trim();
   return base || fallback;

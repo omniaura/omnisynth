@@ -52,6 +52,9 @@ const savedTempo = () => {
 const [override, setOverride] = createSignal<TempoOverride | undefined>(savedTempo());
 const [sourceTempo, setSourceTempo] = createSignal<{ code: string; bpm: number; beats: number }>();
 const [evaluating, setEvaluating] = createSignal(false);
+// True while the active Strudel draft originated from an unexecuted external import
+// (Ditto Files or local `.omnisynth.json`), preventing Undo/Redo from auto-running it.
+let untrustedDraft = false;
 const [status, setStatus] = createSignal({ playing: false, error: null as string | null, events: 0, cps: 0.5, rms: 0, bands: [0, 0, 0, 0], audioContext: "uninitialized" });
 let frame: HTMLIFrameElement | null = null;
 let ready: Promise<void> | null = null;
@@ -323,34 +326,42 @@ function writeSelection(value: "tone" | "strudel"): void {
   storageSet("omnisynth.music-engine", value);
 }
 
+type StrudelHistorySnapshot = StrudelProject & { noAutoResume?: boolean };
+
 function captureProject(): StrudelProject {
   return { code: code(), selected: selected() === "strudel", tempo: override() };
 }
 
+function captureHistorySnapshot(): StrudelHistorySnapshot {
+  return untrustedDraft ? { ...captureProject(), noAutoResume: true } : captureProject();
+}
+
 export function setStrudelCode(value: string, group?: object): void {
   projectHistory.check();
-  const before = captureProject();
+  const before = captureHistorySnapshot();
   writeCode(value);
   recordProject(before, group);
 }
 
-function recordProject(before: StrudelProject, group?: object, replay = false): void {
+function recordProject(before: StrudelHistorySnapshot, group?: object, replay = false): void {
   const previous = JSON.stringify(before);
-  const next = JSON.stringify(captureProject());
+  const next = JSON.stringify(captureHistorySnapshot());
   projectHistory.record(previous, next, (snapshot) => restoreProject(JSON.parse(snapshot), replay), group);
 }
 
-async function restoreProject(value: StrudelProject, replay = false): Promise<void> {
+async function restoreProject(value: StrudelHistorySnapshot, replay = false): Promise<void> {
   const wasPlaying = engine.isPlaying || status().playing;
   const changedEngine = value.selected !== (selected() === "strudel");
+  const blockAutoResume = value.noAutoResume === true;
   writeCode(value.code);
   writeOverride(readTempo(value.tempo));
-  if (changedEngine || (replay && evaluating())) {
+  untrustedDraft = blockAutoResume;
+  if (changedEngine || (replay && (blockAutoResume || evaluating()))) {
     engine.stop();
     await stopStrudel();
     writeSelection(value.selected ? "strudel" : "tone");
   }
-  if (replay && wasPlaying) {
+  if (replay && wasPlaying && !blockAutoResume) {
     // A draft can be invalid. Restoring its text still succeeds and the panel reports the evaluation error.
     await resumeAfterHistory().catch(() => {});
   }
@@ -399,9 +410,10 @@ export async function stopStrudel(): Promise<void> {
 }
 export async function evaluateStrudel(value = code()): Promise<string> {
   projectHistory.check();
-  const before = captureProject();
+  const before = captureHistorySnapshot();
   writeCode(value);
   writeSelection("strudel");
+  untrustedDraft = false;
   recordProject(before, undefined, true);
   return runCode();
 }
@@ -454,14 +466,14 @@ async function runCode(): Promise<string> {
 }
 export async function selectEngine(value: "tone" | "strudel"): Promise<void> {
   projectHistory.check();
-  const before = captureProject();
+  const before = captureHistorySnapshot();
   engine.stop();
   const ticket = revision + 1;
   await stopStrudel();
   if (revision !== ticket) return;
   projectHistory.check();
   writeSelection(value);
-  recordProject({ ...captureProject(), selected: before.selected });
+  recordProject({ ...captureHistorySnapshot(), selected: before.selected });
 }
 export async function playSelected(): Promise<void> {
   projectHistory.check();
@@ -486,10 +498,11 @@ export async function resetStrudelDraft(): Promise<void> {
   projectHistory.check();
   await stopStrudel();
   projectHistory.check();
-  const before = captureProject();
+  const before = captureHistorySnapshot();
   writeCode(DEFAULT_STRUDEL);
   writeOverride(undefined);
   setSourceTempo(undefined);
+  untrustedDraft = false;
   recordProject(before);
 }
-export const strudel = { code, selected, status, captureProject, restoreProject, resumeAfterHistory, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, reset: resetStrudelDraft, play: playSelected, select: selectEngine };
+export const strudel = { code, selected, status, captureProject, restoreProject, resumeAfterHistory, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, reset: resetStrudelDraft, play: playSelected, select: selectEngine, isUntrustedDraft: () => untrustedDraft };

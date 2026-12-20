@@ -72,6 +72,7 @@ function measureJsonValue(
     return budget.remaining < 0 ? "too-large" : "ok";
   }
   const obj = value as object;
+  if (ArrayBuffer.isView(obj)) return "unsupported";
   if (ancestors.has(obj)) return "unsupported";
   if (typeof (obj as { toJSON?: unknown }).toJSON === "function") {
     if (obj instanceof Date) {
@@ -101,10 +102,15 @@ function measureJsonValue(
       }
       return "ok";
     }
+    const proto = Object.getPrototypeOf(obj);
+    if (proto !== Object.prototype && proto !== null) return "unsupported";
     budget.remaining -= 2;
     if (budget.remaining < 0) return "too-large";
     let first = true;
-    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    const rec = obj as Record<string, unknown>;
+    for (const k in rec) {
+      if (!Object.hasOwn(rec, k)) continue;
+      const v = rec[k];
       if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
       if (!first) {
         budget.remaining -= 1;

@@ -7,7 +7,9 @@
 import {
   isProtectedWorkletPort,
   registerProtectedWorkletPort,
+  registerWorkletPortBridge,
   sanitizeUntrustedStructuredClone,
+  unregisterWorkletPortBridge,
 } from "./graphics-budget.ts";
 
 // 32M float32 samples (~128 MiB) live budget: covers ~6 min stereo @ 44.1 kHz while blocking GiB audio OOMs.
@@ -173,6 +175,184 @@ const _OacRenderedBufferGet =
   typeof OfflineAudioCompletionEvent !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(OfflineAudioCompletionEvent.prototype, "renderedBuffer")?.get
     : undefined;
+const _MessageChannel = typeof MessageChannel === "function" ? MessageChannel : undefined;
+const _MessageChannelPort1Get =
+  _MessageChannel ? _ObjectGetOwnPropertyDescriptor(_MessageChannel.prototype, "port1")?.get : undefined;
+const _MessageChannelPort2Get =
+  _MessageChannel ? _ObjectGetOwnPropertyDescriptor(_MessageChannel.prototype, "port2")?.get : undefined;
+const _MessagePortPostMessage =
+  typeof MessagePort !== "undefined"
+    ? (_ObjectGetOwnPropertyDescriptor(MessagePort.prototype, "postMessage")?.value as
+        | ((message: unknown, transfer?: unknown[]) => void)
+        | undefined)
+    : undefined;
+const _MessagePortStart =
+  typeof MessagePort !== "undefined"
+    ? (_ObjectGetOwnPropertyDescriptor(MessagePort.prototype, "start")?.value as (() => void) | undefined)
+    : undefined;
+const _MessagePortClose =
+  typeof MessagePort !== "undefined"
+    ? (_ObjectGetOwnPropertyDescriptor(MessagePort.prototype, "close")?.value as (() => void) | undefined)
+    : undefined;
+const _MessageEventDataGet =
+  typeof MessageEvent !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "data")?.get
+    : undefined;
+const _MessageEventPortsGet =
+  typeof MessageEvent !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(MessageEvent.prototype, "ports")?.get
+    : undefined;
+const _NativeAudioWorkletNodePortGet =
+  typeof AudioWorkletNode !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(AudioWorkletNode.prototype, "port")?.get
+    : undefined;
+const _WorkletWeakMap = WeakMap;
+const _WorkletWeakMapGet = WeakMap.prototype.get;
+const _WorkletWeakMapSet = WeakMap.prototype.set;
+const hostRealWorkletPorts = new _WorkletWeakMap<object, MessagePort>();
+const userBridgedWorkletPorts = new _WorkletWeakMap<object, MessagePort>();
+const workletBridgeTeardowns = new _WorkletWeakMap<object, () => void>();
+
+function copyEventTransferPorts(ports: unknown): MessagePort[] | undefined {
+  if (!ports || typeof ports !== "object") return undefined;
+  const len = _Number((ports as ArrayLike<unknown>).length);
+  if (!_isFinite(len) || len <= 0) return undefined;
+  const count = _MathMin(256, _MathFloor(len));
+  const out: MessagePort[] = [];
+  for (let i = 0; i < count; i++) {
+    const p = (ports as ArrayLike<unknown>)[i];
+    if (p && typeof p === "object") out[out.length] = p as MessagePort;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function ensureWorkletPortBridge(node: object, realPort: MessagePort): MessagePort {
+  const existing = _ReflectApply(_WorkletWeakMapGet, userBridgedWorkletPorts, [node]) as MessagePort | undefined;
+  if (existing) return existing;
+  _ReflectApply(_WorkletWeakMapSet, hostRealWorkletPorts, [node, realPort]);
+  registerProtectedWorkletPort(realPort);
+  if (!_MessageChannel || !_MessagePortPostMessage || !_MessagePortStart || !_EventTargetAddListener) {
+    return realPort;
+  }
+  // Verify `realPort` is a genuine native MessagePort before allocating a MessageChannel so
+  // mock AudioWorkletNode objects in unit tests do not leave open MessagePort handles.
+  try {
+    _ReflectApply(_MessagePortStart, realPort, []);
+  } catch {
+    return realPort;
+  }
+  const channel = new _MessageChannel();
+  const userPort = (_MessageChannelPort1Get ? _ReflectApply(_MessageChannelPort1Get, channel, []) : channel.port1) as MessagePort;
+  const bridgePort = (_MessageChannelPort2Get ? _ReflectApply(_MessageChannelPort2Get, channel, []) : channel.port2) as MessagePort;
+  registerProtectedWorkletPort(userPort);
+  registerProtectedWorkletPort(bridgePort);
+  registerWorkletPortBridge(userPort, realPort);
+
+  let closed = false;
+  const onFromUser = (ev: Event) => {
+    if (closed) return;
+    try {
+      const data = _MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, ev, []) : (ev as MessageEvent).data;
+      const ports = copyEventTransferPorts(
+        _MessageEventPortsGet ? _ReflectApply(_MessageEventPortsGet, ev, []) : (ev as MessageEvent).ports,
+      );
+      _ReflectApply(_MessagePortPostMessage, realPort, ports ? [data, ports] : [data]);
+    } catch {
+      /* ignore forwarding failure */
+    }
+  };
+  const onFromWorklet = (ev: Event) => {
+    if (closed) return;
+    try {
+      const data = _MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, ev, []) : (ev as MessageEvent).data;
+      const ports = copyEventTransferPorts(
+        _MessageEventPortsGet ? _ReflectApply(_MessageEventPortsGet, ev, []) : (ev as MessageEvent).ports,
+      );
+      _ReflectApply(_MessagePortPostMessage, bridgePort, ports ? [data, ports] : [data]);
+    } catch {
+      /* ignore forwarding failure */
+    }
+  };
+  try {
+    _ReflectApply(_EventTargetAddListener, bridgePort, ["message", onFromUser]);
+    _ReflectApply(_EventTargetAddListener, realPort, ["message", onFromWorklet]);
+    _ReflectApply(_MessagePortStart, bridgePort, []);
+  } catch {
+    unregisterWorkletPortBridge(userPort);
+    try {
+      if (_MessagePortClose) {
+        _ReflectApply(_MessagePortClose, userPort, []);
+        _ReflectApply(_MessagePortClose, bridgePort, []);
+      }
+    } catch {
+      /* ignore */
+    }
+    return realPort;
+  }
+  _ReflectApply(_WorkletWeakMapSet, workletBridgeTeardowns, [
+    node,
+    () => {
+      if (closed) return;
+      closed = true;
+      unregisterWorkletPortBridge(userPort);
+      try {
+        if (_EventTargetRemoveListener) {
+          _ReflectApply(_EventTargetRemoveListener, bridgePort, ["message", onFromUser]);
+          _ReflectApply(_EventTargetRemoveListener, realPort, ["message", onFromWorklet]);
+        }
+      } catch {
+        /* ignore */
+      }
+      try {
+        if (_MessagePortClose) _ReflectApply(_MessagePortClose, bridgePort, []);
+      } catch {
+        /* ignore */
+      }
+    },
+  ]);
+  _ReflectApply(_WorkletWeakMapSet, userBridgedWorkletPorts, [node, userPort]);
+  return userPort;
+}
+
+/**
+ * Post `"__omnisynth_stop__"` directly to the host-private native `MessagePort` of an
+ * `AudioWorkletNode` and tear down its exposed user-port bridge. Because untrusted code only
+ * ever receives the facade `userPort`, even cross-origin `top.postMessage(..., [node.port])`
+ * cannot neuter the host's native stop channel.
+ */
+export function postHostWorkletStop(node: object): boolean {
+  if (!node || typeof node !== "object") return false;
+  const teardown = _ReflectApply(_WorkletWeakMapGet, workletBridgeTeardowns, [node]) as (() => void) | undefined;
+  if (teardown) {
+    try {
+      teardown();
+    } catch {
+      /* ignore */
+    }
+  }
+  let realPort = _ReflectApply(_WorkletWeakMapGet, hostRealWorkletPorts, [node]) as MessagePort | undefined;
+  if (!realPort && _NativeAudioWorkletNodePortGet) {
+    try {
+      realPort = _ReflectApply(_NativeAudioWorkletNodePortGet, node, []) as MessagePort | undefined;
+    } catch {
+      realPort = undefined;
+    }
+  }
+  if (!realPort || typeof realPort !== "object") return false;
+  try {
+    if (_MessagePortPostMessage) {
+      _ReflectApply(_MessagePortPostMessage, realPort, ["__omnisynth_stop__"]);
+      return true;
+    }
+    if (typeof (realPort as { postMessage?: (m: unknown) => void }).postMessage === "function") {
+      (realPort as { postMessage: (m: unknown) => void }).postMessage("__omnisynth_stop__");
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
 const _Map = Map;
 const _MapGet = Map.prototype.get;
 const _MapSet = Map.prototype.set;
@@ -6147,9 +6327,21 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   // --- AudioWorkletNode constructor (cap multi-bus channel allocation under cumulative budget) ---
 
   const NativeAudioWorkletNode = typeof AudioWorkletNode !== "undefined" ? AudioWorkletNode : undefined;
-  const _AudioWorkletNodePortGet = NativeAudioWorkletNode
-    ? _ObjectGetOwnPropertyDescriptor(NativeAudioWorkletNode.prototype, "port")?.get
+  const _AudioWorkletNodePortDesc = NativeAudioWorkletNode
+    ? _ObjectGetOwnPropertyDescriptor(NativeAudioWorkletNode.prototype, "port")
     : undefined;
+  const _AudioWorkletNodePortGet = _AudioWorkletNodePortDesc?.get;
+  if (NativeAudioWorkletNode && _AudioWorkletNodePortGet && _AudioWorkletNodePortDesc?.configurable !== false) {
+    const origPortGet = _AudioWorkletNodePortGet;
+    _ObjectDefineProperty(NativeAudioWorkletNode.prototype, "port", {
+      configurable: false,
+      enumerable: _AudioWorkletNodePortDesc.enumerable ?? true,
+      get(this: AudioWorkletNode) {
+        const realPort = _ReflectApply(origPortGet, this, []) as MessagePort;
+        return ensureWorkletPortBridge(this, realPort);
+      },
+    });
+  }
   if (typeof MessagePort !== "undefined") {
     const closeDesc = _ObjectGetOwnPropertyDescriptor(MessagePort.prototype, "close");
     if (closeDesc && typeof closeDesc.value === "function" && closeDesc.configurable !== false) {
@@ -6326,8 +6518,8 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           const node = _ReflectConstruct(target, fwd, nt) as AudioWorkletNode;
           if (_AudioWorkletNodePortGet) {
             try {
-              const port = _ReflectApply(_AudioWorkletNodePortGet, node, []);
-              registerProtectedWorkletPort(port);
+              const port = _ReflectApply(_AudioWorkletNodePortGet, node, []) as MessagePort;
+              ensureWorkletPortBridge(node, port);
             } catch {
               /* ignore */
             }

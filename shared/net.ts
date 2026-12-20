@@ -318,10 +318,16 @@ export function parseResponseContentEncoding(
   return "unsupported";
 }
 
+/** Fail-closed byte-limit normalization: non-finite or negative values clamp to 0. */
+export function normalizeBoundedMaxBytes(maxBytes: number): number {
+  return Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0;
+}
+
 /** Maximum wire bytes allowed for a response encoding (permits small framing overhead on incompressible compressed payloads). */
 export function maxWireBytesForEncoding(maxBytes: number, encoding: SupportedContentEncoding): number {
-  if (encoding === "identity") return maxBytes;
-  return maxBytes + Math.max(4096, Math.ceil(maxBytes * 0.05));
+  const limit = normalizeBoundedMaxBytes(maxBytes);
+  if (encoding === "identity") return limit;
+  return limit + Math.max(4096, Math.ceil(limit * 0.05));
 }
 
 /** True when the first two bytes satisfy RFC 1950 zlib header fields (CM=8, CINFO<=7, FCHECK mod 31 === 0). */
@@ -338,8 +344,11 @@ export function createBoundedDecompressor(
   encoding: Exclude<SupportedContentEncoding, "identity">,
   maxBytes: number,
 ): Transform {
-  const limit = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0;
-  const opts = { maxOutputLength: limit };
+  const limit = normalizeBoundedMaxBytes(maxBytes);
+  // Node's zlib enforces `maxOutputLength >= 1`; keep zlib >= 1 and enforce exact `limit`
+  // (including `limit === 0`) inside the `data` listener below so `maxBytes <= 0` / `NaN`
+  // fails closed with `ERR_BUFFER_TOO_LARGE` rather than throwing `ERR_OUT_OF_RANGE`.
+  const opts = { maxOutputLength: Math.max(1, limit) };
   let inner: Gunzip | Inflate | InflateRaw | BrotliDecompress | null =
     encoding === "gzip"
       ? createGunzip(opts)
@@ -399,9 +408,13 @@ export function createBoundedDecompressor(
     data: Buffer,
     cb: (err?: Error | null) => void,
   ) => {
+    if (dec.destroyed || dec.readableEnded || dec.writableEnded) {
+      cb();
+      return;
+    }
     pendingCb = cb;
     const ok = dec.write(data);
-    if (exceeded || wrapper.destroyed) {
+    if (exceeded || wrapper.destroyed || dec.readableEnded) {
       settlePending();
       return;
     }
@@ -455,11 +468,15 @@ export function createBoundedDecompressor(
         if (exceeded || wrapper.destroyed) settlePending();
         return;
       }
+      if (inner.readableEnded) {
+        cb();
+        return;
+      }
       pendingCb = cb;
       pendingEnd = () => settlePending();
       inner.once("end", pendingEnd);
-      inner.end();
-      if (exceeded || wrapper.destroyed) settlePending();
+      if (!inner.writableEnded) inner.end();
+      if (exceeded || wrapper.destroyed || inner.readableEnded) settlePending();
     },
     destroy(err, cb) {
       inner?.destroy();
@@ -495,7 +512,9 @@ export interface BoundedIncomingBodyOptions {
  * servers whose raw stream accidentally starts with zlib-like header bytes.
  */
 export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncomingBodyOptions): void {
-  const { encoding, maxBytes, budget } = opts;
+  const { encoding, budget } = opts;
+  const maxBytes = normalizeBoundedMaxBytes(opts.maxBytes);
+  const zlibOpts = { maxOutputLength: Math.max(1, maxBytes) };
   const maxWireBytes = maxWireBytesForEncoding(maxBytes, encoding);
   const maxReplayBytes = Math.min(1024 * 1024, maxWireBytes);
 
@@ -685,7 +704,7 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
         chunks.length = 0;
         total = 0;
         releaseAllReserved();
-        const raw = createInflateRaw({ maxOutputLength: maxBytes });
+        const raw = createInflateRaw(zlibOpts);
         attachDecompressor(raw, false);
         dec.destroy();
         const saved = replayChunks;
@@ -721,9 +740,9 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
   };
 
   if (encoding === "gzip") {
-    attachDecompressor(createGunzip({ maxOutputLength: maxBytes }), false);
+    attachDecompressor(createGunzip(zlibOpts), false);
   } else if (encoding === "br") {
-    attachDecompressor(createBrotliDecompress({ maxOutputLength: maxBytes }), false);
+    attachDecompressor(createBrotliDecompress(zlibOpts), false);
   }
 
   const writeWire = (dec: Gunzip | Inflate | InflateRaw | BrotliDecompress, wireChunk: Buffer) => {
@@ -751,13 +770,13 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
       const useZlib = isLikelyZlibHeader(deflateHead[0], deflateHead[1]);
       if (useZlib) {
         replayAvailable = tryRetainReplayChunk(deflateHead);
-        const dec = createInflate({ maxOutputLength: maxBytes });
+        const dec = createInflate(zlibOpts);
         attachDecompressor(dec, true);
         const first = deflateHead;
         deflateHead = Buffer.alloc(0);
         writeWire(dec, first);
       } else {
-        const dec = createInflateRaw({ maxOutputLength: maxBytes });
+        const dec = createInflateRaw(zlibOpts);
         attachDecompressor(dec, false);
         const first = deflateHead;
         deflateHead = Buffer.alloc(0);
@@ -779,7 +798,7 @@ export function readBoundedIncomingBody(res: IncomingMessage, opts: BoundedIncom
         finish(null, Buffer.alloc(0));
         return;
       }
-      const dec = createInflateRaw({ maxOutputLength: maxBytes });
+      const dec = createInflateRaw(zlibOpts);
       attachDecompressor(dec, false);
       const last = deflateHead;
       deflateHead = Buffer.alloc(0);

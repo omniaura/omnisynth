@@ -1640,7 +1640,11 @@ test("Pass 37: Hydra guardedGlslOut defeats transforms getter TOCTOU and wrapUnt
     };
     try {
       synth.osc(() => new Proxy([1, 2], { get(t, p, r) { return p === "length" ? NaN : Reflect.get(t, p, r); } })).out(outputs[0]);
-      tickFrame(16);
+      assert.throws(
+        () => tickFrame(16),
+        RangeError,
+        "tickFrame() must re-throw per-frame sandbox violations instead of letting hydra-synth swallow them",
+      );
     } finally {
       console.warn = origWarn;
     }
@@ -3323,4 +3327,172 @@ test("Pass 74: Hydra gates o0/s0.tick() behind host tickFrame(), caps static sou
   const hydraMainSrc = read("hydra/main.ts");
   assert.match(hydraMainSrc, /capResize\(synth\[`s\$\{i\}`\] as object \| undefined, true\)/);
   assert.match(hydraMainSrc, /for \(const targets of \[hydraRec\.s, synth\.s\]\) \{\s*if \(_isArray\(targets\)\) targets\.forEach\(\(t\) => capResize\(t as object, true\)\);/);
+});
+
+test("Pass 75: Hydra propagates per-frame sandbox violations out of tickFrame(), keeps source.init() atomic on mkTex() failure, and gates source.regl.clear()", () => {
+  const hardeningUrl = pathToFileURL(resolve(ROOT, "hydra", "hardening.ts")).href;
+  const hydraSynthUrl = pathToFileURL(resolve(ROOT, "node_modules/hydra-synth/src/hydra-synth.js")).href;
+  const hydraSourceUrl = pathToFileURL(resolve(ROOT, "node_modules/hydra-synth/src/hydra-source.js")).href;
+  const outputUrl = pathToFileURL(resolve(ROOT, "node_modules/hydra-synth/src/output.js")).href;
+  const genFactoryUrl = pathToFileURL(resolve(ROOT, "node_modules/hydra-synth/src/generator-factory.js")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    globalThis.window = { addEventListener() {}, removeEventListener() {} };
+    class HTMLCanvasElement {
+      constructor(w = 512, h = 512) { this._w = w; this._h = h; }
+      get width() { return this._w; }
+      set width(v) { this._w = v; }
+      get height() { return this._h; }
+      set height(v) { this._h = v; }
+      get [Symbol.toStringTag]() { return "HTMLCanvasElement"; }
+    }
+    globalThis.HTMLCanvasElement = HTMLCanvasElement;
+    const { default: HydraRenderer } = await import(${JSON.stringify(hydraSynthUrl)});
+    const { default: HydraSource } = await import(${JSON.stringify(hydraSourceUrl)});
+    const { default: Output } = await import(${JSON.stringify(outputUrl)});
+    const { default: GeneratorFactory } = await import(${JSON.stringify(genFactoryUrl)});
+    const { hardenHydraRuntime } = await import(${JSON.stringify(hardeningUrl)});
+
+    let failNextTex = false;
+    let clearCalls = 0;
+    const makeTex = (opts = {}) => {
+      if (failNextTex) {
+        failNextTex = false;
+        throw new Error("simulated regl invalid format");
+      }
+      const tex = Object.assign(() => {}, {
+        width: opts.width ?? 512,
+        height: opts.height ?? 512,
+        subimage() {},
+        resize(w, h) { this.width = w; this.height = h; },
+        destroy() {},
+      });
+      return tex;
+    };
+    const regl = Object.assign(
+      (cfg) => (props) => {
+        if (cfg && cfg.uniforms) {
+          for (const v of Object.values(cfg.uniforms)) {
+            if (typeof v === "function") v({}, props);
+          }
+        }
+      },
+      {
+        texture: makeTex,
+        framebuffer: (opts) => ({
+          color: [makeTex(opts)],
+          resize() {},
+          destroy() {},
+        }),
+        buffer: () => ({ subdata() {}, destroy() {} }),
+        prop: (k) => ({ __prop: k }),
+        clear() { clearCalls++; },
+      },
+    );
+    const canvas = new HTMLCanvasElement(512, 512);
+    const s = [0, 1, 2, 3].map(() => new HydraSource({ regl, width: 512, height: 512 }));
+    const o = [0, 1, 2, 3].map((_, i) => new Output({ regl, width: 512, height: 512, id: i }));
+    const synth = {
+      time: 0,
+      speed: 1,
+      bpm: 30,
+      fps: undefined,
+      width: 512,
+      height: 512,
+      mouse: { x: 0, y: 0 },
+      stats: { fps: 0 },
+      a: { tick() {} },
+      s,
+      o,
+      s0: s[0], s1: s[1], s2: s[2], s3: s[3],
+      o0: o[0], o1: o[1], o2: o[2], o3: o[3],
+      render() {},
+      hush() {},
+      screencap() {},
+      loadScript() {},
+      tick() {},
+    };
+    const generator = new GeneratorFactory({
+      defaultOutput: o[0],
+      defaultUniforms: o[0].uniforms,
+      changeListener: ({ type, method, synth: g }) => { if (type === "add") synth[method] = g.generators[method]; },
+    });
+    synth.setFunction = generator.setFunction.bind(generator);
+    const hydra = Object.create(HydraRenderer.prototype);
+    hydra.regl = regl;
+    hydra.canvas = canvas;
+    hydra.sandbox = { tick() {}, set() {} };
+    hydra.detectAudio = false;
+    hydra.synth = synth;
+    hydra.s = s;
+    hydra.o = o;
+    hydra.output = o[0];
+    hydra.isRenderingAll = false;
+    hydra.timeSinceLastUpdate = 0;
+    hydra.saveFrame = false;
+    hydra.renderFbo = () => {};
+    hydra.renderAll = () => {};
+    hydra.generator = generator;
+
+    const { resetSketch, tickFrame } = hardenHydraRuntime(hydra, synth);
+
+    // 1. Direct s0.regl.clear() is blocked outside hostOutputResourceDepth.
+    assert.throws(() => synth.s0.regl.clear({ color: [0, 0, 0, 1] }), /cannot be called directly/i);
+    assert.equal(clearCalls, 0, "blocked s0.regl.clear() must not invoke underlying regl.clear");
+
+    // 2. Non-atomic s0.init() fix: a failed mkTex() must NOT flip dynamic=true, replace src, or clear sourceHasMipmapSet.
+    const c1 = new HTMLCanvasElement(512, 512);
+    const c2 = new HTMLCanvasElement(256, 256);
+    synth.s0.init({ src: c1, dynamic: false }, { min: "linear mipmap linear" });
+    assert.equal(synth.s0.dynamic, false);
+    assert.equal(synth.s0.src, c1);
+    failNextTex = true;
+    assert.throws(() => synth.s0.init({ src: c2, dynamic: true }, { format: "invalid" }), /simulated regl invalid format/i);
+    assert.equal(synth.s0.dynamic, false, "failed s0.init() must keep previous dynamic=false");
+    assert.equal(synth.s0.src, c1, "failed s0.init() must keep previous src");
+    assert.throws(
+      () => { synth.s0.dynamic = true; },
+      /mipmap/i,
+      "failed s0.init() must preserve sourceHasMipmapSet so dynamic=true remains rejected",
+    );
+
+    // 3. Per-frame sandbox violations inside real HydraRenderer.prototype.tick() MUST escape
+    //    HydraRenderer.tick()'s & format-arguments.js's internal try/catch blocks and throw from tickFrame().
+    resetSketch();
+    const origWarn = console.warn;
+    const origLog = console.log;
+    console.warn = () => {};
+    console.log = () => {};
+    try {
+      // 3a. Dynamic uniform callback calling .out() inside tickFrame()
+      synth.osc(() => {
+        synth.osc().out(synth.o0);
+        return 1;
+      }).out(synth.o0);
+      assert.throws(() => tickFrame(16), /cannot be called inside per-frame render callbacks/i);
+
+      // 3b. synth.update calling s0.init() inside tickFrame()
+      resetSketch();
+      synth.update = () => {
+        synth.s0.init({ src: c1, dynamic: false });
+      };
+      assert.throws(() => tickFrame(16), /cannot be called inside per-frame render callbacks/i);
+
+      // 3c. Dynamic canvas resized > 4 MiB after init triggering dynamic budget failure inside s0.tick()
+      resetSketch();
+      const dynCanvas = new HTMLCanvasElement(512, 512);
+      synth.s0.init({ src: dynCanvas, dynamic: true });
+      dynCanvas.width = 2048;
+      dynCanvas.height = 2048;
+      assert.throws(() => tickFrame(16), /exceeds maximum per-frame upload limit/i);
+    } finally {
+      console.warn = origWarn;
+      console.log = origLog;
+    }
+
+    console.log("HYDRA_PASS75_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 75 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS75_OK/);
 });

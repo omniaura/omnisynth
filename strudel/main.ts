@@ -1,5 +1,10 @@
 import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById, getSuperdoughAudioController, resetGlobalEffects as rawResetGlobalEffects, reset_timelines } from "@strudel/web";
-import { createLiveCycleOnsetTracker, installAudioAllocationGuards, lockWebAudioPrototypes } from "../shared/audio-budget.ts";
+import {
+  createLiveCycleOnsetTracker,
+  installAudioAllocationGuards,
+  lockWebAudioPrototypes,
+  postHostWorkletStop,
+} from "../shared/audio-budget.ts";
 import {
   REUSED_FRAME_BLOCKED_OBSERVERS,
   installGlobalDefineGuard,
@@ -25,6 +30,7 @@ import {
   lockSandboxBuiltins,
   lockdownStrudelScope,
   materializeGuardedStrudelHaps,
+  resetStrudelCutGroups,
   resetStrudelSoundMapLoadQueue,
   resetStrudelSoundMapToBaseline,
   wrapStrudelAliasBank,
@@ -134,14 +140,6 @@ const _AudioContextResume =
 const _BaseAudioContextWorkletGet =
   typeof BaseAudioContext !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(BaseAudioContext.prototype, "audioWorklet")?.get
-    : undefined;
-const _AudioWorkletNodePortGet =
-  typeof AudioWorkletNode !== "undefined"
-    ? _ObjectGetOwnPropertyDescriptor(AudioWorkletNode.prototype, "port")?.get
-    : undefined;
-const _MessagePortPostMessage =
-  typeof MessagePort !== "undefined" && typeof MessagePort.prototype.postMessage === "function"
-    ? MessagePort.prototype.postMessage
     : undefined;
 // Capture the native brand-checked Event `isTrusted` getter at module load (checking Event.prototype
 // first, then a fresh `new Event("x")` instance where Chromium exposes [LegacyUnforgeable] `isTrusted`).
@@ -982,17 +980,14 @@ function stopAndClearWorkletNodes(): void {
   for (let i = 0; i < snapshot.length; i++) {
     const node = snapshot[i];
     try {
-      if (_AudioNodeDisconnect) _ReflectApply(_AudioNodeDisconnect, node, []);
+      superdoughNodeLifecycle.stopWorkletNode(node);
     } catch {
-      /* ignore */
-    }
-    try {
-      const port = _AudioWorkletNodePortGet ? (_ReflectApply(_AudioWorkletNodePortGet, node, []) as MessagePort | undefined) : undefined;
-      if (port && _MessagePortPostMessage) {
-        _ReflectApply(_MessagePortPostMessage, port, ["__omnisynth_stop__"]);
+      try {
+        if (_AudioNodeDisconnect) _ReflectApply(_AudioNodeDisconnect, node, []);
+      } catch {
+        /* ignore */
       }
-    } catch {
-      /* ignore */
+      postHostWorkletStop(node);
     }
   }
 }
@@ -1006,6 +1001,7 @@ function resetGlobalEffects(): void {
     } catch {
       /* AudioController may not be initialized yet */
     }
+    resetStrudelCutGroups();
     stopAndClearWorkletNodes();
   }
 }
@@ -1088,6 +1084,7 @@ function clearEvalEffects(mode: "all" | "prior-only" = "all"): void {
     settlingEvalEpoch = null;
     evalEpoch++;
     clearTrackedLiveVoices();
+    resetStrudelCutGroups();
     stopAndClearWorkletNodes();
     resetLiveRateWindows();
   } else {

@@ -5845,3 +5845,134 @@ test("Pass 74 (Chromium): AudioWorkletNode MessagePort close/transfer lockdown a
     await host.close();
   }
 });
+
+test("Pass 75 (Chromium): worklet-side MessagePort transfer block, bridged AudioWorkletNode.port teardown immunity, and CLI render-page loader abort/epoch isolation", async () => {
+  let slowReqCount = 0;
+  let releaseSlow: (() => void) | null = null;
+  let slowResSent = false;
+  const slowServer = createServer((req, res) => {
+    if (req.url === "/slow.json") {
+      slowReqCount++;
+      releaseSlow = () => {
+        if (slowResSent || res.destroyed) return;
+        slowResSent = true;
+        res.writeHead(200, { "content-type": "application/json", "access-control-allow-origin": "*" });
+        res.end(JSON.stringify({ _base: `http://127.0.0.1:${slowPort}/`, poisoned_p75: "ok.wav" }));
+      };
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolveListen) => slowServer.listen(0, "127.0.0.1", resolveListen));
+  const slowPort = (slowServer.address() as { port: number }).port;
+
+  const slowUrl = `http://127.0.0.1:${slowPort}/slow.json`;
+  const host = await openRenderHost({
+    seed: 75,
+    offline: false,
+    allowUrl: urlPolicy([slowUrl]),
+    userSources: [slowUrl],
+  });
+  try {
+    await invokeRender(host.page, "init");
+
+    // 1. Worklet-side MessagePort transfer attempts throw inside real Chromium AudioWorkletGlobalScope,
+    //    while bridged node.port still relays worklet->main & main->worklet messages AND host stop works.
+    const checkWorklet = (await invokeRender(host.page, "check", {
+      code: `
+        const oac = new OfflineAudioContext(1, 1024, 24000);
+        const modSrc = [
+          'let victim = null;',
+          'registerProcessor("p75-transfer", class extends AudioWorkletProcessor {',
+          '  constructor() {',
+          '    super();',
+          '    if (!victim) {',
+          '      victim = this.port;',
+          '      this.port.postMessage({ role: "first" });',
+          '    } else {',
+          '      let arrBlocked = false, dictBlocked = false, scBlocked = false;',
+          '      try { this.port.postMessage(null, [victim]); } catch { arrBlocked = true; }',
+          '      try { this.port.postMessage(null, { transfer: [victim] }); } catch { dictBlocked = true; }',
+          '      if (typeof structuredClone === "function") {',
+          '        try { structuredClone(null, { transfer: [victim] }); } catch { scBlocked = true; }',
+          '      } else { scBlocked = true; }',
+          '      this.port.postMessage({ role: "second", arrBlocked, dictBlocked, scBlocked });',
+          '    }',
+          '  }',
+          '  process(_inputs, outputs) {',
+          '    outputs[0][0].fill(0.5);',
+          '    return true;',
+          '  }',
+          '});',
+        ].join('\\n');
+        const modUrl = URL.createObjectURL(new Blob([modSrc], { type: 'text/javascript' }));
+        try {
+          await oac.audioWorklet.addModule(modUrl);
+        } finally {
+          URL.revokeObjectURL(modUrl);
+        }
+        const n1 = new AudioWorkletNode(oac, 'p75-transfer');
+        const n2 = new AudioWorkletNode(oac, 'p75-transfer');
+        if (!(n1.port instanceof MessagePort)) throw new Error('bridged node.port must remain an instance of MessagePort');
+        n1.connect(oac.destination);
+
+        const m2 = await new Promise((res, rej) => {
+          const t = setTimeout(() => rej(new Error('timed out waiting for bridged worklet message')), 4000);
+          n2.port.onmessage = (e) => { clearTimeout(t); res(e.data); };
+        });
+        if (!m2.arrBlocked || !m2.dictBlocked || !m2.scBlocked) {
+          throw new Error('worklet-side MessagePort transfer was not blocked: ' + JSON.stringify(m2));
+        }
+
+        // Disconnecting n1 invokes host stopDisconnectedWorklet() -> postHostWorkletStop(n1) -> native port stop.
+        n1.disconnect();
+        await new Promise((r) => setTimeout(r, 40));
+        n1.connect(oac.destination);
+        const rendered = await oac.startRendering();
+        const ch0 = rendered.getChannelData(0);
+        let maxAbs = 0;
+        for (let i = 0; i < ch0.length; i++) {
+          const v = Math.abs(ch0[i]);
+          if (v > maxAbs) maxAbs = v;
+        }
+        if (maxAbs > 0) throw new Error('bridged AudioWorkletNode did not stop via host native port (maxAbs=' + maxAbs + ')');
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(checkWorklet.ok, true, `Pass 75 worklet check failed: ${checkWorklet.error ?? ""}`);
+
+    // 2. Failing check() with an in-flight slow samples() fetch aborts & resets the load queue on epoch reset
+    //    so releasing the slow response afterward NEVER poisons the next evaluation's soundMap.
+    const failedEval = (await invokeRender(host.page, "check", {
+      code: `
+        globalThis.samples('http://127.0.0.1:${slowPort}/slow.json');
+        await new Promise((r) => setTimeout(r, 60));
+        (() => { throw new Error('forced eval failure'); })()
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(failedEval.ok, false);
+    assert.match(failedEval.error ?? "", /forced eval failure/);
+    const triggerSlow = releaseSlow as (() => void) | null;
+    triggerSlow?.();
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Subsequent check() must NOT see `poisoned_p75` in soundMap or hang behind the aborted load.
+    const nextEval = (await invokeRender(host.page, "check", {
+      code: `s('poisoned_p75')`,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(nextEval.ok, false, "poisoned_p75 must NOT be loaded in subsequent evaluation");
+    assert.match(
+      nextEval.error ?? "",
+      /sound "poisoned_p75" is not loaded/i,
+      `stale samples() fetch from failed eval poisoned next eval soundMap (slowReqCount=${slowReqCount})`,
+    );
+    assert.ok(slowReqCount >= 1, "expected first evaluation's slow samples() fetch to have reached server before abort");
+  } finally {
+    await host.close();
+    slowServer.close();
+  }
+});

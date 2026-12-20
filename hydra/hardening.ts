@@ -1043,6 +1043,18 @@ export function hardenHydraRuntime(
   // so per-frame uniform/update callbacks cannot call `.out()` / `output.render()` at 60 Hz to
   // thrash GPU shader compilation and permanently leak `regl` program/string caches.
   let tickFrameDepth = 0;
+  // Captures the first uncaught sandbox-guard violation escaping `wrapUntrustedCallback`,
+  // `source.tick()`, or `output.tick()` during `tickFrame()` so `hydra-synth`'s internal
+  // `try { ... } catch` wrappers in `HydraRenderer.tick()` and `format-arguments.js` cannot
+  // silently swallow per-frame sandbox violations and keep the offending sketch running.
+  const frameSandboxViolations = new _WeakSet<object>();
+  let frameTickViolation: unknown = null;
+  const recordFrameViolation = (err: Error): never => {
+    if (!inHostResetSketch && tickFrameDepth > 0) {
+      _ReflectApply(_WeakSetAdd, frameSandboxViolations, [err]);
+    }
+    throw err;
+  };
   let inHostResetSketch = false;
   let inHostResizeDepth = 0;
   let sketchOutCompilations = 0;
@@ -1056,11 +1068,13 @@ export function hardenHydraRuntime(
   const assertResizeAllowed = (label = "Hydra output.resize()"): void => {
     if (inHostResizeDepth > 0 || inHostResetSketch) return;
     if (tickFrameDepth > 0) {
-      throw new _RangeError(`${label} cannot be called inside per-frame render callbacks.`);
+      recordFrameViolation(new _RangeError(`${label} cannot be called inside per-frame render callbacks.`));
     }
     if (sketchResizeCalls >= MAX_HYDRA_OUTPUT_RESIZE_CALLS_PER_SKETCH) {
-      throw new _RangeError(
-        `Hydra sketch exceeded maximum ${MAX_HYDRA_OUTPUT_RESIZE_CALLS_PER_SKETCH} framebuffer resize operations.`,
+      recordFrameViolation(
+        new _RangeError(
+          `Hydra sketch exceeded maximum ${MAX_HYDRA_OUTPUT_RESIZE_CALLS_PER_SKETCH} framebuffer resize operations.`,
+        ),
       );
     }
   };
@@ -1075,7 +1089,7 @@ export function hardenHydraRuntime(
   const assertSourceInitBudget = (uploadBytes: number, label: string): void => {
     if (inHostResetSketch) return;
     if (tickFrameDepth > 0) {
-      throw new _RangeError(`${label} cannot be called inside per-frame render callbacks.`);
+      recordFrameViolation(new _RangeError(`${label} cannot be called inside per-frame render callbacks.`));
     }
     if (sketchSourceInitCalls >= MAX_HYDRA_SOURCE_INIT_CALLS_PER_SKETCH) {
       throw new _RangeError(
@@ -1121,7 +1135,7 @@ export function hardenHydraRuntime(
         if (_isArray(res) || _isArrayBufferView(res)) {
           const len = (res as ArrayLike<unknown>).length;
           if (typeof len !== "number" || len < 0 || len > MAX_HYDRA_UNIFORM_ARRAY_LEN || len % 1 !== 0) {
-            throw new _RangeError(`Hydra uniform array exceeds maximum ${MAX_HYDRA_UNIFORM_ARRAY_LEN} elements.`);
+            recordFrameViolation(new _RangeError(`Hydra uniform array exceeds maximum ${MAX_HYDRA_UNIFORM_ARRAY_LEN} elements.`));
           }
           const copy: number[] = [];
           for (let i = 0; i < len; i++) {
@@ -1133,6 +1147,18 @@ export function hardenHydraRuntime(
           return NaN;
         }
         return _Number(res);
+      } catch (err) {
+        if (
+          !inHostResetSketch &&
+          tickFrameDepth > 0 &&
+          frameTickViolation === null &&
+          err &&
+          typeof err === "object" &&
+          (_ReflectApply(_WeakSetHas, frameSandboxViolations, [err]) as boolean)
+        ) {
+          frameTickViolation = err;
+        }
+        throw err;
       } finally {
         hostOutputResourceDepth = savedDepth;
       }
@@ -1681,7 +1707,7 @@ export function hardenHydraRuntime(
         throw new _TypeError("Hydra source.clear() requires a valid Hydra source.");
       }
       if (!inHostResetSketch && tickFrameDepth > 0) {
-        throw new _RangeError("Hydra source.clear() cannot be called inside per-frame render callbacks.");
+        recordFrameViolation(new _RangeError("Hydra source.clear() cannot be called inside per-frame render callbacks."));
       }
       const savedDepth = hostOutputResourceDepth;
       hostOutputResourceDepth = 0;
@@ -1915,8 +1941,10 @@ export function hardenHydraRuntime(
   ): void => {
     if (candidateBytes <= 0) return;
     if (candidateBytes > MAX_HYDRA_DYNAMIC_SOURCE_BYTES) {
-      throw new _RangeError(
-        `${label} dynamic source exceeds maximum per-frame upload limit (${MAX_HYDRA_DYNAMIC_SOURCE_BYTES} bytes).`,
+      recordFrameViolation(
+        new _RangeError(
+          `${label} dynamic source exceeds maximum per-frame upload limit (${MAX_HYDRA_DYNAMIC_SOURCE_BYTES} bytes).`,
+        ),
       );
     }
     let totalBytes = candidateBytes;
@@ -1926,8 +1954,10 @@ export function hardenHydraRuntime(
       if ((_ReflectApply(_WeakMapGet, sourceDynamicMap, [other]) as boolean | undefined) !== true) continue;
       totalBytes += readHydraDynamicSourceBytes(_ReflectApply(_WeakMapGet, sourceSrcMap, [other]));
       if (totalBytes > MAX_HYDRA_DYNAMIC_TOTAL_BYTES) {
-        throw new _RangeError(
-          `${label} aggregate dynamic sources exceed per-frame upload limit (${MAX_HYDRA_DYNAMIC_TOTAL_BYTES} bytes).`,
+        recordFrameViolation(
+          new _RangeError(
+            `${label} aggregate dynamic sources exceed per-frame upload limit (${MAX_HYDRA_DYNAMIC_TOTAL_BYTES} bytes).`,
+          ),
         );
       }
     }
@@ -2080,7 +2110,7 @@ export function hardenHydraRuntime(
             throw new _TypeError("Hydra source.init() requires a valid Hydra source.");
           }
           if (!inHostResetSketch && tickFrameDepth > 0) {
-            throw new _RangeError("Hydra source.init() cannot be called inside per-frame render callbacks.");
+            recordFrameViolation(new _RangeError("Hydra source.init() cannot be called inside per-frame render callbacks."));
           }
           if (!opts || typeof opts !== "object") {
             throw new _TypeError("Hydra source.init() options must be an object.");
@@ -2167,19 +2197,25 @@ export function hardenHydraRuntime(
                 : srcVal && typeof srcVal === "object" && _isArrayBufferView(srcVal)
                   ? snapshotHydraTypedArray(srcVal, "Hydra source.init() src", snapLimit)
                   : srcVal;
+              const mkTex = (_ReflectApply(_WeakMapGet, sourceTextureCreators, [this]) as ((o: unknown) => unknown) | undefined) ?? capturedReglTexture;
+              let prevTex: unknown = undefined;
+              let nextTex: unknown = undefined;
+              let hasNextTex = false;
+              if (mkTex) {
+                prevTex = _ReflectApply(_WeakMapGet, sourceTexMap, [this]);
+                const texOpts: Record<string, unknown> = imgSnap
+                  ? { width: imgSnap.width, height: imgSnap.height, ...cleanParams, data: uploadSrc }
+                  : { data: uploadSrc, ...cleanParams };
+                nextTex = mkTex(texOpts);
+                lockSourceTexture(nextTex);
+                hasNextTex = true;
+              }
               _ReflectApply(_WeakMapSet, sourceSrcMap, [this, srcVal]);
               _ReflectApply(_WeakMapSet, sourceDynamicMap, [this, effectiveDynamic]);
               if (hasDynamic) _ReflectApply(_WeakSetAdd, sourceDynamicExplicitSet, [this]);
               if (hasMipmapMin) _ReflectApply(_WeakSetAdd, sourceHasMipmapSet, [this]);
               else _ReflectApply(_WeakSetDelete, sourceHasMipmapSet, [this]);
-              const mkTex = (_ReflectApply(_WeakMapGet, sourceTextureCreators, [this]) as ((o: unknown) => unknown) | undefined) ?? capturedReglTexture;
-              if (mkTex) {
-                const prevTex = _ReflectApply(_WeakMapGet, sourceTexMap, [this]);
-                const texOpts: Record<string, unknown> = imgSnap
-                  ? { width: imgSnap.width, height: imgSnap.height, ...cleanParams, data: uploadSrc }
-                  : { data: uploadSrc, ...cleanParams };
-                const nextTex = mkTex(texOpts);
-                lockSourceTexture(nextTex);
+              if (hasNextTex) {
                 _ReflectApply(_WeakMapSet, sourceTexMap, [this, nextTex]);
                 if (prevTex && prevTex !== nextTex) destroySourceTexture(prevTex);
               }
@@ -2211,7 +2247,7 @@ export function hardenHydraRuntime(
             throw new _TypeError("Hydra source.initCanvas() requires a valid Hydra source.");
           }
           if (!inHostResetSketch && tickFrameDepth > 0) {
-            throw new _RangeError("Hydra source.initCanvas() cannot be called inside per-frame render callbacks.");
+            recordFrameViolation(new _RangeError("Hydra source.initCanvas() cannot be called inside per-frame render callbacks."));
           }
           const w = _Number(width);
           const h = _Number(height);
@@ -2277,7 +2313,7 @@ export function hardenHydraRuntime(
         enumerable: srcTickDesc.enumerable ?? false,
         value(this: object) {
           if (hostOutputResourceDepth <= 0) {
-            throw new _Error("Hydra source.tick() cannot be called directly in this sandboxed frame.");
+            recordFrameViolation(new _Error("Hydra source.tick() cannot be called directly in this sandboxed frame."));
           }
           const savedDepth = hostOutputResourceDepth;
           hostOutputResourceDepth = 0;
@@ -2305,6 +2341,11 @@ export function hardenHydraRuntime(
                   : src;
               tex.subimage(uploadSrc);
             }
+          } catch (err) {
+            if (!inHostResetSketch && tickFrameDepth > 0 && frameTickViolation === null) {
+              frameTickViolation = err;
+            }
+            throw err;
           } finally {
             hostOutputResourceDepth = savedDepth;
           }
@@ -2392,7 +2433,7 @@ export function hardenHydraRuntime(
       if (!reglDesc || reglDesc.configurable !== false) {
         const gatedSrcTexture = function gatedSourceTexture(this: unknown, o: unknown) {
           if (hostOutputResourceDepth <= 0) {
-            throw new _Error("Hydra source.regl.texture() cannot be called directly in this sandboxed frame.");
+            recordFrameViolation(new _Error("Hydra source.regl.texture() cannot be called directly in this sandboxed frame."));
           }
           const tex = srcTextureFn(o);
           lockSourceTexture(tex);
@@ -2401,12 +2442,22 @@ export function hardenHydraRuntime(
         sealPersistentFn(gatedSrcTexture);
         const boundClear =
           srcOrigRegl && typeof (srcOrigRegl as { clear?: unknown }).clear === "function"
-            ? _ReflectApply(_FunctionBind, (srcOrigRegl as { clear: (...a: unknown[]) => unknown }).clear, [srcOrigRegl])
+            ? (_ReflectApply(_FunctionBind, (srcOrigRegl as { clear: (...a: unknown[]) => unknown }).clear, [srcOrigRegl]) as (
+                ...a: unknown[]
+              ) => unknown)
             : undefined;
-        if (boundClear) sealPersistentFn(boundClear);
+        const gatedSrcClear = boundClear
+          ? function gatedSourceClear(this: unknown, ...args: unknown[]) {
+              if (hostOutputResourceDepth <= 0) {
+                recordFrameViolation(new _Error("Hydra source.regl.clear() cannot be called directly in this sandboxed frame."));
+              }
+              return _ReflectApply(boundClear, undefined, args);
+            }
+          : undefined;
+        if (gatedSrcClear) sealPersistentFn(gatedSrcClear);
         const restrictedSrcRegl = _ObjectFreeze({
           texture: gatedSrcTexture,
-          ...(boundClear ? { clear: boundClear } : {}),
+          ...(gatedSrcClear ? { clear: gatedSrcClear } : {}),
         });
         _ObjectDefineProperty(srcObj, "regl", {
           value: restrictedSrcRegl,
@@ -2784,10 +2835,10 @@ export function hardenHydraRuntime(
       const origOutRender = renderDesc.value as (this: object, passes: unknown) => unknown;
       wrappedOutRender = function render(this: object, passes: unknown) {
         if (!inHostResetSketch && tickFrameDepth > 0) {
-          throw new _RangeError("Hydra output.render() cannot be called inside per-frame render callbacks.");
+          recordFrameViolation(new _RangeError("Hydra output.render() cannot be called inside per-frame render callbacks."));
         }
         if (allowedOutputTarget !== this) {
-          throw new _Error("Hydra output.render() cannot be called directly in this sandboxed frame.");
+          recordFrameViolation(new _Error("Hydra output.render() cannot be called directly in this sandboxed frame."));
         }
         // Single-use gate: consume immediately so getters or uniform callbacks cannot re-enter render().
         allowedOutputTarget = null;
@@ -2887,7 +2938,7 @@ export function hardenHydraRuntime(
             throw new _TypeError("Invalid Hydra output receiver.");
           }
           if (hostOutputResourceDepth <= 0) {
-            throw new _Error("Hydra output.tick() cannot be called directly in this sandboxed frame.");
+            recordFrameViolation(new _Error("Hydra output.tick() cannot be called directly in this sandboxed frame."));
           }
           const fn = _ReflectApply(_WeakMapGet, outputDrawFns, [this]) as ((p: unknown) => unknown) | undefined;
           if (typeof fn !== "function") return undefined;
@@ -3301,7 +3352,7 @@ export function hardenHydraRuntime(
     ? function out(this: object, output?: unknown) {
         if (!inHostResetSketch) {
           if (tickFrameDepth > 0) {
-            throw new _RangeError("Hydra .out() cannot be called inside per-frame render callbacks.");
+            recordFrameViolation(new _RangeError("Hydra .out() cannot be called inside per-frame render callbacks."));
           }
           if (sketchOutCompilations >= MAX_HYDRA_OUT_COMPILATIONS_PER_SKETCH) {
             throw new _RangeError(
@@ -4140,6 +4191,7 @@ export function hardenHydraRuntime(
     sketchSourceInitCalls = 0;
     sketchSourceInitBytes = 0;
     sketchResizeCalls = 0;
+    frameTickViolation = null;
     synthSpeed = 1;
     synthBpm = 30;
     synthFps = undefined;
@@ -4218,6 +4270,7 @@ export function hardenHydraRuntime(
 
   function tickFrame(dt: number): void {
     if (!origHydraTick) return;
+    frameTickViolation = null;
     tickFrameDepth++;
     hostOutputResourceDepth++;
     try {
@@ -4225,6 +4278,11 @@ export function hardenHydraRuntime(
     } finally {
       hostOutputResourceDepth--;
       tickFrameDepth--;
+    }
+    if (frameTickViolation !== null) {
+      const err = frameTickViolation;
+      frameTickViolation = null;
+      throw err;
     }
   }
 

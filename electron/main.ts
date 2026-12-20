@@ -1,3 +1,4 @@
+import { exportProjectWave } from "./project-wave";
 import { createUpdates } from "./updates";
 import { app, autoUpdater, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
 import { readFileSync, existsSync, writeFileSync, writeSync } from "node:fs";
@@ -813,6 +814,11 @@ function registerIpc(): void {
   // Dropped files are read directly from browser-granted File objects inside the sandboxed
   // renderer (Composer.tsx) rather than accepting renderer-asserted paths in the main process.
   const MAX_SONG_JSON_BYTES = 16 * 1024 * 1024;
+  ipcMain.handle(IPC.filesExportWave, (e, json: string, cycles: number) => {
+    assertMainFrame(e);
+    if (!win || isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return false;
+    return exportProjectWave(win, json, cycles);
+  });
   ipcMain.handle(IPC.filesSaveJson, async (e, suggestedName: string, json: string) => {
     assertMainFrame(e);
     if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return null;

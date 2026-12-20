@@ -63,6 +63,7 @@ const bridge: OmniSynthBridge = {
   },
   files: {
     pick: (kinds) => ipcRenderer.invoke(IPC.filesPick, kinds),
+    exportWave: (json, cycles) => ipcRenderer.invoke(IPC.filesExportWave, json, cycles),
     saveJson: (name, json) => ipcRenderer.invoke(IPC.filesSaveJson, name, json),
     openJson: () => ipcRenderer.invoke(IPC.filesOpenJson),
   },

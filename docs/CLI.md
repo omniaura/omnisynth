@@ -1059,3 +1059,13 @@ When a session runs out of turns, `compose --keep-draft` writes the last
 passing check to `--out` as an unfinished draft. The command still exits with
 an error and skips rendering and memory. Without a passing check it writes
 nothing. Omit the flag to require an explicit final submission before writing.
+
+## Share the whole project
+
+In **Ditto Files → Export project WAV**, choose the number of Strudel cycles or use the Tone arrangement. The offline export uses the bundled CLI. The save dialog stays on the Mac. For the equivalent command run
+
+    omnisynth render my.omnisynth.json --out my.omnisynth.wav --embed-project --offline --engine strudel --cycles 80 --normalize -16 --seed 11
+
+For Tone use `--engine tone` and omit `--cycles`. Bare .strudel files work too. The JSON report includes `output.embeddedSource`. Render settings affect the audio. The embedded input stays unchanged. All project data including inactive sketches, visuals and muted tracks travels with the mix. Inspect every part for sensitive content before distributing. Only render trusted sketches. This creates a local file with no uploads. Send the original file as a document since transcoding strips metadata. Ordinary WAV export remains audio only.
+
+The player at https://share.omnisynth.music/play reads files up to 256 MiB locally. A trailing RIFF chunk named OMNI contains version byte 1, kind byte 1 for project JSON or 2 for plain Strudel, then UTF-8 source. Stems do not include this chunk. Recipients play the mix without running scripts and can download the project to import into OmniSynth.

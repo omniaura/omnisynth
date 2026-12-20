@@ -325,3 +325,29 @@ test("the shared Producer example renders drums, bass and lead on separate orbit
   assert.ok(check.ok, check.error ?? "");
   assert.deepEqual(check.orbits, [1, 2, 3]);
 });
+
+test("project WAV keeps full selected and inactive source without changing PCM or ordinary exports", async () => {
+  const song = JSON.parse(readFileSync(resolve("cli/test/fixtures/meter-tempo-click.omnisynth.json"), "utf8"));
+  song.strudel = { selected: true, code: 'note("d4").s("triangle")' };
+  song.visuals = "// hello 🌎";
+  for (const engine of ["tone", "strudel"] as const) {
+    const file = join(dir, engine + ".omnisynth.json");
+    const text = JSON.stringify(song);
+    writeFileSync(file, text);
+    let source: { text: string; json: boolean } | undefined;
+    const input = loadInput(file, engine, (s) => { source = s; });
+    const out = join(dir, engine + ".omnisynth.wav");
+    const opts = { out, seconds: 1, host, seed: 11 };
+    assert.equal((await renderInput(input, opts)).ok, true);
+    const plain = readFileSync(out);
+    assert.equal(plain.includes(Buffer.from(text)), false);
+    const report = await renderInput(input, { ...opts, embeddedSource: source });
+    assert.equal(report.output?.embeddedSource, "project");
+    const embedded = readFileSync(out);
+    assert.equal(embedded.readUInt32LE(4), embedded.length - 8);
+    assert.equal(embedded.toString("ascii", plain.length, plain.length + 4), "OMNI");
+    assert.equal(embedded[plain.length + 9], 1);
+    assert.equal(embedded.toString("utf8", plain.length + 10, plain.length + 10 + Buffer.byteLength(text)), text);
+    assert.deepEqual(decodeWav(embedded).channels, decodeWav(plain).channels);
+  }
+});

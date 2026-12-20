@@ -73,6 +73,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
     summary: "render Strudel code or an OmniSynth song to WAV, headless and faster than real time",
     flags: {
       out: { type: "string", value: "FILE", description: "output WAV (required)" },
+      "embed-project": { type: "boolean", description: "include the entire editable input (including inactive code) in the mix WAV for web playback. Example: omnisynth render song.omnisynth.json --out song.omnisynth.wav --embed-project" },
       seconds: { type: "number", description: "length in seconds (Strudel default 8 cycles; Tone default one pass of the arrangement)" },
       cycles: { type: "number", description: "length in Strudel cycles (bars)" },
       ...tempo,
@@ -410,9 +411,13 @@ async function run(argv: string[]): Promise<number> {
         }
         mixConfig = parseMixConfig(raw, basename(mixFile));
       }
-      const input = loadInput(file, engineFlag(str(flags, "engine")));
+      let embeddedSource: { text: string; json: boolean } | undefined;
+      const input = loadInput(file, engineFlag(str(flags, "engine")), bool(flags, "embed-project")
+        ? (value) => { embeddedSource = value; }
+        : undefined);
       log(`rendering ${basename(file)} (${input.kind})…`);
       const report = await renderInput(input, {
+        embeddedSource,
         out: resolve(outPath),
         seconds: num(flags, "seconds"),
         cycles: num(flags, "cycles"),
@@ -452,6 +457,7 @@ async function run(argv: string[]): Promise<number> {
           `wrote ${o.path}`,
           `  ${o.durationSec}s @ ${o.sampleRate} Hz ${o.bitDepth}-bit · ${o.lufs} LUFS · peak ${o.peakDb} dBFS · ${report.engine}${report.cps ? ` · cps ${report.cps} (${report.secondsPerCycle} s per cycle)` : ""}${report.bpm ? ` · ${report.bpm} bpm${report.meter ? ` in ${report.meter.join("/")}` : ""}` : ""} · seed ${report.seed}`,
         ];
+        if (o.embeddedSource) lines.push("  Includes full " + o.embeddedSource + " source. Share the original file.");
         if (o.normalize) lines.push(`  normalized ${o.normalize.inputLufs} → ${o.normalize.outputLufs} LUFS (gain ${o.normalize.gainDb} dB, limiter ${o.normalize.limiterReductionDb} dB, trim ${o.normalize.truePeakTrimDb} dB, ${o.normalize.outputTruePeakDb} dBTP)`);
         if (report.events !== undefined) lines.push(`  ${report.events} events over ${report.cycles} cycles, orbits ${report.orbits?.join(",")}`);
         if (report.sections?.length) lines.push(`  sections: ${report.sections.map((s) => `${s.id} ${s.bars}×${s.meter.join("/")}@${s.bpm}`).join(" → ")}`);

@@ -97,6 +97,7 @@ export interface ComposeOptions {
   remember?: boolean;
   model?: string;
   maxTurns?: number;
+  keepDraft?: boolean;
   seed?: number;
   render?: string;
   normalize?: number;
@@ -116,6 +117,7 @@ export interface ComposeReport {
   credential: string;
   credentialWarning?: string;
   credits?: { balance: number | null; currency: string; topUpUrl?: string } | null;
+  draft?: boolean;
   turns: number;
   checks: number;
   repairs: number;
@@ -254,13 +256,19 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
     const maxPayloadLength = isStrudel ? 32_000 : 120_000;
     const maxPreviews = 12;
     let final: { text: string; title: string; notes: string } | null = null;
+    let draft: { text: string; check: ComposeReport["check"] } | undefined;
     let lastErrors = 0;
     for (let turn = 0; turn < maxTurns && !final; turn++) {
       report.turns = turn + 1;
+      opts.log(`Producer turn ${turn + 1}/${maxTurns} · ${report.checks} checks · $${report.usage.costUsd.toFixed(4)} reported so far`);
+      if (turn + 1 === maxTurns) {
+        messages.push({ role: "user", content: "Final turn. Call submit now with the full working program. No more previews or commentary." });
+      }
       const res = await chat(cred, { model, messages, tools, max_tokens: 16000 }, undefined, opts.log);
       report.usage.promptTokens += res.usage?.prompt_tokens ?? 0;
       report.usage.completionTokens += res.usage?.completion_tokens ?? 0;
       report.usage.costUsd += res.usage?.cost ?? 0;
+      if (res.finishReason === "length") opts.log("Response reached the token limit. Retrying with a shorter program if turns remain.");
       const msg = res.message;
       const toolCalls = filterToolCalls(msg.tool_calls);
       messages.push({ role: "assistant", content: msg.content ?? null, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) });
@@ -325,6 +333,7 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
               report.check = checked;
               return JSON.stringify({ ok: true, accepted: true });
             }
+            if (opts.keepDraft) draft = { text: payload, check: checked };
             opts.log(`${name}: ok`);
             return JSON.stringify(summarizeCheck(checked));
           }
@@ -365,6 +374,11 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
         if (final) break;
       }
     }
+    if (!final && draft) {
+      final = { text: draft.text, title: "Unfinished draft", notes: "Last passing check. Producer did not submit a final take." };
+      report.draft = true;
+      report.check = draft.check;
+    }
     if (!final) {
       report.error = `the producer did not submit passing ${isStrudel ? "code" : "song"} within ${maxTurns} turns`;
       return report;
@@ -387,6 +401,10 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
       writeOutputFileAtomic(opts.out, written);
     }
     report.out = opts.out;
+    if (report.draft) {
+      report.error = `turn limit reached. Saved unfinished draft to ${sanitizeCliText(opts.out, 512)}. Skipped rendering and memory.`;
+      return report;
+    }
     report.ok = true;
     if (opts.render) {
       try {

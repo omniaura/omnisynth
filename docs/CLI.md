@@ -1051,3 +1051,8 @@ of true-peak headroom. Orbit count alone cannot prove stem content.
 Listen to the numbered WAVs before reading results.json. Score each 0 (absent),
 1 (partial) or 2 (clear) for 2+2+3 pulse, hook and reply, breakdown and return,
 pickup, and kick/bass separation. Check phone playback separately.
+
+When a session runs out of turns, `compose --keep-draft` writes the last
+passing check to `--out` as an unfinished draft. The command still exits with
+an error and skips rendering and memory. Without a passing check it writes
+nothing. Omit the flag to require an explicit final submission before writing.

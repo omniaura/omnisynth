@@ -8,7 +8,7 @@ import { parts, sections, styles, sketch, studioCode, type Sketch } from "../sha
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, resolve, sep } from "node:path";
 import { analyzeFile, decodeAudioFile, decodedPcmBytes, formatAnalyze, maxDecodedBytes } from "./analyze.ts";
-import { applyFades, clampFiniteSample, integratedLoudness, normalizeLoudness, round, samplePeak, toDb } from "./dsp.ts";
+import { applyFades, clampFiniteSample, integratedLoudness, round, samplePeak, toDb } from "./dsp.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { encodeWav } from "./wav.ts";
 import { ArgError, bool, bpmToCps, formatHelp, list, num, parseArgs, parseMeter, str, type FlagSpecs } from "./args.ts";
@@ -23,7 +23,7 @@ import { BANK_PRESETS, cacheDir, renderUrlPolicy, resolveBanks } from "./samples
 import type { BitDepth } from "./wav.ts";
 import { formatMixcheck, MAX_STEMS, mixcheck, parseLabels, parseRoles, stemPaths, type Target } from "./mixcheck.ts";
 import { formatPhone, PHONE_PROFILES, phoneCommand } from "./phone.ts";
-import { applyPlanToStems, master, type MasterTarget } from "./master.ts";
+import { applyPlanToStems, master, normalizeForExport, type MasterTarget } from "./master.ts";
 import { parseMixConfig, type MixConfig } from "./mixchain.ts";
 import { type Clip, DEFAULT_LISTEN_MODEL, encodeClip, type Focus, formatListen, listen, phoneClip } from "./listen.ts";
 import { describePcm, formatDescribe } from "./describe.ts";
@@ -86,7 +86,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
       "max-polyphony": { type: "number", description: "Strudel voice limit (oldest voice fades out); default unlimited offline, setMaxPolyphony() in code also works" },
       timeout: { type: "number", value: "S", description: "abort a render that takes longer than this (default 300 + 6× the audio length)" },
       normalize: { type: "number", value: "LUFS", description: "normalize integrated loudness (BS.1770) to this target, e.g. -14, then peak-limit" },
-      ceiling: { type: "number", value: "dBFS", description: "limiter ceiling with --normalize (default -1)" },
+      ceiling: { type: "number", value: "dBTP", description: "measured true-peak ceiling with --normalize (default -1)" },
       stems: { type: "boolean", description: "also write one WAV per Strudel orbit (track.orbitN.wav)" },
       mix: { type: "string", value: "FILE", description: "post-render mix chain JSON: per-orbit and master eq, exciter, saturate, compress, monoBelow, width (or an @mix comment in the file)" },
       "mono-below": { type: "number", value: "HZ", description: "make the mix mono below this frequency before --normalize, e.g. 150" },
@@ -113,7 +113,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
     flags: {
       out: { type: "string", value: "FILE", description: "output WAV (required; may equal the input to overwrite it)" },
       lufs: { type: "number", value: "LUFS", description: "integrated loudness target (default -14)" },
-      ceiling: { type: "number", value: "dBFS", description: "limiter ceiling (default -1)" },
+      ceiling: { type: "number", value: "dBTP", description: "measured true-peak ceiling (default -1)" },
       "fade-in": { type: "number", value: "S", description: "fade-in seconds before normalizing" },
       "fade-out": { type: "number", value: "S", description: "fade-out seconds before normalizing" },
       "bit-depth": { type: "number", description: "16, 24 (default) or 32 (float)" },
@@ -371,7 +371,7 @@ async function run(argv: string[]): Promise<number> {
       if (num(flags, "max-polyphony") !== undefined && !(Number.isInteger(num(flags, "max-polyphony")) && num(flags, "max-polyphony")! > 0)) throw new ArgError("--max-polyphony must be a positive integer");
       for (const k of ["seconds", "cycles", "bpm", "cps", "timeout"]) if (num(flags, k) !== undefined && !(num(flags, k)! > 0)) throw new ArgError(`--${k} must be positive`);
       if (num(flags, "normalize") !== undefined && !(num(flags, "normalize")! >= -70 && num(flags, "normalize")! <= 0)) throw new ArgError("--normalize must be between -70 and 0 LUFS");
-      if (num(flags, "ceiling") !== undefined && !(num(flags, "ceiling")! >= -60 && num(flags, "ceiling")! <= 0)) throw new ArgError("--ceiling must be between -60 and 0 dBFS");
+      if (num(flags, "ceiling") !== undefined && !(num(flags, "ceiling")! >= -60 && num(flags, "ceiling")! <= 0)) throw new ArgError("--ceiling must be between -60 and 0 dBTP");
       if (num(flags, "mono-below") !== undefined && num(flags, "mono-below")! < 0) throw new ArgError("--mono-below must be >= 0 (0 disables)");
       let mixConfig: MixConfig | undefined;
       if (str(flags, "mix")) {
@@ -452,7 +452,7 @@ async function run(argv: string[]): Promise<number> {
           `wrote ${o.path}`,
           `  ${o.durationSec}s @ ${o.sampleRate} Hz ${o.bitDepth}-bit · ${o.lufs} LUFS · peak ${o.peakDb} dBFS · ${report.engine}${report.cps ? ` · cps ${report.cps} (${report.secondsPerCycle} s per cycle)` : ""}${report.bpm ? ` · ${report.bpm} bpm${report.meter ? ` in ${report.meter.join("/")}` : ""}` : ""} · seed ${report.seed}`,
         ];
-        if (o.normalize) lines.push(`  normalized ${o.normalize.inputLufs} → ${o.normalize.outputLufs} LUFS (gain ${o.normalize.gainDb} dB, limiter ${o.normalize.limiterReductionDb} dB)`);
+        if (o.normalize) lines.push(`  normalized ${o.normalize.inputLufs} → ${o.normalize.outputLufs} LUFS (gain ${o.normalize.gainDb} dB, limiter ${o.normalize.limiterReductionDb} dB, trim ${o.normalize.truePeakTrimDb} dB, ${o.normalize.outputTruePeakDb} dBTP)`);
         if (report.events !== undefined) lines.push(`  ${report.events} events over ${report.cycles} cycles, orbits ${report.orbits?.join(",")}`);
         if (report.sections?.length) lines.push(`  sections: ${report.sections.map((s) => `${s.id} ${s.bars}×${s.meter.join("/")}@${s.bpm}`).join(" → ")}`);
         for (const s of report.stems ?? []) lines.push(`  stem orbit ${s.orbit}: ${s.path} (${s.events} events, ${s.lufs} LUFS${s.note ? `; ${s.note}` : ""})`);
@@ -528,16 +528,16 @@ async function run(argv: string[]): Promise<number> {
       const target = num(flags, "lufs") ?? -14;
       if (!(target >= -70 && target <= 0)) throw new ArgError("--lufs must be between -70 and 0 LUFS");
       const ceiling = num(flags, "ceiling") ?? -1;
-      if (!(ceiling >= -60 && ceiling <= 0)) throw new ArgError("--ceiling must be between -60 and 0 dBFS");
+      if (!(ceiling >= -60 && ceiling <= 0)) throw new ArgError("--ceiling must be between -60 and 0 dBTP");
       // Never write a prefix: refuse input longer than fits in memory instead of truncating it.
       for (const k of ["fade-in", "fade-out"]) if (num(flags, k) !== undefined && !(num(flags, k)! >= 0)) throw new ArgError(`--${k} must be >= 0`);
       const audio = decodeAudioFile(file, { mode: "normalize" });
       applyFades(audio.channels, audio.sampleRate, num(flags, "fade-in") ?? 0, num(flags, "fade-out") ?? 0);
-      const report = normalizeLoudness(audio.channels, audio.sampleRate, target, ceiling);
+      const report = normalizeForExport(audio.channels, audio.sampleRate, target, ceiling);
       if (report.silent) throw new Fail(`${basename(file)} is silent; nothing to normalize`, report);
       writeOutputFileAtomic(resolve(outPath), encodeWav(audio.channels, audio.sampleRate, bitDepth as BitDepth));
       const payload = { ok: true, input: file, out: resolve(outPath), decodedVia: audio.via, sampleRate: audio.sampleRate, ...report, lufs: round(integratedLoudness(audio.channels, audio.sampleRate)), peakDb: round(toDb(samplePeak(audio.channels))) };
-      out(json, payload, () => `wrote ${payload.out}: ${report.inputLufs} → ${payload.lufs} LUFS (gain ${report.gainDb} dB, limiter ${report.limiterReductionDb} dB, peak ${payload.peakDb} dBFS)`);
+      out(json, payload, () => `wrote ${payload.out}: ${report.inputLufs} → ${payload.lufs} LUFS (gain ${report.gainDb} dB, limiter ${report.limiterReductionDb} dB, trim ${report.truePeakTrimDb} dB, ${report.outputTruePeakDb} dBTP, peak ${payload.peakDb} dBFS)`);
       return 0;
     }
     case "mixcheck": {

@@ -9,12 +9,12 @@ import type { SongFile } from "../src/engine/engine.ts";
 import { registerLibraryPatches } from "../src/library/register.ts";
 import { INSTRUMENT_PRESETS, SYNTH_TYPES } from "../src/engine/presets.ts";
 import { fetchChannels, invokeRender, openRenderHost, type RenderHost } from "./browser.ts";
-import { applyFades, clampFiniteSample, integratedLoudness, normalizeLoudness, round, samplePeak, toDb, type NormalizeReport } from "./dsp.ts";
+import { applyFades, clampFiniteSample, integratedLoudness, round, samplePeak, toDb } from "./dsp.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { directiveBanks, renderUrlPolicy, resolveBanks } from "./samples.ts";
 import { encodeWav, type BitDepth } from "./wav.ts";
 import { applyFx, directiveMix, hasOrbitFx, type MixConfig } from "./mixchain.ts";
-import { monoBelow } from "./master.ts";
+import { monoBelow, normalizeForExport } from "./master.ts";
 
 export const MAX_SONG_FILE_BYTES = 16 * 1024 * 1024;
 export const MAX_STRUDEL_FILE_BYTES = 1 * 1024 * 1024;
@@ -521,7 +521,7 @@ export interface FileReport {
   bitDepth: number;
   peakDb: number;
   lufs: number;
-  normalize?: NormalizeReport;
+  normalize?: ReturnType<typeof normalizeForExport>;
   /** Why the written format differs from the requested one. */
   note?: string;
 }
@@ -557,14 +557,14 @@ export interface RenderReport {
 
 function finish(channels: Float32Array[], sampleRate: number, path: string, opts: RenderOptions, master?: Float32Array): { report: FileReport; envelope?: Float32Array } {
   applyFades(channels, sampleRate, opts.fadeIn ?? 0, opts.fadeOut ?? 0);
-  let normalize: NormalizeReport | undefined;
+  let normalize: ReturnType<typeof normalizeForExport> | undefined;
   let envelope: Float32Array | undefined;
   if (master) {
     // Stems get the mix's exact per-sample gain (normalize gain and limiter), so they sum to it.
     for (const c of channels) for (let i = 0; i < c.length; i++) c[i] *= master[i] ?? 1;
   } else if (opts.normalize !== undefined) {
     envelope = new Float32Array(channels[0].length).fill(1);
-    normalize = normalizeLoudness(channels, sampleRate, opts.normalize, opts.ceiling ?? -1, envelope);
+    normalize = normalizeForExport(channels, sampleRate, opts.normalize, opts.ceiling ?? -1, envelope);
   }
   // Anything still above full scale here (an unnormalized render, a mix chain that boosted it,
   // or a stem whose peaks other stems cancel in the mix) would clip in integer WAV, so it is

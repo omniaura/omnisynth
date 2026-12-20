@@ -4719,7 +4719,7 @@ test("Pass 74: hardened WORKLET_LOCKDOWN_PRELUDE defeats StoppableProcessor bypa
 
   // 6. cli/render-page/main.ts wires onWorkletNodeCreated, onWorkletDisconnected, and stopAndClearCliWorkletNodes().
   const cliRenderSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
-  assert.match(cliRenderSrc, /onWorkletNodeCreated:\s*\(_name,\s*node\)\s*=>/);
+  assert.match(cliRenderSrc, /onWorkletNodeCreated:\s*\(_?name,\s*node\)\s*=>/);
   assert.match(cliRenderSrc, /onWorkletDisconnected:\s*\(node\)\s*=>/);
   assert.match(cliRenderSrc, /function stopAndClearCliWorkletNodes\(\): void/);
   assert.match(cliRenderSrc, /function closeUntrustedCliContexts\(\): void \{\s*stopAndClearCliWorkletNodes\(\);/);
@@ -5332,4 +5332,403 @@ test("Pass 76: WORKLET_LOCKDOWN_PRELUDE closes processor port on stop & blocks s
   assert.match(strudelMainSrc, /workletControl,/);
   const cliRenderSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
   assert.match(cliRenderSrc, /workletControl:\s*_workletControl\s*\?\?\s*frameWorkletControl/);
+});
+
+test("Pass 77: worklet MessagePort/processorOptions payload caps, ImageData rgba-float32 16 BPP, and Strudel voice teardown", async () => {
+  const {
+    estimateWorkletPayloadBytes,
+    MAX_WORKLET_PORT_MSG_BYTES,
+  } = await import("../../shared/graphics-budget.ts");
+  const { noteStrudelWavetableWorkletCreated, resetStrudelCutGroups } = await import("../../shared/strudel-sandbox.ts");
+  const { spawnSync } = await import("node:child_process");
+
+  // 1. estimateWorkletPayloadBytes catches sub-slice backing buffers, deduplicates shared buffers,
+  //    and accounts for RegExp.source, BigInt, and DOMException.name.
+  const hugeAb = new ArrayBuffer(2 * 1024 * 1024);
+  assert.ok(estimateWorkletPayloadBytes(new Uint8Array(hugeAb, 0, 1), 65_536) > 65_536);
+  assert.ok(estimateWorkletPayloadBytes(new DataView(hugeAb, 0, 0), 65_536) > 65_536);
+  // Multi-frame wavetable views sharing one 1 MiB ArrayBuffer bill the buffer ONCE.
+  const wtAb = new ArrayBuffer(1024 * 1024);
+  const wtFrames = Array.from({ length: 128 }, (_, i) => new Float32Array(wtAb, i * 2048, 512));
+  const wtEst = estimateWorkletPayloadBytes({ type: "initialize", payload: { frames: wtFrames } }, MAX_WORKLET_PORT_MSG_BYTES, 4096, 8);
+  assert.ok(wtEst >= 1024 * 1024 && wtEst < 2 * 1024 * 1024, `shared wavetable buffer should bill once (got ${wtEst})`);
+  assert.ok(estimateWorkletPayloadBytes(new RegExp("a".repeat(40_000)), 65_536) > 65_536);
+  assert.ok(estimateWorkletPayloadBytes(BigInt(1) << BigInt(600_000), 65_536) > 65_536);
+  assert.ok(estimateWorkletPayloadBytes(Object(BigInt(1) << BigInt(600_000)), 65_536) > 65_536);
+  const bigDomEx = new DOMException("ok", "E".repeat(40_000));
+  Object.defineProperty(bigDomEx, "stack", { value: "", configurable: true });
+  assert.ok(estimateWorkletPayloadBytes(bigDomEx, 65_536) > 65_536);
+
+  // 2. Child-process runtime tests for WORKLET_LOCKDOWN_PRELUDE, ensureWorkletPortBridge,
+  //    main->worklet MessagePort payload caps, processorOptions cap, and ImageData rgba-float32.
+  const runtimeScript = `
+    import assert from "node:assert/strict";
+    import vm from "node:vm";
+    import { WORKLET_LOCKDOWN_PRELUDE } from "./shared/worklet-guard.ts";
+    import { installGraphicsAllocationGuards, MAX_WORKLET_PORT_MSG_BYTES } from "./shared/graphics-budget.ts";
+    import { installAudioAllocationGuards, postHostWorkletStop } from "./shared/audio-budget.ts";
+
+    // 2a. WORKLET_LOCKDOWN_PRELUDE closes sub-slice, RegExp, BigInt, DOMException.name,
+    //     getter TOCTOU, and resizable-ArrayBuffer iterator TOCTOU bypasses.
+    {
+      const sent = [];
+      class FakePort extends EventTarget {
+        start() {}
+        close() {}
+        postMessage(msg, transfer) { sent.push({ msg, transfer }); }
+        get onmessage() {
+          if (!(this instanceof FakePort)) throw new TypeError("Illegal invocation");
+          return null;
+        }
+        set onmessage(_v) {
+          if (!(this instanceof FakePort)) throw new TypeError("Illegal invocation");
+        }
+      }
+      class FakeAWP {
+        constructor() { this._port = new FakePort(); }
+        get port() { return this._port; }
+      }
+      let registeredCtor = null;
+      const sandbox = {
+        registerProcessor(_n, ctor) { registeredCtor = ctor; },
+        AudioWorkletProcessor: FakeAWP,
+        MessagePort: FakePort,
+        EventTarget,
+        MessageEvent,
+        Event,
+        DOMException,
+        Blob,
+        structuredClone,
+        console,
+      };
+      const ctx = vm.createContext(sandbox);
+      vm.runInContext(WORKLET_LOCKDOWN_PRELUDE, ctx);
+      vm.runInContext("class P extends AudioWorkletProcessor { process() { return true; } } registerProcessor('p77', P);", ctx);
+      const inst = new registeredCtor();
+      sandbox.inst = inst;
+      sandbox.assert = assert;
+
+      vm.runInContext(\`
+        const bigAb = new ArrayBuffer(2 * 1024 * 1024);
+        assert.throws(() => inst.port.postMessage(new Uint8Array(bigAb, 0, 1)), /payload exceeds limit/i);
+        assert.throws(() => inst.port.postMessage(new DataView(bigAb, 0, 0)), /payload exceeds limit/i);
+        assert.throws(() => inst.port.postMessage(new RegExp("a".repeat(40_000))), /payload exceeds limit/i);
+        assert.throws(() => inst.port.postMessage(BigInt(1) << BigInt(600_000)), /payload exceeds limit/i);
+        const de = new DOMException("x", "N".repeat(40_000));
+        Object.defineProperty(de, "stack", { value: "", configurable: true });
+        assert.throws(() => inst.port.postMessage(de), /payload exceeds limit/i);
+
+        let reads = 0;
+        const toctouObj = {
+          get payload() {
+            reads++;
+            return reads === 1 ? 0 : new Uint8Array(2 * 1024 * 1024);
+          },
+        };
+        assert.throws(() => inst.port.postMessage(toctouObj), /payload exceeds limit/i);
+
+        const rab = new ArrayBuffer(1, { maxByteLength: 2 * 1024 * 1024 });
+        const hostileTransfer = {
+          [Symbol.iterator]() {
+            let step = 0;
+            return {
+              next() {
+                if (step === 0) {
+                  step = 1;
+                  return { value: rab, done: false };
+                }
+                rab.resize(2 * 1024 * 1024);
+                return { value: undefined, done: true };
+              },
+            };
+          },
+        };
+        assert.throws(() => inst.port.postMessage({ ok: 1 }, hostileTransfer), /transfer exceeds limit/i);
+
+        // Reentrant transfer-list iterator attempting to bypass the 64-message cap MUST still be capped.
+        let reentrantSent = 0;
+        let reentrantBlocked = false;
+        const reentrantTransfer = {
+          [Symbol.iterator]() {
+            let done = false;
+            return {
+              next() {
+                if (done) return { value: undefined, done: true };
+                done = true;
+                for (let k = 0; k < 70; k++) {
+                  try {
+                    inst.port.postMessage({ nested: k });
+                    reentrantSent++;
+                  } catch (err) {
+                    if (/limit exceeded/i.test(String(err))) {
+                      reentrantBlocked = true;
+                      break;
+                    }
+                    throw err;
+                  }
+                }
+                return { value: undefined, done: true };
+              },
+            };
+          },
+        };
+        inst.port.postMessage({ outer: 1 }, reentrantTransfer);
+        assert.equal(reentrantBlocked, true, "reentrant port.postMessage inside transfer iterator must hit 64-message cap");
+        assert.equal(reentrantSent, 63, "outer + nested reentrant messages must total exactly 64");
+      \`, ctx);
+      assert.equal(sent.length, 64, "at most 64 worklet messages (including reentrant calls) may reach portPost");
+    }
+
+    // 2b. Main-thread worklet port payload cap + processorOptions cap + ImageData rgba-float32 16 BPP.
+    {
+      class MockAudioNode {}
+      class MockAudioWorkletNode extends MockAudioNode {
+        constructor(_ctx, _name, opts) {
+          super();
+          this.opts = opts;
+          const mc = new MessageChannel();
+          this._port = mc.port1;
+          this.workletSidePort = mc.port2;
+        }
+        get port() { return this._port; }
+      }
+      class MockImageData {
+        constructor(a, b, c) {
+          if (ArrayBuffer.isView(a)) {
+            this._data = a;
+            this._width = b;
+            this._height = c ?? (a.length / (4 * b));
+            this._pixelFormat = "rgba-unorm8";
+          } else {
+            this._width = a;
+            this._height = b;
+            this._pixelFormat = c?.pixelFormat ?? "rgba-unorm8";
+            this._data = this._pixelFormat === "rgba-float32" ? new Float32Array(a * b * 4) : new Uint8ClampedArray(a * b * 4);
+          }
+        }
+        get width() { if (!(this instanceof MockImageData)) throw new TypeError("Illegal invocation"); return this._width; }
+        get height() { if (!(this instanceof MockImageData)) throw new TypeError("Illegal invocation"); return this._height; }
+        get pixelFormat() { if (!(this instanceof MockImageData)) throw new TypeError("Illegal invocation"); return this._pixelFormat; }
+        get data() { if (!(this instanceof MockImageData)) throw new TypeError("Illegal invocation"); return this._data; }
+      }
+      class MockCtx2d {
+        createImageData(a, b, c) {
+          if (typeof a === "object") return new MockImageData(a.width, a.height, { pixelFormat: a.pixelFormat });
+          return new MockImageData(a, b, c);
+        }
+        getImageData(_x, _y, w, h, opts) {
+          return new MockImageData(w, h, opts);
+        }
+      }
+      globalThis.AudioNode = MockAudioNode;
+      globalThis.AudioWorkletNode = MockAudioWorkletNode;
+      globalThis.ImageData = MockImageData;
+      globalThis.CanvasRenderingContext2D = MockCtx2d;
+
+      const nativePortClose = MessagePort.prototype.close;
+      const gfx = installGraphicsAllocationGuards({ maxLiveGraphicsBytes: 64 * 1024 * 1024 });
+      installAudioAllocationGuards({});
+
+      // ImageData rgba-float32 bills 16 BPP (1024*1024*16 = 16 MiB each, 5th exceeds 64 MiB).
+      const kept = [];
+      for (let i = 0; i < 4; i++) {
+        kept.push(new globalThis.ImageData(1024, 1024, { pixelFormat: "rgba-float32" }));
+      }
+      assert.throws(
+        () => new globalThis.ImageData(1024, 1024, { pixelFormat: "rgba-float32" }),
+        RangeError,
+      );
+      const ctx2d = new MockCtx2d();
+      assert.throws(() => ctx2d.createImageData(kept[0]), RangeError);
+      assert.throws(() => ctx2d.getImageData(0, 0, 1024, 1024, { pixelFormat: "rgba-float32" }), RangeError);
+      assert.ok(gfx.graphics.liveBytes() >= 64 * 1024 * 1024);
+
+      // AudioWorkletNode processorOptions > 4 MiB rejected.
+      assert.throws(
+        () => new globalThis.AudioWorkletNode({}, "test-proc", { processorOptions: { buf: new Uint8Array(new ArrayBuffer(5 * 1024 * 1024), 0, 1) } }),
+        RangeError,
+      );
+
+      // Main->worklet postMessage > 16 MiB per message & > 32 MiB cumulative rejected.
+      const node = new globalThis.AudioWorkletNode({}, "test-proc");
+      assert.throws(
+        () => node.port.postMessage(new Uint8Array(new ArrayBuffer(MAX_WORKLET_PORT_MSG_BYTES + 1024), 0, 1)),
+        RangeError,
+      );
+      // 2 x 12 MiB = 24 MiB ok; 3rd (36 MiB > 32 MiB) throws.
+      const twelveMiB = new Uint8Array(12 * 1024 * 1024);
+      node.port.postMessage(twelveMiB);
+      node.port.postMessage(twelveMiB);
+      assert.throws(() => node.port.postMessage(twelveMiB), RangeError);
+
+      // Worklet->main bridge drops sub-slice backing AB, RegExp, BigInt, DOMException.name.
+      const received = [];
+      node.port.onmessage = (ev) => received.push(ev.data);
+      const bigAb2 = new ArrayBuffer(256 * 1024);
+      node.workletSidePort.postMessage(new Uint8Array(bigAb2, 0, 1));
+      node.workletSidePort.postMessage(new DataView(bigAb2, 0, 0));
+      node.workletSidePort.postMessage(new RegExp("r".repeat(40_000)));
+      node.workletSidePort.postMessage(BigInt(1) << BigInt(600_000));
+      node.workletSidePort.postMessage("small-sentinel");
+      await new Promise((r) => setTimeout(r, 80));
+      assert.deepEqual(received, ["small-sentinel"]);
+
+      postHostWorkletStop(node);
+      nativePortClose.call(node.workletSidePort);
+      nativePortClose.call(node._port);
+      console.log("PASS77_RUNTIME_OK");
+    }
+  `;
+  const rtRun = spawnSync(process.execPath, ["--input-type=module", "-e", runtimeScript], {
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.equal(rtRun.status, 0, `Pass 77 runtime child test failed:\n${rtRun.stderr}`);
+  assert.match(rtRun.stdout, /PASS77_RUNTIME_OK/);
+
+  // 3. Strudel stolen-voice early FX release, rejected/late async onTrigger returning undefined,
+  //    and orphaned wavetable AudioWorkletNode teardown.
+  resetStrudelCutGroups();
+  const timeoutStops: number[] = [];
+  let lastFakeTimeoutNode: EventTarget | null = null;
+  class FakeTimeoutNode extends EventTarget {
+    stop(when: number) {
+      timeoutStops.push(when);
+    }
+  }
+  const makeFakeTimeoutNode = () => {
+    lastFakeTimeoutNode = new FakeTimeoutNode();
+    return lastFakeTimeoutNode;
+  };
+
+  let savedOnEnded: (() => unknown) | null = null;
+  let resolveRejected!: (h: unknown) => void;
+  let resolveLate!: (h: unknown) => void;
+  let lateStopCalledAt: number | null = null;
+  let doneCount = 0;
+  const voiceHandlesSeen: unknown[] = [];
+  const delayedWtNode = { id: "delayed-wt" } as unknown as AudioWorkletNode;
+
+  const mockMap: Record<string, unknown> = {
+    sawtooth: {
+      data: { type: "synth" },
+      onTrigger(_t: number, _val: unknown, onended: () => unknown) {
+        savedOnEnded = onended;
+        return { node: {}, stop(_at: number) {} };
+      },
+    },
+    bd: {
+      data: { type: "sample", samples: ["bd.wav"] },
+      onTrigger(t: number) {
+        if (t === 10) return new Promise((r) => { resolveRejected = r; });
+        if (t === 20) return new Promise((r) => { resolveLate = r; });
+        return { node: {}, stop() {} };
+      },
+    },
+    wt_digital: {
+      data: { type: "wavetable" },
+      onTrigger(t: number) {
+        if (t === 30) {
+          // Simulate wavetable.mjs:253 early return undefined AFTER creating worklet.
+          return Promise.resolve(undefined);
+        }
+        if (t === 31) {
+          // Simulate a delayed wavetable trigger resolving many microtask/timer hops after creating its node.
+          return new Promise((r) => {
+            setTimeout(() => r({ node: {}, nodes: { source: [delayedWtNode] }, stop() {} }), 15);
+          });
+        }
+        if (t === 32) {
+          // Simulate a hung wavetable trigger that never settles.
+          return new Promise(() => {});
+        }
+        const claimedNode = { id: "claimed-wt" };
+        return Promise.resolve({ node: {}, nodes: { source: [claimedNode] }, stop() {} });
+      },
+    },
+  };
+  let curSm = mockMap;
+  const smLike = { get: () => curSm, set: (v: Record<string, unknown>) => { curSm = v; } };
+  hardenSuperdoughSoundMap(smLike, {
+    onVoiceHandle(h) {
+      voiceHandlesSeen.push(h);
+    },
+    beforeVoiceTrigger(t) {
+      if (t === 10) {
+        return {
+          onHandle() { return false; },
+          onDone() { doneCount++; },
+        };
+      }
+      return {
+        onHandle() { return true; },
+        onDone() { doneCount++; },
+      };
+    },
+  });
+
+  // 3a. Stolen voice overrides webAudioTimeout ConstantSourceNode stop time to stealTime + 0.05
+  //     and defers admission onDone until the timeout node fires ended.
+  const sawHandle = (smLike.get().sawtooth as { onTrigger: (...a: unknown[]) => unknown }).onTrigger(
+    1,
+    { release: 60, FXrelease: 60 },
+    () => makeFakeTimeoutNode(),
+    0.5,
+  ) as { stop: (at: number) => void };
+  sawHandle.stop(1.25);
+  const triggerEnded = savedOnEnded as (() => unknown) | null;
+  assert.ok(triggerEnded);
+  triggerEnded();
+  assert.deepEqual(timeoutStops, [1.3], "stolen voice must override webAudioTimeout stop to stopTime + 0.05");
+  assert.equal(doneCount, 0, "admission onDone should wait until timeoutNode ended fires");
+  lastFakeTimeoutNode!.dispatchEvent(new Event("ended"));
+  assert.equal(doneCount, 1);
+
+  // 3b. Rejected async onHandle MUST resolve to undefined (never return soundHandle to superdough).
+  const pRej = (smLike.get().bd as { onTrigger: (...a: unknown[]) => Promise<unknown> }).onTrigger(10, {});
+  resolveRejected({ node: {}, stop() {} });
+  const rejResult = await pRej;
+  assert.equal(rejResult, undefined, "rejected async voice handle must return undefined to superdough()");
+
+  // 3c. Late async trigger (ac.currentTime > t) MUST stop handle and return undefined.
+  const pLate = (smLike.get().bd as { onTrigger: (...a: unknown[]) => Promise<unknown> }).onTrigger(20, {});
+  resolveLate({
+    node: { context: { currentTime: 25 } },
+    stop(at: number) { lateStopCalledAt = at; },
+  });
+  const lateResult = await pLate;
+  assert.equal(lateResult, undefined, "late async voice handle must return undefined to superdough()");
+  assert.equal(lateStopCalledAt, 25, "late async voice handle must be stopped immediately");
+
+  // 3d. Orphaned wavetable worklet (when onTrigger returns undefined) MUST be stopped & disconnected.
+  const orphanStops: unknown[] = [];
+  const pOrphan = (smLike.get().wt_digital as { onTrigger: (...a: unknown[]) => Promise<unknown> }).onTrigger(30, {});
+  const orphanNode = { id: "orphan-wt" } as unknown as AudioWorkletNode;
+  noteStrudelWavetableWorkletCreated(orphanNode, (n) => orphanStops.push(n));
+  await pOrphan;
+  assert.deepEqual(orphanStops, [orphanNode], "orphaned wavetable worklet must be stopped when onTrigger returns undefined");
+
+  // 3e. Delayed successful wavetable trigger (> 2 microtasks / timer hop) MUST NOT be stopped as an orphan.
+  const delayedStops: unknown[] = [];
+  const pDelayed = (smLike.get().wt_digital as { onTrigger: (...a: unknown[]) => Promise<unknown> }).onTrigger(31, {});
+  noteStrudelWavetableWorkletCreated(delayedWtNode, (n) => delayedStops.push(n));
+  await pDelayed;
+  assert.deepEqual(delayedStops, [], "delayed successful wavetable worklet must not be stopped prematurely");
+
+  // 3f. A hung (never-settling) wavetable trigger MUST NOT cause later unrelated worklets to be stopped.
+  const unrelatedStops: unknown[] = [];
+  void (smLike.get().wt_digital as { onTrigger: (...a: unknown[]) => Promise<unknown> }).onTrigger(32, {});
+  const unrelatedNode = { id: "unrelated-wt" } as unknown as AudioWorkletNode;
+  noteStrudelWavetableWorkletCreated(unrelatedNode, (n) => unrelatedStops.push(n));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(unrelatedStops, [], "hung wavetable trigger must not stop unrelated worklets");
+  resetStrudelCutGroups();
+
+  // 3g. Static wiring verification for strudel/main.ts and cli/render-page/main.ts.
+  const strudelSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  const cliRenderSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(strudelSrc, /noteStrudelWavetableWorkletCreated\(/);
+  assert.match(cliRenderSrc, /noteStrudelWavetableWorkletCreated\(/);
+  assert.match(cliRenderSrc, /engine\?\.clear\(\)/);
+  assert.match(cliRenderSrc, /context\.dispose\(\)/);
 });

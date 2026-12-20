@@ -6080,3 +6080,123 @@ test("Pass 76 (Chromium): AudioWorklet MessagePort smuggling self-loop & port fl
     await host.close();
   }
 });
+
+test("Pass 77 (Chromium): guards document.all, CSSStyleDeclaration accessors, blocking/focusGroup/customElementRegistry, ImageData rgba-float32 16 BPP, and renderTone customPatches cleanup", async () => {
+  const host = await openRenderHost({ offline: true, seed: 1 });
+  try {
+    // 1. Epoch 1: verify non-configurable defines fail on document.all, el.blocking, el.focusGroup,
+    //    and document.customElementRegistry, and install configurable expandos + a CSSStyleDeclaration
+    //    accessor override on document.body.style.color to verify Epoch 2 scrubbing.
+    await invokeRender(host.page, "init");
+    const ep1 = (await invokeRender(host.page, "check", {
+      code: `
+        const assertBlocked = (label, fn) => {
+          let blocked = false;
+          try { fn(); } catch { blocked = true; }
+          if (!blocked) throw new Error('NONCONFIG_ALLOWED:' + label);
+        };
+        assertBlocked('document.all', () => Object.defineProperty(document.all, 'p77_nc', { value: 1, configurable: false }));
+        assertBlocked('body.focusGroup', () => Object.defineProperty(document.body.focusGroup, 'p77_nc', { value: 1, configurable: false }));
+        if (document.scripts[0] && document.scripts[0].blocking) {
+          assertBlocked('script.blocking', () => Object.defineProperty(document.scripts[0].blocking, 'p77_nc', { value: 1, configurable: false }));
+        }
+        if (document.customElementRegistry) {
+          assertBlocked('customElementRegistry', () => Object.defineProperty(document.customElementRegistry, 'p77_nc', { value: 1, configurable: false }));
+        }
+
+        // Install configurable expandos + CSSStyleDeclaration accessor override in Epoch 1.
+        document.all.p77_cfg = 'LEAK_ALL';
+        document.body.focusGroup.p77_cfg = 'LEAK_FG';
+        if (document.scripts[0] && document.scripts[0].blocking) {
+          document.scripts[0].blocking.p77_cfg = 'LEAK_BLK';
+        }
+        Object.defineProperty(document.body.style, 'color', {
+          get() { return 'LEAK_CSS_GETTER'; },
+          configurable: true,
+        });
+        if (document.body.style.color !== 'LEAK_CSS_GETTER') throw new Error('SETUP_CSS_GETTER_FAILED');
+
+        // ImageData pixelFormat: 'rgba-float32' must bill 16 BPP (4096*4096*16 = 256 MiB each,
+        // so the 4th allocation exceeds the 768 MiB live graphics budget).
+        const float32Imgs = [];
+        let f32Capped = false;
+        try {
+          for (let i = 0; i < 5; i++) {
+            float32Imgs.push(new ImageData(4096, 4096, { pixelFormat: 'rgba-float32' }));
+          }
+        } catch (err) {
+          f32Capped = /exceeds maximum/i.test(String(err)) || err instanceof RangeError;
+        }
+        if (!f32Capped || float32Imgs.length > 3) {
+          throw new Error('FLOAT32_IMAGEDATA_UNBOUNDED:' + float32Imgs.length);
+        }
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(ep1.ok, true, `Pass 77 Epoch 1 failed: ${ep1.error ?? ""}`);
+
+    // 2. Epoch 2 on the same page: every Epoch 1 expando & CSSStyleDeclaration accessor must be scrubbed.
+    const ep2 = (await invokeRender(host.page, "check", {
+      code: `
+        if (document.all.p77_cfg !== undefined) throw new Error('LEAKED_DOCUMENT_ALL');
+        if (document.body.focusGroup.p77_cfg !== undefined) throw new Error('LEAKED_FOCUS_GROUP');
+        if (document.scripts[0] && document.scripts[0].blocking && document.scripts[0].blocking.p77_cfg !== undefined) {
+          throw new Error('LEAKED_SCRIPT_BLOCKING');
+        }
+        const desc = Object.getOwnPropertyDescriptor(document.body.style, 'color');
+        if (desc && typeof desc.get === 'function') throw new Error('LEAKED_CSS_ACCESSOR');
+        if (document.body.style.color !== '') throw new Error('LEAKED_CSS_VALUE:' + document.body.style.color);
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(ep2.ok, true, `Pass 77 Epoch 2 failed: ${ep2.error ?? ""}`);
+
+    // 3. renderTone() must clean up customPatches from global INSTRUMENT_PRESETS in finally.
+    const beforeInst = (await invokeRender(host.page, "toneInstruments")) as { all: string[] };
+    assert.equal(beforeInst.all.includes("p77-leaked-patch"), false);
+    const toneRes = (await invokeRender(host.page, "renderTone", {
+      id: "p77-tone",
+      song: {
+        version: 3,
+        name: "p77",
+        timestamp: 0,
+        bpm: 120,
+        timeSignature: [4, 4],
+        key: "C",
+        scale: "minor",
+        customPatches: [
+          { id: "p77-leaked-patch", type: "Synth", options: { oscillator: { type: "sine" } } },
+        ],
+        tracks: [
+          {
+            id: "t1",
+            name: "T1",
+            instrument: "p77-leaked-patch",
+            volume: -6,
+            pan: 0,
+            pattern: { subdivision: "4n", notes: [{ note: "C4", duration: "8n", velocity: 0.8 }] },
+            fx: [],
+          },
+        ],
+        sections: [],
+        arrangement: [],
+        masterFx: [],
+      },
+      seconds: 0.25,
+      sampleRate: 24000,
+      seed: 1,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(toneRes.ok, true, `Pass 77 renderTone failed: ${toneRes.error ?? ""}`);
+    await invokeRender(host.page, "release", { id: "p77-tone" });
+    const afterInst = (await invokeRender(host.page, "toneInstruments")) as { all: string[] };
+    assert.equal(
+      afterInst.all.includes("p77-leaked-patch"),
+      false,
+      "renderTone() must clear customPatches from global INSTRUMENT_PRESETS in finally",
+    );
+  } finally {
+    await host.close();
+  }
+});

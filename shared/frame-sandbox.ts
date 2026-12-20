@@ -40,6 +40,7 @@ const _ObjectFreeze = Object.freeze;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
+const _ObjectIs = Object.is;
 const _ObjectIsExtensible = Object.isExtensible;
 const _RegExpExec = RegExp.prototype.exec;
 const _EMPTY_REGEXP = /(?:)/;
@@ -5325,37 +5326,88 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
   // persist expandos across epochs.
   const guardedHostCollections = new _Set<object>();
   const initialHostCollectionKeys = new _Map<object, Set<PropertyKey>>();
+  const initialHostCollectionAccessors = new _Map<object, Set<PropertyKey>>();
   const baselineNodes = new _WeakSet<object>();
   const guardedDynamicCollections = new _WeakSet<object>();
   const activeDynamicCollections = new _Set<object>();
   const MAX_DYNAMIC_HOST_COLLECTIONS = 512;
   const _SetClear = Set.prototype.clear;
   const _SetSizeGet = _ObjectGetOwnPropertyDescriptor(Set.prototype, "size")?.get;
-  const isCanonicalArrayIndex = (k: PropertyKey): boolean => {
-    if (typeof k !== "string") return false;
-    const n = _Number(k);
-    return n >= 0 && n <= 0xfffffffe && _MathFloor(n) === n && _String(n) === k;
-  };
+  // Detect any non-null JS object, including `[[IsHTMLDDA]]` exotic objects like `document.all`
+  // whose `typeof` is `"undefined"` and which coerce to falsy (`document.all == null` is true!).
+  // Use `Object.is` so minifiers (esbuild) cannot fold strict checks into `!= null`.
+  const isNonNullObject = (v: unknown): v is object =>
+    !_ObjectIs(v, null) && !_ObjectIs(v, undefined) && (typeof v === "object" || typeof v === "undefined");
   const recordHostCollection = (obj: unknown): void => {
-    if (!obj || typeof obj !== "object") return;
+    if (!isNonNullObject(obj)) return;
     if (obj === target || obj === targetObjectProto || obj === _ObjectProto) return;
     try {
       if (!_ObjectIsExtensible(obj)) return;
     } catch {
       return;
     }
-    if (_ReflectApply(_SetHas, guardedHostCollections, [obj as object])) return;
-    _ReflectApply(_SetAdd, guardedHostCollections, [obj as object]);
+    if (_ReflectApply(_SetHas, guardedHostCollections, [obj])) return;
+    _ReflectApply(_SetAdd, guardedHostCollections, [obj]);
     const keySet = new _Set<PropertyKey>();
+    const accessorSet = new _Set<PropertyKey>();
     try {
       const keys = _ReflectOwnKeys(obj);
       for (let i = 0; i < keys.length; i++) {
-        _ReflectApply(_SetAdd, keySet, [keys[i]]);
+        const k = keys[i];
+        _ReflectApply(_SetAdd, keySet, [k]);
+        try {
+          const desc = _ObjectGetOwnPropertyDescriptor(obj, k);
+          if (desc && (typeof desc.get === "function" || typeof desc.set === "function")) {
+            _ReflectApply(_SetAdd, accessorSet, [k]);
+          }
+        } catch {
+          /* ignore */
+        }
       }
     } catch {
       /* ignore */
     }
-    _ReflectApply(_MapSet, initialHostCollectionKeys, [obj as object, keySet]);
+    _ReflectApply(_MapSet, initialHostCollectionKeys, [obj, keySet]);
+    _ReflectApply(_MapSet, initialHostCollectionAccessors, [obj, accessorSet]);
+  };
+  const recordStyleSheetCollections = (sheet: unknown): void => {
+    if (!isNonNullObject(sheet)) return;
+    const sRec = sheet as Record<string, unknown>;
+    try {
+      recordHostCollection(sRec.media);
+    } catch {
+      /* ignore */
+    }
+    let rules: { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+    try {
+      rules = sRec.cssRules as typeof rules;
+      recordHostCollection(rules);
+    } catch {
+      rules = undefined;
+    }
+    if (rules && typeof rules === "object" && typeof rules.length === "number" && rules.length > 0) {
+      const rn = rules.length > 256 ? 256 : rules.length;
+      for (let ri = 0; ri < rn; ri++) {
+        let rule: unknown;
+        try {
+          rule = typeof rules.item === "function" ? rules.item(ri) : rules[ri];
+        } catch {
+          continue;
+        }
+        if (isNonNullObject(rule)) {
+          try {
+            recordHostCollection((rule as Record<string, unknown>).style);
+          } catch {
+            /* ignore */
+          }
+          try {
+            recordHostCollection((rule as Record<string, unknown>).cssRules);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
   };
   const snapshotGuardedHostCollections = () => {
     const doc = target.document as Record<string, unknown> | undefined;
@@ -5382,6 +5434,22 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
           /* ignore */
         }
       }
+      try {
+        const sheets = doc.styleSheets as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+        if (sheets && typeof sheets === "object" && typeof sheets.length === "number" && sheets.length > 0) {
+          const sn = sheets.length > 64 ? 64 : sheets.length;
+          for (let si = 0; si < sn; si++) {
+            try {
+              const sheet = typeof sheets.item === "function" ? sheets.item(si) : sheets[si];
+              recordStyleSheetCollections(sheet);
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      } catch {
+        /* ignore */
+      }
       const MAX_HOST_DOM_DEPTH = 64;
       const MAX_HOST_DOM_NODES = 4096;
       const seenEls = new _WeakSet<object>();
@@ -5407,12 +5475,22 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
             "dataset",
             "style",
             "attributeStyleMap",
+            "blocking",
+            "focusGroup",
+            "relList",
+            "sandbox",
+            "sizes",
           ] as const) {
             try {
               recordHostCollection(rec[ek]);
             } catch {
               /* ignore */
             }
+          }
+          try {
+            recordStyleSheetCollections(rec.sheet);
+          } catch {
+            /* ignore */
           }
           try {
             const attrs = rec.attributes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
@@ -5577,7 +5655,7 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
     key: PropertyKey,
     rawDesc: unknown,
   ): { ok: true; desc: PropertyDescriptor } | { ok: false } => {
-    if (!rawDesc || (typeof rawDesc !== "object" && typeof rawDesc !== "function")) {
+    if (!isNonNullObject(rawDesc) && typeof rawDesc !== "function") {
       return { ok: true, desc: rawDesc as PropertyDescriptor };
     }
     const src = rawDesc as Record<string, unknown>;
@@ -5604,14 +5682,13 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
 
   const isGuardedHostCollection = (obj: unknown): boolean =>
     Boolean(
-      obj &&
-        typeof obj === "object" &&
-        (_ReflectApply(_SetHas, guardedHostCollections, [obj as object]) ||
-          _ReflectApply(_WeakSetHas, guardedDynamicCollections, [obj as object])),
+      isNonNullObject(obj) &&
+        (_ReflectApply(_SetHas, guardedHostCollections, [obj]) ||
+          _ReflectApply(_WeakSetHas, guardedDynamicCollections, [obj])),
     );
 
   const isBlockedProtoTarget = (obj: unknown): boolean => {
-    if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return false;
+    if (!isNonNullObject(obj) && typeof obj !== "function") return false;
     if (_ReflectApply(_SetHas, blockedGlobalProtos, [obj as object])) return true;
     let curProto = _ObjectGetPrototypeOf(target) as object | null;
     let depth = 0;
@@ -5639,8 +5716,8 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
   // `documentElement`, `head`, `body`, etc.) are guarded against non-configurable defines and
   // scrubbed across epochs.
   const recordDynamicHostCollection = (col: unknown): void => {
-    if (!col || typeof col !== "object") return;
-    const obj = col as object;
+    if (!isNonNullObject(col)) return;
+    const obj = col;
     if (obj === target || obj === targetObjectProto || obj === _ObjectProto) return;
     if (_ReflectApply(_SetHas, guardedHostCollections, [obj])) return;
     if (!_ReflectApply(_SetHas, activeDynamicCollections, [obj])) {
@@ -5718,7 +5795,7 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
         if (isBlockedProtoTarget(obj)) {
           throw new _TypeError(`Defining properties on global prototypes is disabled in ${label}.`);
         }
-        if ((obj === target || isGuardedHostCollection(obj)) && props != null && (typeof props === "object" || typeof props === "function")) {
+        if ((obj === target || isGuardedHostCollection(obj)) && (isNonNullObject(props) || typeof props === "function")) {
           const safeMap = _ObjectCreate(null) as PropertyDescriptorMap;
           const keys = _ReflectOwnKeys(props);
           for (let i = 0; i < keys.length; i++) {
@@ -5925,16 +6002,23 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
         if (step.done) break;
         const coll = step.value;
         const baseline = _ReflectApply(_MapGet, initialHostCollectionKeys, [coll]) as Set<PropertyKey> | undefined;
+        const baselineAccessors = _ReflectApply(_MapGet, initialHostCollectionAccessors, [coll]) as
+          | Set<PropertyKey>
+          | undefined;
         try {
           const keys = _ReflectOwnKeys(coll);
           for (let i = 0; i < keys.length; i++) {
             const k = keys[i];
             if (baseline && (_ReflectApply(_SetHas, baseline, [k]) as boolean)) {
-              // Never skip accessor descriptors at baseline canonical indices (WebIDL indexed
-              // properties are never accessors, so an accessor is always an untrusted override).
-              if (!isCanonicalArrayIndex(k)) continue;
+              // Never skip untrusted accessor overrides at baseline keys (e.g. CSSStyleDeclaration
+              // properties like `document.body.style.color` or WebIDL indexed keys): if the
+              // baseline key was not originally an accessor, delete the own override to restore
+              // the native WebIDL property.
               const desc = _ObjectGetOwnPropertyDescriptor(coll, k);
-              if (!desc || (typeof desc.get !== "function" && typeof desc.set !== "function")) continue;
+              const isNewAccessor =
+                Boolean(desc && (typeof desc.get === "function" || typeof desc.set === "function")) &&
+                !(baselineAccessors && (_ReflectApply(_SetHas, baselineAccessors, [k]) as boolean));
+              if (!isNewAccessor) continue;
             }
             try {
               _ReflectDeleteProperty(coll, k);

@@ -30,6 +30,7 @@ import {
   lockSandboxBuiltins,
   lockdownStrudelScope,
   materializeGuardedStrudelHaps,
+  noteStrudelWavetableWorkletCreated,
   resetStrudelCutGroups,
   resetStrudelSoundMapLoadQueue,
   resetStrudelSoundMapToBaseline,
@@ -245,8 +246,23 @@ const audioBudget = installAudioAllocationGuards({
   disableOfflineSuspend: true,
   workletControl,
   asyncEpoch: liveAsyncEpoch,
-  onWorkletNodeCreated: (_name, node) => {
+  onWorkletNodeCreated: (name, node) => {
     _ReflectApply(_SetAdd, activeWorkletNodes, [node]);
+    if (name === "wavetable-oscillator-processor") {
+      noteStrudelWavetableWorkletCreated(node, (n) => {
+        try {
+          superdoughNodeLifecycle.stopWorkletNode(n);
+        } catch {
+          /* ignore */
+        }
+        try {
+          n.disconnect();
+        } catch {
+          /* ignore */
+        }
+        _ReflectApply(_SetDelete, activeWorkletNodes, [n]);
+      });
+    }
   },
   onOfflineAudioContextCreated: (ctx, drainUntrusted) => {
     if (!trackUntrustedAudioContexts || !drainUntrusted) return;

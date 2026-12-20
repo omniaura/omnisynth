@@ -47,6 +47,10 @@ const _Map = Map;
 const _MapGet = Map.prototype.get;
 const _MapSet = Map.prototype.set;
 const _MapClear = Map.prototype.clear;
+const _SetClear = Set.prototype.clear;
+const _SetSizeGet = _ObjectGetOwnPropertyDescriptor(Set.prototype, "size")?.get;
+const _ArraySplice = Array.prototype.splice;
+const _Symbol = Symbol;
 const _ObjectPreventExtensions = Object.preventExtensions;
 const _ReflectApply = Reflect.apply;
 const _ReflectDeleteProperty = Reflect.deleteProperty;
@@ -71,6 +75,16 @@ const _AbortControllerAbort = _AbortController
   : undefined;
 const _AudioNodeContextGet =
   typeof AudioNode !== "undefined" ? _ObjectGetOwnPropertyDescriptor(AudioNode.prototype, "context")?.get : undefined;
+const _BaseAudioContextCurrentTimeGet =
+  typeof BaseAudioContext !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(BaseAudioContext.prototype, "currentTime")?.get
+    : undefined;
+const _AudioScheduledSourceStop =
+  typeof AudioScheduledSourceNode !== "undefined"
+    ? (_ObjectGetOwnPropertyDescriptor(AudioScheduledSourceNode.prototype, "stop")?.value as
+        | ((when?: number) => void)
+        | undefined)
+    : undefined;
 const _GainNodeGainGet =
   typeof GainNode !== "undefined" ? _ObjectGetOwnPropertyDescriptor(GainNode.prototype, "gain")?.get : undefined;
 const _AudioParamSetValueAtTime =
@@ -447,6 +461,82 @@ let cutGroupEpoch = 0;
 export function resetStrudelCutGroups(): void {
   cutGroupEpoch++;
   _ReflectApply(_MapClear, activeCutGroups, []);
+  _ReflectApply(_SetClear, activeWavetableTriggerIds, []);
+  pendingWavetableWorklets.length = 0;
+}
+
+// Track `wavetable-oscillator-processor` AudioWorkletNodes against the exact wavetable triggers
+// in flight when each node was created. A node is stopped and disconnected ONLY once every
+// wavetable trigger that was in flight at its creation has settled without claiming it — so
+// delayed successful wavetable triggers are never prematurely cut off, and a never-settling
+// trigger cannot cause later unrelated worklets to be stopped.
+interface PendingWavetableWorklet {
+  node: AudioWorkletNode;
+  stopAndDisconnect: (n: AudioWorkletNode) => void;
+  owners: Set<symbol>;
+}
+const activeWavetableTriggerIds = new _Set<symbol>();
+const pendingWavetableWorklets: PendingWavetableWorklet[] = [];
+
+function claimHandleWavetableWorklets(handle: unknown): void {
+  if (!handle || typeof handle !== "object" || pendingWavetableWorklets.length === 0) return;
+  const claimed = new _WeakSet<object>();
+  const visit = (item: unknown, depth: number): void => {
+    if (!item || typeof item !== "object" || depth > 4) return;
+    if (_ArrayIsArray(item)) {
+      for (let i = 0; i < item.length; i++) visit(item[i], depth + 1);
+      return;
+    }
+    _ReflectApply(_WeakSetAdd, claimed, [item]);
+  };
+  const nodesMap = (handle as { nodes?: unknown }).nodes;
+  if (nodesMap && typeof nodesMap === "object") {
+    const keys = _ObjectKeys(nodesMap as Record<string, unknown>);
+    for (let i = 0; i < keys.length; i++) {
+      visit((nodesMap as Record<string, unknown>)[keys[i]], 0);
+    }
+  }
+  for (let i = pendingWavetableWorklets.length - 1; i >= 0; i--) {
+    if (_ReflectApply(_WeakSetHas, claimed, [pendingWavetableWorklets[i].node])) {
+      _ReflectApply(_ArraySplice, pendingWavetableWorklets, [i, 1]);
+    }
+  }
+}
+
+function settleWavetableTrigger(triggerId: symbol): void {
+  _ReflectApply(_SetDelete, activeWavetableTriggerIds, [triggerId]);
+  for (let i = pendingWavetableWorklets.length - 1; i >= 0; i--) {
+    const entry = pendingWavetableWorklets[i];
+    _ReflectApply(_SetDelete, entry.owners, [triggerId]);
+    const remaining = _SetSizeGet ? (_ReflectApply(_SetSizeGet, entry.owners, []) as number) : entry.owners.size;
+    if (remaining === 0) {
+      _ReflectApply(_ArraySplice, pendingWavetableWorklets, [i, 1]);
+      try {
+        entry.stopAndDisconnect(entry.node);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+export function noteStrudelWavetableWorkletCreated(
+  node: AudioWorkletNode,
+  stopAndDisconnect: (n: AudioWorkletNode) => void,
+): void {
+  if (!node || typeof node !== "object") return;
+  const activeCount = _SetSizeGet
+    ? (_ReflectApply(_SetSizeGet, activeWavetableTriggerIds, []) as number)
+    : activeWavetableTriggerIds.size;
+  if (activeCount === 0) return;
+  const owners = new _Set<symbol>();
+  const iter = _ReflectApply(_SetValues, activeWavetableTriggerIds, []) as IterableIterator<symbol>;
+  for (;;) {
+    const step = _ReflectApply(_SetIterNext, iter, []) as IteratorResult<symbol>;
+    if (step.done) break;
+    _ReflectApply(_SetAdd, owners, [step.value]);
+  }
+  pendingWavetableWorklets[pendingWavetableWorklets.length] = { node, stopAndDisconnect, owners };
 }
 
 const wrappedSoundTriggers = new _WeakSet<object>();
@@ -3074,6 +3164,8 @@ function sanitizeSoundMapEntry(
     lower === "pulse" ||
     entryType === "wavetable" ||
     (_ReflectApply(_StringStartsWith, lower, ["wt_"]) as boolean);
+  const isWavetableEntry =
+    entryType === "wavetable" || (_ReflectApply(_StringStartsWith, lower, ["wt_"]) as boolean);
   const needsTriggerWrap =
     entry &&
     typeof entry === "object" &&
@@ -3361,56 +3453,161 @@ function sanitizeSoundMapEntry(
             /* ignore */
           }
         };
+        let stolenStopTime: number | null = null;
+        let releaseTimeoutNode: { stop?: (when?: number) => void } | null = null;
+        const stopTimeoutNodeEarly = (tn: { stop?: (when?: number) => void } | null, atTime: number): void => {
+          if (!tn || typeof tn !== "object" || !_isFinite(atTime)) return;
+          const clamped = atTime < 0 ? 0 : atTime;
+          try {
+            if (_AudioScheduledSourceStop) {
+              _ReflectApply(_AudioScheduledSourceStop, tn, [clamped]);
+              return;
+            }
+          } catch {
+            /* fall back to method call for lightweight test mocks */
+          }
+          try {
+            if (typeof tn.stop === "function") tn.stop(clamped);
+          } catch {
+            /* already stopped */
+          }
+        };
+        const patchStolenVoiceRelease = (h: unknown): void => {
+          if (!h || typeof h !== "object") return;
+          const handleRec = h as { stop?: (endTime: number) => unknown };
+          const origStop = typeof handleRec.stop === "function" ? handleRec.stop : undefined;
+          if (!origStop) return;
+          handleRec.stop = (endTime: number) => {
+            const safeEnd = _Number(endTime);
+            if (_isFinite(safeEnd) && safeEnd >= 0) {
+              stolenStopTime = stolenStopTime === null ? safeEnd : _MathMin(stolenStopTime, safeEnd);
+              if (releaseTimeoutNode) {
+                stopTimeoutNodeEarly(releaseTimeoutNode, stolenStopTime + 0.05);
+              }
+            }
+            return _ReflectApply(origStop, handleRec, [endTime]);
+          };
+        };
+        const getLateTriggerNow = (h: unknown, startT: unknown): number | null => {
+          if (typeof startT !== "number" || !_isFinite(startT) || !h || typeof h !== "object") return null;
+          const node = (h as { node?: unknown }).node;
+          if (!node || typeof node !== "object") return null;
+          let ctx: unknown = undefined;
+          try {
+            ctx = _AudioNodeContextGet ? _ReflectApply(_AudioNodeContextGet, node, []) : (node as { context?: unknown }).context;
+          } catch {
+            ctx = (node as { context?: unknown }).context;
+          }
+          if (!ctx || typeof ctx !== "object") return null;
+          let now = NaN;
+          try {
+            now = _BaseAudioContextCurrentTimeGet
+              ? _Number(_ReflectApply(_BaseAudioContextCurrentTimeGet, ctx, []))
+              : _Number((ctx as { currentTime?: unknown }).currentTime);
+          } catch {
+            now = _Number((ctx as { currentTime?: unknown }).currentTime);
+          }
+          return _isFinite(now) && now > startT ? now : null;
+        };
         const wrappedOnEnded =
-          hooks?.onDone && typeof onended === "function"
+          typeof onended === "function"
             ? function (this: unknown, ...args: unknown[]) {
-                finishAdmission();
-                return _ReflectApply(onended as (...a: unknown[]) => unknown, this, args);
+                const resNode = _ReflectApply(onended as (...a: unknown[]) => unknown, this, args);
+                if (resNode && typeof resNode === "object") {
+                  releaseTimeoutNode = resNode as { stop?: (when?: number) => void };
+                  let deferredAdmission = false;
+                  if (hooks?.onDone) {
+                    try {
+                      const listenOpts = _ObjectCreate(null) as AddEventListenerOptions;
+                      listenOpts.once = true;
+                      if (_EventTargetAddEventListener) {
+                        _ReflectApply(_EventTargetAddEventListener, resNode, ["ended", finishAdmission, listenOpts]);
+                        deferredAdmission = true;
+                      } else if (typeof (resNode as { addEventListener?: unknown }).addEventListener === "function") {
+                        (resNode as EventTarget).addEventListener("ended", finishAdmission, listenOpts);
+                        deferredAdmission = true;
+                      }
+                    } catch {
+                      deferredAdmission = false;
+                    }
+                  }
+                  if (!deferredAdmission) finishAdmission();
+                  if (stolenStopTime !== null) {
+                    stopTimeoutNodeEarly(releaseTimeoutNode, stolenStopTime + 0.05);
+                  }
+                } else {
+                  finishAdmission();
+                }
+                return resNode;
               }
             : onended;
+        const wtTriggerId = isWavetableEntry ? _Symbol("wt-trigger") : null;
+        if (wtTriggerId) _ReflectApply(_SetAdd, activeWavetableTriggerIds, [wtTriggerId]);
+        let wtSettled = false;
+        const releaseWavetableTrigger = () => {
+          if (!wtTriggerId || wtSettled) return;
+          wtSettled = true;
+          settleWavetableTrigger(wtTriggerId);
+        };
         let res: unknown;
         try {
           res = _ReflectApply(orig, this, [t, safeVal, wrappedOnEnded, cps]);
         } catch (err) {
+          releaseWavetableTrigger();
           finishAdmission();
           throw err;
         }
         const onHandle = curOpts?.onVoiceHandle;
         const onAdmissionHandle = hooks?.onHandle;
+        const finalizeHandle = (h: unknown, isAsync: boolean): unknown => {
+          if (!h || typeof h !== "object") {
+            releaseWavetableTrigger();
+            finishAdmission();
+            return h;
+          }
+          patchWorkletSourceStop(h);
+          patchNoopSourceStop(h);
+          patchOneSourceEnded(h, wrappedOnEnded);
+          capSampleHandleStop(h, t, safeVal);
+          patchStolenVoiceRelease(h);
+          if (isAsync) {
+            const lateNow = getLateTriggerNow(h, t);
+            if (lateNow !== null) {
+              try {
+                (h as { stop?: (at: number) => void }).stop?.(lateNow);
+              } catch {
+                /* ignore */
+              }
+              releaseWavetableTrigger();
+              finishAdmission();
+              return undefined;
+            }
+          }
+          const admitted = onAdmissionHandle ? onAdmissionHandle(h) !== false : true;
+          if (!admitted) {
+            releaseWavetableTrigger();
+            finishAdmission();
+            return undefined;
+          }
+          if (isWavetableEntry) {
+            claimHandleWavetableWorklets(h);
+            releaseWavetableTrigger();
+          }
+          applyManagedCutGroup(h);
+          if (onHandle) onHandle(h);
+          return h;
+        };
         if (res && typeof (res as PromiseLike<unknown>).then === "function") {
           return _ReflectApply(_PromiseThen, res as Promise<unknown>, [
-            (h: unknown) => {
-              if (!h || typeof h !== "object") {
-                finishAdmission();
-                return h;
-              }
-              patchWorkletSourceStop(h);
-              patchNoopSourceStop(h);
-              patchOneSourceEnded(h, wrappedOnEnded);
-              capSampleHandleStop(h, t, safeVal);
-              const admitted = onAdmissionHandle ? onAdmissionHandle(h) !== false : true;
-              if (admitted) applyManagedCutGroup(h);
-              if (onHandle) onHandle(h);
-              return h;
-            },
+            (h: unknown) => finalizeHandle(h, true),
             (err: unknown) => {
+              releaseWavetableTrigger();
               finishAdmission();
               throw err;
             },
           ]);
         }
-        if (!res || typeof res !== "object") {
-          finishAdmission();
-          return res;
-        }
-        patchWorkletSourceStop(res);
-        patchNoopSourceStop(res);
-        patchOneSourceEnded(res, wrappedOnEnded);
-        capSampleHandleStop(res, t, safeVal);
-        const admitted = onAdmissionHandle ? onAdmissionHandle(res) !== false : true;
-        if (admitted) applyManagedCutGroup(res);
-        if (onHandle) onHandle(res);
-        return res;
+        return finalizeHandle(res, false);
       };
       _ReflectApply(_WeakSetAdd, wrappedSoundTriggers, [wrapped]);
       const wrappedEntry: Record<string, unknown> = {};
@@ -5445,17 +5642,54 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
   // `performance.timing`, `performance.navigation`) so untrusted Epoch 1 code cannot define
   // non-configurable own properties or cross-epoch expandos that persist across epochs.
   const sealHostSingleton = (obj: unknown): void => {
-    if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
+    if (_ObjectIs(obj, null) || _ObjectIs(obj, undefined)) return;
+    if (typeof obj !== "object" && typeof obj !== "function" && typeof obj !== "undefined") return;
     if (obj === target || obj === objectProto) return;
-    const keys = _ReflectOwnKeys(obj);
+    const keys = _ReflectOwnKeys(obj as object);
     for (let i = 0; i < keys.length; i++) {
-      lockBuiltinDescriptor(obj, keys[i]);
+      lockBuiltinDescriptor(obj as object, keys[i]);
     }
     try {
-      if (_ObjectIsExtensible(obj)) _ObjectPreventExtensions(obj);
+      if (_ObjectIsExtensible(obj as object)) _ObjectPreventExtensions(obj as object);
     } catch {
       /* ignore non-extensible or exotic host singleton */
     }
+  };
+  const sealProtoAndObject = (obj: unknown): void => {
+    if (_ObjectIs(obj, null) || _ObjectIs(obj, undefined)) return;
+    if (typeof obj !== "object" && typeof obj !== "function" && typeof obj !== "undefined") return;
+    try {
+      const proto = _ObjectGetPrototypeOf(obj as object) as object | null;
+      if (proto && proto !== objectProto) sealHostSingleton(proto);
+    } catch {
+      /* ignore */
+    }
+    sealHostSingleton(obj);
+  };
+  const sealBaselineStyleSheet = (sheet: unknown): void => {
+    if (!sheet || typeof sheet !== "object") return;
+    const sRec = sheet as Record<string, unknown>;
+    try { sealProtoAndObject(sRec.media); } catch { /* ignore */ }
+    try {
+      const rules = sRec.cssRules as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+      if (rules && typeof rules === "object") {
+        sealProtoAndObject(rules);
+        const rn = typeof rules.length === "number" && rules.length > 0 ? (rules.length > 256 ? 256 : rules.length) : 0;
+        for (let ri = 0; ri < rn; ri++) {
+          let rule: unknown;
+          try {
+            rule = typeof rules.item === "function" ? rules.item(ri) : rules[ri];
+          } catch {
+            continue;
+          }
+          if (rule && typeof rule === "object") {
+            try { sealProtoAndObject((rule as Record<string, unknown>).style); } catch { /* ignore */ }
+            sealProtoAndObject(rule);
+          }
+        }
+      }
+    } catch { /* ignore */ }
+    sealProtoAndObject(sheet);
   };
   const MAX_BASELINE_DOM_DEPTH = 64;
   const MAX_BASELINE_DOM_NODES = 4096;
@@ -5470,6 +5704,9 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     try { sealHostSingleton(rec.classList); } catch { /* ignore */ }
     try { sealHostSingleton(rec.part); } catch { /* ignore */ }
     try { sealHostSingleton(rec.dataset); } catch { /* ignore */ }
+    try { sealProtoAndObject(rec.blocking); } catch { /* ignore */ }
+    try { sealProtoAndObject(rec.focusGroup); } catch { /* ignore */ }
+    try { sealBaselineStyleSheet(rec.sheet); } catch { /* ignore */ }
     try {
       const attrs = rec.attributes as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
       if (attrs && typeof attrs === "object") {
@@ -5590,7 +5827,21 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
         sealHostSingleton(tl);
       }
     } catch { /* ignore */ }
-    try { sealHostSingleton(docRec.styleSheets); } catch { /* ignore */ }
+    try {
+      const sheets = docRec.styleSheets as { length?: number; item?: (i: number) => unknown; [i: number]: unknown } | undefined;
+      if (sheets && typeof sheets === "object") {
+        const sn = typeof sheets.length === "number" && sheets.length > 0 ? (sheets.length > 64 ? 64 : sheets.length) : 0;
+        for (let si = 0; si < sn; si++) {
+          try {
+            const sheet = typeof sheets.item === "function" ? sheets.item(si) : sheets[si];
+            sealBaselineStyleSheet(sheet);
+          } catch {
+            /* ignore */
+          }
+        }
+        sealHostSingleton(sheets);
+      }
+    } catch { /* ignore */ }
     try {
       const getSel = docRec.getSelection;
       if (typeof getSel === "function") {
@@ -5617,10 +5868,12 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
       "featurePolicy",
       "permissionsPolicy",
       "fragmentDirective",
+      "customElementRegistry",
+      "fonts",
     ] as const) {
       try {
         const coll = docRec[collKey];
-        if (coll !== null && coll !== undefined) {
+        if (!_ObjectIs(coll, null) && !_ObjectIs(coll, undefined)) {
           const collProto = _ObjectGetPrototypeOf(coll) as object | null;
           if (collProto && collProto !== objectProto) sealHostSingleton(collProto);
           sealHostSingleton(coll);

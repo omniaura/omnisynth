@@ -5,7 +5,9 @@
  */
 
 import {
+  estimateWorkletPayloadBytes,
   isProtectedWorkletPort,
+  MAX_WORKLET_PROCESSOR_OPTIONS_BYTES,
   registerProtectedWorkletPort,
   registerWorkletPortBridge,
   sanitizeUntrustedStructuredClone,
@@ -84,13 +86,6 @@ const _ArrayBufferProto = ArrayBuffer.prototype;
 const _abByteLengthGet = _ObjectGetOwnPropertyDescriptor(_ArrayBufferProto, "byteLength")?.get;
 const _typedArrayProto = typeof Uint8Array !== "undefined" ? (_ObjectGetPrototypeOf(Uint8Array.prototype) as object | null) : null;
 const _typedArrayLenGet = _typedArrayProto ? _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "length")?.get : undefined;
-const _typedArrayByteLengthGet = _typedArrayProto ? _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "byteLength")?.get : undefined;
-const _dvByteLengthGet =
-  typeof DataView !== "undefined" ? _ObjectGetOwnPropertyDescriptor(DataView.prototype, "byteLength")?.get : undefined;
-const _BlobSizeGet =
-  typeof Blob !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Blob.prototype, "size")?.get : undefined;
-const _ErrorProto = Error.prototype;
-const _ObjectIsPrototypeOf = Object.prototype.isPrototypeOf;
 const _BaseAudioContextWorkletGet =
   typeof BaseAudioContext !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(BaseAudioContext.prototype, "audioWorklet")?.get
@@ -249,141 +244,6 @@ function closeTransferredPorts(ports: unknown): boolean {
   return true;
 }
 
-function estimateWorkletMessageBytes(root: unknown, limit: number): number {
-  let total = 0;
-  let visited = 0;
-  const seen = new _WeakSet<object>();
-  const walk = (v: unknown, depth: number): void => {
-    if (v === null || v === undefined) return;
-    if (++visited > 64 || depth > 4) {
-      // The walk did not measure the complete payload; fail closed.
-      total = limit + 1;
-      return;
-    }
-    if (total > limit) return;
-    if (typeof v === "string") {
-      total += v.length * 2;
-      return;
-    }
-    if (typeof v !== "object") return;
-    if (_ReflectApply(_WeakSetHas, seen, [v])) return;
-    _ReflectApply(_WeakSetAdd, seen, [v]);
-    if (_abByteLengthGet) {
-      try {
-        const abLen = _ReflectApply(_abByteLengthGet, v, []) as number;
-        if (_isFinite(abLen) && abLen > 0) {
-          total += abLen;
-          return;
-        }
-      } catch {
-        /* not an ArrayBuffer */
-      }
-    }
-    if (_typedArrayByteLengthGet) {
-      try {
-        const taLen = _ReflectApply(_typedArrayByteLengthGet, v, []) as number;
-        if (_isFinite(taLen) && taLen > 0) {
-          total += taLen;
-          return;
-        }
-      } catch {
-        /* not a TypedArray */
-      }
-    }
-    if (_dvByteLengthGet) {
-      try {
-        const dvLen = _ReflectApply(_dvByteLengthGet, v, []) as number;
-        if (_isFinite(dvLen) && dvLen > 0) {
-          total += dvLen;
-          return;
-        }
-      } catch {
-        /* not a DataView */
-      }
-    }
-    if (_BlobSizeGet) {
-      try {
-        const blobSize = _ReflectApply(_BlobSizeGet, v, []) as number;
-        if (_isFinite(blobSize) && blobSize > 0) {
-          total += blobSize;
-          return;
-        }
-      } catch {
-        /* not a Blob */
-      }
-    }
-    if (_MapSizeGet) {
-      try {
-        const mSize = _ReflectApply(_MapSizeGet, v, []) as number;
-        if (mSize > 64) {
-          total = limit + 1;
-          return;
-        }
-        const mIter = _ReflectApply(_MapEntries, v, []) as IterableIterator<[unknown, unknown]>;
-        for (;;) {
-          const step = _ReflectApply(_MapIterNext, mIter, []) as IteratorResult<[unknown, unknown]>;
-          if (step.done) break;
-          walk(step.value[0], depth + 1);
-          if (total > limit) return;
-          walk(step.value[1], depth + 1);
-          if (total > limit) return;
-        }
-      } catch {
-        /* not a Map */
-      }
-    }
-    try {
-      const sIter = _ReflectApply(_SetValues, v, []) as IterableIterator<unknown>;
-      let sCount = 0;
-      for (;;) {
-        const step = _ReflectApply(_SetIterNext, sIter, []) as IteratorResult<unknown>;
-        if (step.done) break;
-        if (++sCount > 64) {
-          total = limit + 1;
-          return;
-        }
-        walk(step.value, depth + 1);
-        if (total > limit) return;
-      }
-    } catch {
-      /* not a Set */
-    }
-    if (_ReflectApply(_ObjectIsPrototypeOf, _ErrorProto, [v])) {
-      try {
-        walk((v as Error).message, depth + 1);
-        walk((v as Error).stack, depth + 1);
-        walk((v as Error & { cause?: unknown }).cause, depth + 1);
-      } catch {
-        total = limit + 1;
-        return;
-      }
-      if (total > limit) return;
-    }
-    let keys: string[];
-    try {
-      keys = _ObjectKeys(v);
-    } catch {
-      total = limit + 1;
-      return;
-    }
-    if (keys.length > 64) {
-      total = limit + 1;
-      return;
-    }
-    for (let i = 0; i < keys.length; i++) {
-      try {
-        walk((v as Record<string, unknown>)[keys[i]], depth + 1);
-      } catch {
-        total = limit + 1;
-        return;
-      }
-      if (total > limit) return;
-    }
-  };
-  walk(root, 0);
-  return total;
-}
-
 function ensureWorkletPortBridge(node: object, realPort: MessagePort): MessagePort {
   const existing = _ReflectApply(_WorkletWeakMapGet, userBridgedWorkletPorts, [node]) as MessagePort | undefined;
   if (existing) return existing;
@@ -427,7 +287,7 @@ function ensureWorkletPortBridge(node: object, realPort: MessagePort): MessagePo
       if (closeTransferredPorts(rawPorts)) return;
       if (fromWorkletCount >= MAX_WORKLET_TO_MAIN_MESSAGES) return;
       const data = _MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, ev, []) : (ev as MessageEvent).data;
-      const msgBytes = estimateWorkletMessageBytes(data, MAX_WORKLET_TO_MAIN_MSG_BYTES);
+      const msgBytes = estimateWorkletPayloadBytes(data, MAX_WORKLET_TO_MAIN_MSG_BYTES, 64, 4);
       fromWorkletCount++;
       if (msgBytes > MAX_WORKLET_TO_MAIN_MSG_BYTES || fromWorkletBytes + msgBytes > MAX_WORKLET_TO_MAIN_TOTAL_BYTES) {
         return;
@@ -6740,10 +6600,33 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           }
           const rawProcOpts = rec.processorOptions;
           if (rawProcOpts !== undefined) {
-            clean.processorOptions = sanitizeUntrustedStructuredClone(
+            const preProcBytes = estimateWorkletPayloadBytes(
+              rawProcOpts,
+              MAX_WORKLET_PROCESSOR_OPTIONS_BYTES,
+              4096,
+              8,
+            );
+            if (preProcBytes > MAX_WORKLET_PROCESSOR_OPTIONS_BYTES) {
+              throw new _RangeError(
+                `AudioWorkletNode processorOptions exceeds maximum ${MAX_WORKLET_PROCESSOR_OPTIONS_BYTES} bytes.`,
+              );
+            }
+            const safeProcOpts = sanitizeUntrustedStructuredClone(
               rawProcOpts,
               "AudioWorkletNode processorOptions",
             );
+            const postProcBytes = estimateWorkletPayloadBytes(
+              safeProcOpts,
+              MAX_WORKLET_PROCESSOR_OPTIONS_BYTES,
+              4096,
+              8,
+            );
+            if (postProcBytes > MAX_WORKLET_PROCESSOR_OPTIONS_BYTES) {
+              throw new _RangeError(
+                `AudioWorkletNode processorOptions exceeds maximum ${MAX_WORKLET_PROCESSOR_OPTIONS_BYTES} bytes.`,
+              );
+            }
+            clean.processorOptions = safeProcOpts;
           }
           chCount = sanitizeAudioNodeOptions(rec, clean);
           if (clean.channelCountMode !== undefined) {

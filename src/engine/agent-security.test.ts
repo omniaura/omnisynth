@@ -655,6 +655,35 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       ),
       false,
     );
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const { confirmBridgeToolCall } = await import("../lib/bridge");
+    const longLink = `https://share.omnisynth.music/project/#p=${"a".repeat(600)}`;
+    const fullLinkPrompt = formatProjectToolConfirm("import_project_link", { confirm: true, link: longLink });
+    assert.ok(fullLinkPrompt && fullLinkPrompt.includes(longLink), "confirmation prompt must display the complete project link without truncation");
+    assert.throws(
+      () => confirmBridgeToolCall("new_project", { confirm: true }),
+      /did not approve this project action/i,
+      "bridge new_project must fail closed without user confirmation",
+    );
+    assert.throws(
+      () => confirmBridgeToolCall("import_project_link", { confirm: true, link: longLink }),
+      /did not approve this project action/i,
+      "bridge import_project_link must fail closed without user confirmation",
+    );
+    assert.throws(
+      () => confirmBridgeToolCall("import_project_link", { confirm: true, link: longLink }, () => false),
+      /did not approve this project action/i,
+    );
+    let sawFullBridgePrompt = "";
+    confirmBridgeToolCall("import_project_link", { confirm: true, link: longLink }, (msg) => {
+      sawFullBridgePrompt = msg;
+      return true;
+    });
+    assert.ok(sawFullBridgePrompt.includes("An external bridge client") && sawFullBridgePrompt.includes(longLink));
+    const bridgeSrc = readFileSync(resolve(process.cwd(), "src", "lib", "bridge.ts"), "utf8");
+    assert.match(bridgeSrc, /confirmBridgeToolCall\(toolName,\s*toolArgs\);/);
+
     const { engine } = await import("./engine");
     const origInit = engine.init.bind(engine);
     engine.init = async () => {};

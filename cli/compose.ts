@@ -186,7 +186,7 @@ function tempoLine(opts: ComposeOptions): string {
     const bars = Math.max(1, Math.round(opts.seconds * bpmToCps(opts.bpm, meter)));
     parts.push(`At this tempo ${opts.seconds} s is ${bars} cycles (bars): make the arrangement exactly ${bars} cycles long (e.g. arrange() section lengths summing to ${bars}); the render is cut at ${opts.seconds} s.`);
   }
-  parts.push(`Target length: about ${opts.seconds} s; give it an arrangement that changes over that time (intro, development, peak, outro) using <...> alternation, .mask(), arrange() or slow sequencing of sections.`);
+  parts.push(`Target length: about ${opts.seconds} s; give it an arrangement that changes over that time (intro, development, peak, outro) using arrange() or per-cycle gain, e.g. .mul(gain("<0 0 1 1>")) to enter on bar 3 of a four-bar phrase.`);
   return parts.join(" ");
 }
 

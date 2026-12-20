@@ -24,7 +24,7 @@ import * as soundfonts from "@strudel/soundfonts";
 import * as Tone from "tone";
 import { AudioEngine, type SongFile } from "../../src/engine/engine";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS } from "../../src/engine/presets";
-import { registerLibraryPatches } from "../../src/library";
+import { registerLibraryPatches } from "../../src/library/register";
 import { installAudioAllocationGuards, lockWebAudioPrototypes, postHostWorkletStop } from "../../shared/audio-budget.ts";
 import {
   REUSED_FRAME_BLOCKED_OBSERVERS,

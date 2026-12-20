@@ -9,12 +9,12 @@ import type { SongFile } from "../src/engine/engine.ts";
 import { registerLibraryPatches } from "../src/library/register.ts";
 import { INSTRUMENT_PRESETS, SYNTH_TYPES } from "../src/engine/presets.ts";
 import { fetchChannels, invokeRender, openRenderHost, type RenderHost } from "./browser.ts";
-import { applyFades, clampFiniteSample, integratedLoudness, normalizeLoudness, round, samplePeak, toDb, type NormalizeReport } from "./dsp.ts";
+import { applyFades, clampFiniteSample, integratedLoudness, round, samplePeak, toDb } from "./dsp.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { directiveBanks, renderUrlPolicy, resolveBanks } from "./samples.ts";
 import { encodeWav, type BitDepth } from "./wav.ts";
 import { applyFx, directiveMix, hasOrbitFx, type MixConfig } from "./mixchain.ts";
-import { monoBelow } from "./master.ts";
+import { monoBelow, normalizeForExport } from "./master.ts";
 
 export const MAX_SONG_FILE_BYTES = 16 * 1024 * 1024;
 export const MAX_STRUDEL_FILE_BYTES = 1 * 1024 * 1024;
@@ -521,7 +521,7 @@ export interface FileReport {
   bitDepth: number;
   peakDb: number;
   lufs: number;
-  normalize?: NormalizeReport;
+  normalize?: ReturnType<typeof normalizeForExport>;
   /** Why the written format differs from the requested one. */
   note?: string;
 }
@@ -557,14 +557,14 @@ export interface RenderReport {
 
 function finish(channels: Float32Array[], sampleRate: number, path: string, opts: RenderOptions, master?: Float32Array): { report: FileReport; envelope?: Float32Array } {
   applyFades(channels, sampleRate, opts.fadeIn ?? 0, opts.fadeOut ?? 0);
-  let normalize: NormalizeReport | undefined;
+  let normalize: ReturnType<typeof normalizeForExport> | undefined;
   let envelope: Float32Array | undefined;
   if (master) {
     // Stems get the mix's exact per-sample gain (normalize gain and limiter), so they sum to it.
     for (const c of channels) for (let i = 0; i < c.length; i++) c[i] *= master[i] ?? 1;
   } else if (opts.normalize !== undefined) {
     envelope = new Float32Array(channels[0].length).fill(1);
-    normalize = normalizeLoudness(channels, sampleRate, opts.normalize, opts.ceiling ?? -1, envelope);
+    normalize = normalizeForExport(channels, sampleRate, opts.normalize, opts.ceiling ?? -1, envelope);
   }
   // Anything still above full scale here (an unnormalized render, a mix chain that boosted it,
   // or a stem whose peaks other stems cancel in the mix) would clip in integer WAV, so it is
@@ -932,7 +932,8 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       const orbitFxActive = hasOrbitFx(mixConfig);
       // Per-orbit passes apply a voice limit on their own, so with a finite limit their sum would
       // keep voices the main render stole.
-      if (orbitFxActive && r.maxPolyphony != null && Number.isFinite(r.maxPolyphony) && r.maxPolyphony > 0 && r.maxPolyphony < 1e9) throw new Error("orbit mix-chain settings cannot be combined with --max-polyphony / setMaxPolyphony(): each orbit would apply the voice limit on its own; use master settings, or render without a voice limit");
+      const capped = r.maxPolyphony != null && Number.isFinite(r.maxPolyphony) && r.maxPolyphony > 0 && r.maxPolyphony < 1e9;
+      if (orbitFxActive && capped) throw new Error("orbit mix-chain settings cannot be combined with --max-polyphony / setMaxPolyphony(): each orbit would apply the voice limit on its own; use master settings, or render without a voice limit");
       if (opts.stems || orbitFxActive) {
         const stereoBudgetBytes = maxRenderStereoBytes();
         const channelBytes = (chs: Float32Array[]) => chs.reduce((sum, c) => sum + c.byteLength, 0);
@@ -944,9 +945,11 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
             throw new Error(`render with ${r.orbits.length} stems exceeds host stereo PCM memory limit (${(stereoBudgetBytes / 1024 ** 3).toFixed(2)} GiB); render a shorter window or omit --stems`);
           }
         }
-        // When orbit FX is active, replace `mix` with the running sum of processed orbits so
-        // non-stem renders stream one orbit at a time (2x peak memory instead of (orbits+1)x).
-        if (orbitFxActive) {
+        // Independent synth passes can diverge (e.g. chord voicings). Use the actual
+        // stems as the pre-master mix. Keep the full pass when voice allocation
+        // depends on the entire arrangement or the renderer dropped notes.
+        const sumOrbits = orbitFxActive || (!capped && !r.stolenVoices && !r.skippedVoices && r.orbits.length > 0);
+        if (sumOrbits) {
           for (const c of mix) c.fill(0);
         }
         for (const orbit of r.orbits) {
@@ -956,8 +959,10 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
           if (!s.ok) throw new Error(`stem for orbit ${orbit} failed: ${s.error}`);
           const channels = await withWatchdog(fetchChannels(host.page, "stem", s.frames), opts, `stem ${orbit} transfer`, host, renderDeadlineMs);
           await withWatchdog(invokeRender(host.page, "release", "stem"), opts, `stem ${orbit} release`, host, renderDeadlineMs);
-          if (orbitFxActive) {
-            const fx = mixConfig!.orbits![String(orbit)];
+          if (sumOrbits) {
+            if (s.frames !== r.frames) throw new Error("stem length differs from the mix");
+            if (!orbitFxActive && (s.stolenVoices || s.skippedVoices)) throw new Error("stem dropped voices during export");
+            const fx = mixConfig?.orbits?.[String(orbit)];
             if (fx) mixDone.orbits[String(orbit)] = applyFx(channels, sampleRate, fx);
             for (let ch = 0; ch < mix.length; ch++) {
               const dst = mix[ch];

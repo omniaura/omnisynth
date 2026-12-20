@@ -13,9 +13,9 @@
  * same output and the report says what changed and why.
  */
 import { maxDecodedBytes } from "./analyze.ts";
-import { applyGain, clampFiniteSample, integratedLoudness, limit, round, samplePeak, toDb } from "./dsp.ts";
+import { applyGain, clampFiniteSample, integratedLoudness, limit, normalizeLoudness, round, samplePeak, toDb } from "./dsp.ts";
 import { bassHarmonicSupport } from "./mixcheck.ts";
-import { applyFilters, biquad, type Biquad, butterworth, filtered, linkwitzRiley, loudnessStats, MAX_RMS_ENVELOPE_STEPS, mono, rmsEnvelope, spectralFrames, thirdOctaveLtas, tilt, truePeakDb, REFERENCE_TILT } from "./spectrum.ts";
+import { applyFilters, biquad, type Biquad, butterworth, filtered, linkwitzRiley, loudnessStats, MAX_RMS_ENVELOPE_STEPS, MAX_TRUE_PEAK_SAMPLES, mono, rmsEnvelope, spectralFrames, thirdOctaveLtas, tilt, truePeakDb, REFERENCE_TILT } from "./spectrum.ts";
 
 // ---------------------------------------------------------------- processors
 
@@ -237,6 +237,40 @@ export function truePeakLimit(channels: Float32Array[], sampleRate: number, ceil
     ceil -= Math.max(0.05, tp - ceilingDb);
   }
   return { limiterDb: round(limiterDb, 2), truePeakDb: tp };
+}
+
+/** Measure per channel so long exports can stay within the meter's sample budget. */
+function exportPeakDb(channels: Float32Array[]): number {
+  let peak = -180;
+  for (const channel of channels) {
+    for (let start = 0; start < channel.length; start += MAX_TRUE_PEAK_SAMPLES - 24) {
+      // Overlap by the interpolation kernel so joins retain their neighbours.
+      const block = channel.subarray(start, start + MAX_TRUE_PEAK_SAMPLES);
+      peak = Math.max(peak, truePeakDb([block]));
+      if (start + block.length === channel.length) break;
+    }
+  }
+  return peak;
+}
+
+/** Preserve the limiter's dynamics and stereo balance. A final linked trim also
+ * goes into the stem envelope, so recombining stems reproduces the mix. */
+export function normalizeForExport(channels: Float32Array[], sampleRate: number, targetLufs: number, ceilingDb = -1, envelope?: Float32Array) {
+  const report = normalizeLoudness(channels, sampleRate, targetLufs, ceilingDb, envelope);
+  const peak = exportPeakDb(channels);
+  const trim = round(Math.max(0, peak - ceilingDb + 0.05));
+  if (!trim) return { ...report, truePeakTrimDb: 0, outputTruePeakDb: peak };
+
+  const gain = Math.pow(10, -trim / 20);
+  applyGain(channels, gain);
+  if (envelope) applyGain([envelope], gain);
+  return {
+    ...report,
+    truePeakTrimDb: trim,
+    outputTruePeakDb: exportPeakDb(channels),
+    outputPeakDb: round(Math.max(-180, toDb(samplePeak(channels)))),
+    outputLufs: round(Math.max(-180, integratedLoudness(channels, sampleRate))),
+  };
 }
 
 /** Stateful biquad cascade for O(blockSize) streaming Linkwitz-Riley splitting. */

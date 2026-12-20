@@ -131,3 +131,23 @@ test("Pass 61: truePeakDb enforces sample-count cap and stays fast on constant-a
   assert.ok(Number.isFinite(tp) && tp > 0 && tp < 3, `unexpected square-wave true peak: ${tp}`);
   assert.ok(elapsedMs < 1500, `truePeakDb took too long on dense square wave: ${elapsedMs.toFixed(1)}ms`);
 });
+
+test("normalized exports protect intersample peaks and apply the same trim to stems", async () => {
+  const { normalizeForExport } = await import("../master.ts");
+  // Quarter-rate sine offset by 45 degrees hides its crests between samples.
+  const dry = Float32Array.from({ length: sr }, (_, i) => i < sr / 8 ? (i % 4 < 2 ? 0.75 : -0.75) : 0);
+  const channels = [dry.slice(), dry.map(v => v * 0.5)];
+  const envelope = new Float32Array(sr).fill(1);
+  const report = normalizeForExport(channels, sr, -2, -1, envelope);
+  assert.ok(truePeakDb(channels) <= -1);
+  assert.ok(report.truePeakTrimDb > 0);
+  assert.equal(report.outputTruePeakDb, truePeakDb(channels));
+  assert.equal(report.outputLufs, Number(integratedLoudness(channels, sr).toFixed(2)));
+  for (let i = 0; i < sr; i++) {
+    assert.ok(Math.abs(dry[i] * envelope[i] - channels[0][i]) < 1e-6);
+    assert.equal(channels[1][i], channels[0][i] * 0.5);
+  }
+  const quiet = [sine(1, 0.1)];
+  assert.equal(normalizeForExport(quiet, sr, -20).truePeakTrimDb, 0);
+  assert.equal(normalizeForExport([new Float32Array(sr)], sr, -14).silent, true);
+});

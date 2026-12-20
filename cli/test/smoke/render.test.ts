@@ -199,13 +199,14 @@ stack(
   s("sbd*4").duckorbit(3).duckdepth(0.8).gain(0.9).orbit(1),
   s("white*8").hpf(800).decay(0.05).sustain(0).gain(0.3).orbit(2),
   note("<c2 eb2>").s("sawtooth").lpf(600).room(0.4).sustain(0.8).gain(0.3).orbit(3),
-  s("crackle*8").density(0.1).gain(0.4).orbit(4)
+  s("crackle*8").density(0.1).gain(0.4).orbit(4),
+  chord("<Dm9 Bb^7 Gm9 A7b9>").voicing().s("sawtooth").lpf(900).gain(0.12).orbit(5)
 )`,
   );
   const out = join(dir, "mixdown.wav");
-  const r = await renderInput(loadInput(file), { out, cycles: 6, stems: true, normalize: -12, fadeOut: 1, host, seed: 9 });
+  const r = await renderInput(loadInput(file), { out, cycles: 6, stems: true, bitDepth: 24, normalize: -12, fadeOut: 1, host, seed: 9 });
   assert.equal(r.ok, true, r.error ?? "");
-  assert.deepEqual(r.stems?.map((s) => s.orbit), [1, 2, 3, 4]);
+  assert.deepEqual(r.stems?.map((s) => s.orbit), [1, 2, 3, 4, 5]);
   for (const s of r.stems ?? []) assert.ok(s.lufs > -60, `orbit ${s.orbit} stem is silent (${s.lufs} LUFS)`);
   const mix = decodeWav(new Uint8Array(readFileSync(out))).channels;
   const stems = (r.stems ?? []).map((s) => decodeWav(new Uint8Array(readFileSync(s.path))).channels);
@@ -220,7 +221,7 @@ stack(
     }
   }
   const residualDb = 10 * Math.log10(err / sig);
-  assert.ok(residualDb < -50, `stems differ from the mix by ${residualDb.toFixed(1)} dB`);
+  assert.ok(residualDb < -100, `stems differ from the mix by ${residualDb.toFixed(1)} dB`);
 });
 
 const hasFfmpeg = (() => {
@@ -314,4 +315,13 @@ test("Tone discovers and renders the desktop 909 patch without synth fallback", 
   assert.doesNotMatch((result.logs ?? []).join("\n"), /unsupported instrument/i);
   const wav = decodeWav(new Uint8Array(readFileSync(out)));
   assert.ok(wav.channels[0].some(sample => Math.abs(sample) > 0.01));
+});
+
+test("the shared Producer example renders drums, bass and lead on separate orbits", async () => {
+  const { STRUDEL_SYSTEM } = await import("../../../src/agent/instructions.ts");
+  const code = STRUDEL_SYSTEM.split("\n").find(line => line.startsWith("Example: "))?.slice(9);
+  assert.ok(code);
+  const check = await checkStrudel(code, { host, cycles: 4, seed: 1 });
+  assert.ok(check.ok, check.error ?? "");
+  assert.deepEqual(check.orbits, [1, 2, 3]);
 });

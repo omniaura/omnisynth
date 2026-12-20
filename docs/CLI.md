@@ -98,8 +98,8 @@ omnisynth render <file.strudel|.js|.omnisynth.json> --out track.wav [flags]
 | `--fade-in S` / `--fade-out S` | Sine fades, applied before normalization |
 | `--tail S` | Extra seconds after the last onset so reverb and delay tails ring out |
 | `--normalize LUFS` | Normalize integrated loudness (ITU-R BS.1770-4, K-weighted, gated) to the target, then peak-limit; see [Loudness](#loudness) |
-| `--ceiling dBFS` | Limiter ceiling with `--normalize`, default -1 |
-| `--stems` | Also write one WAV per Strudel orbit: `track.orbit1.wav`, `track.orbit2.wav`, …. Each orbit renders separately with the same voices and random streams, ducking from other orbits still applied, and the mix's exact per-sample gain (normalize + limiter), so the stems sum to the mix |. Stems from an earlier render that this one did not produce are removed, and `track.stems.json` lists what was written (mixcheck reads it). A stem that peaks above full scale on its own is written as 32-bit float instead of clipping
+| `--ceiling dBTP` | Measured true-peak ceiling with `--normalize`, default -1 |
+| `--stems` | Also write one WAV per Strudel orbit: `track.orbit1.wav`, `track.orbit2.wav`, …. Each orbit renders separately with the same voices and random streams, ducking from other orbits still applied, and the mix's exact per-sample gain (normalize + limiter), so the stems sum to the pre-master mix within quantization error. A voice limit or dropped notes keep the full render and can prevent a match. Stems from an earlier render that this one did not produce are removed, and `track.stems.json` lists what was written (mixcheck reads it). A stem that peaks above full scale on its own is written as 32-bit float instead of clipping
 | `--mix FILE` | Post-render mix chain: per-orbit and master EQ, exciter, saturation, compression, mono-below, width ([render mix chain](#the-render-mix-chain---mix-mix---mono-below)); an `@mix` comment in the file works too |
 | `--mono-below HZ` | Make the mix mono below this frequency before `--normalize` |
 | `--strict` | Exit 1 when any note was dropped or any sample failed to load (the WAV is still written) |
@@ -408,18 +408,21 @@ the same Chromium (the Playwright cache, `PLAYWRIGHT_BROWSERS_PATH` or
 normalization: it measures BS.1770-4 loudness (K-weighting, 400 ms blocks with
 75 % overlap, -70 LUFS absolute gate, -10 LU relative gate), applies the gain
 to reach the target, then runs a deterministic stereo-linked look-ahead peak
-limiter (5 ms look-ahead, 60 ms release) to keep sample peaks at or below
-`--ceiling` (default -1 dBFS), re-measures and repeats (three passes, with
-measurements rounded to 0.01 LU so the result is reproducible). The report lists input/output LUFS, total gain and the deepest
-limiter gain reduction; if that is more than ~6 dB, lower the loudest layer
-(usually the kick) rather than pushing the target. Common targets: -14
-(streaming/web video), -16 (podcasts/spoken word beds), -23 (broadcast).
-Sample peak is reported, not true peak.
+limiter (5 ms look-ahead, 60 ms release). Up to three passes use measurements
+rounded to 0.01 LU. Finally the same 4× true-peak meter as `mixcheck` measures
+intersample peaks. If needed, a linked gain trim brings the mix below
+`--ceiling` (default −1 dBTP) with 0.05 dB of margin. This can leave the
+output quieter than the target. Stems receive the same trim.
+
+The report separates makeup gain, deepest limiter reduction, final
+`truePeakTrimDb`, sample peak and `outputTruePeakDb` before WAV quantization.
+Use `mixcheck` on the saved file to check the encoded result. The meter
+samples fewer positions on sustained dense signals. If limiter reduction
+exceeds 6 dB, try lowering the loudest layer before increasing the target.
 
 ## Agentic mixing
 
-An agent cannot hear the track it writes. These commands turn audio into text
-it can act on: measurements with bar numbers and Strudel-phrased fixes
+Use listening comparisons alongside measurements with bar numbers and Strudel-phrased fixes
 (`mixcheck`), what a phone speaker does to the mix (`phone`), a deterministic
 mastering chain that reports what it changed (`master`), a listening model's
 critique with timestamps (`listen`), and a plain summary of what is where

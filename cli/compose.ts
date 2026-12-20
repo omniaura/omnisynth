@@ -186,7 +186,7 @@ function tempoLine(opts: ComposeOptions): string {
     const bars = Math.max(1, Math.round(opts.seconds * bpmToCps(opts.bpm, meter)));
     parts.push(`At this tempo ${opts.seconds} s is ${bars} cycles (bars): make the arrangement exactly ${bars} cycles long (e.g. arrange() section lengths summing to ${bars}); the render is cut at ${opts.seconds} s.`);
   }
-  parts.push(`Target length: about ${opts.seconds} s; give it an arrangement that changes over that time (intro, development, peak, outro) using <...> alternation, .mask(), arrange() or slow sequencing of sections.`);
+  parts.push(`Target length: about ${opts.seconds} s; give it an arrangement that changes over that time (intro, development, peak, outro) using arrange() or per-cycle gain, e.g. .mul(gain("<0 0 1 1>")) to enter on bar 3 of a four-bar phrase.`);
   return parts.join(" ");
 }
 
@@ -197,7 +197,7 @@ HEADLESS CLI SESSION. There is no app, no evaluate_strudel/strudel_status, no vi
 - submit(code, title, notes): the final answer.
 Samples ARE available in this CLI. Load banks either with a first-line directive comment, e.g. "// @samples tidal-drum-machines,piano,dirt", which the CLI resolves to the official strudel.cc banks (cached), or with explicit samples('github:…') calls. Presets: ${Object.entries(BANK_PRESETS).map(([k, v]) => `${k} (${v.description})`).join("; ")}.
 General MIDI soundfont instruments work without loading: gm_epiano1 (Rhodes), gm_epiano2, gm_acoustic_bass, gm_electric_bass_finger, gm_fretless_bass, gm_piano, gm_string_ensemble_1, gm_pad_warm, gm_vibraphone, gm_drawbar_organ, gm_nylon_guitar, gm_trumpet, gm_alto_sax, gm_flute, gm_choir_aahs … (soundfont names are case-sensitive and use the gm_ prefix).
-Write one complete program ending in a pattern expression (stack(...) or $: lines). Keep the mix under control: gain 0.2–0.9 per layer, the CLI normalizes loudness after rendering. Do not use visual functions. Never ask the user questions; make decisions.`;
+Write one complete program ending in a pattern expression (stack(...) or $: lines). Leave headroom when layering sounds. For a stem request, compare the requested count to check_strudel orbits. The check covers the first 16 cycles, so account for parts that enter later. Do not use visual functions. Never ask the user questions; make decisions.`;
 
 const TONE_CLI_ADDENDUM = `
 HEADLESS CLI SESSION. There is no running DAW and no DAW tools. Instead, write the whole song as an OmniSynth SongFile v3 JSON document:

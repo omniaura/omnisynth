@@ -1038,7 +1038,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         }
       }
     }
-    sealCapturedProto(_capturedRemotePlaybackProto, true, true);
+    sealCapturedProto(_capturedRemotePlaybackProto, true);
   }
   if (customElementsBlockedByExtra) {
     lockCustomElementRegistry(label);

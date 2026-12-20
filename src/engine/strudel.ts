@@ -352,7 +352,7 @@ async function restoreProject(value: StrudelHistorySnapshot, replay = false): Pr
   writeCode(value.code);
   writeOverride(readTempo(value.tempo));
   untrustedDraft = blockAutoResume;
-  if (changedEngine || blockAutoResume || (replay && evaluating())) {
+  if (changedEngine || (replay && (blockAutoResume || evaluating()))) {
     engine.stop();
     await stopStrudel();
     writeSelection(value.selected ? "strudel" : "tone");

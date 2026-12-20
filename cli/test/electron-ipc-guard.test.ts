@@ -21713,3 +21713,174 @@ test("Pass 76: scrubBlockedProtos removes array-index expandos on guarded/dynami
   const cliBrowserSrc = readFileSync(resolve(process.cwd(), "cli/browser.ts"), "utf8");
   assert.match(cliBrowserSrc, /if \(!expectedHost \|\| req\.headers\.host !== expectedHost\)/);
 });
+
+test("Pass 78: Ditto Files / Artifacts IPC enforces packaged QA blocks, input validation, URL allowlisting, clipboard cleanup, single-flight dialogs, and cross-account TOCTOU protection", async () => {
+  const { isPackagedQaArtifactsAllowed } = await import("../../electron/ipc-guard.ts");
+  assert.equal(isPackagedQaArtifactsAllowed({ isPackaged: false, qaPort: "9222", qaConsentAllowed: true }), true);
+  assert.equal(isPackagedQaArtifactsAllowed({ isPackaged: true, qaPort: null, qaConsentAllowed: false }), true);
+  assert.equal(isPackagedQaArtifactsAllowed({ isPackaged: true, qaPort: "9222", qaConsentAllowed: false }), false);
+  assert.equal(isPackagedQaArtifactsAllowed({ isPackaged: true, qaPort: null, qaConsentAllowed: true }), false);
+  assert.equal(isPackagedQaArtifactsAllowed({ isPackaged: true, qaPort: "9222", qaConsentAllowed: true }), false);
+
+  const mainSrc = readFileSync(resolve(process.cwd(), "electron/main.ts"), "utf8");
+  assert.match(mainSrc, /isPackagedQaArtifactsAllowed\(\{ isPackaged: app\.isPackaged, qaPort, qaConsentAllowed \}\)/);
+  assert.match(mainSrc, /return "disabled";/);
+  assert.match(mainSrc, /runArtifactRequest\(request, \{ parentWindow: win \?\? undefined \}\)/);
+
+  const { createArtifactController, validateArtifactSignInUrl } = await import("../../electron/artifacts-controller.ts");
+  // URL validation only accepts credential-free https://api.heyditto.ai/authorize
+  assert.equal(
+    validateArtifactSignInUrl("https://api.heyditto.ai/authorize?client_id=abc"),
+    "https://api.heyditto.ai/authorize?client_id=abc",
+  );
+  for (const bad of [
+    "javascript:alert(1)",
+    "file:///etc/passwd",
+    "http://api.heyditto.ai/authorize",
+    "https://evil.example/authorize",
+    "https://user:pass@api.heyditto.ai/authorize",
+    "https://api.heyditto.ai/other",
+  ]) {
+    assert.throws(() => validateArtifactSignInUrl(bad), /Invalid Ditto sign-in URL/);
+  }
+
+  // Controller tests: validation, clipboard scrub on failed connect, single-flight dialogs, cross-account TOCTOU
+  let signedIn = false;
+  let clipText = "";
+  let clipReads = 0;
+  let clipClears = 0;
+  let openedUrls: string[] = [];
+  let savedCalls: Array<{ title: string; account: string }> = [];
+  let activeAccount = "acct-A";
+  let finishShouldFail = false;
+  let nextBeginUrl = "https://api.heyditto.ai/authorize?state=s1";
+  let resolveDialog: ((r: { response: number }) => void) | null = null;
+  let seenParent: unknown = undefined;
+  let seenMessage = "";
+
+  const controller = createArtifactController({
+    files: {
+      get signedIn() {
+        return signedIn;
+      },
+      async beginSignIn() {
+        return {
+          state: "a".repeat(43),
+          verifier: "b".repeat(43),
+          createdAt: Date.now(),
+          url: nextBeginUrl,
+        };
+      },
+      async finishSignIn() {
+        if (finishShouldFail) throw new Error("expired");
+        signedIn = true;
+      },
+      signOut() {
+        signedIn = false;
+      },
+      async list() {
+        return [];
+      },
+      async open(id) {
+        return { id };
+      },
+      async save(input) {
+        savedCalls.push({ title: input.title, account: activeAccount });
+        return { id: "saved-1" };
+      },
+      async share() {
+        return { id: "share-1", shareId: "s1" };
+      },
+      async revoke() {},
+    },
+    clipboard: {
+      readText() {
+        clipReads++;
+        return clipText;
+      },
+      clear() {
+        clipClears++;
+        clipText = "";
+      },
+    },
+    async openExternal(url) {
+      openedUrls.push(url);
+    },
+    async showMessageBox(options, parentWindow) {
+      seenParent = parentWindow;
+      seenMessage = options.message;
+      return new Promise((resolve) => {
+        resolveDialog = resolve;
+      });
+    },
+  });
+
+  // Malformed requests rejected up front
+  await assert.rejects(() => controller(null), /Invalid Ditto Files request/);
+  await assert.rejects(() => controller([]), /Invalid Ditto Files request/);
+  await assert.rejects(() => controller({ action: "bogus" }), /Unsupported Ditto Files action/);
+  await assert.rejects(() => controller({ action: "open", id: "../secret" }), /Invalid Ditto Files identifier/);
+  await assert.rejects(() => controller({ action: "revoke", id: "bad id!" }), /Invalid Ditto Files identifier/);
+
+  // connect without pending must not read clipboard
+  await assert.rejects(() => controller({ action: "connect" }), /Copy the response/);
+  assert.equal(clipReads, 0, "connect without pending sign-in must not read clipboard");
+
+  // begin rejects untrusted URL from SDK before openExternal
+  nextBeginUrl = "https://evil.example/authorize";
+  await assert.rejects(() => controller({ action: "begin" }), /Invalid Ditto sign-in URL/);
+  assert.equal(openedUrls.length, 0);
+
+  // begin succeeds with valid URL, and failed connect still clears OAuth callback from clipboard
+  nextBeginUrl = "https://api.heyditto.ai/authorize?state=s1";
+  await controller({ action: "begin" });
+  assert.equal(openedUrls.length, 1);
+  clipText = "https://share.omnisynth.music/desktop?code=secret-code&state=s1";
+  finishShouldFail = true;
+  await assert.rejects(() => controller({ action: "connect" }), /Sign-in expired/);
+  assert.equal(clipText, "", "failed connect must still clear OAuth callback URL from clipboard");
+  assert.equal(clipClears, 1);
+
+  // save while signed out rejects before showing dialog
+  await assert.rejects(
+    () => controller({ action: "save", title: "My Song", data: { version: 3, tracks: [] } }),
+    /Sign in to Ditto Files first/,
+  );
+  assert.equal(resolveDialog, null);
+
+  // Sign in to Account A
+  finishShouldFail = false;
+  await controller({ action: "begin" });
+  clipText = "https://share.omnisynth.music/desktop?code=good-a&state=s1";
+  await controller({ action: "connect" });
+  assert.equal(await controller({ action: "status" }), true);
+
+  // Start save dialog under Account A with parentWindow & sanitized title
+  const fakeWin = { id: "main-win" };
+  const pendingSave = controller(
+    { action: "save", title: "Demo\x00\x1bTrack", data: { version: 3, tracks: [] } },
+    { parentWindow: fakeWin },
+  );
+  await Promise.resolve();
+  assert.equal(seenParent, fakeWin, "confirmation dialog must receive parent window");
+  assert.match(seenMessage, /Save "Demo\s+Track" in Ditto Files\?/);
+
+  // Concurrent dialog rejected (single-flight lock)
+  await assert.rejects(
+    () => controller({ action: "save", title: "Second", data: { version: 3, tracks: [] } }),
+    /Another Ditto Files confirmation is already open/,
+  );
+
+  // Cross-account TOCTOU: switch to Account B while Account A's save dialog is open
+  await controller({ action: "logout" });
+  activeAccount = "acct-B";
+  await controller({ action: "begin" });
+  clipText = "https://share.omnisynth.music/desktop?code=good-b&state=s1";
+  await controller({ action: "connect" });
+
+  // Approving the stale dialog must reject and NEVER save Account A's project into Account B
+  resolveDialog!({ response: 1 });
+  await assert.rejects(pendingSave, /session changed while awaiting confirmation/);
+  assert.equal(savedCalls.length, 0, "stale confirmation must never write into the new account");
+});
+

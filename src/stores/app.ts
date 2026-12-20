@@ -103,6 +103,7 @@ export const store = createRoot(() => {
   const [currentStep, setCurrentStep] = createStore<Record<string, number>>({});
   const savedVisuals = storageGet("omnisynth.visuals");
   const [visuals, setVisualsSignal] = createSignal(savedVisuals !== null && savedVisuals.length <= 32_000 ? savedVisuals : DEFAULT_VISUALS);
+  const [visualsDraft, setVisualsDraftSignal] = createSignal<string | null>(null);
   const [attachments, setAttachments] = createSignal<Attachment[]>([]);
   const [prompt, setPrompt] = createSignal(storageGet("omnisynth.prompt") ?? "");
   const [brief, setBrief] = createSignal<Brief | null>(null);
@@ -157,9 +158,15 @@ export const store = createRoot(() => {
     if (record) projectHistory.check();
     const before = visuals();
     if (code.length > 32_000) throw new Error("Visuals code exceeds 32,000 characters.");
+    setVisualsDraftSignal(null);
     setVisualsSignal(code);
     storageSet("omnisynth.visuals", code);
     if (record) projectHistory.record(before, code, (value) => setVisuals(value, false));
+  }
+
+  function setVisualsDraft(code: string | null): void {
+    if (code !== null && code.length > 32_000) throw new Error("Visuals code exceeds 32,000 characters.");
+    setVisualsDraftSignal(code);
   }
 
   function updateSettings(patch: Partial<Settings>): void {
@@ -191,6 +198,8 @@ export const store = createRoot(() => {
     currentStep,
     visuals,
     setVisuals,
+    visualsDraft,
+    setVisualsDraft,
     attachments,
     setAttachments,
     prompt,

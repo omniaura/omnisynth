@@ -51,3 +51,38 @@ test("private project saves match local JSON when optional tempo is absent", () 
   assert.throws(() => privateProjectData({ version: 2 }), /Unsupported/);
   assert.throws(() => privateProjectData({ version: 3, code: "歌".repeat(350000) }), /1 MB/);
 });
+
+test("privateProjectData rejects DAG amplification, cycles, arrays, non-own version, and toJSON traps before JSON.stringify", () => {
+  // Exponential binary DAG: ~1 KB in memory, >2 GiB serialized; must fail fast before JSON.stringify.
+  let dag: Record<string, unknown> = { s: "A".repeat(64) };
+  for (let i = 0; i < 25; i++) dag = { l: dag, r: dag };
+  dag.version = 3;
+  const t0 = Date.now();
+  assert.throws(() => privateProjectData(dag), /1 MB/);
+  assert.ok(Date.now() - t0 < 1000, "DAG amplification must be rejected rapidly before stringify");
+
+  // Control characters amplify 6x in JSON ("\u0000")
+  assert.throws(() => privateProjectData({ version: 3, pad: "\x00".repeat(200_000) }), /1 MB/);
+
+  // Circular reference
+  const cyclic: Record<string, unknown> = { version: 3 };
+  cyclic.self = cyclic;
+  assert.throws(() => privateProjectData(cyclic), /Unsupported/);
+
+  // Array with mutated version property & inherited version prototype
+  const arr = Object.assign([], { version: 3 });
+  assert.throws(() => privateProjectData(arr), /Unsupported/);
+  const inherited = Object.create({ version: 3 });
+  assert.throws(() => privateProjectData(inherited), /Unsupported/);
+
+  // Custom toJSON trap
+  assert.throws(
+    () => privateProjectData({ version: 3, evil: { toJSON: () => "X".repeat(2_000_000) } }),
+    /Unsupported/,
+  );
+
+  // projectLoop tolerates non-string track.instrument gracefully
+  const song = loopSong(loop, "Safe");
+  (song.tracks[0] as unknown as { instrument: unknown }).instrument = 12345;
+  assert.doesNotThrow(() => projectLoop(song));
+});

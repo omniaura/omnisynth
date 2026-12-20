@@ -98,7 +98,16 @@ const _BigIntToString = typeof BigInt !== "undefined" ? BigInt.prototype.toStrin
 const _BIGINT_MAX_WORKLET_ABS = typeof BigInt === "function" ? (BigInt(1) << BigInt(65536)) : null;
 const _BlobSizeGet =
   typeof Blob !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Blob.prototype, "size")?.get : undefined;
+const _BlobTypeGet =
+  typeof Blob !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Blob.prototype, "type")?.get : undefined;
+const _FileNameGet =
+  typeof File !== "undefined" ? _ObjectGetOwnPropertyDescriptor(File.prototype, "name")?.get : undefined;
 const _ErrorProto = Error.prototype;
+const _ErrorIsError =
+  typeof (Error as unknown as { isError?: (v: unknown) => boolean }).isError === "function"
+    ? (Error as unknown as { isError: (v: unknown) => boolean }).isError
+    : null;
+const _ObjectToString = Object.prototype.toString;
 const _ObjectIsPrototypeOf = Object.prototype.isPrototypeOf;
 const _DOMExceptionProto = typeof DOMException !== "undefined" ? DOMException.prototype : null;
 const _DOMExceptionNameGet = _DOMExceptionProto
@@ -582,6 +591,22 @@ export function estimateWorkletPayloadBytes(
       try {
         const blobSize = _ReflectApply(_BlobSizeGet, v, []) as number;
         if (_isFinite(blobSize) && blobSize > 0) total += blobSize;
+        if (_BlobTypeGet) {
+          try {
+            const blobType = _ReflectApply(_BlobTypeGet, v, []) as unknown;
+            if (typeof blobType === "string") total += blobType.length * 2;
+          } catch {
+            /* ignore */
+          }
+        }
+        if (_FileNameGet) {
+          try {
+            const fileName = _ReflectApply(_FileNameGet, v, []) as unknown;
+            if (typeof fileName === "string") total += fileName.length * 2;
+          } catch {
+            /* not a File */
+          }
+        }
         return;
       } catch {
         /* not a Blob */
@@ -649,27 +674,71 @@ export function estimateWorkletPayloadBytes(
       /* not a Set */
     }
     let isDomEx = false;
-    if (_DOMExceptionProto && _ReflectApply(_ObjectIsPrototypeOf, _DOMExceptionProto, [v])) {
-      isDomEx = true;
+    let domExNameWalked = false;
+    let domExMsgWalked = false;
+    if (_DOMExceptionNameGet) {
       try {
-        if (_DOMExceptionNameGet) walk(_ReflectApply(_DOMExceptionNameGet, v, []), depth + 1);
+        const deName = _ReflectApply(_DOMExceptionNameGet, v, []);
+        isDomEx = true;
+        domExNameWalked = true;
+        walk(deName, depth + 1);
         if (total > limit) return;
-        if (_DOMExceptionMessageGet) walk(_ReflectApply(_DOMExceptionMessageGet, v, []), depth + 1);
-        if (total > limit) return;
+        if (_DOMExceptionMessageGet) {
+          domExMsgWalked = true;
+          walk(_ReflectApply(_DOMExceptionMessageGet, v, []), depth + 1);
+          if (total > limit) return;
+        }
       } catch {
-        total = limit + 1;
-        return;
+        if (isDomEx) {
+          total = limit + 1;
+          return;
+        }
+      }
+    } else if (_DOMExceptionProto && _ReflectApply(_ObjectIsPrototypeOf, _DOMExceptionProto, [v])) {
+      isDomEx = true;
+    }
+    let isErr = isDomEx;
+    if (!isErr) {
+      if (_ErrorIsError) {
+        try {
+          isErr = _ErrorIsError(v);
+        } catch {
+          isErr = false;
+        }
+      }
+      if (!isErr) {
+        try {
+          isErr = _ReflectApply(_ObjectIsPrototypeOf, _ErrorProto, [v]);
+        } catch {
+          isErr = false;
+        }
+      }
+      if (!isErr) {
+        try {
+          isErr = _ReflectApply(_ObjectToString, v, []) === "[object Error]";
+        } catch {
+          isErr = false;
+        }
       }
     }
-    if (isDomEx || _ReflectApply(_ObjectIsPrototypeOf, _ErrorProto, [v])) {
+    if (isErr) {
       try {
-        walk((v as Error).name, depth + 1);
-        if (total > limit) return;
-        walk((v as Error).message, depth + 1);
-        if (total > limit) return;
-        walk((v as Error).stack, depth + 1);
-        if (total > limit) return;
-        walk((v as Error & { cause?: unknown }).cause, depth + 1);
+        const errProps = ["name", "message", "stack", "cause", "errors"] as const;
+        for (let ei = 0; ei < errProps.length; ei++) {
+          const ep = errProps[ei];
+          if ((ep === "name" && domExNameWalked) || (ep === "message" && domExMsgWalked)) continue;
+          const desc = _ObjectGetOwnPropertyDescriptor(v, ep);
+          if (desc) {
+            if ("value" in desc) {
+              walk(desc.value, depth + 1);
+            } else {
+              walk((v as Record<string, unknown>)[ep], depth + 1);
+            }
+          } else {
+            walk((v as Record<string, unknown>)[ep], depth + 1);
+          }
+          if (total > limit) return;
+        }
       } catch {
         total = limit + 1;
         return;
@@ -688,6 +757,8 @@ export function estimateWorkletPayloadBytes(
       return;
     }
     for (let i = 0; i < keys.length; i++) {
+      total += keys[i].length * 2;
+      if (total > limit) return;
       try {
         walk((v as Record<string, unknown>)[keys[i]], depth + 1);
       } catch {

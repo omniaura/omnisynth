@@ -1774,7 +1774,7 @@ export class AudioEngine {
       pattern: t.current,
       stepCount: t.current.notes.length,
       // The addressable chain: patch effects first, then track effects (<track>.fx.<index>).
-      fx: [...(INSTRUMENT_PRESETS[t.config.instrument]?.effects ?? []), ...(t.config.fx ?? [])],
+      fx: [...(Object.hasOwn(INSTRUMENT_PRESETS, t.config.instrument) ? (INSTRUMENT_PRESETS[t.config.instrument].effects ?? []) : []), ...(t.config.fx ?? [])],
       trackFx: [...(t.config.fx ?? [])],
       // Shallow copies so the UI store sees `fired` counters change.
       rules: t.rules.map((r) => ({ ...r })),
@@ -2240,13 +2240,15 @@ export class AudioEngine {
     const rawTracks = Array.isArray(song.tracks) ? song.tracks.slice(0, MAX_TRACKS) : [];
     const tracks = rawTracks.map((t) => {
       if (!t || typeof t !== "object" || Array.isArray(t)) throw new Error("song track entry must be an object");
-      const { muted, solo, rules, seed, ...config } = t;
-      if (!isSafeEngineKey(config.id) || config.id === "bpm" || config.id === "master") {
-        throw new Error(`invalid track id "${String(config.id)}"`);
+      const { muted, solo, rules, seed, id, name, instrument, volume, pan, fx, pattern } = t as Partial<SongFile["tracks"][number]>;
+      if (!isSafeEngineKey(id) || id === "bpm" || id === "master") {
+        throw new Error(`invalid track id "${String(id)}"`);
       }
+      const safeInstrument = typeof instrument === "string" && instrument.trim() ? instrument.trim().slice(0, 128) : "synth";
+      const safeName = typeof name === "string" && name.trim() ? name.trim().slice(0, 128) : id;
       // A song file can carry anything: unknown subdivisions fall back to 16n instead of producing an empty loop.
-      const subdivision = config.pattern?.subdivision && Object.hasOwn(STEPS_PER_BAR, config.pattern.subdivision) ? config.pattern.subdivision : "16n";
-      const parsedNotes = parseSteps(config.pattern?.notes ?? []);
+      const subdivision = pattern?.subdivision && Object.hasOwn(STEPS_PER_BAR, pattern.subdivision) ? pattern.subdivision : "16n";
+      const parsedNotes = parseSteps(pattern?.notes ?? []);
       const parsedSeed = seed !== undefined ? parseSteps(seed) : undefined;
       return {
         muted: Boolean(muted),
@@ -2254,10 +2256,12 @@ export class AudioEngine {
         rules,
         seed: parsedSeed,
         config: {
-          ...config,
-          volume: clampFinite(config.volume, -8, -60, 6),
-          pan: clampFinite(config.pan, 0, -1, 1),
-          fx: sanitizeFxList(config.fx),
+          id,
+          name: safeName,
+          instrument: safeInstrument,
+          volume: clampFinite(volume, -8, -60, 6),
+          pan: clampFinite(pan, 0, -1, 1),
+          fx: sanitizeFxList(fx),
           pattern: { subdivision, notes: parsedNotes },
         },
       };

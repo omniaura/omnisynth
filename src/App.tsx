@@ -51,8 +51,15 @@ export default function App() {
   // un-run edits are kept (Run applies them, reopening the editor after Run picks up the new code).
   createEffect(() => {
     const v = store.visuals();
+    if (untrack(store.visualsDraft) !== null) return;
     if (!untrack(draftDirty)) setDraft(v);
     else if (untrack(draft) !== v) store.showToast("Visuals were updated; your un-run edits are kept in the editor. Run them to replace the update.");
+  });
+  // Imported projects with untrusted visuals stage their code in visualsDraft without executing
+  // it in HydraCanvas until the user explicitly clicks Run.
+  createEffect(() => {
+    const pendingDraft = store.visualsDraft();
+    if (pendingDraft !== null) applyDraft(pendingDraft);
   });
   const [cursorHidden, setCursorHidden] = createSignal(false);
   let cursorTimer: ReturnType<typeof setTimeout> | undefined;

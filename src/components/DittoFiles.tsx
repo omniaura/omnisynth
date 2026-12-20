@@ -1,7 +1,7 @@
 import { createSignal, For, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 import type { Artifact, ArtifactSummary } from "@heyditto/sdk/artifacts";
-import { exportProject, importProject } from "../lib/songs";
+import { exportProject, importProject, projectContainsUntrustedCode } from "../lib/songs";
 import { store } from "../stores/app";
 import { projectHistory } from "../lib/history";
 import { LOOP, PROJECT, names, loopSong, projectLoop, type Loop } from "../../shared/loops";
@@ -11,6 +11,7 @@ export default function DittoFiles() {
   let dialog!: HTMLDialogElement;
   const app = window.omnisynth!;
   const [busy, setBusy] = createSignal(false);
+  const [disabled, setDisabled] = createSignal(false);
   const [connected, setConnected] = createSignal(false);
   const [pending, setPending] = createSignal(false);
   const [message, setMessage] = createSignal("");
@@ -19,7 +20,15 @@ export default function DittoFiles() {
   const [preview, setPreview] = createSignal<Loop>();
   const title = () => (store.songName().trim() || "Untitled").slice(0, 80);
   async function refresh() {
-    const signed = Boolean(await app.artifacts({ action: "status" }));
+    const state = await app.artifacts({ action: "status" });
+    if (state === "disabled") {
+      setDisabled(true);
+      setConnected(false);
+      setItems([]);
+      return;
+    }
+    setDisabled(false);
+    const signed = state === true;
     setConnected(signed);
     setItems(signed ? ((await app.artifacts({ action: "list" })) as ArtifactSummary[]) : []);
   }
@@ -32,7 +41,13 @@ export default function DittoFiles() {
     } catch (err) {
       const text = err instanceof Error ? err.message : "Unable to complete the request.";
       setMessage(text.includes("(403)") ? "Set a public handle in Ditto before sharing." : text);
-      if (!(await app.artifacts({ action: "status" }))) {
+      const state = await app.artifacts({ action: "status" }).catch(() => false);
+      if (state === "disabled") {
+        setDisabled(true);
+        setConnected(false);
+        setItems([]);
+      } else if (state !== true) {
+        setDisabled(false);
         setConnected(false);
         setItems([]);
       }
@@ -49,11 +64,11 @@ export default function DittoFiles() {
         ? loopSong(file.data, file.title)
         : (file.data as unknown as ReturnType<typeof exportProject>);
     if (data?.version !== 3 || !Array.isArray(data.tracks)) throw Error("Unsupported project.");
-    if (data.visuals || data.strudel?.code) {
-      if (!confirm("This private project contains code. Only load code you trust. Playback will stay stopped.")) return;
+    if (projectContainsUntrustedCode(data)) {
+      if (!confirm("This private project contains code. Only load code you trust. Playback and visuals will stay stopped until you run them.")) return;
       store.setVisualsOpen(false);
     }
-    await importProject(data, file.title);
+    await importProject(data, file.title, { deferVisuals: true, noAutoResume: true });
     dialog.close();
   }
   async function save() {
@@ -94,6 +109,7 @@ export default function DittoFiles() {
             </button>
           </header>
           <fieldset disabled={busy() || projectHistory.busy()}>
+            <Show when={!disabled()} fallback={<p>Ditto Files is disabled in packaged QA sessions.</p>}>
             <Show
               when={connected()}
               fallback={
@@ -211,6 +227,7 @@ export default function DittoFiles() {
               >
                 Sign out of Files
               </button>
+            </Show>
             </Show>
           </fieldset>
           <p role="status">{busy() ? "Working…" : message()}</p>

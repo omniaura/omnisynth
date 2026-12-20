@@ -29,7 +29,7 @@ export const MAX_CONCURRENT_WORKLET_LOADS = 16;
  * static `import` graphs — cannot regain `WebAssembly` or `SharedArrayBuffer`.
  */
 export const WORKLET_LOCKDOWN_PRELUDE =
-  '(()=>{const a=Reflect.apply,c=Reflect.construct,d=Object.defineProperty,g=Object.getOwnPropertyDescriptor,p=Object.getPrototypeOf,x=Object.preventExtensions,o=Object.hasOwn,oc=Object.create,T=TypeError,W=WeakSet,wa=W.prototype.add,wh=W.prototype.has,M=WeakMap,mg=M.prototype.get,ms=M.prototype.set,P=Proxy,symIter=typeof Symbol==="function"?Symbol.iterator:null;for(const k of ["WebAssembly","SharedArrayBuffer"]){try{d(globalThis,k,{value:undefined,writable:false,configurable:false,enumerable:false});}catch{}}if(typeof registerProcessor==="function"&&!globalThis.__omnisynthDjfHooked){try{d(globalThis,"__omnisynthDjfHooked",{value:true,writable:false,configurable:false,enumerable:false});const origReg=registerProcessor;const OrigAWP=typeof AudioWorkletProcessor==="function"?AudioWorkletProcessor:null;const awpProto=OrigAWP&&OrigAWP.prototype;const portGet=awpProto&&g(awpProto,"port")?.get;const mpProto=typeof MessagePort==="function"?MessagePort.prototype:null;const etProto=typeof EventTarget==="function"?EventTarget.prototype:null;const meProto=typeof MessageEvent==="function"?MessageEvent.prototype:null;const evProto=typeof Event==="function"?Event.prototype:null;const addEL=etProto&&g(etProto,"addEventListener")?.value;const portStart=mpProto&&g(mpProto,"start")?.value;const portClose=mpProto&&g(mpProto,"close")?.value;const portPost=mpProto&&g(mpProto,"postMessage")?.value;const evDataGet=meProto&&g(meProto,"data")?.get;const stopImm=evProto&&g(evProto,"stopImmediatePropagation")?.value;const origSC=typeof structuredClone==="function"?structuredClone:null;const stopped=new W(),attached=new W(),claimed=new W(),portOwner=new M();const sealTransferList=(items,len)=>{const out=[];for(let i=0;i<len;i++){d(out,i,{value:items[i],writable:false,configurable:false,enumerable:true});}if(symIter){d(out,symIter,{value:()=>{let i=0;const iter=oc(null);iter.next=()=>{const res=oc(null);if(i<len){res.value=items[i++];res.done=false;}else{res.value=undefined;res.done=true;}return res;};return iter;},writable:false,configurable:false,enumerable:false});}try{x(out);}catch{}return out;};const readTransfer=(raw,dictOnly)=>{if(raw===undefined||raw===null)return null;if(typeof raw!=="object"&&typeof raw!=="function")throw new T("Invalid transfer argument.");let seq=null;let iterFn;if(!dictOnly&&symIter){const directIter=raw[symIter];if(directIter!==undefined&&directIter!==null){if(typeof directIter!=="function")throw new T("Transfer list is not iterable.");seq=raw;iterFn=directIter;}}if(!seq){const tr=raw.transfer;if(tr===undefined||tr===null)return null;if(typeof tr!=="object"&&typeof tr!=="function")throw new T("Invalid transfer list.");iterFn=symIter?tr[symIter]:undefined;if(typeof iterFn!=="function")throw new T("Transfer list is not iterable.");seq=tr;}const it=a(iterFn,seq,[]);const items=oc(null);let len=0;for(;;){const step=it.next();if(step.done)break;if(len>=4096)throw new T("Transfer list exceeds maximum size.");const item=step.value;if(item&&typeof item==="object"&&a(mg,portOwner,[item]))throw new T("Transferring an AudioWorklet MessagePort is disabled.");items[len++]=item;}return len===0?null:sealTransferList(items,len);};const attachStop=(inst)=>{if(!inst||typeof inst!=="object"||a(wh,attached,[inst]))return;a(wa,attached,[inst]);let port;try{port=typeof portGet==="function"?a(portGet,inst,[]):inst.port;}catch{return;}if(!port||typeof port!=="object")return;a(ms,portOwner,[port,inst]);const onMsg=(ev)=>{let data;try{data=ev&&typeof evDataGet==="function"?a(evDataGet,ev,[]):ev&&ev.data;}catch{return;}if(data==="__omnisynth_stop__"){a(wa,stopped,[inst]);try{if(typeof stopImm==="function"&&ev)a(stopImm,ev,[]);}catch{}}};try{if(typeof addEL==="function")a(addEL,port,["message",onMsg]);else port.addEventListener("message",onMsg);if(typeof portStart==="function")a(portStart,port,[]);else if(typeof port.start==="function")port.start();}catch{}};if(mpProto&&typeof portClose==="function"){try{d(mpProto,"close",{value:function close(){if(this&&typeof this==="object"&&a(mg,portOwner,[this]))return;return a(portClose,this,[]);},writable:false,configurable:false,enumerable:true});}catch{}}if(mpProto&&typeof portPost==="function"){try{d(mpProto,"postMessage",{value:function postMessage(msg,opt){if(arguments.length<2||opt===undefined||opt===null)return a(portPost,this,[msg]);const seq=readTransfer(opt,false);if(!seq)return a(portPost,this,[msg]);return a(portPost,this,[msg,seq]);},writable:false,configurable:false,enumerable:true});}catch{}}if(origSC){try{d(globalThis,"structuredClone",{value:function structuredClone(val,opt){if(arguments.length<2||opt===undefined||opt===null)return a(origSC,this,[val]);const seq=readTransfer(opt,true);if(!seq)return a(origSC,this,[val]);const cleanOpt=oc(null);cleanOpt.transfer=seq;return a(origSC,this,[val,cleanOpt]);},writable:false,configurable:false,enumerable:true});}catch{}}if(OrigAWP){const WrappedAWP=new P(OrigAWP,{construct(target,args,newTarget){const nt=newTarget===WrappedAWP?target:newTarget;const inst=c(target,args,nt);attachStop(inst);return inst;}});try{if(awpProto)d(awpProto,"constructor",{value:WrappedAWP,writable:false,configurable:false,enumerable:false});d(globalThis,"AudioWorkletProcessor",{value:WrappedAWP,writable:false,configurable:false,enumerable:false});}catch{}}for(const proto of [awpProto,mpProto,etProto,meProto,evProto]){if(!proto||typeof proto!=="object")continue;for(const k of ["port","addEventListener","removeEventListener","dispatchEvent","start","close","postMessage","data","stopImmediatePropagation","stopPropagation"]){const desc=g(proto,k);if(!desc||desc.configurable===false)continue;try{if("value" in desc)d(proto,k,{value:desc.value,writable:false,configurable:false,enumerable:!!desc.enumerable});else d(proto,k,{get:desc.get,set:desc.set,configurable:false,enumerable:!!desc.enumerable});}catch{}}try{x(proto);}catch{}}d(globalThis,"registerProcessor",{value:function registerProcessor(name,ctor){if(typeof ctor!=="function")throw new T("AudioWorkletProcessor constructor must be a function.");class StoppableProcessor extends ctor{constructor(...args){super(...args);if(p(this)!==StoppableProcessor.prototype)throw new T("AudioWorkletProcessor constructor cannot override instance prototype.");if(a(wh,claimed,[this]))throw new T("AudioWorkletProcessor instance cannot be reused.");if(o(this,"process"))throw new T("AudioWorkletProcessor instance cannot define an own process property.");a(wa,claimed,[this]);attachStop(this);}process(inputs,outputs,params){if(a(wh,stopped,[this]))return false;return a(origProcess,this,[inputs,outputs,params]);}}const baseProto=p(StoppableProcessor.prototype);const origProcess=baseProto&&typeof baseProto.process==="function"?baseProto.process:null;if(typeof origProcess!=="function")throw new T("AudioWorkletProcessor prototype must define a callable process() method.");const pd=g(StoppableProcessor.prototype,"process");if(pd)d(StoppableProcessor.prototype,"process",{value:pd.value,writable:false,configurable:false,enumerable:false});try{x(StoppableProcessor.prototype);}catch{}try{x(StoppableProcessor);}catch{}return a(origReg,this,[name,StoppableProcessor]);},writable:false,configurable:false,enumerable:true});}catch{}}})();';
+  '(()=>{const a=Reflect.apply,c=Reflect.construct,d=Object.defineProperty,g=Object.getOwnPropertyDescriptor,p=Object.getPrototypeOf,x=Object.preventExtensions,o=Object.hasOwn,oc=Object.create,ok=Object.keys,T=TypeError,R=RangeError,W=WeakSet,wa=W.prototype.add,wh=W.prototype.has,M=WeakMap,mg=M.prototype.get,ms=M.prototype.set,P=Proxy,symIter=typeof Symbol==="function"?Symbol.iterator:null;for(const k of ["WebAssembly","SharedArrayBuffer"]){try{d(globalThis,k,{value:undefined,writable:false,configurable:false,enumerable:false});}catch{}}if(typeof registerProcessor==="function"&&!globalThis.__omnisynthDjfHooked){try{d(globalThis,"__omnisynthDjfHooked",{value:true,writable:false,configurable:false,enumerable:false});const origReg=registerProcessor;const OrigAWP=typeof AudioWorkletProcessor==="function"?AudioWorkletProcessor:null;const awpProto=OrigAWP&&OrigAWP.prototype;const portGet=awpProto&&g(awpProto,"port")?.get;const mpProto=typeof MessagePort==="function"?MessagePort.prototype:null;const etProto=typeof EventTarget==="function"?EventTarget.prototype:null;const meProto=typeof MessageEvent==="function"?MessageEvent.prototype:null;const evProto=typeof Event==="function"?Event.prototype:null;const addEL=etProto&&g(etProto,"addEventListener")?.value;const portStart=mpProto&&g(mpProto,"start")?.value;const portClose=mpProto&&g(mpProto,"close")?.value;const portPost=mpProto&&g(mpProto,"postMessage")?.value;const mpOnMsgGet=mpProto&&g(mpProto,"onmessage")?.get;const evDataGet=meProto&&g(meProto,"data")?.get;const evPortsGet=meProto&&g(meProto,"ports")?.get;const stopImm=evProto&&g(evProto,"stopImmediatePropagation")?.value;const origSC=typeof structuredClone==="function"?structuredClone:null;const abLenGet=typeof ArrayBuffer==="function"?g(ArrayBuffer.prototype,"byteLength")?.get:null;const taProto=typeof Uint8Array==="function"?p(Uint8Array.prototype):null;const taLenGet=taProto&&g(taProto,"byteLength")?.get;const dvLenGet=typeof DataView==="function"?g(DataView.prototype,"byteLength")?.get:null;const stopped=new W(),attached=new W(),claimed=new W(),portOwner=new M(),postCounts=new M();const isMP=(v)=>{if(!v||typeof v!=="object")return false;if(a(mg,portOwner,[v]))return true;if(typeof mpOnMsgGet==="function"){try{a(mpOnMsgGet,v,[]);return true;}catch{}}return false;};const bufBytes=(v)=>{if(!v||typeof v!=="object")return 0;if(typeof abLenGet==="function"){try{return a(abLenGet,v,[])||0;}catch{}}if(typeof taLenGet==="function"){try{return a(taLenGet,v,[])||0;}catch{}}if(typeof dvLenGet==="function"){try{return a(dvLenGet,v,[])||0;}catch{}}return 0;};const measureMsg=(root,limit)=>{let total=0,nodes=0;const seen=new W();const walk=(v,depth)=>{if(total>limit||++nodes>64||depth>4||v===null||v===undefined)return;if(typeof v==="string"){total+=v.length*2;return;}if(typeof v!=="object")return;if(a(wh,seen,[v]))return;a(wa,seen,[v]);const bb=bufBytes(v);if(bb>0){total+=bb;return;}let ks;try{ks=ok(v);}catch{return;}const n=ks.length>64?64:ks.length;for(let i=0;i<n;i++){try{walk(v[ks[i]],depth+1);}catch{}if(total>limit)return;}};walk(root,0);return total;};const sealTransferList=(items,len)=>{const out=[];for(let i=0;i<len;i++){d(out,i,{value:items[i],writable:false,configurable:false,enumerable:true});}if(symIter){d(out,symIter,{value:()=>{let i=0;const iter=oc(null);iter.next=()=>{const res=oc(null);if(i<len){res.value=items[i++];res.done=false;}else{res.value=undefined;res.done=true;}return res;};return iter;},writable:false,configurable:false,enumerable:false});}try{x(out);}catch{}return out;};const readTransfer=(raw,dictOnly,maxBytes)=>{if(raw===undefined||raw===null)return null;if(typeof raw!=="object"&&typeof raw!=="function")throw new T("Invalid transfer argument.");let seq=null;let iterFn;if(!dictOnly&&symIter){const directIter=raw[symIter];if(directIter!==undefined&&directIter!==null){if(typeof directIter!=="function")throw new T("Transfer list is not iterable.");seq=raw;iterFn=directIter;}}if(!seq){const tr=raw.transfer;if(tr===undefined||tr===null)return null;if(typeof tr!=="object"&&typeof tr!=="function")throw new T("Invalid transfer list.");iterFn=symIter?tr[symIter]:undefined;if(typeof iterFn!=="function")throw new T("Transfer list is not iterable.");seq=tr;}const it=a(iterFn,seq,[]);const items=oc(null);let len=0,tBytes=0;for(;;){const step=it.next();if(step.done)break;if(len>=4096)throw new T("Transfer list exceeds maximum size.");const item=step.value;if(isMP(item))throw new T("Transferring an AudioWorklet MessagePort is disabled.");if(maxBytes>0){tBytes+=bufBytes(item);if(tBytes>maxBytes)throw new R("AudioWorkletProcessor port.postMessage() transfer exceeds limit.");}items[len++]=item;}return len===0?null:sealTransferList(items,len);};const attachStop=(inst)=>{if(!inst||typeof inst!=="object"||a(wh,attached,[inst]))return;a(wa,attached,[inst]);let port;try{port=typeof portGet==="function"?a(portGet,inst,[]):inst.port;}catch{return;}if(!port||typeof port!=="object")return;a(ms,portOwner,[port,inst]);const onMsg=(ev)=>{let ps;try{ps=ev&&typeof evPortsGet==="function"?a(evPortsGet,ev,[]):ev&&ev.ports;}catch{}if(ps&&ps.length>0){for(let i=0;i<ps.length;i++){try{if(typeof portClose==="function"&&ps[i])a(portClose,ps[i],[]);}catch{}}try{if(typeof stopImm==="function"&&ev)a(stopImm,ev,[]);}catch{}return;}let data;try{data=ev&&typeof evDataGet==="function"?a(evDataGet,ev,[]):ev&&ev.data;}catch{return;}if(data==="__omnisynth_stop__"){a(wa,stopped,[inst]);try{if(typeof stopImm==="function"&&ev)a(stopImm,ev,[]);}catch{}try{if(typeof portClose==="function")a(portClose,port,[]);}catch{}}};try{if(typeof addEL==="function")a(addEL,port,["message",onMsg]);else port.addEventListener("message",onMsg);if(typeof portStart==="function")a(portStart,port,[]);else if(typeof port.start==="function")port.start();}catch{}};if(mpProto&&typeof portClose==="function"){try{d(mpProto,"close",{value:function close(){if(this&&typeof this==="object"&&a(mg,portOwner,[this]))return;return a(portClose,this,[]);},writable:false,configurable:false,enumerable:true});}catch{}}if(mpProto&&typeof portPost==="function"){try{d(mpProto,"postMessage",{value:function postMessage(msg,opt){const owner=this&&typeof this==="object"?a(mg,portOwner,[this]):undefined;if(owner){if(a(wh,stopped,[owner]))return;const cnt=(a(mg,postCounts,[this])||0)+1;if(cnt>64)throw new R("AudioWorkletProcessor port.postMessage() limit exceeded.");if(measureMsg(msg,65536)>65536)throw new R("AudioWorkletProcessor port.postMessage() payload exceeds limit.");const seq=arguments.length<2||opt===undefined||opt===null?null:readTransfer(opt,false,65536);a(ms,postCounts,[this,cnt]);return seq?a(portPost,this,[msg,seq]):a(portPost,this,[msg]);}if(arguments.length<2||opt===undefined||opt===null)return a(portPost,this,[msg]);const seq=readTransfer(opt,false,0);if(!seq)return a(portPost,this,[msg]);return a(portPost,this,[msg,seq]);},writable:false,configurable:false,enumerable:true});}catch{}}if(origSC){try{d(globalThis,"structuredClone",{value:function structuredClone(val,opt){if(arguments.length<2||opt===undefined||opt===null)return a(origSC,this,[val]);const seq=readTransfer(opt,true,0);if(!seq)return a(origSC,this,[val]);const cleanOpt=oc(null);cleanOpt.transfer=seq;return a(origSC,this,[val,cleanOpt]);},writable:false,configurable:false,enumerable:true});}catch{}}if(OrigAWP){const WrappedAWP=new P(OrigAWP,{construct(target,args,newTarget){const nt=newTarget===WrappedAWP?target:newTarget;const inst=c(target,args,nt);attachStop(inst);return inst;}});try{if(awpProto)d(awpProto,"constructor",{value:WrappedAWP,writable:false,configurable:false,enumerable:false});d(globalThis,"AudioWorkletProcessor",{value:WrappedAWP,writable:false,configurable:false,enumerable:false});}catch{}}for(const proto of [awpProto,mpProto,etProto,meProto,evProto]){if(!proto||typeof proto!=="object")continue;for(const k of ["port","addEventListener","removeEventListener","dispatchEvent","start","close","postMessage","data","ports","stopImmediatePropagation","stopPropagation"]){const desc=g(proto,k);if(!desc||desc.configurable===false)continue;try{if("value" in desc)d(proto,k,{value:desc.value,writable:false,configurable:false,enumerable:!!desc.enumerable});else d(proto,k,{get:desc.get,set:desc.set,configurable:false,enumerable:!!desc.enumerable});}catch{}}try{x(proto);}catch{}}d(globalThis,"registerProcessor",{value:function registerProcessor(name,ctor){if(typeof ctor!=="function")throw new T("AudioWorkletProcessor constructor must be a function.");class StoppableProcessor extends ctor{constructor(...args){super(...args);if(p(this)!==StoppableProcessor.prototype)throw new T("AudioWorkletProcessor constructor cannot override instance prototype.");if(a(wh,claimed,[this]))throw new T("AudioWorkletProcessor instance cannot be reused.");if(o(this,"process"))throw new T("AudioWorkletProcessor instance cannot define an own process property.");a(wa,claimed,[this]);attachStop(this);}process(inputs,outputs,params){if(a(wh,stopped,[this]))return false;return a(origProcess,this,[inputs,outputs,params]);}}const baseProto=p(StoppableProcessor.prototype);const origProcess=baseProto&&typeof baseProto.process==="function"?baseProto.process:null;if(typeof origProcess!=="function")throw new T("AudioWorkletProcessor prototype must define a callable process() method.");const pd=g(StoppableProcessor.prototype,"process");if(pd)d(StoppableProcessor.prototype,"process",{value:pd.value,writable:false,configurable:false,enumerable:false});try{x(StoppableProcessor.prototype);}catch{}try{x(StoppableProcessor);}catch{}return a(origReg,this,[name,StoppableProcessor]);},writable:false,configurable:false,enumerable:true});}catch{}}})();';
 
 export interface WorkletGuardOptions {
   label?: string;
@@ -43,13 +43,16 @@ export interface WorkletGuardOptions {
   };
   /** Optional host predicate identifying trusted AudioWorklet instances exempt from untrusted lifetime module exhaustion. */
   isTrustedWorklet?: (worklet: unknown) => boolean;
-  /** Optional global property name for a one-time host-claimable controller (`{ markTrustedWorklet, setAsyncEpoch }`), deleted on first claim. */
+  /** Optional host hook invoked before an AudioWorklet.addModule() load begins (e.g. to track OfflineAudioContext worklet threads or reject drained contexts). */
+  beforeAddModule?: (worklet: unknown) => void;
+  /** Optional global property name for a one-time host-claimable controller (`{ markTrustedWorklet, setAsyncEpoch, setBeforeAddModule }`), deleted on first claim. */
   claimControlGlobal?: string;
 }
 
 export interface WorkletGuardController {
   markTrustedWorklet(worklet: unknown): void;
   setAsyncEpoch(epoch: { getEpoch: () => number; isActive?: () => boolean } | undefined): void;
+  setBeforeAddModule(fn: ((worklet: unknown) => void) | undefined): void;
 }
 
 export interface WorkletSpecifierSpan {
@@ -2036,7 +2039,7 @@ export function extractWorkletModuleSpecifiers(source: string): string[] {
 export function installWorkletAddModuleGuard(
   createAnalyzer: () => WorkletModuleAnalyzer,
   opts: WorkletGuardOptions = {},
-): void {
+): WorkletGuardController | null {
   const _String = String;
   const _Number = Number;
   const _isFinite = Number.isFinite;
@@ -2072,12 +2075,12 @@ export function installWorkletAddModuleGuard(
     }
   }
   const primaryWorkletProto = workletProto ?? audioWorkletProto;
-  if (!primaryWorkletProto) return;
+  if (!primaryWorkletProto) return null;
 
   const addDesc =
     _ObjectGetOwnPropertyDescriptor(primaryWorkletProto, "addModule") ??
     (audioWorkletProto ? _ObjectGetOwnPropertyDescriptor(audioWorkletProto, "addModule") : undefined);
-  if (!addDesc || typeof addDesc.value !== "function" || addDesc.configurable === false) return;
+  if (!addDesc || typeof addDesc.value !== "function" || addDesc.configurable === false) return null;
 
   const _ReflectApply = Reflect.apply;
   const _ReflectDeleteProperty = Reflect.deleteProperty;
@@ -2240,6 +2243,22 @@ export function installWorkletAddModuleGuard(
   };
   const isEpochCurrent = (ownerEpoch: number): boolean =>
     !asyncEpoch || (asyncEpoch.getEpoch() === ownerEpoch && (asyncEpoch.isActive ? asyncEpoch.isActive() : true));
+  let beforeAddModuleCb = typeof opts.beforeAddModule === "function" ? opts.beforeAddModule : undefined;
+  const makeController = (): WorkletGuardController => {
+    const ctrl = _ObjectCreate(null) as WorkletGuardController;
+    ctrl.markTrustedWorklet = (worklet: unknown) => {
+      if (worklet && typeof worklet === "object") {
+        _ReflectApply(_WeakSetAdd, trustedWorklets, [worklet]);
+      }
+    };
+    ctrl.setAsyncEpoch = (nextEpoch) => {
+      asyncEpoch = nextEpoch;
+    };
+    ctrl.setBeforeAddModule = (fn) => {
+      beforeAddModuleCb = typeof fn === "function" ? fn : undefined;
+    };
+    return ctrl;
+  };
   if (typeof opts.claimControlGlobal === "string" && opts.claimControlGlobal.length > 0) {
     const claimKey = opts.claimControlGlobal;
     let claimed = false;
@@ -2251,16 +2270,7 @@ export function installWorkletAddModuleGuard(
       } catch {
         /* ignore */
       }
-      const ctrl = _ObjectCreate(null) as WorkletGuardController;
-      ctrl.markTrustedWorklet = (worklet: unknown) => {
-        if (worklet && typeof worklet === "object") {
-          _ReflectApply(_WeakSetAdd, trustedWorklets, [worklet]);
-        }
-      };
-      ctrl.setAsyncEpoch = (nextEpoch) => {
-        asyncEpoch = nextEpoch;
-      };
-      return ctrl;
+      return makeController();
     };
     try {
       _ObjectDefineProperty(globalThis, claimKey, {
@@ -2448,6 +2458,14 @@ export function installWorkletAddModuleGuard(
           _ObjectDefineProperty(fetchOpts, "credentials", { value: credsStr, enumerable: true });
           forwardOptions = _ObjectCreate(null) as WorkletOptions;
           _ObjectDefineProperty(forwardOptions, "credentials", { value: credsStr, enumerable: true });
+        }
+      }
+      if (!trusted && beforeAddModuleCb) {
+        try {
+          beforeAddModuleCb(self);
+        } catch (err) {
+          reject(err);
+          return;
         }
       }
       if (activeWorkletLoads >= maxConcurrent) {
@@ -2906,6 +2924,7 @@ export function installWorkletAddModuleGuard(
   };
   lockAdd(workletProto);
   lockAdd(audioWorkletProto);
+  return makeController();
 }
 
 const _wgString = String;

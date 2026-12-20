@@ -21665,3 +21665,51 @@ test("Pass 73: SVG blob/whitespace drawImage/createPattern/createImageBitmap sca
   const mainSrc = readFileSync(resolve(process.cwd(), "electron/main.ts"), "utf8");
   assert.match(mainSrc, /\(opts\.requireRouter !== false && isBlockedLoopbackPortUrl\(routerBase, blockedPorts\)\)/);
 });
+
+test("Pass 76: scrubBlockedProtos removes array-index expandos on guarded/dynamic host collections, inference postSerialized uses bounded timeout signal, and cli/browser serve fails closed on empty expectedHost", () => {
+  const frameUrl = pathToFileURL(resolve(process.cwd(), "shared", "frame-sandbox.ts")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import { installGlobalDefineGuard } from ${JSON.stringify(frameUrl)};
+
+    const fakeImages = { length: 0 };
+    const fakeDynamicColl = { length: 0 };
+    function FakeDocument() {}
+    FakeDocument.prototype.getElementsByTagName = function () { return fakeDynamicColl; };
+    function FakeElement() {}
+    const fakeDoc = Object.create(FakeDocument.prototype);
+    fakeDoc.nodeType = 9;
+    fakeDoc.images = fakeImages;
+    const fakeTarget = {
+      Object,
+      Reflect,
+      Proxy,
+      Document: FakeDocument,
+      Element: FakeElement,
+      document: fakeDoc,
+    };
+    const guard = installGlobalDefineGuard({ target: fakeTarget, label: "p76-frame" });
+    guard.enable();
+
+    fakeImages[0] = { leaked: "static-index" };
+    Object.defineProperty(fakeImages, "1", { configurable: true, enumerable: true, get() { return "getter-index"; } });
+    const dyn = fakeDoc.getElementsByTagName("div");
+    dyn[0] = { leaked: "dynamic-index" };
+
+    guard.scrubBlockedProtos();
+    assert.equal(Object.getOwnPropertyDescriptor(fakeImages, "0"), undefined, "out-of-bounds static collection index must be scrubbed");
+    assert.equal(Object.getOwnPropertyDescriptor(fakeImages, "1"), undefined, "array-index accessor on static collection must be scrubbed");
+    assert.equal(Object.getOwnPropertyDescriptor(fakeDynamicColl, "0"), undefined, "out-of-bounds dynamic collection index must be scrubbed");
+    console.log("PASS76_SCRUB_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Pass 76 scrub subprocess failed:\n${run.stderr}`);
+  assert.equal(run.stdout.trim(), "PASS76_SCRUB_OK");
+
+  const inferenceSrc = readFileSync(resolve(process.cwd(), "electron/inference.ts"), "utf8");
+  assert.match(inferenceSrc, /const timeoutSignal = AbortSignal\.any\(\[signal, AbortSignal\.timeout\(10 \* 60 \* 1000\)\]\);/);
+  assert.match(inferenceSrc, /postSerialized\(serializedBody, timeoutSignal\)/);
+
+  const cliBrowserSrc = readFileSync(resolve(process.cwd(), "cli/browser.ts"), "utf8");
+  assert.match(cliBrowserSrc, /if \(!expectedHost \|\| req\.headers\.host !== expectedHost\)/);
+});

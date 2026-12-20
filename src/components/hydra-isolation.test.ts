@@ -3508,3 +3508,68 @@ test("Pass 75: Hydra propagates per-frame sandbox violations out of tickFrame(),
   assert.equal(run.status, 0, `Hydra Pass 75 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /HYDRA_PASS75_OK/);
 });
+
+test("Pass 76: Hydra seals generator.sourceClass getter, regl DynamicVariable constructor/uniform functions, and hydra/main window/canvas accessors", () => {
+  const script = `
+    import assert from "node:assert/strict";
+    import { hardenHydraRuntime } from ${JSON.stringify(pathToFileURL(join(ROOT, "hydra/hardening.ts")).href)};
+
+    class FakeDynamicVariable {
+      constructor(type, data) {
+        this.type = type;
+        this.data = data;
+      }
+      helper() { return this.data; }
+    }
+    class FakeSourceClass {}
+    const dynTime = new FakeDynamicVariable("prop", "time");
+    const fnUniform = () => 1;
+    const o0 = { draw() {}, render() {}, tick() {}, resize() {}, uniforms: { time: dynTime, fn: fnUniform } };
+    const generator = {
+      glslTransforms: {},
+      generators: {},
+      sourceClass: FakeSourceClass,
+      defaultUniforms: { time: dynTime, fn: fnUniform },
+      setFunction() {},
+      _addMethod() {},
+    };
+    const synth = {
+      o0,
+      o1: { draw() {}, uniforms: {} },
+      o2: { draw() {}, uniforms: {} },
+      o3: { draw() {}, uniforms: {} },
+      s0: {}, s1: {}, s2: {}, s3: {},
+      o: [o0], s: [],
+      setFunction() {},
+      render() {},
+      hush() {},
+      mouse: { x: 0, y: 0 },
+      stats: { fps: 60 },
+    };
+    const hydra = { synth, generator, o: [o0], s: [] };
+    hardenHydraRuntime(hydra, synth);
+
+    for (const prop of ["glslTransforms", "generators", "sourceClass"]) {
+      const getter = Object.getOwnPropertyDescriptor(generator, prop)?.get;
+      assert.equal(typeof getter, "function", "generator." + prop + " must have a getter");
+      assert.equal(Object.isExtensible(getter), false, "generator." + prop + " getter must be sealed");
+    }
+    const dynProto = Object.getPrototypeOf(o0.uniforms.time);
+    assert.equal(Object.isExtensible(dynProto.constructor), false, "DynamicVariable constructor must be sealed");
+    assert.equal(Object.isExtensible(dynProto.helper), false, "DynamicVariable prototype methods must be sealed");
+    assert.equal(Object.isExtensible(fnUniform), false, "function-valued default uniforms must be sealed");
+    console.log("HYDRA_PASS76_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+  assert.equal(run.status, 0, `Hydra Pass 76 child test failed:\n${run.stderr}`);
+  assert.match(run.stdout, /HYDRA_PASS76_OK/);
+
+  const hydraMainSrc = readFileSync(join(ROOT, "hydra/main.ts"), "utf8");
+  assert.match(hydraMainSrc, /sealFunctionObject\(parentGet\)/);
+  assert.match(hydraMainSrc, /sealFunctionObject\(innerWidthGet\)/);
+  assert.match(hydraMainSrc, /sealFunctionObject\(innerHeightGet\)/);
+  assert.match(hydraMainSrc, /sealFunctionObject\(canvasWidthGet\)/);
+  assert.match(hydraMainSrc, /sealFunctionObject\(canvasWidthSet\)/);
+  assert.match(hydraMainSrc, /sealFunctionObject\(canvasHeightGet\)/);
+  assert.match(hydraMainSrc, /sealFunctionObject\(canvasHeightSet\)/);
+});

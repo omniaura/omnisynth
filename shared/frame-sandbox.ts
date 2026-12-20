@@ -17,6 +17,7 @@ import {
   createWorkletModuleAnalyzer,
   installWorkletAddModuleGuard,
   WORKLET_LOCKDOWN_PRELUDE,
+  type WorkletGuardController,
 } from "./worklet-guard.ts";
 import { assertSafeCssDataImages } from "./graphics-budget.ts";
 
@@ -511,13 +512,15 @@ export interface UntrustedFrameSandboxOptions {
   };
   /** Optional host predicate identifying trusted AudioWorklets exempt from untrusted module-count exhaustion. */
   isTrustedWorklet?: (worklet: unknown) => boolean;
+  /** Optional host hook invoked before an untrusted AudioWorklet.addModule() load begins. */
+  beforeAddModule?: (worklet: unknown) => void;
 }
 
 /**
  * Install idempotent, non-configurable realm and DOM sandbox guards.
  * Safe to invoke even if a host `initScript` already locked a subset of globals/methods.
  */
-export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions = {}): void {
+export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions = {}): WorkletGuardController | null {
   const label = opts.label ?? "this sandboxed frame";
   const extra = opts.extraBlockedGlobals ?? [];
 
@@ -816,6 +819,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   const audioWorkletProtoBeforeDisable =
     typeof AudioWorklet !== "undefined" ? AudioWorklet.prototype : undefined;
 
+  let workletController: WorkletGuardController | null = null;
   if (workletBlockedByExtra) {
     const lockDisabledAddModule = (proto: object | undefined) => {
       if (!proto) return;
@@ -835,11 +839,12 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   } else {
     // Harden Worklet.prototype.addModule (inherited by AudioWorklet.prototype) using the shared
     // single-fetch transitive graph guard (`shared/worklet-guard.ts`) BEFORE disabling globals.
-    installWorkletAddModuleGuard(createWorkletModuleAnalyzer, {
+    workletController = installWorkletAddModuleGuard(createWorkletModuleAnalyzer, {
       label,
       prelude: WORKLET_LOCKDOWN_PRELUDE,
       asyncEpoch: opts.asyncEpoch,
       isTrustedWorklet: opts.isTrustedWorklet,
+      beforeAddModule: opts.beforeAddModule,
     });
   }
 
@@ -2462,6 +2467,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   if (activeServiceWorkerController) {
     throw new _Error(`Active ServiceWorker controls ${label}; refusing to run untrusted code.`);
   }
+  return workletController;
 }
 
 export interface ScopedTimersController {
@@ -5923,8 +5929,13 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
           const keys = _ReflectOwnKeys(coll);
           for (let i = 0; i < keys.length; i++) {
             const k = keys[i];
-            if (isCanonicalArrayIndex(k)) continue;
-            if (baseline && (_ReflectApply(_SetHas, baseline, [k]) as boolean)) continue;
+            if (baseline && (_ReflectApply(_SetHas, baseline, [k]) as boolean)) {
+              // Never skip accessor descriptors at baseline canonical indices (WebIDL indexed
+              // properties are never accessors, so an accessor is always an untrusted override).
+              if (!isCanonicalArrayIndex(k)) continue;
+              const desc = _ObjectGetOwnPropertyDescriptor(coll, k);
+              if (!desc || (typeof desc.get !== "function" && typeof desc.set !== "function")) continue;
+            }
             try {
               _ReflectDeleteProperty(coll, k);
             } catch {
@@ -5944,7 +5955,6 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
           const keys = _ReflectOwnKeys(coll);
           for (let i = 0; i < keys.length; i++) {
             const k = keys[i];
-            if (isCanonicalArrayIndex(k)) continue;
             try {
               _ReflectDeleteProperty(coll, k);
             } catch {

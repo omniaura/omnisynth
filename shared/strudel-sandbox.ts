@@ -437,6 +437,7 @@ interface CutGroupEntry {
   };
 }
 const activeCutGroups = new _Map<number, CutGroupEntry>();
+let cutGroupEpoch = 0;
 
 /**
  * Clear host-managed sample cut groups across evaluations, stops, and offline renders so
@@ -444,6 +445,7 @@ const activeCutGroups = new _Map<number, CutGroupEntry>();
  * `GainNode`/`AudioBufferSourceNode`/`OfflineAudioContext` instances cannot leak or cross-ramp.
  */
 export function resetStrudelCutGroups(): void {
+  cutGroupEpoch++;
   _ReflectApply(_MapClear, activeCutGroups, []);
 }
 
@@ -2226,7 +2228,7 @@ const STRUDEL_FM_EDGE_KEYS: readonly string[] = (() => {
 })();
 
 export interface StrudelVoiceAdmissionHooks {
-  onHandle?: (handle: unknown) => void;
+  onHandle?: (handle: unknown) => boolean | void;
   onDone?: () => void;
 }
 
@@ -3285,6 +3287,7 @@ function sanitizeSoundMapEntry(
         // Superdough's unexported module-global `cutGroups[]` pin AudioBufferSourceNodes and
         // OfflineAudioContexts indefinitely across evaluations/renders.
         let managedCutGroup: number | undefined;
+        const triggerCutEpoch = cutGroupEpoch;
         if (isSampleEntry && safeVal && typeof safeVal === "object") {
           const sv = safeVal as Record<string, unknown>;
           if (_ObjectHasOwn(sv, "cut") && typeof sv.cut === "number" && _isInteger(sv.cut) && sv.cut >= 0 && sv.cut <= MAX_STRUDEL_CUT) {
@@ -3293,7 +3296,7 @@ function sanitizeSoundMapEntry(
           }
         }
         const applyManagedCutGroup = (h: unknown): void => {
-          if (managedCutGroup === undefined || !h || typeof h !== "object") return;
+          if (managedCutGroup === undefined || triggerCutEpoch !== cutGroupEpoch || !h || typeof h !== "object") return;
           const node = (h as { node?: unknown }).node;
           if (!node || typeof node !== "object") return;
           let ctx: unknown = undefined;
@@ -3385,8 +3388,8 @@ function sanitizeSoundMapEntry(
               patchNoopSourceStop(h);
               patchOneSourceEnded(h, wrappedOnEnded);
               capSampleHandleStop(h, t, safeVal);
-              applyManagedCutGroup(h);
-              if (onAdmissionHandle) onAdmissionHandle(h);
+              const admitted = onAdmissionHandle ? onAdmissionHandle(h) !== false : true;
+              if (admitted) applyManagedCutGroup(h);
               if (onHandle) onHandle(h);
               return h;
             },
@@ -3404,8 +3407,8 @@ function sanitizeSoundMapEntry(
         patchNoopSourceStop(res);
         patchOneSourceEnded(res, wrappedOnEnded);
         capSampleHandleStop(res, t, safeVal);
-        applyManagedCutGroup(res);
-        if (onAdmissionHandle) onAdmissionHandle(res);
+        const admitted = onAdmissionHandle ? onAdmissionHandle(res) !== false : true;
+        if (admitted) applyManagedCutGroup(res);
         if (onHandle) onHandle(res);
         return res;
       };

@@ -262,7 +262,7 @@ _workletControl?.setAsyncEpoch(cliAsyncEpoch);
 // AudioBuffer/OfflineAudioContext/decodeAudioData/Delay/Convolver/WaveShaper/PeriodicWave/AudioContext
 // allocations under a cumulative live 32M-sample budget (preserving @strudel/soundfonts null-on-error
 // callback behavior, captured `_OfflineAudioContext` for renderVoices()/renderTone(), and `awaitingIR` tracking).
-installUntrustedFrameSandbox({
+const frameWorkletControl = installUntrustedFrameSandbox({
   label: "the render host",
   asyncEpoch: cliAsyncEpoch,
   isTrustedWorklet: (w) => Boolean(w && typeof w === "object" && _ReflectApply(_WeakSetHas, trustedRenderWorklets, [w])),
@@ -278,6 +278,7 @@ installAudioAllocationGuards({
   blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   allowUntrustedContext: () => (evalExecutionActive || inHostReverbCreate > 0 || activeToneContext !== null) && inQueryArcDepth === 0,
   disableOfflineSuspend: true,
+  workletControl: _workletControl ?? frameWorkletControl,
   asyncEpoch: cliAsyncEpoch,
   onAudioContextCreated: (ctx, releaseSlot) => {
     if (!trackUntrustedContexts) return;

@@ -5899,3 +5899,257 @@ test("Pass 78: estimateWorkletPayloadBytes bills keys/Blob.type/File.name/repare
   assert.match(frameSrc, /CustomElementRegistry\.\$\{ck\} is disabled/);
 });
 
+test("Pass 79: bills ResizableArrayBuffer maxByteLength in worklet caps, hardens prelude primordials, and seals Temporal/location/viewport/NodeFilter/GPU*Usage/Window/WebAudio/EventTarget singletons", async () => {
+  const { estimateWorkletPayloadBytes } = await import("../../shared/graphics-budget.ts");
+  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
+  const { installGlobalDefineGuard } = await import("../../shared/frame-sandbox.ts");
+
+  // 1. Main-thread estimateWorkletPayloadBytes() bills ArrayBuffer.prototype.maxByteLength
+  // for resizable ArrayBuffers (direct, TypedArray view, DataView) and survives global BigInt tampering.
+  const ResizableAB = ArrayBuffer as unknown as new (
+    byteLength: number,
+    options?: { maxByteLength?: number },
+  ) => ArrayBuffer;
+  const rab = new ResizableAB(0, { maxByteLength: 8 * 1024 * 1024 });
+  assert.ok(
+    estimateWorkletPayloadBytes(rab, 4 * 1024 * 1024) > 4 * 1024 * 1024,
+    "direct ResizableArrayBuffer(0, { maxByteLength: 8 MiB }) must exceed 4 MiB cap",
+  );
+  const u8Rab = new Uint8Array(rab, 0, 0);
+  assert.ok(
+    estimateWorkletPayloadBytes({ view: u8Rab }, 4 * 1024 * 1024) > 4 * 1024 * 1024,
+    "zero-length TypedArray over ResizableArrayBuffer must bill maxByteLength",
+  );
+  const dvRab = new DataView(rab, 0, 0);
+  assert.ok(
+    estimateWorkletPayloadBytes({ dv: dvRab }, 4 * 1024 * 1024) > 4 * 1024 * 1024,
+    "zero-length DataView over ResizableArrayBuffer must bill maxByteLength",
+  );
+  const origBigInt = globalThis.BigInt;
+  try {
+    (globalThis as Record<string, unknown>).BigInt = () => {
+      throw new Error("TAMPERED_BIGINT");
+    };
+    assert.ok(
+      estimateWorkletPayloadBytes({ n: -12345678901234567890n }, 1024) > 0,
+      "estimateWorkletPayloadBytes must not depend on mutable global BigInt",
+    );
+  } finally {
+    (globalThis as Record<string, unknown>).BigInt = origBigInt;
+  }
+
+  // 2. WORKLET_LOCKDOWN_PRELUDE in AudioWorkletGlobalScope (without structuredClone):
+  // - rejects ResizableArrayBuffer(0, { maxByteLength: 256 KiB }) in message and transfer list,
+  // - never invokes untrusted Array.prototype[Symbol.iterator] when snapshotting Error messages,
+  // - still bills BigInt values after untrusted code overwrites globalThis.BigInt.
+  const posted: Array<{ msg: unknown; tr?: unknown }> = [];
+  class FakeEventTarget {
+    addEventListener() {}
+    removeEventListener() {}
+    dispatchEvent() {
+      return true;
+    }
+  }
+  class FakeMessagePort extends FakeEventTarget {
+    start() {}
+    close() {}
+    postMessage(msg: unknown, tr?: unknown) {
+      posted.push({ msg, tr });
+    }
+  }
+  class FakeAudioWorkletProcessor {
+    port = new FakeMessagePort();
+  }
+  const ctors: Record<string, new () => unknown> = {};
+  const ctx = vm.createContext({
+    Event: class FakeEvent {
+      stopImmediatePropagation() {}
+      stopPropagation() {}
+    },
+    MessageEvent: class FakeMessageEvent {
+      data: unknown = null;
+      ports: unknown[] = [];
+    },
+    EventTarget: FakeEventTarget,
+    MessagePort: FakeMessagePort,
+    AudioWorkletProcessor: FakeAudioWorkletProcessor,
+    structuredClone: undefined,
+    registerProcessor(name: string, ctor: new () => unknown) {
+      ctors[name] = ctor;
+    },
+    __results: {} as Record<string, unknown>,
+  });
+  vm.runInContext(WORKLET_LOCKDOWN_PRELUDE, ctx);
+  vm.runInContext(
+    `
+    registerProcessor("p79-vm", class extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        const rab = new ArrayBuffer(0, { maxByteLength: 256 * 1024 });
+        try { this.port.postMessage({ rab }); globalThis.__results.rabMsgBlocked = false; }
+        catch { globalThis.__results.rabMsgBlocked = true; }
+        try { this.port.postMessage({ view: new Uint8Array(rab, 0, 0) }); globalThis.__results.rabViewBlocked = false; }
+        catch { globalThis.__results.rabViewBlocked = true; }
+        try { this.port.postMessage(null, [rab]); globalThis.__results.rabTrBlocked = false; }
+        catch { globalThis.__results.rabTrBlocked = true; }
+
+        // Hook Array.prototype[Symbol.iterator] and post an Error: must NOT trigger hook.
+        let arrIterCalled = 0;
+        const origArrIter = Array.prototype[Symbol.iterator];
+        Array.prototype[Symbol.iterator] = function() {
+          arrIterCalled++;
+          return origArrIter.call(this);
+        };
+        try {
+          this.port.postMessage(new Error("p79-err"));
+          globalThis.__results.arrIterCalled = arrIterCalled;
+        } finally {
+          Array.prototype[Symbol.iterator] = origArrIter;
+        }
+
+        // Overwrite globalThis.BigInt and verify BigInt billing still runs via captured biZero.
+        const origBI = globalThis.BigInt;
+        globalThis.BigInt = () => { throw new Error("TAMPERED_BI"); };
+        try {
+          this.port.postMessage({ bi: -42n });
+          globalThis.__results.biStillAllowed = true;
+          try {
+            this.port.postMessage({ huge: -(1n << 70000n) });
+            globalThis.__results.hugeBiBlocked = false;
+          } catch {
+            globalThis.__results.hugeBiBlocked = true;
+          }
+        } finally {
+          globalThis.BigInt = origBI;
+        }
+      }
+      process() { return false; }
+    });
+    `,
+    ctx,
+  );
+  new ctors["p79-vm"]();
+  const r = ctx.__results as Record<string, unknown>;
+  assert.equal(r.rabMsgBlocked, true, "ResizableArrayBuffer message exceeding limit must throw");
+  assert.equal(r.rabViewBlocked, true, "TypedArray over ResizableArrayBuffer exceeding limit must throw");
+  assert.equal(r.rabTrBlocked, true, "ResizableArrayBuffer transfer exceeding limit must throw");
+  assert.equal(r.arrIterCalled, 0, "Error snapshot must not invoke Array.prototype[Symbol.iterator]");
+  assert.equal(r.biStillAllowed, true, "small negative BigInt must still post when global BigInt is tampered");
+  assert.equal(r.hugeBiBlocked, true, "huge negative BigInt must still be rejected when global BigInt is tampered");
+  assert.equal(posted.length, 2, "only the 2 valid messages (Error + small BigInt) should post");
+
+  // 3. lockSandboxBuiltins() + installGlobalDefineGuard() + lockWebAudioPrototypes():
+  // Seal Temporal, PascalCase namespace objects (GPUBufferUsage), prototype-less PascalCase
+  // functions (NodeFilter), window.viewport, window.location, global Window functions
+  // (structuredClone, createImageBitmap, postMessage, open, alert, etc. + .prototype),
+  // and override-safe WebAudio/EventTarget methods.
+  const fakeTarget = vm.runInNewContext(`
+    function NodeFilter() {}
+    delete NodeFilter.prototype;
+    NodeFilter.SHOW_ALL = 0xffffffff;
+    const GPUBufferUsage = { COPY_SRC: 4, COPY_DST: 8 };
+    function TemporalInstant() {}
+    TemporalInstant.prototype.toString = function() { return "instant"; };
+    const Temporal = { Now: { instant() { return 0; } }, Instant: TemporalInstant };
+    const viewport = { segments: [] };
+    const locProto = { toString() { return "about:blank"; } };
+    const location = Object.create(locProto);
+    location.ancestorOrigins = [];
+    function structuredCloneFn(v) { return v; }
+    function createImageBitmapFn() {}
+    function postMessageFn() {}
+    function openFn() {}
+    function alertFn() {}
+    class FakeEventTarget {
+      addEventListener() {}
+      removeEventListener() {}
+      when() {}
+    }
+    class FakeAudioNode extends FakeEventTarget {
+      connect() {}
+      disconnect() {}
+    }
+    class FakeAudioScheduledSourceNode extends FakeAudioNode {
+      start() {}
+      stop() {}
+    }
+    globalThis.NodeFilter = NodeFilter;
+    globalThis.GPUBufferUsage = GPUBufferUsage;
+    globalThis.Temporal = Temporal;
+    globalThis.viewport = viewport;
+    globalThis.location = location;
+    globalThis.structuredClone = structuredCloneFn;
+    globalThis.createImageBitmap = createImageBitmapFn;
+    globalThis.postMessage = postMessageFn;
+    globalThis.open = openFn;
+    globalThis.alert = alertFn;
+    globalThis.EventTarget = FakeEventTarget;
+    globalThis.AudioNode = FakeAudioNode;
+    globalThis.AudioScheduledSourceNode = FakeAudioScheduledSourceNode;
+    globalThis;
+  `) as Record<string, unknown>;
+
+  // Simulate Blink's `[LegacyUnforgeable]` Location where preventExtensions throws,
+  // verifying installGlobalDefineGuard tracks `location` in guardedHostCollections.
+  const fakeLoc = fakeTarget.location as Record<string, unknown>;
+  const locProxy = new Proxy(fakeLoc, {
+    preventExtensions() {
+      throw new TypeError("Cannot prevent extensions on Location");
+    },
+  });
+  fakeTarget.location = locProxy;
+
+  // Match production startup order: lockWebAudioPrototypes -> installGlobalDefineGuard -> lockSandboxBuiltins.
+  lockWebAudioPrototypes({ target: fakeTarget });
+  const guard = installGlobalDefineGuard({ label: "Pass 79", target: fakeTarget });
+  lockSandboxBuiltins({ target: fakeTarget });
+  assert.equal(Object.isExtensible(fakeTarget.NodeFilter), false, "NodeFilter must be sealed");
+  assert.equal(Object.isExtensible(fakeTarget.GPUBufferUsage), false, "GPUBufferUsage must be sealed");
+  const temp = fakeTarget.Temporal as { Now: object; Instant: { prototype: object } };
+  assert.equal(Object.isExtensible(temp), false, "Temporal must be sealed");
+  assert.equal(Object.isExtensible(temp.Now), false, "Temporal.Now must be sealed");
+  assert.equal(Object.isExtensible(temp.Instant), false, "Temporal.Instant must be sealed");
+  assert.equal(Object.isExtensible(temp.Instant.prototype), false, "Temporal.Instant.prototype must be sealed");
+  assert.equal(Object.isExtensible(fakeTarget.viewport), false, "window.viewport must be sealed");
+  for (const fnName of ["structuredClone", "createImageBitmap", "postMessage", "open", "alert"]) {
+    const fn = fakeTarget[fnName] as { prototype?: object };
+    assert.equal(Object.isExtensible(fn), false, `${fnName} function object must be sealed`);
+    if (fn.prototype) {
+      assert.equal(Object.isExtensible(fn.prototype), false, `${fnName}.prototype must be sealed`);
+    }
+  }
+
+  // Override-safe WebAudio / EventTarget prototype methods & their getters/setters must be sealed.
+  for (const [ctorName, method] of [
+    ["AudioNode", "connect"],
+    ["AudioNode", "disconnect"],
+    ["AudioScheduledSourceNode", "start"],
+    ["AudioScheduledSourceNode", "stop"],
+    ["EventTarget", "addEventListener"],
+    ["EventTarget", "removeEventListener"],
+    ["EventTarget", "when"],
+  ] as const) {
+    const proto = (fakeTarget[ctorName] as { prototype: Record<string, unknown> }).prototype;
+    const d = Object.getOwnPropertyDescriptor(proto, method);
+    assert.ok(d && typeof d.get === "function" && typeof d.set === "function");
+    assert.equal(Object.isExtensible(d.get), false, `${ctorName}.prototype.${method} getter must be sealed`);
+    assert.equal(Object.isExtensible(d.set), false, `${ctorName}.prototype.${method} setter must be sealed`);
+    assert.equal(Object.isExtensible(proto[method]), false, `${ctorName}.prototype.${method} function must be sealed`);
+  }
+
+  // Location Proxy remains extensible (simulating Blink), so defineGuard must reject non-configurable
+  // defines while active and scrub configurable expandos on reset.
+  guard.enable();
+  const fakeObject = fakeTarget.Object as typeof Object;
+  assert.throws(
+    () => fakeObject.defineProperty(locProxy, "__p79_nc", { value: 1, configurable: false }),
+    TypeError,
+    "non-configurable defineProperty on location must be rejected",
+  );
+  (locProxy as Record<string, unknown>).__p79_expando = "secret";
+  assert.equal((locProxy as Record<string, unknown>).__p79_expando, "secret");
+  guard.scrubBlockedProtos();
+  assert.equal("__p79_expando" in locProxy, false, "configurable expando on location must be scrubbed across epochs");
+});
+
+

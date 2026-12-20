@@ -5730,6 +5730,14 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
     }
     const loc = target.location as Record<string, unknown> | undefined;
     if (loc && typeof loc === "object") {
+      // Blink's `[LegacyUnforgeable]` Location exotic object rejects `Object.preventExtensions()`,
+      // so track `location` itself alongside `location.ancestorOrigins` to prevent permanent
+      // non-configurable expandos and scrub configurable expandos across epochs.
+      try {
+        recordHostCollection(loc);
+      } catch {
+        /* ignore */
+      }
       try {
         recordHostCollection(loc.ancestorOrigins);
       } catch {

@@ -3,6 +3,17 @@ import type { SongFile } from "../src/engine/engine";
 
 export const PROJECT = "music.omnisynth.project";
 export const LOOP = "music.omnisynth.loop";
+/** Use the same JSON representation as a local project. Electron IPC keeps
+ * optional undefined properties that the Files SDK cannot accept as JSON. */
+export function privateProjectData(data: unknown) {
+  if (!data || typeof data !== "object" || !("version" in data) || data.version !== 3) {
+    throw Error("Unsupported project.");
+  }
+  const json = JSON.stringify(data);
+  if (new TextEncoder().encode(json).length > 1048576) throw Error("Project exceeds 1 MB.");
+  return JSON.parse(json);
+}
+
 export const names = ["lead", "bass", "hat", "kick"] as const;
 const steps = z.string().regex(/^[01]{16}$/);
 export const loopSchema = z.strictObject({

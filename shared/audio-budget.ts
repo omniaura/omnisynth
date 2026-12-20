@@ -84,6 +84,17 @@ const _ArrayBufferProto = ArrayBuffer.prototype;
 const _abByteLengthGet = _ObjectGetOwnPropertyDescriptor(_ArrayBufferProto, "byteLength")?.get;
 const _typedArrayProto = typeof Uint8Array !== "undefined" ? (_ObjectGetPrototypeOf(Uint8Array.prototype) as object | null) : null;
 const _typedArrayLenGet = _typedArrayProto ? _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "length")?.get : undefined;
+const _typedArrayByteLengthGet = _typedArrayProto ? _ObjectGetOwnPropertyDescriptor(_typedArrayProto, "byteLength")?.get : undefined;
+const _dvByteLengthGet =
+  typeof DataView !== "undefined" ? _ObjectGetOwnPropertyDescriptor(DataView.prototype, "byteLength")?.get : undefined;
+const _BlobSizeGet =
+  typeof Blob !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Blob.prototype, "size")?.get : undefined;
+const _ErrorProto = Error.prototype;
+const _ObjectIsPrototypeOf = Object.prototype.isPrototypeOf;
+const _BaseAudioContextWorkletGet =
+  typeof BaseAudioContext !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(BaseAudioContext.prototype, "audioWorklet")?.get
+    : undefined;
 const _Promise = Promise;
 const _PromiseReject = Promise.reject.bind(Promise);
 const _PromiseResolve = Promise.resolve.bind(Promise);
@@ -209,21 +220,168 @@ const _NativeAudioWorkletNodePortGet =
 const _WorkletWeakMap = WeakMap;
 const _WorkletWeakMapGet = WeakMap.prototype.get;
 const _WorkletWeakMapSet = WeakMap.prototype.set;
+const _WeakSet = WeakSet;
+const _WeakSetHas = WeakSet.prototype.has;
+const _WeakSetAdd = WeakSet.prototype.add;
 const hostRealWorkletPorts = new _WorkletWeakMap<object, MessagePort>();
 const userBridgedWorkletPorts = new _WorkletWeakMap<object, MessagePort>();
 const workletBridgeTeardowns = new _WorkletWeakMap<object, () => void>();
 
-function copyEventTransferPorts(ports: unknown): MessagePort[] | undefined {
-  if (!ports || typeof ports !== "object") return undefined;
+const MAX_WORKLET_TO_MAIN_MESSAGES = 64;
+const MAX_WORKLET_TO_MAIN_MSG_BYTES = 64 * 1024;
+const MAX_WORKLET_TO_MAIN_TOTAL_BYTES = 1024 * 1024;
+
+function closeTransferredPorts(ports: unknown): boolean {
+  if (!ports || typeof ports !== "object") return false;
   const len = _Number((ports as ArrayLike<unknown>).length);
-  if (!_isFinite(len) || len <= 0) return undefined;
+  if (!_isFinite(len) || len <= 0) return false;
   const count = _MathMin(256, _MathFloor(len));
-  const out: MessagePort[] = [];
   for (let i = 0; i < count; i++) {
     const p = (ports as ArrayLike<unknown>)[i];
-    if (p && typeof p === "object") out[out.length] = p as MessagePort;
+    if (p && typeof p === "object" && _MessagePortClose) {
+      try {
+        _ReflectApply(_MessagePortClose, p, []);
+      } catch {
+        /* ignore */
+      }
+    }
   }
-  return out.length > 0 ? out : undefined;
+  return true;
+}
+
+function estimateWorkletMessageBytes(root: unknown, limit: number): number {
+  let total = 0;
+  let visited = 0;
+  const seen = new _WeakSet<object>();
+  const walk = (v: unknown, depth: number): void => {
+    if (v === null || v === undefined) return;
+    if (++visited > 64 || depth > 4) {
+      // The walk did not measure the complete payload; fail closed.
+      total = limit + 1;
+      return;
+    }
+    if (total > limit) return;
+    if (typeof v === "string") {
+      total += v.length * 2;
+      return;
+    }
+    if (typeof v !== "object") return;
+    if (_ReflectApply(_WeakSetHas, seen, [v])) return;
+    _ReflectApply(_WeakSetAdd, seen, [v]);
+    if (_abByteLengthGet) {
+      try {
+        const abLen = _ReflectApply(_abByteLengthGet, v, []) as number;
+        if (_isFinite(abLen) && abLen > 0) {
+          total += abLen;
+          return;
+        }
+      } catch {
+        /* not an ArrayBuffer */
+      }
+    }
+    if (_typedArrayByteLengthGet) {
+      try {
+        const taLen = _ReflectApply(_typedArrayByteLengthGet, v, []) as number;
+        if (_isFinite(taLen) && taLen > 0) {
+          total += taLen;
+          return;
+        }
+      } catch {
+        /* not a TypedArray */
+      }
+    }
+    if (_dvByteLengthGet) {
+      try {
+        const dvLen = _ReflectApply(_dvByteLengthGet, v, []) as number;
+        if (_isFinite(dvLen) && dvLen > 0) {
+          total += dvLen;
+          return;
+        }
+      } catch {
+        /* not a DataView */
+      }
+    }
+    if (_BlobSizeGet) {
+      try {
+        const blobSize = _ReflectApply(_BlobSizeGet, v, []) as number;
+        if (_isFinite(blobSize) && blobSize > 0) {
+          total += blobSize;
+          return;
+        }
+      } catch {
+        /* not a Blob */
+      }
+    }
+    if (_MapSizeGet) {
+      try {
+        const mSize = _ReflectApply(_MapSizeGet, v, []) as number;
+        if (mSize > 64) {
+          total = limit + 1;
+          return;
+        }
+        const mIter = _ReflectApply(_MapEntries, v, []) as IterableIterator<[unknown, unknown]>;
+        for (;;) {
+          const step = _ReflectApply(_MapIterNext, mIter, []) as IteratorResult<[unknown, unknown]>;
+          if (step.done) break;
+          walk(step.value[0], depth + 1);
+          if (total > limit) return;
+          walk(step.value[1], depth + 1);
+          if (total > limit) return;
+        }
+      } catch {
+        /* not a Map */
+      }
+    }
+    try {
+      const sIter = _ReflectApply(_SetValues, v, []) as IterableIterator<unknown>;
+      let sCount = 0;
+      for (;;) {
+        const step = _ReflectApply(_SetIterNext, sIter, []) as IteratorResult<unknown>;
+        if (step.done) break;
+        if (++sCount > 64) {
+          total = limit + 1;
+          return;
+        }
+        walk(step.value, depth + 1);
+        if (total > limit) return;
+      }
+    } catch {
+      /* not a Set */
+    }
+    if (_ReflectApply(_ObjectIsPrototypeOf, _ErrorProto, [v])) {
+      try {
+        walk((v as Error).message, depth + 1);
+        walk((v as Error).stack, depth + 1);
+        walk((v as Error & { cause?: unknown }).cause, depth + 1);
+      } catch {
+        total = limit + 1;
+        return;
+      }
+      if (total > limit) return;
+    }
+    let keys: string[];
+    try {
+      keys = _ObjectKeys(v);
+    } catch {
+      total = limit + 1;
+      return;
+    }
+    if (keys.length > 64) {
+      total = limit + 1;
+      return;
+    }
+    for (let i = 0; i < keys.length; i++) {
+      try {
+        walk((v as Record<string, unknown>)[keys[i]], depth + 1);
+      } catch {
+        total = limit + 1;
+        return;
+      }
+      if (total > limit) return;
+    }
+  };
+  walk(root, 0);
+  return total;
 }
 
 function ensureWorkletPortBridge(node: object, realPort: MessagePort): MessagePort {
@@ -249,14 +407,15 @@ function ensureWorkletPortBridge(node: object, realPort: MessagePort): MessagePo
   registerWorkletPortBridge(userPort, realPort);
 
   let closed = false;
+  let fromWorkletCount = 0;
+  let fromWorkletBytes = 0;
   const onFromUser = (ev: Event) => {
     if (closed) return;
     try {
+      const rawPorts = _MessageEventPortsGet ? _ReflectApply(_MessageEventPortsGet, ev, []) : (ev as MessageEvent).ports;
+      if (closeTransferredPorts(rawPorts)) return;
       const data = _MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, ev, []) : (ev as MessageEvent).data;
-      const ports = copyEventTransferPorts(
-        _MessageEventPortsGet ? _ReflectApply(_MessageEventPortsGet, ev, []) : (ev as MessageEvent).ports,
-      );
-      _ReflectApply(_MessagePortPostMessage, realPort, ports ? [data, ports] : [data]);
+      _ReflectApply(_MessagePortPostMessage, realPort, [data]);
     } catch {
       /* ignore forwarding failure */
     }
@@ -264,11 +423,17 @@ function ensureWorkletPortBridge(node: object, realPort: MessagePort): MessagePo
   const onFromWorklet = (ev: Event) => {
     if (closed) return;
     try {
+      const rawPorts = _MessageEventPortsGet ? _ReflectApply(_MessageEventPortsGet, ev, []) : (ev as MessageEvent).ports;
+      if (closeTransferredPorts(rawPorts)) return;
+      if (fromWorkletCount >= MAX_WORKLET_TO_MAIN_MESSAGES) return;
       const data = _MessageEventDataGet ? _ReflectApply(_MessageEventDataGet, ev, []) : (ev as MessageEvent).data;
-      const ports = copyEventTransferPorts(
-        _MessageEventPortsGet ? _ReflectApply(_MessageEventPortsGet, ev, []) : (ev as MessageEvent).ports,
-      );
-      _ReflectApply(_MessagePortPostMessage, bridgePort, ports ? [data, ports] : [data]);
+      const msgBytes = estimateWorkletMessageBytes(data, MAX_WORKLET_TO_MAIN_MSG_BYTES);
+      fromWorkletCount++;
+      if (msgBytes > MAX_WORKLET_TO_MAIN_MSG_BYTES || fromWorkletBytes + msgBytes > MAX_WORKLET_TO_MAIN_TOTAL_BYTES) {
+        return;
+      }
+      fromWorkletBytes += msgBytes;
+      _ReflectApply(_MessagePortPostMessage, bridgePort, [data]);
     } catch {
       /* ignore forwarding failure */
     }
@@ -347,10 +512,24 @@ export function postHostWorkletStop(node: object): boolean {
   try {
     if (_MessagePortPostMessage) {
       _ReflectApply(_MessagePortPostMessage, realPort, ["__omnisynth_stop__"]);
+      if (_MessagePortClose) {
+        try {
+          _ReflectApply(_MessagePortClose, realPort, []);
+        } catch {
+          /* ignore mock port without close() */
+        }
+      }
       return true;
     }
     if (typeof (realPort as { postMessage?: (m: unknown) => void }).postMessage === "function") {
       (realPort as { postMessage: (m: unknown) => void }).postMessage("__omnisynth_stop__");
+      if (typeof (realPort as { close?: () => void }).close === "function") {
+        try {
+          (realPort as { close: () => void }).close();
+        } catch {
+          /* ignore */
+        }
+      }
       return true;
     }
   } catch {
@@ -4043,6 +4222,10 @@ export interface InstallAudioGuardOptions {
   onWorkletNodeCreated?: (name: string, node: AudioWorkletNode) => void;
   /** Optional host predicate gating untrusted AudioContext / OfflineAudioContext construction. */
   allowUntrustedContext?: () => boolean;
+  /** Optional Worklet guard controller so `addModule()` marks unstarted OfflineAudioContexts as worklet-bearing and rejects drained contexts. */
+  workletControl?: {
+    setBeforeAddModule(fn: ((worklet: unknown) => void) | undefined): void;
+  } | null;
   /**
    * Optional epoch gate for reused desktop frames (`strudel/main.ts`) so `decodeAudioData()`
    * and `OfflineAudioContext.prototype.startRendering()` cannot deliver callbacks or settle
@@ -4092,6 +4275,30 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
   const onWorkletNodeCreated = opts.onWorkletNodeCreated;
   const allowUntrustedContext = opts.allowUntrustedContext;
   const asyncEpoch = opts.asyncEpoch;
+  type OacRecord = {
+    samples: number;
+    token: object;
+    transferred: boolean;
+    started: boolean;
+    drained: boolean;
+    hasWorklet: boolean;
+    slotToken: object;
+    slotReleased: boolean;
+  };
+  const oacRecords = new _WeakMap<object, OacRecord>();
+  const oacWorkletToRecord = new _WeakMap<object, OacRecord>();
+  const trackedAudioContexts = new _WeakSet<object>();
+  if (opts.workletControl && typeof opts.workletControl.setBeforeAddModule === "function") {
+    opts.workletControl.setBeforeAddModule((worklet: unknown) => {
+      if (!worklet || typeof worklet !== "object") return;
+      const rec = _ReflectApply(_WeakMapGet, oacWorkletToRecord, [worklet]) as OacRecord | undefined;
+      if (!rec) return;
+      if (rec.drained) {
+        throw new _Error("OfflineAudioContext from a prior evaluation cannot load AudioWorklet modules.");
+      }
+      rec.hasWorklet = true;
+    });
+  }
   const isAsyncEpochCurrent = (ownerEpoch: number): boolean =>
     !asyncEpoch || (asyncEpoch.getEpoch() === ownerEpoch && (asyncEpoch.isActive ? asyncEpoch.isActive() : true));
   const gateEpochPromise = <T>(promise: Promise<T>, ownerEpoch: number): Promise<T> => {
@@ -4336,8 +4543,6 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         : undefined);
   if (NativeOfflineAudioContext) {
     let liveOfflineContexts = 0;
-    type OacRecord = { samples: number; token: object; transferred: boolean; started: boolean; drained: boolean; slotToken: object; slotReleased: boolean };
-    const oacRecords = new _WeakMap<object, OacRecord>();
     const oacRegistry = _FinalizationRegistry
       ? new _FinalizationRegistry<number>(() => {
           liveOfflineContexts = _MathMax(0, liveOfflineContexts - 1);
@@ -4358,7 +4563,10 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     const drainUntrustedOffline = (rec: OacRecord): void => {
       if (rec.drained) return;
       rec.drained = true;
-      if (!rec.started) {
+      // Do NOT refund an unstarted OfflineAudioContext's slot or sample budget if it has
+      // already loaded a worklet or constructed an AudioWorkletNode (spawning an uncloseable
+      // AudioWorkletThread that remains live until the context is garbage-collected).
+      if (!rec.started && !rec.hasWorklet) {
         releaseOfflineSlot(rec);
         if (!rec.transferred) {
           rec.transferred = true;
@@ -4373,8 +4581,27 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       if (oacRegistry && _frRegister) {
         _ReflectApply(_frRegister, oacRegistry, [ctx, 1, slotToken]);
       }
-      const rec: OacRecord = { samples, token, transferred: false, started: false, drained: false, slotToken, slotReleased: false };
+      const rec: OacRecord = {
+        samples,
+        token,
+        transferred: false,
+        started: false,
+        drained: false,
+        hasWorklet: false,
+        slotToken,
+        slotReleased: false,
+      };
       _ReflectApply(_WeakMapSet, oacRecords, [ctx, rec]);
+      if (_BaseAudioContextWorkletGet) {
+        try {
+          const w = _ReflectApply(_BaseAudioContextWorkletGet, ctx, []) as object | undefined;
+          if (w && typeof w === "object") {
+            _ReflectApply(_WeakMapSet, oacWorkletToRecord, [w, rec]);
+          }
+        } catch {
+          /* ignore mock OfflineAudioContext without native audioWorklet getter */
+        }
+      }
       if (onOfflineAudioContextCreated) {
         try {
           onOfflineAudioContextCreated(ctx, () => drainUntrustedOffline(rec));
@@ -6432,8 +6659,24 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     const CappedAudioWorkletNode: typeof AudioWorkletNode = new _Proxy(NativeAudioWorkletNode, {
       construct(target, argArray, newTarget): AudioWorkletNode {
         const nt = newTarget === CappedAudioWorkletNode ? target : newTarget;
+        if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
+          throw new _Error("AudioWorkletNode creation is disabled while no evaluation is active.");
+        }
         if (argArray.length < 2) return _ReflectConstruct(target, argArray, nt) as AudioWorkletNode;
         const ctx = argArray[0];
+        const oacRec =
+          ctx && typeof ctx === "object"
+            ? (_ReflectApply(_WeakMapGet, oacRecords, [ctx]) as OacRecord | undefined)
+            : undefined;
+        const isTrackedCtx = Boolean(
+          ctx && typeof ctx === "object" && _ReflectApply(_WeakSetHas, trackedAudioContexts, [ctx]),
+        );
+        if (oacRec && oacRec.drained) {
+          throw new _Error("AudioWorkletNode creation on a drained OfflineAudioContext is disabled.");
+        }
+        if ((oacRec || isTrackedCtx) && allowUntrustedContext && !allowUntrustedContext()) {
+          throw new _Error("AudioWorkletNode creation is disabled while no evaluation is active.");
+        }
         const name = _String(argArray[1]);
         if (blockedWorkletSet && _ReflectApply(_SetHas, blockedWorkletSet, [name])) {
           throw new _Error(`AudioWorkletNode processor "${name}" is blocked in untrusted audio sandboxes.`);
@@ -6516,11 +6759,21 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         } else {
           fwd = [ctx, name, rawOpts];
         }
+        if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) {
+          throw new _Error("AudioWorkletNode creation is disabled while no evaluation is active.");
+        }
+        if (oacRec && oacRec.drained) {
+          throw new _Error("AudioWorkletNode creation on a drained OfflineAudioContext is disabled.");
+        }
+        if ((oacRec || isTrackedCtx) && allowUntrustedContext && !allowUntrustedContext()) {
+          throw new _Error("AudioWorkletNode creation is disabled while no evaluation is active.");
+        }
         const effectiveCh = chCount !== undefined && _isFinite(chCount) && chCount > 0 ? _MathMin(32, _MathFloor(chCount)) : 2;
         const samples = computeAudioWorkletSamples(numIn, numOut, outChTotal, effectiveCh, mode);
         const rollback = budget.reserve(samples, "AudioWorkletNode");
         try {
           const node = _ReflectConstruct(target, fwd, nt) as AudioWorkletNode;
+          if (oacRec) oacRec.hasWorklet = true;
           if (_AudioWorkletNodePortGet) {
             try {
               const port = _ReflectApply(_AudioWorkletNodePortGet, node, []) as MessagePort;
@@ -6720,6 +6973,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         liveContexts++;
         try {
           const ctx = _ReflectConstruct(target, fwd, nt) as AudioContext;
+          _ReflectApply(_WeakSetAdd, trackedAudioContexts, [ctx]);
           const token = _ObjectCreate(null) as object;
           if (ctxRegistry && _frRegister) {
             _ReflectApply(_frRegister, ctxRegistry, [ctx, 1, token]);

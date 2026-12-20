@@ -4960,3 +4960,376 @@ test("Pass 75: WORKLET_LOCKDOWN_PRELUDE blocks worklet-side MessagePort transfer
   assert.equal(bridgeRun.status, 0, `AudioWorkletNode port bridge child test failed:\n${bridgeRun.stderr}`);
   assert.match(bridgeRun.stdout, /BRIDGE_STOP_OK/);
 });
+
+test("Pass 76: WORKLET_LOCKDOWN_PRELUDE closes processor port on stop & blocks smuggled ports/floods, CappedAudioWorkletNode gates inactive/drained contexts and retains worklet OAC slots, activeCutGroups enforces epoch & admission order, and strudel/main seals persistent getters", async () => {
+  const vm = await import("node:vm");
+  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
+  const { hardenSuperdoughSoundMap, resetStrudelCutGroups } = await import("../../shared/strudel-sandbox.ts");
+
+  // 1. WORKLET_LOCKDOWN_PRELUDE closes processor.port on "__omnisynth_stop__", closes smuggled ev.ports
+  //    before user onmessage listeners run, and enforces worklet->main postMessage count & byte caps.
+  const registered: Record<string, new () => { port: unknown; process: (...a: unknown[]) => unknown }> = {};
+  class MockEvent {
+    stopped = false;
+    stopImmediatePropagation() { this.stopped = true; }
+  }
+  class MockMessageEvent extends MockEvent {
+    data: unknown;
+    ports: unknown[];
+    constructor(data: unknown, ports: unknown[] = []) {
+      super();
+      this.data = data;
+      this.ports = ports;
+    }
+  }
+  class MockEventTarget {
+    _listeners = new Map<string, Array<(ev: MockMessageEvent) => void>>();
+    addEventListener(type: string, fn: (ev: MockMessageEvent) => void) {
+      const list = this._listeners.get(type) ?? [];
+      list.push(fn);
+      this._listeners.set(type, list);
+    }
+    dispatchEvent(ev: MockMessageEvent) {
+      const list = this._listeners.get("message") ?? [];
+      for (const fn of [...list]) {
+        fn(ev);
+        if (ev.stopped) break;
+      }
+      return true;
+    }
+  }
+  class MockMessagePort extends MockEventTarget {
+    closed = false;
+    posted: unknown[] = [];
+    _onmessage: ((ev: MockMessageEvent) => void) | null = null;
+    get onmessage() { return this._onmessage; }
+    set onmessage(fn) { this._onmessage = fn; }
+    start() {}
+    close() { this.closed = true; }
+    postMessage(msg: unknown, transfer?: unknown) {
+      if (this.closed) return;
+      this.posted.push({ msg, transfer });
+    }
+    deliver(ev: MockMessageEvent) {
+      if (this.closed) return;
+      this.dispatchEvent(ev);
+      if (!ev.stopped && !this.closed && typeof this._onmessage === "function") {
+        this._onmessage(ev);
+      }
+    }
+  }
+  class MockAWP {
+    _port = new MockMessagePort();
+    get port() { return this._port; }
+  }
+  const sandbox = vm.createContext({
+    Blob,
+    Event: MockEvent,
+    MessageEvent: MockMessageEvent,
+    EventTarget: MockEventTarget,
+    MessagePort: MockMessagePort,
+    AudioWorkletProcessor: MockAWP,
+    registerProcessor: (name: string, ctor: new () => { port: unknown; process: (...a: unknown[]) => unknown }) => {
+      registered[name] = ctor;
+    },
+    structuredClone: (v: unknown) => v,
+  });
+  vm.runInContext(WORKLET_LOCKDOWN_PRELUDE, sandbox);
+  vm.runInContext(`
+    class P76Proc extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        this.userMessages = [];
+        this.port.onmessage = (e) => { this.userMessages.push(e.data); };
+      }
+      process() { return true; }
+    }
+    registerProcessor("p76-proc", P76Proc);
+  `, sandbox);
+  const proc = new registered["p76-proc"]() as unknown as {
+    port: MockMessagePort;
+    userMessages: unknown[];
+    process: () => boolean;
+  };
+  // 1a. Smuggled ev.ports are closed immediately and never reach user onmessage.
+  const smuggledPort = new MockMessagePort();
+  proc.port.deliver(new MockMessageEvent("smuggle", [smuggledPort]));
+  assert.equal(smuggledPort.closed, true, "WORKLET_LOCKDOWN_PRELUDE must close any smuggled MessagePort in ev.ports");
+  assert.equal(proc.userMessages.length, 0, "smuggled MessagePort message must not reach user onmessage");
+
+  // 1b. Worklet-side oversized, traversal-limit-exceeding, Map-wrapped postMessage & count cap are enforced.
+  assert.throws(
+    () => proc.port.postMessage(new Uint8Array(65537)),
+    /payload exceeds limit/i,
+    "worklet-side postMessage > 64 KiB must throw",
+  );
+  const widePayload = Array.from({ length: 65 }, (_, idx) => (idx === 64 ? new Uint8Array(65537) : 1));
+  assert.throws(
+    () => proc.port.postMessage(widePayload),
+    /payload exceeds limit/i,
+    "worklet-side postMessage hitting 64-node traversal limit must fail closed",
+  );
+  assert.throws(
+    () => proc.port.postMessage({ a: { b: { c: { d: { e: new Uint8Array(65537) } } } } }),
+    /payload exceeds limit/i,
+    "worklet-side postMessage exceeding depth-4 traversal limit must fail closed",
+  );
+  assert.throws(
+    () => proc.port.postMessage(new Map([["k", new Uint8Array(65537)]])),
+    /payload exceeds limit/i,
+    "worklet-side postMessage hiding oversized payload inside Map must throw",
+  );
+  assert.throws(
+    () => proc.port.postMessage(new Blob([new Uint8Array(65537)])),
+    /payload exceeds limit/i,
+    "worklet-side postMessage with oversized Blob must throw",
+  );
+  for (let i = 0; i < 64; i++) {
+    proc.port.postMessage({ i });
+  }
+  assert.throws(
+    () => proc.port.postMessage({ i: 64 }),
+    /limit exceeded/i,
+    "worklet-side postMessage > 64 messages must throw",
+  );
+
+  // 1c. Receiving "__omnisynth_stop__" closes processor.port, stops process(), and blocks later onmessage & postMessage.
+  proc.port.deliver(new MockMessageEvent("__omnisynth_stop__"));
+  assert.equal(proc.port.closed, true, "receiving __omnisynth_stop__ must close processor.port");
+  assert.equal(proc.process(), false, "process() must return false after __omnisynth_stop__");
+  proc.port.deliver(new MockMessageEvent("late-message"));
+  assert.equal(proc.userMessages.length, 0, "no user onmessage may fire after __omnisynth_stop__");
+
+  // 2. Active/drained AudioWorkletNode gating, unstarted OAC with worklet slot retention,
+  //    main->worklet MessagePort transfer blocking & count cap, and postHostWorkletStop closing realPort.
+  const { spawnSync } = await import("node:child_process");
+  const audioBudgetPath = JSON.stringify(resolve(process.cwd(), "shared", "audio-budget.ts"));
+  const graphicsBudgetPath = JSON.stringify(resolve(process.cwd(), "shared", "graphics-budget.ts"));
+  const workletGuardPath = JSON.stringify(resolve(process.cwd(), "shared", "worklet-guard.ts"));
+  const runtimeScript = `
+    import assert from "node:assert/strict";
+    const nativePortClose = MessagePort.prototype.close;
+    class FakeAudioNode {}
+    class FakeWorklet {
+      async addModule() {}
+    }
+    class FakeBaseAudioContext {
+      constructor() { this._aw = new FakeWorklet(); }
+      get audioWorklet() { return this._aw; }
+    }
+    class FakeOac extends FakeBaseAudioContext {
+      constructor(ch, len, sr) { super(); this.ch = ch; this.len = len; this.sr = sr; }
+      async startRendering() { return { numberOfChannels: this.ch, length: this.len, sampleRate: this.sr }; }
+      async suspend() {}
+      async resume() {}
+    }
+    class FakeAudioWorkletNode extends FakeAudioNode {
+      constructor(ctx, name) {
+        super();
+        this.context = ctx;
+        this._ch = new MessageChannel();
+        this._port = this._ch.port1;
+        this.workletSidePort = this._ch.port2;
+      }
+      get port() { return this._port; }
+    }
+    globalThis.Worklet = FakeWorklet;
+    globalThis.AudioWorklet = FakeWorklet;
+    globalThis.BaseAudioContext = FakeBaseAudioContext;
+    globalThis.OfflineAudioContext = FakeOac;
+    globalThis.AudioNode = FakeAudioNode;
+    globalThis.AudioWorkletNode = FakeAudioWorkletNode;
+    globalThis.fetch = async () => new Response("export const ok = 1;", { status: 200, headers: { "content-type": "text/javascript" } });
+
+    const { createWorkletModuleAnalyzer, installWorkletAddModuleGuard } = await import(${workletGuardPath});
+    const { installGraphicsAllocationGuards, MAX_WORKLET_PORT_MESSAGES } = await import(${graphicsBudgetPath});
+    const { installAudioAllocationGuards, postHostWorkletStop } = await import(${audioBudgetPath});
+
+    let active = true;
+    let epoch = 1;
+    const asyncEpoch = { getEpoch: () => epoch, isActive: () => active };
+    const workletControl = installWorkletAddModuleGuard(createWorkletModuleAnalyzer, { label: "p76-test", asyncEpoch });
+    installGraphicsAllocationGuards({ asyncEpoch });
+    const drains = [];
+    installAudioAllocationGuards({
+      OfflineAudioContextCtor: FakeOac,
+      maxLiveOfflineAudioContexts: 1,
+      allowUntrustedContext: () => active,
+      asyncEpoch,
+      workletControl,
+      onOfflineAudioContextCreated: (_ctx, drain) => { if (drain) drains.push(drain); },
+    });
+
+    // 2a. Unstarted OAC with worklet retains its slot on drainUntrustedOffline (no premature refund).
+    const oac1 = new OfflineAudioContext(1, 128, 44100);
+    await oac1.audioWorklet.addModule("data:text/javascript,export const x=1;");
+    const node = new AudioWorkletNode(oac1, "p76-probe");
+
+    // 2b. Transferring a MessagePort into a worklet port is rejected.
+    const smuggleCh = new MessageChannel();
+    assert.throws(
+      () => node.port.postMessage("go", [smuggleCh.port1]),
+      /Transferring a MessagePort into an AudioWorklet is disabled/i,
+    );
+    nativePortClose.call(smuggleCh.port1);
+    nativePortClose.call(smuggleCh.port2);
+
+    // 2c. Main->worklet postMessage count cap is enforced.
+    for (let i = 0; i < MAX_WORKLET_PORT_MESSAGES; i++) {
+      node.port.postMessage(i);
+    }
+    assert.throws(
+      () => node.port.postMessage("overflow"),
+      /exceeds maximum/i,
+      "main->worklet postMessage exceeding MAX_WORKLET_PORT_MESSAGES must throw",
+    );
+
+    // 2d. Draining oac1 does NOT refund the slot because it loaded a worklet, and blocks future addModule/AudioWorkletNode.
+    for (const d of drains.splice(0)) d();
+    assert.throws(
+      () => new OfflineAudioContext(1, 128, 44100),
+      /Active OfflineAudioContext limit exceeded/i,
+      "draining an unstarted OAC with a live worklet must NOT prematurely refund its concurrency slot",
+    );
+    await assert.rejects(
+      () => oac1.audioWorklet.addModule("data:text/javascript,export const y=2;"),
+      /prior evaluation/i,
+      "drained OAC must reject addModule()",
+    );
+    assert.throws(
+      () => new AudioWorkletNode(oac1, "p76-probe"),
+      /drained OfflineAudioContext/i,
+      "drained OAC must reject new AudioWorkletNode()",
+    );
+
+    // 2e. Inactive frame rejects AudioWorkletNode construction (closing post-stop settling zombie window).
+    active = false;
+    assert.throws(
+      () => new AudioWorkletNode({}, "p76-probe"),
+      /disabled while no evaluation is active/i,
+      "inactive frame must reject new AudioWorkletNode()",
+    );
+    active = true;
+
+    // 2f. Bridge worklet->main forwarding fails closed on payloads exceeding 64-node/depth-4/Map bounds.
+    const forwardedFromWorklet = [];
+    const doneForwarded = new Promise((resolveMsg, rejectMsg) => {
+      const t = setTimeout(() => rejectMsg(new Error("timed out waiting for bridge sentinel")), 2000);
+      node.port.onmessage = (ev) => {
+        forwardedFromWorklet.push(ev.data);
+        if (ev.data === "sentinel-ok") {
+          clearTimeout(t);
+          resolveMsg(true);
+        }
+      };
+    });
+    const wideDrop = Array.from({ length: 65 }, (_, idx) => (idx === 64 ? "x".repeat(40000) : 1));
+    node.workletSidePort.postMessage(wideDrop);
+    node.workletSidePort.postMessage({ a: { b: { c: { d: { e: "deep-drop" } } } } });
+    node.workletSidePort.postMessage(new Map([["k", new Uint8Array(70000)]]));
+    node.workletSidePort.postMessage("sentinel-ok");
+    await doneForwarded;
+    assert.deepEqual(
+      forwardedFromWorklet,
+      ["sentinel-ok"],
+      "worklet->main bridge must drop payloads that hit traversal limits or exceed byte bounds inside Map",
+    );
+
+    // 2g. postHostWorkletStop delivers __omnisynth_stop__ and closes realPort.
+    const gotStop = await new Promise((resolveMsg, rejectMsg) => {
+      const t = setTimeout(() => rejectMsg(new Error("timed out")), 2000);
+      node.workletSidePort.onmessage = (ev) => {
+        if (ev.data === "__omnisynth_stop__") {
+          clearTimeout(t);
+          resolveMsg(true);
+        }
+      };
+      assert.equal(postHostWorkletStop(node), true);
+    });
+    assert.equal(gotStop, true);
+    nativePortClose.call(node.workletSidePort);
+    nativePortClose.call(node._port);
+    console.log("PASS76_WORKLET_OK");
+  `;
+  const rtRun = spawnSync(process.execPath, ["--input-type=module", "-e", runtimeScript], {
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  assert.equal(rtRun.status, 0, `Pass 76 worklet runtime child test failed:\n${rtRun.stderr}`);
+  assert.match(rtRun.stdout, /PASS76_WORKLET_OK/);
+
+  // 3. Host-managed activeCutGroups epoch + admission ordering: a stale async sample trigger
+  //    from Epoch 1 resolving after resetStrudelCutGroups() (or a polyphony-stolen voice) must
+  //    NEVER ramp down Epoch 2's live voice or overwrite activeCutGroups.
+  resetStrudelCutGroups();
+  const sharedCtx = {};
+  const ramps: Array<{ target: string; v: number; t: number }> = [];
+  const mkGain = (label: string) => ({
+    setValueAtTime(v: number, t: number) { ramps.push({ target: label, v, t }); },
+    linearRampToValueAtTime(v: number, t: number) { ramps.push({ target: label, v, t }); },
+  });
+  let resolveEpoch1!: (h: unknown) => void;
+  let resolveStolen!: (h: unknown) => void;
+  const smObj = {
+    bd: {
+      data: { type: "sample", samples: ["bd.wav"] },
+      onTrigger(t: number) {
+        if (t === 1) return new Promise((r) => { resolveEpoch1 = r; });
+        if (t === 3) return new Promise((r) => { resolveStolen = r; });
+        return { node: { context: sharedCtx, gain: mkGain(`t${t}`) }, stop() {} };
+      },
+    },
+  };
+  let curMap: Record<string, unknown> = smObj;
+  const sm = { get: () => curMap, set: (v: Record<string, unknown>) => { curMap = v; } };
+  let evalEp = 1;
+  let stolenFlag = false;
+  hardenSuperdoughSoundMap(sm, {
+    beforeVoiceTrigger(t) {
+      const myEp = evalEp;
+      const isStolenTest = t === 3;
+      return {
+        onHandle() {
+          if (myEp !== evalEp) return false;
+          if (isStolenTest && stolenFlag) return false;
+          return true;
+        },
+      };
+    },
+  });
+  const pEpoch1 = (sm.get().bd as { onTrigger: (t: number, v: Record<string, unknown>) => Promise<unknown> }).onTrigger(1, { cut: 2 });
+  evalEp = 2;
+  resetStrudelCutGroups();
+  (sm.get().bd as { onTrigger: (t: number, v: Record<string, unknown>) => unknown }).onTrigger(2, { cut: 2 });
+  resolveEpoch1({ node: { context: sharedCtx, gain: mkGain("ep1") }, stop() {} });
+  await pEpoch1;
+  assert.deepEqual(ramps, [], "stale Epoch 1 async sample resolution must NOT mute Epoch 2's cut-group voice");
+
+  const pStolen = (sm.get().bd as { onTrigger: (t: number, v: Record<string, unknown>) => Promise<unknown> }).onTrigger(3, { cut: 2 });
+  stolenFlag = true;
+  resolveStolen({ node: { context: sharedCtx, gain: mkGain("stolen") }, stop() {} });
+  await pStolen;
+  assert.deepEqual(ramps, [], "polyphony-stolen async sample resolution must NOT mute live cut-group voice");
+
+  // Legitimate next voice in Epoch 2 MUST still ramp Epoch 2's t2 voice (not overwritten by stale ep1/stolen).
+  (sm.get().bd as { onTrigger: (t: number, v: Record<string, unknown>) => unknown }).onTrigger(4, { cut: 2 });
+  assert.deepEqual(
+    ramps,
+    [
+      { target: "t2", v: 1, t: 4 },
+      { target: "t2", v: 0, t: 4.01 },
+    ],
+    "next live Epoch 2 voice must cut t2 (confirming activeCutGroups was not overwritten by stale handles)",
+  );
+  resetStrudelCutGroups();
+
+  // 4. Static wiring verification for strudel/main.ts and cli/render-page/main.ts.
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel", "main.ts"), "utf8");
+  assert.match(strudelMainSrc, /function closeUntrustedAudioContexts\(\): void \{\s*stopAndClearWorkletNodes\(\);/);
+  assert.match(strudelMainSrc, /sealFunctionObject\(parentGet\)/);
+  assert.match(strudelMainSrc, /sealFunctionObject\(cpsGet\)/);
+  assert.match(strudelMainSrc, /sealFunctionObject\(cpsSet\)/);
+  assert.match(strudelMainSrc, /workletControl,/);
+  const cliRenderSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(cliRenderSrc, /workletControl:\s*_workletControl\s*\?\?\s*frameWorkletControl/);
+});

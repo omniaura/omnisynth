@@ -33,6 +33,7 @@ import {
   resetStrudelCutGroups,
   resetStrudelSoundMapLoadQueue,
   resetStrudelSoundMapToBaseline,
+  sealFunctionObject,
   wrapStrudelAliasBank,
   wrapStrudelSamples,
 } from "../shared/strudel-sandbox.ts";
@@ -181,10 +182,12 @@ const _postMessage = _parent.postMessage.bind(_parent);
 try {
   const parentDesc = _ObjectGetOwnPropertyDescriptor(window, "parent");
   if (!parentDesc || parentDesc.configurable !== false) {
+    const parentGet = () => _parent;
+    sealFunctionObject(parentGet);
     _ObjectDefineProperty(window, "parent", {
       configurable: false,
       enumerable: parentDesc?.enumerable ?? true,
-      get: () => _parent,
+      get: parentGet,
     });
   }
 } catch {
@@ -218,7 +221,7 @@ const liveAsyncEpoch = {
   getEpoch: () => evalEpoch,
   isActive: isLiveFrameActive,
 };
-installUntrustedFrameSandbox({
+const workletControl = installUntrustedFrameSandbox({
   label: "the Strudel frame",
   extraBlockedGlobals: ["initStrudel", ...REUSED_FRAME_BLOCKED_OBSERVERS],
   asyncEpoch: liveAsyncEpoch,
@@ -240,6 +243,7 @@ const audioBudget = installAudioAllocationGuards({
   blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS,
   allowUntrustedContext: () => !trackUntrustedAudioContexts || isFrameActive(),
   disableOfflineSuspend: true,
+  workletControl,
   asyncEpoch: liveAsyncEpoch,
   onWorkletNodeCreated: (_name, node) => {
     _ReflectApply(_SetAdd, activeWorkletNodes, [node]);
@@ -832,15 +836,16 @@ function admitLiveVoiceTrigger(t: unknown, safeVal: unknown, soundName: string, 
     if (idx >= 0) _ReflectApply(_ArraySplice, trackedLiveVoices, [idx, 1]);
   };
   return {
-    onHandle(handle: unknown) {
+    onHandle(handle: unknown): boolean {
       const h = handle && typeof handle === "object" ? (handle as TrackedLiveVoiceHandle) : null;
       if (slot.stolen || frameStopped || slot.epoch !== evalEpoch) {
         removeSlot();
         const curNow = hostAudioContext ? hostAudioContext.currentTime : 0;
         stopTrackedVoiceHandle(h, curNow + 0.05);
-        return;
+        return false;
       }
       slot.handle = h;
+      return true;
     },
     onDone() {
       removeSlot();
@@ -1011,6 +1016,7 @@ function resetGlobalEffects(): void {
 }
 
 function closeUntrustedAudioContexts(): void {
+  stopAndClearWorkletNodes();
   const iter = _ReflectApply(_MapEntries, untrustedAudioContexts, []) as IterableIterator<[AudioContext, (() => void) | undefined]>;
   for (;;) {
     const step = _ReflectApply(_MapIterNext, iter, []) as IteratorResult<[AudioContext, (() => void) | undefined]>;
@@ -1505,26 +1511,30 @@ const initialization = initializationRaw.then(async (repl) => {
       _isFinite(repl.scheduler.cps) && repl.scheduler.cps >= MIN_STRUDEL_CPS && repl.scheduler.cps <= MAX_STRUDEL_CPS
         ? repl.scheduler.cps
         : 0.5;
+    const cpsGet = () => safeCps;
+    const cpsSet = (value: unknown) => {
+      if (!allowHostCpsWrite && !isActiveCurrentEval()) {
+        return;
+      }
+      if (!allowHostCpsWrite && (inQueryArcDepth > 0 || inBoundedQuery || tempoOverride !== undefined)) {
+        return;
+      }
+      const n = _Number(value);
+      if (!_isFinite(n) || n < MIN_STRUDEL_CPS || n > MAX_STRUDEL_CPS) {
+        if (!allowHostCpsWrite && isActiveCurrentEval()) {
+          lastRejectedCps = n;
+        }
+        return;
+      }
+      safeCps = n;
+    };
+    sealFunctionObject(cpsGet);
+    sealFunctionObject(cpsSet);
     _ObjectDefineProperty(repl.scheduler, "cps", {
       configurable: false,
       enumerable: true,
-      get: () => safeCps,
-      set: (value: unknown) => {
-        if (!allowHostCpsWrite && !isActiveCurrentEval()) {
-          return;
-        }
-        if (!allowHostCpsWrite && (inQueryArcDepth > 0 || inBoundedQuery || tempoOverride !== undefined)) {
-          return;
-        }
-        const n = _Number(value);
-        if (!_isFinite(n) || n < MIN_STRUDEL_CPS || n > MAX_STRUDEL_CPS) {
-          if (!allowHostCpsWrite && isActiveCurrentEval()) {
-            lastRejectedCps = n;
-          }
-          return;
-        }
-        safeCps = n;
-      },
+      get: cpsGet,
+      set: cpsSet,
     });
   }
   globalBaselineScrubber = createGlobalBaselineScrubber();

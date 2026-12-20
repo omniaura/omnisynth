@@ -127,10 +127,12 @@ const _postMessage = _parent.postMessage.bind(_parent);
 try {
   const parentDesc = _ObjectGetOwnPropertyDescriptor(window, "parent");
   if (!parentDesc || parentDesc.configurable !== false) {
+    const parentGet = () => _parent;
+    sealFunctionObject(parentGet);
     _ObjectDefineProperty(window, "parent", {
       configurable: false,
       enumerable: parentDesc?.enumerable ?? true,
-      get: () => _parent,
+      get: parentGet,
     });
   }
 } catch {
@@ -140,10 +142,12 @@ if (typeof _WindowInnerWidthGet === "function") {
   try {
     const iwDesc = _ObjectGetOwnPropertyDescriptor(window, "innerWidth");
     if (!iwDesc || iwDesc.configurable !== false) {
+      const innerWidthGet = () => _ReflectApply(_WindowInnerWidthGet, window, []);
+      sealFunctionObject(innerWidthGet);
       _ObjectDefineProperty(window, "innerWidth", {
         configurable: false,
         enumerable: iwDesc?.enumerable ?? true,
-        get: () => _ReflectApply(_WindowInnerWidthGet, window, []),
+        get: innerWidthGet,
       });
     }
   } catch {
@@ -154,10 +158,12 @@ if (typeof _WindowInnerHeightGet === "function") {
   try {
     const ihDesc = _ObjectGetOwnPropertyDescriptor(window, "innerHeight");
     if (!ihDesc || ihDesc.configurable !== false) {
+      const innerHeightGet = () => _ReflectApply(_WindowInnerHeightGet, window, []);
+      sealFunctionObject(innerHeightGet);
       _ObjectDefineProperty(window, "innerHeight", {
         configurable: false,
         enumerable: ihDesc?.enumerable ?? true,
-        get: () => _ReflectApply(_WindowInnerHeightGet, window, []),
+        get: innerHeightGet,
       });
     }
   } catch {
@@ -277,21 +283,29 @@ const writeCanvasDimensions = (w: number, h: number): void => {
 if (canvas) {
   if (typeof _CanvasWidthGet === "function" && typeof _CanvasWidthSet === "function") {
     try {
+      const canvasWidthGet = () => _ReflectApply(_CanvasWidthGet, canvas, []);
+      const canvasWidthSet = (v: number) => { _ReflectApply(_CanvasWidthSet, canvas, [v]); };
+      sealFunctionObject(canvasWidthGet);
+      sealFunctionObject(canvasWidthSet);
       _ObjectDefineProperty(canvas, "width", {
         configurable: false,
         enumerable: true,
-        get() { return _ReflectApply(_CanvasWidthGet, canvas, []); },
-        set(v: number) { _ReflectApply(_CanvasWidthSet, canvas, [v]); },
+        get: canvasWidthGet,
+        set: canvasWidthSet,
       });
     } catch { /* ignore */ }
   }
   if (typeof _CanvasHeightGet === "function" && typeof _CanvasHeightSet === "function") {
     try {
+      const canvasHeightGet = () => _ReflectApply(_CanvasHeightGet, canvas, []);
+      const canvasHeightSet = (v: number) => { _ReflectApply(_CanvasHeightSet, canvas, [v]); };
+      sealFunctionObject(canvasHeightGet);
+      sealFunctionObject(canvasHeightSet);
       _ObjectDefineProperty(canvas, "height", {
         configurable: false,
         enumerable: true,
-        get() { return _ReflectApply(_CanvasHeightGet, canvas, []); },
-        set(v: number) { _ReflectApply(_CanvasHeightSet, canvas, [v]); },
+        get: canvasHeightGet,
+        set: canvasHeightSet,
       });
     } catch { /* ignore */ }
   }

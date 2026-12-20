@@ -2618,16 +2618,22 @@ export function hardenHydraRuntime(
   const outputDefaultUniformValues = new _WeakMap<object, Set<unknown>>();
   const trustedDynamicUniformSnapshots = new _WeakMap<object, { type: unknown; data: unknown }>();
   const lockTrustedDefaultUniformValue = (val: unknown): unknown => {
+    if (typeof val === "function") {
+      sealPersistentFn(val);
+      return val;
+    }
     if (val && typeof val === "object") {
       const rec = val as Record<string, unknown>;
       const proto = _ObjectGetPrototypeOf(val);
       if (proto && proto !== Object.prototype) {
+        sealObjectFunctions(proto);
         try {
           _ObjectFreeze(proto);
         } catch {
           /* ignore */
         }
       }
+      sealObjectFunctions(val);
       try {
         _ObjectFreeze(val);
       } catch {
@@ -3583,6 +3589,7 @@ export function hardenHydraRuntime(
       if (prop === "sourceClass" && !activeSourceClass) continue;
       const d = _ObjectGetOwnPropertyDescriptor(generatorRec, prop);
       if (!d || d.configurable !== false) {
+        sealPersistentFn(getter);
         _ObjectDefineProperty(generatorRec, prop, {
           configurable: false,
           enumerable: d?.enumerable ?? true,

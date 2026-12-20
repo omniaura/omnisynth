@@ -5976,3 +5976,107 @@ test("Pass 75 (Chromium): worklet-side MessagePort transfer block, bridged Audio
     slowServer.close();
   }
 });
+
+test("Pass 76 (Chromium): AudioWorklet MessagePort smuggling self-loop & port flood are blocked, __omnisynth_stop__ closes processor.port, and unstarted worklet OAC retains its concurrency slot", async () => {
+  const host = await openRenderHost({ seed: 76, offline: true, allowUrl: urlPolicy([]) });
+  try {
+    await invokeRender(host.page, "init");
+    const res = (await invokeRender(host.page, "check", {
+      code: `
+        const oac = new OfflineAudioContext(1, 256, 44100);
+        const procSrc = [
+          'class P76Probe extends AudioWorkletProcessor {',
+          '  constructor(options) {',
+          '    super();',
+          '    const cfg = (options && options.processorOptions) || {};',
+          '    if (cfg.testFlood) {',
+          '      let overszBlocked = false;',
+          '      try { this.port.postMessage(new Uint8Array(65537)); } catch { overszBlocked = true; }',
+          '      let nestedBlocked = false;',
+          '      try { this.port.postMessage({ a: { b: { c: { d: { e: new Uint8Array(65537) } } } } }); } catch { nestedBlocked = true; }',
+          '      let mapBlocked = false;',
+          '      try { this.port.postMessage(new Map([[1, new Uint8Array(65537)]])); } catch { mapBlocked = true; }',
+          '      let floodBlocked = false;',
+          '      for (let i = 0; i < 70; i++) {',
+          '        try { this.port.postMessage(i); } catch { floodBlocked = true; break; }',
+          '      }',
+          '      if (!overszBlocked || !nestedBlocked || !mapBlocked || !floodBlocked) throw new Error(' + JSON.stringify('WORKLET_POST_UNBOUNDED') + ');',
+          '    }',
+          '    this.port.onmessage = (e) => {',
+          '      if (e.data === 777) this.port.postMessage(888);',
+          '    };',
+          '  }',
+          '  process(inputs, outputs) {',
+          '    if (outputs[0] && outputs[0][0]) outputs[0][0].fill(0.5);',
+          '    return true;',
+          '  }',
+          '}',
+          'registerProcessor(' + JSON.stringify('p76-probe') + ', P76Probe);',
+        ].join('\\n');
+        const modUrl = URL.createObjectURL(new Blob([procSrc], { type: 'text/javascript' }));
+        try {
+          await oac.audioWorklet.addModule(modUrl);
+        } finally {
+          URL.revokeObjectURL(modUrl);
+        }
+        const n1 = new AudioWorkletNode(oac, 'p76-probe', { processorOptions: { testFlood: true } });
+        const n2 = new AudioWorkletNode(oac, 'p76-probe', { processorOptions: { testFlood: false } });
+
+        // 1. Transferring any MessagePort into an AudioWorklet MUST be blocked.
+        let portTransferBlocked = false;
+        try {
+          n1.port.postMessage('loop', [n2.port]);
+        } catch (err) {
+          portTransferBlocked = /cannot transfer|disabled|blocked/i.test(String(err));
+        }
+        if (!portTransferBlocked) throw new Error('MessagePort transfer into AudioWorklet was not blocked');
+
+        // 2. Main->worklet postMessage count cap MUST block FIFO queue flooding.
+        let floodBlocked = false;
+        for (let i = 0; i < 140; i++) {
+          try {
+            n1.port.postMessage(i);
+          } catch (err) {
+            if (/exceeds maximum/i.test(String(err))) {
+              floodBlocked = true;
+              break;
+            }
+            throw err;
+          }
+        }
+        if (!floodBlocked) throw new Error('main->worklet postMessage flood was not capped');
+
+        // 3. Disconnecting n1 sends __omnisynth_stop__, closes both realPort and processor.port, and stops process().
+        //    Synchronize deterministically on n2 (same AudioWorkletThread task queue) instead of a fixed sleep.
+        n1.connect(oac.destination);
+        n1.disconnect();
+        const synced = await new Promise((resolveSync, rejectSync) => {
+          const timer = setTimeout(() => rejectSync(new Error('timed out waiting for AudioWorkletThread sync')), 4000);
+          n2.port.onmessage = (ev) => {
+            if (ev.data === 888) {
+              clearTimeout(timer);
+              resolveSync(true);
+            }
+          };
+          n2.port.postMessage(777);
+        });
+        if (!synced) throw new Error('AudioWorkletThread sync failed');
+        n2.disconnect();
+        n1.connect(oac.destination);
+        const rendered = await oac.startRendering();
+        const ch0 = rendered.getChannelData(0);
+        let maxAbs = 0;
+        for (let i = 0; i < ch0.length; i++) {
+          const v = Math.abs(ch0[i]);
+          if (v > maxAbs) maxAbs = v;
+        }
+        if (maxAbs > 0) throw new Error('worklet did not stop after disconnect/postHostWorkletStop (maxAbs=' + maxAbs + ')');
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(res.ok, true, `Pass 76 Chromium worklet test failed: ${res.error ?? ""}`);
+  } finally {
+    await host.close();
+  }
+});

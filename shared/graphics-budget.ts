@@ -373,7 +373,26 @@ const _WeakSet = WeakSet;
 const _WeakSetAdd = WeakSet.prototype.add;
 const _WeakSetHas = WeakSet.prototype.has;
 const protectedWorkletPorts = new _WeakSet<object>();
+const closedWorkletPorts = new _WeakSet<object>();
 const workletUserPortToNative = new _WeakMap<object, MessagePort>();
+const workletPortPostCounts = new _WeakMap<object, number>();
+export const MAX_WORKLET_PORT_MESSAGES = 128;
+const _MessagePortOnMessageGet =
+  typeof MessagePort !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(MessagePort.prototype, "onmessage")?.get
+    : undefined;
+const isNativeMessagePort = (v: unknown): boolean => {
+  if (!v || typeof v !== "object") return false;
+  if (typeof _MessagePortOnMessageGet === "function") {
+    try {
+      _ReflectApply(_MessagePortOnMessageGet, v, []);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return typeof MessagePort === "function" && v instanceof MessagePort;
+};
 
 /**
  * Mark an `AudioWorkletNode.prototype.port` instance as host-protected so untrusted code
@@ -405,6 +424,7 @@ export function registerWorkletPortBridge(userPort: unknown, nativePort: Message
 export function unregisterWorkletPortBridge(userPort: unknown): void {
   if (userPort && typeof userPort === "object") {
     _ReflectApply(_WeakMapDelete, workletUserPortToNative, [userPort]);
+    _ReflectApply(_WeakSetAdd, closedWorkletPorts, [userPort]);
   }
 }
 
@@ -9072,13 +9092,34 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               }
             }
             const safeTransfer = extractSafeTransferList(rawTransfer, "MessagePort.postMessage");
+            const bridgedTarget = resolveWorkletPostTarget(this);
+            const isWorkletPort = Boolean(bridgedTarget) || isProtectedWorkletPort(this);
+            if (isWorkletPort) {
+              if (_ReflectApply(_WeakSetHas, closedWorkletPorts, [this])) return;
+              if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) return;
+              if (safeTransfer) {
+                for (let i = 0; i < safeTransfer.length; i++) {
+                  if (isNativeMessagePort(safeTransfer[i])) {
+                    throw new _TypeError("Transferring a MessagePort into an AudioWorklet is disabled.");
+                  }
+                }
+              }
+              const countKey = bridgedTarget ?? this;
+              const prevCount = (_ReflectApply(_WeakMapGet, workletPortPostCounts, [countKey]) as number | undefined) ?? 0;
+              if (prevCount >= MAX_WORKLET_PORT_MESSAGES) {
+                throw new _RangeError(
+                  `AudioWorkletNode.port.postMessage() exceeds maximum ${MAX_WORKLET_PORT_MESSAGES} messages per node.`,
+                );
+              }
+              _ReflectApply(_WeakMapSet, workletPortPostCounts, [countKey, prevCount + 1]);
+            }
             const { cloned, outTransfer } = cloneAndValidateTransfer(
               message,
               safeTransfer,
               "MessagePort.postMessage",
               true,
             );
-            const targetPort = resolveWorkletPostTarget(this) ?? this;
+            const targetPort = bridgedTarget ?? this;
             return _ReflectApply(
               origMpPost,
               targetPort,

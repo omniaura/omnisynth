@@ -100,7 +100,7 @@ export function serve(headScript?: string, opts: { allowHttpOrigins?: string[] }
   const scriptNonce = headScript ? randomBytes(16).toString("base64") : undefined;
   const csp = renderPageCsp(opts.allowHttpOrigins, scriptNonce ? { scriptNonce } : {});
   const server = createServer((req, res) => {
-    if (expectedHost && req.headers.host !== expectedHost) {
+    if (!expectedHost || req.headers.host !== expectedHost) {
       res.statusCode = 403;
       res.end();
       return;

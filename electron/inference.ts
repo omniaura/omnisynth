@@ -25,9 +25,10 @@ export function cancelChat(requestId: string): void {
 }
 
 async function post(id: ProviderId, provider: Awaited<ReturnType<typeof resolveProvider>>, serializedBody: string, signal: AbortSignal): Promise<Response> {
+  const timeoutSignal = AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]);
   try {
     if (id === "ditto" && provider.baseUrl === ROUTER_BASE) {
-      return await createRouter(provider.apiKey ?? "").postSerialized(serializedBody, signal);
+      return await createRouter(provider.apiKey ?? "").postSerialized(serializedBody, timeoutSignal);
     }
     return await fetch(`${provider.baseUrl}/chat/completions`, {
       method: "POST",
@@ -39,7 +40,7 @@ async function post(id: ProviderId, provider: Awaited<ReturnType<typeof resolveP
       },
       body: serializedBody,
       redirect: "error",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]),
+      signal: timeoutSignal,
     });
   } catch (err) {
     const wrapped = new Error(redactSecrets(errorMessage(err), provider.apiKey));

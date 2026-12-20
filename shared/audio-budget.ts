@@ -308,6 +308,11 @@ function ensureWorkletPortBridge(node: object, realPort: MessagePort): MessagePo
       } catch {
         /* ignore */
       }
+      try {
+        if (_MessagePortClose) _ReflectApply(_MessagePortClose, userPort, []);
+      } catch {
+        /* ignore */
+      }
     },
   ]);
   _ReflectApply(_WorkletWeakMapSet, userBridgedWorkletPorts, [node, userPort]);

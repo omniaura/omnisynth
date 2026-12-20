@@ -50,14 +50,14 @@ export function drumGrid(style: Sketch["style"]) {
 export function fromBrief(text: string): Sketch {
   const brief = text.toLowerCase().trim();
   if (!brief || brief.length > 240) throw Error("Describe a beat in 1–240 characters.");
-  const style = /7\/8|gallop|odd/.test(brief) ? "gallop" : /broken|hip.?hop|lo.?fi|downtempo/.test(brief)
+  const style = /7\/8|gallop|\bodd\b/.test(brief) ? "gallop" : /broken|hip.?hop|lo.?fi|downtempo/.test(brief)
     ? "broken" : /classic|jackin|house/.test(brief) ? "house" : "afterglow";
   const tempo = brief.match(/\b(\d{1,4})\s*bpm/);
   return sketch({ style, bpm: tempo ? Number(tempo[1]) : undefined,
     section: /song|arrange|full/.test(brief) ? "song" : /intro/.test(brief) ? "intro" : "drop",
     brightness: /dark|warm|soft/.test(brief) ? 24 : /bright|shiny/.test(brief) ? 87 : 55,
     variation: /dream|float/.test(brief) ? 2 : /drive|club/.test(brief) ? 1 : 0,
-    mute: parts.filter(part => brief.includes("no " + part)),
+    mute: parts.filter(part => new RegExp("\\bno " + part + "\\b").test(brief)),
     levels: /heavy bass|big bass/.test(brief) ? [100,95,88,124,89,95] : undefined });
 
 }

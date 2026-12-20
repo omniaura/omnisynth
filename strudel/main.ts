@@ -1980,7 +1980,7 @@ let meter: ReturnType<typeof setInterval> | undefined;
 meter = _setInterval(() => {
   if (disposal) { if (meter !== undefined) _clearInterval(meter); return; }
   if (!ready) return;
-  const node = strips.length ? masterMeter : getAnalyserById(1, 1024);
+  const node = strips.length && masterMeter ? masterMeter : getAnalyserById(1, 1024);
   if (!node) return;
   node.getFloatTimeDomainData(samples);
   node.getByteFrequencyData(spectrum);

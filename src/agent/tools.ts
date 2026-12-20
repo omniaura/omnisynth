@@ -1,4 +1,4 @@
-import { parts, sections, styles, studioCode } from "../../shared/studio";
+import { parts, sections, styles, studioCode, readStudio, fromBrief } from "../../shared/studio";
 import { editTone } from "../lib/tone-history";
 import type { ChatToolDefinition } from "../../shared/ipc";
 import { AudioEngine, engine, type SongState } from "../engine/engine";
@@ -8,7 +8,7 @@ import { EVOLVE_OP_DOC, cellular as caStep, lsystem as lsys, parseRules } from "
 import { MOD_SOURCE_DOC, parseModSource, type Modulation } from "../engine/modulation";
 import { applyTemplate, listLibrary, usePatch, usePattern, useProgression } from "../library";
 import { KNOWLEDGE } from "../library/knowledge";
-import { strudel } from "../engine/strudel";
+import { mixStudio, strudel } from "../engine/strudel";
 import { conversation } from "../lib/conversation";
 import { errorMessage } from "../../shared/errors";
 
@@ -49,7 +49,15 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("search_conversation_history", "Search this local conversation for an earlier idea or constraint. Returns matches and nextBefore; if more history remains, pass nextBefore as before to continue. Each call scans at most 200 turns.", { query: { type: "string", maxLength: 200 }, before: { type: "number", minimum: 0 } }, ["query"]),
     def("read_conversation_turn", "Read a previous local conversation turn by id. Long turns return nextOffset; pass it as offset to continue reading.", { id: { type: "string" }, offset: { type: "integer", minimum: 0 } }, ["id"]),
     def("get_audio_status", "Inspect Tone audio-context state and measured per-track output, mute/solo, actual volume and last playback error. Use this to diagnose missing instruments; track presence alone does not prove audible output.", {}),
+    def("mix_studio", "Change the active studio mix without restarting. Omit fields to retain them. Returns the mix and transport.", {
+      levels: { type: "array", description: parts.join(", ") + " percentages 0–150", items: { type: "number" } },
+      mute: { type: "array", items: { type: "string", enum: parts } },
+      solo: { type: "array", items: { type: "string", enum: parts } },
+    }),
+    def("studio_brief", "Play an offline sketch from keywords like warm, 7/8, lofi, 120 bpm, full song, no hats.", { text: { type: "string" } }, ["text"]),
     def("play_studio", "Replace the Strudel draft with an editable six-part sketch and play. Gallop is 7/8. Song is 48 bars. Supply full settings on each call. Read them in the first line of strudel_status code.", {
+      clips: { type: "array", description: "Eight song masks for 4,8,4,8,8,4,8,4 bars. Kick 1, snap 2, hats 4, bass 8, keys 16, hook 32.", items: { type: "integer", minimum: 0, maximum: 63 } },
+      drums: { type: "array", description: "Kick, snap, hats strings, x or -, 16 steps (14 for gallop)", items: { type: "string" } },
       style: { type: "string", enum: styles }, section: { type: "string", enum: sections },
       bpm: { type: "number", minimum: 40, maximum: 300 },
       brightness: { type: "number", minimum: 0, maximum: 100 }, variation: { type: "integer", minimum: 0, maximum: 3 },
@@ -402,6 +410,11 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     if (!Number.isSafeInteger(offset) || offset < 0) return "Error: offset must be a non-negative integer.";
     return conversation.read(String(args.id ?? ""), offset);
   }
+  if (name === "mix_studio") {
+    await mixStudio(args);
+    return JSON.stringify({ mix: readStudio(strudel.code()), transport: strudel.status() });
+  }
+  if (name === "studio_brief") return strudel.evaluate(studioCode(fromBrief(String(args.text ?? ""))));
   if (name === "play_studio") {
     try { return await strudel.evaluate(studioCode(args)); } catch (error) { return `Error: ${errorMessage(error)}`; }
   }

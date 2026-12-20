@@ -4714,8 +4714,8 @@ test("Pass 74: hardened WORKLET_LOCKDOWN_PRELUDE defeats StoppableProcessor bypa
   const evaluateIdx = strudelMainSrc.indexOf("const evalPromise = evaluate(code, false);");
   assert.ok(proactiveIdx > 0 && evaluateIdx > proactiveIdx, "allowBudgetReset && preEvalBudgetHigh must trigger proactive frame reset BEFORE evaluate()");
   const parentStrudelSrc = readFileSync(resolve(process.cwd(), "src", "engine", "strudel.ts"), "utf8");
-  assert.match(parentStrudelSrc, /request\("evaluate",\s*value,\s*ticket,\s*tempo\s*\?[^\n]+,\s*true\)/);
-  assert.match(parentStrudelSrc, /request\("evaluate",\s*value,\s*ticket,\s*tempo\s*\?[^\n]+,\s*false\)/);
+  assert.match(parentStrudelSrc, /request\("evaluate",\s*source,\s*ticket,\s*tempo\s*\?[^\n]+,\s*true,\s*mix\)/);
+  assert.match(parentStrudelSrc, /request\("evaluate",\s*source,\s*ticket,\s*tempo\s*\?[^\n]+,\s*false,\s*mix\)/);
 
   // 6. cli/render-page/main.ts wires onWorkletNodeCreated, onWorkletDisconnected, and stopAndClearCliWorkletNodes().
   const cliRenderSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");

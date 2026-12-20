@@ -22,3 +22,15 @@ test("all sketches round trip and reject malformed controls", () => {
   assert.throws(() => studioCode({variation: -1}));
   assert.throws(() => studioCode({solo:["fx"]}));
 });
+
+test("offline briefs, drum grids and clip edits survive a CLI round trip", () => {
+  const drums = ["x-----x---x-x---", "----x-------x--x", "x-x-x-x-x-x-x-x-"];
+  const clips = [20,31,48,63,27,32,61,18];
+  const code = execFileSync(process.execPath, ["cli/omnisynth.mjs", "studio", "--brief", "warm dreamy house full song 118 bpm no hats", "--clips", clips.join(","), "--drums", drums.join(",")], { encoding: "utf8" });
+  assert.deepEqual(readStudio(code), sketch({ style: "afterglow", section: "song", bpm: 118, brightness: 24, variation: 2, mute: ["hats"], clips, drums }));
+  assert.match(code, /penv\(17\)/);
+  assert.throws(() => sketch({ clips: [64,...clips.slice(1)] }));
+  assert.throws(() => sketch({ clips: [] }));
+  assert.throws(() => sketch({ style: "gallop", drums }));
+  assert.throws(() => sketch({ drums: drums.map(x => x.replace("x","?")) }));
+});

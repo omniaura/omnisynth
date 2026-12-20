@@ -363,3 +363,29 @@ test("native project uses desktop tempo unless the command overrides it", async 
   const override = await renderInput(input, { out: join(dir, "override.wav"), cycles: 1, host, bpm: 120 });
   assert.equal(override.cps, 0.5);
 });
+
+test("Afterglow plays all six parts with headroom and no skipped sounds", async () => {
+  const { studioCode } = await import("../../../shared/studio.ts");
+  const file = join(dir, "afterglow.strudel");
+  const out = join(dir, "afterglow.wav");
+  writeFileSync(file, studioCode({ style: "afterglow", section: "drop" }));
+  const result = await renderInput(loadInput(file), { out, cycles: 4, host, seed: 7 });
+  assert.equal(result.ok, true, result.error ?? "");
+  assert.deepEqual(result.orbits, [0,1,2,3,4,5]);
+  assert.deepEqual(result.logs, []);
+  const { peakDb, lufs } = analyzeFile(out);
+  assert.ok(peakDb < -0.5 && lufs > -19 && lufs < -12, JSON.stringify({peakDb,lufs}));
+});
+
+test("a 48-bar 7/8 roll finishes without losing the last bars", async () => {
+  const { studioCode } = await import("../../../shared/studio.ts");
+  const file = join(dir, "roll.strudel");
+  const out = join(dir, "roll.wav");
+  writeFileSync(file, studioCode({ style: "gallop", section: "song", bpm: 173, variation: 3,
+    drums: Array(3).fill("x".repeat(14)), clips: Array(8).fill(63) }));
+  const result = await renderInput(loadInput(file), { out, cycles: 48, host, seed: 7 });
+  assert.equal(result.ok, true, result.error ?? "");
+  assert.deepEqual(result.logs, []);
+  assert.equal(result.events, 4632);
+  assert.ok(analyzeFile(out).peakDb < -0.5);
+});

@@ -3,7 +3,7 @@ import { feedback } from "../lib/feedback";
 import { engine } from "../engine/engine";
 import { cancelChat, chat, newRequestId } from "./client";
 import { briefToText, type Brief } from "./perceive";
-import { compactState, executeTool, toolDefinitions, type ToolContext } from "./tools";
+import { compactState, confirmProjectTool, executeTool, formatProjectToolConfirm, toolDefinitions, type ToolContext } from "./tools";
 import { KNOWLEDGE } from "../library/knowledge";
 import { strudel } from "../engine/strudel";
 import { STRUDEL_SYSTEM, SYSTEM } from "./instructions";
@@ -156,39 +156,8 @@ export const EXTERNAL_JOB_BLOCKED_TOOLS = new Set([
   "import_project_link",
 ]);
 
-/** Build a user-facing confirmation prompt for destructive/external project actions, or null if not applicable. */
-export function formatProjectToolConfirm(
-  name: string,
-  args: Record<string, unknown>,
-  actor = "Producer",
-): string | null {
-  if (name === "new_project" && args.confirm === true) {
-    return `${actor} wants to start a new empty project and replace the current project. Continue? You can undo to return to it.`;
-  }
-  if (name === "import_project_link" && args.confirm === true) {
-    const rawLink = typeof args.link === "string" ? args.link.trim() : "";
-    if (!rawLink) return null;
-    const display = rawLink.replace(/[\u0000-\u001f\u007f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, "");
-    return (
-      `${actor} wants to open an OmniSynth project link and replace the current project:\n\n${display}\n\n` +
-      "Hosted links fetch data from share.omnisynth.music. Only approve links you trust. Playback and visuals will stay stopped until you run them."
-    );
-  }
-  return null;
-}
-
-export function confirmOrchestrateProjectTool(
-  name: string,
-  args: Record<string, unknown>,
-  confirmFn?: (message: string) => boolean,
-  actor = "Producer",
-): boolean {
-  const prompt = formatProjectToolConfirm(name, args, actor);
-  if (!prompt) return true;
-  if (confirmFn) return confirmFn(prompt) === true;
-  if (typeof window !== "undefined" && typeof window.confirm === "function") return window.confirm(prompt) === true;
-  return false;
-}
+export { formatProjectToolConfirm };
+export const confirmOrchestrateProjectTool = confirmProjectTool;
 
 export function orchestrateToolsForSession(allowHistory = true) {
   return allowHistory === false
@@ -312,13 +281,12 @@ export async function orchestrate(opts: {
             result = feedback.execute(args);
             feedbackOpenedThisRun = true;
           }
-        } else if (
-          (name === "new_project" || name === "import_project_link") &&
-          !confirmOrchestrateProjectTool(name, args, opts.confirmProjectTool)
-        ) {
-          result = "Error: Declined by user.";
         } else {
-          result = await executeTool(name, args, opts.ctx);
+          result = await executeTool(name, args, {
+            ...opts.ctx,
+            confirmProjectTool: opts.confirmProjectTool,
+            projectToolActor: "Producer",
+          });
         }
         ok = !result.startsWith("Error");
       } catch (err) {

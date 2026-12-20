@@ -28,6 +28,44 @@ export interface ToolContext {
   saveSong(name: string): string;
   listSongs(): Array<{ name: string; key: string; bpm: number; tracks: number }>;
   loadSong(key: string): Promise<string>;
+  /** Optional confirmation override for destructive/external project tool actions (defaults to browser `window.confirm`, failing closed). */
+  confirmProjectTool?: (message: string) => boolean;
+  /** Caller label shown in the confirmation prompt (e.g. "Producer" or "An external bridge client"). */
+  projectToolActor?: string;
+}
+
+/** Build a user-facing confirmation prompt for destructive/external project actions, or null if not applicable. */
+export function formatProjectToolConfirm(
+  name: string,
+  args: Record<string, unknown>,
+  actor = "Producer",
+): string | null {
+  if (name === "new_project" && args.confirm === true) {
+    return `${actor} wants to start a new empty project and replace the current project. Continue? You can undo to return to it.`;
+  }
+  if (name === "import_project_link" && args.confirm === true) {
+    const rawLink = typeof args.link === "string" ? args.link.trim() : "";
+    if (!rawLink) return null;
+    const display = rawLink.replace(/[\u0000-\u001f\u007f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, "");
+    return (
+      `${actor} wants to open an OmniSynth project link and replace the current project:\n\n${display}\n\n` +
+      "Hosted links fetch data from share.omnisynth.music. Only approve links you trust. Playback and visuals will stay stopped until you run them."
+    );
+  }
+  return null;
+}
+
+export function confirmProjectTool(
+  name: string,
+  args: Record<string, unknown>,
+  confirmFn?: (message: string) => boolean,
+  actor = "Producer",
+): boolean {
+  const prompt = formatProjectToolConfirm(name, args, actor);
+  if (!prompt) return true;
+  if (confirmFn) return confirmFn(prompt) === true;
+  if (typeof window !== "undefined" && typeof window.confirm === "function") return window.confirm(prompt) === true;
+  return false;
 }
 
 const NOTES_DOC =
@@ -298,10 +336,10 @@ export function toolDefinitions(): ChatToolDefinition[] {
     // --- Transport / persistence ---
     def("play", "Start playback.", {}),
     def("stop", "Stop playback.", {}),
-    def("new_project", "Start an empty project. Pass confirm=true after saving.", { confirm: { type: "boolean" } }, ["confirm"]),
+    def("new_project", "Start an empty project. Pass confirm=true after saving; requires user approval in the desktop window.", { confirm: { type: "boolean" } }, ["confirm"]),
     def("get_project", "Return the editable .omnisynth project JSON.", {}),
     def("project_link", "Make an editable snapshot URL including both engines and visuals. No upload.", {}),
-    def("import_project_link", "Open a trusted OmniSynth link with playback stopped. Confirm replacement first.", { link: { type: "string" }, confirm: { type: "boolean" } }, ["link", "confirm"]),
+    def("import_project_link", "Open a trusted OmniSynth link with playback stopped. Confirm replacement first; requires user approval in the desktop window.", { link: { type: "string" }, confirm: { type: "boolean" } }, ["link", "confirm"]),
     def("save_song", "Save the current song.", { name: { type: "string" } }, ["name"]),
     def("list_songs", "List saved songs.", {}),
     def("load_song", "Load a saved song by key.", { key: { type: "string" } }, ["key"]),
@@ -448,9 +486,18 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     const projects = await import("../lib/projects");
     if (name === "get_project") return JSON.stringify(projects.snapshot());
     if (name === "project_link") return projects.share();
-    if (name === "new_project") return args.confirm === true ? projects.fresh() : "Error: confirm=true required";
+    if (name === "new_project") {
+      if (args.confirm !== true) return "Error: confirm=true required";
+      if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
+        return "Error: Declined in OmniSynth: the user did not approve this project action.";
+      }
+      return projects.fresh();
+    }
     if (args.confirm !== true) return "Error: confirm=true required to replace the current project";
     if (typeof args.link !== "string" || !args.link.trim()) return "Error: project link required";
+    if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
+      return "Error: Declined in OmniSynth: the user did not approve this project action.";
+    }
     return projects.paste(args.link);
   }
   if (name === "load_song") {

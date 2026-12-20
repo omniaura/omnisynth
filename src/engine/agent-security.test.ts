@@ -657,7 +657,7 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     );
     const { readFileSync } = await import("node:fs");
     const { resolve } = await import("node:path");
-    const { confirmBridgeToolCall } = await import("../lib/bridge");
+    const { confirmBridgeToolCall, installBridgeHandlers } = await import("../lib/bridge");
     const longLink = `https://share.omnisynth.music/project/#p=${"a".repeat(600)}`;
     const fullLinkPrompt = formatProjectToolConfirm("import_project_link", { confirm: true, link: longLink });
     assert.ok(fullLinkPrompt && fullLinkPrompt.includes(longLink), "confirmation prompt must display the complete project link without truncation");
@@ -682,16 +682,74 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     });
     assert.ok(sawFullBridgePrompt.includes("An external bridge client") && sawFullBridgePrompt.includes(longLink));
     const bridgeSrc = readFileSync(resolve(process.cwd(), "src", "lib", "bridge.ts"), "utf8");
-    assert.match(bridgeSrc, /confirmBridgeToolCall\(toolName,\s*toolArgs\);/);
+    assert.match(bridgeSrc, /projectToolActor:\s*"An external bridge client"/);
 
     const { engine } = await import("./engine");
     const origInit = engine.init.bind(engine);
     engine.init = async () => {};
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const prevFetch = globalThis.fetch;
+    let fetchCalls = 0;
     try {
+      globalThis.fetch = (async () => {
+        fetchCalls++;
+        throw new Error("unexpected fetch");
+      }) as unknown as typeof fetch;
+
+      // Direct executeTool calls must also fail closed without interactive user confirmation.
       const missingLink = await executeTool("import_project_link", { confirm: true }, {} as never);
       assert.match(missingLink, /project link required/i);
+      const declinedNew = await executeTool("new_project", { confirm: true }, {} as never);
+      assert.match(declinedNew, /did not approve this project action/i);
+      const declinedImport = await executeTool(
+        "import_project_link",
+        { confirm: true, link: "https://share.omnisynth.music/project/murmur" },
+        {} as never,
+      );
+      assert.match(declinedImport, /did not approve this project action/i);
+      assert.equal(fetchCalls, 0, "declined import_project_link must not perform outbound fetch");
+
+      // End-to-end bridge dispatch through installBridgeHandlers() must enforce user confirmation.
+      let onCallHandler: ((call: unknown) => Promise<unknown>) | null = null;
+      let confirmPrompt = "";
+      (globalThis as Record<string, unknown>).window = {
+        confirm: (msg: string) => {
+          confirmPrompt = msg;
+          return false;
+        },
+        omnisynth: {
+          bridge: {
+            onCall: (fn: (call: unknown) => Promise<unknown>) => {
+              onCallHandler = fn;
+              return () => {};
+            },
+            onGenerateRequest: () => () => {},
+          },
+        },
+      };
+      const uninstall = installBridgeHandlers();
+      try {
+        assert.ok(onCallHandler, "installBridgeHandlers must register onCall");
+        await assert.rejects(
+          () => onCallHandler!({ kind: "tool", name: "new_project", args: { confirm: true } }),
+          /did not approve this project action/i,
+        );
+        assert.ok(confirmPrompt.includes("An external bridge client"));
+        confirmPrompt = "";
+        await assert.rejects(
+          () => onCallHandler!({ kind: "tool", name: "import_project_link", args: { confirm: true, link: longLink } }),
+          /did not approve this project action/i,
+        );
+        assert.ok(confirmPrompt.includes("An external bridge client") && confirmPrompt.includes(longLink));
+        assert.equal(fetchCalls, 0, "declined bridge import_project_link must not perform outbound fetch");
+      } finally {
+        uninstall();
+      }
     } finally {
       engine.init = origInit;
+      globalThis.fetch = prevFetch;
+      if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWindow;
     }
   });
 });

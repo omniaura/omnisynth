@@ -1,8 +1,7 @@
 import type { Attachment, BridgeCall, BridgeGenerateArgs } from "../../shared/ipc";
 import { formatGenerateConsent } from "../../shared/consent";
 import { bridge as desktopBridge } from "../agent/client";
-import { confirmOrchestrateProjectTool } from "../agent/orchestrate";
-import { compactState, executeTool, toolDefinitions } from "../agent/tools";
+import { compactState, confirmProjectTool, executeTool, toolDefinitions } from "../agent/tools";
 import { engine } from "../engine/engine";
 import { DEFAULT_STRUDEL, strudel } from "../engine/strudel";
 import { DEFAULT_VISUALS, store } from "../stores/app";
@@ -18,7 +17,7 @@ export function confirmBridgeToolCall(
   confirmFn?: (message: string) => boolean,
 ): void {
   if (name !== "new_project" && name !== "import_project_link") return;
-  if (!confirmOrchestrateProjectTool(name, args, confirmFn, "An external bridge client")) {
+  if (!confirmProjectTool(name, args, confirmFn, "An external bridge client")) {
     throw new Error("Declined in OmniSynth: the user did not approve this project action.");
   }
 }
@@ -175,8 +174,10 @@ export function installBridgeHandlers(): () => void {
           }
           const toolName = call.name ?? "";
           const toolArgs = (call.args as Record<string, unknown>) ?? {};
-          confirmBridgeToolCall(toolName, toolArgs);
-          const execPromise = executeTool(toolName, toolArgs, toolContext);
+          const execPromise = executeTool(toolName, toolArgs, {
+            ...toolContext,
+            projectToolActor: "An external bridge client",
+          });
           if (call.name === "evaluate_strudel") {
             activeStrudelEvals.add(execPromise);
             try {

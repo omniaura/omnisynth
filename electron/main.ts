@@ -852,7 +852,7 @@ function registerIpc(): void {
     if (result.canceled || !result.filePaths[0]) return null;
     const filePath = result.filePaths[0];
     try {
-      return readRegularFileBounded(filePath, MAX_SONG_JSON_BYTES).toString("utf-8");
+      return { path: filePath, json: readRegularFileBounded(filePath, MAX_SONG_JSON_BYTES).toString("utf-8") };
     } catch (err) {
       if (err instanceof FileTooLargeError) {
         throw new Error(`song file is ${Math.round(err.actualBytes / 1024 / 1024)} MB; song files are limited to ${MAX_SONG_JSON_BYTES / 1024 / 1024} MB`);

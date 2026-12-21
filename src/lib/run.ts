@@ -4,6 +4,7 @@ import { bridge, detectProviders } from "../agent/client";
 import { engine } from "../engine/engine";
 import { store } from "../stores/app";
 import { toolContext } from "./songs";
+import { chats } from "./chats";
 import { conversation } from "./conversation";
 import { errorMessage } from "../../shared/errors";
 
@@ -90,6 +91,7 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
     store.showToast("Type a prompt or attach something first");
     return { status: "error", summary: "Type a prompt or attach something first." };
   }
+  const thread = chats.selected();
   const revision = store.promptRevision();
   store.setRunning("orchestrating");
   const handle = createRunHandle();
@@ -100,6 +102,7 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
   try {
     await engine.init();
     await refreshProviders().catch(() => undefined);
+    if (thread !== chats.selected()) throw Error("Chat changed. Send again in the intended chat.");
     await conversation.begin(prompt, attachments, input ? { external: true, source: input.source } : undefined);
     if (!input) {
       if (store.promptRevision() === revision) store.setPrompt("");

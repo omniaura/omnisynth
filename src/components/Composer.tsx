@@ -7,6 +7,8 @@ import { cancelRun, runGenerate, resolveModel } from "../lib/run";
 import type { Brief } from "../agent/perceive";
 import Microphone from "./Microphone";
 import { setShowFeedback } from "../lib/feedback";
+import { chats } from "../lib/chats";
+import { projectHistory } from "../lib/history";
 import Conversation from "./Conversation";
 
 /**
@@ -125,11 +127,14 @@ export default function Composer() {
   let prompt: HTMLTextAreaElement | undefined;
   let fileInput: HTMLInputElement | undefined;
 
+  let recordingThread = "";
   async function pick(): Promise<void> {
+    const thread = chats.selected();
     try {
       const b = bridge();
       if (b) {
         const picked = await b.files.pick(["image", "audio", "text"]);
+        if (thread !== chats.selected()) return;
         const existing = store.attachments();
         let remaining = Math.max(0, MAX_TOTAL_ATTACHMENT_BYTES - existing.reduce((sum, a) => sum + a.size, 0));
         const accepted: Attachment[] = [];
@@ -147,6 +152,7 @@ export default function Composer() {
   }
 
   async function onFiles(files: FileList | File[]): Promise<void> {
+    const thread = chats.selected();
     setReading(n => n + 1);
     try {
       const list = Array.from(files);
@@ -161,7 +167,7 @@ export default function Composer() {
         }
       }
       if (added.length < list.length) store.showToast("Some files were skipped (unsupported type, over the 50MB limit, or unreadable)");
-      store.setAttachments([...existing, ...added]);
+      if (thread === chats.selected()) store.setAttachments([...existing, ...added]);
     } catch (err) {
       store.showToast(`Could not attach files: ${String(err)}`);
     } finally {
@@ -196,6 +202,15 @@ export default function Composer() {
   }
 
   const busy = () => store.running() !== "idle";
+  const switchingDisabled = () => busy() || projectHistory.busy() || recording() || reading() > 0;
+  function switchChat(id?: string) {
+    if (switchingDisabled() || id === chats.selected()) return;
+    if (store.attachments().length && !confirm("Remove the unsent attachments and switch chats? Your text draft will be kept.")) return;
+    try {
+      store.changeChat(() => chats.select(id));
+      prompt?.focus();
+    } catch { store.showToast("Could not save this chat. Check local storage and try again."); }
+  }
   const orchestrator = () => resolveModel("orchestrate");
   const perceiver = () => resolveModel("perceive");
 
@@ -210,7 +225,18 @@ export default function Composer() {
         </button>
       </div>
 
-      <Conversation />
+      <div class="chat-picker">
+        <select aria-label="Project chats" title="Chats for this project on this Mac"
+          disabled={switchingDisabled()} value={chats.selected()}
+          onChange={event => { switchChat(event.currentTarget.value); event.currentTarget.value = chats.selected(); }}>
+          <For each={chats.book().chats}>{chat =>
+            <option value={chat.id} selected={chat.id === chats.selected()}>{chat.title}</option>
+          }</For>
+        </select>
+        <button class="btn-ghost small" disabled={switchingDisabled()} onClick={() => switchChat()}
+          title="Start a conversation without changing the music" aria-label="New chat">＋ New chat</button>
+      </div>
+      <Show when={chats.selected()} keyed>{(_id) => <Conversation />}</Show>
 
       <textarea
         ref={prompt}
@@ -231,11 +257,15 @@ export default function Composer() {
         <button class="attach-btn" onClick={() => void pick()} title="Attach images, audio or text" data-testid="attach">
           + Attach
         </button>
-        <Microphone active={setRecording} attach={async file => {
+        <Microphone active={active => {
+          if (active) recordingThread = chats.selected();
+          setRecording(active);
+        }} attach={async file => {
           const existing = store.attachments();
           const remaining = Math.max(0, MAX_TOTAL_ATTACHMENT_BYTES - existing.reduce((sum, a) => sum + a.size, 0));
           const attachment = await fileToAttachment(file, remaining);
           if (!attachment) throw new Error(file.size > remaining ? "Total attachments are limited to 50MB" : "Invalid recording");
+          if (recordingThread !== chats.selected()) throw Error("The chat changed during recording. Record again in this chat.");
           store.setAttachments([...existing, attachment]);
           prompt?.focus();
         }} />

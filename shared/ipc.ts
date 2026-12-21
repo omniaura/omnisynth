@@ -221,7 +221,7 @@ export interface OmniSynthBridge {
     pick(kinds: Array<"image" | "audio" | "text">): Promise<Attachment[]>;
     exportWave(json: string, cycles: number): Promise<boolean>;
     saveJson(suggestedName: string, json: string): Promise<string | null>;
-    openJson(): Promise<string | null>;
+    openJson(): Promise<{path:string; json:string} | null>;
   };
   shell: {
     openExternal(url: string): Promise<void>;

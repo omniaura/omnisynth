@@ -419,23 +419,37 @@ try {
   assert.equal(await page.getByTestId("chat-turn").count(), 7);
   assert.equal(await page.getByTestId("music-engine").inputValue(), "strudel");
   assert.equal(await page.getByTestId("prompt").inputValue(), "Unsent draft survives reload");
-  await page.getByText("Build Cedar in C minor, no reverb.", { exact: true }).waitFor();
+  await page.getByTestId("conversation").getByText("Build Cedar in C minor, no reverb.", { exact: true }).waitFor();
   await page.getByTestId("composer").screenshot({ path: join(out, "conversation.png") });
   await page.evaluate(async () => {
     const database = await new Promise((resolve, reject) => {
-      const request = indexedDB.open("omnisynth-conversation", 1);
+      const request = indexedDB.open("omnisynth-conversation", 2);
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
     await new Promise((resolve, reject) => {
       const tx = database.transaction("turns", "readwrite");
-      for (let i = 0; i < 55; i++) tx.objectStore("turns").put({ id: "archive-" + i, at: 1000 + i, prompt: "Archived melody number " + i, attachments: [], events: [{ type: "assistant", text: "Kept earlier melody " + i }], messages: [{ role: "user", content: "Archived melody number " + i }, { role: "assistant", content: "Kept earlier melody " + i }], outcome: "complete" });
+      for (let i = 0; i < 55; i++) tx.objectStore("turns").put({ thread:document.querySelector('[aria-label="Project chats"]').value, id: "archive-" + i, at: 1000 + i, prompt: "Archived melody number " + i, attachments: [], events: [{ type: "assistant", text: "Kept earlier melody " + i }], messages: [{ role: "user", content: "Archived melody number " + i }, { role: "assistant", content: "Kept earlier melody " + i }], outcome: "complete" });
       tx.oncomplete = resolve;
       tx.onerror = () => reject(tx.error);
     });
     database.close();
   });
   const localTool = (name, args) => page.evaluate(({ name, args }) => window.__omnisynth.tools(name, args), { name, args });
+  const picker = page.getByLabel("Project chats", {exact:true});
+  const firstChat = await picker.inputValue();
+  await page.getByRole("button", { name:"New chat", exact:true }).click();
+  assert.notEqual(await picker.inputValue(), firstChat);
+  assert.equal(await page.getByTestId("prompt").inputValue(), "");
+  assert.equal(await page.getByTestId("chat-turn").count(), 0);
+  assert.equal(JSON.parse(await localTool("search_conversation_history", {query:"Archived melody"})).matches.length,0);
+  assert.match(await localTool("read_conversation_turn", {id:"archive-17"}),/No conversation turn/);
+  await page.getByTestId("prompt").fill("Second conversation draft");
+  await page.reload();
+  await page.getByTestId("prompt").waitFor();
+  await page.waitForFunction(() => document.querySelector('[data-testid="prompt"]')?.value === "Second conversation draft");
+  await picker.selectOption(firstChat);
+  assert.equal(await page.getByTestId("prompt").inputValue(),"Unsent draft survives reload");
   const found = JSON.parse(await localTool("search_conversation_history", { query: "Archived melody number 17" }));
   assert.equal(found.matches[0].id, "archive-17");
   assert.match(await localTool("read_conversation_turn", { id: found.matches[0].id }), /Kept earlier melody 17/);
@@ -451,13 +465,13 @@ try {
   await page.waitForFunction(({ anchorID, top }) => Math.abs(document.querySelector(`[data-turn="${anchorID}"]`).getBoundingClientRect().top - top) < 2, { anchorID, top });
   await page.evaluate(async () => {
     const database = await new Promise((resolve, reject) => {
-      const request = indexedDB.open("omnisynth-conversation", 1);
+      const request = indexedDB.open("omnisynth-conversation", 2);
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
     await new Promise((resolve, reject) => {
       const tx = database.transaction("turns", "readwrite");
-      for (let i = 0; i < 200; i++) tx.objectStore("turns").put({ id: "old-" + i, at: i, prompt: i === 0 ? "Oldest original melody" : "Earlier turn " + i, attachments: [], events: [], messages: [], outcome: "complete" });
+      for (let i = 0; i < 200; i++) tx.objectStore("turns").put({ thread:document.querySelector('[aria-label="Project chats"]').value, id: "old-" + i, at: i, prompt: i === 0 ? "Oldest original melody" : "Earlier turn " + i, attachments: [], events: [], messages: [], outcome: "complete" });
       tx.oncomplete = resolve;
       tx.onerror = () => reject(tx.error);
     });
@@ -484,6 +498,45 @@ try {
   assert.equal(await message.inputValue(), "");
   await message.press("Escape");
   await form.waitFor({ state: "hidden" });
+
+  assert.match(await localTool("save_song", { name:"Cedar local" }), /^Saved as/);
+  const libraryKey = (await localTool("list_songs", {})).match(/Cedar local \[key: ([^\]]+)\]/)?.[1];
+  assert.ok(libraryKey);
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name:"New", exact:true }).click();
+  await page.waitForFunction(id => document.querySelector('[aria-label="Project chats"]')?.value !== id, firstChat);
+  assert.equal(await picker.locator("option").count(), 1);
+  assert.equal(await page.getByTestId("prompt").inputValue(), "");
+  assert.match(await localTool("read_conversation_turn", {id:"archive-17"}), /No conversation turn/);
+  await page.getByTestId("prompt").fill("New project draft");
+  const newProjectChat = await picker.inputValue();
+  await page.reload();
+  await page.waitForFunction(id => document.querySelector('[aria-label="Project chats"]')?.value === id, newProjectChat);
+  assert.equal(await page.getByTestId("prompt").inputValue(), "New project draft");
+  page.once("dialog", dialog => dialog.accept());
+  assert.match(await localTool("load_song", {key:libraryKey,confirm:true}), /^Loaded/);
+  assert.equal(await picker.inputValue(), firstChat);
+  assert.equal(await picker.locator("option").count(), 2);
+  assert.match(await localTool("read_conversation_turn", {id:"archive-17"}), /Kept earlier melody 17/);
+  assert.doesNotMatch(await localTool("get_project", {}), /localChatProject|Second conversation draft|Archived melody/);
+  // Exercise the v1 upgrade in a separate database, leaving the original QA archive intact.
+  await page.addInitScript(() => {
+    if (window !== window.top) return;
+    const open = indexedDB.open.bind(indexedDB);
+    const fixture = "qa-conversation-v1";
+    const seed = open(fixture, 1);
+    seed.onupgradeneeded = () => {
+      const turns = seed.result.createObjectStore("turns", {keyPath:"id"});
+      turns.createIndex("at", "at");
+      turns.put({id:"v1", at:123, prompt:"Original session", attachments:[], events:[], messages:[], outcome:"complete"});
+    };
+    seed.onsuccess = () => seed.result.close();
+    indexedDB.open = (name, ...args) => open(name === "omnisynth-conversation" ? fixture : name, ...args);
+  });
+  await page.reload();
+  await page.getByTestId("conversation").getByText("Original session", {exact:true}).waitFor();
+  await page.getByRole("button", {name:"New chat", exact:true}).click();
+  assert.match(await localTool("read_conversation_turn", {id:"v1"}), /No conversation turn/);
   // Main window must block navigation to untrusted file:// URLs (run last so Playwright's navigation tracker doesn't wait on an aborted load).
   const evilHtml = join(out, "evil-nav.html");
   writeFileSync(evilHtml, "<!doctype html><html><body>evil</body></html>");
@@ -492,7 +545,7 @@ try {
   await page.waitForTimeout(200);
   assert.equal(page.url(), beforeUrl, "Main window must block navigation to untrusted file:// URLs");
   assert.deepEqual(errors, []);
-  writeFileSync(join(out, "proof.json"), JSON.stringify({ passed: true, checks: ["feedback isolation and copy", "multi-turn context", "tool transcript replay", "question without mutation or auto-play", "syntax recovery", "AbortError cancel", "reload history", "reload draft and engine", "bridge draft preservation", "bridge history privacy", "62-turn archive", "older history search", "older message scroll anchor", "Tone preservation", "first valid syntax repair", "single ordinary-question request", "single padded reply in view and history", "overlapping evaluation ownership", "prompt stop", "expired queue does not play", "closed audio context before frame disposal", "isolated visuals frame (no preload, opaque origin, sketch round trip)"], limitations: ["Deterministic model fixture; actual model prompt QA is separate"] }, null, 2));
+  writeFileSync(join(out, "proof.json"), JSON.stringify({ passed: true, checks: ["feedback isolation and copy", "multi-turn context", "tool transcript replay", "question without mutation or auto-play", "syntax recovery", "AbortError cancel", "reload history", "reload draft and engine", "bridge draft preservation", "bridge history privacy", "local chat picker and drafts", "per-project recovery", "library chat restore", "chat search isolation", "v1 migration", "62-turn archive", "older history search", "older message scroll anchor", "Tone preservation", "first valid syntax repair", "single ordinary-question request", "single padded reply in view and history", "overlapping evaluation ownership", "prompt stop", "expired queue does not play", "closed audio context before frame disposal", "isolated visuals frame (no preload, opaque origin, sketch round trip)"], limitations: ["Deterministic model fixture; actual model prompt QA is separate"] }, null, 2));
   console.log("Conversation native smoke passed.");
 } catch (error) {
   try { if (session?.page) await session.page.screenshot({ path: join(out, "failure.png") }); } catch {}

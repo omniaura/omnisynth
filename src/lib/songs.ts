@@ -1,3 +1,4 @@
+import { chats } from "./chats";
 import { readProject } from "../../shared/project";
 import { engine, type SongFile } from "../engine/engine";
 import { DEFAULT_VISUALS, store } from "../stores/app";
@@ -21,6 +22,8 @@ export function projectContainsUntrustedCode(file: { visuals?: unknown; strudel?
 
 type ProjectFile = SongFile & { strudel?: StrudelProject };
 export interface ImportProjectOptions {
+  /** Trusted local binding only. Never populated from the imported payload. */
+  localChatProject?: string;
   /** Stage non-default visuals in the editor draft instead of executing them immediately in HydraCanvas. */
   deferVisuals?: boolean;
   /** Prevent history undo/redo from auto-resuming Strudel playback for externally imported projects. */
@@ -31,6 +34,7 @@ export function exportProject(name: string): ProjectFile {
 }
 function captureProject(opts: { noAutoResume?: boolean } = {}): string {
   return JSON.stringify({
+    localChatProject: chats.project(),
     tone: engine.captureEditState(),
     name: store.songName(),
     visuals: store.visuals(),
@@ -65,6 +69,7 @@ async function restoreProject(snapshot: string): Promise<void> {
   );
   store.syncProjectVisuals(value.visuals, typeof value.visualsDraft === "string" ? value.visualsDraft : null);
   store.setSongName(value.name, false);
+  store.changeChat(() => chats.open(value.localChatProject));
   clearWebEditionAttribution(value.name);
   if (wasPlaying && !value.noAutoResume) await strudel.resumeAfterHistory().catch((error) => store.showToast(error.message));
 }
@@ -100,6 +105,7 @@ export async function importProject(file: ProjectFile, fallbackName: string, opt
       store.syncProjectVisuals(store.visuals(), null);
     }
     store.setSongName(name, false);
+    store.changeChat(() => chats.open(opts.localChatProject));
     clearWebEditionAttribution(name);
     const after = captureProject({ noAutoResume });
     recordEdit(before, after, restoreProject);
@@ -211,7 +217,7 @@ export function saveSong(name: string): string {
     throw new Error(`song library limit reached (${MAX_SAVED_SONGS} songs)`);
   }
   const stored = strudel.isUntrustedDraft() ? file : { ...file, trustedLocalStrudel: true };
-  localStorage.setItem(key, JSON.stringify(stored));
+  localStorage.setItem(key, JSON.stringify({...stored, localChatProject:chats.project()}));
   if (!keys.includes(key)) localStorage.setItem(INDEX_KEY, JSON.stringify([...keys, key]));
   store.setSongName(cleanName);
   return key;
@@ -242,9 +248,14 @@ export async function loadSong(key: string): Promise<string> {
   if (!isValidSongKey(key)) throw new Error(`invalid song key "${key}"`);
   const raw = localStorage.getItem(key);
   if (!raw) throw new Error(`song "${key}" not found`);
-  const file = JSON.parse(raw) as ProjectFile & { trustedLocalStrudel?: unknown };
+  const file = JSON.parse(raw) as ProjectFile & { trustedLocalStrudel?: unknown; localChatProject?: string };
   const noAutoResume = file.trustedLocalStrudel !== true;
-  const name = await importProject(file, "Untitled", { deferVisuals: true, noAutoResume });
+  const localChatProject = file.localChatProject ?? crypto.randomUUID();
+  const name = await importProject(file, "Untitled", { deferVisuals: true, noAutoResume, localChatProject });
+  if (!file.localChatProject && localStorage.getItem(key) === raw) {
+    try { localStorage.setItem(key, JSON.stringify({...file, localChatProject})); }
+    catch { store.showToast("Could not remember the chat for this library project."); }
+  }
   return `Loaded "${name}" (${Array.isArray(file.tracks) ? file.tracks.length : 0} tracks, ${file.bpm ?? "?"} BPM).`;
 }
 
@@ -261,14 +272,28 @@ export function deleteSong(key: string): void {
   }
 }
 
+// Bind the exact local save, not a title or a field supplied by a stranger.
+// Moving a file or replacing its contents starts an independent conversation.
+async function fileChatKey(path: string, json: string) {
+  const bytes = new TextEncoder().encode(path + "\0" + json);
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return "omnisynth.fileChat." + Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
+}
+
 export async function exportSongFile(): Promise<void> {
   const file = exportProject(store.songName());
   const json = JSON.stringify(file, null, 2);
   const fileName = sanitizeSongFileName(store.songName()).slice(0, -5);
   const b = bridge();
   if (b) {
+    const project = chats.project();
     const path = await b.files.saveJson(fileName, json);
-    if (path) store.showToast(`Exported to ${path}`);
+    if (path) {
+      try {
+        localStorage.setItem(await fileChatKey(path, json), project);
+        store.showToast(`Exported to ${path}`);
+      } catch { store.showToast("Project saved. Could not remember its local chats."); }
+    }
     return;
   }
   const blob = new Blob([json], { type: "application/json" });
@@ -287,8 +312,9 @@ export async function importSongFile(): Promise<void> {
     return;
   }
   try {
-    const json = await b.files.openJson();
-    if (!json) return;
+    const picked = await b.files.openJson();
+    if (!picked) return;
+    const { path, json } = picked;
     const file = readProject(json);
     file.strudel ??= { code: "", selected: false };
     file.visuals ??= DEFAULT_VISUALS;
@@ -300,7 +326,11 @@ export async function importSongFile(): Promise<void> {
     ) {
       return;
     }
-    const name = await importProject(file, "Imported", { deferVisuals: true, noAutoResume: true });
+    const binding = await fileChatKey(path, json);
+    const localChatProject = localStorage.getItem(binding) ?? crypto.randomUUID();
+    const name = await importProject(file, "Imported", { deferVisuals: true, noAutoResume: true, localChatProject });
+    try { localStorage.setItem(binding, chats.project()); }
+    catch { store.showToast("Could not remember this project's local chats."); return; }
     store.showToast(`Imported "${name}"`);
   } catch (err) {
     store.showToast(`Could not import song file: ${err instanceof Error ? err.message : String(err)}`);

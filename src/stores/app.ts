@@ -5,6 +5,7 @@ import { engine, type SongState } from "../engine/engine";
 import type { Brief } from "../agent/perceive";
 import type { RunEvent } from "../agent/orchestrate";
 import { projectHistory } from "../lib/history";
+import { chats } from "../lib/chats";
 import { conversation } from "../lib/conversation";
 
 /** Renderer-wide reactive state. Engine state is mirrored here via engine.onChange. */
@@ -106,7 +107,7 @@ export const store = createRoot(() => {
   const [visualsDraft, setVisualsDraftSignal] = createSignal<string | null>(null);
   const [visualsSyncVersion, setVisualsSyncVersion] = createSignal(0);
   const [attachments, setAttachments] = createSignal<Attachment[]>([]);
-  const [prompt, setPrompt] = createSignal(storageGet("omnisynth.prompt") ?? "");
+  const [prompt, setPrompt] = createSignal(storageGet(chats.draftKey()) ?? "");
   const [brief, setBrief] = createSignal<Brief | null>(null);
   const [log, setLog] = createSignal<LogEntry[]>([]);
   const [running, setRunning] = createSignal<"idle" | "perceiving" | "orchestrating">("idle");
@@ -201,10 +202,23 @@ export const store = createRoot(() => {
     toastTimer = setTimeout(() => setToast(null), 3200);
   }
 
+  function changeChat(change: () => void) {
+    const previous = chats.selected();
+    change();
+    if (previous === chats.selected()) return;
+    promptRevision++;
+    setPrompt(storageGet(chats.draftKey()) ?? "");
+    setAttachments([]);
+    setLog([]);
+    setBrief(null);
+    setStatus("");
+    conversation.switchChat();
+  }
+
   function savePrompt(p: string): void {
     promptRevision++;
     setPrompt(p);
-    storageSet("omnisynth.prompt", p);
+    storageSet(chats.draftKey(), p);
   }
 
   return {
@@ -219,6 +233,7 @@ export const store = createRoot(() => {
     attachments,
     setAttachments,
     prompt,
+    changeChat,
     setPrompt: savePrompt,
     promptRevision: () => promptRevision,
     brief,

@@ -22,10 +22,10 @@ export function fresh() {
   });
 }
 
-export async function openProject(project: Project) {
+export async function openProject(project: Project, localChatProject?: string) {
   return importProject({ ...project, visuals: project.visuals ?? DEFAULT_VISUALS,
     strudel: project.strudel ?? { code: "", selected: false } },
-    "Untitled", { deferVisuals: true, noAutoResume: true });
+    "Untitled", { deferVisuals: true, noAutoResume: true, localChatProject });
 }
 
 export async function paste(link: string) {

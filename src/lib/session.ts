@@ -1,3 +1,4 @@
+import { chats } from "./chats";
 import { readProject } from "../../shared/project";
 import { strudel } from "../engine/strudel";
 import { projectHistory } from "./history";
@@ -20,7 +21,7 @@ function watchSession() {
     // overwrite that complete state with a partially imported project.
     if (projectHistory.busy()) return;
     try {
-      const json = JSON.stringify(snapshot());
+      const json = JSON.stringify({...snapshot(), localChatProject:chats.project()});
       if (json.length > maxChars) throw Error("Session too large");
       localStorage.setItem(sessionKey, json);
       warned = false;
@@ -53,7 +54,7 @@ export async function resumeSession() {
       const draft = strudel.captureProject();
       if (project.strudel && localStorage.getItem("omnisynth.strudel.code") !== null) project.strudel = draft;
       const activeVisuals = store.visuals();
-      await openProject(project);
+      await openProject(project, (project as {localChatProject?: string}).localChatProject ?? "legacy");
       // Only reuse the visuals already selected by desktop preferences.
       // Unexecuted imports stay staged in the editor.
       store.syncProjectVisuals(

@@ -539,6 +539,12 @@ try {
     if (window !== window.top) return;
     const open = indexedDB.open.bind(indexedDB);
     const fixture = "qa-conversation-v1";
+    const session = JSON.parse(localStorage.getItem("omnisynth.lastSession"));
+    delete session.localChatProject;
+    localStorage.setItem("omnisynth.lastSession", JSON.stringify(session));
+    if (sessionStorage.getItem("seeded")) return;
+    sessionStorage.setItem("seeded", "1");
+    localStorage.removeItem("omnisynth.originalChatClaimed");
     const seed = open(fixture, 1);
     seed.onupgradeneeded = () => {
       const turns = seed.result.createObjectStore("turns", {keyPath:"id"});
@@ -552,6 +558,13 @@ try {
   await page.getByTestId("conversation").getByText("Original session", {exact:true}).waitFor();
   await page.getByRole("button", {name:"New chat", exact:true}).click();
   assert.match(await localTool("read_conversation_turn", {id:"v1"}), /No conversation turn/);
+  await page.reload();
+  await page.waitForFunction(() => {
+    const session = JSON.parse(localStorage.getItem("omnisynth.lastSession"));
+    return session.localChatProject && session.localChatProject !== "legacy" &&
+      document.querySelector('[aria-label="Project chats"]')?.value === session.localChatProject;
+  });
+  assert.equal(await page.getByTestId("chat-turn").count(), 0);
   // Main window must block navigation to untrusted file:// URLs (run last so Playwright's navigation tracker doesn't wait on an aborted load).
   const evilHtml = join(out, "evil-nav.html");
   writeFileSync(evilHtml, "<!doctype html><html><body>evil</body></html>");

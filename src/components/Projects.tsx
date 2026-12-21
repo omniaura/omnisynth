@@ -38,6 +38,9 @@ export default function Projects() {
   }
   function action(name: string) {
     void run(async () => {
+      if (name === "new" && store.running() !== "idle") {
+        throw Error("Stop Producer or wait for the current turn before switching projects.");
+      }
       if (name === "new" && replace()) { await fresh(); clearCredit(); }
       if (name === "open") {
         if (web) picker.click();

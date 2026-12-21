@@ -6604,7 +6604,7 @@ test("Pass 82 (Chromium): blocks AudioWorklet Error.prototype.name TOCTOU, Image
             break;
           }
         }
-        if (!budgetHit || kept.length > 13) throw new Error('IMAGEBITMAP_CLOSE_BYPASS:' + kept.length);
+        if (!budgetHit || kept.length > 12) throw new Error('IMAGEBITMAP_CLOSE_BYPASS:' + kept.length);
 
         // 2. CSS Typed OM iterators must be sealed.
         for (const [label, mk] of [

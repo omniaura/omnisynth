@@ -1,4 +1,4 @@
-import { createSignal, createRoot } from "solid-js";
+import { batch, createSignal, createRoot } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import type { Attachment, CreditSnapshot, ProviderId, ProviderInfo } from "../../shared/ipc";
 import { engine, type SongState } from "../engine/engine";
@@ -174,10 +174,12 @@ export const store = createRoot(() => {
   function syncProjectVisuals(activeCode: string, draftCode: string | null): void {
     if (activeCode.length > 32_000) throw new Error("Visuals code exceeds 32,000 characters.");
     if (draftCode !== null && draftCode.length > 32_000) throw new Error("Visuals code exceeds 32,000 characters.");
-    setVisualsDraftSignal(draftCode);
-    setVisualsSignal(activeCode);
+    batch(() => {
+      setVisualsSyncVersion((v) => v + 1);
+      setVisualsDraftSignal(draftCode);
+      setVisualsSignal(activeCode);
+    });
     if (import.meta.env?.MODE !== "web") storageSet("omnisynth.visuals", activeCode);
-    setVisualsSyncVersion((v) => v + 1);
   }
 
   function updateSettings(patch: Partial<Settings>): void {

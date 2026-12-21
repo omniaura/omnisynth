@@ -30,6 +30,7 @@ export default function App() {
   const [draft, setDraft] = createSignal(store.visuals());
   const [draftDirty, setDraftDirty] = createSignal(false);
   let draftFromUntrustedImport = false;
+  let lastVisualsSyncVersion = untrack(store.visualsSyncVersion);
   const editDraft = (code: string) => {
     projectHistory.check();
     draftFromUntrustedImport = false;
@@ -52,10 +53,11 @@ export default function App() {
       store.showToast(errorMessage(err));
     }
   };
-  // Song loads and the visuals tool replace the store value. An unchanged draft follows it;
-  // un-run edits are kept (Run applies them, reopening the editor after Run picks up the new code).
+  // The visuals tool replaces the store value directly without bumping `visualsSyncVersion`.
+  // An unchanged draft follows it; manual un-run edits are kept and announced via toast.
   createEffect(() => {
     const v = store.visuals();
+    if (untrack(store.visualsSyncVersion) !== lastVisualsSyncVersion) return;
     if (untrack(store.visualsDraft) !== null) return;
     if (!untrack(draftDirty) || draftFromUntrustedImport) {
       draftFromUntrustedImport = false;
@@ -69,7 +71,8 @@ export default function App() {
   // draft so discarded untrusted visuals cannot linger in the editor across project boundaries.
   createEffect(() => {
     const version = store.visualsSyncVersion();
-    if (version === 0) return;
+    if (version === lastVisualsSyncVersion) return;
+    lastVisualsSyncVersion = version;
     const active = untrack(store.visuals);
     const pendingDraft = untrack(store.visualsDraft);
     if (pendingDraft !== null) {

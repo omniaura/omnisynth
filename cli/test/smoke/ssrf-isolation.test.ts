@@ -6930,6 +6930,64 @@ test("Pass 83 (Chromium): blocks worklet Error.message ToString smuggling, seals
       cycles: 0.25,
     })) as { ok: boolean; error?: string | null };
     assert.equal(res5b.ok, true, `Pass 85 live Chromium epoch 2 failed: ${res5b.error ?? ""}`);
+
+    // Pass 86 live Chromium: CSSFontFeatureValuesMap (+ Iterator) and AudioPlaybackStats prototypes
+    // must be sealed and cannot persist cross-epoch expandos or hijack methods.
+    const res6a = (await invokeRender(host.page, "check", {
+      code: `
+        const fail = (m) => { throw new Error('P86_FAIL:' + m); };
+        const s1 = new CSSStyleSheet();
+        s1.replaceSync('@font-feature-values Foo { @styleset { a: 1; } }');
+        const ffvMap = s1.cssRules[0]?.styleset;
+        if (ffvMap) {
+          const mapProto = Object.getPrototypeOf(ffvMap);
+          const iterProto = Object.getPrototypeOf(ffvMap.entries());
+          if (Object.isExtensible(mapProto)) fail('FFV_MAP_PROTO_EXT');
+          if (Object.isExtensible(mapProto.get)) fail('FFV_MAP_GET_EXT');
+          if (Object.isExtensible(iterProto)) fail('FFV_ITER_PROTO_EXT');
+          if (Object.isExtensible(iterProto.next)) fail('FFV_ITER_NEXT_EXT');
+          try { Object.defineProperty(mapProto, '__p86', { value: 1, configurable: false }); fail('FFV_MAP_DEF'); } catch (e) {
+            if (String(e).includes('P86_FAIL')) throw e;
+          }
+          try { Object.defineProperty(iterProto, '__p86', { value: 1, configurable: false }); fail('FFV_ITER_DEF'); } catch (e) {
+            if (String(e).includes('P86_FAIL')) throw e;
+          }
+        }
+        const ac1 = new AudioContext();
+        try {
+          if (ac1.playbackStats) {
+            const psProto = Object.getPrototypeOf(ac1.playbackStats);
+            if (Object.isExtensible(psProto)) fail('AUDIO_STATS_PROTO_EXT');
+            if (typeof psProto.toJSON === 'function' && Object.isExtensible(psProto.toJSON)) fail('AUDIO_STATS_TOJSON_EXT');
+            try { Object.defineProperty(psProto, '__p86', { value: 1, configurable: false }); fail('AUDIO_STATS_DEF'); } catch (e) {
+              if (String(e).includes('P86_FAIL')) throw e;
+            }
+          }
+        } finally {
+          ac1.close();
+        }
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(res6a.ok, true, `Pass 86 live Chromium epoch 1 failed: ${res6a.error ?? ""}`);
+
+    const res6b = (await invokeRender(host.page, "check", {
+      code: `
+        const s2 = new CSSStyleSheet();
+        s2.replaceSync('@font-feature-values Bar { @styleset { b: 2; } }');
+        if (s2.cssRules[0]?.styleset?.__p86 !== undefined) throw new Error('P86_FAIL:FFV_LEAK');
+        const ac2 = new AudioContext();
+        try {
+          if (ac2.playbackStats && ac2.playbackStats.__p86 !== undefined) throw new Error('P86_FAIL:STATS_LEAK');
+        } finally {
+          ac2.close();
+        }
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(res6b.ok, true, `Pass 86 live Chromium epoch 2 failed: ${res6b.error ?? ""}`);
   } finally {
     await host.close();
   }

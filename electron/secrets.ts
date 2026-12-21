@@ -1,6 +1,6 @@
 import { app, safeStorage } from "electron";
 import { join } from "node:path";
-import { readRegularFileBounded, writePrivateFileAtomicNoFollow } from "./ipc-guard";
+import { isQaCredentialsIsolated, readRegularFileBounded, writePrivateFileAtomicNoFollow } from "./ipc-guard";
 
 /**
  * Small encrypted key/value store for API keys and the Ditto session.
@@ -51,6 +51,8 @@ function load(): SecretMap {
         // This entry cannot be recovered with the current keychain; allow the remaining store to load.
       }
     } else if (v.startsWith("raw:")) {
+      // Disposable QA profiles must never honor legacy plaintext secrets dropped into the QA dir.
+      if (isQaCredentialsIsolated()) continue;
       out[k] = v.slice(4);
       hasLegacyPlaintext = true;
     }
@@ -94,6 +96,7 @@ export function getSecret(key: string): string | undefined {
     const loaded = load();
     return Object.hasOwn(loaded, key) ? loaded[key] : undefined;
   } catch {
+    if (isQaCredentialsIsolated()) return undefined;
     const raw = readRaw();
     const value = raw && Object.hasOwn(raw, key) ? raw[key] : undefined;
     return typeof value === "string" && value.startsWith("raw:") ? value.slice(4) : undefined;

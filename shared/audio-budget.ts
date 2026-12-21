@@ -6972,6 +6972,90 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       }
     }
 
+    const _AudioContextPlaybackStatsGet = _ObjectGetOwnPropertyDescriptor(
+      NativeAudioContext.prototype,
+      "playbackStats",
+    )?.get as ((this: AudioContext) => unknown) | undefined;
+    let audioPlaybackStatsProtoSealed = false;
+    const sealAudioPlaybackStatsProto = (ctx: AudioContext): void => {
+      if (audioPlaybackStatsProtoSealed || !_AudioContextPlaybackStatsGet) return;
+      try {
+        const stats = _ReflectApply(_AudioContextPlaybackStatsGet, ctx, []);
+        if (!stats || typeof stats !== "object") return;
+        audioPlaybackStatsProtoSealed = true;
+        let cur = _ObjectGetPrototypeOf(stats) as object | null;
+        let depth = 0;
+        while (cur && cur !== Object.prototype && ++depth <= 8) {
+          const keys = _ReflectOwnKeys(cur);
+          for (let ki = 0; ki < keys.length; ki++) {
+            const k = keys[ki];
+            const d = _ObjectGetOwnPropertyDescriptor(cur, k);
+            if (!d) continue;
+            for (const fn of [d.value, d.get, d.set]) {
+              if (typeof fn !== "function" || fn === Object) continue;
+              const fKeys = _ReflectOwnKeys(fn);
+              for (let fi = 0; fi < fKeys.length; fi++) {
+                try {
+                  lockOwnDescriptor(fn, fKeys[fi]);
+                } catch {
+                  /* ignore */
+                }
+              }
+              try {
+                _ObjectPreventExtensions(fn);
+              } catch {
+                /* ignore */
+              }
+            }
+            try {
+              lockOwnDescriptor(cur, k);
+            } catch {
+              /* ignore */
+            }
+          }
+          try {
+            _ObjectPreventExtensions(cur);
+          } catch {
+            /* ignore */
+          }
+          cur = _ObjectGetPrototypeOf(cur) as object | null;
+        }
+      } catch {
+        /* ignore */
+      }
+    };
+
+    const playbackStatsDesc = _ObjectGetOwnPropertyDescriptor(NativeAudioContext.prototype, "playbackStats");
+    if (playbackStatsDesc && typeof playbackStatsDesc.get === "function" && playbackStatsDesc.configurable !== false) {
+      const origPlaybackStatsGet = playbackStatsDesc.get as (this: AudioContext) => unknown;
+      const wrappedPlaybackStatsGet = function (this: AudioContext) {
+        const stats = _ReflectApply(origPlaybackStatsGet, this, []);
+        if (!audioPlaybackStatsProtoSealed && stats && typeof stats === "object") {
+          sealAudioPlaybackStatsProto(this);
+        }
+        return stats;
+      };
+      const fnKeys = _ReflectOwnKeys(wrappedPlaybackStatsGet);
+      for (let fi = 0; fi < fnKeys.length; fi++) {
+        try {
+          lockOwnDescriptor(wrappedPlaybackStatsGet, fnKeys[fi]);
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        _ObjectPreventExtensions(wrappedPlaybackStatsGet);
+      } catch {
+        /* ignore */
+      }
+      _ObjectDefineProperty(NativeAudioContext.prototype, "playbackStats", {
+        configurable: false,
+        enumerable: playbackStatsDesc.enumerable ?? true,
+        get: wrappedPlaybackStatsGet,
+        set: playbackStatsDesc.set,
+      });
+    }
+
     const CappedAudioContext: typeof AudioContext = new _Proxy(NativeAudioContext, {
       construct(target, argArray, newTarget): AudioContext {
         const nt = newTarget === CappedAudioContext ? target : newTarget;
@@ -7008,6 +7092,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         liveContexts++;
         try {
           const ctx = _ReflectConstruct(target, fwd, nt) as AudioContext;
+          sealAudioPlaybackStatsProto(ctx);
           _ReflectApply(_WeakSetAdd, trackedAudioContexts, [ctx]);
           const token = _ObjectCreate(null) as object;
           if (ctxRegistry && _frRegister) {
@@ -7068,6 +7153,8 @@ const WEB_AUDIO_LOCKED_INTERFACES: readonly string[] = [
   "BaseAudioContext",
   "AudioContext",
   "webkitAudioContext",
+  "AudioPlaybackStats",
+  "AudioSinkInfo",
   "OfflineAudioContext",
   "webkitOfflineAudioContext",
   "AudioNode",

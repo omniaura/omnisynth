@@ -5548,6 +5548,28 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
         if (typeof inst?.values?.entries === "function") sampleIters[sampleIters.length] = inst.values.entries();
       }
     } catch { /* ignore */ }
+    // Probe `[LegacyNoInterfaceObject]` `CSSFontFeatureValuesMap` and its WebIDL maplike
+    // iterator prototype via a throwaway `CSSStyleSheet` so untrusted code cannot plant
+    // persistent cross-epoch expandos or hijack map/iterator methods.
+    try {
+      const CSSStyleSheetCtor = target.CSSStyleSheet as
+        | (new () => {
+            replaceSync?: (text: string) => void;
+            cssRules?: { [i: number]: { styleset?: { entries?: () => unknown } } };
+          })
+        | undefined;
+      if (typeof CSSStyleSheetCtor === "function") {
+        const sheet = new CSSStyleSheetCtor();
+        if (typeof sheet?.replaceSync === "function") {
+          sheet.replaceSync("@font-feature-values _ { @styleset { a: 1; } }");
+          const map = sheet.cssRules?.[0]?.styleset;
+          if (map && typeof map === "object") {
+            addProtoChain(_ObjectGetPrototypeOf(map));
+            if (typeof map.entries === "function") sampleIters[sampleIters.length] = map.entries();
+          }
+        }
+      }
+    } catch { /* ignore */ }
     try {
       const docRec = target.document as {
         fonts?: { entries?: () => unknown };

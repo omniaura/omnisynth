@@ -1003,4 +1003,58 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       else (globalThis as Record<string, unknown>).window = prevWindow;
     }
   });
+
+  test("Pass 86: hasExistingSongState detects un-run visualsDraft, brief, sections, masterFx, and customPatches for mode=new consent warnings", async () => {
+    const { hasExistingSongState } = await import("../lib/bridge");
+    const { DEFAULT_VISUALS, store } = await import("../stores/app");
+    const { engine } = await import("./engine");
+    const { DEFAULT_STRUDEL, strudel } = await import("./strudel");
+
+    const origGetState = engine.getState.bind(engine);
+    const origStatus = strudel.status.bind(strudel);
+    const origCapture = strudel.captureProject.bind(strudel);
+    const origCode = strudel.code.bind(strudel);
+    const origVisuals = store.visuals();
+    const origDraft = store.visualsDraft();
+    const origBrief = store.brief();
+
+    try {
+      engine.tracks.clear();
+      engine.sections.clear();
+      store.syncProjectVisuals(DEFAULT_VISUALS, null);
+      store.setBrief(null);
+      strudel.status = () => ({ ...origStatus(), playing: false, error: null });
+      strudel.captureProject = () => ({ code: DEFAULT_STRUDEL, selected: false });
+      strudel.code = () => DEFAULT_STRUDEL;
+      engine.getState = () => ({ ...origGetState(), masterFx: [], customPatches: [] });
+
+      assert.equal(hasExistingSongState(), false, "fresh empty state should not report existing song state");
+
+      store.setVisualsDraft("osc(40).out()");
+      assert.equal(hasExistingSongState(), true, "un-run visualsDraft must trigger replacement warning");
+      store.setVisualsDraft(null);
+
+      store.setBrief({ title: "Draft Brief", bpm: 120, key: "C", scale: "minor" } as never);
+      assert.equal(hasExistingSongState(), true, "existing brief must trigger replacement warning");
+      store.setBrief(null);
+
+      engine.sections.set("sec-1", { id: "sec-1", name: "Intro", bars: 4, trackPatterns: {} });
+      assert.equal(hasExistingSongState(), true, "existing section must trigger replacement warning");
+      engine.sections.clear();
+
+      engine.getState = () => ({ ...origGetState(), masterFx: [{ type: "reverb", wet: 0.2 } as never], customPatches: [] });
+      assert.equal(hasExistingSongState(), true, "existing masterFx must trigger replacement warning");
+
+      engine.getState = () => ({ ...origGetState(), masterFx: [], customPatches: [{ id: "p1", type: "synth", effects: [] } as never] });
+      assert.equal(hasExistingSongState(), true, "existing customPatches must trigger replacement warning");
+    } finally {
+      engine.sections.clear();
+      engine.getState = origGetState;
+      strudel.status = origStatus;
+      strudel.captureProject = origCapture;
+      strudel.code = origCode;
+      store.syncProjectVisuals(origVisuals, origDraft);
+      store.setBrief(origBrief);
+    }
+  });
 });

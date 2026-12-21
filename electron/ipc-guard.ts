@@ -333,8 +333,12 @@ function consumeJsonStringBytes(str: string, budget: { remaining: number }): boo
   return false;
 }
 
-function estimateJsonSizeExceeded(value: unknown, budget: { remaining: number }, depth = 0): boolean {
+/** Bound total visited nodes/elements/keys (including skipped undefined keys) to prevent pre-stringify DAG CPU DoS. */
+const MAX_CHAT_JSON_STEPS = 524_288;
+
+function estimateJsonSizeExceeded(value: unknown, budget: { remaining: number; steps: number }, depth = 0): boolean {
   if (depth > 32) return true;
+  if (--budget.steps < 0) return true;
   if (value === null || value === undefined) {
     budget.remaining -= 4;
     return budget.remaining < 0;
@@ -356,6 +360,7 @@ function estimateJsonSizeExceeded(value: unknown, budget: { remaining: number },
     budget.remaining -= 2;
     if (budget.remaining < 0) return true;
     for (let i = 0; i < value.length; i++) {
+      if (--budget.steps < 0) return true;
       if (i > 0) {
         budget.remaining -= 1; // comma
         if (budget.remaining < 0) return true;
@@ -381,9 +386,10 @@ function estimateJsonSizeExceeded(value: unknown, budget: { remaining: number },
     let first = true;
     const rec = obj as Record<string, unknown>;
     for (const k in rec) {
+      if (--budget.steps < 0) return true;
       if (!Object.hasOwn(rec, k)) continue;
       const v = rec[k];
-      if (v === undefined) continue;
+      if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
       if (!first) {
         budget.remaining -= 1; // comma
         if (budget.remaining < 0) return true;
@@ -455,7 +461,7 @@ export function buildBoundedChatBody(
     body.parallel_tool_calls = true;
   }
   if (req.response_format) body.response_format = req.response_format;
-  if (estimateJsonSizeExceeded(body, { remaining: maxBytes })) {
+  if (estimateJsonSizeExceeded(body, { remaining: maxBytes, steps: MAX_CHAT_JSON_STEPS })) {
     throw new Error(`inference request exceeds maximum payload size of ${Math.round(maxBytes / (1024 * 1024))} MiB`);
   }
   const serialized = JSON.stringify(body);
@@ -1485,13 +1491,18 @@ export function isDisposableQaProfileDir(
 }
 
 /**
- * When a packaged build runs with an active CDP QA port (`OMNISYNTH_QA_PORT`), restrict
- * privileged OS/TCC capabilities (microphone capture, drop-file reads, native file dialogs,
- * and `shell.openExternal`) so a local unprivileged process cannot inherit OmniSynth.app's
- * macOS TCC grants over unauthenticated loopback CDP.
+ * When a packaged build runs in QA mode — either with an active CDP QA port (`OMNISYNTH_QA_PORT`)
+ * or a disposable QA auto-consent profile (`OMNISYNTH_QA_USER_DATA_DIR`) — restrict privileged
+ * OS/TCC capabilities (microphone capture, drop-file reads, native file dialogs, external
+ * inference, and `shell.openExternal`) so a local unprivileged process cannot inherit
+ * `OmniSynth.app`'s macOS TCC grants or drive unconsented external requests.
  */
-export function isPackagedQaCapabilityBlocked(opts: { isPackaged: boolean; qaPort: string | null }): boolean {
-  return opts.isPackaged && Boolean(opts.qaPort);
+export function isPackagedQaCapabilityBlocked(opts: {
+  isPackaged: boolean;
+  qaPort: string | null;
+  qaConsentAllowed?: boolean;
+}): boolean {
+  return opts.isPackaged && (Boolean(opts.qaPort) || Boolean(opts.qaConsentAllowed));
 }
 
 /**

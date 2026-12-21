@@ -2702,28 +2702,40 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
         reason: `SVG <${localTag}> cumulative nested transform scale exceeds safety limit (${MAX_SVG_TRANSFORM_SCALE})`,
       };
     }
-    if (!hasOversizedGeom && localTag !== "svg" && localTag !== "filter" && !(_ReflectApply(_StringStartsWith, localTag, ["fe"]) as boolean)) {
-      const geomAttrs = [
-        "width",
-        "height",
-        "r",
-        "rx",
-        "ry",
-        "x",
-        "y",
-        "x1",
-        "y1",
-        "x2",
-        "y2",
-        "cx",
-        "cy",
-        "stroke-width",
-        "font-size",
-        "textlength",
-        "letter-spacing",
-        "word-spacing",
-        "baseline-shift",
-      ] as const;
+    if (!hasOversizedGeom && localTag !== "filter" && !(_ReflectApply(_StringStartsWith, localTag, ["fe"]) as boolean)) {
+      const isSvgEl = localTag === "svg";
+      const geomAttrs = isSvgEl
+        ? ([
+            "x",
+            "y",
+            "stroke-width",
+            "font-size",
+            "textlength",
+            "letter-spacing",
+            "word-spacing",
+            "baseline-shift",
+          ] as const)
+        : ([
+            "width",
+            "height",
+            "r",
+            "rx",
+            "ry",
+            "x",
+            "y",
+            "x1",
+            "y1",
+            "x2",
+            "y2",
+            "cx",
+            "cy",
+            "stroke-width",
+            "font-size",
+            "textlength",
+            "letter-spacing",
+            "word-spacing",
+            "baseline-shift",
+          ] as const);
       for (let gIdx = 0; gIdx < geomAttrs.length; gIdx++) {
         const geomAttr = geomAttrs[gIdx];
         const rawVals = attrs[geomAttr];

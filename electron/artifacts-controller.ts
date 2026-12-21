@@ -6,6 +6,8 @@ export const DITTO_FILES_ORIGIN = "https://share.omnisynth.music";
 const AUTH_ORIGIN = "https://api.heyditto.ai";
 const AUTH_PATHNAME = "/authorize";
 const ARTIFACT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const EDITION_HANDLE_RE = /^[A-Za-z0-9_.-]{1,128}$/;
+const OMNISYNTH_CLIENT_ID = "omnisynth-15ab81";
 const MAX_TITLE_CHARS = 80;
 const MAX_CALLBACK_CHARS = 4096;
 
@@ -157,7 +159,17 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
       case "edition": {
         if (!deps.files.readEdition) throw Error("Update Ditto Files to open editions.");
         const doc = await deps.files.readEdition(validateArtifactId(r.id));
-        if (!doc || typeof doc !== "object" || Array.isArray(doc) || (doc as { format?: unknown }).format !== PROJECT) {
+        const item = doc as { clientId?: unknown; format?: unknown; title?: unknown; handle?: unknown } | null;
+        if (
+          !item ||
+          typeof item !== "object" ||
+          Array.isArray(item) ||
+          item.clientId !== OMNISYNTH_CLIENT_ID ||
+          item.format !== PROJECT ||
+          typeof item.title !== "string" ||
+          typeof item.handle !== "string" ||
+          !EDITION_HANDLE_RE.test(item.handle)
+        ) {
           throw Error("Expected an OmniSynth project edition.");
         }
         return doc;

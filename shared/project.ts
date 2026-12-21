@@ -4,7 +4,21 @@ import type { StrudelProject } from "../src/engine/strudel";
 export type Project = SongFile & { strudel?: StrudelProject };
 export const site = "https://share.omnisynth.music";
 export const maxBytes = 16 * 1024 * 1024;
-const maxLink = 48000;
+export const maxLink = 48000;
+
+export type ParsedProjectLink =
+  | { kind: "hosted"; id: string; url: string }
+  | { kind: "encoded"; encoded: string; url: string };
+
+export function parseProjectLink(input: string): ParsedProjectLink {
+  const link = input.trim();
+  if (link.length > maxLink) throw Error("Link too long.");
+  const hosted = /^https:\/\/share\.omnisynth\.music\/project\/([a-z0-9-]{1,80})\/?$/.exec(link);
+  if (hosted) return { kind: "hosted", id: hosted[1], url: link };
+  const encoded = /^https:\/\/share\.omnisynth\.music\/project\/#p=([a-zA-Z0-9_-]+)$/.exec(link)?.[1];
+  if (encoded) return { kind: "encoded", encoded, url: link };
+  throw Error("Paste an OmniSynth project link from share.omnisynth.music.");
+}
 
 export function readProject(json: string): Project {
   if (new TextEncoder().encode(json).length > maxBytes) throw Error("Project exceeds 16 MB.");
@@ -50,19 +64,15 @@ export async function projectLink(project: Project) {
 }
 
 export async function fromLink(input: string): Promise<Project> {
-  const link = input.trim();
-  if (link.length > maxLink) throw Error("Link too long.");
-  const hosted = /^https:\/\/share\.omnisynth\.music\/project\/([a-z0-9-]{1,80})\/?$/.exec(link);
-  if (hosted) {
-    const response = await fetch(site + "/sets/" + hosted[1] + ".omnisynth", {
+  const parsed = parseProjectLink(input);
+  if (parsed.kind === "hosted") {
+    const response = await fetch(site + "/sets/" + parsed.id + ".omnisynth", {
       credentials: "omit", redirect: "error", signal: AbortSignal.timeout(15000),
     });
     if (!response.ok || !response.body) throw Error("Could not load shared project.");
     return readProject(new TextDecoder().decode(await collect(response.body, maxBytes)));
   }
-  const encoded = /^https:\/\/share\.omnisynth\.music\/project\/#p=([a-zA-Z0-9_-]+)$/.exec(link)?.[1];
-  if (!encoded) throw Error("Paste an OmniSynth project link from share.omnisynth.music.");
-  const bytes = Uint8Array.from(atob(encoded.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
+  const bytes = Uint8Array.from(atob(parsed.encoded.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
   return readProject(new TextDecoder().decode(await collect(stream, maxBytes)));
 }

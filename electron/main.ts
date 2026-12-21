@@ -1071,7 +1071,11 @@ app.whenReady().then(async () => {
       const res = await fetchPinnedPublicHttps(request.url, {
         method,
         headers: reqHeaders,
-        redirect: resolveDesktopPinnedRedirectMode(request.redirect),
+        // Electron's `protocol.handle` always surfaces `request.redirect === "follow"` regardless
+        // of the renderer's `fetch(..., { redirect })` mode. Use `"manual"` here so validated 3xx
+        // responses (with public-HTTPS-checked `Location`) return to Chromium, which then enforces
+        // `redirect: "error" | "manual" | "follow"`, CSP `connect-src`, and `Response.url` natively.
+        redirect: resolveDesktopPinnedRedirectMode(request.redirect === "error" ? "error" : "manual"),
         signal: request.signal,
         budget: pinnedHttpsBudget,
       });

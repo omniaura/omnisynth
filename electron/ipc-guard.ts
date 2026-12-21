@@ -2243,7 +2243,11 @@ export function classifyDesktopHttpsRequest(ctx: DesktopHttpsRequestContext): "p
       if (dev && isLoopbackDevOrigin(dev) && dev.protocol === "https:" && u.host === dev.host) return "passthrough";
     }
     if (ref && isTrustedAppUrl(ref, appOpts)) {
-      return isInternalHost(host) ? "block" : "passthrough";
+      if (isInternalHost(host)) return "block";
+      // Route hosted shared-project fetches through pinned manual-redirect handling in dev mode too
+      // so `fromLink()`'s `redirect: "error"` is enforced identically in dev and packaged builds.
+      if (host === "share.omnisynth.music") return "pinned";
+      return "passthrough";
     }
     if (TRUSTED_APP_HTTPS_HOSTS.has(host) && (ctx.destination === "style" || ctx.destination === "font")) {
       return "passthrough";
@@ -2414,10 +2418,17 @@ function fetchSinglePinnedHttpsHop(
         const status = res.statusCode ?? 0;
         const rawLoc = res.headers.location;
         const location = typeof rawLoc === "string" ? rawLoc : Array.isArray(rawLoc) ? (rawLoc[0] ?? null) : null;
-        if (status >= 300 && status < 400 && location) {
+        const isRedirectStatus = status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+        if (isRedirectStatus && location) {
+          const redirectHeaders: Record<string, string> = {};
+          for (const h of ["access-control-allow-origin", "access-control-expose-headers"] as const) {
+            const val = res.headers[h];
+            const str = Array.isArray(val) ? val[0] : val;
+            if (typeof str === "string" && str.length > 0) redirectHeaders[h] = str;
+          }
           res.destroy();
           releaseHopBytes();
-          done(null, { status, location, headers: {}, body: Buffer.alloc(0), reservedBytes: 0 });
+          done(null, { status, location, headers: redirectHeaders, body: Buffer.alloc(0), reservedBytes: 0 });
           return;
         }
         const encoding = parseResponseContentEncoding(res.headers["content-encoding"]);
@@ -2519,8 +2530,10 @@ export async function fetchPinnedPublicHttps(url: string, opts: PinnedHttpsFetch
   try {
     let current = initial;
     let method: "GET" | "HEAD" = opts.method === "HEAD" ? "HEAD" : "GET";
+    let hasCrossedOrigin = false;
     for (let hop = 0; hop <= maxRedirects; hop++) {
-      const reqHeaders = sanitizePinnedRequestHeaders(opts.headers, hop > 0 && current.origin !== initial.origin);
+      if (hop > 0 && current.origin !== initial.origin) hasCrossedOrigin = true;
+      const reqHeaders = sanitizePinnedRequestHeaders(opts.headers, hasCrossedOrigin);
       const res = await fetchSinglePinnedHttpsHop(current, method, reqHeaders, {
         maxBytes,
         timeoutMs,
@@ -2535,14 +2548,29 @@ export async function fetchPinnedPublicHttps(url: string, opts: PinnedHttpsFetch
           if (budget && res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
           throw new Error("redirects are disabled for this request");
         }
-        if (redirectMode === "follow" && res.location) {
-          if (budget && res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
-          if (hop === maxRedirects) throw new Error("too many redirects");
+        if (res.location) {
           const next = URL.parse(res.location, current.href);
-          if (!next) throw new Error("invalid redirect target");
-          if (res.status === 303 && method !== "HEAD") method = "GET";
-          current = next;
-          continue;
+          if (!next) {
+            if (budget && res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
+            throw new Error("invalid redirect target");
+          }
+          const nextHost = next.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+          if (next.protocol !== "https:" || next.username || next.password || !nextHost || isInternalHost(nextHost)) {
+            if (budget && res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
+            throw new Error(`blocked redirect target: ${next.origin}${next.pathname}`);
+          }
+          if (redirectMode === "follow") {
+            if (budget && res.reservedBytes > 0) budget.releaseBytes(res.reservedBytes);
+            if (hop === maxRedirects) throw new Error("too many redirects");
+            if (res.status === 303 && method !== "HEAD") method = "GET";
+            current = next;
+            continue;
+          }
+          // In "manual" mode (used by Electron's `protocol.handle("https")`), return the validated
+          // 3xx status and canonical public HTTPS `location` directly to Chromium so Blink natively
+          // enforces `fetch(..., { redirect: "error" | "manual" | "follow" })`, CSP `connect-src`
+          // on redirect targets, and `Response.url` / `Response.redirected`.
+          res.headers = { ...res.headers, location: next.href };
         }
       }
       if (res.status < 200 || res.status > 599) {

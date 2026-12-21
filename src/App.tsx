@@ -29,8 +29,10 @@ export default function App() {
   const [visualError, setVisualError] = createSignal<string | null>(null);
   const [draft, setDraft] = createSignal(store.visuals());
   const [draftDirty, setDraftDirty] = createSignal(false);
+  let draftFromUntrustedImport = false;
   const editDraft = (code: string) => {
     projectHistory.check();
+    draftFromUntrustedImport = false;
     const before = draft();
     applyDraft(code);
     projectHistory.record(before, code, applyDraft, draftGroup);
@@ -43,6 +45,7 @@ export default function App() {
   };
   const runDraft = () => {
     try {
+      draftFromUntrustedImport = false;
       store.setVisuals(draft()); // Also clears the staged draft in the store.
       setDraftDirty(false);
     } catch (err) {
@@ -54,14 +57,39 @@ export default function App() {
   createEffect(() => {
     const v = store.visuals();
     if (untrack(store.visualsDraft) !== null) return;
-    if (!untrack(draftDirty)) setDraft(v);
-    else if (untrack(draft) !== v) store.showToast("Visuals were updated; your un-run edits are kept in the editor. Run them to replace the update.");
+    if (!untrack(draftDirty) || draftFromUntrustedImport) {
+      draftFromUntrustedImport = false;
+      setDraft(v);
+      setDraftDirty(false);
+    } else if (untrack(draft) !== v) {
+      store.showToast("Visuals were updated; your un-run edits are kept in the editor. Run them to replace the update.");
+    }
+  });
+  // Project load, New, Undo, and session recovery atomically reset both active visuals and staged
+  // draft so discarded untrusted visuals cannot linger in the editor across project boundaries.
+  createEffect(() => {
+    const version = store.visualsSyncVersion();
+    if (version === 0) return;
+    const active = untrack(store.visuals);
+    const pendingDraft = untrack(store.visualsDraft);
+    if (pendingDraft !== null) {
+      draftFromUntrustedImport = true;
+      setDraft(pendingDraft);
+      setDraftDirty(pendingDraft !== active);
+    } else {
+      draftFromUntrustedImport = false;
+      setDraft(active);
+      setDraftDirty(false);
+    }
   });
   // Imported projects with untrusted visuals stage their code in visualsDraft without executing
   // it in HydraCanvas until the user explicitly clicks Run.
   createEffect(() => {
     const pendingDraft = store.visualsDraft();
-    if (pendingDraft !== null) applyDraft(pendingDraft);
+    if (pendingDraft !== null && pendingDraft !== untrack(draft)) {
+      draftFromUntrustedImport = true;
+      applyDraft(pendingDraft);
+    }
   });
   const [cursorHidden, setCursorHidden] = createSignal(false);
   let cursorTimer: ReturnType<typeof setTimeout> | undefined;

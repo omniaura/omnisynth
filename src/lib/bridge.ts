@@ -1,5 +1,6 @@
 import type { Attachment, BridgeCall, BridgeGenerateArgs } from "../../shared/ipc";
 import { formatGenerateConsent } from "../../shared/consent";
+import { parseProjectLink } from "../../shared/project";
 import { bridge as desktopBridge } from "../agent/client";
 import { compactState, confirmProjectTool, executeTool, toolDefinitions } from "../agent/tools";
 import { engine } from "../engine/engine";
@@ -17,6 +18,10 @@ export function confirmBridgeToolCall(
   confirmFn?: (message: string) => boolean,
 ): void {
   if (name !== "new_project" && name !== "import_project_link") return;
+  if (name === "import_project_link" && args.confirm === true && typeof args.link === "string" && args.link.trim()) {
+    // Reject invalid or oversized links before rendering any blocking native confirmation dialog.
+    parseProjectLink(args.link);
+  }
   if (!confirmProjectTool(name, args, confirmFn, "An external bridge client")) {
     throw new Error("Declined in OmniSynth: the user did not approve this project action.");
   }
@@ -101,7 +106,7 @@ async function generate(args: BridgeGenerateArgs, via: "bridge" | "deep link"): 
     if (args.mode === "new") {
       await strudel.reset();
       engine.clear();
-      store.setVisuals(DEFAULT_VISUALS, false);
+      store.syncProjectVisuals(DEFAULT_VISUALS, null);
       store.setBrief(null);
     }
     const result = await runGenerate({ prompt: args.prompt, attachments, source: typeof args.source === "string" ? args.source : undefined });

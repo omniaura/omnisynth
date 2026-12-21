@@ -8368,8 +8368,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         writable: false,
         enumerable: closeDesc.enumerable ?? true,
         value(this: ImageBitmap) {
+          const res = _ReflectApply(origClose, this, []);
           graphicsBudget.releaseObject(this);
-          return _ReflectApply(origClose, this, []);
+          return res;
         },
       });
     }

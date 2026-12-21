@@ -12,6 +12,7 @@ import { applyTemplate, listLibrary, usePatch, usePattern, useProgression } from
 import { KNOWLEDGE } from "../library/knowledge";
 import { mixStudio, strudel } from "../engine/strudel";
 import { conversation } from "../lib/conversation";
+import { maxLink, parseProjectLink } from "../../shared/project";
 import { errorMessage } from "../../shared/errors";
 
 /** Key roots in the spelling normalizeNote produces. */
@@ -48,7 +49,8 @@ export function formatProjectToolConfirm(
   if (name === "import_project_link" && args.confirm === true) {
     const rawLink = typeof args.link === "string" ? args.link.trim() : "";
     if (!rawLink) return null;
-    const display = rawLink.replace(/[\u0000-\u001f\u007f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, "");
+    const bounded = rawLink.length > maxLink ? `${rawLink.slice(0, maxLink)}…` : rawLink;
+    const display = bounded.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u061c\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "");
     return (
       `${actor} wants to open an OmniSynth project link and replace the current project:\n\n${display}\n\n` +
       "Hosted links fetch data from share.omnisynth.music. Only approve links you trust. Playback and visuals will stay stopped until you run them."
@@ -485,6 +487,9 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
   }
   await engine.init();
   if (name === "play") {
+    if (strudel.selected() === "strudel" && strudel.isUntrustedDraft()) {
+      return "Error: Imported Strudel code cannot be played automatically. Ask the artist to review and click Play in OmniSynth.";
+    }
     await strudel.play();
     return "Playing.";
   }
@@ -505,6 +510,11 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     }
     if (args.confirm !== true) return "Error: confirm=true required to replace the current project";
     if (typeof args.link !== "string" || !args.link.trim()) return "Error: project link required";
+    try {
+      parseProjectLink(args.link);
+    } catch (err) {
+      return `Error: ${errorMessage(err)}`;
+    }
     if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
       return "Error: Declined in OmniSynth: the user did not approve this project action.";
     }

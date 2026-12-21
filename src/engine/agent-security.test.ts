@@ -606,7 +606,7 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     const bridgeSrc = readFileSync(resolve(process.cwd(), "src", "lib", "bridge.ts"), "utf8");
     assert.match(bridgeSrc, /hasExistingSongState\(\)/);
     assert.match(bridgeSrc, /await strudel\.reset\(\)/);
-    assert.match(bridgeSrc, /store\.setVisuals\(DEFAULT_VISUALS,\s*false\)/);
+    assert.match(bridgeSrc, /store\.syncProjectVisuals\(DEFAULT_VISUALS,\s*null\)/);
   });
 
   test("Pass 81: project tools are blocked from external jobs and require interactive user confirmation in local Producer", async () => {
@@ -751,6 +751,112 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       globalThis.fetch = prevFetch;
       if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
       else (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  });
+
+  test("Pass 82: play refuses untrusted Strudel drafts, import_project_link validates URL before confirm, and syncProjectVisuals clears stale visualsDraft", async () => {
+    const { executeTool, formatProjectToolConfirm } = await import("../agent/tools");
+    const { confirmBridgeToolCall } = await import("../lib/bridge");
+    const { parseProjectLink, maxLink } = await import("../../shared/project");
+    const { strudel } = await import("./strudel");
+    const { engine } = await import("./engine");
+    const { DEFAULT_VISUALS, store } = await import("../stores/app");
+    const { importProject } = await import("../lib/songs");
+    const { fresh } = await import("../lib/projects");
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+
+    // 1. parseProjectLink validates format & length; invalid/oversized links are rejected BEFORE window.confirm.
+    assert.throws(() => parseProjectLink("https://evil.example/project/demo"), /share\.omnisynth\.music/i);
+    assert.throws(() => parseProjectLink(`https://share.omnisynth.music/project/#p=${"a".repeat(maxLink + 1)}`), /too long/i);
+
+    let confirmCalled = 0;
+    assert.throws(
+      () =>
+        confirmBridgeToolCall(
+          "import_project_link",
+          { confirm: true, link: "https://evil.example/" + "x".repeat(100_000) },
+          () => {
+            confirmCalled++;
+            return true;
+          },
+        ),
+      /too long|share\.omnisynth\.music/i,
+    );
+    assert.equal(confirmCalled, 0, "confirmBridgeToolCall must reject invalid/oversized link before prompting");
+
+    const sanitizedPrompt = formatProjectToolConfirm("import_project_link", {
+      confirm: true,
+      link: "https://share.omnisynth.music/project/a\u0085\u2028\u2029b",
+    });
+    assert.ok(sanitizedPrompt && !/[\u0080-\u009f\u2028\u2029]/.test(sanitizedPrompt));
+
+    const origInit = engine.init.bind(engine);
+    const origImportSong = engine.importSong.bind(engine);
+    engine.init = async () => {};
+    engine.importSong = async () => {};
+    try {
+      const invalidDirect = await executeTool(
+        "import_project_link",
+        { confirm: true, link: "https://evil.example/bad" },
+        {
+          confirmProjectTool: () => {
+            confirmCalled++;
+            return true;
+          },
+        } as never,
+      );
+      assert.match(invalidDirect, /Error:.*share\.omnisynth\.music/i);
+      assert.equal(confirmCalled, 0, "executeTool(import_project_link) must validate link before prompting");
+
+      // 2. executeTool("play") must refuse to run an unreviewed untrusted Strudel draft.
+      await strudel.restoreProject({
+        code: 's("bd") // imported untrusted',
+        selected: true,
+        noAutoResume: true,
+      });
+      assert.equal(strudel.isUntrustedDraft(), true);
+      const playBlocked = await executeTool("play", {}, {} as never);
+      assert.match(playBlocked, /Error:.*imported Strudel/i);
+      assert.equal(strudel.isUntrustedDraft(), true, "blocked play must keep untrustedDraft set");
+
+      // 3. syncProjectVisuals increments visualsSyncVersion when importing untrusted visuals and when clearing via fresh().
+      const v0 = store.visualsSyncVersion();
+      await importProject(
+        {
+          version: 3,
+          timestamp: Date.now(),
+          name: "Untrusted",
+          bpm: 120,
+          timeSignature: [4, 4],
+          key: "C",
+          scale: "minor",
+          tracks: [],
+          sections: [],
+          arrangement: [],
+          customPatches: [],
+          visuals: "osc(99).out()",
+          strudel: { code: "", selected: false },
+        },
+        "Untrusted",
+        { deferVisuals: true, noAutoResume: true },
+      );
+      const v1 = store.visualsSyncVersion();
+      assert.ok(v1 > v0, "importProject must bump visualsSyncVersion");
+      assert.equal(store.visuals(), DEFAULT_VISUALS);
+      assert.equal(store.visualsDraft(), "osc(99).out()");
+
+      await fresh();
+      const v2 = store.visualsSyncVersion();
+      assert.ok(v2 > v1, "fresh() must bump visualsSyncVersion so App.tsx clears stale untrusted draft");
+      assert.equal(store.visuals(), DEFAULT_VISUALS);
+      assert.equal(store.visualsDraft(), null);
+
+      const appSrc = readFileSync(resolve(process.cwd(), "src", "App.tsx"), "utf8");
+      assert.match(appSrc, /store\.visualsSyncVersion\(\)/);
+    } finally {
+      engine.init = origInit;
+      engine.importSong = origImportSong;
     }
   });
 });

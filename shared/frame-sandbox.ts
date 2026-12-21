@@ -743,6 +743,44 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     const proto = (globalThis as unknown as { FontFace: { prototype?: Record<string, unknown> } }).FontFace.prototype ?? null;
     if (proto) _capturedFontFaceProto = proto;
   }
+  // Seal Highlight's distinct WebIDL iterator prototype (`Highlight Iterator`) BEFORE
+  // `DEFAULT_BLOCKED_GLOBALS` deletes `globalThis.Highlight`.
+  try {
+    const HighlightCtor = (globalThis as unknown as { Highlight?: new () => { entries?: () => unknown } }).Highlight;
+    if (typeof HighlightCtor === "function") {
+      const hlIter = new HighlightCtor().entries?.();
+      const hlIterProto = hlIter && typeof hlIter === "object" ? _ObjectGetPrototypeOf(hlIter) : null;
+      if (hlIterProto && hlIterProto !== _ObjectProto) {
+        for (const k of _ReflectOwnKeys(hlIterProto)) {
+          const d = _ObjectGetOwnPropertyDescriptor(hlIterProto, k);
+          if (!d || d.configurable === false) continue;
+          try {
+            if ("value" in d) {
+              if (typeof d.value === "function" && _ObjectIsExtensible(d.value)) _ObjectPreventExtensions(d.value);
+              _ObjectDefineProperty(hlIterProto, k, {
+                value: d.value,
+                writable: false,
+                configurable: false,
+                enumerable: !!d.enumerable,
+              });
+            } else {
+              _ObjectDefineProperty(hlIterProto, k, {
+                get: d.get,
+                set: d.set,
+                configurable: false,
+                enumerable: !!d.enumerable,
+              });
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+        if (_ObjectIsExtensible(hlIterProto)) _ObjectPreventExtensions(hlIterProto);
+      }
+    }
+  } catch {
+    /* ignore unavailable Highlight */
+  }
   if (typeof (globalThis as unknown as { DocumentTimeline?: { prototype?: Record<string, unknown> } }).DocumentTimeline === "function") {
     const proto = (globalThis as unknown as { DocumentTimeline: { prototype?: Record<string, unknown> } }).DocumentTimeline.prototype ?? null;
     if (proto) _capturedDocumentTimelineProto = proto;

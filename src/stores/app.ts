@@ -104,6 +104,7 @@ export const store = createRoot(() => {
   const savedVisuals = import.meta.env?.MODE === "web" ? null : storageGet("omnisynth.visuals");
   const [visuals, setVisualsSignal] = createSignal(savedVisuals !== null && savedVisuals.length <= 32_000 ? savedVisuals : DEFAULT_VISUALS);
   const [visualsDraft, setVisualsDraftSignal] = createSignal<string | null>(null);
+  const [visualsSyncVersion, setVisualsSyncVersion] = createSignal(0);
   const [attachments, setAttachments] = createSignal<Attachment[]>([]);
   const [prompt, setPrompt] = createSignal(storageGet("omnisynth.prompt") ?? "");
   const [brief, setBrief] = createSignal<Brief | null>(null);
@@ -169,6 +170,16 @@ export const store = createRoot(() => {
     setVisualsDraftSignal(code);
   }
 
+  /** Atomically replace active visuals and staged draft during project load, reset, or history restore. */
+  function syncProjectVisuals(activeCode: string, draftCode: string | null): void {
+    if (activeCode.length > 32_000) throw new Error("Visuals code exceeds 32,000 characters.");
+    if (draftCode !== null && draftCode.length > 32_000) throw new Error("Visuals code exceeds 32,000 characters.");
+    setVisualsDraftSignal(draftCode);
+    setVisualsSignal(activeCode);
+    if (import.meta.env?.MODE !== "web") storageSet("omnisynth.visuals", activeCode);
+    setVisualsSyncVersion((v) => v + 1);
+  }
+
   function updateSettings(patch: Partial<Settings>): void {
     const next = sanitizeSettings({ ...settings, ...patch });
     setSettingsStore(next);
@@ -200,6 +211,8 @@ export const store = createRoot(() => {
     setVisuals,
     visualsDraft,
     setVisualsDraft,
+    visualsSyncVersion,
+    syncProjectVisuals,
     attachments,
     setAttachments,
     prompt,

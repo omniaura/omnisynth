@@ -254,9 +254,12 @@ const liveAsyncEpoch = {
   getEpoch: () => evalEpoch,
   isActive: isLiveFrameActive,
 };
+const IS_WEB_MODE = import.meta.env.MODE === "web";
 const workletControl = installUntrustedFrameSandbox({
   label: "the Strudel frame",
-  extraBlockedGlobals: ["initStrudel", ...REUSED_FRAME_BLOCKED_OBSERVERS],
+  extraBlockedGlobals: IS_WEB_MODE
+    ? ["initStrudel", "fetch", "XMLHttpRequest", ...REUSED_FRAME_BLOCKED_OBSERVERS]
+    : ["initStrudel", ...REUSED_FRAME_BLOCKED_OBSERVERS],
   asyncEpoch: liveAsyncEpoch,
   isTrustedWorklet: (w) => {
     if (!hostAudioContext || !_BaseAudioContextWorkletGet) return false;
@@ -512,7 +515,6 @@ const superdoughNodeLifecycle = installSuperdoughAudioNodeLifecycleGuards(global
 // wrappers (`installAudioAllocationGuards`, `createReverb`, `scopedListeners`, `superdoughNodeLifecycle`) are installed.
 lockWebAudioPrototypes();
 
-const IS_WEB_MODE = import.meta.env.MODE === "web";
 const WEB_ORIGIN = "https://share.omnisynth.music";
 const DEV_PARENTS = new Set(IS_WEB_MODE ? [WEB_ORIGIN] : ["http://localhost:1420", "http://127.0.0.1:1420"]);
 function initialReplyOrigin(): string {

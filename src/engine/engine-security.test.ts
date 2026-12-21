@@ -1662,7 +1662,7 @@ describe("importSong validation", () => {
     assert.match(songsSrc, /export function exportProject\(name: string\): ProjectFile \{\s*return \{ \.\.\.engine\.exportSong\(name, store\.visualsDraft\(\) \?\? store\.visuals\(\)\), strudel: strudel\.captureProject\(\) \};/);
     assert.match(songsSrc, /projectContainsUntrustedCode\(file\)/);
     assert.match(songsSrc, /importProject\(file, "Imported", \{ deferVisuals: true, noAutoResume: true \}\)/);
-    assert.match(songsSrc, /store\.setVisualsDraft\(file\.visuals\)/);
+    assert.match(songsSrc, /store\.syncProjectVisuals\(DEFAULT_VISUALS,\s*file\.visuals\)/);
     assert.match(songsSrc, /if \(wasPlaying && !value\.noAutoResume\)/);
     assert.match(appSrc, /const pendingDraft = store\.visualsDraft\(\);/);
   });

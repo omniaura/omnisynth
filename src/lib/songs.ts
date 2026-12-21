@@ -48,8 +48,7 @@ async function restoreProject(snapshot: string): Promise<void> {
   await strudel.restoreProject(
     value.noAutoResume === true ? { ...value.strudel, noAutoResume: true } : value.strudel,
   );
-  store.setVisuals(value.visuals, false);
-  store.setVisualsDraft(typeof value.visualsDraft === "string" ? value.visualsDraft : null);
+  store.syncProjectVisuals(value.visuals, typeof value.visualsDraft === "string" ? value.visualsDraft : null);
   store.setSongName(value.name, false);
   if (wasPlaying && !value.noAutoResume) await strudel.resumeAfterHistory().catch((error) => store.showToast(error.message));
 }
@@ -77,13 +76,12 @@ export async function importProject(file: ProjectFile, fallbackName: string, opt
     });
     if (typeof file.visuals === "string") {
       if (opts.deferVisuals && file.visuals.trim() !== "" && file.visuals.trim() !== DEFAULT_VISUALS.trim()) {
-        store.setVisuals(DEFAULT_VISUALS, false);
-        store.setVisualsDraft(file.visuals);
+        store.syncProjectVisuals(DEFAULT_VISUALS, file.visuals);
       } else {
-        store.setVisuals(file.visuals, false);
+        store.syncProjectVisuals(file.visuals, null);
       }
     } else if (opts.deferVisuals) {
-      store.setVisualsDraft(null);
+      store.syncProjectVisuals(store.visuals(), null);
     }
     store.setSongName(name, false);
     const after = captureProject({ noAutoResume });

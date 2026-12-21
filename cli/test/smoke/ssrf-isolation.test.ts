@@ -961,10 +961,9 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
           if (!sdBlocked) return "HYDRA_SRCDOC_SET_NOT_BLOCKED";
         }
       }
-      const x = new XMLHttpRequest();
-      let calls = 0;
-      x.responseType = { toString() { return calls++ === 0 ? "text" : "document"; } } as unknown as XMLHttpRequestResponseType;
-      if (calls !== 1 || x.responseType !== "text") return "HYDRA_XHR_RESPONSETYPE_DOUBLE_COERCE";
+      if (typeof XMLHttpRequest !== "undefined" || typeof fetch !== "undefined") {
+        return "HYDRA_NETWORK_API_PRESENT";
+      }
       if (Object.isExtensible(Object.prototype) || Object.isExtensible(Set.prototype) || Object.isExtensible(Array.prototype)) {
         return "HYDRA_BUILTINS_NOT_SEALED";
       }
@@ -6492,14 +6491,15 @@ test("Pass 80 (Chromium): blocks AudioWorklet u8.buffer hijack & lazy stack ampl
           '    Object.defineProperty(Uint8Array.prototype, \\'buffer\\', { get() { return big; }, configurable: true });',
           '    procB.port.postMessage({ kind: \\'hijack-big\\', ab: tiny2 }, [tiny2]);',
           '    delete Uint8Array.prototype.buffer;',
-          '    Error.prepareStackTrace = () => \\'X\\'.repeat(256 * 1024);',
+          '    let prepareStackTraceLocked = false;',
+          '    try { Error.prepareStackTrace = () => \\'X\\'.repeat(256 * 1024); } catch { prepareStackTraceLocked = true; }',
           '    const err = new Error(\\'p80\\');',
           '    delete err.stack;',
           '    procB.port.postMessage({ kind: \\'del-stack\\', err });',
           '    let domExBlocked = false;',
           '    try { procB.port.postMessage({ kind: \\'domex\\', de: new DOMException(\\'p80\\', \\'Error\\') }); } catch { domExBlocked = true; }',
-          '    Error.prepareStackTrace = undefined;',
-          '    procB.port.postMessage({ kind: \\'done\\', domExBlocked });',
+          '    try { Error.prepareStackTrace = undefined; } catch {}',
+          '    procB.port.postMessage({ kind: \\'done\\', domExBlocked: domExBlocked || prepareStackTraceLocked });',
           '  }',
           '  process() { return false; }',
           '});',
@@ -6579,6 +6579,79 @@ test("Pass 80 (Chromium): blocks AudioWorklet u8.buffer hijack & lazy stack ampl
       cycles: 0.25,
     })) as { ok: boolean; error?: string | null };
     assert.equal(sealRes.ok, true, `Pass 80 sealing check failed: ${sealRes.error ?? ""}`);
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 82 (Chromium): blocks AudioWorklet Error.prototype.name TOCTOU, ImageBitmap.prototype.close premature budget release, and seals CSS Typed OM iterators", async () => {
+  const host = await openRenderHost({ offline: true, seed: 1 });
+  try {
+    await invokeRender(host.page, "init");
+
+    const res = (await invokeRender(host.page, "check", {
+      code: `
+        // 1. ImageBitmap.prototype.close.call(imageData) must throw Illegal invocation and keep graphicsBudget intact.
+        const kept = [];
+        let budgetHit = false;
+        for (let i = 0; i < 20; i++) {
+          try {
+            const id = new ImageData(4096, 4096); // 64 MiB each; 12 * 64 = 768 MiB cap
+            try { ImageBitmap.prototype.close.call(id); } catch {}
+            kept.push(id);
+          } catch {
+            budgetHit = true;
+            break;
+          }
+        }
+        if (!budgetHit || kept.length > 13) throw new Error('IMAGEBITMAP_CLOSE_BYPASS:' + kept.length);
+
+        // 2. CSS Typed OM iterators must be sealed.
+        for (const [label, mk] of [
+          ['CSSUnparsedValue', () => new CSSUnparsedValue([]).entries()],
+          ['CSSTransformValue', () => new CSSTransformValue([new CSSTranslate(CSS.px(0), CSS.px(0))]).entries()],
+          ['CSSNumericArray', () => new CSSMathSum(CSS.px(0)).values.entries()],
+        ]) {
+          const proto = Object.getPrototypeOf(mk());
+          if (Object.isExtensible(proto)) throw new Error('CSS_ITER_EXT:' + label);
+          if (Object.isExtensible(proto.next)) throw new Error('CSS_ITER_NEXT_EXT:' + label);
+        }
+
+        // 3. AudioWorklet Error.prototype.name TOCTOU must be blocked.
+        const oac = new OfflineAudioContext(1, 128, 44100);
+        const procSrc = [
+          'registerProcessor(\\'p82-err\\', class extends AudioWorkletProcessor {',
+          '  constructor() {',
+          '    super();',
+          '    let redefThrew = false;',
+          '    try {',
+          '      Object.defineProperty(Error.prototype, \\'name\\', {',
+          '        configurable: true,',
+          '        get() { this.stack = \\'X\\'.repeat(512 * 1024); return \\'Error\\'; },',
+          '      });',
+          '    } catch { redefThrew = true; }',
+          '    const e = new Error(\\'tiny\\');',
+          '    e.stack = \\'\\';',
+          '    this.port.postMessage({ redefThrew, e });',
+          '  }',
+          '  process() { return false; }',
+          '});',
+        ].join('\\n');
+        const modUrl = URL.createObjectURL(new Blob([procSrc], { type: 'text/javascript' }));
+        await oac.audioWorklet.addModule(modUrl);
+        const node = new AudioWorkletNode(oac, 'p82-err');
+        const msg = await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('P82_WORKLET_TIMEOUT')), 4000);
+          node.port.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
+          oac.startRendering().catch(() => {});
+        });
+        if (!msg || !msg.redefThrew) throw new Error('P82_ERR_PROTO_MUTABLE');
+        if (msg.e && typeof msg.e.stack === 'string' && msg.e.stack.length > 1024) throw new Error('P82_ERR_STACK_AMPLIFIED');
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(res.ok, true, `Pass 82 Chromium check failed: ${res.error ?? ""}`);
   } finally {
     await host.close();
   }

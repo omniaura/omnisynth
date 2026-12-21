@@ -6973,6 +6973,12 @@ test("Pass 84: Element.startViewTransition/pseudo, Symbol.unscopables singletons
     fakeDoc.documentElement.childNodes = [fakeDoc.body];
     fakeDoc.childNodes = [fakeDoc.documentElement];
 
+    // Remove Node's lazy undici getters before installUntrustedFrameSandbox disables WebAssembly so
+    // Node 22's async lazyllhttp loader does not reject after globalThis.WebAssembly is cleared.
+    for (const k of ["WebSocket", "EventSource", "fetch", "Response", "Request", "Headers", "FormData"]) {
+      try { delete globalThis[k]; } catch {}
+    }
+
     globalThis.EventTarget = FakeEventTarget;
     globalThis.Element = FakeElement;
     globalThis.Document = FakeDocument;

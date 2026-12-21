@@ -5,6 +5,7 @@ export type Project = SongFile & { strudel?: StrudelProject };
 export const site = "https://share.omnisynth.music";
 export const maxBytes = 16 * 1024 * 1024;
 export const maxLink = 48000;
+const EDITION_HANDLE_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 
 export type ParsedProjectLink =
   | { kind: "edition"; id: string; url: string }
@@ -67,9 +68,10 @@ export async function projectLink(project: Project) {
 }
 
 export function editionLink(handle: string, title: string, id: string) {
-  const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 80).replace(/^-+|-+$/g, "") || "track";
-  const label = /^[A-Za-z0-9_.-]{1,128}$/.test(handle) ? handle : "producer";
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw Error("Invalid share ID.");
+  const safeTitle = typeof title === "string" ? title : "";
+  const slug = safeTitle.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 80).replace(/^-+|-+$/g, "") || "track";
+  const label = typeof handle === "string" && EDITION_HANDLE_RE.test(handle) ? handle : "producer";
+  if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw Error("Invalid share ID.");
   return site + "/project/@" + label + "/" + slug + "/" + id;
 }
 
@@ -83,7 +85,7 @@ export async function fromLink(input: string, onEdition?: (info: Attribution) =>
       : await readPublicEdition(parsed.id);
     const item = doc as { clientId?: string; handle?: string; format?: string; title?: string; data?: unknown };
     if (item?.clientId !== "omnisynth-15ab81" || item.format !== "music.omnisynth.project" ||
-        typeof item.title !== "string" || typeof item.handle !== "string" || !item.handle)
+        typeof item.title !== "string" || typeof item.handle !== "string" || !EDITION_HANDLE_RE.test(item.handle))
       throw Error("Expected an OmniSynth project edition.");
     const project = readProject(JSON.stringify(item.data));
     onEdition?.({handle:item.handle, url:editionLink(item.handle, item.title, parsed.id)});

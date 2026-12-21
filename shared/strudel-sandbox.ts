@@ -56,6 +56,7 @@ const _ReflectApply = Reflect.apply;
 const _ReflectDeleteProperty = Reflect.deleteProperty;
 const _ReflectOwnKeys = Reflect.ownKeys;
 const _SymbolIterator = Symbol.iterator;
+const _SymbolUnscopables = typeof Symbol === "function" ? Symbol.unscopables : undefined;
 const _RegExpTest = RegExp.prototype.test;
 const _StringToLowerCase = String.prototype.toLowerCase;
 const _StringSplit = String.prototype.split;
@@ -5076,6 +5077,24 @@ function lockBuiltinDescriptor(
     if (typeof desc.get === "function") sealFunctionObject(desc.get, sealedFunctionsSeen, opts?.skipProtos);
     if (typeof desc.set === "function") sealFunctionObject(desc.set, sealedFunctionsSeen, opts?.skipProtos);
   }
+  if (
+    _SymbolUnscopables !== undefined &&
+    key === _SymbolUnscopables &&
+    "value" in desc &&
+    desc.value &&
+    typeof desc.value === "object"
+  ) {
+    const unscopables = desc.value as object;
+    const uKeys = _ReflectOwnKeys(unscopables);
+    for (let ui = 0; ui < uKeys.length; ui++) {
+      lockBuiltinDescriptor(unscopables, uKeys[ui], opts);
+    }
+    try {
+      if (_ObjectIsExtensible(unscopables)) _ObjectPreventExtensions(unscopables);
+    } catch {
+      /* ignore */
+    }
+  }
   if (desc.configurable === false) return;
   if ("value" in desc) {
     _ObjectDefineProperty(target, key, {
@@ -5835,6 +5854,10 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     const rec = el as Record<string, unknown>;
     try { sealHostSingleton(rec.style); } catch { /* ignore */ }
     try { sealHostSingleton(rec.attributeStyleMap); } catch { /* ignore */ }
+    try {
+      const csmFn = rec.computedStyleMap;
+      if (typeof csmFn === "function") sealHostSingleton(_ReflectApply(csmFn as () => unknown, el, []));
+    } catch { /* ignore */ }
     try { sealHostSingleton(rec.classList); } catch { /* ignore */ }
     try { sealHostSingleton(rec.part); } catch { /* ignore */ }
     try { sealHostSingleton(rec.dataset); } catch { /* ignore */ }

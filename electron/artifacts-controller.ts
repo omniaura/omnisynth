@@ -57,7 +57,7 @@ export function validateArtifactId(raw: unknown): string {
 export function validateArtifactTitle(raw: unknown): string {
   if (typeof raw !== "string") throw Error("Title is required.");
   const cleaned = raw
-    .replace(/[\u0000-\u001f\u007f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u061c\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, " ")
     .trim();
   if (!cleaned || cleaned.length > MAX_TITLE_CHARS) {
     throw Error(`Title must be between 1 and ${MAX_TITLE_CHARS} characters.`);
@@ -156,7 +156,11 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
       }
       case "edition": {
         if (!deps.files.readEdition) throw Error("Update Ditto Files to open editions.");
-        return deps.files.readEdition(validateArtifactId(r.id));
+        const doc = await deps.files.readEdition(validateArtifactId(r.id));
+        if (!doc || typeof doc !== "object" || Array.isArray(doc) || (doc as { format?: unknown }).format !== PROJECT) {
+          throw Error("Expected an OmniSynth project edition.");
+        }
+        return doc;
       }
       case "publish":
       case "save": {

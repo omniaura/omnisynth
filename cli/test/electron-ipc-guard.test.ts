@@ -22218,4 +22218,60 @@ test("Pass 83: sanitizeSuggestedFilename blocks leading-whitespace dotfile/trave
   assert.equal(sanitizeSuggestedFilename(" ..", "export.omnisynth.wav"), "export.omnisynth.wav");
 });
 
+test("Pass 84: artifacts controller enforces PROJECT format on edition reads and strips C1/line-separator controls in titles", async () => {
+  const { createArtifactController, validateArtifactTitle } = await import("../../electron/artifacts-controller.ts");
+  assert.equal(validateArtifactTitle("Night\u0085\u2028\u2029Relay"), "Night   Relay");
+  assert.throws(() => validateArtifactTitle("\u0085\u2028\u2029"), /Title must be between/);
+
+  let mockEdition: unknown = {
+    clientId: "omnisynth-15ab81",
+    format: "music.omnisynth.loop",
+    title: "Loop Share",
+    handle: "alice",
+    data: {},
+  };
+  const controller = createArtifactController({
+    files: {
+      get signedIn() {
+        return false;
+      },
+      async beginSignIn() {
+        throw new Error("unused");
+      },
+      async finishSignIn() {},
+      signOut() {},
+      async list() {
+        return [];
+      },
+      async open() {
+        return {};
+      },
+      async save() {
+        return {};
+      },
+      async share() {
+        return {};
+      },
+      async readEdition() {
+        return mockEdition;
+      },
+      async revoke() {},
+    },
+    clipboard: { readText: () => "", clear: () => {} },
+    openExternal: async () => {},
+    showMessageBox: async () => ({ response: 0 }),
+  });
+
+  await assert.rejects(() => controller({ action: "edition", id: "share-loop-1" }), /Expected an OmniSynth project edition/);
+  mockEdition = {
+    clientId: "omnisynth-15ab81",
+    format: "music.omnisynth.project",
+    title: "Project Edition",
+    handle: "alice",
+    data: { version: 3 },
+  };
+  const valid = (await controller({ action: "edition", id: "share-proj-1" })) as { format: string };
+  assert.equal(valid.format, "music.omnisynth.project");
+});
+
 

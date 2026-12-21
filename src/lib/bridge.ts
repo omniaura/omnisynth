@@ -17,7 +17,7 @@ export function confirmBridgeToolCall(
   args: Record<string, unknown>,
   confirmFn?: (message: string) => boolean,
 ): void {
-  if (name !== "new_project" && name !== "import_project_link") return;
+  if (name !== "new_project" && name !== "import_project_link" && !(name === "project_link" && args.managed === true)) return;
   if (name === "import_project_link" && args.confirm === true && typeof args.link === "string" && args.link.trim()) {
     // Reject invalid or oversized links before rendering any blocking native confirmation dialog.
     parseProjectLink(args.link);

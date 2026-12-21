@@ -895,4 +895,112 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       else (globalThis as Record<string, unknown>).localStorage = prevLocalStorage;
     }
   });
+
+  test("Pass 84: managed project_link requires actor-attributed confirmation, import_project_link puts warnings first & discloses api.heyditto.ai for editions, and replacement clears editionProducer", async () => {
+    const { executeTool, formatProjectToolConfirm } = await import("../agent/tools");
+    const { confirmBridgeToolCall, installBridgeHandlers } = await import("../lib/bridge");
+    const { engine } = await import("./engine");
+    const { store } = await import("../stores/app");
+    const { fresh } = await import("../lib/projects");
+
+    // 1. import_project_link places security/network disclosure BEFORE the URL and accurately names api.heyditto.ai for editions.
+    const editionUrl = "https://share.omnisynth.music/project/@trusted-artist/official-track/opaque-id-99";
+    const editionPrompt = formatProjectToolConfirm("import_project_link", { confirm: true, link: editionUrl }, "Producer");
+    assert.ok(editionPrompt, "edition link must produce confirmation prompt");
+    assert.match(editionPrompt, /api\.heyditto\.ai/);
+    assert.match(editionPrompt, /opaque-id-99/);
+    assert.match(editionPrompt, /unverified until fetched/i);
+    assert.ok(
+      editionPrompt.indexOf("api.heyditto.ai") < editionPrompt.indexOf(editionUrl),
+      "network/trust warning must appear before the raw link so long links cannot push it off-screen",
+    );
+
+    const encodedUrl = `https://share.omnisynth.music/project/#p=${"a".repeat(2000)}`;
+    const encodedPrompt = formatProjectToolConfirm("import_project_link", { confirm: true, link: encodedUrl }, "Producer");
+    assert.ok(encodedPrompt && encodedPrompt.includes(encodedUrl));
+    assert.match(encodedPrompt, /decode locally/i);
+    assert.ok(
+      encodedPrompt.indexOf("Only approve links you trust") < encodedPrompt.indexOf(encodedUrl),
+      "trust warning must precede long #p= payloads",
+    );
+
+    // 2. project_link({ managed: true }) requires confirm=true and actor-attributed confirmation in executeTool and bridge.
+    const pubPrompt = formatProjectToolConfirm("project_link", { managed: true, confirm: true }, "An external bridge client");
+    assert.ok(pubPrompt && pubPrompt.includes("An external bridge client") && pubPrompt.includes("Ditto handle"));
+    assert.equal(formatProjectToolConfirm("project_link", { managed: true }, "Producer"), null);
+    assert.throws(
+      () => confirmBridgeToolCall("project_link", { managed: true, confirm: true }),
+      /did not approve this project action/i,
+    );
+
+    const origInit = engine.init.bind(engine);
+    const origImportSong = engine.importSong.bind(engine);
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    let publishCalls = 0;
+    engine.init = async () => {};
+    engine.importSong = async () => {};
+    try {
+      let onCallHandler: ((call: unknown) => Promise<unknown>) | null = null;
+      let sawBridgeConfirm = "";
+      (globalThis as Record<string, unknown>).window = {
+        confirm: (msg: string) => {
+          sawBridgeConfirm = msg;
+          return false;
+        },
+        omnisynth: {
+          artifacts: async () => {
+            publishCalls++;
+            return { handle: "alice", title: "Demo", shareId: "s1" };
+          },
+          bridge: {
+            onCall: (fn: (call: unknown) => Promise<unknown>) => {
+              onCallHandler = fn;
+              return () => {};
+            },
+            onGenerateRequest: () => () => {},
+          },
+        },
+      };
+
+      const missingConfirm = await executeTool("project_link", { managed: true }, {} as never);
+      assert.match(missingConfirm, /Error:.*confirm=true required/i);
+      assert.equal(publishCalls, 0);
+
+      const declinedDirect = await executeTool("project_link", { managed: true, confirm: true }, {
+        confirmProjectTool: () => false,
+        projectToolActor: "Producer",
+      } as never);
+      assert.match(declinedDirect, /Error:.*did not approve this project action/i);
+      assert.equal(publishCalls, 0);
+
+      const uninstall = installBridgeHandlers();
+      try {
+        assert.ok(onCallHandler);
+        await assert.rejects(
+          () => onCallHandler!({ kind: "tool", name: "project_link", args: { managed: true } }),
+          /confirm=true required/i,
+        );
+        assert.equal(publishCalls, 0);
+        await assert.rejects(
+          () => onCallHandler!({ kind: "tool", name: "project_link", args: { managed: true, confirm: true } }),
+          /did not approve this project action/i,
+        );
+        assert.ok(sawBridgeConfirm.includes("An external bridge client") && sawBridgeConfirm.includes("Ditto handle"));
+        assert.equal(publishCalls, 0);
+      } finally {
+        uninstall();
+      }
+
+      // 3. Replacing a project via fresh() clears stale editionProducer attribution.
+      store.setEditionProducer("alice");
+      assert.equal(store.editionProducer(), "alice");
+      await fresh();
+      assert.equal(store.editionProducer(), "", "project replacement must clear stale editionProducer attribution");
+    } finally {
+      engine.init = origInit;
+      engine.importSong = origImportSong;
+      if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  });
 });

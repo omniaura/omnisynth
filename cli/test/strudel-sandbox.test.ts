@@ -7423,6 +7423,13 @@ test("Pass 87: CSSStyleRule.insertRule, CharacterData.*HTML*, HTML-in-Canvas, PE
       assert.equal(isBlockedSandboxTag(tag), true, "PEPC tag must be blocked: " + tag);
     }
 
+    // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+    // installUntrustedFrameSandbox() deletes globalThis.WebAssembly.
+    if (typeof fetch === "function") {
+      try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 50));
+
     installUntrustedFrameSandbox({ label: "test frame" });
 
     const cd = new FakeCharacterData();

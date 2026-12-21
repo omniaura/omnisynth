@@ -27,6 +27,7 @@ export interface ArtifactClient {
   open(id: string): Promise<unknown>;
   save(input: { format: string; title: string; data: unknown }): Promise<unknown>;
   share(input: { format: string; title: string; data: unknown }): Promise<unknown>;
+  readEdition?(id: string): Promise<unknown>;
   revoke(shareId: string): Promise<void>;
 }
 
@@ -153,22 +154,31 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
         const id = validateArtifactId(r.id);
         return deps.files.open(id);
       }
+      case "edition": {
+        if (!deps.files.readEdition) throw Error("Update Ditto Files to open editions.");
+        return deps.files.readEdition(validateArtifactId(r.id));
+      }
+      case "publish":
       case "save": {
+        const publish = r.action === "publish";
+        if (publish && !deps.files.signedIn) throw Error("Connect Ditto Files before publishing.");
         const title = validateArtifactTitle(r.title);
         const data = privateProjectData(r.data);
         const approved = await confirmWithSessionGuard(
           {
             type: "question",
-            buttons: ["Cancel", "Save privately"],
+            buttons: ["Cancel", publish ? "Publish project" : "Save privately"],
             cancelId: 0,
             defaultId: 0,
-            message: `Save "${title}" in Ditto Files?`,
-            detail:
-              "Includes your tracks, settings, Strudel and visuals code. Producer chats and API keys stay on this Mac.",
+            message: publish ? `Share "${title}" under your Ditto handle?` : `Save "${title}" in Ditto Files?`,
+            detail: publish
+              ? "Anyone with the link can play and copy the whole project, including both engines, inactive tracks, samples, Strudel and visuals code. Your Ditto username will be visible. Revoke in Ditto Files to stop future reads. Copies remain."
+              : "Includes your tracks, settings, Strudel and visuals code. Producer chats and API keys stay on this Mac.",
           },
           opts.parentWindow,
         );
         if (!approved) return;
+        if (publish) return deps.files.share({ format: PROJECT, title, data });
         return deps.files.save({ format: PROJECT, title, data });
       }
       case "share": {

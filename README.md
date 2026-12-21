@@ -138,6 +138,8 @@ With the app running, the CLI uses the same project operations.
 ```sh
 omnisynth call get_project > draft.omnisynth
 omnisynth call project_link
+# Publish under your Ditto handle after confirming in the desktop dialog
+omnisynth call project_link --args '{"managed":true}'
 omnisynth call import_project_link --args '{"confirm":true,"link":"https://share.omnisynth.music/project/murmur"}'
 omnisynth call new_project --args '{"confirm":true}'
 ```
@@ -180,16 +182,29 @@ Faders, mute and solo still move without restarting.
 
 | Part | Patches | Controls |
 | --- | --- | --- |
-| Bass | Rubber, Reese, Hollow | Weight sets the centered sub level. Bite controls the filter envelope and Rubber's FM attack. |
-| Keys | Velvet, Tines, Choir | Width spreads and detunes two layers. Bloom shapes the filter swell, release and room. |
-| Hook | Prism, Reed, Ember | Strike mixes in a short FM transient. Echo sends to a dotted eighth delay. Reply adds an octave answer three sixteenths later in the drop loop or second song drop. |
+| Bass | Rubber, Reese, Hollow, Coil | Pulse sweeps the upper layer eight times per bar. Coil combines saw and FM.  Weight sets the centered sub level. Bite controls the filter envelope and Rubber's FM attack. |
+| Keys | Velvet, Tines, Choir, Halo | Drift moves the filter over two bars. Halo pairs a triangle with a detuned FM layer.  Width spreads and detunes two layers. Bloom shapes the filter swell, release and room. |
+| Hook | Prism, Reed, Ember, Alloy | Sweep moves the filter three times per bar. Alloy adds an inharmonic octave attack.  Strike mixes in a short FM transient. Echo sends to a dotted eighth delay. Reply adds an octave answer three sixteenths later in the drop loop or second song drop. |
 
 Try **reese tines ember 126 bpm** in Sketch keywords, or use the same names
 with the CLI. All controls range from 0 to 100. A control without a patch
 selects the first patch for that part.
 
 ```sh
+omnisynth studio afterglow --section drop --bass coil --keys halo --hook alloy --pulse 90 --drift 100 --sweep 86 --play
 omnisynth studio afterglow --section drop --bass reese --bite 67 --keys tines --hook ember --reply 83 --play
 omnisynth call shape_studio --args '{"part":"keys","bloom":70,"width":85}'
 omnisynth call shape_studio --args '{"part":"keys","patch":"original"}'
 ```
+
+### Producer links
+
+Connect Ditto Files in the desktop app, choose Share → Publish with Ditto and
+approve the full project snapshot. Anyone with the link can play or copy it.
+Open it on the web or paste it into Import link on desktop. Sharing includes
+both engines and visuals, up to 1 MiB. Review your code before publishing.
+Use Ditto Files → My files to copy a link again or revoke future access.
+
+The path is `/project/@handle/title/shareId`. Ditto resolves the ID and supplies
+the current producer credit. Titles can repeat. A rename leaves old links
+usable. Offline links embed the project and cannot be revoked.

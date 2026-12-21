@@ -7,12 +7,15 @@ export const maxBytes = 16 * 1024 * 1024;
 export const maxLink = 48000;
 
 export type ParsedProjectLink =
+  | { kind: "edition"; id: string; url: string }
   | { kind: "hosted"; id: string; url: string }
   | { kind: "encoded"; encoded: string; url: string };
 
 export function parseProjectLink(input: string): ParsedProjectLink {
   const link = input.trim();
   if (link.length > maxLink) throw Error("Link too long.");
+  const edition = /^https:\/\/share\.omnisynth\.music\/project\/@[A-Za-z0-9_.-]{1,128}\/[a-z0-9-]{1,80}\/([A-Za-z0-9_-]{1,128})\/?$/.exec(link);
+  if (edition) return { kind: "edition", id: edition[1], url: link };
   const hosted = /^https:\/\/share\.omnisynth\.music\/project\/([a-z0-9-]{1,80})\/?$/.exec(link);
   if (hosted) return { kind: "hosted", id: hosted[1], url: link };
   const encoded = /^https:\/\/share\.omnisynth\.music\/project\/#p=([a-zA-Z0-9_-]+)$/.exec(link)?.[1];
@@ -63,8 +66,29 @@ export async function projectLink(project: Project) {
   return link;
 }
 
-export async function fromLink(input: string): Promise<Project> {
+export function editionLink(handle: string, title: string, id: string) {
+  const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 80).replace(/^-+|-+$/g, "") || "track";
+  const label = /^[A-Za-z0-9_.-]{1,128}$/.test(handle) ? handle : "producer";
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw Error("Invalid share ID.");
+  return site + "/project/@" + label + "/" + slug + "/" + id;
+}
+
+type Attribution = { handle: string; url: string };
+export async function fromLink(input: string, onEdition?: (info: Attribution) => void): Promise<Project> {
   const parsed = parseProjectLink(input);
+  if (parsed.kind === "edition") {
+    // Only the opaque ID is authoritative. Never use a path label as a credit.
+    const doc = typeof window !== "undefined" && window.omnisynth
+      ? await window.omnisynth.artifacts({ action:"edition", id: parsed.id })
+      : await readPublicEdition(parsed.id);
+    const item = doc as { clientId?: string; handle?: string; format?: string; title?: string; data?: unknown };
+    if (item?.clientId !== "omnisynth-15ab81" || item.format !== "music.omnisynth.project" ||
+        typeof item.title !== "string" || typeof item.handle !== "string" || !item.handle)
+      throw Error("Expected an OmniSynth project edition.");
+    const project = readProject(JSON.stringify(item.data));
+    onEdition?.({handle:item.handle, url:editionLink(item.handle, item.title, parsed.id)});
+    return project;
+  }
   if (parsed.kind === "hosted") {
     const response = await fetch(site + "/sets/" + parsed.id + ".omnisynth", {
       credentials: "omit", redirect: "error", signal: AbortSignal.timeout(15000),
@@ -75,4 +99,13 @@ export async function fromLink(input: string): Promise<Project> {
   const bytes = Uint8Array.from(atob(parsed.encoded.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
   return readProject(new TextDecoder().decode(await collect(stream, maxBytes)));
+}
+
+async function readPublicEdition(id: string) {
+  const response = await fetch("https://api.heyditto.ai/app-artifacts/v1/shares/" + id, {
+    credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer",
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok || !response.body) throw Error("Project unavailable. The producer may have revoked the link.");
+  return JSON.parse(new TextDecoder().decode(await collect(response.body, maxBytes)));
 }

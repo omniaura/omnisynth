@@ -96,7 +96,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
       mute: { type: "array", items: { type: "string", enum: parts } },
       solo: { type: "array", items: { type: "string", enum: parts } },
     }),
-    def("shape_studio", "Change a Studio voice, preserving the score and mix. Restarts active playback. Bass uses weight and bite, keys width and bloom, hook strike, echo and reply (octave answer in the drop loop or second song drop). Use original alone to reset a voice.", {
+    def("shape_studio", "Change a Studio voice, preserving the score and mix. Restarts active playback. Bass uses weight, bite and pulse (8 sweeps/bar), keys width, bloom and drift (2 bars), hook strike, sweep (3/bar), echo and reply (octave answer in the drop loop or second song drop). Use original alone to reset a voice.", {
       part: { type: "string", enum: studioParts },
       patch: { type: "string", enum: ["original", ...Object.values(patches).flat()] },
       ...Object.fromEntries(Object.keys(defaults).map(k => [k, { type: "number", minimum: 0, maximum: 100 }])),
@@ -349,7 +349,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("stop", "Stop playback.", {}),
     def("new_project", "Start an empty project. Pass confirm=true after saving; requires user approval in the desktop window.", { confirm: { type: "boolean" } }, ["confirm"]),
     def("get_project", "Return the editable .omnisynth project JSON.", {}),
-    def("project_link", "Make an editable snapshot URL including both engines and visuals. No upload.", {}),
+    def("project_link", "Make an editable snapshot URL. Default is offline. Set managed only on explicit request to publish under the user’s Ditto handle, with desktop confirmation.", { managed: { type: "boolean" } }),
     def("import_project_link", "Open a trusted OmniSynth link with playback stopped. Confirm replacement first; requires user approval in the desktop window.", { link: { type: "string" }, confirm: { type: "boolean" } }, ["link", "confirm"]),
     def("save_song", "Save the current song.", { name: { type: "string" } }, ["name"]),
     def("list_songs", "List saved songs.", {}),
@@ -500,7 +500,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
   if (["get_project", "new_project", "project_link", "import_project_link"].includes(name)) {
     const projects = await import("../lib/projects");
     if (name === "get_project") return JSON.stringify(projects.snapshot());
-    if (name === "project_link") return projects.share();
+    if (name === "project_link") return args.managed === true ? projects.publish() : projects.share();
     if (name === "new_project") {
       if (args.confirm !== true) return "Error: confirm=true required";
       if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {

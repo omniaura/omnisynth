@@ -64,3 +64,32 @@ test("Studio voice flags and keywords make the same editable score", async () =>
   assert.throws(() => sketch({reply:Infinity}));
   assert.equal(sketch({bloom:0}).keys, "velvet");
 });
+
+test("continuous modulation is optional and independent of the sub", () => {
+  const voices = {bass:"coil", keys:"halo", hook:"alloy"};
+  const dry = studioCode(sketch(voices));
+  assert.equal(studioCode(sketch({...voices,pulse:0,drift:0,sweep:0})),dry);
+  assert.doesNotMatch(dry,/lpsync|pulse|drift|sweep/);
+  const moving = sketch({...voices,pulse:100,drift:60,sweep:80});
+  const code = studioCode(moving);
+  assert.deepEqual(readStudio(code),moving);
+  for (const rate of [8,.5,3]) assert.ok(code.includes(".lpsync("+rate+").lpdepth("));
+  assert.throws(()=>sketch({...voices,pulse:101}));
+});
+
+test("only graph budget errors trigger a Studio retry", async () => {
+  const { studioGraphExhausted } = await import("../render.ts");
+  const log = (label:string) => "skipped a sine event at 63.57s: " + label + " exceeds maximum audio sample budget (32000000 samples).";
+  assert.ok(studioGraphExhausted(log("AudioWorkletNode")));
+  assert.ok(studioGraphExhausted(log("AudioParam.setValueAtTime")));
+  assert.ok(!studioGraphExhausted(log("decoded WAV")));
+});
+
+test("recovered windows prime slow feedback and release tails before the splice", async () => {
+  const { extraStudioHistory } = await import("../render.ts");
+  for (const bpm of [40,86,126,300]) {
+    const history = extraStudioHistory(bpm,48000) / 48000 + 4;
+    assert.ok(history >= 16 * 45/bpm + 3 * 60/bpm);
+    assert.ok(history > .16 + 2.5 * 60/bpm);
+  }
+});

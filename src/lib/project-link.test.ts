@@ -20,3 +20,27 @@ test("refuse unrelated hosts, query redirects, malformed or oversized projects",
   assert.throws(() => readProject('{"version":4}'));
   assert.throws(() => readProject(JSON.stringify({...song, visuals:"a".repeat(32001)})));
 });
+
+test("same-title editions route by ID and only credit the issuing service", async () => {
+  const { editionLink, parseProjectLink } = await import("../../shared/project");
+  const first = editionLink("alice","Night Relay","take-A");
+  const second = editionLink("bob","Night Relay","take-B");
+  assert.notEqual(first,second);
+  assert.notEqual(first,editionLink("alice","Night Relay","take-C"));
+  assert.throws(()=>parseProjectLink(first+"?x=1"));
+  assert.throws(()=>parseProjectLink(first+"/more"));
+  const original = globalThis.fetch;
+  let issuer = "omnisynth-15ab81";
+  globalThis.fetch = async (url, init) => {
+    assert.equal(url,"https://api.heyditto.ai/app-artifacts/v1/shares/take-A");
+    assert.equal(init?.credentials,"omit");
+    return Response.json({clientId:issuer, handle:"newalice", title:"Night Relay", format:"music.omnisynth.project",data:song});
+  };
+  try {
+    let url = "";
+    assert.deepEqual(await fromLink(first.replace("@alice","@bob"), info=>{url=info.url}),song);
+    assert.equal(url,editionLink("newalice","Night Relay","take-A"));
+    issuer="other";
+    await assert.rejects(fromLink(first),/edition/);
+  } finally { globalThis.fetch=original; }
+});

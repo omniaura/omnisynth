@@ -1,6 +1,6 @@
 import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import { bridge } from "../agent/client";
-import { fresh, openProject, paste, share } from "../lib/projects";
+import { fresh, openProject, paste, publish, share } from "../lib/projects";
 import { exportSongFile, importSongFile } from "../lib/songs";
 import { fromLink, maxBytes, readProject, site } from "../../shared/project";
 import { store } from "../stores/app";
@@ -10,6 +10,13 @@ const web = import.meta.env.MODE === "web";
 // Studio controls remount after the full-screen visualizer. The landing URL
 // belongs to this page load and must never replace a subsequent remix.
 let handledLanding = false;
+const [producer, setProducer] = createSignal("");
+function clearCredit() {
+  if (!web) return;
+  setProducer("");
+  history.replaceState(null, "", "/project/");
+  document.title = store.songName() + " · OmniSynth";
+}
 export default function Projects() {
   let picker!: HTMLInputElement;
   let dialog!: HTMLDialogElement;
@@ -32,7 +39,7 @@ export default function Projects() {
   }
   function action(name: string) {
     void run(async () => {
-      if (name === "new" && replace()) await fresh();
+      if (name === "new" && replace()) { await fresh(); clearCredit(); }
       if (name === "open") {
         if (web) picker.click();
         else await importSongFile();
@@ -41,7 +48,14 @@ export default function Projects() {
       if (name === "share" || name === "import") {
         setSharing(name === "share");
         setMessage("");
-        field.value = sharing() ? await share() : "";
+        field.value = "";
+        if (sharing()) {
+          try { field.value = await share(); }
+          catch (error) {
+            if (web) throw error;
+            setMessage(error instanceof Error ? error.message : String(error));
+          }
+        }
         dialog.showModal();
         field.focus();
         field.select();
@@ -55,9 +69,14 @@ export default function Projects() {
     handledLanding = true;
     if (location.hash || /^\/project\/[^/]/.test(location.pathname)) {
       void run(async () => {
-        const file = await fromLink(site + location.pathname + location.hash);
+        let edition: {handle:string; url:string} | undefined;
+        const file = await fromLink(site + location.pathname + location.hash, info => { edition = info; });
         if ((projectHistory.canUndo() || store.songName() !== "Untitled") && !replace()) return;
         await openProject(file);
+        if (edition) {
+          setProducer(edition.handle);
+          history.replaceState(null, "", new URL(edition.url).pathname);
+        }
         document.title = store.songName() + " · OmniSynth";
       });
     }
@@ -69,6 +88,7 @@ export default function Projects() {
     <button onClick={() => action("import")}>Import link</button>
     <button class="btn-primary" onClick={() => action("share")}>Share</button>
     <Show when={web}>
+      <Show when={producer()}><span>Original by @{producer()}</span></Show>
       <span>Play runs project code. Only run music you trust.</span>
       <a href="/workstation/NOTICES.txt">Licenses</a>
       <a href="/workstation/source.tar.gz" download="omnisynth-source.tar.gz">Source · AGPLv3</a>
@@ -81,6 +101,7 @@ export default function Projects() {
       if (file && replace()) void run(async () => {
         if (file.size > maxBytes) throw Error("Project exceeds 16 MB.");
         await openProject(readProject(await file.text()));
+        clearCredit();
       });
     }} />
     <dialog ref={dialog} onKeyDown={e => e.stopPropagation()}>
@@ -89,14 +110,23 @@ export default function Projects() {
         "Paste a share.omnisynth.music project link. Only press Play or Run if you trust the code."}</p>
       <textarea aria-label="Project link" ref={field} readOnly={sharing()} placeholder="https://share.omnisynth.music/project/…" />
       <p role="status">{message()}</p>
+      <Show when={sharing() && !web}>
+        <button disabled={busy()} onClick={() => void run(async () => {
+          field.value = await publish();
+          field.select();
+          setMessage("Published under your Ditto handle. Revoke in Ditto Files.");
+        })}>Publish with Ditto</button>
+      </Show>
       <button onClick={() => dialog.close()}>Close</button>
       <button class="btn-primary" disabled={busy()} onClick={() => void run(async () => {
         if (sharing()) {
+          if (!field.value) return;
           field.select();
           await navigator.clipboard.writeText(field.value);
           setMessage("Copied link");
         } else if (replace()) {
           await paste(field.value);
+          clearCredit();
           dialog.close();
         }
       })}>{sharing() ? "Copy link" : "Import project"}</button>

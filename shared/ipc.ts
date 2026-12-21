@@ -177,8 +177,8 @@ export interface BridgeGenerateArgs {
 
 export type ArtifactRequest =
   | {action:"begin"|"connect"|"logout"|"status"|"list"}
-  | {action:"open"|"revoke";id:string}
-  | {action:"save"|"share";title:string;data:unknown};
+  | {action:"open"|"revoke"|"edition";id:string}
+  | {action:"save"|"share"|"publish";title:string;data:unknown};
 
 export interface OmniSynthBridge {
   artifacts(request: ArtifactRequest): Promise<unknown>;

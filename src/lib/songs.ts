@@ -174,7 +174,8 @@ export function saveSong(name: string): string {
   if (!keys.includes(key) && keys.length >= MAX_SAVED_SONGS) {
     throw new Error(`song library limit reached (${MAX_SAVED_SONGS} songs)`);
   }
-  localStorage.setItem(key, JSON.stringify(file));
+  const stored = strudel.isUntrustedDraft() ? file : { ...file, trustedLocalStrudel: true };
+  localStorage.setItem(key, JSON.stringify(stored));
   if (!keys.includes(key)) localStorage.setItem(INDEX_KEY, JSON.stringify([...keys, key]));
   store.setSongName(cleanName);
   return key;
@@ -205,8 +206,9 @@ export async function loadSong(key: string): Promise<string> {
   if (!isValidSongKey(key)) throw new Error(`invalid song key "${key}"`);
   const raw = localStorage.getItem(key);
   if (!raw) throw new Error(`song "${key}" not found`);
-  const file = JSON.parse(raw) as ProjectFile;
-  const name = await importProject(file, "Untitled", { deferVisuals: true, noAutoResume: true });
+  const file = JSON.parse(raw) as ProjectFile & { trustedLocalStrudel?: unknown };
+  const noAutoResume = file.trustedLocalStrudel !== true;
+  const name = await importProject(file, "Untitled", { deferVisuals: true, noAutoResume });
   return `Loaded "${name}" (${Array.isArray(file.tracks) ? file.tracks.length : 0} tracks, ${file.bpm ?? "?"} BPM).`;
 }
 

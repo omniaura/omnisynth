@@ -793,6 +793,13 @@ describe("renderer settings, model resolution, song persistence, and tool guards
 
     const origInit = engine.init.bind(engine);
     const origImportSong = engine.importSong.bind(engine);
+    const prevLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+    const memStorage = new Map<string, string>();
+    (globalThis as Record<string, unknown>).localStorage = {
+      getItem: (k: string) => memStorage.get(k) ?? null,
+      setItem: (k: string, v: string) => { memStorage.set(k, String(v)); },
+      removeItem: (k: string) => { memStorage.delete(k); },
+    };
     engine.init = async () => {};
     engine.importSong = async () => {};
     try {
@@ -809,7 +816,10 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       assert.match(invalidDirect, /Error:.*share\.omnisynth\.music/i);
       assert.equal(confirmCalled, 0, "executeTool(import_project_link) must validate link before prompting");
 
-      // 2. executeTool("play") must refuse to run an unreviewed untrusted Strudel draft.
+      // 2. executeTool("play") must refuse to run an unreviewed untrusted Strudel draft,
+      //    including after saveSong() -> loadSong() round trips, while still allowing
+      //    locally trusted saved songs to play.
+      const { saveSong, loadSong, deleteSong } = await import("../lib/songs");
       await strudel.restoreProject({
         code: 's("bd") // imported untrusted',
         selected: true,
@@ -819,6 +829,30 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       const playBlocked = await executeTool("play", {}, {} as never);
       assert.match(playBlocked, /Error:.*imported Strudel/i);
       assert.equal(strudel.isUntrustedDraft(), true, "blocked play must keep untrustedDraft set");
+
+      const untrustedKey = saveSong("Pass82 Untrusted");
+      try {
+        await strudel.restoreProject({ code: 's("cp")', selected: true, noAutoResume: false });
+        assert.equal(strudel.isUntrustedDraft(), false);
+        await loadSong(untrustedKey);
+        assert.equal(strudel.isUntrustedDraft(), true, "saveSong/loadSong must preserve untrustedDraft flag");
+        const playBlockedAfterReload = await executeTool("play", {}, {} as never);
+        assert.match(playBlockedAfterReload, /Error:.*imported Strudel/i);
+      } finally {
+        deleteSong(untrustedKey);
+      }
+
+      const trustedKey = (() => {
+        // Restore a trusted (non-untrusted) Strudel project before saving.
+        return strudel.restoreProject({ code: 's("hh")', selected: true, noAutoResume: false }).then(() => saveSong("Pass82 Trusted"));
+      })();
+      const resolvedTrustedKey = await trustedKey;
+      try {
+        await loadSong(resolvedTrustedKey);
+        assert.equal(strudel.isUntrustedDraft(), false, "saveSong/loadSong of a trusted draft must not mark it untrusted");
+      } finally {
+        deleteSong(resolvedTrustedKey);
+      }
 
       // 3. syncProjectVisuals increments visualsSyncVersion when importing untrusted visuals and when clearing via fresh().
       const v0 = store.visualsSyncVersion();
@@ -857,6 +891,8 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     } finally {
       engine.init = origInit;
       engine.importSong = origImportSong;
+      if (prevLocalStorage === undefined) delete (globalThis as Record<string, unknown>).localStorage;
+      else (globalThis as Record<string, unknown>).localStorage = prevLocalStorage;
     }
   });
 });

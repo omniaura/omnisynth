@@ -22218,4 +22218,92 @@ test("Pass 83: sanitizeSuggestedFilename blocks leading-whitespace dotfile/trave
   assert.equal(sanitizeSuggestedFilename(" ..", "export.omnisynth.wav"), "export.omnisynth.wav");
 });
 
+test("Pass 84: artifacts controller enforces PROJECT format on edition reads and strips C1/line-separator controls in titles", async () => {
+  const { createArtifactController, validateArtifactTitle } = await import("../../electron/artifacts-controller.ts");
+  assert.equal(validateArtifactTitle("Night\u0085\u2028\u2029Relay"), "Night   Relay");
+  assert.throws(() => validateArtifactTitle("\u0085\u2028\u2029"), /Title must be between/);
+
+  let mockEdition: unknown = {
+    clientId: "omnisynth-15ab81",
+    format: "music.omnisynth.loop",
+    title: "Loop Share",
+    handle: "alice",
+    data: {},
+  };
+  const controller = createArtifactController({
+    files: {
+      get signedIn() {
+        return false;
+      },
+      async beginSignIn() {
+        throw new Error("unused");
+      },
+      async finishSignIn() {},
+      signOut() {},
+      async list() {
+        return [];
+      },
+      async open() {
+        return {};
+      },
+      async save() {
+        return {};
+      },
+      async share() {
+        return {};
+      },
+      async readEdition() {
+        return mockEdition;
+      },
+      async revoke() {},
+    },
+    clipboard: { readText: () => "", clear: () => {} },
+    openExternal: async () => {},
+    showMessageBox: async () => ({ response: 0 }),
+  });
+
+  await assert.rejects(() => controller({ action: "edition", id: "share-loop-1" }), /Expected an OmniSynth project edition/);
+  mockEdition = {
+    clientId: "omnisynth-15ab81",
+    format: "music.omnisynth.project",
+    title: "Project Edition",
+    handle: "alice",
+    data: { version: 3 },
+  };
+  const valid = (await controller({ action: "edition", id: "share-proj-1" })) as { format: string };
+  assert.equal(valid.format, "music.omnisynth.project");
+
+  // Legacy WebKit capital-S fullscreen and pointerlock aliases must also be disabled in installUntrustedFrameSandbox().
+  class FakeDoc {
+    exitFullscreen() {}
+    webkitExitFullscreen() {}
+    webkitCancelFullScreen() {}
+    exitPointerLock() {}
+    webkitExitPointerLock() {}
+  }
+  class FakeEl {
+    requestFullscreen() {}
+    webkitRequestFullscreen() {}
+    webkitRequestFullScreen() {}
+    requestPointerLock() {}
+  }
+  const prevDoc = (globalThis as Record<string, unknown>).Document;
+  const prevEl = (globalThis as Record<string, unknown>).Element;
+  try {
+    Object.defineProperty(globalThis, "Document", { value: FakeDoc, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "Element", { value: FakeEl, configurable: true, writable: true });
+    installUntrustedFrameSandbox({ label: "Pass84 frame" });
+    const d = new FakeDoc();
+    const e = new FakeEl();
+    assert.throws(() => e.webkitRequestFullScreen(), /webkitRequestFullScreen is disabled in Pass84 frame/);
+    assert.throws(() => d.webkitCancelFullScreen(), /webkitCancelFullScreen is disabled in Pass84 frame/);
+    assert.throws(() => d.webkitExitPointerLock(), /webkitExitPointerLock is disabled in Pass84 frame/);
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).Document;
+    else Object.defineProperty(globalThis, "Document", { value: prevDoc, configurable: true, writable: true });
+    if (prevEl === undefined) delete (globalThis as Record<string, unknown>).Element;
+    else Object.defineProperty(globalThis, "Element", { value: prevEl, configurable: true, writable: true });
+  }
+});
+
 

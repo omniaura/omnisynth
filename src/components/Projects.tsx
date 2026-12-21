@@ -10,10 +10,9 @@ const web = import.meta.env.MODE === "web";
 // Studio controls remount after the full-screen visualizer. The landing URL
 // belongs to this page load and must never replace a subsequent remix.
 let handledLanding = false;
-const [producer, setProducer] = createSignal("");
 function clearCredit() {
+  store.setEditionProducer("");
   if (!web) return;
-  setProducer("");
   history.replaceState(null, "", "/project/");
   document.title = store.songName() + " · OmniSynth";
 }
@@ -74,7 +73,7 @@ export default function Projects() {
         if ((projectHistory.canUndo() || store.songName() !== "Untitled") && !replace()) return;
         await openProject(file);
         if (edition) {
-          setProducer(edition.handle);
+          store.setEditionProducer(edition.handle);
           history.replaceState(null, "", new URL(edition.url).pathname);
         }
         document.title = store.songName() + " · OmniSynth";
@@ -88,7 +87,7 @@ export default function Projects() {
     <button onClick={() => action("import")}>Import link</button>
     <button class="btn-primary" onClick={() => action("share")}>Share</button>
     <Show when={web}>
-      <Show when={producer()}><span>Original by @{producer()}</span></Show>
+      <Show when={store.editionProducer()}><span>Original by @{store.editionProducer()}</span></Show>
       <span>Play runs project code. Only run music you trust.</span>
       <a href="/workstation/NOTICES.txt">Licenses</a>
       <a href="/workstation/source.tar.gz" download="omnisynth-source.tar.gz">Source · AGPLv3</a>

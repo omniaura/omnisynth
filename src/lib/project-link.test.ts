@@ -44,3 +44,32 @@ test("same-title editions route by ID and only credit the issuing service", asyn
     await assert.rejects(fromLink(first),/edition/);
   } finally { globalThis.fetch=original; }
 });
+
+test("Pass 84: editionLink guards non-string handle/title and fromLink rejects malformed/bidi edition handles", async () => {
+  const { editionLink } = await import("../../shared/project");
+  assert.equal(
+    editionLink(undefined as unknown as string, undefined as unknown as string, "take-A"),
+    site + "/project/@producer/track/take-A",
+  );
+  assert.equal(
+    editionLink("bad handle\u202e", "Night Relay", "take-A"),
+    site + "/project/@producer/night-relay/take-A",
+  );
+  const first = editionLink("alice", "Night Relay", "take-A");
+  const original = globalThis.fetch;
+  try {
+    for (const badHandle of ["alice\u202e", "alice\nfake", "alice bob", "a".repeat(129), ""]) {
+      globalThis.fetch = async () =>
+        Response.json({
+          clientId: "omnisynth-15ab81",
+          handle: badHandle,
+          title: "Night Relay",
+          format: "music.omnisynth.project",
+          data: song,
+        });
+      await assert.rejects(fromLink(first), /edition/, `must reject malformed handle ${JSON.stringify(badHandle)}`);
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
+});

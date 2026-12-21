@@ -117,6 +117,7 @@ export const store = createRoot(() => {
   const [visualsOpen, setVisualsOpen] = createSignal(false);
   const [composerOpen, setComposerOpen] = createSignal(true);
   const [songName, writeSongName] = createSignal("Untitled");
+  const [editionProducer, setEditionProducer] = createSignal("");
   const [toast, setToast] = createSignal<string | null>(null);
   const [view, setView] = createSignal<"studio" | "visualizer">("studio");
   const [credits, setCredits] = createSignal<CreditSnapshot | null>(null);
@@ -241,6 +242,8 @@ export const store = createRoot(() => {
     setComposerOpen,
     songName,
     setSongName,
+    editionProducer,
+    setEditionProducer,
     setToneBpm(value: number) {
       engine.setBPM(value);
       // A commit and its Undo can fit inside one 48 ms engine notification.

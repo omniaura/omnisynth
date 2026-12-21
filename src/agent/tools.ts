@@ -46,14 +46,32 @@ export function formatProjectToolConfirm(
   if (name === "new_project" && args.confirm === true) {
     return `${actor} wants to start a new empty project and replace the current project. Continue? You can undo to return to it.`;
   }
+  if (name === "project_link" && args.managed === true && args.confirm === true) {
+    return (
+      `${actor} wants to publish the current project publicly under your Ditto handle. ` +
+      "Anyone with the link can play and copy the whole project (including both engines, inactive tracks, samples, Strudel and visuals code). Continue?"
+    );
+  }
   if (name === "import_project_link" && args.confirm === true) {
     const rawLink = typeof args.link === "string" ? args.link.trim() : "";
     if (!rawLink) return null;
     const bounded = rawLink.length > maxLink ? `${rawLink.slice(0, maxLink)}…` : rawLink;
     const display = bounded.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u061c\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "");
+    let parsed: ReturnType<typeof parseProjectLink> | null = null;
+    try {
+      parsed = parseProjectLink(rawLink);
+    } catch {
+      parsed = null;
+    }
+    const networkNotice =
+      parsed?.kind === "edition"
+        ? `Edition links fetch share ID "${parsed.id}" from api.heyditto.ai (URL @handle and title labels are unverified until fetched).`
+        : parsed?.kind === "encoded"
+          ? "Encoded links decode locally without fetching remote data."
+          : "Hosted links fetch data from share.omnisynth.music.";
     return (
-      `${actor} wants to open an OmniSynth project link and replace the current project:\n\n${display}\n\n` +
-      "Hosted links fetch data from share.omnisynth.music. Only approve links you trust. Playback and visuals will stay stopped until you run them."
+      `${actor} wants to open an OmniSynth project link and replace the current project. ` +
+      `${networkNotice} Only approve links you trust. Playback and visuals will stay stopped until you run them.\n\n${display}`
     );
   }
   return null;
@@ -349,7 +367,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("stop", "Stop playback.", {}),
     def("new_project", "Start an empty project. Pass confirm=true after saving; requires user approval in the desktop window.", { confirm: { type: "boolean" } }, ["confirm"]),
     def("get_project", "Return the editable .omnisynth project JSON.", {}),
-    def("project_link", "Make an editable snapshot URL. Default is offline. Set managed only on explicit request to publish under the user’s Ditto handle, with desktop confirmation.", { managed: { type: "boolean" } }),
+    def("project_link", "Make an editable snapshot URL. Default is offline. Set managed=true and confirm=true only on explicit request to publish under the user’s Ditto handle; requires user approval in the desktop window.", { managed: { type: "boolean" }, confirm: { type: "boolean" } }),
     def("import_project_link", "Open a trusted OmniSynth link with playback stopped. Confirm replacement first; requires user approval in the desktop window.", { link: { type: "string" }, confirm: { type: "boolean" } }, ["link", "confirm"]),
     def("save_song", "Save the current song.", { name: { type: "string" } }, ["name"]),
     def("list_songs", "List saved songs.", {}),
@@ -500,7 +518,16 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
   if (["get_project", "new_project", "project_link", "import_project_link"].includes(name)) {
     const projects = await import("../lib/projects");
     if (name === "get_project") return JSON.stringify(projects.snapshot());
-    if (name === "project_link") return args.managed === true ? projects.publish() : projects.share();
+    if (name === "project_link") {
+      if (args.managed === true) {
+        if (args.confirm !== true) return "Error: confirm=true required to publish a managed Ditto edition";
+        if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
+          return "Error: Declined in OmniSynth: the user did not approve this project action.";
+        }
+        return projects.publish();
+      }
+      return projects.share();
+    }
     if (name === "new_project") {
       if (args.confirm !== true) return "Error: confirm=true required";
       if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {

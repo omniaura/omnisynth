@@ -6800,6 +6800,46 @@ test("Pass 83 (Chromium): blocks worklet Error.message ToString smuggling, seals
     assert.equal(leakState.queryBlobLeaked, null, "delayed Blob.arrayBuffer() from queryArc() must remain epoch-cancelled across later host ops");
     assert.equal(leakState.qmAccepted, null, "queueMicrotask() inside queryArc() must be rejected");
     assert.equal(leakState.qmLeaked, null, "queueMicrotask() callback from queryArc() must never run");
+
+    // 3. Pass 84 live Chromium verification: Element.startViewTransition/pseudo, [Symbol.unscopables]
+    //    singletons across all built-in prototypes, baseline computedStyleMap() singletons, and
+    //    capital-S webkitRequestFullScreen / webkitCancelFullScreen aliases must all be sealed/blocked.
+    const res4 = (await invokeRender(host.page, "check", {
+      code: `
+        const fail = (m) => { throw new Error('P84_FAIL:' + m); };
+        try { document.body.startViewTransition(() => {}); fail('EL_START_VT'); } catch (e) {
+          if (String(e).includes('P84_FAIL')) throw e;
+        }
+        try { document.body.pseudo('::before'); fail('EL_PSEUDO'); } catch (e) {
+          if (String(e).includes('P84_FAIL')) throw e;
+        }
+        try { Element.prototype.webkitRequestFullScreen.call(document.body); fail('WEBKIT_REQ_FS'); } catch (e) {
+          if (String(e).includes('P84_FAIL')) throw e;
+        }
+        try { Document.prototype.webkitCancelFullScreen.call(document); fail('WEBKIT_CANCEL_FS'); } catch (e) {
+          if (String(e).includes('P84_FAIL')) throw e;
+        }
+        for (const proto of [Array.prototype, Element.prototype, Document.prototype, DocumentType.prototype, DocumentFragment.prototype, CharacterData.prototype]) {
+          const u = proto[Symbol.unscopables];
+          if (!u) continue;
+          if (Object.isExtensible(u)) fail('UNSCOPABLES_EXT:' + proto.constructor?.name);
+          for (const uk of Reflect.ownKeys(u)) {
+            const ud = Object.getOwnPropertyDescriptor(u, uk);
+            if (ud && (ud.writable || ud.configurable)) fail('UNSCOPABLES_MUT:' + String(uk));
+          }
+        }
+        for (const el of [document.documentElement, document.head, document.body]) {
+          const csm = el.computedStyleMap();
+          if (Object.isExtensible(csm)) fail('CSM_EXT:' + el.tagName);
+          try { Object.defineProperty(csm, '__p84', { value: 1 }); fail('CSM_DEF:' + el.tagName); } catch (e) {
+            if (String(e).includes('P84_FAIL')) throw e;
+          }
+        }
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(res4.ok, true, `Pass 84 live Chromium check failed: ${res4.error ?? ""}`);
   } finally {
     await host.close();
   }

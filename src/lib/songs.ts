@@ -40,6 +40,21 @@ function captureProject(opts: { noAutoResume?: boolean } = {}): string {
   });
 }
 
+function clearWebEditionAttribution(songTitle?: string): void {
+  store.setEditionProducer("");
+  if (import.meta.env?.MODE !== "web") return;
+  try {
+    if (typeof location !== "undefined" && typeof history !== "undefined" && location.pathname.startsWith("/project/")) {
+      history.replaceState(null, "", "/project/");
+    }
+    if (typeof document !== "undefined") {
+      document.title = (songTitle ?? store.songName()) + " · OmniSynth";
+    }
+  } catch {
+    /* ignore non-browser test environments */
+  }
+}
+
 async function restoreProject(snapshot: string): Promise<void> {
   const value = JSON.parse(snapshot);
   const wasPlaying = engine.isPlaying || strudel.status().playing;
@@ -50,6 +65,7 @@ async function restoreProject(snapshot: string): Promise<void> {
   );
   store.syncProjectVisuals(value.visuals, typeof value.visualsDraft === "string" ? value.visualsDraft : null);
   store.setSongName(value.name, false);
+  clearWebEditionAttribution(value.name);
   if (wasPlaying && !value.noAutoResume) await strudel.resumeAfterHistory().catch((error) => store.showToast(error.message));
 }
 
@@ -84,6 +100,7 @@ export async function importProject(file: ProjectFile, fallbackName: string, opt
       store.syncProjectVisuals(store.visuals(), null);
     }
     store.setSongName(name, false);
+    clearWebEditionAttribution(name);
     const after = captureProject({ noAutoResume });
     recordEdit(before, after, restoreProject);
     return name;

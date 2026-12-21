@@ -1341,7 +1341,9 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
       "requestStorageAccessFor",
       "exitFullscreen",
       "webkitExitFullscreen",
+      "webkitCancelFullScreen",
       "exitPointerLock",
+      "webkitExitPointerLock",
       "exitPictureInPicture",
       "browsingTopics",
       "hasPrivateToken",
@@ -1361,7 +1363,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     }
   }
   if (typeof Element !== "undefined") {
-    for (const elMethod of ["requestFullscreen", "webkitRequestFullscreen", "requestPointerLock"] as const) {
+    for (const elMethod of ["requestFullscreen", "webkitRequestFullscreen", "webkitRequestFullScreen", "requestPointerLock"] as const) {
       const mDesc = _ObjectGetOwnPropertyDescriptor(Element.prototype, elMethod);
       if (mDesc && mDesc.configurable !== false) {
         _ObjectDefineProperty(Element.prototype, elMethod, {
@@ -3894,6 +3896,61 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           /* ignore */
         }
       }
+      for (const elBlocked of ["startViewTransition", "pseudo"] as const) {
+        const desc = _ObjectGetOwnPropertyDescriptor(elementProto, elBlocked);
+        if (desc && desc.configurable !== false) {
+          try {
+            _ObjectDefineProperty(elementProto, elBlocked, {
+              configurable: false,
+              writable: false,
+              enumerable: desc.enumerable ?? true,
+              value: function blockedElementMethod() {
+                throw new _Error(`${label} disables Element.prototype.${elBlocked}().`);
+              },
+            });
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+    const cssPseudoProto =
+      typeof target.CSSPseudoElement === "function"
+        ? ((target.CSSPseudoElement as { prototype?: Record<string, unknown> }).prototype ?? null)
+        : null;
+    if (cssPseudoProto) {
+      for (const pseudoBlocked of ["pseudo", "startViewTransition", "animate"] as const) {
+        const desc = _ObjectGetOwnPropertyDescriptor(cssPseudoProto, pseudoBlocked);
+        if (desc && desc.configurable !== false) {
+          try {
+            _ObjectDefineProperty(cssPseudoProto, pseudoBlocked, {
+              configurable: false,
+              writable: false,
+              enumerable: desc.enumerable ?? true,
+              value: function blockedCssPseudoElementMethod() {
+                throw new _Error(`${label} disables CSSPseudoElement.prototype.${pseudoBlocked}().`);
+              },
+            });
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      const pseudoGetAnimDesc = _ObjectGetOwnPropertyDescriptor(cssPseudoProto, "getAnimations");
+      if (pseudoGetAnimDesc && pseudoGetAnimDesc.configurable !== false) {
+        try {
+          _ObjectDefineProperty(cssPseudoProto, "getAnimations", {
+            configurable: false,
+            writable: false,
+            enumerable: pseudoGetAnimDesc.enumerable ?? true,
+            value: function getAnimations() {
+              return [];
+            },
+          });
+        } catch {
+          /* ignore */
+        }
+      }
     }
     const shadowRootProto =
       typeof target.ShadowRoot === "function"
@@ -5822,6 +5879,14 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
             } catch {
               /* ignore */
             }
+          }
+          try {
+            const csmFn = rec.computedStyleMap;
+            if (typeof csmFn === "function") {
+              recordHostCollection(_ReflectApply(csmFn as () => unknown, node, []));
+            }
+          } catch {
+            /* ignore */
           }
           try {
             recordStyleSheetCollections(rec.sheet);

@@ -1,9 +1,9 @@
 import { execFile, type ChildProcess } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { app, dialog, type BrowserWindow } from "electron";
 import { writeOutputFileAtomic } from "../cli/fs-safe";
-import { resolveTrustedUserHome, sanitizeSuggestedFilename } from "./ipc-guard";
+import { readRegularFileBounded, resolveTrustedUserHome, sanitizeSuggestedFilename } from "./ipc-guard";
 
 let rendering = false;
 let activeChild: ChildProcess | null = null;
@@ -143,7 +143,8 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
         throw Error("Offline render failed. Check the selected engine and local sounds, or try fewer cycles.");
       }
       if (aborted || parent.isDestroyed()) return false;
-      writeOutputFileAtomic(dest.filePath, await readFile(output), { mode: 0o600 });
+      const wavBytes = readRegularFileBounded(output, 256 * 1024 * 1024, { noFollow: true });
+      writeOutputFileAtomic(dest.filePath, wavBytes, { mode: 0o600 });
       return true;
     } finally {
       parent.removeListener("closed", onParentClosed);

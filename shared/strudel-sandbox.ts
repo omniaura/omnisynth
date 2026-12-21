@@ -1334,12 +1334,65 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
             ) {
               try {
                 const patObj = desc.value as Record<string, unknown>;
+                const freezeOwnedValue = (val: unknown, depth = 0): void => {
+                  if (!val || depth > 3) return;
+                  if (typeof val === "function") {
+                    sealFunctionObject(val, sealedFunctionsSeen, deferredCoreProtos);
+                    return;
+                  }
+                  if (typeof val !== "object") return;
+                  if (_ObjectIsFrozen(val)) return;
+                  const keys = _ReflectOwnKeys(val);
+                  for (let kIdx = 0; kIdx < keys.length; kIdx++) {
+                    const kd = _ObjectGetOwnPropertyDescriptor(val, keys[kIdx]);
+                    if (!kd) continue;
+                    if ("value" in kd) {
+                      freezeOwnedValue(kd.value, depth + 1);
+                    } else {
+                      if (typeof kd.get === "function") sealFunctionObject(kd.get, sealedFunctionsSeen, deferredCoreProtos);
+                      if (typeof kd.set === "function") sealFunctionObject(kd.set, sealedFunctionsSeen, deferredCoreProtos);
+                    }
+                    if (kd.configurable !== false) {
+                      try {
+                        if ("value" in kd) {
+                          _ObjectDefineProperty(val, keys[kIdx], {
+                            value: kd.value,
+                            writable: false,
+                            configurable: false,
+                            enumerable: kd.enumerable ?? true,
+                          });
+                        } else {
+                          _ObjectDefineProperty(val, keys[kIdx], {
+                            get: kd.get,
+                            set: kd.set,
+                            configurable: false,
+                            enumerable: kd.enumerable ?? true,
+                          });
+                        }
+                      } catch {
+                        /* ignore */
+                      }
+                    }
+                  }
+                  try {
+                    if (_ObjectIsExtensible(val)) _ObjectPreventExtensions(val);
+                  } catch {
+                    /* ignore */
+                  }
+                };
                 const ownNames = _ObjectGetOwnPropertyNames(patObj);
                 for (let j = 0; j < ownNames.length; j++) {
                   const pk = ownNames[j];
                   if (pk === "__steps" || pk === "__steps_source" || pk === "__weight") continue;
                   const pd = _ObjectGetOwnPropertyDescriptor(patObj, pk);
-                  if (!pd || pd.configurable === false) continue;
+                  if (!pd) continue;
+                  if ("value" in pd) {
+                    freezeOwnedValue(pd.value, 0);
+                  } else {
+                    if (typeof pd.get === "function") sealFunctionObject(pd.get, sealedFunctionsSeen, deferredCoreProtos);
+                    if (typeof pd.set === "function") sealFunctionObject(pd.set, sealedFunctionsSeen, deferredCoreProtos);
+                  }
+                  if (pd.configurable === false) continue;
                   if ("value" in pd) {
                     _ObjectDefineProperty(patObj, pk, {
                       value: pd.value,
@@ -1357,11 +1410,14 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
                   }
                 }
                 // `@strudel/mini` writes `pat.__steps_source = ...` onto `silence` when parsing `~` rests;
-                // lock internal step metadata as non-configurable silent-write slots before preventing extensions.
+                // freeze the initial metadata object (e.g. `Fraction` in `itri.__steps` / `tri.__steps` /
+                // `silence.__steps`) and lock internal step metadata as non-configurable silent-write slots
+                // before preventing extensions so untrusted code cannot poison built-in signals across epochs.
                 for (const metaKey of ["__steps", "__steps_source", "__weight"] as const) {
                   const md = _ObjectGetOwnPropertyDescriptor(patObj, metaKey);
                   if (md && md.configurable === false) continue;
                   const initialMeta = md && "value" in md ? md.value : undefined;
+                  freezeOwnedValue(initialMeta, 0);
                   const metaGetter = () => initialMeta;
                   sealFunctionObject(metaGetter);
                   _ObjectDefineProperty(patObj, metaKey, {

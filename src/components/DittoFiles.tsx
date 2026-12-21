@@ -6,7 +6,7 @@ import { strudel } from "../engine/strudel";
 import { store } from "../stores/app";
 import { projectHistory } from "../lib/history";
 import { LOOP, PROJECT, names, loopSong, projectLoop, type Loop } from "../../shared/loops";
-import { editionLink } from "../../shared/project";
+import { editionLink, readProject } from "../../shared/project";
 import "./DittoFiles.css";
 
 export default function DittoFiles() {
@@ -65,7 +65,7 @@ export default function DittoFiles() {
     const data: ReturnType<typeof exportProject> =
       file.format === LOOP
         ? loopSong(file.data, file.title)
-        : (file.data as unknown as ReturnType<typeof exportProject>);
+        : (readProject(JSON.stringify(file.data)) as unknown as ReturnType<typeof exportProject>);
     if (data?.version !== 3 || !Array.isArray(data.tracks)) throw Error("Unsupported project.");
     if (projectContainsUntrustedCode(data)) {
       if (!confirm("This private project contains code. Only load code you trust. Playback and visuals will stay stopped until you run them.")) return;

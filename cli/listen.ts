@@ -11,7 +11,7 @@
  * in the x-goog-api-key header, and redacted from every error.
  */
 import { execFileSync } from "node:child_process";
-import { closeSync, constants, fstatSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { validateServiceBaseUrl } from "../shared/http.ts";
@@ -23,6 +23,9 @@ import { applyFilters, butterworth } from "./spectrum.ts";
 import { MAX_WAV_SAMPLE_RATE, MIN_WAV_SAMPLE_RATE, encodeWav } from "./wav.ts";
 
 export const DEFAULT_LISTEN_MODEL = "gemini-4-neon";
+export const MAX_LISTEN_SECONDS = 3600;
+export const MAX_LISTEN_CLIP_BYTES = 20 * 1024 * 1024;
+export const MAX_LISTEN_ROUTER_BODY_BYTES = 25 * 1024 * 1024;
 
 export type Focus = "mix" | "arrangement" | "phone" | "all";
 
@@ -73,9 +76,47 @@ function hasFfmpeg(): boolean {
   }
 }
 
+/** Read an encoded temporary clip safely without following symlinks and enforce a strict byte cap. */
+function readBoundedClipFile(path: string, maxBytes: number): Uint8Array {
+  const flags =
+    constants.O_RDONLY |
+    (process.platform === "win32" ? 0 : (constants.O_NONBLOCK ?? 0)) |
+    (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+  const fd = openSync(path, flags);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error("encoded listen clip is not a regular file");
+    if (st.size > maxBytes) {
+      throw new Error(`encoded listen clip exceeds ${(maxBytes / 1024 / 1024).toFixed(0)} MiB limit; use a smaller --max-seconds`);
+    }
+    const chunks: Buffer[] = [];
+    const buf = Buffer.allocUnsafe(Math.min(65536, maxBytes + 1));
+    let total = 0;
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) {
+        throw new Error(`encoded listen clip exceeds ${(maxBytes / 1024 / 1024).toFixed(0)} MiB limit; use a smaller --max-seconds`);
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return new Uint8Array(Buffer.concat(chunks, total));
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** 16-bit WAV at ≤ 24 kHz (low-passed, decimated) when ffmpeg is missing: small enough to send inline. */
 function smallWav(channels: Float32Array[], sampleRate: number): Uint8Array {
   const factor = Math.max(1, Math.ceil(sampleRate / 24000));
+  const outFrames = factor === 1 ? channels[0].length : Math.floor(channels[0].length / factor);
+  const estimatedBytes = 44 + outFrames * channels.length * 2;
+  if (estimatedBytes > MAX_LISTEN_CLIP_BYTES) {
+    throw new Error(
+      `uncompressed fallback clip would be ${(estimatedBytes / 1024 / 1024).toFixed(1)} MiB (limit ${(MAX_LISTEN_CLIP_BYTES / 1024 / 1024).toFixed(0)} MiB); install ffmpeg or pass a smaller --max-seconds`,
+    );
+  }
   if (factor === 1) return encodeWav(channels, sampleRate, 16);
   const out = channels.map((c) => {
     const lp = applyFilters(Float32Array.from(c), butterworth("lowpass", (sampleRate / factor) * 0.4, sampleRate, 8));
@@ -92,10 +133,11 @@ export function encodeClip(channels: Float32Array[], sampleRate: number, maxSeco
   if (!Number.isFinite(sampleRate) || sampleRate < MIN_WAV_SAMPLE_RATE || sampleRate > MAX_WAV_SAMPLE_RATE) {
     throw new Error(`encodeClip: invalid sample rate ${sampleRate}`);
   }
-  if (maxSeconds !== undefined && (!Number.isFinite(maxSeconds) || maxSeconds <= 0)) {
-    throw new Error("encodeClip: maxSeconds must be a positive number");
+  if (maxSeconds !== undefined && (!Number.isFinite(maxSeconds) || maxSeconds <= 0 || maxSeconds > MAX_LISTEN_SECONDS)) {
+    throw new Error(`encodeClip: maxSeconds must be between 0 and ${MAX_LISTEN_SECONDS}`);
   }
-  const frames = maxSeconds ? Math.min(channels[0].length, Math.round(maxSeconds * sampleRate)) : channels[0].length;
+  const effectiveMaxSeconds = maxSeconds ?? MAX_LISTEN_SECONDS;
+  const frames = Math.min(channels[0].length, Math.round(effectiveMaxSeconds * sampleRate));
   const cut = channels.map((c) => c.subarray(0, frames));
   if (!hasFfmpeg()) return { data: smallWav(cut, sampleRate), format: "wav" };
   const dir = mkdtempSync(join(tmpdir(), "omnisynth-listen-"));
@@ -106,8 +148,12 @@ export function encodeClip(channels: Float32Array[], sampleRate: number, maxSeco
     try {
       const ffmpegBin = resolveFfmpegBin();
       if (!ffmpegBin) return { data: smallWav(cut, sampleRate), format: "wav" };
-      execFileSync(ffmpegBin, ["-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-format_whitelist", "wav", "-f", "wav", "-i", wav, "-vn", "-ac", "2", "-b:a", "128k", mp3], { stdio: ["ignore", "ignore", "pipe"], timeout: 120_000, killSignal: "SIGKILL", env: sanitizedChildEnv() });
-      return { data: new Uint8Array(readFileSync(mp3)), format: "mp3" };
+      execFileSync(
+        ffmpegBin,
+        ["-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-format_whitelist", "wav", "-f", "wav", "-i", wav, "-vn", "-ac", "2", "-b:a", "128k", "-fs", String(MAX_LISTEN_CLIP_BYTES), mp3],
+        { stdio: ["ignore", "ignore", "pipe"], timeout: 120_000, killSignal: "SIGKILL", env: sanitizedChildEnv() },
+      );
+      return { data: readBoundedClipFile(mp3, MAX_LISTEN_CLIP_BYTES), format: "mp3" };
     } catch {
       return { data: smallWav(cut, sampleRate), format: "wav" };
     }
@@ -281,16 +327,32 @@ function b64(data: Uint8Array): string {
 }
 
 async function viaRouter(model: string, prompt: string, clips: Clip[], log: (m: string) => void): Promise<{ text: string; usage?: unknown; model: string }> {
+  // Bound aggregate inline audio payload BEFORE base64 encoding / JSON.stringify to avoid V8 OOM.
+  let estimatedBytes = Buffer.byteLength(prompt, "utf8") + 1024;
+  for (const c of clips) {
+    estimatedBytes += Math.ceil(c.data.byteLength / 3) * 4 + Buffer.byteLength(c.description, "utf8") + 256;
+  }
+  if (estimatedBytes > MAX_LISTEN_ROUTER_BODY_BYTES) {
+    throw new Error(
+      `the clips are ~${(estimatedBytes / 1e6).toFixed(1)} MB inline, over the ${(MAX_LISTEN_ROUTER_BODY_BYTES / 1e6).toFixed(0)} MB Router request limit; use --max-seconds, or drop --compare/--with-phone`,
+    );
+  }
   // The endpoint key must be for this model: endpoints are reused only for the same model.
   const cred = await resolveRouterCredential(log, model);
   const content: unknown[] = [{ type: "text", text: prompt }];
   for (const c of clips) content.push({ type: "text", text: `Clip ${c.label} (${c.description}):` }, { type: "input_audio", input_audio: { data: b64(c.data), format: c.format } });
+  const bodyJson = JSON.stringify({ model, messages: [{ role: "user", content }], temperature: 0.4, max_tokens: 32768 });
+  if (Buffer.byteLength(bodyJson, "utf8") > MAX_LISTEN_ROUTER_BODY_BYTES) {
+    throw new Error(
+      `the clips are ${(Buffer.byteLength(bodyJson, "utf8") / 1e6).toFixed(1)} MB inline, over the ${(MAX_LISTEN_ROUTER_BODY_BYTES / 1e6).toFixed(0)} MB Router request limit; use --max-seconds, or drop --compare/--with-phone`,
+    );
+  }
   let res: Response;
   try {
     res = await fetch(`${cred.baseUrl}/chat/completions`, {
       method: "POST",
       headers: { Authorization: `Bearer ${cred.apiKey}`, "Content-Type": "application/json", Accept: "application/json", "User-Agent": "omnisynth-cli", "X-Title": "OmniSynth CLI" },
-      body: JSON.stringify({ model, messages: [{ role: "user", content }], temperature: 0.4, max_tokens: 32768 }),
+      body: bodyJson,
       redirect: "error",
       signal: AbortSignal.timeout(600_000),
     });
@@ -354,6 +416,13 @@ export function readGeminiKey(keyFile?: string): string | undefined {
 }
 
 async function viaGemini(key: string, model: string, prompt: string, clips: Clip[]): Promise<{ text: string; usage?: unknown; model: string }> {
+  let estimatedBytes = Buffer.byteLength(prompt, "utf8") + 1024;
+  for (const c of clips) {
+    estimatedBytes += Math.ceil(c.data.byteLength / 3) * 4 + Buffer.byteLength(c.description, "utf8") + 256;
+  }
+  if (estimatedBytes > 19_000_000) {
+    throw new Error(`the clips are ~${(estimatedBytes / 1e6).toFixed(1)} MB inline, over the Gemini API's ~20 MB request limit; use --max-seconds, or drop --compare/--with-phone`);
+  }
   const parts: unknown[] = [{ text: prompt }];
   for (const c of clips) parts.push({ text: `Clip ${c.label} (${c.description}):` }, { inline_data: { mime_type: c.format === "mp3" ? "audio/mp3" : "audio/wav", data: b64(c.data) } });
   // Thinking tokens count against maxOutputTokens; a small budget returns an empty reply.

@@ -10568,10 +10568,43 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     guardUrlStringAccessor(HTMLLinkElement.prototype, "rel", "HTMLLinkElement.rel", assertSafeLinkRelValue);
     const relListDesc = _ObjectGetOwnPropertyDescriptor(HTMLLinkElement.prototype, "relList");
     if (relListDesc && relListDesc.configurable !== false) {
-      // Return a frozen read-only stub so Vite's modulepreload feature-detect
-      // (`createElement("link").relList.supports("modulepreload")`) succeeds while mutations
-      // (`add`/`replace`/`toggle`/`value`) cannot set resource-hint rel values.
-      const readonlyRelList = _ObjectFreeze({
+      // Return a frozen read-only stub (with every own method/accessor sealed) so Vite's
+      // modulepreload feature-detect (`createElement("link").relList.supports("modulepreload")`)
+      // succeeds while mutations cannot set resource-hint rel values or stash cross-epoch expandos.
+      const sealRelListFn = (fn: unknown): void => {
+        if (typeof fn !== "function") return;
+        const fKeys = _ReflectOwnKeys(fn);
+        for (let fi = 0; fi < fKeys.length; fi++) {
+          const fk = fKeys[fi];
+          const fd = _ObjectGetOwnPropertyDescriptor(fn, fk);
+          if (!fd || fd.configurable === false) continue;
+          try {
+            if ("value" in fd) {
+              _ObjectDefineProperty(fn, fk, {
+                value: fd.value,
+                writable: false,
+                configurable: false,
+                enumerable: !!fd.enumerable,
+              });
+            } else {
+              _ObjectDefineProperty(fn, fk, {
+                get: fd.get,
+                set: fd.set,
+                configurable: false,
+                enumerable: !!fd.enumerable,
+              });
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+        try {
+          if (_ObjectIsExtensible(fn)) _ObjectPreventExtensions(fn);
+        } catch {
+          /* ignore */
+        }
+      };
+      const readonlyRelList = {
         supports(token: unknown) {
           return _String(token) === "modulepreload";
         },
@@ -10594,16 +10627,27 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         set value(_v: unknown) {
           throw new _RangeError("HTMLLinkElement.relList mutations are disabled in this sandbox.");
         },
-      });
+      };
+      const rlKeys = _ReflectOwnKeys(readonlyRelList);
+      for (let ri = 0; ri < rlKeys.length; ri++) {
+        const rd = _ObjectGetOwnPropertyDescriptor(readonlyRelList, rlKeys[ri]);
+        if (!rd) continue;
+        sealRelListFn(rd.value);
+        sealRelListFn(rd.get);
+        sealRelListFn(rd.set);
+      }
+      _ObjectFreeze(readonlyRelList);
+      const relListGet = () => readonlyRelList;
+      const relListSet = () => {
+        throw new _RangeError("HTMLLinkElement.relList is read-only in this sandbox.");
+      };
+      sealRelListFn(relListGet);
+      sealRelListFn(relListSet);
       _ObjectDefineProperty(HTMLLinkElement.prototype, "relList", {
         configurable: false,
         enumerable: relListDesc.enumerable ?? true,
-        get() {
-          return readonlyRelList;
-        },
-        set() {
-          throw new _RangeError("HTMLLinkElement.relList is read-only in this sandbox.");
-        },
+        get: relListGet,
+        set: relListSet,
       });
     }
   }
@@ -11357,6 +11401,44 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           safePromiseThen(finalPromise, clearInFlight, clearInFlight);
           return gatedFinalPromise;
         },
+      });
+    }
+  }
+
+  // Disable SVGImageElement.prototype.decode() so untrusted code cannot bypass pre-decode
+  // image dimension checks or drive unkillable cross-epoch decode macrotask loops (SVGImageElement
+  // is already blocked as a Canvas2D/WebGL/ImageBitmap source).
+  if (typeof SVGImageElement !== "undefined" && SVGImageElement.prototype) {
+    const svgImgDecodeDesc = _ObjectGetOwnPropertyDescriptor(SVGImageElement.prototype, "decode");
+    if (svgImgDecodeDesc && svgImgDecodeDesc.configurable !== false) {
+      const disabledSvgImageDecode = function decode(): Promise<void> {
+        throw new _RangeError("SVGImageElement.decode is disabled in this sandbox.");
+      };
+      const fnKeys = _ReflectOwnKeys(disabledSvgImageDecode);
+      for (let fi = 0; fi < fnKeys.length; fi++) {
+        const fd = _ObjectGetOwnPropertyDescriptor(disabledSvgImageDecode, fnKeys[fi]);
+        if (!fd || fd.configurable === false) continue;
+        try {
+          _ObjectDefineProperty(disabledSvgImageDecode, fnKeys[fi], {
+            value: fd.value,
+            writable: false,
+            configurable: false,
+            enumerable: !!fd.enumerable,
+          });
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        if (_ObjectIsExtensible(disabledSvgImageDecode)) _ObjectPreventExtensions(disabledSvgImageDecode);
+      } catch {
+        /* ignore */
+      }
+      _ObjectDefineProperty(SVGImageElement.prototype, "decode", {
+        configurable: false,
+        writable: false,
+        enumerable: svgImgDecodeDesc.enumerable ?? true,
+        value: disabledSvgImageDecode,
       });
     }
   }

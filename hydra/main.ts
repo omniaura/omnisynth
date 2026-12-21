@@ -204,6 +204,7 @@ installUntrustedFrameSandbox({
     "Worklet",
     "AudioWorklet",
     "AudioWorkletNode",
+    "Meyda",
     ...REUSED_FRAME_BLOCKED_OBSERVERS,
   ],
 });

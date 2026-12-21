@@ -401,6 +401,20 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "Rewriter",
   "LanguageDetector",
   "Proofreader",
+  // WebAuthn, FedCM, Region/Element Capture, Push/BackgroundFetch, Presentation & Observable
+  // browser-IPC Promise APIs unused by Strudel/Hydra/Tone
+  "PublicKeyCredential",
+  "Credential",
+  "CredentialsContainer",
+  "DigitalCredential",
+  "IdentityCredential",
+  "IdentityProvider",
+  "CropTarget",
+  "RestrictionTarget",
+  "Observable",
+  "BackgroundFetchManager",
+  "PushManager",
+  "PresentationRequest",
 ];
 
 /**
@@ -975,13 +989,27 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   }
   sealCapturedProto(_capturedDocumentTimelineProto, true);
   sealCapturedProto(_capturedAnimationTimelineProto, false);
-  // Lock & seal SharedStorage / IdleDetector / Generic Sensor prototypes before deleting their
-  // globals so instances or cached references cannot invoke browser-IPC Promises or hold expandos.
+  // Lock & seal SharedStorage / IdleDetector / Generic Sensor / WebAuthn / FedCM / Capture /
+  // Push / BackgroundFetch / Presentation / Observable constructors and prototypes BEFORE deleting
+  // their globals so static or prototype methods cannot invoke unkillable cross-epoch browser-IPC
+  // Promises or retain cross-epoch expandos.
   for (const blockedCtorName of [
     "SharedStorage",
     "SharedStorageWorklet",
     "IdleDetector",
     "Sensor",
+    "PublicKeyCredential",
+    "Credential",
+    "CredentialsContainer",
+    "DigitalCredential",
+    "IdentityCredential",
+    "IdentityProvider",
+    "CropTarget",
+    "RestrictionTarget",
+    "Observable",
+    "BackgroundFetchManager",
+    "PushManager",
+    "PresentationRequest",
   ] as const) {
     const blockedCtor = (globalThis as Record<string, unknown>)[blockedCtorName];
     const blockedProto =
@@ -1009,6 +1037,28 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         }
       }
       sealCapturedProto(blockedProto, true);
+    }
+    if (typeof blockedCtor === "function") {
+      const staticKeys = _ReflectOwnKeys(blockedCtor);
+      for (let si = 0; si < staticKeys.length; si++) {
+        const sk = staticKeys[si];
+        if (typeof sk !== "string" || sk === "prototype" || sk === "name" || sk === "length") continue;
+        const sd = _ObjectGetOwnPropertyDescriptor(blockedCtor, sk);
+        if (!sd || sd.configurable === false || typeof sd.value !== "function") continue;
+        try {
+          _ObjectDefineProperty(blockedCtor, sk, {
+            configurable: false,
+            writable: false,
+            enumerable: sd.enumerable ?? true,
+            value() {
+              throw new _Error(`${blockedCtorName}.${sk} is disabled in ${label}.`);
+            },
+          });
+        } catch {
+          /* ignore */
+        }
+      }
+      sealProtoFn(blockedCtor);
     }
   }
   // Lock DataTransferItem.prototype.getAsString() (which queues an untracked browser macrotask
@@ -3183,6 +3233,18 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           localName: string,
         ) => void)
       : undefined;
+  const elemSetAttrNode =
+    elemProtoForStyle && typeof _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "setAttributeNode")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "setAttributeNode")!.value as (this: unknown, attr: object) => unknown)
+      : undefined;
+  const elemSetAttrNodeNS =
+    elemProtoForStyle && typeof _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "setAttributeNodeNS")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "setAttributeNodeNS")!.value as (this: unknown, attr: object) => unknown)
+      : undefined;
+  const elemRemoveAttrNode =
+    elemProtoForStyle && typeof _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "removeAttributeNode")?.value === "function"
+      ? (_ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "removeAttributeNode")!.value as (this: unknown, attr: object) => unknown)
+      : undefined;
   const elemAttributesGet = elemProtoForStyle
     ? _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, "attributes")?.get
     : undefined;
@@ -3204,7 +3266,10 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const attrNsGet = attrProtoForReset ? _ObjectGetOwnPropertyDescriptor(attrProtoForReset, "namespaceURI")?.get : undefined;
   const attrNameGet = attrProtoForReset ? _ObjectGetOwnPropertyDescriptor(attrProtoForReset, "name")?.get : undefined;
   const attrLocalNameGet = attrProtoForReset ? _ObjectGetOwnPropertyDescriptor(attrProtoForReset, "localName")?.get : undefined;
-  const attrValueGet = attrProtoForReset ? _ObjectGetOwnPropertyDescriptor(attrProtoForReset, "value")?.get : undefined;
+  const attrValueDesc = attrProtoForReset ? _ObjectGetOwnPropertyDescriptor(attrProtoForReset, "value") : undefined;
+  const attrValueGet = attrValueDesc?.get;
+  const attrValueSet = attrValueDesc?.set;
+  const attrOwnerElementGet = attrProtoForReset ? _ObjectGetOwnPropertyDescriptor(attrProtoForReset, "ownerElement")?.get : undefined;
   const docTitleDesc = docProtoForAnim ? _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "title") : undefined;
   const origDocTitleGet = docTitleDesc?.get;
   const origDocTitleSet = docTitleDesc?.set;
@@ -3384,7 +3449,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   let capturedDocEl: Record<string, unknown> | null = null;
   let capturedHeadEl: Record<string, unknown> | null = null;
   let capturedBodyEl: Record<string, unknown> | null = null;
-  type CapturedAttrEntry = { ns: string | null; name: string; localName: string; value: string };
+  type CapturedAttrEntry = { ns: string | null; name: string; localName: string; value: string; attrNode: object };
   const capturedBaselineAttrs: Array<{ node: object; attrs: CapturedAttrEntry[] }> = [];
   const capturedBaselineAttrNodes = new _WeakSet<object>();
   const readElementAttrs = (el: object): CapturedAttrEntry[] | null => {
@@ -3421,6 +3486,7 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           name: nameVal,
           localName: typeof localVal === "string" ? localVal : nameVal,
           value: valVal,
+          attrNode: attr,
         };
       }
       return out;
@@ -4906,24 +4972,66 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       for (let ai = 0; ai < snap.attrs.length; ai++) {
         const expected = snap.attrs[ai];
         let matched = false;
+        let hasSpoofedSameName = false;
         for (let ci = 0; ci < current.length; ci++) {
-          if (
-            current[ci].ns === expected.ns &&
-            current[ci].localName === expected.localName &&
-            current[ci].value === expected.value
-          ) {
-            matched = true;
+          if (current[ci].ns === expected.ns && current[ci].localName === expected.localName) {
+            if (current[ci].attrNode === expected.attrNode && current[ci].value === expected.value) {
+              matched = true;
+            } else if (current[ci].attrNode !== expected.attrNode) {
+              hasSpoofedSameName = true;
+            }
             break;
           }
         }
         if (!matched) {
           try {
-            if (expected.ns !== null && elemSetAttrNS) {
-              _ReflectApply(elemSetAttrNS, snap.node, [expected.ns, expected.name, expected.value]);
-            } else if (elemSetAttr) {
-              _ReflectApply(elemSetAttr, snap.node, [expected.name, expected.value]);
-            } else if (typeof (snap.node as { setAttribute?: (n: string, v: string) => void }).setAttribute === "function") {
-              (snap.node as { setAttribute: (n: string, v: string) => void }).setAttribute(expected.name, expected.value);
+            if (hasSpoofedSameName) {
+              if (expected.ns !== null && elemRemoveAttrNS) {
+                _ReflectApply(elemRemoveAttrNS, snap.node, [expected.ns, expected.localName]);
+              } else if (elemRemoveAttr) {
+                _ReflectApply(elemRemoveAttr, snap.node, [expected.name]);
+              }
+            }
+            // If Epoch 1 detached our original sealed Attr node and attached it to another element,
+            // detach it from that element first so setAttributeNode/NS succeeds cleanly.
+            const prevOwner =
+              attrOwnerElementGet && expected.attrNode
+                ? _ReflectApply(attrOwnerElementGet, expected.attrNode, [])
+                : null;
+            if (prevOwner && typeof prevOwner === "object" && prevOwner !== snap.node && elemRemoveAttrNode) {
+              try {
+                _ReflectApply(elemRemoveAttrNode, prevOwner, [expected.attrNode]);
+              } catch {
+                /* ignore */
+              }
+            }
+            // Restore the original sealed Attr node's value and re-attach the exact sealed instance
+            // so spoofed extensible Attr nodes planted via `setAttributeNode()` cannot persist.
+            let reattached = false;
+            if (expected.attrNode && (expected.ns !== null ? elemSetAttrNodeNS : elemSetAttrNode)) {
+              try {
+                if (attrValueSet) {
+                  _ReflectApply(attrValueSet, expected.attrNode, [expected.value]);
+                }
+                if (expected.ns !== null && elemSetAttrNodeNS) {
+                  _ReflectApply(elemSetAttrNodeNS, snap.node, [expected.attrNode]);
+                  reattached = true;
+                } else if (elemSetAttrNode) {
+                  _ReflectApply(elemSetAttrNode, snap.node, [expected.attrNode]);
+                  reattached = true;
+                }
+              } catch {
+                reattached = false;
+              }
+            }
+            if (!reattached) {
+              if (expected.ns !== null && elemSetAttrNS) {
+                _ReflectApply(elemSetAttrNS, snap.node, [expected.ns, expected.name, expected.value]);
+              } else if (elemSetAttr) {
+                _ReflectApply(elemSetAttr, snap.node, [expected.name, expected.value]);
+              } else if (typeof (snap.node as { setAttribute?: (n: string, v: string) => void }).setAttribute === "function") {
+                (snap.node as { setAttribute: (n: string, v: string) => void }).setAttribute(expected.name, expected.value);
+              }
             }
           } catch {
             /* ignore */

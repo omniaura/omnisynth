@@ -84,3 +84,12 @@ test("only graph budget errors trigger a Studio retry", async () => {
   assert.ok(studioGraphExhausted(log("AudioParam.setValueAtTime")));
   assert.ok(!studioGraphExhausted(log("decoded WAV")));
 });
+
+test("recovered windows prime slow feedback and release tails before the splice", async () => {
+  const { extraStudioHistory } = await import("../render.ts");
+  for (const bpm of [40,86,126,300]) {
+    const history = extraStudioHistory(bpm,48000) / 48000 + 4;
+    assert.ok(history >= 16 * 45/bpm + 3 * 60/bpm);
+    assert.ok(history > .16 + 2.5 * 60/bpm);
+  }
+});

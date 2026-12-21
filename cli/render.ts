@@ -874,6 +874,13 @@ export function studioGraphExhausted(line: string) {
   return /(?:^|: )(?:AudioWorkletNode|AudioParam\.[A-Za-z]+) exceeds maximum audio sample budget \(\d+ samples\)\.$/.test(line);
 }
 
+// Studio's longest echo repeats every .75 beats with at most .6 feedback.
+// Sixteen repeats attenuate it by 71 dB. Include three beats for the source
+// and release and a second of margin. The page already primes four seconds.
+export function extraStudioHistory(bpm: number, sampleRate: number) {
+  return Math.max(0, Math.ceil((15 * 60 / bpm + 1 - 4) * sampleRate));
+}
+
 export async function renderInput(input: LoadedInput, opts: RenderOptions): Promise<RenderReport> {
   const started = Date.now();
   const seed = opts.seed ?? 0;
@@ -954,10 +961,11 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       if (orbitFxActive && capped) throw new Error("orbit mix-chain settings cannot be combined with --max-polyphony / setMaxPolyphony(): each orbit would apply the voice limit on its own; use master settings, or render without a voice limit");
       // A long Studio arrangement can exhaust a single offline graph. Only
       // retry a reproducible six-lane score with independent voice allocation.
+      const studio = r.skippedVoices ? readStudio(input.code) : undefined;
       const recover = !capped && !r.stolenVoices && r.skippedVoices > 0 &&
         r.orbits.length > 1 && r.orbits.length <= 6 &&
         logs.some(studioGraphExhausted) && !logs.some(line => line.includes("decoded ") && line.includes("maximum audio sample budget")) &&
-        !!readStudio(input.code);
+        !!studio;
       const recoveredVoices = recover ? r.skippedVoices : 0;
       if (recover) {
         // Remove only budget diagnostics from the abandoned graph. Keep all
@@ -970,11 +978,14 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       // Overlap by 20 ms to fade between the two effect histories without
       // double-counting gain. Work in sample offsets to prevent timing drift.
       const renderWindows = async (target: Float32Array[], events: number, orbit?: number) => {
-        const stride = sampleRate * 12;
+        if (!studio) throw new Error("Expected a Studio arrangement");
+        const stride = sampleRate * 10;
+        const historyFrames = extraStudioHistory(studio.bpm, sampleRate);
         const fade = Math.round(sampleRate * .02);
         let seen = 0;
         for (let offset = 0; offset < r.seconds * sampleRate; offset += stride) {
-          const from = Math.max(0, offset - fade);
+          const join = Math.max(0, offset - fade);
+          const from = Math.max(0, join - historyFrames);
           const last = offset + stride >= r.seconds * sampleRate;
           const end = last ? r.frames : offset + stride;
           const seconds = last ? r.seconds - from / sampleRate : (end - from) / sampleRate;
@@ -991,8 +1002,9 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
           for (let ch = 0; ch < target.length; ch++) {
             const src = audio[ch] ?? audio[0];
             const dst = target[ch];
-            for (let i = from; i < end; i++) {
-              const w = i < offset ? (i - from) / fade : 1;
+            // Discard the extra pre-roll only after the graph has processed it.
+            for (let i = join; i < end; i++) {
+              const w = i < offset ? (i - join) / fade : 1;
               dst[i] = (1 - w) * dst[i] + w * src[Math.min(i - from, src.length - 1)];
             }
           }

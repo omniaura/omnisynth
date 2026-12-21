@@ -966,7 +966,47 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
           if (logs[i].includes("exceeds maximum audio sample budget")) logs.splice(i, 1);
         }
       }
-      if (opts.stems || orbitFxActive || recover) {
+      // The page renders up to four seconds of pre-roll on range requests.
+      // Overlap by 20 ms to fade between the two effect histories without
+      // double-counting gain. Work in sample offsets to prevent timing drift.
+      const renderWindows = async (target: Float32Array[], events: number, orbit?: number) => {
+        const stride = sampleRate * 12;
+        const fade = Math.round(sampleRate * .02);
+        let seen = 0;
+        for (let offset = 0; offset < r.seconds * sampleRate; offset += stride) {
+          const from = Math.max(0, offset - fade);
+          const last = offset + stride >= r.seconds * sampleRate;
+          const end = last ? r.frames : offset + stride;
+          const seconds = last ? r.seconds - from / sampleRate : (end - from) / sampleRate;
+          await withWatchdog(host.fresh(), opts, "Studio window setup", host, renderDeadlineMs);
+          const raw = await withWatchdog(invokeRender(host.page, "renderStrudel", {
+            ...request, id:"window", orbit, seconds, start:r.start + from / sampleRate,
+            tail:last ? request.tail : 0,
+          }), opts, "Studio window", host, renderDeadlineMs);
+          const window = validateStrudelResult(raw, sampleRate);
+          if (!window.ok || window.skippedVoices || window.stolenVoices || Math.abs(window.frames - (end - from)) > 1)
+            throw new Error(window.error || "Studio window dropped voices or changed length");
+          const audio = await withWatchdog(fetchChannels(host.page, "window", window.frames), opts, "Studio transfer", host, renderDeadlineMs);
+          await withWatchdog(invokeRender(host.page, "release", "window"), opts, "Studio release", host, renderDeadlineMs);
+          for (let ch = 0; ch < target.length; ch++) {
+            const src = audio[ch] ?? audio[0];
+            const dst = target[ch];
+            for (let i = from; i < end; i++) {
+              const w = i < offset ? (i - from) / fade : 1;
+              dst[i] = (1 - w) * dst[i] + w * src[Math.min(i - from, src.length - 1)];
+            }
+          }
+          seen += window.events;
+          logs.push(...window.logs.filter(line => !logs.includes(line)));
+        }
+        // Onsets in the crossfade are scheduled in both windows.
+        if (seen < events) throw new Error("Studio windows lost events");
+      };
+      if (recover && !opts.stems && !orbitFxActive) {
+        await renderWindows(mix, r.events);
+        r.skippedVoices = 0;
+      }
+      if (opts.stems || orbitFxActive) {
         let recoveredEvents = 0;
         const stereoBudgetBytes = maxRenderStereoBytes();
         const channelBytes = (chs: Float32Array[]) => chs.reduce((sum, c) => sum + c.byteLength, 0);
@@ -994,7 +1034,12 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
           await withWatchdog(invokeRender(host.page, "release", "stem"), opts, `stem ${orbit} release`, host, renderDeadlineMs);
           if (sumOrbits) {
             if (s.frames !== r.frames) throw new Error("stem length differs from the mix");
-            if ((!orbitFxActive || recover) && (s.stolenVoices || s.skippedVoices)) throw new Error("stem dropped voices during export");
+            if (recover && !s.stolenVoices && s.skippedVoices && s.logs.some(studioGraphExhausted)) {
+              await renderWindows(channels, s.events, orbit);
+              s.logs = s.logs.filter(line => !line.includes("exceeds maximum audio sample budget"));
+            } else if ((!orbitFxActive || recover) && (s.stolenVoices || s.skippedVoices)) {
+              throw new Error("stem dropped voices during export");
+            }
             recoveredEvents += s.events;
             const fx = mixConfig?.orbits?.[String(orbit)];
             if (fx) mixDone.orbits[String(orbit)] = applyFx(channels, sampleRate, fx);

@@ -21855,6 +21855,15 @@ test("Pass 78: Ditto Files / Artifacts IPC enforces packaged QA blocks, input va
   await controller({ action: "connect" });
   assert.equal(await controller({ action: "status" }), true);
 
+  const edition = { action:"publish" as const, title:"Night Relay", data:{version:3, tracks:[], sections:[], arrangement:[], bpm:124} };
+  const declined = controller(edition);
+  assert.match(seenMessage, /Ditto handle/);
+  resolveDialog!({response:0});
+  assert.equal(await declined, undefined);
+  const approved = controller(edition);
+  resolveDialog!({response:1});
+  assert.deepEqual(await approved, {id:"share-1",shareId:"s1"});
+
   // Start save dialog under Account A with parentWindow & sanitized title
   const fakeWin = { id: "main-win" };
   const pendingSave = controller(

@@ -15,6 +15,7 @@ import { directiveBanks, renderUrlPolicy, resolveBanks } from "./samples.ts";
 import { projectWave } from "./project-wave.ts";
 import { encodeWav, type BitDepth } from "./wav.ts";
 import { applyFx, directiveMix, hasOrbitFx, type MixConfig } from "./mixchain.ts";
+import { readStudio } from "../shared/studio.ts";
 import { monoBelow, normalizeForExport } from "./master.ts";
 
 export const MAX_SONG_FILE_BYTES = 16 * 1024 * 1024;
@@ -551,6 +552,7 @@ export interface RenderReport {
   maxPolyphony?: number | null;
   stolenVoices?: number;
   skippedVoices?: number;
+  recoveredVoices?: number;
   /** Notes that did not sound, by sound name (sample failed to load or decode, bad parameters…). */
   dropped?: Array<{ sound: string; count: number; reason: string }>;
   sections?: ReturnType<typeof songLength>["sections"];
@@ -945,7 +947,22 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       // keep voices the main render stole.
       const capped = r.maxPolyphony != null && Number.isFinite(r.maxPolyphony) && r.maxPolyphony > 0 && r.maxPolyphony < 1e9;
       if (orbitFxActive && capped) throw new Error("orbit mix-chain settings cannot be combined with --max-polyphony / setMaxPolyphony(): each orbit would apply the voice limit on its own; use master settings, or render without a voice limit");
-      if (opts.stems || orbitFxActive) {
+      // A long Studio arrangement can exhaust a single offline graph. Only
+      // retry a reproducible six-lane score with independent voice allocation.
+      const recover = !capped && !r.stolenVoices && r.skippedVoices > 0 &&
+        r.orbits.length > 1 && r.orbits.length <= 6 &&
+        logs.some(line => line.includes("exceeds maximum audio sample budget")) &&
+        !!readStudio(input.code);
+      const recoveredVoices = recover ? r.skippedVoices : 0;
+      if (recover) {
+        // Remove only budget diagnostics from the abandoned graph. Keep all
+        // warnings emitted by the replacement passes.
+        for (let i = logs.length - 1; i >= 0; i--) {
+          if (logs[i].includes("exceeds maximum audio sample budget")) logs.splice(i, 1);
+        }
+      }
+      if (opts.stems || orbitFxActive || recover) {
+        let recoveredEvents = 0;
         const stereoBudgetBytes = maxRenderStereoBytes();
         const channelBytes = (chs: Float32Array[]) => chs.reduce((sum, c) => sum + c.byteLength, 0);
         let retainedBytes = channelBytes(mix);
@@ -959,7 +976,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
         // Independent synth passes can diverge (e.g. chord voicings). Use the actual
         // stems as the pre-master mix. Keep the full pass when voice allocation
         // depends on the entire arrangement or the renderer dropped notes.
-        const sumOrbits = orbitFxActive || (!capped && !r.stolenVoices && !r.skippedVoices && r.orbits.length > 0);
+        const sumOrbits = recover || orbitFxActive || (!capped && !r.stolenVoices && !r.skippedVoices && r.orbits.length > 0);
         if (sumOrbits) {
           for (const c of mix) c.fill(0);
         }
@@ -972,7 +989,8 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
           await withWatchdog(invokeRender(host.page, "release", "stem"), opts, `stem ${orbit} release`, host, renderDeadlineMs);
           if (sumOrbits) {
             if (s.frames !== r.frames) throw new Error("stem length differs from the mix");
-            if (!orbitFxActive && (s.stolenVoices || s.skippedVoices)) throw new Error("stem dropped voices during export");
+            if ((!orbitFxActive || recover) && (s.stolenVoices || s.skippedVoices)) throw new Error("stem dropped voices during export");
+            recoveredEvents += s.events;
             const fx = mixConfig?.orbits?.[String(orbit)];
             if (fx) mixDone.orbits[String(orbit)] = applyFx(channels, sampleRate, fx);
             for (let ch = 0; ch < mix.length; ch++) {
@@ -991,6 +1009,10 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
             stemAudio.push({ orbit, channels, events: s.events });
           }
           logs.push(...s.logs.filter((l) => !logs.includes(l)));
+        }
+        if (recover) {
+          if (recoveredEvents !== r.events) throw new Error("Studio parts did not reproduce the full event count");
+          r.skippedVoices = 0;
         }
       }
       if (mixConfig?.master) mixDone.master.push(...applyFx(mix, sampleRate, mixConfig.master));
@@ -1037,6 +1059,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
         events: r.events,
         orbits: r.orbits,
         maxPolyphony: r.maxPolyphony,
+        ...(recoveredVoices ? { recoveredVoices } : {}),
         ...(r.stolenVoices ? { stolenVoices: r.stolenVoices } : {}),
         ...{ ...(r.skippedVoices ? { skippedVoices: r.skippedVoices } : {}), ...(r.skippedVoices || droppedSummary(logs).length ? { dropped: droppedSummary(logs) } : {}) },
         output,

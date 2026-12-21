@@ -104,10 +104,10 @@ export default function Studio() {
               <span>{knob}</span>
               <input type="range" min="0" max="100" disabled={busy() || !value()[part]} aria-label={part + " " + knob}
                 value={value()[knob] ?? defaults[knob]} onChange={e => shape(part, { [knob]: e.currentTarget.valueAsNumber })}/>
-              <output>{value()[part] ? value()[knob] : "–"}</output>
+              <output>{value()[part] ? value()[knob] ?? defaults[knob] : "–"}</output>
             </label>}</For>
-            <small>{part === "hook" ? "Reply adds an octave in the drop loop or second drop." :
-              part === "bass" ? "Weight sets the sub. Bite opens the filter." : "Bloom shapes the swell and release."}</small>
+            <small>{part === "hook" ? "Sweep moves three times per bar. Reply adds an octave in the drop loop or second drop." :
+              part === "bass" ? "Pulse moves the filter eight times per bar above a steady sub." : "Drift sweeps the filter over two bars."}</small>
           </div>}</For>
         </div>
       }>

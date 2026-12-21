@@ -1,9 +1,18 @@
-import { fromLink, projectLink, type Project } from "../../shared/project";
+import { editionLink, fromLink, projectLink, type Project } from "../../shared/project";
 import { importProject, exportProject } from "./songs";
 import { DEFAULT_VISUALS, store } from "../stores/app";
 
 export const snapshot = () => exportProject(store.songName());
 export const share = () => projectLink(snapshot());
+export async function publish() {
+  if (!window.omnisynth) throw Error("Publish from desktop OmniSynth with Ditto Files connected.");
+  const data = snapshot();
+  const item = await window.omnisynth.artifacts({action:"publish", title:(store.songName().trim() || "Untitled").slice(0,80), data}) as
+    {handle:string; title:string; shareId:string} | undefined;
+  if (!item) throw Error("Publication cancelled.");
+  if (!item.handle || !item.shareId) throw Error("Check Ditto Files for the published edition.");
+  return editionLink(item.handle,item.title,item.shareId);
+}
 export function fresh() {
   return openProject({
     version: 3, timestamp: Date.now(), name: "Untitled", bpm: 120,
@@ -20,5 +29,9 @@ export async function openProject(project: Project) {
 }
 
 export async function paste(link: string) {
-  return openProject(await fromLink(link));
+  let credit = "";
+  const project = await fromLink(link, item => { credit = item.handle; });
+  const result = await openProject(project);
+  if (credit) store.showToast("Imported from @" + credit);
+  return result;
 }

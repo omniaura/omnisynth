@@ -6,6 +6,7 @@ import { strudel } from "../engine/strudel";
 import { store } from "../stores/app";
 import { projectHistory } from "../lib/history";
 import { LOOP, PROJECT, names, loopSong, projectLoop, type Loop } from "../../shared/loops";
+import { editionLink } from "../../shared/project";
 import "./DittoFiles.css";
 
 export default function DittoFiles() {
@@ -210,7 +211,11 @@ export default function DittoFiles() {
                     <Show when={item.shareId}>
                       {(key) => (
                         <>
-                          <button onClick={() => setLink("https://share.omnisynth.music/s/" + key())}>Link</button>
+                          <button onClick={() => void run(async () => {
+                            if (item.format === LOOP) { setLink("https://share.omnisynth.music/s/" + key()); return; }
+                            const doc = await app.artifacts({action:"edition", id:key()}) as {handle:string; title:string};
+                            setLink(editionLink(doc.handle,doc.title,key()));
+                          })}>Link</button>
                           <button
                             onClick={() =>
                               void run(async () => {

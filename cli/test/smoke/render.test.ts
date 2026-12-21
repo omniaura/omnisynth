@@ -394,8 +394,8 @@ test("Studio voices render with stereo separation and usable mono signal", async
   const { studioCode } = await import("../../../shared/studio.ts");
   const file = join(dir, "voices.strudel");
   const out = join(dir, "voices.wav");
-  for (const [bass, keys, hook] of [["rubber","velvet","prism"], ["reese","tines","reed"], ["hollow","choir","ember"]]) {
-    writeFileSync(file, studioCode({ style:"afterglow", section:"drop", bass, keys, hook, reply:60 }));
+  for (const [bass, keys, hook] of [["rubber","velvet","prism"], ["reese","tines","reed"], ["hollow","choir","ember"], ["coil","halo","alloy"]]) {
+    writeFileSync(file, studioCode({ style:"afterglow", section:"drop", bass, keys, hook, reply:60, ...(bass === "coil" ? {pulse:90, drift:95, sweep:80} : {}) }));
     const result = await renderInput(loadInput(file), { out, cycles:4, host, seed:7 });
     assert.equal(result.ok, true, result.error ?? "");
     assert.deepEqual(result.logs, []);
@@ -409,4 +409,19 @@ test("Studio voices render with stereo separation and usable mono signal", async
     }
     assert.ok(side > .001 * mid && side < mid, JSON.stringify({keys,side,mid}));
   }
+});
+
+test("dense moving voices finish the whole 48-bar project without dropping the second drop", async () => {
+  const { studioCode } = await import("../../../shared/studio.ts");
+  const file = join(dir, "motion.strudel");
+  const out = join(dir, "motion.wav");
+  writeFileSync(file, studioCode({ style:"afterglow", section:"song", bpm:126,
+    bass:"coil", keys:"halo", hook:"alloy", pulse:88, drift:93, sweep:76, reply:83 }));
+  const result = await renderInput(loadInput(file), { out, cycles:48, host, seed:11 });
+  assert.equal(result.ok, true, result.error ?? "");
+  assert.equal(result.events,3744);
+  assert.equal(result.skippedVoices ?? 0,0);
+  assert.deepEqual(result.logs,[]);
+  const {channels,sampleRate} = decodeWav(readFileSync(out));
+  assert.ok(channels[0].subarray(sampleRate*72,sampleRate*79).some(v=>Math.abs(v)>.1));
 });

@@ -388,7 +388,7 @@ try {
     new Promise((_, reject) => setTimeout(() => reject(new Error("Cancel fixture did not reach inference.")), 5000)),
   ]);
   assert.ok(await page.getByRole("button", {name:"New chat", exact:true}).isDisabled());
-  page.once("dialog", dialog => dialog.accept());
+  // The busy-switch check throws before confirm(), so this click opens no dialog.
   await page.getByRole("button", {name:"New", exact:true}).click();
   await page.getByText(/Stop Producer or wait/).waitFor();
   await page.getByTestId("cancel").click();

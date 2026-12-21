@@ -177,7 +177,11 @@ export const conversation = createRoot(() => {
       setError("Your message could not be saved. Free some storage and try again; your draft is still here.");
       throw new Error("Your message could not be saved. Free some storage and try again; your draft is still here.", { cause });
     });
-    if (ticket !== generation) throw Error("Chat changed. Message saved in the previous chat.");
+    if (ticket !== generation) {
+      turn.outcome = "cancelled";
+      await write(turn).catch(() => undefined);
+      throw Error("Chat changed. Message saved in the previous chat.");
+    }
     if (!turns().length && !opts?.external) {
       try { chats.nameFirstTurn(turn.thread, prompt); } catch { /* Turn is safely in IndexedDB. */ }
     }

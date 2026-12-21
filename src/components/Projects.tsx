@@ -53,7 +53,7 @@ export default function Projects() {
           try { field.value = await share(); }
           catch (error) {
             if (web) throw error;
-            setMessage("Too large for a portable link. Publish with Ditto or save a file.");
+            setMessage(error instanceof Error ? error.message : String(error));
           }
         }
         dialog.showModal();
@@ -75,7 +75,7 @@ export default function Projects() {
         await openProject(file);
         if (edition) {
           setProducer(edition.handle);
-          history.replaceState(null, "", edition.url);
+          history.replaceState(null, "", new URL(edition.url).pathname + new URL(edition.url).search + new URL(edition.url).hash);
         }
         document.title = store.songName() + " · OmniSynth";
       });

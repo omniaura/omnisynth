@@ -142,7 +142,7 @@ omnisynth call import_project_link --args '{"confirm":true,"link":"https://share
 omnisynth call new_project --args '{"confirm":true}'
 ```
 
-Build the browser editor and both isolated frames with `bun run build:web`. Serve dist-web at /workstation/ with /project/** mapped to its index on share.omnisynth.music. Provide the corresponding source archive at /workstation/source.tar.gz. Frame assets require anonymous CORS, CSP sandbox allow-scripts, `frame-ancestors 'self'`, and script permission for the frame bundle and evaluation. Keep the parent script policy restricted to self.
+Build the browser editor and both isolated frames with `bun run build:web`. Serve dist-web at /workstation/ with /project/** mapped to its index on share.omnisynth.music. Provide the corresponding source archive at /workstation/source.tar.gz. Frame assets require anonymous CORS, CSP `default-src 'none'`, `sandbox allow-scripts`, `frame-ancestors 'self'`, `connect-src 'none'` (Hydra) or `connect-src blob: data:` (web Strudel), and script permission for the frame bundle and evaluation. Keep the parent script policy restricted to self.
 
 ## Make a beat in Studio
 

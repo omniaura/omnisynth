@@ -48,8 +48,7 @@ async function restoreProject(snapshot: string): Promise<void> {
   await strudel.restoreProject(
     value.noAutoResume === true ? { ...value.strudel, noAutoResume: true } : value.strudel,
   );
-  store.setVisuals(value.visuals, false);
-  store.setVisualsDraft(typeof value.visualsDraft === "string" ? value.visualsDraft : null);
+  store.syncProjectVisuals(value.visuals, typeof value.visualsDraft === "string" ? value.visualsDraft : null);
   store.setSongName(value.name, false);
   if (wasPlaying && !value.noAutoResume) await strudel.resumeAfterHistory().catch((error) => store.showToast(error.message));
 }
@@ -77,13 +76,12 @@ export async function importProject(file: ProjectFile, fallbackName: string, opt
     });
     if (typeof file.visuals === "string") {
       if (opts.deferVisuals && file.visuals.trim() !== "" && file.visuals.trim() !== DEFAULT_VISUALS.trim()) {
-        store.setVisuals(DEFAULT_VISUALS, false);
-        store.setVisualsDraft(file.visuals);
+        store.syncProjectVisuals(DEFAULT_VISUALS, file.visuals);
       } else {
-        store.setVisuals(file.visuals, false);
+        store.syncProjectVisuals(file.visuals, null);
       }
     } else if (opts.deferVisuals) {
-      store.setVisualsDraft(null);
+      store.syncProjectVisuals(store.visuals(), null);
     }
     store.setSongName(name, false);
     const after = captureProject({ noAutoResume });
@@ -176,7 +174,8 @@ export function saveSong(name: string): string {
   if (!keys.includes(key) && keys.length >= MAX_SAVED_SONGS) {
     throw new Error(`song library limit reached (${MAX_SAVED_SONGS} songs)`);
   }
-  localStorage.setItem(key, JSON.stringify(file));
+  const stored = strudel.isUntrustedDraft() ? file : { ...file, trustedLocalStrudel: true };
+  localStorage.setItem(key, JSON.stringify(stored));
   if (!keys.includes(key)) localStorage.setItem(INDEX_KEY, JSON.stringify([...keys, key]));
   store.setSongName(cleanName);
   return key;
@@ -207,8 +206,9 @@ export async function loadSong(key: string): Promise<string> {
   if (!isValidSongKey(key)) throw new Error(`invalid song key "${key}"`);
   const raw = localStorage.getItem(key);
   if (!raw) throw new Error(`song "${key}" not found`);
-  const file = JSON.parse(raw) as ProjectFile;
-  const name = await importProject(file, "Untitled", { deferVisuals: true, noAutoResume: true });
+  const file = JSON.parse(raw) as ProjectFile & { trustedLocalStrudel?: unknown };
+  const noAutoResume = file.trustedLocalStrudel !== true;
+  const name = await importProject(file, "Untitled", { deferVisuals: true, noAutoResume });
   return `Loaded "${name}" (${Array.isArray(file.tracks) ? file.tracks.length : 0} tracks, ${file.bpm ?? "?"} BPM).`;
 }
 

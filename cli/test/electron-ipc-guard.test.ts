@@ -22040,7 +22040,7 @@ test("Pass 81: fetchPinnedPublicHttps honors request.redirect='error'|'manual' a
   );
   assert.equal(errorHops, 1, "redirect:error must not follow redirect hops");
 
-  // redirect: "manual" must return 302 without following Location
+  // redirect: "manual" must return 302 with validated public HTTPS Location without following
   let manualHops = 0;
   const manualRes = await fetchPinnedPublicHttps("https://share.omnisynth.music/sets/demo.omnisynth", {
     redirect: "manual",
@@ -22053,16 +22053,148 @@ test("Pass 81: fetchPinnedPublicHttps honors request.redirect='error'|'manual' a
   try {
     assert.equal(manualHops, 1);
     assert.equal(manualRes.status, 302);
+    assert.equal(manualRes.headers.location, "https://evil.example/payload.omnisynth");
   } finally {
     manualRes.release();
   }
 
   // Static checks on electron/main.ts and vite.web.config.ts
   const mainSrc = readFileSync(resolve(process.cwd(), "electron/main.ts"), "utf8");
-  assert.match(mainSrc, /redirect:\s*resolveDesktopPinnedRedirectMode\(request\.redirect\)/);
+  assert.match(mainSrc, /redirect:\s*resolveDesktopPinnedRedirectMode\(request\.redirect === "error" \? "error" : "manual"\)/);
   const webViteSrc = readFileSync(resolve(process.cwd(), "vite.web.config.ts"), "utf8");
   assert.match(webViteSrc, /<meta http-equiv="Content-Security-Policy" content="/);
   assert.match(webViteSrc, /frame-src 'self'/);
+});
+
+test("Pass 82: fetchPinnedPublicHttps manual redirect validation, sticky cross-origin stripping, 304 handling, and share.omnisynth.music pinned routing", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { classifyDesktopHttpsRequest, fetchPinnedPublicHttps } = await import("../../electron/ipc-guard.ts");
+
+  // 1. share.omnisynth.music must route through pinned manual-redirect handling even from dev referrer.
+  assert.equal(
+    classifyDesktopHttpsRequest({
+      url: "https://share.omnisynth.music/sets/demo.omnisynth",
+      method: "GET",
+      referrer: "http://localhost:1420/",
+      origin: "http://localhost:1420",
+      appIndexUrl: "file:///Applications/OmniSynth.app/Contents/Resources/app.asar/dist/index.html",
+      devUrl: "http://localhost:1420/",
+      bridgeOrigin: "http://127.0.0.1:41234",
+    }),
+    "pinned",
+  );
+
+  // 2. redirect: "manual" must reject downgrade / internal / credentialed Location headers fail-closed.
+  for (const badLoc of [
+    "http://evil.example/downgrade",
+    "https://127.0.0.1:8080/internal",
+    "https://localhost/internal",
+    "https://user:pass@public.example/cred",
+    "file:///etc/passwd",
+  ]) {
+    await assert.rejects(
+      () =>
+        fetchPinnedPublicHttps("https://share.omnisynth.music/sets/demo.omnisynth", {
+          redirect: "manual",
+          lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+          requestFn: ((_u: unknown, _o: unknown, cb: (res: unknown) => void) => {
+            const res = new EventEmitter() as EventEmitter & {
+              statusCode?: number;
+              headers?: Record<string, string>;
+              destroy: () => void;
+              resume: () => void;
+            };
+            res.statusCode = 302;
+            res.headers = { location: badLoc };
+            res.destroy = () => {};
+            res.resume = () => {};
+            queueMicrotask(() => cb(res));
+            return { end() {}, on() {}, destroy() {} };
+          }) as never,
+        }),
+      /blocked redirect target/i,
+      `manual redirect must reject unsafe Location: ${badLoc}`,
+    );
+  }
+
+  // 3. Sticky cross-origin header stripping on A -> B -> A redirect chain in follow mode.
+  const seenHeaders: Array<Record<string, string>> = [];
+  let hopIdx = 0;
+  const abaRes = await fetchPinnedPublicHttps("https://a.example/start", {
+    redirect: "follow",
+    headers: { origin: "http://127.0.0.1:41234", "if-none-match": '"v1"', accept: "*/*" },
+    lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    requestFn: ((_u: unknown, opts: { headers?: Record<string, string> }, cb: (res: unknown) => void) => {
+      seenHeaders.push({ ...(opts.headers ?? {}) });
+      const idx = hopIdx++;
+      const res = new EventEmitter() as EventEmitter & {
+        statusCode?: number;
+        headers?: Record<string, string>;
+        destroy: () => void;
+        resume: () => void;
+      };
+      res.destroy = () => {};
+      res.resume = () => {};
+      if (idx === 0) {
+        res.statusCode = 302;
+        res.headers = { location: "https://b.example/bounce" };
+      } else if (idx === 1) {
+        res.statusCode = 302;
+        res.headers = { location: "https://a.example/final" };
+      } else {
+        res.statusCode = 200;
+        res.headers = { "content-type": "text/plain" };
+      }
+      queueMicrotask(() => {
+        cb(res);
+        if (idx === 2) {
+          res.emit("data", Buffer.from("ok"));
+          res.emit("end");
+        }
+      });
+      return { end() {}, on() {}, destroy() {} };
+    }) as never,
+  });
+  try {
+    assert.equal(abaRes.status, 200);
+    assert.equal(seenHeaders.length, 3);
+    assert.equal(seenHeaders[0].origin, "http://127.0.0.1:41234");
+    assert.equal(seenHeaders[1].origin, undefined);
+    assert.equal(seenHeaders[2].origin, undefined, "A -> B -> A must keep cross-origin header stripping sticky");
+    assert.equal(seenHeaders[2]["if-none-match"], undefined);
+  } finally {
+    abaRes.release();
+  }
+
+  // 4. Non-redirect 304 status with a Location header must not be misclassified as a redirect.
+  const notModRes = await fetchPinnedPublicHttps("https://a.example/item", {
+    redirect: "manual",
+    lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+    requestFn: ((_u: unknown, _o: unknown, cb: (res: unknown) => void) => {
+      const res = new EventEmitter() as EventEmitter & {
+        statusCode?: number;
+        headers?: Record<string, string>;
+        destroy: () => void;
+        resume: () => void;
+      };
+      res.statusCode = 304;
+      res.headers = { location: "https://evil.example/ignored", etag: '"e1"' };
+      res.destroy = () => {};
+      res.resume = () => {};
+      queueMicrotask(() => {
+        cb(res);
+        res.emit("end");
+      });
+      return { end() {}, on() {}, destroy() {} };
+    }) as never,
+  });
+  try {
+    assert.equal(notModRes.status, 304);
+    assert.equal(notModRes.headers.location, undefined, "304 must not forward Location");
+    assert.equal(notModRes.headers.etag, '"e1"');
+  } finally {
+    notModRes.release();
+  }
 });
 
 

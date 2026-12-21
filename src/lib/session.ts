@@ -56,10 +56,10 @@ export async function resumeSession() {
       await openProject(project);
       // Only reuse the visuals already selected by desktop preferences.
       // Unexecuted imports stay staged in the editor.
-      store.setVisuals(activeVisuals, false);
-      if (project.visuals !== undefined && project.visuals !== activeVisuals) {
-        store.setVisualsDraft(project.visuals);
-      }
+      store.syncProjectVisuals(
+        activeVisuals,
+        project.visuals !== undefined && project.visuals !== activeVisuals ? project.visuals : null,
+      );
       projectHistory.clear();
     }
   } catch {

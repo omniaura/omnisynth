@@ -187,10 +187,13 @@ const capDim = (v: unknown, fallback: number) => {
   return _MathMax(1, _MathMin(MAX_HYDRA_DIM, _MathFloor(n)));
 };
 
-// Hydra runs with detectAudio:false and receives FFT bands over postMessage, so Web Audio APIs are unnecessary here.
+// Hydra runs with detectAudio:false and receives FFT bands over postMessage, so Web Audio and
+// network APIs are unnecessary here.
 installUntrustedFrameSandbox({
   label: "the Hydra frame",
   extraBlockedGlobals: [
+    "fetch",
+    "XMLHttpRequest",
     "AudioContext",
     "webkitAudioContext",
     "OfflineAudioContext",
@@ -204,12 +207,14 @@ installUntrustedFrameSandbox({
   ],
 });
 let allowHostWebglContext = true;
+let sketchActive = false;
 const graphicsGuards = installGraphicsAllocationGuards({
   maxDim: MAX_HYDRA_DIM,
   allowWebglContext: () => allowHostWebglContext,
   disableElementAnimate: true,
   asyncEpoch: {
     getEpoch: () => scopedTimers.getEpoch(),
+    isActive: () => sketchActive,
   },
 });
 // Capture budget-guarded HTMLCanvasElement.prototype.{width,height} accessors AFTER
@@ -473,7 +478,6 @@ for (let i = 0; i < 4; i++) {
   capResize(synth[`o${i}`] as object | undefined, true);
   capResize(synth[`s${i}`] as object | undefined, true);
 }
-let sketchActive = false;
 let postMicrotaskCleanupQueued = false;
 const { resetSketch, tickFrame, needsFrameReset, assertResizeAllowed, runHostResize } = hardenHydraRuntime(
   hydraRec,

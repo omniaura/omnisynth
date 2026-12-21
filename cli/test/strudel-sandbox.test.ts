@@ -6566,5 +6566,142 @@ test("Pass 81: WORKLET_LOCKDOWN_PRELUDE caps parameterDescriptors & resists Rang
   assert.match(hydraMainSrc, /isActive:\s*\(\)\s*=>\s*sketchActive/);
 });
 
+test("Pass 82: worklet Error.prototype.name TOCTOU, ImageBitmap.close premature release, Hydra graphics asyncEpoch.isActive, and web frame CSP/network lockdown", async () => {
+  const vm = await import("node:vm");
+  const { MessageChannel } = await import("node:worker_threads");
+  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
+
+  // 1. WORKLET_LOCKDOWN_PRELUDE must block Error.prototype.name getter TOCTOU & Error.prepareStackTrace amplification.
+  {
+    const { port1, port2 } = new MessageChannel();
+    const received: unknown[] = [];
+    port2.on("message", (msg) => received.push(msg));
+    class FakeAWP {
+      get port() {
+        return port1;
+      }
+    }
+    const ctx = vm.createContext({
+      AudioWorkletProcessor: FakeAWP,
+      MessagePort: Object.getPrototypeOf(port1).constructor,
+      EventTarget: Object.getPrototypeOf(Object.getPrototypeOf(port1)).constructor,
+      MessageEvent: class MessageEvent {},
+      Event: class Event {},
+      registerProcessor: () => {},
+    });
+    vm.runInContext(WORKLET_LOCKDOWN_PRELUDE, ctx);
+    const result = vm.runInContext(
+      `(() => {
+        "use strict";
+        let nameRedefThrew = false;
+        try {
+          Object.defineProperty(Error.prototype, "name", {
+            configurable: true,
+            get() {
+              if (this === globalThis.__src) return undefined;
+              this.stack = "X".repeat(1024 * 1024);
+              return "Error";
+            },
+          });
+        } catch {
+          nameRedefThrew = true;
+        }
+        let prepThrew = false;
+        try {
+          Error.prepareStackTrace = () => "Y".repeat(1024 * 1024);
+        } catch {
+          prepThrew = true;
+        }
+        class CustomErr extends Error {
+          constructor() {
+            super("ok");
+            this.name = "CustomErr";
+          }
+        }
+        let customErrName = "";
+        class TestProc extends AudioWorkletProcessor {
+          constructor() {
+            super();
+            const e = new Error("tiny");
+            e.stack = "";
+            globalThis.__src = e;
+            this.port.postMessage(e);
+            const ce = new CustomErr();
+            customErrName = ce.name;
+            this.port.postMessage(ce);
+          }
+          process() { return true; }
+        }
+        registerProcessor("pass82-err", TestProc);
+        new TestProc();
+        return { nameRedefThrew, prepThrew, customErrName };
+      })()`,
+      ctx,
+    ) as { nameRedefThrew: boolean; prepThrew: boolean; customErrName: string };
+    await new Promise((r) => setTimeout(r, 40));
+    port1.close();
+    port2.close();
+    assert.equal(result.nameRedefThrew, true, "Error.prototype.name must not be reconfigurable in worklet prelude");
+    assert.equal(result.prepThrew, true, "Error.prepareStackTrace must be locked in worklet prelude");
+    assert.equal(result.customErrName, "CustomErr", "strict-mode Error subclass this.name assignment must still work");
+    assert.equal(received.length, 2);
+    assert.ok(
+      ((received[0] as { stack?: string })?.stack?.length ?? 0) <= 1024,
+      "worklet Error snapshot must not allow post-snapshot stack amplification",
+    );
+    assert.equal((received[1] as { message?: string })?.message, "ok");
+  }
+
+  // 2. ImageBitmap.prototype.close must brand-check before releasing graphicsBudget (isolated child process).
+  {
+    const { execFileSync } = await import("node:child_process");
+    const graphicsBudgetUrl = JSON.stringify(new URL("../../shared/graphics-budget.ts", import.meta.url).href);
+    const script = `
+      import assert from "node:assert/strict";
+      import { installGraphicsAllocationGuards } from ${graphicsBudgetUrl};
+      class FakeImageBitmap {
+        width = 1;
+        height = 1;
+        close() {
+          if (!(this instanceof FakeImageBitmap)) throw new TypeError("Illegal invocation");
+        }
+      }
+      class FakeImageData {
+        constructor(w, h) {
+          this.width = w;
+          this.height = h;
+          this.data = new Uint8ClampedArray(4);
+        }
+      }
+      globalThis.ImageBitmap = FakeImageBitmap;
+      globalThis.ImageData = FakeImageData;
+      const guards = installGraphicsAllocationGuards({ maxDim: 4096, maxLiveGraphicsBytes: 128 * 1024 * 1024 });
+      const id1 = new globalThis.ImageData(4096, 4096);
+      const id2 = new globalThis.ImageData(4096, 4096);
+      assert.equal(guards.graphics.liveBytes(), 128 * 1024 * 1024);
+      assert.throws(() => FakeImageBitmap.prototype.close.call(id1), /Illegal invocation/);
+      assert.equal(guards.graphics.liveBytes(), 128 * 1024 * 1024);
+      assert.throws(() => new globalThis.ImageData(4096, 4096), /budget|memory|exceeds/i);
+      assert.ok(id2);
+    `;
+    execFileSync(process.execPath, ["--input-type=module", "-e", script], { stdio: "pipe" });
+  }
+
+  // 3. Static checks for Hydra asyncEpoch.isActive, Hydra/web-Strudel network lockdown, and web fallback CSPs.
+  const hydraMainSrc = readFileSync(resolve(process.cwd(), "hydra/main.ts"), "utf8");
+  const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel/main.ts"), "utf8");
+  const viteHydraSrc = readFileSync(resolve(process.cwd(), "vite.hydra.config.ts"), "utf8");
+  const viteStrudelSrc = readFileSync(resolve(process.cwd(), "vite.strudel.config.ts"), "utf8");
+  assert.match(hydraMainSrc, /extraBlockedGlobals:\s*\[[\s\S]*?"fetch"[\s\S]*?"XMLHttpRequest"/);
+  assert.match(hydraMainSrc, /installGraphicsAllocationGuards\(\{[\s\S]*?asyncEpoch:\s*\{[\s\S]*?isActive:\s*\(\)\s*=>\s*sketchActive/);
+  assert.match(strudelMainSrc, /IS_WEB_MODE[\s\S]*?"fetch",\s*"XMLHttpRequest"/);
+  assert.match(viteHydraSrc, /mode === "web"/);
+  assert.match(viteHydraSrc, /<meta http-equiv="Content-Security-Policy" content="/);
+  assert.match(viteHydraSrc, /connect-src 'none'/);
+  assert.match(viteStrudelSrc, /mode === "web"/);
+  assert.match(viteStrudelSrc, /<meta http-equiv="Content-Security-Policy" content="/);
+  assert.match(viteStrudelSrc, /connect-src blob: data:/);
+});
+
 
 

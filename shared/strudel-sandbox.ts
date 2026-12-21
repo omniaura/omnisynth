@@ -5435,7 +5435,7 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     // (URLSearchParams, Headers, FormData, FontFaceSet, StylePropertyMapReadOnly, EventCounts,
     // HighlightRegistry, NodeList, DOMTokenList) so untrusted code cannot plant persistent
     // cross-epoch expandos or hijack `.next` on WebIDL iterator prototypes.
-    for (const webIdlIterCtorName of ["URLSearchParams", "Headers", "FormData"] as const) {
+    for (const webIdlIterCtorName of ["URLSearchParams", "Headers", "FormData", "Highlight"] as const) {
       try {
         const Ctor = target[webIdlIterCtorName] as (new () => { entries?: () => unknown }) | undefined;
         if (typeof Ctor === "function") {
@@ -5446,6 +5446,33 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
         /* ignore unavailable or non-constructible WebIDL iterable */
       }
     }
+    // Probe CSS Typed OM WebIDL iterable interfaces (`CSSUnparsedValue`, `CSSTransformValue`,
+    // `CSSNumericArray`) so their iterator prototypes are sealed even if a browser engine uses
+    // dedicated per-interface iterator prototypes rather than `%ArrayIteratorPrototype%`.
+    try {
+      const CSSUnparsedCtor = target.CSSUnparsedValue as (new (members: unknown[]) => { entries?: () => unknown }) | undefined;
+      if (typeof CSSUnparsedCtor === "function") {
+        const inst = new CSSUnparsedCtor([]);
+        if (typeof inst?.entries === "function") sampleIters[sampleIters.length] = inst.entries();
+      }
+    } catch { /* ignore */ }
+    try {
+      const cssNs = target.CSS as { px?: (v: number) => unknown } | undefined;
+      const CSSTranslateCtor = target.CSSTranslate as (new (x: unknown, y: unknown) => unknown) | undefined;
+      const CSSTransformCtor = target.CSSTransformValue as (new (transforms: unknown[]) => { entries?: () => unknown }) | undefined;
+      if (typeof cssNs?.px === "function" && typeof CSSTranslateCtor === "function" && typeof CSSTransformCtor === "function") {
+        const inst = new CSSTransformCtor([new CSSTranslateCtor(cssNs.px(0), cssNs.px(0))]);
+        if (typeof inst?.entries === "function") sampleIters[sampleIters.length] = inst.entries();
+      }
+    } catch { /* ignore */ }
+    try {
+      const cssNs = target.CSS as { px?: (v: number) => unknown } | undefined;
+      const CSSMathSumCtor = target.CSSMathSum as (new (...args: unknown[]) => { values?: { entries?: () => unknown } }) | undefined;
+      if (typeof cssNs?.px === "function" && typeof CSSMathSumCtor === "function") {
+        const inst = new CSSMathSumCtor(cssNs.px(0));
+        if (typeof inst?.values?.entries === "function") sampleIters[sampleIters.length] = inst.values.entries();
+      }
+    } catch { /* ignore */ }
     try {
       const docRec = target.document as {
         fonts?: { entries?: () => unknown };

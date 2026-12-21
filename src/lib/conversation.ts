@@ -1,3 +1,4 @@
+import { chats } from "./chats";
 import { createRoot, createSignal } from "solid-js";
 import type { ChatMessage, Attachment } from "../../shared/ipc";
 import type { RunEvent } from "../agent/orchestrate";
@@ -8,6 +9,7 @@ const isToolEvent = (event: RunEvent) => event.type === "tool_call" || event.typ
 
 export interface ConversationTurn {
   id: string;
+  thread: string;
   at: number;
   prompt: string;
   attachments: Array<Pick<Attachment, "name" | "kind">>;
@@ -23,8 +25,22 @@ export interface ConversationTurn {
 let database: Promise<IDBDatabase> | undefined;
 function db(): Promise<IDBDatabase> {
   return database ??= new Promise((resolve, reject) => {
-    const request = indexedDB.open("omnisynth-conversation", 1);
-    request.onupgradeneeded = () => request.result.createObjectStore("turns", { keyPath: "id" }).createIndex("at", "at");
+    const request = indexedDB.open("omnisynth-conversation", 2);
+    request.onupgradeneeded = (event) => {
+      const turns = event.oldVersion === 0
+        ? request.result.createObjectStore("turns", { keyPath: "id" })
+        : request.transaction!.objectStore("turns");
+      turns.createIndex("threadAt", ["thread", "at"]);
+      if (event.oldVersion === 1) {
+        const cursor = turns.openCursor();
+        cursor.onsuccess = () => {
+          const row = cursor.result;
+          if (!row) return;
+          row.update({...row.value, thread:"legacy"});
+          row.continue();
+        };
+      }
+    };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => { database = undefined; reject(request.error); };
   });
@@ -40,11 +56,15 @@ async function write(turn: ConversationTurn): Promise<void> {
   });
 }
 
-async function recent(before = Infinity, limit = 40): Promise<ConversationTurn[]> {
+function threadRange(id: string, before: number) {
+  return IDBKeyRange.bound([id, -Infinity], [id, before], false, true);
+}
+
+async function recent(before = Infinity, limit = 40, id = chats.selected()): Promise<ConversationTurn[]> {
   const database = await db();
   return new Promise((resolve, reject) => {
     const tx = database.transaction("turns");
-    const request = tx.objectStore("turns").index("at").openCursor(Number.isFinite(before) ? IDBKeyRange.upperBound(before, true) : undefined, "prev");
+    const request = tx.objectStore("turns").index("threadAt").openCursor(threadRange(id, before), "prev");
     const result: ConversationTurn[] = [];
     request.onsuccess = () => {
       const cursor = request.result;
@@ -80,6 +100,7 @@ export const conversation = createRoot(() => {
   const [error, setError] = createSignal("");
   let active: ConversationTurn | undefined;
   let writes = Promise.resolve();
+  let generation = 0;
   let loaded: Promise<void> | undefined;
 
   /** The turn whose next write is already queued; that write snapshots its latest state. */
@@ -103,29 +124,45 @@ export const conversation = createRoot(() => {
   }
 
   function load(): Promise<void> {
+    const ticket = generation;
     return loaded ??= recent().then((all) => {
+      if (ticket !== generation) return;
       // An interrupted turn stays visible; it is never resumed automatically.
       setTurns(all.map((turn) => turn.outcome === "running" ? { ...turn, outcome: "cancelled" as const } : turn));
       setHasOlder(all.length === 40);
-    }).catch(() => { loaded = undefined; setError("Chat history could not be opened. Retry by reopening OmniSynth."); });
+    }).catch(() => { if (ticket !== generation) return; loaded = undefined; setError("Chat history could not be opened. Retry by reopening OmniSynth."); });
+  }
+
+  function switchChat() {
+    generation++;
+    loaded = undefined;
+    setTurns([]);
+    setHasOlder(false);
+    setError("");
+    if (typeof indexedDB !== "undefined") void load();
   }
 
   async function older(): Promise<void> {
+    const ticket = generation;
     const first = turns()[0];
     if (!first) return;
     const all = await recent(first.at).catch((cause) => {
+      if (ticket !== generation) return [];
       setError("Earlier messages could not be loaded. Try Earlier messages again.");
       throw cause;
     });
+    if (ticket !== generation) return;
     setError((current) => current === "Earlier messages could not be loaded. Try Earlier messages again." ? "" : current);
     setTurns((current) => [...all, ...current]);
     setHasOlder(all.length === 40);
   }
 
   async function begin(prompt: string, attachments: Attachment[], opts?: { external?: boolean; source?: string }): Promise<void> {
+    const ticket = generation;
     await load();
+    if (ticket !== generation) throw Error("Chat changed. Try sending again.");
     const turn: ConversationTurn = {
-      id: crypto.randomUUID(),
+      id: crypto.randomUUID(), thread:chats.selected(),
       at: Math.max(Date.now(), (turns().at(-1)?.at ?? 0) + 1),
       prompt,
       attachments: attachments.map(({ name, kind }) => ({ name, kind })),
@@ -140,6 +177,14 @@ export const conversation = createRoot(() => {
       setError("Your message could not be saved. Free some storage and try again; your draft is still here.");
       throw new Error("Your message could not be saved. Free some storage and try again; your draft is still here.", { cause });
     });
+    if (ticket !== generation) {
+      turn.outcome = "cancelled";
+      await write(turn).catch(() => undefined);
+      throw Error("Chat changed. Message saved in the previous chat.");
+    }
+    if (!turns().length && !opts?.external) {
+      try { chats.nameFirstTurn(turn.thread, prompt); } catch { /* Turn is safely in IndexedDB. */ }
+    }
     active = turn;
     setError("");
     setTurns((all) => [...all, turn]);
@@ -181,7 +226,7 @@ export const conversation = createRoot(() => {
   }
 
   async function context(): Promise<ChatMessage[]> {
-    const all = await recent(Infinity, 12).catch(() => {
+    const all = await recent(Infinity, 12, active?.thread ?? chats.selected()).catch(() => {
       setError((current) => current || "Recent conversation history could not be loaded; continuing without it.");
       return [];
     });
@@ -209,14 +254,15 @@ export const conversation = createRoot(() => {
     const words = query.trim().slice(0, 500).toLowerCase().split(/\s+/).filter(Boolean).slice(0, 16);
     if (!words.length) return "Provide a few words from the earlier conversation.";
     const database = await db();
+    const thread = active?.thread ?? chats.selected();
     const found = await new Promise<{ matches: ConversationTurn[]; nextBefore: number | null }>((resolve, reject) => {
-      const request = database.transaction("turns").objectStore("turns").index("at").openCursor(Number.isFinite(before) ? IDBKeyRange.upperBound(before, true) : null, "prev");
+      const request = database.transaction("turns").objectStore("turns").index("threadAt").openCursor(threadRange(thread, before), "prev");
       const matches: ConversationTurn[] = [];
       let scanned = 0, lastAt = 0;
       request.onsuccess = () => {
         const cursor = request.result;
         if (!cursor) { resolve({ matches, nextBefore: null }); return; }
-        if ((matches.length >= 8 || scanned >= 200) && cursor.key !== lastAt) { resolve({ matches, nextBefore: lastAt }); return; }
+        if ((matches.length >= 8 || scanned >= 200) && cursor.value.at !== lastAt) { resolve({ matches, nextBefore: lastAt }); return; }
         const turn = cursor.value as ConversationTurn;
         scanned++;
         lastAt = turn.at;
@@ -237,7 +283,7 @@ export const conversation = createRoot(() => {
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
-    if (!turn || turn.external) return "No conversation turn with that id.";
+    if (!turn || turn.thread !== (active?.thread ?? chats.selected()) || turn.external) return "No conversation turn with that id.";
     const full = JSON.stringify({ prompt: turn.prompt, messages: turn.messages, outcome: turn.outcome });
     let start = Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : 0;
     if (start > 0 && start < full.length && full.charCodeAt(start - 1) >= 0xd800 && full.charCodeAt(start - 1) <= 0xdbff && full.charCodeAt(start) >= 0xdc00 && full.charCodeAt(start) <= 0xdfff) start++;
@@ -246,5 +292,5 @@ export const conversation = createRoot(() => {
     return JSON.stringify({ id, text: full.slice(start, end), nextOffset: end < full.length ? end : null });
   }
 
-  return { turns, hasOlder, error, load, older, begin, event, messages, finish, context, search, read };
+  return { switchChat, turns, hasOlder, error, load, older, begin, event, messages, finish, context, search, read };
 });

@@ -41,7 +41,7 @@ export default function Conversation() {
       if (!restoring && scroller) follow = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 48;
     }}>
       <Show when={conversation.hasOlder()}><button class="btn-ghost small" onClick={() => void older()}>Earlier messages</button></Show>
-      <Show when={conversation.turns().length === 0}><p class="chat-empty">Build a piece together. Ask for a sound, refine it, or talk through an idea. This conversation stays on this Mac.</p></Show>
+      <Show when={conversation.turns().length === 0}><p class="chat-empty">Ask for a sound or a change to this project. Chat history stays on this Mac and is left out of shared tracks.</p></Show>
       <For each={conversation.turns()}>{(turn) => <section class="chat-turn" data-turn={turn.id} data-testid="chat-turn">
         <div class="chat-message artist"><strong>You</strong><p>{turn.prompt || "Attached reference"}</p><Show when={turn.attachments.length}><p class="chat-attachments">{turn.attachments.map((attachment) => attachment.name).join(" · ")}</p></Show></div>
         <For each={turn.events.filter((event) => event.type === "assistant" || event.type === "done" || event.type === "error")}>

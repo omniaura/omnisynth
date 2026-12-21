@@ -98,6 +98,21 @@ Epics: Electron shell (SYNTH-4), DAW engine (SYNTH-5), multimodal pipeline
 (SYNTH-6), inference providers (SYNTH-7), visuals (SYNTH-8), packaging/QA
 (SYNTH-9). Jev on Ditto Router is tracked as SYNTH-24.
 
+## Producer chats
+
+Choose **New chat** to try a different direction without changing the music.
+The picker lists this project’s chats by first message. Each remembers its
+own text draft. **New** starts a project with an empty conversation.
+
+On this Mac, reopening a library song or an unchanged desktop file at its
+saved location restores the selected chat. A moved or externally edited file
+and a shared link start fresh. Save a project before switching away if you
+want to return to its chats later.
+
+Transcripts and drafts live in local app storage. They stay out of project
+files, links and Ditto Files. Sending a prompt still sends context from that
+conversation to your chosen model provider. Chat sync is off.
+
 ## Producer shortcuts
 
 Enter or Cmd/Ctrl+Enter sends. Shift+Enter adds a line. Paste text or a

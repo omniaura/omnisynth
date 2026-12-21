@@ -31,7 +31,7 @@ export interface ToolContext {
   setView(view: "studio" | "visualizer"): void;
   saveSong(name: string): string;
   listSongs(): Array<{ name: string; key: string; bpm: number; tracks: number }>;
-  loadSong(key: string): Promise<string>;
+  loadSong(key: string, fromProducer?: boolean): Promise<string>;
   /** Optional confirmation override for destructive/external project tool actions (defaults to browser `window.confirm`, failing closed). */
   confirmProjectTool?: (message: string) => boolean;
   /** Caller label shown in the confirmation prompt (e.g. "Producer" or "An external bridge client"). */
@@ -549,7 +549,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
         return "Error: Declined in OmniSynth: the user did not approve this project action.";
       }
-      return projects.fresh();
+      return projects.fresh(ctx.projectToolActor === "Producer");
     }
     if (args.confirm !== true) return "Error: confirm=true required to replace the current project";
     if (typeof args.link !== "string" || !args.link.trim()) return "Error: project link required";
@@ -561,7 +561,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
       return "Error: Declined in OmniSynth: the user did not approve this project action.";
     }
-    return projects.paste(args.link);
+    return projects.paste(args.link, ctx.projectToolActor === "Producer");
   }
   if (name === "load_song") {
     if (typeof args.key !== "string" || !args.key.trim()) return "Error: song key required";
@@ -569,7 +569,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
       return "Error: Declined in OmniSynth: the user did not approve this project action.";
     }
-    return ctx.loadSong(args.key);
+    return ctx.loadSong(args.key, ctx.projectToolActor === "Producer");
   }
   const apply = () => applyTool(name, args, ctx);
   return TONE_EDITS.has(name) ? editTone(apply) : apply();

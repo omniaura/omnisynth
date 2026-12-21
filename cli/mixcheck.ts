@@ -167,8 +167,20 @@ function arrayMax(v: number[], fallback = -Infinity): number {
 }
 
 function readRegularManifestBounded(path: string, maxBytes: number): string {
-  const flags = constants.O_RDONLY | (process.platform === "win32" ? 0 : (constants.O_NONBLOCK ?? 0));
-  const fd = openSync(path, flags);
+  const flags =
+    constants.O_RDONLY |
+    (process.platform === "win32" ? 0 : (constants.O_NONBLOCK ?? 0)) |
+    (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+  let fd: number;
+  try {
+    fd = openSync(path, flags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP" || code === "EMLINK") {
+      throw new Error(`${basename(path)}: stems manifest symbolic links are not allowed`);
+    }
+    throw err;
+  }
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) throw new Error(`${basename(path)}: stems manifest is not a regular file`);

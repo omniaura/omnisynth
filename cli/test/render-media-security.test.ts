@@ -3194,3 +3194,115 @@ test("Pass 72: CSS comment token-fusion, Canvas2D font/drop-shadow adjacent-toke
   assert.equal(run.status, 0, `Pass 72 child test failed:\n${run.stderr}`);
   assert.match(run.stdout, /PASS72_CHILD_OK/);
 });
+
+test("Pass 85: listen clip/payload size bounds, mixcheck O_NOFOLLOW manifest read, and fd-bound atomic write permissions", async () => {
+  const { MAX_LISTEN_CLIP_BYTES, MAX_LISTEN_ROUTER_BODY_BYTES, MAX_LISTEN_SECONDS, MAX_LISTEN_TEMP_WAV_BYTES, listen } = await import("../listen.ts");
+  const { stemPaths } = await import("../mixcheck.ts");
+  const { writeOutputFileAtomic } = await import("../fs-safe.ts");
+  const { chmodSync, existsSync, mkdtempSync, writeFileSync, symlinkSync, rmSync, statSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+
+  // 1. encodeClip rejects maxSeconds > MAX_LISTEN_SECONDS.
+  assert.throws(
+    () => encodeClip([new Float32Array(16)], 8000, MAX_LISTEN_SECONDS + 1),
+    /maxSeconds must be between 0 and/,
+  );
+
+  // 2. When ffmpeg is unavailable, encodeClip rejects uncompressed WAV fallback exceeding MAX_LISTEN_CLIP_BYTES before allocating.
+  const prevFfmpeg = process.env.OMNISYNTH_FFMPEG;
+  process.env.OMNISYNTH_FFMPEG = "/nonexistent/ffmpeg-disabled-for-test";
+  try {
+    const oversizedFrames = Math.ceil((MAX_LISTEN_CLIP_BYTES + 1024) / 2);
+    assert.throws(
+      () => encodeClip([new Float32Array(oversizedFrames)], 8000, 3600),
+      /uncompressed fallback clip would be/,
+    );
+  } finally {
+    if (prevFfmpeg === undefined) delete process.env.OMNISYNTH_FFMPEG;
+    else process.env.OMNISYNTH_FFMPEG = prevFfmpeg;
+  }
+
+  // 2b. With ffmpeg available, encodeClip rejects inputs whose intermediate 16-bit WAV exceeds MAX_LISTEN_TEMP_WAV_BYTES
+  //     before allocating or writing the temporary WAV, and does not pass `-fs` to silently truncate MP3 output.
+  if (process.platform !== "win32") {
+    const fakeDir = mkdtempSync(join(tmpdir(), "omnisynth-p85-ffmpeg-"));
+    try {
+      const fakeBin = join(fakeDir, "ffmpeg");
+      const invokedFlag = join(fakeDir, "invoked.txt");
+      const capturedArgs = join(fakeDir, "args.txt");
+      writeFileSync(
+        fakeBin,
+        `#!/bin/sh\nif [ "$1" = "-version" ]; then exit 0; fi\nprintf '%s\\n' "$@" > "${capturedArgs}"\ntouch "${invokedFlag}"\nlast=""\nfor a in "$@"; do last="$a"; done\nprintf 'ID3FAKE' > "$last"\n`,
+      );
+      chmodSync(fakeBin, 0o755);
+      process.env.OMNISYNTH_FFMPEG = fakeBin;
+      // 64 channels sharing a single ~8 MiB Float32Array exceed MAX_LISTEN_TEMP_WAV_BYTES (256 MiB) in 16-bit PCM.
+      const singleCh = new Float32Array(Math.ceil((MAX_LISTEN_TEMP_WAV_BYTES - 44) / (64 * 2)) + 1);
+      const wideChannels = Array.from({ length: 64 }, () => singleCh);
+      assert.throws(
+        () => encodeClip(wideChannels, 48000, MAX_LISTEN_SECONDS),
+        /intermediate WAV would be/,
+      );
+      assert.equal(existsSync(invokedFlag), false, "oversized intermediate WAV must reject before invoking ffmpeg");
+
+      // Normal clip still encodes via ffmpeg and omits `-fs`.
+      const ok = encodeClip([new Float32Array(128)], 48000, 10);
+      assert.equal(ok.format, "mp3");
+      assert.equal(existsSync(invokedFlag), true);
+      const argsList = readFileSync(capturedArgs, "utf8").trim().split("\n");
+      assert.equal(argsList.includes("-fs"), false, "encodeClip must not pass -fs (which silently truncates long MP3 clips)");
+    } finally {
+      if (prevFfmpeg === undefined) delete process.env.OMNISYNTH_FFMPEG;
+      else process.env.OMNISYNTH_FFMPEG = prevFfmpeg;
+      rmSync(fakeDir, { recursive: true, force: true });
+    }
+  }
+
+  // 3. listen() viaRouter fails closed BEFORE base64/JSON serialization when aggregate clips exceed MAX_LISTEN_ROUTER_BODY_BYTES.
+  const bigClip = new Uint8Array(Math.ceil((MAX_LISTEN_ROUTER_BODY_BYTES * 3) / 4) + 4096);
+  await assert.rejects(
+    () =>
+      listen({
+        file: "huge.wav",
+        durationSec: 10,
+        clips: [{ label: "A", description: "big", data: bigClip, format: "wav" }],
+        focus: "all",
+        via: "router",
+      }),
+    /Router request limit/,
+  );
+
+  // 4. mixcheck readRegularManifestBounded uses O_NOFOLLOW (source check + symlinked manifest rejection).
+  const mixcheckSrc = readFileSync(resolve("cli/mixcheck.ts"), "utf8");
+  assert.match(mixcheckSrc, /constants\.O_NOFOLLOW/, "mixcheck readRegularManifestBounded must open manifests with O_NOFOLLOW");
+
+  // 5. writeOutputFileAtomic & cli/ditto.ts use fd-bound fchmodSync + O_NOFOLLOW instead of path-based chmodSync.
+  const fsSafeSrc = readFileSync(resolve("cli/fs-safe.ts"), "utf8");
+  const dittoSrc = readFileSync(resolve("cli/ditto.ts"), "utf8");
+  assert.doesNotMatch(fsSafeSrc, /\bchmodSync\(/, "cli/fs-safe.ts must not use path-based chmodSync");
+  assert.match(fsSafeSrc, /\bfchmodSync\(/, "cli/fs-safe.ts must use fd-bound fchmodSync");
+  assert.doesNotMatch(dittoSrc, /\bchmodSync\(/, "cli/ditto.ts must not use path-based chmodSync");
+  assert.match(dittoSrc, /\bfchmodSync\(/, "cli/ditto.ts must use fd-bound fchmodSync");
+
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-p85-"));
+  try {
+    const out = join(dir, "secret.txt");
+    writeOutputFileAtomic(out, "ok", { mode: 0o600 });
+    assert.equal(statSync(out).mode & 0o777, 0o600);
+    // Symlinked manifest pointing outside directory must be refused by stemPaths().
+    const outside = join(tmpdir(), `omnisynth-p85-outside-${process.pid}.json`);
+    writeFileSync(outside, JSON.stringify({ stems: [] }));
+    try {
+      const wavPath = join(dir, "mix.wav");
+      writeFileSync(wavPath, "RIFF");
+      symlinkSync(outside, join(dir, "mix.stems.json"));
+      assert.throws(() => stemPaths([dir], wavPath), /symlink|symbolic link|escape/i);
+    } finally {
+      rmSync(outside, { force: true });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

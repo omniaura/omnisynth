@@ -131,7 +131,7 @@ const protectedDefaultUserDataDirs =
 const launchServicesManaged = isLaunchServicesManagedProcess();
 const rawQaUserData = process.env.OMNISYNTH_QA_USER_DATA_DIR;
 const resolvedQaUserData =
-  (!app.isPackaged || !launchServicesManaged) && rawQaUserData
+  (!app.isPackaged || (!launchServicesManaged && !cliMode)) && rawQaUserData
     ? resolveDisposableQaProfileDir(rawQaUserData, protectedDefaultUserDataDirs)
     : null;
 const qaConsentAllowed = resolvedQaUserData !== null;

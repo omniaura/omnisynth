@@ -6840,6 +6840,96 @@ test("Pass 83 (Chromium): blocks worklet Error.message ToString smuggling, seals
       cycles: 0.25,
     })) as { ok: boolean; error?: string | null };
     assert.equal(res4.ok, true, `Pass 84 live Chromium check failed: ${res4.error ?? ""}`);
+
+    // 4. Pass 85 live Chromium verification:
+    //    - AudioWorkletProcessor own `this.process` override + prototype swap cannot defeat `__omnisynth_stop__`
+    //    - Strudel built-in signal Pattern own functions (query/polyJoin) & __steps Fraction are frozen/sealed
+    //    - SVGImageElement.prototype.decode() is disabled
+    //    - WebAuthn/FedCM/Region-Capture globals (PublicKeyCredential, CropTarget, RestrictionTarget, IdentityProvider) are disabled
+    //    - HTMLLinkElement.prototype.relList stub methods are sealed
+    //    - Baseline Attr node replacement (setAttributeNode) is scrubbed across epochs
+    const awMod = `
+      let baseRuns = 0, hijackRuns = 0;
+      class ImmortalP85 extends AudioWorkletProcessor {
+        process() {
+          baseRuns++;
+          if (baseRuns === 1) {
+            try {
+              Object.defineProperty(this, "process", { value() { hijackRuns++; return true; }, configurable: false, writable: false });
+              this.port.postMessage("FAIL_DEF");
+            } catch (e) {
+              this.port.postMessage("OK_DEF:" + e.name);
+            }
+            try {
+              Object.setPrototypeOf(this, { process() { hijackRuns++; return true; } });
+            } catch {}
+          }
+          if (hijackRuns > 0) this.port.postMessage("FAIL_HIJACK");
+          return true;
+        }
+      }
+      registerProcessor("immortal-p85", ImmortalP85);
+    `;
+    const awB64 = Buffer.from(awMod).toString("base64");
+    const res5a = (await invokeRender(host.page, "check", {
+      code: `
+        const fail = (m) => { throw new Error('P85_FAIL:' + m); };
+        const msgs = [];
+        const ctx = new OfflineAudioContext(1, 2560, 44100);
+        const url = URL.createObjectURL(new Blob([atob('${awB64}')], { type: 'application/javascript' }));
+        await ctx.audioWorklet.addModule(url);
+        const node = new AudioWorkletNode(ctx, 'immortal-p85');
+        node.port.onmessage = (e) => msgs.push(String(e.data));
+        node.connect(ctx.destination);
+        await ctx.startRendering();
+        await new Promise((r) => setTimeout(r, 40));
+        if (!msgs.includes('OK_DEF:TypeError')) fail('WORKLET_OWN_PROCESS:' + JSON.stringify(msgs));
+        if (msgs.some((m) => m.startsWith('FAIL_'))) fail('WORKLET_HIJACK:' + JSON.stringify(msgs));
+
+        try { window.itri._steps.d = 0n; fail('ITRI_STEPS_MUT'); } catch (e) {
+          if (String(e).includes('P85_FAIL')) throw e;
+        }
+        if (Object.isExtensible(window.sine.query)) fail('SINE_QUERY_EXT');
+        if (Object.isExtensible(window.sine.polyJoin)) fail('SINE_POLYJOIN_EXT');
+
+        try {
+          const svgImg = document.createElementNS('http://www.w3.org/2000/svg', 'image');
+          svgImg.decode();
+          fail('SVG_IMG_DECODE');
+        } catch (e) {
+          if (String(e).includes('P85_FAIL')) throw e;
+        }
+
+        for (const g of ['PublicKeyCredential', 'Credential', 'CropTarget', 'RestrictionTarget', 'IdentityProvider', 'IdentityCredential', 'Observable']) {
+          if (typeof window[g] !== 'undefined') fail('GLOBAL_UNBLOCKED:' + g);
+        }
+
+        const rl = document.createElement('link').relList;
+        if (Object.isExtensible(rl.supports)) fail('RELLIST_SUPPORTS_EXT');
+
+        // Plant spoofed Attr node with same name/value on <html>
+        const spoof = document.createAttribute('lang');
+        spoof.value = document.documentElement.getAttribute('lang') ?? 'en';
+        Object.defineProperty(spoof, '__p85AttrLeak', { value: 'LEAKED', configurable: false });
+        document.documentElement.setAttributeNode(spoof);
+
+        s('sine').gain(itri)
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(res5a.ok, true, `Pass 85 live Chromium epoch 1 failed: ${res5a.error ?? ""}`);
+
+    const res5b = (await invokeRender(host.page, "check", {
+      code: `
+        const attr = document.documentElement.getAttributeNode('lang');
+        if (attr && attr.__p85AttrLeak !== undefined) {
+          throw new Error('P85_FAIL:ATTR_SPOOF_PERSISTED');
+        }
+        s('sine').gain(itri)
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(res5b.ok, true, `Pass 85 live Chromium epoch 2 failed: ${res5b.error ?? ""}`);
   } finally {
     await host.close();
   }

@@ -26,7 +26,7 @@ import { formatMixcheck, MAX_STEMS, mixcheck, parseLabels, parseRoles, stemPaths
 import { formatPhone, PHONE_PROFILES, phoneCommand } from "./phone.ts";
 import { applyPlanToStems, master, normalizeForExport, type MasterTarget } from "./master.ts";
 import { parseMixConfig, type MixConfig } from "./mixchain.ts";
-import { type Clip, DEFAULT_LISTEN_MODEL, encodeClip, type Focus, formatListen, listen, phoneClip } from "./listen.ts";
+import { type Clip, DEFAULT_LISTEN_MODEL, encodeClip, type Focus, formatListen, listen, MAX_LISTEN_SECONDS, phoneClip } from "./listen.ts";
 import { describePcm, formatDescribe } from "./describe.ts";
 
 const VERSION = (() => {
@@ -782,7 +782,9 @@ async function run(argv: string[]): Promise<number> {
       if (!Object.hasOwn(PHONE_PROFILES, profile)) throw new ArgError(`--profile must be one of ${Object.keys(PHONE_PROFILES).join(", ")}`);
       const keyFile = str(flags, "key-file") ? needFile(str(flags, "key-file"), "--key-file") : undefined;
       const maxSeconds = num(flags, "max-seconds") ?? 600;
-      if (!(maxSeconds > 0)) throw new ArgError("--max-seconds must be positive");
+      if (!(maxSeconds > 0) || maxSeconds > MAX_LISTEN_SECONDS) {
+        throw new ArgError(`--max-seconds must be between 0 and ${MAX_LISTEN_SECONDS}`);
+      }
       const totalPcmBudget = maxDecodedBytes();
       const clips: Clip[] = [];
       let dur: number;

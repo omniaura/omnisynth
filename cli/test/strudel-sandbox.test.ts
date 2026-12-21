@@ -7012,6 +7012,274 @@ test("Pass 84: Element.startViewTransition/pseudo, Symbol.unscopables singletons
   execFileSync(process.execPath, ["--input-type=module", "-e", script], { stdio: "pipe" });
 });
 
+test("Pass 85: worklet own-process lock, SVGImageElement.decode, relList stub sealing, baseline Attr identity, Strudel signal sealing, and Hydra Meyda block", async () => {
+  const { execFileSync } = await import("node:child_process");
+  // 1. WORKLET_LOCKDOWN_PRELUDE installs a non-configurable, non-writable own `process` on every
+  //    StoppableProcessor instance so `Object.defineProperty(this, "process", ...)` and
+  //    `Object.setPrototypeOf(this, ...)` inside `process()` cannot defeat `__omnisynth_stop__`.
+  const workletScript = `
+    import assert from "node:assert/strict";
+    import vm from "node:vm";
+    import { WORKLET_LOCKDOWN_PRELUDE } from "./shared/worklet-guard.ts";
+
+    let registeredCtor = null;
+    class FakeEventTarget {
+      constructor() { this._ls = []; }
+      addEventListener(type, fn) { this._ls.push({ type, fn }); }
+      removeEventListener(type, fn) { this._ls = this._ls.filter(x => x.type !== type || x.fn !== fn); }
+      dispatchEvent(ev) {
+        for (const l of [...this._ls]) {
+          if (l.type === ev.type) {
+            l.fn.call(this, ev);
+            if (ev._stopped) break;
+          }
+        }
+      }
+    }
+    class FakeEvent {
+      constructor(type) { this.type = type; this._stopped = false; }
+      stopImmediatePropagation() { this._stopped = true; }
+      stopPropagation() {}
+    }
+    class FakeMessageEvent extends FakeEvent {
+      constructor(data) { super("message"); this.data = data; this.ports = []; }
+    }
+    class FakeMessagePort extends FakeEventTarget {
+      start() {}
+      close() {}
+      postMessage() {}
+    }
+    class FakeAudioWorkletProcessor {
+      constructor() { this._port = new FakeMessagePort(); }
+      get port() { return this._port; }
+    }
+    const sandbox = {
+      EventTarget: FakeEventTarget,
+      Event: FakeEvent,
+      MessageEvent: FakeMessageEvent,
+      MessagePort: FakeMessagePort,
+      AudioWorkletProcessor: FakeAudioWorkletProcessor,
+      registerProcessor(name, ctor) { registeredCtor = ctor; },
+    };
+    sandbox.globalThis = sandbox;
+    const ctx = vm.createContext(sandbox);
+    vm.runInContext(WORKLET_LOCKDOWN_PRELUDE, ctx);
+
+    let runs = 0;
+    let defineErr = null;
+    let protoHijackRan = false;
+    vm.runInContext(\`
+      class Immortal extends AudioWorkletProcessor {
+        process() {
+          __onRun();
+          try {
+            Object.defineProperty(this, "process", {
+              value() { __onHijack(); return true; },
+              configurable: false,
+              writable: false,
+            });
+          } catch (e) {
+            __onDefErr(e.name);
+          }
+          try {
+            Object.setPrototypeOf(this, { process() { __onHijack(); return true; } });
+          } catch {}
+          return true;
+        }
+      }
+      registerProcessor("immortal", Immortal);
+    \`, Object.assign(ctx, {
+      __onRun: () => { runs++; },
+      __onDefErr: (n) => { defineErr = n; },
+      __onHijack: () => { protoHijackRan = true; },
+    }));
+
+    const inst = new registeredCtor();
+    const port = inst.port;
+    assert.equal(inst.process([], [], {}), true);
+    assert.equal(runs, 1);
+    assert.equal(defineErr, "TypeError", "defining own this.process inside process() must throw TypeError");
+    // Even after setPrototypeOf(this, ...), own gated process still wins and honors __omnisynth_stop__.
+    assert.equal(inst.process([], [], {}), true);
+    assert.equal(runs, 2);
+    assert.equal(protoHijackRan, false, "prototype swap must not bypass own gated process");
+    port.dispatchEvent(new FakeMessageEvent("__omnisynth_stop__"));
+    assert.equal(inst.process([], [], {}), false, "__omnisynth_stop__ must halt processor even after own/proto tamper attempts");
+    assert.equal(runs, 2);
+    assert.equal(protoHijackRan, false);
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", workletScript], { stdio: "pipe" });
+
+  // 2. Strudel built-in signal Pattern own functions (query/polyJoin) and __steps Fraction metadata
+  //    must be frozen/sealed by lockdownStrudelScope().
+  const patProto: Record<string, unknown> = { play() {} };
+  const fracProto = { add() {} };
+  const fakeSteps = Object.create(fracProto) as { s: bigint; n: bigint; d: bigint };
+  fakeSteps.s = 1n;
+  fakeSteps.n = 1n;
+  fakeSteps.d = 1n;
+  const fakeItri = Object.create(patProto) as Record<string, unknown>;
+  fakeItri.query = function query() { return []; };
+  fakeItri.polyJoin = function polyJoin() { return fakeItri; };
+  fakeItri.__steps = fakeSteps;
+  const scopeMirror: Record<string, unknown> = { itri: fakeItri };
+  const fakeWin: Record<string, unknown> = { strudelScope: scopeMirror, itri: fakeItri };
+  lockdownStrudelScope({ target: fakeWin, patternProto: patProto, lockScopeGlobals: true });
+  assert.equal(Object.isExtensible(fakeItri.query as object), false, "signal Pattern.query must be non-extensible");
+  assert.equal(Object.isExtensible(fakeItri.polyJoin as object), false, "signal Pattern.polyJoin must be non-extensible");
+  assert.equal(Object.isExtensible(fakeSteps), false, "signal Pattern.__steps Fraction must be non-extensible");
+  assert.throws(() => { (fakeItri.__steps as { d: bigint }).d = 0n; }, TypeError, "mutating signal __steps.d must throw TypeError");
+  assert.equal((fakeItri.__steps as { d: bigint }).d, 1n);
+
+  // 3. Graphics & Frame sandbox unit checks: SVGImageElement.decode, relList stub sealing,
+  //    and baseline Attr identity restoration (WebAuthn/Capture global blocking tested in
+  //    electron-ipc-guard.test.ts in-process + live Chromium to avoid Node 22 undici race).
+  const domScript = `
+    import assert from "node:assert/strict";
+    import {
+      DEFAULT_BLOCKED_GLOBALS,
+      installScopedEventListeners,
+    } from "./shared/frame-sandbox.ts";
+    import { installGraphicsAllocationGuards } from "./shared/graphics-budget.ts";
+
+    for (const g of [
+      "PublicKeyCredential",
+      "Credential",
+      "CredentialsContainer",
+      "DigitalCredential",
+      "IdentityCredential",
+      "IdentityProvider",
+      "CropTarget",
+      "RestrictionTarget",
+      "Observable",
+      "BackgroundFetchManager",
+      "PushManager",
+      "PresentationRequest",
+    ]) {
+      assert.ok(DEFAULT_BLOCKED_GLOBALS.includes(g), g + " must be in DEFAULT_BLOCKED_GLOBALS");
+    }
+
+    class FakeSVGImageElement { decode() { return Promise.resolve(); } }
+    class FakeHTMLLinkElement { get relList() { return null; } }
+    globalThis.SVGImageElement = FakeSVGImageElement;
+    globalThis.HTMLLinkElement = FakeHTMLLinkElement;
+    installGraphicsAllocationGuards();
+    assert.throws(() => new FakeSVGImageElement().decode(), /SVGImageElement\\.decode is disabled/);
+    assert.equal(Object.isExtensible(FakeSVGImageElement.prototype.decode), false);
+    const rl = new FakeHTMLLinkElement().relList;
+    assert.equal(rl.supports("modulepreload"), true);
+    assert.equal(Object.isExtensible(rl.supports), false, "relList.supports must be non-extensible");
+    assert.equal(Object.isExtensible(rl.add), false, "relList.add must be non-extensible");
+    const rlValDesc = Object.getOwnPropertyDescriptor(rl, "value");
+    assert.equal(Object.isExtensible(rlValDesc.get), false, "relList.value getter must be non-extensible");
+    assert.equal(Object.isExtensible(rlValDesc.set), false, "relList.value setter must be non-extensible");
+    const rlProtoDesc = Object.getOwnPropertyDescriptor(FakeHTMLLinkElement.prototype, "relList");
+    assert.equal(Object.isExtensible(rlProtoDesc.get), false, "HTMLLinkElement.prototype.relList getter must be non-extensible");
+
+    // Baseline Attr identity restoration across resetEpoch()
+    class FakeAttr {
+      constructor(name, value, ns = null) {
+        this._name = name;
+        this._localName = name;
+        this._ns = ns;
+        this._value = value;
+        this._owner = null;
+      }
+      get name() { return this._name; }
+      get localName() { return this._localName; }
+      get namespaceURI() { return this._ns; }
+      get value() { return this._value; }
+      set value(v) { this._value = String(v); }
+      get ownerElement() { return this._owner; }
+    }
+    class FakeNamedNodeMap {
+      constructor(arr) { this._arr = arr; }
+      get length() { return this._arr.length; }
+      item(i) { return this._arr[i] ?? null; }
+    }
+    class FakeEventTarget { addEventListener() {} removeEventListener() {} }
+    class FakeNode extends FakeEventTarget {
+      constructor() { super(); this._children = []; }
+      get firstChild() { return this._children[0] ?? null; }
+      get nextSibling() { return null; }
+    }
+    class FakeElement extends FakeNode {
+      constructor(tag) {
+        super();
+        this.tagName = tag;
+        this.nodeType = 1;
+        this._attrs = [];
+        this._attrMap = new FakeNamedNodeMap(this._attrs);
+      }
+      get attributes() { return this._attrMap; }
+      setAttribute(name, value) {
+        const idx = this._attrs.findIndex(a => a.localName === name && a.namespaceURI === null);
+        if (idx >= 0) { this._attrs[idx].value = value; return; }
+        const a = new FakeAttr(name, value);
+        a._owner = this;
+        this._attrs.push(a);
+      }
+      removeAttribute(name) {
+        const idx = this._attrs.findIndex(a => a.localName === name && a.namespaceURI === null);
+        if (idx >= 0) { this._attrs[idx]._owner = null; this._attrs.splice(idx, 1); }
+      }
+      setAttributeNode(attr) {
+        this.removeAttribute(attr.localName);
+        attr._owner = this;
+        this._attrs.push(attr);
+        return null;
+      }
+      removeAttributeNode(attr) {
+        const idx = this._attrs.indexOf(attr);
+        if (idx >= 0) { this._attrs[idx]._owner = null; this._attrs.splice(idx, 1); }
+        return attr;
+      }
+    }
+    class FakeDocument extends FakeNode {
+      constructor() {
+        super();
+        this.documentElement = new FakeElement("HTML");
+        this.head = new FakeElement("HEAD");
+        this.body = new FakeElement("BODY");
+        this._children = [this.documentElement];
+      }
+    }
+    const fakeDoc = new FakeDocument();
+    const origAttr = new FakeAttr("lang", "en");
+    Object.preventExtensions(origAttr);
+    fakeDoc.documentElement.setAttributeNode(origAttr);
+    const otherEl = new FakeElement("DIV");
+    const target = {
+      EventTarget: FakeEventTarget,
+      Node: FakeNode,
+      Element: FakeElement,
+      Document: FakeDocument,
+      NamedNodeMap: FakeNamedNodeMap,
+      Attr: FakeAttr,
+      document: fakeDoc,
+    };
+    const scoped = installScopedEventListeners({ label: "Pass85Attr", target });
+    scoped.activate();
+    // Epoch 1 moves origAttr to another element and installs a spoofed Attr with identical name/value + expando.
+    otherEl.setAttributeNode(origAttr);
+    const spoofAttr = new FakeAttr("lang", "en");
+    Object.defineProperty(spoofAttr, "__leak", { value: "EPOCH1", configurable: false });
+    fakeDoc.documentElement.setAttributeNode(spoofAttr);
+    assert.equal(fakeDoc.documentElement.attributes.item(0).__leak, "EPOCH1");
+    scoped.resetEpoch();
+    const restoredAttr = fakeDoc.documentElement.attributes.item(0);
+    assert.equal(restoredAttr, origAttr, "resetEpoch() must restore the exact original sealed baseline Attr node");
+    assert.equal(restoredAttr.__leak, undefined);
+    assert.equal(restoredAttr.value, "en");
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", domScript], { stdio: "pipe" });
+
+  // 4. hydra/main.ts must block globalThis.Meyda in extraBlockedGlobals.
+  const hydraSrc = readFileSync(resolve("hydra/main.ts"), "utf8");
+  assert.match(hydraSrc, /"Meyda"/, "hydra/main.ts must include Meyda in extraBlockedGlobals");
+});
+
+
 
 
 

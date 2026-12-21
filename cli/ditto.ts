@@ -7,7 +7,7 @@
 import { execFile } from "node:child_process";
 import { resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../shared/ditto-cli-login.ts";
@@ -300,8 +300,18 @@ function writeEndpointCacheAtomic(path: string, content: string): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
-    writeFileSync(tmp, content, { mode: 0o600, flag: "wx" });
-    chmodSync(tmp, 0o600);
+    const createFlags =
+      constants.O_WRONLY |
+      constants.O_CREAT |
+      constants.O_EXCL |
+      (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+    const fd = openSync(tmp, createFlags, 0o600);
+    try {
+      writeFileSync(fd, content);
+      fchmodSync(fd, 0o600);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(tmp, path);
   } catch (err) {
     try {

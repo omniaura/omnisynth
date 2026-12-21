@@ -22306,4 +22306,45 @@ test("Pass 84: artifacts controller enforces PROJECT format on edition reads and
   }
 });
 
+test("Pass 85: bundled launcher scrubs OMNISYNTH_QA_USER_DATA_DIR/proxy vars & forces OMNISYNTH_INSTALL=app, packaged cliMode ignores QA profile, project-wave uses bounded no-follow read, and DittoFiles validates via readProject", () => {
+  const launcherSrc = readFileSync(resolve("build/bin/omnisynth"), "utf8");
+  assert.match(launcherSrc, /^export OMNISYNTH_INSTALL=app$/m, "build/bin/omnisynth must force OMNISYNTH_INSTALL=app");
+  for (const envName of [
+    "OMNISYNTH_QA_USER_DATA_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+  ]) {
+    assert.ok(launcherSrc.includes(envName), `build/bin/omnisynth must unset ${envName}`);
+  }
+
+  const mainSrc = readFileSync(resolve("electron/main.ts"), "utf8");
+  assert.match(
+    mainSrc,
+    /\(!app\.isPackaged \|\| \(!launchServicesManaged && !cliMode\)\) && rawQaUserData/,
+    "electron/main.ts must ignore OMNISYNTH_QA_USER_DATA_DIR in packaged cliMode",
+  );
+
+  const projectWaveSrc = readFileSync(resolve("electron/project-wave.ts"), "utf8");
+  assert.match(
+    projectWaveSrc,
+    /readRegularFileBounded\(output,\s*256 \* 1024 \* 1024,\s*\{\s*noFollow:\s*true\s*\}\)/,
+    "electron/project-wave.ts must read rendered WAV via readRegularFileBounded(..., { noFollow: true })",
+  );
+  assert.doesNotMatch(projectWaveSrc, /\bawait readFile\(output\)/);
+
+  const dittoFilesSrc = readFileSync(resolve("src/components/DittoFiles.tsx"), "utf8");
+  assert.match(
+    dittoFilesSrc,
+    /readProject\(JSON\.stringify\(file\.data\)\)/,
+    "DittoFiles.tsx must validate opened PROJECT artifacts through readProject()",
+  );
+});
+
+
 

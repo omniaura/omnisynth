@@ -5,7 +5,7 @@
  * enforces no-symlink containment when `baseDir` is provided.
  */
 import { randomBytes } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 
 function assertNotSymlinkOrSpecial(targetPath: string, displayPath: string): number | undefined {
@@ -74,11 +74,26 @@ export function writeOutputFileAtomic(
   const targetMode = opts.mode ?? existingMode;
   const tmp = `${abs}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
+    const createFlags =
+      constants.O_WRONLY |
+      constants.O_CREAT |
+      constants.O_EXCL |
+      (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
     if (targetMode !== undefined) {
-      writeFileSync(tmp, data, { flag: "wx", mode: 0o600 });
-      chmodSync(tmp, targetMode);
+      const fd = openSync(tmp, createFlags, 0o600);
+      try {
+        writeFileSync(fd, data);
+        fchmodSync(fd, targetMode);
+      } finally {
+        closeSync(fd);
+      }
     } else {
-      writeFileSync(tmp, data, { flag: "wx" });
+      const fd = openSync(tmp, createFlags, 0o666);
+      try {
+        writeFileSync(fd, data);
+      } finally {
+        closeSync(fd);
+      }
     }
     assertNotSymlinkOrSpecial(abs, targetPath);
     renameSync(tmp, abs);

@@ -76,3 +76,11 @@ test("continuous modulation is optional and independent of the sub", () => {
   for (const rate of [8,.5,3]) assert.ok(code.includes(".lpsync("+rate+").lpdepth("));
   assert.throws(()=>sketch({...voices,pulse:101}));
 });
+
+test("only graph budget errors trigger a Studio retry", async () => {
+  const { studioGraphExhausted } = await import("../render.ts");
+  const log = (label:string) => "skipped a sine event at 63.57s: " + label + " exceeds maximum audio sample budget (32000000 samples).";
+  assert.ok(studioGraphExhausted(log("AudioWorkletNode")));
+  assert.ok(studioGraphExhausted(log("AudioParam.setValueAtTime")));
+  assert.ok(!studioGraphExhausted(log("decoded WAV")));
+});

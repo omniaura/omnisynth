@@ -75,7 +75,7 @@ export default function Projects() {
         await openProject(file);
         if (edition) {
           setProducer(edition.handle);
-          history.replaceState(null, "", new URL(edition.url).pathname + new URL(edition.url).search + new URL(edition.url).hash);
+          history.replaceState(null, "", new URL(edition.url).pathname);
         }
         document.title = store.songName() + " · OmniSynth";
       });

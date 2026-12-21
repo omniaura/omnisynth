@@ -25,6 +25,7 @@ import { MAX_WAV_SAMPLE_RATE, MIN_WAV_SAMPLE_RATE, encodeWav } from "./wav.ts";
 export const DEFAULT_LISTEN_MODEL = "gemini-4-neon";
 export const MAX_LISTEN_SECONDS = 3600;
 export const MAX_LISTEN_CLIP_BYTES = 20 * 1024 * 1024;
+export const MAX_LISTEN_TEMP_WAV_BYTES = 256 * 1024 * 1024;
 export const MAX_LISTEN_ROUTER_BODY_BYTES = 25 * 1024 * 1024;
 
 export type Focus = "mix" | "arrangement" | "phone" | "all";
@@ -140,23 +141,29 @@ export function encodeClip(channels: Float32Array[], sampleRate: number, maxSeco
   const frames = Math.min(channels[0].length, Math.round(effectiveMaxSeconds * sampleRate));
   const cut = channels.map((c) => c.subarray(0, frames));
   if (!hasFfmpeg()) return { data: smallWav(cut, sampleRate), format: "wav" };
+  const tempWavBytes = 44 + frames * cut.length * 2;
+  if (tempWavBytes > MAX_LISTEN_TEMP_WAV_BYTES) {
+    throw new Error(
+      `intermediate WAV would be ${(tempWavBytes / 1024 / 1024).toFixed(1)} MiB (limit ${(MAX_LISTEN_TEMP_WAV_BYTES / 1024 / 1024).toFixed(0)} MiB); pass a smaller --max-seconds`,
+    );
+  }
+  const ffmpegBin = resolveFfmpegBin();
+  if (!ffmpegBin) return { data: smallWav(cut, sampleRate), format: "wav" };
   const dir = mkdtempSync(join(tmpdir(), "omnisynth-listen-"));
   try {
     const wav = join(dir, "in.wav");
     const mp3 = join(dir, "out.mp3");
     writeFileSync(wav, encodeWav(cut, sampleRate, 16));
     try {
-      const ffmpegBin = resolveFfmpegBin();
-      if (!ffmpegBin) return { data: smallWav(cut, sampleRate), format: "wav" };
       execFileSync(
         ffmpegBin,
         ["-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-format_whitelist", "wav", "-f", "wav", "-i", wav, "-vn", "-ac", "2", "-b:a", "128k", mp3],
         { stdio: ["ignore", "ignore", "pipe"], timeout: 120_000, killSignal: "SIGKILL", env: sanitizedChildEnv() },
       );
-      return { data: readBoundedClipFile(mp3, MAX_LISTEN_CLIP_BYTES), format: "mp3" };
     } catch {
       return { data: smallWav(cut, sampleRate), format: "wav" };
     }
+    return { data: readBoundedClipFile(mp3, MAX_LISTEN_CLIP_BYTES), format: "mp3" };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

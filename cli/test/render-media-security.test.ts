@@ -3196,10 +3196,10 @@ test("Pass 72: CSS comment token-fusion, Canvas2D font/drop-shadow adjacent-toke
 });
 
 test("Pass 85: listen clip/payload size bounds, mixcheck O_NOFOLLOW manifest read, and fd-bound atomic write permissions", async () => {
-  const { MAX_LISTEN_CLIP_BYTES, MAX_LISTEN_ROUTER_BODY_BYTES, MAX_LISTEN_SECONDS, listen } = await import("../listen.ts");
+  const { MAX_LISTEN_CLIP_BYTES, MAX_LISTEN_ROUTER_BODY_BYTES, MAX_LISTEN_SECONDS, MAX_LISTEN_TEMP_WAV_BYTES, listen } = await import("../listen.ts");
   const { stemPaths } = await import("../mixcheck.ts");
   const { writeOutputFileAtomic } = await import("../fs-safe.ts");
-  const { mkdtempSync, writeFileSync, symlinkSync, rmSync, statSync } = await import("node:fs");
+  const { chmodSync, existsSync, mkdtempSync, writeFileSync, symlinkSync, rmSync, statSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
 
@@ -3221,6 +3221,42 @@ test("Pass 85: listen clip/payload size bounds, mixcheck O_NOFOLLOW manifest rea
   } finally {
     if (prevFfmpeg === undefined) delete process.env.OMNISYNTH_FFMPEG;
     else process.env.OMNISYNTH_FFMPEG = prevFfmpeg;
+  }
+
+  // 2b. With ffmpeg available, encodeClip rejects inputs whose intermediate 16-bit WAV exceeds MAX_LISTEN_TEMP_WAV_BYTES
+  //     before allocating or writing the temporary WAV, and does not pass `-fs` to silently truncate MP3 output.
+  if (process.platform !== "win32") {
+    const fakeDir = mkdtempSync(join(tmpdir(), "omnisynth-p85-ffmpeg-"));
+    try {
+      const fakeBin = join(fakeDir, "ffmpeg");
+      const invokedFlag = join(fakeDir, "invoked.txt");
+      const capturedArgs = join(fakeDir, "args.txt");
+      writeFileSync(
+        fakeBin,
+        `#!/bin/sh\nif [ "$1" = "-version" ]; then exit 0; fi\nprintf '%s\\n' "$@" > "${capturedArgs}"\ntouch "${invokedFlag}"\nlast=""\nfor a in "$@"; do last="$a"; done\nprintf 'ID3FAKE' > "$last"\n`,
+      );
+      chmodSync(fakeBin, 0o755);
+      process.env.OMNISYNTH_FFMPEG = fakeBin;
+      // 64 channels sharing a single ~8 MiB Float32Array exceed MAX_LISTEN_TEMP_WAV_BYTES (256 MiB) in 16-bit PCM.
+      const singleCh = new Float32Array(Math.ceil((MAX_LISTEN_TEMP_WAV_BYTES - 44) / (64 * 2)) + 1);
+      const wideChannels = Array.from({ length: 64 }, () => singleCh);
+      assert.throws(
+        () => encodeClip(wideChannels, 48000, MAX_LISTEN_SECONDS),
+        /intermediate WAV would be/,
+      );
+      assert.equal(existsSync(invokedFlag), false, "oversized intermediate WAV must reject before invoking ffmpeg");
+
+      // Normal clip still encodes via ffmpeg and omits `-fs`.
+      const ok = encodeClip([new Float32Array(128)], 48000, 10);
+      assert.equal(ok.format, "mp3");
+      assert.equal(existsSync(invokedFlag), true);
+      const argsList = readFileSync(capturedArgs, "utf8").trim().split("\n");
+      assert.equal(argsList.includes("-fs"), false, "encodeClip must not pass -fs (which silently truncates long MP3 clips)");
+    } finally {
+      if (prevFfmpeg === undefined) delete process.env.OMNISYNTH_FFMPEG;
+      else process.env.OMNISYNTH_FFMPEG = prevFfmpeg;
+      rmSync(fakeDir, { recursive: true, force: true });
+    }
   }
 
   // 3. listen() viaRouter fails closed BEFORE base64/JSON serialization when aggregate clips exceed MAX_LISTEN_ROUTER_BODY_BYTES.

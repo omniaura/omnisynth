@@ -6704,7 +6704,6 @@ test("Pass 82: worklet Error.prototype.name TOCTOU, ImageBitmap.close premature 
 });
 
 test("Pass 83: worklet Error ToString smuggling, Proxy sparse array, lowercase global functions, WebGL extension prototypes, and Hydra/CLI microtask drains", async () => {
-  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
   const { estimateWorkletPayloadBytes } = await import("../../shared/graphics-budget.ts");
 
   // 1. WORKLET_LOCKDOWN_PRELUDE must block non-string Error.{name,message,stack} ToString mid-serialization

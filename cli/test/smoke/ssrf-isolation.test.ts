@@ -4458,18 +4458,7 @@ test("Pass 58: real Chromium render host seals ImageBitmap/CSSStyleSheet/DOM pro
 
     // 2. Run a Strudel check() whose Pattern.query() queues a multi-hop microtask chain attempting
     //    to register setTimeout, addEventListener, and new AudioContext() after resetCliEvalIsolation().
-    //    Capture the probe result via console before Pass 83's macrotask drain scrubs globalThis.
-    let probeFromConsole: { timer?: string; listener?: string; ctx?: string } | null = null;
-    host.page.on("console", (msg) => {
-      const text = msg.text();
-      if (text.startsWith("PASS58_PROBE:")) {
-        try {
-          probeFromConsole = JSON.parse(text.slice("PASS58_PROBE:".length)) as { timer?: string; listener?: string; ctx?: string };
-        } catch {
-          /* ignore */
-        }
-      }
-    });
+    //    Emit the probe via console.warn (captured in checkRes.logs) before Pass 83's macrotask drain scrubs globalThis.
     const escapeCode = `
       const base = s('sine');
       new Pattern((state) => {
@@ -4482,13 +4471,19 @@ test("Pass 58: real Chromium render host seals ImageBitmap/CSSStyleSheet/DOM pro
             try { window.addEventListener('error', () => {}); } catch { results.listener = 'blocked'; }
             try { new AudioContext(); } catch { results.ctx = 'blocked'; }
             globalThis.__postResetProbe = results;
-            console.log('PASS58_PROBE:' + JSON.stringify(results));
+            console.warn('PASS58_PROBE:' + JSON.stringify(results));
           });
         return base.query(state);
       });
     `;
-    const checkRes = (await invokeRender(host.page, "check", { code: escapeCode, cycles: 1 })) as { ok: boolean; error?: string | null };
+    const checkRes = (await invokeRender(host.page, "check", { code: escapeCode, cycles: 1 })) as {
+      ok: boolean;
+      error?: string | null;
+      logs?: string[];
+    };
     assert.equal(checkRes.ok, true, `check() with benign base pattern should succeed: ${checkRes.error ?? ""}`);
+    const probeLine = (checkRes.logs ?? []).find((l) => l.startsWith("PASS58_PROBE:"));
+    const probeFromLog = probeLine ? (JSON.parse(probeLine.slice("PASS58_PROBE:".length)) as { timer?: string; listener?: string; ctx?: string }) : null;
 
     // Wait a tick in Node for any escaped timer/microtask to settle, then verify all 3 post-reset actions
     // were blocked, WindowProperties Symbol was scrubbed, AND the multi-hop microtask global was scrubbed.
@@ -4505,8 +4500,8 @@ test("Pass 58: real Chromium render host seals ImageBitmap/CSSStyleSheet/DOM pro
     assert.equal(postCheck.wpScrubbed, true, "WindowProperties Symbol key must be scrubbed on reset");
     assert.equal(postCheck.timerFired, false, "post-reset microtask must not schedule a firing setTimeout");
     assert.equal(postCheck.probe, null, "post-reset multi-hop microtask global must be scrubbed before check() returns");
-    assert.ok(probeFromConsole && typeof probeFromConsole === "object", "escape-probe microtask must have run during check()");
-    const p = probeFromConsole as { timer?: string; listener?: string; ctx?: string };
+    assert.ok(probeFromLog && typeof probeFromLog === "object", "escape-probe microtask must have run during check()");
+    const p = probeFromLog as { timer?: string; listener?: string; ctx?: string };
     assert.equal(p.timer, "blocked", "post-reset microtask setTimeout must be blocked");
     assert.equal(p.listener, "blocked", "post-reset microtask addEventListener must be blocked");
     assert.equal(p.ctx, "blocked", "post-reset microtask new AudioContext() must be blocked");

@@ -116,7 +116,14 @@ try {
     return { parentBlocked, privilegedBridgeAbsent: typeof window.omnisynth === "undefined" };
   }), { parentBlocked: true, privilegedBridgeAbsent: true });
   // Save/load must retain both projects without auto-playing imported code.
-  const key = (await tool("save_song", { name: "Strudel coexistence QA" })).match(/Saved as (.*)\./)[1];
+  const acceptDialog = (dialog) => dialog.accept();
+  page.on("dialog", acceptDialog);
+  let key;
+  try {
+    key = (await tool("save_song", { name: "Strudel coexistence QA", confirm: true })).match(/Saved as (.*)\./)[1];
+  } finally {
+    page.off("dialog", acceptDialog);
+  }
   page.once("dialog", (dialog) => dialog.accept());
   await tool("load_song", { key, confirm: true });
   const restored = await state();

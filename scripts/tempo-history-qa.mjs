@@ -72,7 +72,14 @@ export async function checkTempoHistory(page, tool) {
   await undo.click();
   await waitBpm(192);
 
-  const saved = /Saved as (.*)\./.exec(await call("save_song", { name: "Tempo QA" }))[1];
+  const acceptDialog = (dialog) => dialog.accept();
+  page.on("dialog", acceptDialog);
+  let saved;
+  try {
+    saved = /Saved as (.*)\./.exec(await call("save_song", { name: "Tempo QA", confirm: true }))[1];
+  } finally {
+    page.off("dialog", acceptDialog);
+  }
   await call("stop");
   page.once("dialog", (dialog) => dialog.accept());
   await call("load_song", { key: saved, confirm: true });
@@ -110,7 +117,13 @@ export async function checkTempoHistory(page, tool) {
   await redo.click();
   await section.waitFor();
 
-  const toneKey = /Saved as (.*)\./.exec(await call("save_song", { name: "Tone History QA" }))[1];
+  page.on("dialog", acceptDialog);
+  let toneKey;
+  try {
+    toneKey = /Saved as (.*)\./.exec(await call("save_song", { name: "Tone History QA", confirm: true }))[1];
+  } finally {
+    page.off("dialog", acceptDialog);
+  }
   await call("set_bpm", { bpm: 111 });
   page.once("dialog", (dialog) => dialog.accept());
   await call("load_song", { key: toneKey, confirm: true });

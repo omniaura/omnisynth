@@ -6899,28 +6899,22 @@ test("Pass 83: worklet Error ToString smuggling, Proxy sparse array, lowercase g
   assert.match(renderPageSrc, /await drainAndResetCliEvalIsolation\(\);\s*\n\s*if \(haps\.length > MAX_PAGE_HAPS\)/);
 });
 
-test("Pass 84: Element.startViewTransition/pseudo, Symbol.unscopables singletons, computedStyleMap baseline sealing, and webkit Fullscreen aliases", async () => {
+test("Pass 84: Element.startViewTransition/pseudo, Symbol.unscopables singletons, and computedStyleMap baseline sealing", async () => {
   const { execFileSync } = await import("node:child_process");
   const frameSandboxUrl = JSON.stringify(new URL("../../shared/frame-sandbox.ts", import.meta.url).href);
   const strudelSandboxUrl = JSON.stringify(new URL("../../shared/strudel-sandbox.ts", import.meta.url).href);
 
-  // Run in an isolated Node ESM subprocess so locking built-in prototypes does not affect sibling tests.
+  // Run in an isolated Node ESM subprocess so locking Array.prototype[Symbol.unscopables]
+  // does not affect sibling tests. Do not call installUntrustedFrameSandbox here (tested in
+  // electron-ipc-guard.test.ts and live Chromium) so Node 22's undici lazyllhttp never races
+  // with disabling globalThis.WebAssembly during subprocess startup.
   const script = `
     import assert from "node:assert/strict";
-
-    // Remove Node 22's lazy undici getters BEFORE dynamically importing strudel-sandbox.ts
-    // (which reads \`typeof fetch\`) so Node's async \`lazyllhttp\` loader never starts before
-    // \`installUntrustedFrameSandbox()\` disables \`globalThis.WebAssembly\`.
-    for (const k of ["WebSocket", "EventSource", "fetch", "Response", "Request", "Headers", "FormData", "CloseEvent"]) {
-      try { delete globalThis[k]; } catch {}
-    }
-
-    const {
-      installUntrustedFrameSandbox,
+    import {
       installScopedEventListeners,
       installGlobalDefineGuard,
-    } = await import(${frameSandboxUrl});
-    const { lockSandboxBuiltins } = await import(${strudelSandboxUrl});
+    } from ${frameSandboxUrl};
+    import { lockSandboxBuiltins } from ${strudelSandboxUrl};
 
     class FakeEventTarget {
       addEventListener() {}
@@ -6948,10 +6942,6 @@ test("Pass 84: Element.startViewTransition/pseudo, Symbol.unscopables singletons
       pseudo() { return new FakeCSSPseudoElement(); }
       animate() { return {}; }
       getAnimations() { return [{}]; }
-      requestFullscreen() { return Promise.resolve(); }
-      webkitRequestFullscreen() { return Promise.resolve(); }
-      webkitRequestFullScreen() { return Promise.resolve(); }
-      requestPointerLock() {}
     }
     Object.defineProperty(FakeElement.prototype, Symbol.unscopables, {
       value: { before: true, after: true },
@@ -6963,15 +6953,9 @@ test("Pass 84: Element.startViewTransition/pseudo, Symbol.unscopables singletons
       body = new FakeElement();
       documentElement = new FakeElement();
       childNodes = [];
-      exitFullscreen() {}
-      webkitExitFullscreen() {}
-      webkitCancelFullScreen() {}
-      exitPointerLock() {}
-      webkitExitPointerLock() {}
       startViewTransition() { return {}; }
       getAnimations() { return [{}]; }
     }
-    FakeDocument.prototype.cookie = "";
     Object.defineProperty(FakeDocument.prototype, Symbol.unscopables, {
       value: { append: true },
       writable: true,
@@ -6981,33 +6965,30 @@ test("Pass 84: Element.startViewTransition/pseudo, Symbol.unscopables singletons
     fakeDoc.documentElement.childNodes = [fakeDoc.body];
     fakeDoc.childNodes = [fakeDoc.documentElement];
 
-    globalThis.EventTarget = FakeEventTarget;
-    globalThis.Element = FakeElement;
-    globalThis.Document = FakeDocument;
-    globalThis.CSSPseudoElement = FakeCSSPseudoElement;
-    globalThis.StylePropertyMapReadOnly = FakeStylePropertyMapReadOnly;
-    globalThis.document = fakeDoc;
+    const target = {
+      Array,
+      EventTarget: FakeEventTarget,
+      Element: FakeElement,
+      Document: FakeDocument,
+      CSSPseudoElement: FakeCSSPseudoElement,
+      StylePropertyMapReadOnly: FakeStylePropertyMapReadOnly,
+      document: fakeDoc,
+    };
 
-    installUntrustedFrameSandbox({ label: "Pass84", disableWorklets: true });
-    const listeners = installScopedEventListeners({ label: "Pass84", target: globalThis });
+    const listeners = installScopedEventListeners({ label: "Pass84", target });
     listeners.activate();
-    const guard = installGlobalDefineGuard({ label: "Pass84", target: globalThis });
-    lockSandboxBuiltins({ target: globalThis });
+    const guard = installGlobalDefineGuard({ label: "Pass84", target });
+    lockSandboxBuiltins({ target, includeIterators: false });
 
     // 1. Element.prototype.startViewTransition & pseudo, plus CSSPseudoElement methods, must throw / return [].
-    assert.throws(() => fakeDoc.body.startViewTransition(), /disables Element\.prototype\.startViewTransition/i);
-    assert.throws(() => fakeDoc.body.pseudo("::before"), /disables Element\.prototype\.pseudo/i);
-    assert.throws(() => FakeCSSPseudoElement.prototype.pseudo.call({}), /disables CSSPseudoElement\.prototype\.pseudo/i);
-    assert.throws(() => FakeCSSPseudoElement.prototype.startViewTransition.call({}), /disables CSSPseudoElement\.prototype\.startViewTransition/i);
-    assert.throws(() => FakeCSSPseudoElement.prototype.animate.call({}), /disables CSSPseudoElement\.prototype\.animate/i);
+    assert.throws(() => fakeDoc.body.startViewTransition(), /disables Element\\.prototype\\.startViewTransition/i);
+    assert.throws(() => fakeDoc.body.pseudo("::before"), /disables Element\\.prototype\\.pseudo/i);
+    assert.throws(() => FakeCSSPseudoElement.prototype.pseudo.call({}), /disables CSSPseudoElement\\.prototype\\.pseudo/i);
+    assert.throws(() => FakeCSSPseudoElement.prototype.startViewTransition.call({}), /disables CSSPseudoElement\\.prototype\\.startViewTransition/i);
+    assert.throws(() => FakeCSSPseudoElement.prototype.animate.call({}), /disables CSSPseudoElement\\.prototype\\.animate/i);
     assert.deepEqual(FakeCSSPseudoElement.prototype.getAnimations.call({}), []);
 
-    // 2. Legacy WebKit fullscreen/pointerlock aliases must throw.
-    assert.throws(() => fakeDoc.body.webkitRequestFullScreen(), /webkitRequestFullScreen is disabled/i);
-    assert.throws(() => fakeDoc.webkitCancelFullScreen(), /webkitCancelFullScreen is disabled/i);
-    assert.throws(() => fakeDoc.webkitExitPointerLock(), /webkitExitPointerLock is disabled/i);
-
-    // 3. [Symbol.unscopables] singletons on Array, Element, and Document prototypes must be frozen & non-extensible.
+    // 2. [Symbol.unscopables] singletons on Array, Element, and Document prototypes must be frozen & non-extensible.
     for (const proto of [Array.prototype, FakeElement.prototype, FakeDocument.prototype]) {
       const u = proto[Symbol.unscopables];
       assert.ok(u && typeof u === "object");
@@ -7020,7 +7001,7 @@ test("Pass 84: Element.startViewTransition/pseudo, Symbol.unscopables singletons
       assert.throws(() => { u.__persist = "E1"; }, TypeError);
     }
 
-    // 4. Baseline element computedStyleMap() singletons must be non-extensible and guarded against defineProperty.
+    // 3. Baseline element computedStyleMap() singletons must be non-extensible and guarded against defineProperty.
     for (const el of [fakeDoc.documentElement, fakeDoc.body]) {
       const csm = el.computedStyleMap();
       assert.equal(Object.isExtensible(csm), false, "baseline computedStyleMap() must be sealed");

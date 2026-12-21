@@ -22272,6 +22272,38 @@ test("Pass 84: artifacts controller enforces PROJECT format on edition reads and
   };
   const valid = (await controller({ action: "edition", id: "share-proj-1" })) as { format: string };
   assert.equal(valid.format, "music.omnisynth.project");
+
+  // Legacy WebKit capital-S fullscreen and pointerlock aliases must also be disabled in installUntrustedFrameSandbox().
+  class FakeDoc {
+    exitFullscreen() {}
+    webkitExitFullscreen() {}
+    webkitCancelFullScreen() {}
+    exitPointerLock() {}
+    webkitExitPointerLock() {}
+  }
+  class FakeEl {
+    requestFullscreen() {}
+    webkitRequestFullscreen() {}
+    webkitRequestFullScreen() {}
+    requestPointerLock() {}
+  }
+  const prevDoc = (globalThis as Record<string, unknown>).Document;
+  const prevEl = (globalThis as Record<string, unknown>).Element;
+  try {
+    Object.defineProperty(globalThis, "Document", { value: FakeDoc, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "Element", { value: FakeEl, configurable: true, writable: true });
+    installUntrustedFrameSandbox({ label: "Pass84 frame" });
+    const d = new FakeDoc();
+    const e = new FakeEl();
+    assert.throws(() => e.webkitRequestFullScreen(), /webkitRequestFullScreen is disabled in Pass84 frame/);
+    assert.throws(() => d.webkitCancelFullScreen(), /webkitCancelFullScreen is disabled in Pass84 frame/);
+    assert.throws(() => d.webkitExitPointerLock(), /webkitExitPointerLock is disabled in Pass84 frame/);
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).Document;
+    else Object.defineProperty(globalThis, "Document", { value: prevDoc, configurable: true, writable: true });
+    if (prevEl === undefined) delete (globalThis as Record<string, unknown>).Element;
+    else Object.defineProperty(globalThis, "Element", { value: prevEl, configurable: true, writable: true });
+  }
 });
 
 

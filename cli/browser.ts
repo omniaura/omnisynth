@@ -340,7 +340,25 @@ export function initScript(seed: number): string {
     }
     _sealBlockedProto(RemotePlayback.prototype);
   }
-  for (const blockedCtorName of ["SharedStorage", "SharedStorageWorklet", "IdleDetector", "Sensor"]) {
+  for (const blockedCtorName of [
+    "SharedStorage",
+    "SharedStorageWorklet",
+    "IdleDetector",
+    "Sensor",
+    "PublicKeyCredential",
+    "Credential",
+    "CredentialsContainer",
+    "DigitalCredential",
+    "IdentityCredential",
+    "IdentityProvider",
+    "CropTarget",
+    "RestrictionTarget",
+    "Observable",
+    "BackgroundFetchManager",
+    "PushManager",
+    "PresentationRequest",
+    "ElementImage",
+  ]) {
     const blockedCtor = globalThis[blockedCtorName];
     const blockedProto = typeof blockedCtor === "function" ? blockedCtor.prototype : null;
     if (blockedProto && typeof blockedProto === "object") {
@@ -360,6 +378,24 @@ export function initScript(seed: number): string {
         } catch {}
       }
       _sealBlockedProto(blockedProto);
+    }
+    if (typeof blockedCtor === "function") {
+      const staticKeys = _reflectOwnKeys(blockedCtor);
+      for (let si = 0; si < staticKeys.length; si++) {
+        const sk = staticKeys[si];
+        if (typeof sk !== "string" || sk === "prototype" || sk === "name" || sk === "length") continue;
+        const sd = _getOwnProp(blockedCtor, sk);
+        if (!sd || sd.configurable === false || typeof sd.value !== "function") continue;
+        try {
+          _defineProperty(blockedCtor, sk, {
+            configurable: false,
+            writable: false,
+            enumerable: sd.enumerable !== undefined ? sd.enumerable : true,
+            value() { throw new Error(blockedCtorName + "." + sk + " is disabled in the render host."); },
+          });
+        } catch {}
+      }
+      _sealBlockedProto(blockedCtor);
     }
   }
   // Disable WebRTC, Worker, WebAssembly, WebCodecs, network transports, persistent storage, and picker constructors
@@ -644,11 +680,11 @@ export function initScript(seed: number): string {
   }
   // Block child-frame creation (about:blank iframes regain unpatched realms), DOM insertion of <link>
   // resource hints (dns-prefetch/preconnect bypass CSP and route() interception), and raw HTML injection APIs.
-  const BLOCKED_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe", "script", "meta", "base", "audio", "video"]);
+  const BLOCKED_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe", "script", "meta", "base", "audio", "video", "install", "camera", "microphone", "geolocation", "usermedia", "permission"]);
   const BLOCKED_SVG_TAGS = new Set(["use", "filter", "foreignobject", "pattern", "mask", "marker", "clippath", "view", "set", "animate", "animatetransform", "animatemotion", "animatecolor"]);
   const SVG_NS_URI = "http://www.w3.org/2000/svg";
-  const BLOCKED_INSERT_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe", "script", "meta", "base", "audio", "video", "link"]);
-  const BLOCKED_SEL = "iframe,frame,object,embed,portal,fencedframe,script,meta,base,audio,video,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,SCRIPT,META,BASE,AUDIO,VIDEO,LINK";
+  const BLOCKED_INSERT_TAGS = new Set(["iframe", "frame", "object", "embed", "portal", "fencedframe", "script", "meta", "base", "audio", "video", "install", "camera", "microphone", "geolocation", "usermedia", "permission", "link"]);
+  const BLOCKED_SEL = "iframe,frame,object,embed,portal,fencedframe,script,meta,base,audio,video,install,camera,microphone,geolocation,usermedia,permission,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,SCRIPT,META,BASE,AUDIO,VIDEO,INSTALL,CAMERA,MICROPHONE,GEOLOCATION,USERMEDIA,PERMISSION,LINK";
   const isBlockedTag = (name) => {
     const lower = _reflectApply(_toLower, name, []);
     const colon = _reflectApply(_lastIndexOf, lower, [":"]);
@@ -718,6 +754,28 @@ export function initScript(seed: number): string {
     lockDisabledMethod(ShadowRoot.prototype, "setHTMLUnsafe", "ShadowRoot.setHTMLUnsafe");
     lockDisabledMethod(ShadowRoot.prototype, "setHTML", "ShadowRoot.setHTML");
     lockHtmlMethodsMatching(ShadowRoot.prototype, "ShadowRoot");
+  }
+  if (typeof CharacterData !== "undefined") {
+    for (const m of [
+      "beforeHTML",
+      "beforeHTMLUnsafe",
+      "afterHTML",
+      "afterHTMLUnsafe",
+      "replaceWithHTML",
+      "replaceWithHTMLUnsafe",
+      "streamBeforeHTML",
+      "streamBeforeHTMLUnsafe",
+      "streamAfterHTML",
+      "streamAfterHTMLUnsafe",
+      "streamReplaceWithHTML",
+      "streamReplaceWithHTMLUnsafe",
+    ]) {
+      lockDisabledMethod(CharacterData.prototype, m, "CharacterData." + m);
+    }
+    lockHtmlMethodsMatching(CharacterData.prototype, "CharacterData");
+  }
+  if (typeof DocumentType !== "undefined") {
+    lockHtmlMethodsMatching(DocumentType.prototype, "DocumentType");
   }
   if (typeof Document !== "undefined") {
     lockDisabledMethod(Document, "parseHTMLUnsafe", "Document.parseHTMLUnsafe");
@@ -798,6 +856,26 @@ export function initScript(seed: number): string {
   }
   if (typeof HTMLCanvasElement !== "undefined") {
     lockDisabledMethod(HTMLCanvasElement.prototype, "captureStream", "HTMLCanvasElement.captureStream");
+    lockDisabledMethod(HTMLCanvasElement.prototype, "captureElementImage", "HTMLCanvasElement.captureElementImage");
+    lockDisabledMethod(HTMLCanvasElement.prototype, "requestPaint", "HTMLCanvasElement.requestPaint");
+    lockDisabledMethod(HTMLCanvasElement.prototype, "updateElementGeometry", "HTMLCanvasElement.updateElementGeometry");
+    lockDisabledMethod(HTMLCanvasElement.prototype, "clearElementGeometry", "HTMLCanvasElement.clearElementGeometry");
+  }
+  if (typeof OffscreenCanvas !== "undefined") {
+    lockDisabledMethod(OffscreenCanvas.prototype, "updateElementGeometry", "OffscreenCanvas.updateElementGeometry");
+    lockDisabledMethod(OffscreenCanvas.prototype, "clearElementGeometry", "OffscreenCanvas.clearElementGeometry");
+  }
+  if (typeof CanvasRenderingContext2D !== "undefined") {
+    lockDisabledMethod(CanvasRenderingContext2D.prototype, "drawElementImage", "CanvasRenderingContext2D.drawElementImage");
+  }
+  if (typeof OffscreenCanvasRenderingContext2D !== "undefined") {
+    lockDisabledMethod(OffscreenCanvasRenderingContext2D.prototype, "drawElementImage", "OffscreenCanvasRenderingContext2D.drawElementImage");
+  }
+  if (typeof WebGLRenderingContext !== "undefined") {
+    lockDisabledMethod(WebGLRenderingContext.prototype, "texElementSubImage2D", "WebGLRenderingContext.texElementSubImage2D");
+  }
+  if (typeof WebGL2RenderingContext !== "undefined") {
+    lockDisabledMethod(WebGL2RenderingContext.prototype, "texElementSubImage2D", "WebGL2RenderingContext.texElementSubImage2D");
   }
   if (typeof HTMLMediaElement !== "undefined") {
     lockDisabledMethod(HTMLMediaElement.prototype, "captureStream", "HTMLMediaElement.captureStream");

@@ -223,6 +223,12 @@ export const BLOCKED_SANDBOX_TAGS: ReadonlySet<string> = new Set([
   "base",
   "audio",
   "video",
+  "install",
+  "camera",
+  "microphone",
+  "geolocation",
+  "usermedia",
+  "permission",
 ]);
 
 export const BLOCKED_SANDBOX_SVG_TAGS: ReadonlySet<string> = new Set([
@@ -261,7 +267,7 @@ export const BLOCKED_SANDBOX_INSERTION_TAGS: ReadonlySet<string> = new Set([
 ]);
 
 const BLOCKED_TAG_SELECTOR =
-  "iframe,frame,object,embed,portal,fencedframe,script,meta,base,audio,video,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,SCRIPT,META,BASE,AUDIO,VIDEO,LINK";
+  "iframe,frame,object,embed,portal,fencedframe,script,meta,base,audio,video,install,camera,microphone,geolocation,usermedia,permission,link,IFRAME,FRAME,OBJECT,EMBED,PORTAL,FENCEDFRAME,SCRIPT,META,BASE,AUDIO,VIDEO,INSTALL,CAMERA,MICROPHONE,GEOLOCATION,USERMEDIA,PERMISSION,LINK";
 
 export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "RTCPeerConnection",
@@ -415,6 +421,9 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "BackgroundFetchManager",
   "PushManager",
   "PresentationRequest",
+  // HTML-in-Canvas unbudgeted ElementImage & TrustedHTML parser options (Chromium 160+)
+  "ElementImage",
+  "TrustedHTMLParserOptions",
 ];
 
 /**
@@ -1010,6 +1019,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     "BackgroundFetchManager",
     "PushManager",
     "PresentationRequest",
+    "ElementImage",
   ] as const) {
     const blockedCtor = (globalThis as Record<string, unknown>)[blockedCtorName];
     const blockedProto =
@@ -1677,6 +1687,29 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     }
     disableHtmlMethodsMatching(srProto, "ShadowRoot");
   }
+  if (typeof CharacterData !== "undefined") {
+    const cdProto = CharacterData.prototype;
+    for (const m of [
+      "beforeHTML",
+      "beforeHTMLUnsafe",
+      "afterHTML",
+      "afterHTMLUnsafe",
+      "replaceWithHTML",
+      "replaceWithHTMLUnsafe",
+      "streamBeforeHTML",
+      "streamBeforeHTMLUnsafe",
+      "streamAfterHTML",
+      "streamAfterHTMLUnsafe",
+      "streamReplaceWithHTML",
+      "streamReplaceWithHTMLUnsafe",
+    ]) {
+      disableMethod(cdProto, m, `CharacterData.${m}`);
+    }
+    disableHtmlMethodsMatching(cdProto, "CharacterData");
+  }
+  if (typeof DocumentType !== "undefined") {
+    disableHtmlMethodsMatching(DocumentType.prototype, "DocumentType");
+  }
   if (typeof Document !== "undefined") {
     disableMethod(Document, "parseHTMLUnsafe", "Document.parseHTMLUnsafe");
     disableMethod(Document, "parseHTML", "Document.parseHTML");
@@ -1801,6 +1834,30 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
   }
   if (typeof HTMLCanvasElement !== "undefined") {
     disableMethod(HTMLCanvasElement.prototype, "captureStream", "HTMLCanvasElement.captureStream");
+    disableMethod(HTMLCanvasElement.prototype, "captureElementImage", "HTMLCanvasElement.captureElementImage");
+    disableMethod(HTMLCanvasElement.prototype, "requestPaint", "HTMLCanvasElement.requestPaint");
+    disableMethod(HTMLCanvasElement.prototype, "updateElementGeometry", "HTMLCanvasElement.updateElementGeometry");
+    disableMethod(HTMLCanvasElement.prototype, "clearElementGeometry", "HTMLCanvasElement.clearElementGeometry");
+  }
+  if (typeof OffscreenCanvas !== "undefined") {
+    disableMethod(OffscreenCanvas.prototype, "updateElementGeometry", "OffscreenCanvas.updateElementGeometry");
+    disableMethod(OffscreenCanvas.prototype, "clearElementGeometry", "OffscreenCanvas.clearElementGeometry");
+  }
+  if (typeof CanvasRenderingContext2D !== "undefined") {
+    disableMethod(CanvasRenderingContext2D.prototype, "drawElementImage", "CanvasRenderingContext2D.drawElementImage");
+  }
+  if (typeof OffscreenCanvasRenderingContext2D !== "undefined") {
+    disableMethod(
+      OffscreenCanvasRenderingContext2D.prototype,
+      "drawElementImage",
+      "OffscreenCanvasRenderingContext2D.drawElementImage",
+    );
+  }
+  if (typeof WebGLRenderingContext !== "undefined") {
+    disableMethod(WebGLRenderingContext.prototype, "texElementSubImage2D", "WebGLRenderingContext.texElementSubImage2D");
+  }
+  if (typeof WebGL2RenderingContext !== "undefined") {
+    disableMethod(WebGL2RenderingContext.prototype, "texElementSubImage2D", "WebGL2RenderingContext.texElementSubImage2D");
   }
   if (typeof HTMLMediaElement !== "undefined") {
     disableMethod(HTMLMediaElement.prototype, "captureStream", "HTMLMediaElement.captureStream");

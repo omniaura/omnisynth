@@ -1057,4 +1057,171 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       store.setBrief(origBrief);
     }
   });
+
+  test("Pass 87: save_song overwrite and load_song require confirm=true and interactive approval in Producer and bridge", async () => {
+    const { executeTool, formatProjectToolConfirm } = await import("../agent/tools");
+    const { confirmBridgeToolCall, installBridgeHandlers } = await import("../lib/bridge");
+    const { engine } = await import("./engine");
+
+    const origInit = engine.init.bind(engine);
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const prevLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+    const storageMap = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => (storageMap.has(k) ? storageMap.get(k)! : null),
+      setItem: (k: string, v: string) => { storageMap.set(k, String(v)); },
+      removeItem: (k: string) => { storageMap.delete(k); },
+    };
+
+    try {
+      engine.init = async () => {};
+      (globalThis as Record<string, unknown>).localStorage = fakeStorage;
+      delete (globalThis as Record<string, unknown>).window;
+
+      const savedSongs = [{ key: "omnisynth.song.existing", name: "Existing Track", bpm: 120, tracks: 2 }];
+      storageMap.set("omnisynth.songs", JSON.stringify(["omnisynth.song.existing"]));
+      storageMap.set(
+        "omnisynth.song.existing",
+        JSON.stringify({ version: 3, name: "Existing Track", bpm: 120, tracks: [], sections: [], arrangement: [] }),
+      );
+
+      let saveCalls = 0;
+      let loadCalls = 0;
+      const baseCtx = {
+        setVisuals: () => {},
+        getVisuals: () => "",
+        setView: () => {},
+        saveSong: (name: string) => {
+          saveCalls++;
+          return `omnisynth.song.${name.toLowerCase().replace(/\s+/g, "-")}`;
+        },
+        listSongs: () => savedSongs,
+        loadSong: async (key: string) => {
+          loadCalls++;
+          return `Loaded ${key}`;
+        },
+      };
+
+      // 1. Saving under a brand-new name succeeds without confirmation.
+      const freshSave = await executeTool("save_song", { name: "Brand New Track" }, baseCtx);
+      assert.match(freshSave, /^Saved as omnisynth\.song\.brand-new-track\.$/);
+      assert.equal(saveCalls, 1);
+
+      // 2. Overwriting an existing saved song requires confirm=true AND interactive approval (fails closed without window.confirm).
+      const overwriteNoConfirm = await executeTool("save_song", { name: "Existing Track" }, baseCtx);
+      assert.match(overwriteNoConfirm, /^Error: confirm=true required to overwrite existing saved song/);
+      assert.equal(saveCalls, 1);
+
+      const overwriteFailClosed = await executeTool("save_song", { name: "Existing Track", confirm: true }, baseCtx);
+      assert.match(overwriteFailClosed, /^Error: Declined in OmniSynth/);
+      assert.equal(saveCalls, 1);
+
+      let overwritePrompt = "";
+      const overwriteDeclined = await executeTool(
+        "save_song",
+        { name: "Existing Track", confirm: true },
+        { ...baseCtx, confirmProjectTool: (m) => { overwritePrompt = m; return false; } },
+      );
+      assert.match(overwriteDeclined, /^Error: Declined in OmniSynth/);
+      assert.match(overwritePrompt, /overwrite the existing saved song "Existing Track"/);
+      assert.match(overwritePrompt, /cannot be undone/i);
+      assert.equal(saveCalls, 1);
+
+      const overwriteApproved = await executeTool(
+        "save_song",
+        { name: "Existing Track", confirm: true },
+        { ...baseCtx, confirmProjectTool: () => true },
+      );
+      assert.match(overwriteApproved, /^Saved as /);
+      assert.equal(saveCalls, 2);
+
+      // 3. load_song requires confirm=true AND interactive approval (fails closed without window.confirm).
+      const loadNoConfirm = await executeTool("load_song", { key: "omnisynth.song.existing" }, baseCtx);
+      assert.match(loadNoConfirm, /^Error: confirm=true required to replace the current project/);
+      assert.equal(loadCalls, 0);
+
+      const loadFailClosed = await executeTool("load_song", { key: "omnisynth.song.existing", confirm: true }, baseCtx);
+      assert.match(loadFailClosed, /^Error: Declined in OmniSynth/);
+      assert.equal(loadCalls, 0);
+
+      let loadPrompt = "";
+      const loadApproved = await executeTool(
+        "load_song",
+        { key: "omnisynth.song.existing", confirm: true },
+        { ...baseCtx, confirmProjectTool: (m) => { loadPrompt = m; return true; } },
+      );
+      assert.equal(loadApproved, "Loaded omnisynth.song.existing");
+      assert.match(loadPrompt, /load saved song "omnisynth\.song\.existing" and replace the current project/);
+      assert.equal(loadCalls, 1);
+
+      // 4. Control and BiDi characters are stripped from load_song and save_song confirmation prompts.
+      const sanitizedLoadPrompt = formatProjectToolConfirm("load_song", {
+        key: "omnisynth.song.a\u202e\u0085\nb",
+        confirm: true,
+      });
+      assert.ok(sanitizedLoadPrompt && !/[\u202e\u0085\n]/.test(sanitizedLoadPrompt));
+      const sanitizedSavePrompt = formatProjectToolConfirm("save_song", {
+        name: "Track\u202e\u0085\n1",
+        overwrite: true,
+        confirm: true,
+      });
+      assert.ok(sanitizedSavePrompt && !/[\u202e\u0085\n]/.test(sanitizedSavePrompt));
+
+      // 5. Bridge confirmBridgeToolCall & installBridgeHandlers enforce confirmation on load_song & save_song overwrite.
+      assert.throws(
+        () => confirmBridgeToolCall("load_song", { key: "omnisynth.song.existing", confirm: true }),
+        /Declined in OmniSynth/,
+        "bridge load_song must fail closed without user confirmation",
+      );
+      assert.throws(
+        () => confirmBridgeToolCall("save_song", { name: "Existing Track", confirm: true }),
+        /Declined in OmniSynth/,
+        "bridge save_song overwrite must fail closed without user confirmation",
+      );
+      // Brand-new song name via bridge must not fail closed in confirmBridgeToolCall.
+      confirmBridgeToolCall("save_song", { name: "Completely New Bridge Song", confirm: true });
+
+      let onCallHandler: ((call: Record<string, unknown>) => Promise<unknown>) | null = null;
+      (globalThis as Record<string, unknown>).window = {
+        confirm: () => false,
+        omnisynth: {
+          bridge: {
+            onCall: (fn: (call: Record<string, unknown>) => Promise<unknown>) => {
+              onCallHandler = fn;
+              return () => {};
+            },
+            onGenerateRequest: () => () => {},
+          },
+        },
+      };
+      const cleanup = installBridgeHandlers();
+      try {
+        assert.ok(onCallHandler);
+        await assert.rejects(
+          () => onCallHandler!({ kind: "tool", name: "load_song", args: { key: "omnisynth.song.existing" } }),
+          /confirm=true required/,
+        );
+        await assert.rejects(
+          () => onCallHandler!({ kind: "tool", name: "load_song", args: { key: "omnisynth.song.existing", confirm: true } }),
+          /Declined in OmniSynth/,
+        );
+        await assert.rejects(
+          () => onCallHandler!({ kind: "tool", name: "save_song", args: { name: "Existing Track" } }),
+          /confirm=true required to overwrite/,
+        );
+        await assert.rejects(
+          () => onCallHandler!({ kind: "tool", name: "save_song", args: { name: "Existing Track", confirm: true } }),
+          /Declined in OmniSynth/,
+        );
+      } finally {
+        cleanup();
+      }
+    } finally {
+      engine.init = origInit;
+      if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWindow;
+      if (prevLocalStorage === undefined) delete (globalThis as Record<string, unknown>).localStorage;
+      else (globalThis as Record<string, unknown>).localStorage = prevLocalStorage;
+    }
+  });
 });

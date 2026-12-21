@@ -6988,6 +6988,69 @@ test("Pass 83 (Chromium): blocks worklet Error.message ToString smuggling, seals
       cycles: 0.25,
     })) as { ok: boolean; error?: string | null };
     assert.equal(res6b.ok, true, `Pass 86 live Chromium epoch 2 failed: ${res6b.error ?? ""}`);
+
+    const res7 = (await invokeRender(host.page, "check", {
+      code: `
+        const fail = (m) => { throw new Error('P87_FAIL:' + m); };
+        // 1. CSSStyleRule.prototype.insertRule must reject oversized SVG data URLs while allowing benign nested rules.
+        const st = new CSSStyleSheet();
+        st.insertRule('#p87 { color: red; }', 0);
+        const rule = st.cssRules[0];
+        const svgBomb = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="50000" height="50000"><rect width="50000" height="50000"/></svg>');
+        let rejectedBomb = false;
+        try {
+          rule.insertRule('& { background-image: url("' + svgBomb + '"); }', 0);
+        } catch {
+          rejectedBomb = true;
+        }
+        if (!rejectedBomb) fail('CSS_STYLE_RULE_INSERT_BYPASS');
+        rule.insertRule('& { color: blue; }', 0);
+        if (rule.cssRules.length !== 1) fail('CSS_STYLE_RULE_BENIGN_FAIL');
+
+        // 2. CharacterData.prototype.*HTML* must throw when present (Chromium 160+).
+        const txt = document.createTextNode('p87');
+        document.body.appendChild(txt);
+        try {
+          for (const m of ['afterHTML', 'afterHTMLUnsafe', 'beforeHTML', 'beforeHTMLUnsafe', 'replaceWithHTML', 'replaceWithHTMLUnsafe', 'streamAfterHTML', 'streamAfterHTMLUnsafe']) {
+            if (typeof txt[m] === 'function') {
+              let blocked = false;
+              try { txt[m]('<iframe></iframe>'); } catch { blocked = true; }
+              if (!blocked) fail('CHARDATA_' + m);
+            }
+          }
+        } finally {
+          txt.remove();
+        }
+
+        // 3. PEPC elements & HTML-in-Canvas captureElementImage/drawElementImage must be blocked.
+        for (const tag of ['install', 'camera', 'microphone', 'geolocation', 'usermedia', 'permission']) {
+          let blocked = false;
+          try { document.createElement(tag); } catch { blocked = true; }
+          if (!blocked) fail('PEPC_' + tag);
+        }
+        const cv = document.createElement('canvas');
+        if (typeof cv.captureElementImage === 'function') {
+          let blocked = false;
+          try { cv.captureElementImage(document.body); } catch { blocked = true; }
+          if (!blocked) fail('CAPTURE_ELEMENT_IMAGE');
+        }
+        if (typeof cv.requestPaint === 'function') {
+          let blocked = false;
+          try { cv.requestPaint(); } catch { blocked = true; }
+          if (!blocked) fail('REQUEST_PAINT');
+        }
+        const c2d = cv.getContext('2d');
+        if (c2d && typeof c2d.drawElementImage === 'function') {
+          let blocked = false;
+          try { c2d.drawElementImage(document.body, 0, 0); } catch { blocked = true; }
+          if (!blocked) fail('DRAW_ELEMENT_IMAGE');
+        }
+        if (typeof ElementImage !== 'undefined') fail('ELEMENT_IMAGE_GLOBAL');
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(res7.ok, true, `Pass 87 live Chromium check failed: ${res7.error ?? ""}`);
   } finally {
     await host.close();
   }

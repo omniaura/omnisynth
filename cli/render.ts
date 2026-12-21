@@ -956,14 +956,14 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       // retry a reproducible six-lane score with independent voice allocation.
       const recover = !capped && !r.stolenVoices && r.skippedVoices > 0 &&
         r.orbits.length > 1 && r.orbits.length <= 6 &&
-        logs.some(studioGraphExhausted) && !logs.some(line => line.includes("exceeds maximum audio sample budget") && !studioGraphExhausted(line)) &&
+        logs.some(studioGraphExhausted) && !logs.some(line => line.includes("decoded ") && line.includes("maximum audio sample budget")) &&
         !!readStudio(input.code);
       const recoveredVoices = recover ? r.skippedVoices : 0;
       if (recover) {
         // Remove only budget diagnostics from the abandoned graph. Keep all
         // warnings emitted by the replacement passes.
         for (let i = logs.length - 1; i >= 0; i--) {
-          if (studioGraphExhausted(logs[i])) logs.splice(i, 1);
+          if (logs[i].includes("exceeds maximum audio sample budget")) logs.splice(i, 1);
         }
       }
       if (opts.stems || orbitFxActive || recover) {

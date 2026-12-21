@@ -4,6 +4,7 @@ import { bridge, detectProviders } from "../agent/client";
 import { engine } from "../engine/engine";
 import { store } from "../stores/app";
 import { toolContext } from "./songs";
+import { projectHistory } from "./history";
 import { chats } from "./chats";
 import { conversation } from "./conversation";
 import { errorMessage } from "../../shared/errors";
@@ -85,6 +86,7 @@ export function cancelRun(): void {
 
 export async function runGenerate(input?: { prompt: string; attachments?: import("../../shared/ipc").Attachment[]; source?: string }): Promise<{ status: "complete" | "cancelled" | "error"; summary: string }> {
   if (store.running() !== "idle") return { status: "error", summary: "OmniSynth is already working. Wait or stop the current turn." };
+  if (projectHistory.busy()) return { status:"error", summary:"Wait for the project change to finish." };
   const prompt = input?.prompt ?? store.prompt();
   const attachments = input?.attachments ?? store.attachments();
   if (!prompt.trim() && attachments.length === 0) {
@@ -138,7 +140,14 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
     if (!model) throw new Error(`No model selected for ${provider}; pick a producer model in Settings.`);
     store.pushLog({ type: "status", text: `Producing with ${model || provider} (${tier})…` });
     const history = input ? [] : await conversation.context();
-    summary = await orchestrate({ provider: provider as never, model, prompt, brief, ctx: toolContext, onEvent: store.pushLog, handle, maxTurns, history, allowHistory: !input, onMessages: conversation.messages });
+    summary = await orchestrate({ provider: provider as never, model, prompt, brief, ctx: toolContext, onEvent(event) {
+      if (thread === chats.selected()) return store.pushLog(event);
+      // A confirmed project tool just changed the active project. Keep its
+      // result on the original turn and stop before executing another call.
+      conversation.event(event);
+      handle.cancel();
+      throw Error("cancelled");
+    }, handle, maxTurns, history, allowHistory: !input, onMessages: conversation.messages });
     if (!store.log().some((event) => (event.type === "done" || event.type === "assistant") && event.text === summary)) store.pushLog({ type: "assistant", text: summary });
     void bridge()?.ditto.credits().then((c) => store.setCredits(c)).catch(() => undefined);
     store.setStatus("");
@@ -150,7 +159,7 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
     if (outcome !== "cancelled") {
       store.pushLog({ type: "error", text: msg });
       store.showToast(msg.length > 200 ? `${msg.slice(0, 200)}…` : msg);
-    } else {
+    } else if (thread === chats.selected()) {
       store.pushLog({ type: "status", text: "Cancelled." });
     }
   } finally {

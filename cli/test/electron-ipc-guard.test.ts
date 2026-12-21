@@ -12189,7 +12189,7 @@ test("Pass 46: MP4 container-box recursion, SVG CDATA/viewBox/filter/CSS, frame 
 
   const convSrc = readFileSync(resolve(process.cwd(), "src", "lib", "conversation.ts"), "utf8");
   assert.match(convSrc, /turn\.id !== active\?\.id && !turn\.external && words\.every/);
-  assert.match(convSrc, /if \(!turn \|\| turn\.external\) return "No conversation turn with that id\.";/);
+  assert.match(convSrc, /if \(!turn \|\| turn\.thread !== \(active\?\.thread \?\? chats\.selected\(\)\) \|\| turn\.external\) return "No conversation turn with that id\.";/);
 });
 
 test("Pass 47: MP4 traf/meta/VisualSampleEntry clamping, hyphenless webkit-* CSS aliases, reused-frame rAF/observer/customElements/ViewTransition/EventTarget lockdown, and Electron QA/warmLoginEnv/Ditto path hardening", async () => {

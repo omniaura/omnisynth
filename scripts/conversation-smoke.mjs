@@ -387,6 +387,10 @@ try {
     cancelStarted,
     new Promise((_, reject) => setTimeout(() => reject(new Error("Cancel fixture did not reach inference.")), 5000)),
   ]);
+  assert.ok(await page.getByRole("button", {name:"New chat", exact:true}).isDisabled());
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", {name:"New", exact:true}).click();
+  await page.getByText(/Stop Producer or wait/).waitFor();
   await page.getByTestId("cancel").click();
   await cancelled;
   assert.equal(await page.getByTestId("chat-turn").count(), 6);
@@ -502,6 +506,17 @@ try {
   assert.match(await localTool("save_song", { name:"Cedar local" }), /^Saved as/);
   const libraryKey = (await localTool("list_songs", {})).match(/Cedar local \[key: ([^\]]+)\]/)?.[1];
   assert.ok(libraryKey);
+  writeClipboardPng(pastePngPath);
+  await draft.press(mod + "+v");
+  const removeImage = page.locator(".attachment.image button");
+  await removeImage.waitFor();
+  const handleDialog = dialog => dialog.message().includes("unsent attachments") ? dialog.dismiss() : dialog.accept();
+  page.on("dialog", handleDialog);
+  await page.getByRole("button", {name:"New", exact:true}).click();
+  await page.getByText(/Your attachments are still/).waitFor();
+  page.off("dialog", handleDialog);
+  assert.equal(await picker.inputValue(), firstChat);
+  await removeImage.click();
   page.once("dialog", dialog => dialog.accept());
   await page.getByRole("button", { name:"New", exact:true }).click();
   await page.waitForFunction(id => document.querySelector('[aria-label="Project chats"]')?.value !== id, firstChat);

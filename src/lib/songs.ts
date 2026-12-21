@@ -24,6 +24,7 @@ type ProjectFile = SongFile & { strudel?: StrudelProject };
 export interface ImportProjectOptions {
   /** Trusted local binding only. Never populated from the imported payload. */
   localChatProject?: string;
+  fromProducer?: boolean;
   /** Stage non-default visuals in the editor draft instead of executing them immediately in HydraCanvas. */
   deferVisuals?: boolean;
   /** Prevent history undo/redo from auto-resuming Strudel playback for externally imported projects. */
@@ -59,8 +60,21 @@ function clearWebEditionAttribution(songTitle?: string): void {
   }
 }
 
+// Called under the history lock before changing any music. Only a confirmed
+// tool in the active turn can replace the project while Producer is working.
+function checkReplacement(next?: string, fromProducer = false) {
+  if (!fromProducer && store.running() !== "idle") {
+    throw Error("Stop Producer or wait for the current turn before switching projects.");
+  }
+  if (next !== chats.project() && store.attachments().length &&
+      !confirm("Remove unsent attachments and switch projects? Your text draft will be kept.")) {
+    throw Error("Project change cancelled. Your attachments are still in this chat.");
+  }
+}
+
 async function restoreProject(snapshot: string): Promise<void> {
   const value = JSON.parse(snapshot);
+  checkReplacement(value.localChatProject);
   const wasPlaying = engine.isPlaying || strudel.status().playing;
   await strudel.stop();
   await engine.restoreEditState(value.tone);
@@ -83,6 +97,7 @@ export async function importProject(file: ProjectFile, fallbackName: string, opt
   }
   const name = typeof file.name === "string" && file.name.trim() ? file.name.trim().slice(0, MAX_SONG_NAME_CHARS) : fallbackName;
   return projectHistory.exclusive(async (recordEdit) => {
+    checkReplacement(opts.localChatProject, opts.fromProducer);
     const before = captureProject();
     await strudel.stop();
     await engine.importSong(file);
@@ -244,18 +259,17 @@ export function listSongs(): SavedSong[] {
     .sort((a, b) => b.timestamp - a.timestamp);
 }
 
-export async function loadSong(key: string): Promise<string> {
+export async function loadSong(key: string, fromProducer = false): Promise<string> {
   if (!isValidSongKey(key)) throw new Error(`invalid song key "${key}"`);
   const raw = localStorage.getItem(key);
   if (!raw) throw new Error(`song "${key}" not found`);
   const file = JSON.parse(raw) as ProjectFile & { trustedLocalStrudel?: unknown; localChatProject?: string };
   const noAutoResume = file.trustedLocalStrudel !== true;
   const localChatProject = file.localChatProject ?? crypto.randomUUID();
-  const name = await importProject(file, "Untitled", { deferVisuals: true, noAutoResume, localChatProject });
   if (!file.localChatProject && localStorage.getItem(key) === raw) {
-    try { localStorage.setItem(key, JSON.stringify({...file, localChatProject})); }
-    catch { store.showToast("Could not remember the chat for this library project."); }
+    localStorage.setItem(key, JSON.stringify({...file, localChatProject}));
   }
+  const name = await importProject(file, "Untitled", { deferVisuals: true, noAutoResume, localChatProject, fromProducer });
   return `Loaded "${name}" (${Array.isArray(file.tracks) ? file.tracks.length : 0} tracks, ${file.bpm ?? "?"} BPM).`;
 }
 
@@ -328,9 +342,9 @@ export async function importSongFile(): Promise<void> {
     }
     const binding = await fileChatKey(path, json);
     const localChatProject = localStorage.getItem(binding) ?? crypto.randomUUID();
+    try { localStorage.setItem(binding, localChatProject); }
+    catch { store.showToast("Could not open project. Free some local storage for its chats."); return; }
     const name = await importProject(file, "Imported", { deferVisuals: true, noAutoResume: true, localChatProject });
-    try { localStorage.setItem(binding, chats.project()); }
-    catch { store.showToast("Could not remember this project's local chats."); return; }
     store.showToast(`Imported "${name}"`);
   } catch (err) {
     store.showToast(`Could not import song file: ${err instanceof Error ? err.message : String(err)}`);

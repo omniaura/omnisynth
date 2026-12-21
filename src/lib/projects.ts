@@ -13,25 +13,25 @@ export async function publish() {
   if (!item.handle || !item.shareId) throw Error("Check Ditto Files for the published edition.");
   return editionLink(item.handle,item.title,item.shareId);
 }
-export function fresh() {
+export function fresh(fromProducer = false) {
   return openProject({
     version: 3, timestamp: Date.now(), name: "Untitled", bpm: 120,
     timeSignature: [4, 4], key: "C", scale: "minor", tracks: [], sections: [],
     arrangement: [], customPatches: [], visuals: DEFAULT_VISUALS,
     strudel: { code: "", selected: false },
-  });
+  }, undefined, fromProducer);
 }
 
-export async function openProject(project: Project, localChatProject?: string) {
+export async function openProject(project: Project, localChatProject?: string, fromProducer = false) {
   return importProject({ ...project, visuals: project.visuals ?? DEFAULT_VISUALS,
     strudel: project.strudel ?? { code: "", selected: false } },
-    "Untitled", { deferVisuals: true, noAutoResume: true, localChatProject });
+    "Untitled", { deferVisuals: true, noAutoResume: true, localChatProject, fromProducer });
 }
 
-export async function paste(link: string) {
+export async function paste(link: string, fromProducer = false) {
   let credit = "";
   const project = await fromLink(link, item => { credit = item.handle; });
-  const result = await openProject(project);
+  const result = await openProject(project, undefined, fromProducer);
   if (credit) store.showToast("Imported from @" + credit);
   return result;
 }

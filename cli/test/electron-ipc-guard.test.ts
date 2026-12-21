@@ -22197,4 +22197,16 @@ test("Pass 82: fetchPinnedPublicHttps manual redirect validation, sticky cross-o
   }
 });
 
+test("Pass 83: sanitizeSuggestedFilename blocks leading-whitespace dotfile/traversal bypasses and C1/line-separator controls", () => {
+  assert.equal(sanitizeSuggestedFilename(" .."), "song.omnisynth.json");
+  assert.equal(sanitizeSuggestedFilename("a/ .."), "song.omnisynth.json");
+  assert.equal(sanitizeSuggestedFilename("   ...   "), "song.omnisynth.json");
+  assert.equal(sanitizeSuggestedFilename("\u00a0.."), "song.omnisynth.json");
+  assert.equal(sanitizeSuggestedFilename(" ."), "song.omnisynth.json");
+  assert.equal(sanitizeSuggestedFilename(" .zshrc"), "zshrc");
+  assert.equal(sanitizeSuggestedFilename("  ..hidden.json"), "hidden.json");
+  assert.equal(sanitizeSuggestedFilename("\u0085\u2028\u2029clean.json"), "clean.json");
+  assert.equal(sanitizeSuggestedFilename(" ..", "export.omnisynth.wav"), "export.omnisynth.wav");
+});
+
 

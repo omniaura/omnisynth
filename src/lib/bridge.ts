@@ -39,13 +39,19 @@ export function confirmBridgeToolCall(
  * spends the user's provider credits, so the person at the window approves
  * each one. Only the disposable QA profile pre-approves (bridge.qaAutoConsent).
  */
-function hasExistingSongState(): boolean {
+export function hasExistingSongState(): boolean {
+  const engineState = engine.getState();
   return (
     engine.tracks.size > 0 ||
+    engine.sections.size > 0 ||
+    engineState.masterFx.length > 0 ||
+    engineState.customPatches.length > 0 ||
     strudel.status().playing ||
     strudel.captureProject().tempo != null ||
     strudel.code().trim() !== DEFAULT_STRUDEL.trim() ||
-    store.visuals().trim() !== DEFAULT_VISUALS.trim()
+    store.visuals().trim() !== DEFAULT_VISUALS.trim() ||
+    store.visualsDraft() !== null ||
+    store.brief() !== null
   );
 }
 

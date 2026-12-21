@@ -378,7 +378,7 @@ function createWindow(): void {
         bridgeOrigin,
         appIndexUrl: APP_URL_OPTS.appIndexUrl,
         devUrl: APP_URL_OPTS.devUrl,
-        packagedQaBlocked: isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort }),
+        packagedQaBlocked: isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed }),
       })
     ) {
       const safeUrl = normalizeSafeExternalUrl(url);
@@ -583,7 +583,7 @@ function registerIpc(): void {
     if (isBlockedLoopbackPortUrl(validatedUrl, [bridge.current?.port, qaPort ? Number(qaPort) : null])) {
       throw new Error("Custom provider URL cannot target OmniSynth's own local bridge or QA debugging port.");
     }
-    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort }) && !isLoopbackServiceUrl(validatedUrl)) {
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed }) && !isLoopbackServiceUrl(validatedUrl)) {
       throw new Error("Non-loopback custom provider URLs are disabled in packaged QA sessions.");
     }
     if (typeof model !== "string" || model.length > MAX_IPC_IDENTIFIER_CHARS) throw new Error(`custom model must be a string up to ${MAX_IPC_IDENTIFIER_CHARS} characters`);
@@ -622,7 +622,7 @@ function registerIpc(): void {
     ) {
       throw new Error("Custom provider URL cannot target OmniSynth's own local bridge or QA debugging port.");
     }
-    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) {
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) {
       if (req.provider !== "custom" || !isLoopbackServiceUrl(getSecret("custom.baseUrl"))) {
         throw new Error("External inference providers are disabled in packaged QA sessions.");
       }
@@ -646,7 +646,7 @@ function registerIpc(): void {
     ) {
       throw new Error("Custom provider URL cannot target OmniSynth's own local bridge or QA debugging port.");
     }
-    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) {
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) {
       if (provider !== "custom" || !isLoopbackServiceUrl(getSecret("custom.baseUrl"))) {
         throw new Error("External inference model listing is disabled in packaged QA sessions.");
       }
@@ -758,7 +758,7 @@ function registerIpc(): void {
         try {
           const v = new URL(code.verification_url);
           if (
-            !isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort }) &&
+            !isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed }) &&
             v.protocol === "https:" &&
             !v.username &&
             !v.password
@@ -803,7 +803,7 @@ function registerIpc(): void {
 
   ipcMain.handle(IPC.filesPick, async (e, kinds: Array<"image" | "audio" | "text">) => {
     assertMainFrame(e);
-    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return [];
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return [];
     const list = Array.isArray(kinds) ? kinds : [];
     const filters = [];
     if (list.includes("image")) filters.push({ name: "Images", extensions: [...IMAGE_EXT].map((x) => x.slice(1)) });
@@ -828,12 +828,12 @@ function registerIpc(): void {
   const MAX_SONG_JSON_BYTES = 16 * 1024 * 1024;
   ipcMain.handle(IPC.filesExportWave, (e, json: string, cycles: number) => {
     assertMainFrame(e);
-    if (!win || isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return false;
+    if (!win || isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return false;
     return exportProjectWave(win, json, cycles);
   });
   ipcMain.handle(IPC.filesSaveJson, async (e, suggestedName: string, json: string) => {
     assertMainFrame(e);
-    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return null;
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return null;
     if (typeof json !== "string") throw new Error("song JSON must be a string");
     if (Buffer.byteLength(json, "utf-8") > MAX_SONG_JSON_BYTES) {
       throw new Error(`song file exceeds maximum size of ${MAX_SONG_JSON_BYTES / 1024 / 1024} MB`);
@@ -847,7 +847,7 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.filesOpenJson, async (e) => {
     assertMainFrame(e);
-    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return null;
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return null;
     const result = await dialog.showOpenDialog(win!, { defaultPath: projectsDirectory(), properties: ["openFile"], filters: [{ name: "OmniSynth project", extensions: ["omnisynth", "json"] }] });
     if (result.canceled || !result.filePaths[0]) return null;
     const filePath = result.filePaths[0];
@@ -863,7 +863,7 @@ function registerIpc(): void {
 
   ipcMain.handle(IPC.shellOpenExternal, (e, url: string) => {
     assertMainFrame(e);
-    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort })) return Promise.resolve();
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return Promise.resolve();
     const safeUrl = normalizeSafeExternalUrl(url);
     if (safeUrl) return shell.openExternal(safeUrl);
     return Promise.resolve();
@@ -998,7 +998,7 @@ app.whenReady().then(async () => {
   // cannot inherit macOS microphone TCC grants from signed OmniSynth.app over loopback CDP.
   const studioFrame = (wc: Electron.WebContents | null, main: boolean, url?: string) =>
     !!win && !win.isDestroyed() && wc === win.webContents && main && !!url && isTrustedAppUrl(url, APP_URL_OPTS);
-  const allowMicrophone = !qaPort;
+  const allowMicrophone = !qaPort && !isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed });
   session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
     const types = (details as Electron.MediaAccessPermissionRequest).mediaTypes;
     callback(allowMicrophone && permission === "media" && types?.length === 1 && types[0] === "audio" &&

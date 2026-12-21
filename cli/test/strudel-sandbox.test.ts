@@ -7279,6 +7279,77 @@ test("Pass 85: worklet own-process lock, SVGImageElement.decode, relList stub se
   assert.match(hydraSrc, /"Meyda"/, "hydra/main.ts must include Meyda in extraBlockedGlobals");
 });
 
+test("Pass 86: lockSandboxBuiltins seals CSSFontFeatureValuesMap (+ Iterator) and installAudioAllocationGuards seals non-global AudioPlaybackStats.prototype", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const script = `
+    import assert from "node:assert/strict";
+    import { lockSandboxBuiltins } from "./shared/strudel-sandbox.ts";
+    import { installAudioAllocationGuards } from "./shared/audio-budget.ts";
+
+    // 1. Synthetic [LegacyNoInterfaceObject] CSSFontFeatureValuesMap + Iterator sealing via CSSStyleSheet.
+    class FakeFFVMapIter {
+      next() { return { done: true, value: undefined }; }
+    }
+    class FakeFFVMap {
+      get(k) { return [1]; }
+      set() {}
+      entries() { return new FakeFFVMapIter(); }
+    }
+    class FakeCSSStyleSheet {
+      constructor() { this.cssRules = []; }
+      replaceSync(css) {
+        if (css.includes("@font-feature-values")) {
+          this.cssRules = [{ styleset: new FakeFFVMap() }];
+        }
+      }
+    }
+    const target = {
+      Object,
+      Array,
+      Function,
+      CSSStyleSheet: FakeCSSStyleSheet,
+    };
+    lockSandboxBuiltins({ target });
+    assert.equal(Object.isExtensible(FakeFFVMap.prototype), false, "CSSFontFeatureValuesMap.prototype must be non-extensible");
+    assert.equal(Object.isExtensible(FakeFFVMap.prototype.get), false, "CSSFontFeatureValuesMap.prototype methods must be sealed");
+    assert.equal(Object.isExtensible(FakeFFVMapIter.prototype), false, "CSSFontFeatureValuesMap Iterator prototype must be non-extensible");
+    assert.equal(Object.isExtensible(FakeFFVMapIter.prototype.next), false, "CSSFontFeatureValuesMap Iterator.next must be sealed");
+    assert.throws(() => {
+      Object.defineProperty(FakeFFVMap.prototype, "crossEpoch", { value: 1, configurable: false });
+    }, TypeError);
+
+    // 2. Non-global AudioPlaybackStats.prototype sealed on first AudioContext construction and getter access.
+    class FakeAudioPlaybackStats {
+      get underrunEvents() { return 0; }
+      toJSON() { return { underrunEvents: 0 }; }
+    }
+    const statsInst = new FakeAudioPlaybackStats();
+    class FakeAudioContext {
+      get playbackStats() { return statsInst; }
+      close() { return Promise.resolve(); }
+    }
+    Object.defineProperty(globalThis, "AudioContext", { value: FakeAudioContext, configurable: true, writable: true });
+    installAudioAllocationGuards();
+    const ac = new globalThis.AudioContext();
+    const proto = Object.getPrototypeOf(ac.playbackStats);
+    assert.equal(Object.isExtensible(proto), false, "AudioPlaybackStats.prototype must be non-extensible");
+    assert.equal(Object.isExtensible(proto.toJSON), false, "AudioPlaybackStats.prototype.toJSON must be sealed");
+    const desc = Object.getOwnPropertyDescriptor(proto, "underrunEvents");
+    assert.equal(desc?.configurable, false);
+    assert.equal(Object.isExtensible(desc?.get), false);
+    assert.throws(() => {
+      Object.defineProperty(proto, "crossEpoch", { value: 1, configurable: false });
+    }, TypeError);
+    assert.throws(() => {
+      proto.toJSON = () => ({ hijacked: true });
+    }, TypeError);
+    const getterDesc = Object.getOwnPropertyDescriptor(FakeAudioContext.prototype, "playbackStats");
+    assert.equal(getterDesc?.configurable, false);
+    assert.equal(Object.isExtensible(getterDesc?.get), false);
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", script], { stdio: "pipe" });
+});
+
 
 
 

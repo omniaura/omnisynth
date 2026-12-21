@@ -11767,13 +11767,14 @@ test("Pass 45: MP4 VisualSampleEntry/PCM/esds, SVG % viewBox & CSS Nesting, Canv
   }
   assert.equal(isPackagedQaCapabilityBlocked({ isPackaged: true, qaPort: "9333" }), true);
   assert.equal(isPackagedQaCapabilityBlocked({ isPackaged: true, qaPort: null }), false);
+  assert.equal(isPackagedQaCapabilityBlocked({ isPackaged: true, qaPort: null, qaConsentAllowed: true }), true);
   assert.equal(isPackagedQaCapabilityBlocked({ isPackaged: false, qaPort: "9333" }), false);
 
   // 5. Verify Electron main/providers/ditto/secrets/conversation hardening wiring.
   const mainSrc = readFileSync(resolve(process.cwd(), "electron", "main.ts"), "utf8");
-  assert.match(mainSrc, /const allowMicrophone = !qaPort;/);
+  assert.match(mainSrc, /const allowMicrophone = !qaPort && !isPackagedQaCapabilityBlocked\(\{ isPackaged: app\.isPackaged, qaPort, qaConsentAllowed \}\);/);
   assert.match(mainSrc, /const qaUserData = resolvedQaUserData \?\? undefined;/);
-  assert.match(mainSrc, /isPackagedQaCapabilityBlocked\(\{ isPackaged: app\.isPackaged, qaPort \}\)/);
+  assert.match(mainSrc, /isPackagedQaCapabilityBlocked\(\{ isPackaged: app\.isPackaged, qaPort, qaConsentAllowed \}\)/);
   const providersSrc = readFileSync(resolve(process.cwd(), "electron", "providers.ts"), "utf8");
   assert.match(providersSrc, /if \(hasMatchingEndpointKey\(session\)\)/);
   assert.match(providersSrc, /if \(!apiKey\)\s*\{\s*throw new Error\("Ditto Router credentials do not match/);
@@ -12173,7 +12174,7 @@ test("Pass 46: MP4 container-box recursion, SVG CDATA/viewBox/filter/CSS, frame 
   assert.match(mainSrc, /blockFilePathAttachments:\s*isPackagedQaFileReadBlocked\(/);
   assert.match(mainSrc, /if \(isPackagedQaFileReadBlocked\(\{ isPackaged: app\.isPackaged, qaPort, qaConsentAllowed \}\)\) return \[\];/);
   assert.match(mainSrc, /packagedQaBlocked:\s*isPackagedQaCapabilityBlocked\(/);
-  assert.match(mainSrc, /!isPackagedQaCapabilityBlocked\(\{ isPackaged: app\.isPackaged, qaPort \}\) &&\s*v\.protocol === "https:"/);
+  assert.match(mainSrc, /!isPackagedQaCapabilityBlocked\(\{ isPackaged: app\.isPackaged, qaPort, qaConsentAllowed \}\) &&\s*v\.protocol === "https:"/);
 
   const bridgeSrc = readFileSync(resolve(process.cwd(), "electron", "bridge.ts"), "utf8");
   assert.match(bridgeSrc, /if \(this\.blockFilePathAttachments\)/);
@@ -22344,6 +22345,115 @@ test("Pass 85: bundled launcher scrubs OMNISYNTH_QA_USER_DATA_DIR/proxy vars & f
     /readProject\(JSON\.stringify\(file\.data\)\)/,
     "DittoFiles.tsx must validate opened PROJECT artifacts through readProject()",
   );
+});
+
+test("Pass 86: pre-stringify undefined-key DAG CPU DoS bounds, packaged QA profile capability/secret isolation, and main-process edition validation", async () => {
+  const { privateProjectData } = await import("../../shared/loops.ts");
+  const { createArtifactController } = await import("../../electron/artifacts-controller.ts");
+
+  // 1. Pre-stringify undefined-property object DAGs must be rejected quickly before JSON.stringify burns CPU.
+  const leaf: Record<string, unknown> = {};
+  for (let i = 0; i < 1000; i++) leaf[`k${i}`] = undefined;
+  let dag: unknown = leaf;
+  for (let d = 0; d < 12; d++) dag = [dag, dag]; // 4,096 leaves -> ~4M property visits, ~20 KB serialized JSON
+
+  const t0 = performance.now();
+  assert.throws(() => privateProjectData({ version: 3, x: dag }), /exceeds 1 MB/);
+  assert.ok(performance.now() - t0 < 1000, "privateProjectData must fail fast on undefined-property DAGs");
+
+  const t1 = performance.now();
+  assert.throws(
+    () =>
+      buildBoundedChatBody({
+        provider: "custom",
+        model: "test-model",
+        messages: [{ role: "user", content: dag as unknown as string }],
+      }),
+    /exceeds maximum payload size/,
+  );
+  assert.ok(performance.now() - t1 < 1000, "buildBoundedChatBody must fail fast on undefined-property DAGs");
+
+  // 2. Packaged QA profile mode (OMNISYNTH_QA_USER_DATA_DIR without OMNISYNTH_QA_PORT) must block
+  // privileged capabilities and external inference, and electron/secrets.ts must ignore legacy `raw:` secrets.
+  assert.equal(isPackagedQaCapabilityBlocked({ isPackaged: true, qaPort: null, qaConsentAllowed: true }), true);
+  assert.equal(isPackagedQaCapabilityBlocked({ isPackaged: true, qaPort: "9333", qaConsentAllowed: false }), true);
+  assert.equal(isPackagedQaCapabilityBlocked({ isPackaged: true, qaPort: null, qaConsentAllowed: false }), false);
+  assert.equal(isPackagedQaCapabilityBlocked({ isPackaged: false, qaPort: null, qaConsentAllowed: true }), false);
+
+  const mainSrc = readFileSync(resolve("electron/main.ts"), "utf8");
+  const bareQaCapCalls = mainSrc.match(/isPackagedQaCapabilityBlocked\(\{\s*isPackaged:\s*app\.isPackaged,\s*qaPort\s*\}\)/g);
+  assert.equal(bareQaCapCalls, null, "electron/main.ts must pass qaConsentAllowed to every isPackagedQaCapabilityBlocked() call");
+  assert.match(
+    mainSrc,
+    /const allowMicrophone = !qaPort && !isPackagedQaCapabilityBlocked\(\{ isPackaged: app\.isPackaged, qaPort, qaConsentAllowed \}\);/,
+  );
+
+  const secretsSrc = readFileSync(resolve("electron/secrets.ts"), "utf8");
+  assert.match(secretsSrc, /import \{[^}]*isQaCredentialsIsolated[^}]*\} from "\.\/ipc-guard";/);
+  assert.match(secretsSrc, /if \(isQaCredentialsIsolated\(\)\) continue;/);
+  assert.match(secretsSrc, /if \(isQaCredentialsIsolated\(\)\) return undefined;/);
+
+  // 3. IPC.artifacts "edition" must validate clientId, format, title, and handle in the main process.
+  const makeEditionController = (doc: unknown) =>
+    createArtifactController({
+      files: {
+        signedIn: false,
+        beginSignIn: async () => ({ url: "https://api.heyditto.ai/authorize", state: "s", verifier: "v", createdAt: Date.now() }),
+        finishSignIn: async () => {},
+        signOut: () => {},
+        list: async () => [],
+        open: async () => ({}),
+        save: async () => ({}),
+        share: async () => ({}),
+        readEdition: async () => doc,
+        revoke: async () => {},
+      },
+      clipboard: { readText: () => "", clear: () => {} },
+      openExternal: async () => {},
+      showMessageBox: async () => ({ response: 0 }),
+    });
+
+  await assert.rejects(
+    () =>
+      makeEditionController({
+        clientId: "other-app",
+        format: "music.omnisynth.project",
+        title: "Track",
+        handle: "alice",
+        data: {},
+      })({ action: "edition", id: "share-1" }),
+    /Expected an OmniSynth project edition/,
+  );
+  await assert.rejects(
+    () =>
+      makeEditionController({
+        clientId: "omnisynth-15ab81",
+        format: "music.omnisynth.project",
+        title: 123,
+        handle: "alice",
+        data: {},
+      })({ action: "edition", id: "share-1" }),
+    /Expected an OmniSynth project edition/,
+  );
+  await assert.rejects(
+    () =>
+      makeEditionController({
+        clientId: "omnisynth-15ab81",
+        format: "music.omnisynth.project",
+        title: "Track",
+        handle: "../bad",
+        data: {},
+      })({ action: "edition", id: "share-1" }),
+    /Expected an OmniSynth project edition/,
+  );
+  const validEdition = {
+    clientId: "omnisynth-15ab81",
+    format: "music.omnisynth.project",
+    title: "Valid Track",
+    handle: "alice_1",
+    data: { version: 3 },
+  };
+  assert.deepEqual(await makeEditionController(validEdition)({ action: "edition", id: "share-1" }), validEdition);
 });
 
 

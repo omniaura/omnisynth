@@ -3306,3 +3306,22 @@ test("Pass 85: listen clip/payload size bounds, mixcheck O_NOFOLLOW manifest rea
   }
 });
 
+test("Pass 86: SVG inspector enforces inheritable typography/geometry attributes and nested x/y offsets on <svg> elements", () => {
+  const cases = [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" font-size="10000"><defs><filter id="f"><feGaussianBlur stdDeviation="8"/></filter></defs><text x="0" y="100" filter="url(#f)">W</text></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" font-size-adjust="1000000"><defs><filter id="f"><feGaussianBlur stdDeviation="8"/></filter></defs><text x="0" y="100" filter="url(#f)">W</text></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" letter-spacing="10000000"><defs><filter id="f"><feGaussianBlur stdDeviation="8"/></filter></defs><text x="0" y="100" filter="url(#f)">W W</text></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" word-spacing="10000000"><defs><filter id="f"><feGaussianBlur stdDeviation="8"/></filter></defs><text x="0" y="100" filter="url(#f)">W W</text></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" baseline-shift="10000000"><defs><filter id="f"><feGaussianBlur stdDeviation="8"/></filter></defs><text x="0" y="100" filter="url(#f)">W</text></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" stroke-miterlimit="10000000"><defs><filter id="f"><feGaussianBlur stdDeviation="8"/></filter></defs><path d="M0 0 L10 10" filter="url(#f)"/></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512"><defs><filter id="f"><feGaussianBlur stdDeviation="8"/></filter></defs><svg x="9999999" y="9999999" width="512" height="512" filter="url(#f)"><rect width="100" height="100"/></svg></svg>`,
+  ];
+  for (const svg of cases) {
+    const res = inspectSvgPayload(new TextEncoder().encode(svg));
+    assert.equal(res.ok, false, `Expected oversized <svg> presentation/offset attribute to be rejected: ${svg}`);
+    assert.match(res.reason ?? "", /geometry exceeds safety limit/i);
+  }
+  const benign = `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" font-size="24" stroke-miterlimit="4"><defs><filter id="f"><feGaussianBlur stdDeviation="2"/></filter></defs><text x="10" y="40" filter="url(#f)">ok</text></svg>`;
+  assert.equal(inspectSvgPayload(new TextEncoder().encode(benign)).ok, true);
+});
+

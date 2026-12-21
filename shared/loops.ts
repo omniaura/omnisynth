@@ -5,6 +5,8 @@ export const PROJECT = "music.omnisynth.project";
 export const LOOP = "music.omnisynth.loop";
 export const MAX_PRIVATE_PROJECT_BYTES = 1_048_576;
 const MAX_PRIVATE_PROJECT_DEPTH = 32;
+/** Bound total visited nodes/elements/keys (including skipped undefined keys) to prevent pre-stringify DAG CPU DoS. */
+const MAX_PRIVATE_PROJECT_STEPS = 524_288;
 
 function consumeJsonStringBytes(str: string, budget: { remaining: number }): boolean {
   budget.remaining -= 2;
@@ -45,11 +47,12 @@ function consumeJsonStringBytes(str: string, budget: { remaining: number }): boo
 
 function measureJsonValue(
   value: unknown,
-  budget: { remaining: number },
+  budget: { remaining: number; steps: number },
   ancestors: Set<object>,
   depth = 0,
 ): "ok" | "too-large" | "unsupported" {
   if (depth > MAX_PRIVATE_PROJECT_DEPTH) return "unsupported";
+  if (--budget.steps < 0) return "too-large";
   if (value === null || value === undefined) {
     budget.remaining -= 4;
     return budget.remaining < 0 ? "too-large" : "ok";
@@ -87,6 +90,7 @@ function measureJsonValue(
       budget.remaining -= 2;
       if (budget.remaining < 0) return "too-large";
       for (let i = 0; i < obj.length; i++) {
+        if (--budget.steps < 0) return "too-large";
         if (i > 0) {
           budget.remaining -= 1;
           if (budget.remaining < 0) return "too-large";
@@ -109,6 +113,7 @@ function measureJsonValue(
     let first = true;
     const rec = obj as Record<string, unknown>;
     for (const k in rec) {
+      if (--budget.steps < 0) return "too-large";
       if (!Object.hasOwn(rec, k)) continue;
       const v = rec[k];
       if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
@@ -137,7 +142,7 @@ export function privateProjectData(data: unknown) {
   if (!data || typeof data !== "object" || Array.isArray(data) || !Object.hasOwn(data, "version") || (data as { version?: unknown }).version !== 3) {
     throw Error("Unsupported project.");
   }
-  const budget = { remaining: MAX_PRIVATE_PROJECT_BYTES };
+  const budget = { remaining: MAX_PRIVATE_PROJECT_BYTES, steps: MAX_PRIVATE_PROJECT_STEPS };
   const measured = measureJsonValue(data, budget, new Set<object>());
   if (measured === "too-large") throw Error("Project exceeds 1 MB.");
   if (measured === "unsupported") throw Error("Unsupported project.");

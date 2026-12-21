@@ -6907,12 +6907,20 @@ test("Pass 84: Element.startViewTransition/pseudo, Symbol.unscopables singletons
   // Run in an isolated Node ESM subprocess so locking built-in prototypes does not affect sibling tests.
   const script = `
     import assert from "node:assert/strict";
-    import {
+
+    // Remove Node 22's lazy undici getters BEFORE dynamically importing strudel-sandbox.ts
+    // (which reads \`typeof fetch\`) so Node's async \`lazyllhttp\` loader never starts before
+    // \`installUntrustedFrameSandbox()\` disables \`globalThis.WebAssembly\`.
+    for (const k of ["WebSocket", "EventSource", "fetch", "Response", "Request", "Headers", "FormData", "CloseEvent"]) {
+      try { delete globalThis[k]; } catch {}
+    }
+
+    const {
       installUntrustedFrameSandbox,
       installScopedEventListeners,
       installGlobalDefineGuard,
-    } from ${frameSandboxUrl};
-    import { lockSandboxBuiltins } from ${strudelSandboxUrl};
+    } = await import(${frameSandboxUrl});
+    const { lockSandboxBuiltins } = await import(${strudelSandboxUrl});
 
     class FakeEventTarget {
       addEventListener() {}
@@ -6972,12 +6980,6 @@ test("Pass 84: Element.startViewTransition/pseudo, Symbol.unscopables singletons
     const fakeDoc = new FakeDocument();
     fakeDoc.documentElement.childNodes = [fakeDoc.body];
     fakeDoc.childNodes = [fakeDoc.documentElement];
-
-    // Remove Node's lazy undici getters before installUntrustedFrameSandbox disables WebAssembly so
-    // Node 22's async lazyllhttp loader does not reject after globalThis.WebAssembly is cleared.
-    for (const k of ["WebSocket", "EventSource", "fetch", "Response", "Request", "Headers", "FormData"]) {
-      try { delete globalThis[k]; } catch {}
-    }
 
     globalThis.EventTarget = FakeEventTarget;
     globalThis.Element = FakeElement;

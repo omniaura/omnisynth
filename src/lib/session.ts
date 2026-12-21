@@ -27,7 +27,7 @@ function watchSession() {
       const json = JSON.stringify({...snapshot(), localChatProject:chats.project()});
       if (json.length > maxChars) throw Error("Session too large");
       localStorage.setItem(sessionKey, json);
-      try { localStorage.setItem(claimedKey, "1"); } catch { store.showToast(warning); }
+      try { localStorage.setItem(claimedKey, "1"); } catch { store.showToast("Session saved, but chat recovery metadata could not be recorded."); }
       warned = false;
     } catch {
       try { localStorage.removeItem(sessionKey); } catch { /* storage unavailable */ }

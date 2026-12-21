@@ -53,6 +53,7 @@ const _PromiseResolve = Promise.resolve.bind(Promise);
 const _PromiseThen = Promise.prototype.then;
 const _ReflectApply = Reflect.apply;
 const _requestAnimationFrame = requestAnimationFrame.bind(globalThis);
+const _setTimeout = setTimeout.bind(globalThis);
 const _performanceNow = performance.now.bind(performance);
 // Capture the native brand-checked Event `isTrusted` getter at module load (checking Event.prototype
 // first, then a fresh `new Event("x")` instance where Chromium exposes [LegacyUnforgeable] `isTrusted`).
@@ -791,15 +792,25 @@ function cleanupSketchState(): void {
   }
 }
 
+let postMacrotaskCleanupQueued = false;
+
 function scheduleInactiveMicrotaskSweep(): void {
-  if (postMicrotaskCleanupQueued) return;
-  postMicrotaskCleanupQueued = true;
-  _ReflectApply(_PromiseThen, _PromiseResolve(), [
-    () => {
-      postMicrotaskCleanupQueued = false;
+  if (!postMicrotaskCleanupQueued) {
+    postMicrotaskCleanupQueued = true;
+    _ReflectApply(_PromiseThen, _PromiseResolve(), [
+      () => {
+        postMicrotaskCleanupQueued = false;
+        if (!sketchActive) cleanupSketchState();
+      },
+    ]);
+  }
+  if (!postMacrotaskCleanupQueued) {
+    postMacrotaskCleanupQueued = true;
+    _setTimeout(() => {
+      postMacrotaskCleanupQueued = false;
       if (!sketchActive) cleanupSketchState();
-    },
-  ]);
+    }, 0);
+  }
 }
 
 function evaluate(code: string): void {

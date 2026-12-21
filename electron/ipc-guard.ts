@@ -1629,14 +1629,16 @@ export function isSafeExternalUrl(raw: unknown): raw is string {
   return normalizeSafeExternalUrl(raw) !== null;
 }
 
-/** Strip directory separators, traversal, ASCII controls, and bidi overrides from a suggested Save As filename. */
+/** Strip directory separators, traversal, ASCII/C1 controls, and bidi overrides from a suggested Save As filename. */
 export function sanitizeSuggestedFilename(raw: unknown, fallback = "song.omnisynth.json"): string {
   if (typeof raw !== "string") return fallback;
   const base = basename(raw.replaceAll("\\", "/"))
-    .replace(/[\u0000-\u001f\u007f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, "")
-    .replace(/^\.+/, "")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u061c\u2028-\u202e\u2066-\u2069]/g, "")
+    .trim()
+    .replace(/^[.\s]+/, "")
     .trim();
-  return base || fallback;
+  if (!base || base === "." || base === "..") return fallback;
+  return base;
 }
 
 /** True only for the app's own top-level UI page (exact file:// index.html in production, or loopback DEV_URL origin in dev). */

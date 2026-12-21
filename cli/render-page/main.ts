@@ -133,6 +133,7 @@ const _setInterval = setInterval.bind(globalThis);
 const _clearInterval = clearInterval.bind(globalThis);
 const _requestAnimationFrame = typeof requestAnimationFrame === "function" ? requestAnimationFrame.bind(globalThis) : null;
 const _cancelAnimationFrame = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame.bind(globalThis) : null;
+const _queueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask.bind(globalThis) : null;
 const _perfNow = performance.now.bind(performance);
 const _Map = Map;
 const _MapGet = Map.prototype.get;
@@ -260,7 +261,7 @@ let pendingEvalRafs = 0;
 
 const cliAsyncEpoch = {
   getEpoch: () => evalEpoch,
-  isActive: () => evalActive,
+  isActive: () => evalActive && inQueryArcDepth === 0,
 };
 _workletControl?.setAsyncEpoch(cliAsyncEpoch);
 
@@ -466,6 +467,23 @@ function resetCliEvalIsolation(): void {
   scrubUntrustedCliGlobals();
 }
 
+async function drainAndResetCliEvalIsolation(): Promise<void> {
+  // First reset immediately increments `evalEpoch` and sets `evalActive = false`:
+  // - All platform async APIs (`Blob.*`, `Response.*`, `Request.*`, `fetch`, `ReadableStream*`,
+  //   `createImageBitmap`, `decodeAudioData`, `AudioWorklet.addModule`, `FontFace`, `CSSStyleSheet.replace`,
+  //   timers, `queueMicrotask`) are epoch-bound via `installReusedFrameAsyncGuards` / `cliAsyncEpoch`
+  //   / `installCliEvalTimers`, so any delayed completion from the prior epoch stays permanently
+  //   cancelled even if it settles after a later host operation begins.
+  // - Yielding one macrotask (`_sleep(0)`) drains the entire synchronous pure-JS microtask checkpoint
+  //   (`Promise.resolve().then(...)` chains of any length) while `evalActive === false` so they cannot
+  //   start new epoch-N+1 async operations when `fontChecks`/`renderVoices` next flips `evalActive = true`.
+  // - The second reset scrubs any DOM/global/Blob-URL side effects left by those draining microtasks
+  //   and advances `evalEpoch` again before returning control to the next host phase.
+  resetCliEvalIsolation();
+  await _sleep(0);
+  resetCliEvalIsolation();
+}
+
 function installCliEvalTimers(): void {
   const defineTimer = (name: string, fn: (...args: unknown[]) => unknown) => {
     const desc = _ObjectGetOwnPropertyDescriptor(globalThis, name);
@@ -579,6 +597,19 @@ function installCliEvalTimers(): void {
     defineTimer("cancelAnimationFrame", scopedCancelRaf);
     if ("webkitRequestAnimationFrame" in globalThis) defineTimer("webkitRequestAnimationFrame", scopedRaf);
     if ("webkitCancelAnimationFrame" in globalThis) defineTimer("webkitCancelAnimationFrame", scopedCancelRaf);
+  }
+  if (_queueMicrotask) {
+    defineTimer("queueMicrotask", function queueMicrotask(cb: unknown) {
+      if (typeof cb !== "function") throw new _Error("Render host queueMicrotask() requires a function callback.");
+      if (inQueryArcDepth > 0 || !evalActive) {
+        throw new _Error("Render host queueMicrotask() is disabled outside active evaluation.");
+      }
+      const ownerEpoch = evalEpoch;
+      _queueMicrotask(() => {
+        if (ownerEpoch !== evalEpoch || inQueryArcDepth > 0 || !evalActive) return;
+        _ReflectApply(cb as () => unknown, undefined, []);
+      });
+    });
   }
 }
 // `lockSandboxBuiltins()` inside `init()` installs override-safe `Object.prototype.then` /
@@ -937,7 +968,7 @@ function init(): Promise<void> {
     installReusedFrameAsyncGuards({
       label: "the render host",
       getEpoch: () => evalEpoch,
-      isActive: () => evalActive,
+      isActive: () => evalActive && inQueryArcDepth === 0,
       scopeFetch: true,
     });
     installCliEvalTimers();
@@ -1345,9 +1376,9 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
     }
   }
   if (unknownChords.length) warnings.push(`chord symbols the voicing dictionary does not know (they voice to nothing): ${unknownChords.join(", ")}. Use iReal spellings such as C^7, Cm9, C7sus, C9sus, C13sus, C7#9, C7b13, C^7#11, C7alt, Cm7b5, Co7`);
-  // Scrub any globals, DOM mutations, or queued side effects left by untrusted Pattern queryArc callbacks
-  // before `fontChecks` flips `evalActive = true` for async soundfont decoding.
-  resetCliEvalIsolation();
+  // Drain and scrub any microtask chains, globals, DOM mutations, or queued side effects left by
+  // untrusted Pattern queryArc callbacks before `fontChecks` flips `evalActive = true`.
+  await drainAndResetCliEvalIsolation();
   // Soundfont zones that do not decode are played from another font variant by render; say so here.
   if (fontChecks.size && !truncatedByEventCap) {
     evalActive = true;
@@ -2149,9 +2180,9 @@ async function renderStrudel(opts: {
     resetCliEvalIsolation();
     return nullProto({ ok: false, error: err instanceof Error ? err.message : String(err), logs: [...logs] });
   }
-  // Scrub any globals, DOM mutations, or queued side effects left by untrusted Pattern queryArc callbacks
-  // before `renderVoices()` flips `evalActive = true` and runs host OfflineAudioContext rendering.
-  resetCliEvalIsolation();
+  // Drain and scrub any microtask chains, globals, DOM mutations, or queued side effects left by
+  // untrusted Pattern queryArc callbacks before `renderVoices()` flips `evalActive = true`.
+  await drainAndResetCliEvalIsolation();
   if (haps.length > MAX_PAGE_HAPS) {
     return nullProto({ ok: false, error: `pattern produced ${haps.length} events, exceeding limit of ${MAX_PAGE_HAPS}`, logs: [...logs] });
   }
@@ -2197,6 +2228,7 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
   logs: string[];
 }> {
   logs.length = 0;
+  resetCliEvalIsolation();
   if (!_isFinite(opts.seconds) || opts.seconds <= 0 || opts.seconds > MAX_PAGE_RENDER_SECONDS + MAX_PAGE_TAIL_SECONDS) {
     return nullProto({ ok: false, error: `render duration must be between 0 and ${MAX_PAGE_RENDER_SECONDS + MAX_PAGE_TAIL_SECONDS} s`, logs: [] });
   }
@@ -2253,7 +2285,7 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
       /* ignore draw cleanup errors */
     }
     activeToneContext = null;
-    resetCliEvalIsolation();
+    await drainAndResetCliEvalIsolation();
   }
 }
 
@@ -2263,6 +2295,7 @@ function toneInstruments(): { builtin: string[]; all: string[] } {
 
 async function listSounds(opts: { banks?: string[] }) {
   await init();
+  resetCliEvalIsolation();
   const before = new Set(_ObjectKeys(webaudio.soundMap.get()));
   await loadBanks(opts.banks ?? []);
   const map = webaudio.soundMap.get() as Record<string, { data?: { type?: string; samples?: unknown; fonts?: string[] } }>;
@@ -2345,7 +2378,7 @@ const internalApi = nullProto({
       try {
         return await check(opts);
       } finally {
-        resetCliEvalIsolation();
+        await drainAndResetCliEvalIsolation();
       }
     }),
   renderStrudel: (opts: Parameters<typeof renderStrudel>[0]) =>
@@ -2353,7 +2386,7 @@ const internalApi = nullProto({
       try {
         return await renderStrudel(opts);
       } finally {
-        resetCliEvalIsolation();
+        await drainAndResetCliEvalIsolation();
       }
     }),
   renderTone: (opts: Parameters<typeof renderTone>[0]) => runHostOp(() => renderTone(opts)),
@@ -2362,7 +2395,7 @@ const internalApi = nullProto({
       try {
         return await listSounds(opts);
       } finally {
-        resetCliEvalIsolation();
+        await drainAndResetCliEvalIsolation();
       }
     }),
   chunk: (id: string, channel: number, start: number, length: number) => chunk(id, channel, start, length),

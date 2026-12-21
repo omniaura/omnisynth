@@ -739,15 +739,14 @@ export function estimateWorkletPayloadBytes(
           const ep = errProps[ei];
           if ((ep === "name" && domExNameWalked) || (ep === "message" && domExMsgWalked)) continue;
           const desc = _ObjectGetOwnPropertyDescriptor(v, ep);
-          if (desc) {
-            if ("value" in desc) {
-              walk(desc.value, depth + 1);
-            } else {
-              walk((v as Record<string, unknown>)[ep], depth + 1);
-            }
-          } else {
-            walk((v as Record<string, unknown>)[ep], depth + 1);
+          const propVal = desc && "value" in desc ? desc.value : (v as Record<string, unknown>)[ep];
+          // Reject non-string Error.{name,message,stack} before structuredClone() can invoke
+          // ToString() / Symbol.toPrimitive mid-serialization on attacker objects.
+          if ((ep === "name" || ep === "message" || ep === "stack") && propVal !== undefined && typeof propVal !== "string") {
+            total = limit + 1;
+            return;
           }
+          walk(propVal, depth + 1);
           if (total > limit) return;
         }
       } catch {
@@ -15753,6 +15752,17 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             }
           }
         }
+        // Seal [LegacyNoInterfaceObject] WebGL extension prototypes (and their methods/accessors)
+        // on first retrieval so untrusted code cannot plant persistent cross-epoch expandos or
+        // hijack extension methods across reused frames.
+        if (ext && typeof ext === "object") {
+          let extProto = _ObjectGetPrototypeOf(ext) as object | null;
+          let extProtoDepth = 0;
+          while (extProto && extProto !== Object.prototype && ++extProtoDepth <= 16) {
+            sealWebglObject(extProto);
+            extProto = _ObjectGetPrototypeOf(extProto) as object | null;
+          }
+        }
         return ext;
       };
     });
@@ -15844,54 +15854,64 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   return { graphics: graphicsBudget, webgl: webglBudget, revokeTrackedBlobUrls: revokeTrackedBlobUrlsImpl };
 }
 
+const sealedWebglObjects = new _WeakSet<object>();
+
+function sealWebglObject(obj: object | null | undefined): void {
+  if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
+  if (obj === Object.prototype || obj === Function.prototype) return;
+  if (_ReflectApply(_WeakSetHas, sealedWebglObjects, [obj])) return;
+  _ReflectApply(_WeakSetAdd, sealedWebglObjects, [obj]);
+  const keys = _ReflectOwnKeys(obj);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const desc = _ObjectGetOwnPropertyDescriptor(obj, key);
+    if (!desc) continue;
+    if ("value" in desc && typeof desc.value === "function") sealWebglObject(desc.value);
+    if (typeof desc.get === "function") sealWebglObject(desc.get);
+    if (typeof desc.set === "function") sealWebglObject(desc.set);
+    if (desc.configurable === false) continue;
+    try {
+      if ("get" in desc || "set" in desc) {
+        _ObjectDefineProperty(obj, key, {
+          configurable: false,
+          enumerable: desc.enumerable ?? false,
+          get: desc.get,
+          set: desc.set,
+        });
+      } else {
+        _ObjectDefineProperty(obj, key, {
+          configurable: false,
+          writable: false,
+          enumerable: desc.enumerable ?? false,
+          value: desc.value,
+        });
+      }
+    } catch {
+      /* ignore non-redefinable host property */
+    }
+  }
+  try {
+    if (_ObjectIsExtensible(obj)) _ObjectPreventExtensions(obj);
+  } catch {
+    /* ignore */
+  }
+}
+
 /**
  * Seal `WebGLRenderingContext` / `WebGL2RenderingContext` constructors, prototypes, and an
  * optional live host WebGL context (`Object.preventExtensions` + non-writable/non-configurable
  * own descriptors) so untrusted code cannot patch `drawArrays` or attach persistent hooks.
  */
 export function sealWebglPrototypes(hostGl?: object | null): void {
-  const sealObj = (obj: object | null | undefined) => {
-    if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
-    const keys = _ReflectOwnKeys(obj);
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i];
-      const desc = _ObjectGetOwnPropertyDescriptor(obj, key);
-      if (!desc || desc.configurable === false) continue;
-      try {
-        if ("get" in desc || "set" in desc) {
-          _ObjectDefineProperty(obj, key, {
-            configurable: false,
-            enumerable: desc.enumerable ?? false,
-            get: desc.get,
-            set: desc.set,
-          });
-        } else {
-          _ObjectDefineProperty(obj, key, {
-            configurable: false,
-            writable: false,
-            enumerable: desc.enumerable ?? false,
-            value: desc.value,
-          });
-        }
-      } catch {
-        /* ignore non-redefinable host property */
-      }
-    }
-    try {
-      if (_ObjectIsExtensible(obj)) _ObjectPreventExtensions(obj);
-    } catch {
-      /* ignore */
-    }
-  };
   if (typeof WebGLRenderingContext !== "undefined") {
-    sealObj(WebGLRenderingContext.prototype);
-    sealObj(WebGLRenderingContext);
+    sealWebglObject(WebGLRenderingContext.prototype);
+    sealWebglObject(WebGLRenderingContext);
   }
   if (typeof WebGL2RenderingContext !== "undefined") {
-    sealObj(WebGL2RenderingContext.prototype);
-    sealObj(WebGL2RenderingContext);
+    sealWebglObject(WebGL2RenderingContext.prototype);
+    sealWebglObject(WebGL2RenderingContext);
   }
   if (hostGl && typeof hostGl === "object") {
-    sealObj(hostGl);
+    sealWebglObject(hostGl);
   }
 }

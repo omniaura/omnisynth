@@ -5621,6 +5621,7 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     "print",
     "prompt",
     "releaseEvents",
+    "requestResize",
     "resizeBy",
     "resizeTo",
     "scroll",
@@ -6219,14 +6220,18 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     sealHostSingleton(cssObj);
   }
 
-  // Seal every own accessor getter/setter Function object on `target` (`window`), including
-  // `[LegacyUnforgeable]` slots (`document`, `window`, `location`, `top`) and WebIDL accessors
-  // (`navigator`, `screen`, `self`, `devicePixelRatio`, `on*`, etc.), so untrusted code cannot
-  // plant permanent non-configurable cross-epoch expandos on native Window getter/setter functions.
+  // Seal every own function and accessor getter/setter Function object on `target` (`window`),
+  // including `[LegacyUnforgeable]` slots (`document`, `window`, `location`, `top`), WebIDL
+  // accessors (`navigator`, `screen`, `self`, `devicePixelRatio`, `on*`, etc.), and any
+  // lowercase Window methods (e.g. `requestResize` or future Chromium additions), so untrusted
+  // code cannot plant permanent non-configurable cross-epoch expandos on native Window functions.
   const targetOwnAccessorKeys = _ReflectOwnKeys(target);
   for (let i = 0; i < targetOwnAccessorKeys.length; i++) {
     const desc = _ObjectGetOwnPropertyDescriptor(target, targetOwnAccessorKeys[i]);
     if (!desc) continue;
+    if ("value" in desc && typeof desc.value === "function") {
+      sealFunctionObject(desc.value, sealedFunctionsSeen, lockedProtos);
+    }
     if (typeof desc.get === "function") sealFunctionObject(desc.get);
     if (typeof desc.set === "function") sealFunctionObject(desc.set);
   }

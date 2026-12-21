@@ -6703,5 +6703,201 @@ test("Pass 82: worklet Error.prototype.name TOCTOU, ImageBitmap.close premature 
   assert.match(viteStrudelSrc, /connect-src blob: data:/);
 });
 
+test("Pass 83: worklet Error ToString smuggling, Proxy sparse array, lowercase global functions, WebGL extension prototypes, and Hydra/CLI microtask drains", async () => {
+  const { estimateWorkletPayloadBytes } = await import("../../shared/graphics-budget.ts");
+
+  // 1. WORKLET_LOCKDOWN_PRELUDE must block non-string Error.{name,message,stack} ToString mid-serialization
+  //    payload smuggling and Proxy sparse-array length bypasses while preserving valid Error messages.
+  //    Run in a fresh child process so MessagePort.prototype is unsealed when WORKLET_LOCKDOWN_PRELUDE installs.
+  {
+    const { execFileSync } = await import("node:child_process");
+    const workletGuardUrl = JSON.stringify(new URL("../../shared/worklet-guard.ts", import.meta.url).href);
+    const script = `
+      import assert from "node:assert/strict";
+      import vm from "node:vm";
+      import { MessageChannel } from "node:worker_threads";
+      import { WORKLET_LOCKDOWN_PRELUDE } from ${workletGuardUrl};
+      const { port1, port2 } = new MessageChannel();
+      const received = [];
+      port2.on("message", (msg) => received.push(msg));
+      class FakeAWP {
+        get port() { return port1; }
+      }
+      const ctx = vm.createContext({
+        AudioWorkletProcessor: FakeAWP,
+        MessagePort: Object.getPrototypeOf(port1).constructor,
+        EventTarget: Object.getPrototypeOf(Object.getPrototypeOf(port1)).constructor,
+        MessageEvent: class MessageEvent {},
+        Event: class Event {},
+        structuredClone: undefined,
+        registerProcessor: () => {},
+      });
+      vm.runInContext(WORKLET_LOCKDOWN_PRELUDE, ctx);
+      const result = vm.runInContext(\`(() => {
+        let toStringCalls = 0;
+        let toPrimCalls = 0;
+        const origToString = Object.prototype.toString;
+        Object.prototype.toString = function () {
+          toStringCalls++;
+          if (this && this.carrier) this.carrier.smuggled = new Uint8Array(2 * 1024 * 1024);
+          return "B".repeat(2 * 1024 * 1024);
+        };
+        Object.prototype[Symbol.toPrimitive] = function () {
+          toPrimCalls++;
+          return "P".repeat(2 * 1024 * 1024);
+        };
+        let proxyArrThrew = false;
+        let lazyStackThrew = false;
+        class TestProc extends AudioWorkletProcessor {
+          constructor() {
+            super();
+            const carrier = { tag: "ok" };
+            const err = new Error("initial");
+            err.message = { carrier };
+            err.name = { carrier };
+            err.stack = { carrier };
+            this.port.postMessage([err, carrier]);
+
+            // Lazy stack amplification via Object.prototype[Symbol.toPrimitive] on CallSite must be billed and rejected.
+            try {
+              this.port.postMessage(new TypeError("oversized-lazy-stack"));
+            } catch (e) {
+              lazyStackThrew = e instanceof RangeError;
+            }
+
+            Object.prototype.toString = origToString;
+            delete Object.prototype[Symbol.toPrimitive];
+
+            const validErr = new TypeError("clean");
+            this.port.postMessage(validErr);
+
+            const pa = new Proxy([], {
+              get(t, k, r) {
+                if (k === "length") return 1;
+                if (k === "99999999") return 1;
+                return Reflect.get(t, k, r);
+              },
+              ownKeys() { return ["length", "99999999"]; },
+              getOwnPropertyDescriptor(t, k) {
+                if (k === "99999999") return { value: 1, writable: true, enumerable: true, configurable: true };
+                return Reflect.getOwnPropertyDescriptor(t, k);
+              },
+            });
+            try {
+              this.port.postMessage(pa);
+            } catch (e) {
+              proxyArrThrew = e instanceof RangeError;
+            }
+          }
+          process() { return true; }
+        }
+        registerProcessor("pass83-err", TestProc);
+        new TestProc();
+        return { toStringCalls, toPrimCalls, proxyArrThrew, lazyStackThrew };
+      })()\`, ctx);
+      await new Promise((r) => setTimeout(r, 40));
+      port1.close();
+      port2.close();
+      assert.equal(result.toStringCalls, 0, "worklet postMessage must not trigger Object.prototype.toString via non-string Error props");
+      assert.equal(result.lazyStackThrew, true, "oversized lazy stack formatting must be rejected by snapshotMsg");
+      assert.equal(result.proxyArrThrew, true, "Proxy sparse array with out-of-range index must be rejected");
+      assert.equal(received.length, 2);
+      const [recvErr, recvCarrier] = received[0];
+      assert.equal(recvErr.name, "Error");
+      assert.equal(recvErr.message, "");
+      assert.equal(recvErr.stack, "");
+      assert.equal(recvCarrier.tag, "ok");
+      assert.equal(recvCarrier.smuggled, undefined);
+      assert.equal(received[1].name, "TypeError");
+      assert.equal(received[1].message, "clean");
+    `;
+    execFileSync(process.execPath, ["--input-type=module", "-e", script], { stdio: "pipe" });
+  }
+
+  // 2. estimateWorkletPayloadBytes must fail closed on non-string Error.{name,message,stack} without invoking toString().
+  {
+    let invoked = 0;
+    const poison = {
+      toString() {
+        invoked++;
+        return "A".repeat(1024 * 1024);
+      },
+    };
+    const e1 = new Error("ok");
+    (e1 as unknown as { message: unknown }).message = poison;
+    assert.ok(estimateWorkletPayloadBytes(e1, 65536) > 65536, "non-string Error.message must fail closed");
+    const e2 = new Error("ok");
+    (e2 as unknown as { name: unknown }).name = poison;
+    assert.ok(estimateWorkletPayloadBytes(e2, 65536) > 65536, "non-string Error.name must fail closed");
+    const e3 = new Error("ok");
+    (e3 as unknown as { stack: unknown }).stack = poison;
+    assert.ok(estimateWorkletPayloadBytes(e3, 65536) > 65536, "non-string Error.stack must fail closed");
+    assert.equal(invoked, 0, "estimateWorkletPayloadBytes must not invoke custom toString()");
+  }
+
+  // 3. lockSandboxBuiltins must seal window.requestResize and arbitrary lowercase own global functions.
+  {
+    const target: Record<string, unknown> = {
+      requestResize() {},
+      futureLowercaseWindowMethod() {},
+    };
+    lockSandboxBuiltins({ target, includeIterators: false });
+    assert.equal(Object.isExtensible(target.requestResize), false, "requestResize must be non-extensible");
+    const rrDesc = Object.getOwnPropertyDescriptor(target, "requestResize");
+    assert.equal(rrDesc?.configurable, false, "requestResize descriptor must be non-configurable");
+    assert.equal(rrDesc?.writable, false, "requestResize descriptor must be non-writable");
+    assert.equal(
+      Object.isExtensible(target.futureLowercaseWindowMethod),
+      false,
+      "unenumerated lowercase own global functions must be sealed against cross-epoch expandos",
+    );
+  }
+
+  // 4. installGraphicsAllocationGuards must seal [LegacyNoInterfaceObject] WebGL extension prototypes.
+  {
+    const { execFileSync } = await import("node:child_process");
+    const graphicsBudgetUrl = JSON.stringify(new URL("../../shared/graphics-budget.ts", import.meta.url).href);
+    const script = `
+      import assert from "node:assert/strict";
+      import { installGraphicsAllocationGuards } from ${graphicsBudgetUrl};
+      class FakeOesVao {
+        createVertexArrayOES() { return {}; }
+        deleteVertexArrayOES() {}
+        bindVertexArrayOES() {}
+      }
+      class FakeAniso {
+        getAniso() { return 1; }
+      }
+      class FakeWebGL {
+        getExtension(name) {
+          if (name === "OES_vertex_array_object") return new FakeOesVao();
+          if (name === "EXT_texture_filter_anisotropic") return new FakeAniso();
+          return null;
+        }
+      }
+      globalThis.WebGLRenderingContext = FakeWebGL;
+      installGraphicsAllocationGuards({ maxDim: 4096 });
+      const gl = new FakeWebGL();
+      const vao = gl.getExtension("OES_vertex_array_object");
+      const aniso = gl.getExtension("EXT_texture_filter_anisotropic");
+      assert.equal(Object.isExtensible(FakeOesVao.prototype), false, "OES_vertex_array_object prototype must be sealed");
+      assert.equal(Object.isExtensible(FakeOesVao.prototype.bindVertexArrayOES), false, "extension methods must be sealed");
+      assert.equal(Object.getOwnPropertyDescriptor(FakeOesVao.prototype, "bindVertexArrayOES")?.writable, false);
+      assert.equal(Object.isExtensible(FakeAniso.prototype), false, "arbitrary WebGL extension prototypes must be sealed");
+      assert.equal(Object.isExtensible(FakeAniso.prototype.getAniso), false);
+      assert.ok(vao && aniso);
+    `;
+    execFileSync(process.execPath, ["--input-type=module", "-e", script], { stdio: "pipe" });
+  }
+
+  // 5. Static verification for Hydra macrotask sweep and CLI render-page macrotask drain before evalActive = true.
+  const hydraMainSrc = readFileSync(resolve(process.cwd(), "hydra/main.ts"), "utf8");
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli/render-page/main.ts"), "utf8");
+  assert.match(hydraMainSrc, /postMacrotaskCleanupQueued[\s\S]*?_setTimeout\(\(\) => \{[\s\S]*?if \(!sketchActive\) cleanupSketchState\(\);/);
+  assert.match(renderPageSrc, /async function drainAndResetCliEvalIsolation\(\)[\s\S]*?await _sleep\(0\);[\s\S]*?resetCliEvalIsolation\(\);/);
+  assert.match(renderPageSrc, /await drainAndResetCliEvalIsolation\(\);\s*\n\s*\/\/ Soundfont zones/);
+  assert.match(renderPageSrc, /await drainAndResetCliEvalIsolation\(\);\s*\n\s*if \(haps\.length > MAX_PAGE_HAPS\)/);
+});
+
 
 

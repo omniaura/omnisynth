@@ -4458,6 +4458,7 @@ test("Pass 58: real Chromium render host seals ImageBitmap/CSSStyleSheet/DOM pro
 
     // 2. Run a Strudel check() whose Pattern.query() queues a multi-hop microtask chain attempting
     //    to register setTimeout, addEventListener, and new AudioContext() after resetCliEvalIsolation().
+    //    Emit the probe via console.warn (captured in checkRes.logs) before Pass 83's macrotask drain scrubs globalThis.
     const escapeCode = `
       const base = s('sine');
       new Pattern((state) => {
@@ -4470,15 +4471,22 @@ test("Pass 58: real Chromium render host seals ImageBitmap/CSSStyleSheet/DOM pro
             try { window.addEventListener('error', () => {}); } catch { results.listener = 'blocked'; }
             try { new AudioContext(); } catch { results.ctx = 'blocked'; }
             globalThis.__postResetProbe = results;
+            console.warn('PASS58_PROBE:' + JSON.stringify(results));
           });
         return base.query(state);
       });
     `;
-    const checkRes = (await invokeRender(host.page, "check", { code: escapeCode, cycles: 1 })) as { ok: boolean; error?: string | null };
+    const checkRes = (await invokeRender(host.page, "check", { code: escapeCode, cycles: 1 })) as {
+      ok: boolean;
+      error?: string | null;
+      logs?: string[];
+    };
     assert.equal(checkRes.ok, true, `check() with benign base pattern should succeed: ${checkRes.error ?? ""}`);
+    const probeLine = (checkRes.logs ?? []).find((l) => l.startsWith("PASS58_PROBE:"));
+    const probeFromLog = probeLine ? (JSON.parse(probeLine.slice("PASS58_PROBE:".length)) as { timer?: string; listener?: string; ctx?: string }) : null;
 
     // Wait a tick in Node for any escaped timer/microtask to settle, then verify all 3 post-reset actions
-    // were blocked AND the WindowProperties Symbol from step 1 was scrubbed!
+    // were blocked, WindowProperties Symbol was scrubbed, AND the multi-hop microtask global was scrubbed.
     await new Promise((r) => setTimeout(r, 50));
     const postCheck = await host.page.evaluate(() => {
       const wp = Object.getPrototypeOf(Window.prototype);
@@ -4491,8 +4499,9 @@ test("Pass 58: real Chromium render host seals ImageBitmap/CSSStyleSheet/DOM pro
     });
     assert.equal(postCheck.wpScrubbed, true, "WindowProperties Symbol key must be scrubbed on reset");
     assert.equal(postCheck.timerFired, false, "post-reset microtask must not schedule a firing setTimeout");
-    assert.ok(postCheck.probe && typeof postCheck.probe === "object", "escape-probe microtask must have run during check()");
-    const p = postCheck.probe as { timer?: string; listener?: string; ctx?: string };
+    assert.equal(postCheck.probe, null, "post-reset multi-hop microtask global must be scrubbed before check() returns");
+    assert.ok(probeFromLog && typeof probeFromLog === "object", "escape-probe microtask must have run during check()");
+    const p = probeFromLog as { timer?: string; listener?: string; ctx?: string };
     assert.equal(p.timer, "blocked", "post-reset microtask setTimeout must be blocked");
     assert.equal(p.listener, "blocked", "post-reset microtask addEventListener must be blocked");
     assert.equal(p.ctx, "blocked", "post-reset microtask new AudioContext() must be blocked");
@@ -6652,6 +6661,145 @@ test("Pass 82 (Chromium): blocks AudioWorklet Error.prototype.name TOCTOU, Image
       cycles: 0.25,
     })) as { ok: boolean; error?: string | null };
     assert.equal(res.ok, true, `Pass 82 Chromium check failed: ${res.error ?? ""}`);
+  } finally {
+    await host.close();
+  }
+});
+
+test("Pass 83 (Chromium): blocks worklet Error.message ToString smuggling, seals all own window functions, and drains queryArc microtasks before host rendering", async () => {
+  const host = await openRenderHost({ offline: true, seed: 1 });
+  try {
+    await invokeRender(host.page, "init");
+
+    // 1. Every own data-property function on window (including lowercase requestResize) must be non-extensible,
+    //    and AudioWorklet non-string Error.message mid-serialization ToString smuggling must be blocked.
+    const res1 = (await invokeRender(host.page, "check", {
+      code: `
+        const extensibleFns = [];
+        for (const k of Object.getOwnPropertyNames(window)) {
+          const d = Object.getOwnPropertyDescriptor(window, k);
+          if (d && 'value' in d && typeof d.value === 'function' && Object.isExtensible(d.value)) {
+            extensibleFns.push(k);
+          }
+        }
+        if (extensibleFns.length > 0) throw new Error('EXTENSIBLE_WIN_FNS:' + extensibleFns.join(','));
+        if (typeof window.requestResize === 'function' && Object.isExtensible(window.requestResize)) {
+          throw new Error('REQUEST_RESIZE_EXT');
+        }
+
+        const oac = new OfflineAudioContext(1, 128, 44100);
+        const procSrc = [
+          'registerProcessor(\\'p83-smuggle\\', class extends AudioWorkletProcessor {',
+          '  constructor() {',
+          '    super();',
+          '    const carrier = { ok: 1 };',
+          '    const err = new Error(\\'x\\');',
+          '    err.message = { carrier };',
+          '    Object.prototype.toString = function () {',
+          '      if (this && this.carrier) this.carrier.smuggled = new Uint8Array(2 * 1024 * 1024);',
+          '      return \\'B\\'.repeat(2 * 1024 * 1024);',
+          '    };',
+          '    this.port.postMessage([err, carrier]);',
+          '  }',
+          '  process() { return false; }',
+          '});',
+        ].join('\\n');
+        const modUrl = URL.createObjectURL(new Blob([procSrc], { type: 'text/javascript' }));
+        await oac.audioWorklet.addModule(modUrl);
+        const node = new AudioWorkletNode(oac, 'p83-smuggle');
+        const msg = await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('P83_WORKLET_TIMEOUT')), 4000);
+          node.port.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
+          oac.startRendering().catch(() => {});
+        });
+        if (!Array.isArray(msg) || msg.length !== 2) throw new Error('P83_BAD_MSG');
+        if (msg[0].message !== '') throw new Error('P83_ERR_MSG_SMUGGLED:' + msg[0].message.length);
+        if (msg[1].smuggled !== undefined) throw new Error('P83_CARRIER_SMUGGLED');
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(res1.ok, true, `Pass 83 Chromium check 1 failed: ${res1.error ?? ""}`);
+
+    // 2. Delayed async operations started during evaluate() or queryArc(), queueMicrotask() inside
+    //    queryArc(), and multi-hop Promise microtask chains queued inside Pattern.queryArc() must all
+    //    be epoch-isolated: delayed Blob completions from the prior epoch must never fire during
+    //    renderVoices() or a later host check(), and microtask-created globals must be scrubbed.
+    const res2 = (await invokeRender(host.page, "renderStrudel", {
+      id: "p83-microtask",
+      code: `
+        // Start a delayed platform async op during active evaluate() (epoch N):
+        // installReusedFrameAsyncGuards must cancel its completion once evaluate() resets the epoch.
+        new Blob([new Uint8Array(65536)]).arrayBuffer().then(() => {
+          globalThis.__p83EvalBlobLeaked = true;
+        }, () => {
+          globalThis.__p83EvalBlobLeaked = true;
+        });
+
+        const base = s('sine');
+        let queued = false;
+        const origQuery = base.query.bind(base);
+        base.query = (state) => {
+          if (!queued) {
+            queued = true;
+            try {
+              queueMicrotask(() => { globalThis.__p83QueueMicrotaskLeaked = true; });
+              globalThis.__p83QueueMicrotaskAccepted = true;
+            } catch {}
+            // Direct platform async op inside queryArc() must stay permanently pending.
+            try {
+              new Blob([new Uint8Array(65536)]).arrayBuffer().then(() => {
+                globalThis.__p83QueryBlobLeaked = true;
+              }, () => {
+                globalThis.__p83QueryBlobLeaked = true;
+              });
+            } catch {}
+            // Multi-hop pure-JS microtask chain attempting to resurrect Blob.arrayBuffer() during renderVoices().
+            Promise.resolve().then(() => Promise.resolve().then(() => {
+              globalThis.__p83MicrotaskRan = true;
+              try {
+                new Blob(['hi']).arrayBuffer().then(() => {
+                  globalThis.__p83AsyncResurrected = true;
+                }, () => {});
+              } catch {}
+            }));
+          }
+          return origQuery(state);
+        };
+        base
+      `,
+      seconds: 0.25,
+      tail: 0.05,
+      sampleRate: 22050,
+      seed: 1,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(res2.ok, true, `Pass 83 renderStrudel failed: ${res2.error ?? ""}`);
+    await invokeRender(host.page, "release", "p83-microtask");
+
+    // Run a later host operation and wait for any delayed Blob completions to ensure epoch-cancelled
+    // callbacks from the prior evaluation cannot fire or affect later host operations.
+    const res3 = (await invokeRender(host.page, "check", {
+      code: "s('sine')",
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(res3.ok, true, `Pass 83 follow-up check failed: ${res3.error ?? ""}`);
+
+    // Allow any asynchronous Blob.arrayBuffer() completion to run before checking for leaked globals.
+    await new Promise((r) => setTimeout(r, 50));
+    const leakState = await host.page.evaluate(() => ({
+      ran: (globalThis as Record<string, unknown>).__p83MicrotaskRan ?? null,
+      resurrected: (globalThis as Record<string, unknown>).__p83AsyncResurrected ?? null,
+      evalBlobLeaked: (globalThis as Record<string, unknown>).__p83EvalBlobLeaked ?? null,
+      queryBlobLeaked: (globalThis as Record<string, unknown>).__p83QueryBlobLeaked ?? null,
+      qmAccepted: (globalThis as Record<string, unknown>).__p83QueueMicrotaskAccepted ?? null,
+      qmLeaked: (globalThis as Record<string, unknown>).__p83QueueMicrotaskLeaked ?? null,
+    }));
+    assert.equal(leakState.ran, null, "queryArc microtask globals must be scrubbed before renderStrudel returns");
+    assert.equal(leakState.resurrected, null, "queryArc microtask must not resurrect async Blob APIs during renderVoices");
+    assert.equal(leakState.evalBlobLeaked, null, "delayed Blob.arrayBuffer() from evaluate() must remain epoch-cancelled across later host ops");
+    assert.equal(leakState.queryBlobLeaked, null, "delayed Blob.arrayBuffer() from queryArc() must remain epoch-cancelled across later host ops");
+    assert.equal(leakState.qmAccepted, null, "queueMicrotask() inside queryArc() must be rejected");
+    assert.equal(leakState.qmLeaked, null, "queueMicrotask() callback from queryArc() must never run");
   } finally {
     await host.close();
   }

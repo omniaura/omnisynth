@@ -133,6 +133,7 @@ const _setInterval = setInterval.bind(globalThis);
 const _clearInterval = clearInterval.bind(globalThis);
 const _requestAnimationFrame = typeof requestAnimationFrame === "function" ? requestAnimationFrame.bind(globalThis) : null;
 const _cancelAnimationFrame = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame.bind(globalThis) : null;
+const _queueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask.bind(globalThis) : null;
 const _perfNow = performance.now.bind(performance);
 const _Map = Map;
 const _MapGet = Map.prototype.get;
@@ -260,7 +261,7 @@ let pendingEvalRafs = 0;
 
 const cliAsyncEpoch = {
   getEpoch: () => evalEpoch,
-  isActive: () => evalActive,
+  isActive: () => evalActive && inQueryArcDepth === 0,
 };
 _workletControl?.setAsyncEpoch(cliAsyncEpoch);
 
@@ -467,10 +468,18 @@ function resetCliEvalIsolation(): void {
 }
 
 async function drainAndResetCliEvalIsolation(): Promise<void> {
+  // First reset immediately increments `evalEpoch` and sets `evalActive = false`:
+  // - All platform async APIs (`Blob.*`, `Response.*`, `Request.*`, `fetch`, `ReadableStream*`,
+  //   `createImageBitmap`, `decodeAudioData`, `AudioWorklet.addModule`, `FontFace`, `CSSStyleSheet.replace`,
+  //   timers, `queueMicrotask`) are epoch-bound via `installReusedFrameAsyncGuards` / `cliAsyncEpoch`
+  //   / `installCliEvalTimers`, so any delayed completion from the prior epoch stays permanently
+  //   cancelled even if it settles after a later host operation begins.
+  // - Yielding one macrotask (`_sleep(0)`) drains the entire synchronous pure-JS microtask checkpoint
+  //   (`Promise.resolve().then(...)` chains of any length) while `evalActive === false` so they cannot
+  //   start new epoch-N+1 async operations when `fontChecks`/`renderVoices` next flips `evalActive = true`.
+  // - The second reset scrubs any DOM/global/Blob-URL side effects left by those draining microtasks
+  //   and advances `evalEpoch` again before returning control to the next host phase.
   resetCliEvalIsolation();
-  // Yield a macrotask so any multi-hop microtask chains queued by untrusted
-  // evaluate()/queryArc() callbacks drain completely while evalActive === false,
-  // then scrub any DOM/global/Blob-URL side effects those microtasks left behind.
   await _sleep(0);
   resetCliEvalIsolation();
 }
@@ -588,6 +597,19 @@ function installCliEvalTimers(): void {
     defineTimer("cancelAnimationFrame", scopedCancelRaf);
     if ("webkitRequestAnimationFrame" in globalThis) defineTimer("webkitRequestAnimationFrame", scopedRaf);
     if ("webkitCancelAnimationFrame" in globalThis) defineTimer("webkitCancelAnimationFrame", scopedCancelRaf);
+  }
+  if (_queueMicrotask) {
+    defineTimer("queueMicrotask", function queueMicrotask(cb: unknown) {
+      if (typeof cb !== "function") throw new _Error("Render host queueMicrotask() requires a function callback.");
+      if (inQueryArcDepth > 0 || !evalActive) {
+        throw new _Error("Render host queueMicrotask() is disabled outside active evaluation.");
+      }
+      const ownerEpoch = evalEpoch;
+      _queueMicrotask(() => {
+        if (ownerEpoch !== evalEpoch || inQueryArcDepth > 0 || !evalActive) return;
+        _ReflectApply(cb as () => unknown, undefined, []);
+      });
+    });
   }
 }
 // `lockSandboxBuiltins()` inside `init()` installs override-safe `Object.prototype.then` /
@@ -946,7 +968,7 @@ function init(): Promise<void> {
     installReusedFrameAsyncGuards({
       label: "the render host",
       getEpoch: () => evalEpoch,
-      isActive: () => evalActive,
+      isActive: () => evalActive && inQueryArcDepth === 0,
       scopeFetch: true,
     });
     installCliEvalTimers();

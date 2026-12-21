@@ -6721,17 +6721,40 @@ test("Pass 83 (Chromium): blocks worklet Error.message ToString smuggling, seals
     })) as { ok: boolean; error?: string | null };
     assert.equal(res1.ok, true, `Pass 83 Chromium check 1 failed: ${res1.error ?? ""}`);
 
-    // 2. Multi-hop microtask chains queued inside Pattern.queryArc() must drain while evalActive === false
-    //    (cannot resurrect Blob.arrayBuffer() during renderVoices() or leak globals into the next render).
+    // 2. Delayed async operations started during evaluate() or queryArc(), queueMicrotask() inside
+    //    queryArc(), and multi-hop Promise microtask chains queued inside Pattern.queryArc() must all
+    //    be epoch-isolated: delayed Blob completions from the prior epoch must never fire during
+    //    renderVoices() or a later host check(), and microtask-created globals must be scrubbed.
     const res2 = (await invokeRender(host.page, "renderStrudel", {
       id: "p83-microtask",
       code: `
+        // Start a delayed platform async op during active evaluate() (epoch N):
+        // installReusedFrameAsyncGuards must cancel its completion once evaluate() resets the epoch.
+        new Blob([new Uint8Array(65536)]).arrayBuffer().then(() => {
+          globalThis.__p83EvalBlobLeaked = true;
+        }, () => {
+          globalThis.__p83EvalBlobLeaked = true;
+        });
+
         const base = s('sine');
         let queued = false;
         const origQuery = base.query.bind(base);
         base.query = (state) => {
           if (!queued) {
             queued = true;
+            try {
+              queueMicrotask(() => { globalThis.__p83QueueMicrotaskLeaked = true; });
+              globalThis.__p83QueueMicrotaskAccepted = true;
+            } catch {}
+            // Direct platform async op inside queryArc() must stay permanently pending.
+            try {
+              new Blob([new Uint8Array(65536)]).arrayBuffer().then(() => {
+                globalThis.__p83QueryBlobLeaked = true;
+              }, () => {
+                globalThis.__p83QueryBlobLeaked = true;
+              });
+            } catch {}
+            // Multi-hop pure-JS microtask chain attempting to resurrect Blob.arrayBuffer() during renderVoices().
             Promise.resolve().then(() => Promise.resolve().then(() => {
               globalThis.__p83MicrotaskRan = true;
               try {
@@ -6753,14 +6776,30 @@ test("Pass 83 (Chromium): blocks worklet Error.message ToString smuggling, seals
     assert.equal(res2.ok, true, `Pass 83 renderStrudel failed: ${res2.error ?? ""}`);
     await invokeRender(host.page, "release", "p83-microtask");
 
-    // Allow an asynchronous Blob.arrayBuffer() completion to run before checking for leaked globals.
+    // Run a later host operation and wait for any delayed Blob completions to ensure epoch-cancelled
+    // callbacks from the prior evaluation cannot fire or affect later host operations.
+    const res3 = (await invokeRender(host.page, "check", {
+      code: "s('sine')",
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(res3.ok, true, `Pass 83 follow-up check failed: ${res3.error ?? ""}`);
+
+    // Allow any asynchronous Blob.arrayBuffer() completion to run before checking for leaked globals.
     await new Promise((r) => setTimeout(r, 50));
     const leakState = await host.page.evaluate(() => ({
       ran: (globalThis as Record<string, unknown>).__p83MicrotaskRan ?? null,
       resurrected: (globalThis as Record<string, unknown>).__p83AsyncResurrected ?? null,
+      evalBlobLeaked: (globalThis as Record<string, unknown>).__p83EvalBlobLeaked ?? null,
+      queryBlobLeaked: (globalThis as Record<string, unknown>).__p83QueryBlobLeaked ?? null,
+      qmAccepted: (globalThis as Record<string, unknown>).__p83QueueMicrotaskAccepted ?? null,
+      qmLeaked: (globalThis as Record<string, unknown>).__p83QueueMicrotaskLeaked ?? null,
     }));
     assert.equal(leakState.ran, null, "queryArc microtask globals must be scrubbed before renderStrudel returns");
     assert.equal(leakState.resurrected, null, "queryArc microtask must not resurrect async Blob APIs during renderVoices");
+    assert.equal(leakState.evalBlobLeaked, null, "delayed Blob.arrayBuffer() from evaluate() must remain epoch-cancelled across later host ops");
+    assert.equal(leakState.queryBlobLeaked, null, "delayed Blob.arrayBuffer() from queryArc() must remain epoch-cancelled across later host ops");
+    assert.equal(leakState.qmAccepted, null, "queueMicrotask() inside queryArc() must be rejected");
+    assert.equal(leakState.qmLeaked, null, "queueMicrotask() callback from queryArc() must never run");
   } finally {
     await host.close();
   }

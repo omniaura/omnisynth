@@ -74,7 +74,8 @@ export async function checkTempoHistory(page, tool) {
 
   const saved = /Saved as (.*)\./.exec(await call("save_song", { name: "Tempo QA" }))[1];
   await call("stop");
-  await call("load_song", { key: saved });
+  page.once("dialog", (dialog) => dialog.accept());
+  await call("load_song", { key: saved, confirm: true });
   await waitBpm(192);
   await call("play");
   await verifyCps(192 * 2 / 7 / 60);
@@ -111,7 +112,8 @@ export async function checkTempoHistory(page, tool) {
 
   const toneKey = /Saved as (.*)\./.exec(await call("save_song", { name: "Tone History QA" }))[1];
   await call("set_bpm", { bpm: 111 });
-  await call("load_song", { key: toneKey });
+  page.once("dialog", (dialog) => dialog.accept());
+  await call("load_song", { key: toneKey, confirm: true });
   await waitBpm(104);
   await call("play");
   await undo.click();

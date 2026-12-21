@@ -12,6 +12,7 @@ import { applyTemplate, listLibrary, usePatch, usePattern, useProgression } from
 import { KNOWLEDGE } from "../library/knowledge";
 import { mixStudio, strudel } from "../engine/strudel";
 import { conversation } from "../lib/conversation";
+import { findSavedSongKeyByName } from "../lib/songs";
 import { maxLink, parseProjectLink } from "../../shared/project";
 import { errorMessage } from "../../shared/errors";
 
@@ -37,6 +38,9 @@ export interface ToolContext {
   projectToolActor?: string;
 }
 
+const CONFIRM_CONTROL_AND_BIDI_RE =
+  /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u061c\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+
 /** Build a user-facing confirmation prompt for destructive/external project actions, or null if not applicable. */
 export function formatProjectToolConfirm(
   name: string,
@@ -45,6 +49,18 @@ export function formatProjectToolConfirm(
 ): string | null {
   if (name === "new_project" && args.confirm === true) {
     return `${actor} wants to start a new empty project and replace the current project. Continue? You can undo to return to it.`;
+  }
+  if (name === "load_song" && args.confirm === true) {
+    const rawKey = typeof args.key === "string" ? args.key.trim() : "";
+    if (!rawKey) return null;
+    const displayKey = rawKey.slice(0, 256).replace(CONFIRM_CONTROL_AND_BIDI_RE, "");
+    return `${actor} wants to load saved song "${displayKey}" and replace the current project. Continue? You can undo to return to it.`;
+  }
+  if (name === "save_song" && args.overwrite === true && args.confirm === true) {
+    const rawName = typeof args.name === "string" ? args.name.trim() : "";
+    if (!rawName) return null;
+    const displayName = rawName.slice(0, 200).replace(CONFIRM_CONTROL_AND_BIDI_RE, "");
+    return `${actor} wants to overwrite the existing saved song "${displayName}". This cannot be undone. Continue?`;
   }
   if (name === "project_link" && args.managed === true && args.confirm === true) {
     return (
@@ -56,7 +72,7 @@ export function formatProjectToolConfirm(
     const rawLink = typeof args.link === "string" ? args.link.trim() : "";
     if (!rawLink) return null;
     const bounded = rawLink.length > maxLink ? `${rawLink.slice(0, maxLink)}…` : rawLink;
-    const display = bounded.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u061c\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "");
+    const display = bounded.replace(CONFIRM_CONTROL_AND_BIDI_RE, "");
     let parsed: ReturnType<typeof parseProjectLink> | null = null;
     try {
       parsed = parseProjectLink(rawLink);
@@ -369,9 +385,9 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("get_project", "Return the editable .omnisynth project JSON.", {}),
     def("project_link", "Make an editable snapshot URL. Default is offline. Set managed=true and confirm=true only on explicit request to publish under the user’s Ditto handle; requires user approval in the desktop window.", { managed: { type: "boolean" }, confirm: { type: "boolean" } }),
     def("import_project_link", "Open a trusted OmniSynth link with playback stopped. Confirm replacement first; requires user approval in the desktop window.", { link: { type: "string" }, confirm: { type: "boolean" } }, ["link", "confirm"]),
-    def("save_song", "Save the current song.", { name: { type: "string" } }, ["name"]),
+    def("save_song", "Save the current song. Pass confirm=true if overwriting an existing saved song; overwriting requires user approval in the desktop window.", { name: { type: "string" }, confirm: { type: "boolean" } }, ["name"]),
     def("list_songs", "List saved songs.", {}),
-    def("load_song", "Load a saved song by key.", { key: { type: "string" } }, ["key"]),
+    def("load_song", "Load a saved song by key, replacing the current project. Pass confirm=true; requires user approval in the desktop window.", { key: { type: "string" }, confirm: { type: "boolean" } }, ["key", "confirm"]),
     // --- Library / knowledge ---
     def("get_knowledge", "Re-read the producer knowledge pack (harmony, melody, bass, grooves, arrangement, mix, patch ids). It is also in your first message.", {}),
     def(
@@ -549,6 +565,10 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
   }
   if (name === "load_song") {
     if (typeof args.key !== "string" || !args.key.trim()) return "Error: song key required";
+    if (args.confirm !== true) return "Error: confirm=true required to replace the current project";
+    if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
+      return "Error: Declined in OmniSynth: the user did not approve this project action.";
+    }
     return ctx.loadSong(args.key);
   }
   const apply = () => applyTool(name, args, ctx);
@@ -768,9 +788,30 @@ function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext
       ctx.setView(view);
       return `View: ${view}.`;
 
-    case "save_song":
+    case "save_song": {
       if (typeof args.name !== "string" || !args.name.trim()) return "Error: song name required";
+      const cleanName = args.name.trim().slice(0, 200);
+      const existingInList =
+        typeof ctx.listSongs === "function" &&
+        ctx.listSongs().some((s) => typeof s?.name === "string" && s.name === cleanName);
+      const existingInStorage = findSavedSongKeyByName(cleanName) !== null;
+      if (existingInList || existingInStorage) {
+        if (args.confirm !== true) {
+          return "Error: confirm=true required to overwrite existing saved song";
+        }
+        if (
+          !confirmProjectTool(
+            name,
+            { ...args, name: cleanName, overwrite: true },
+            ctx.confirmProjectTool,
+            ctx.projectToolActor,
+          )
+        ) {
+          return "Error: Declined in OmniSynth: the user did not approve this project action.";
+        }
+      }
       return `Saved as ${ctx.saveSong(args.name)}.`;
+    }
     case "list_songs": {
       const songs = ctx.listSongs();
       return songs.length ? songs.map((s) => `${s.name} [key: ${s.key}] ${s.bpm} BPM, ${s.tracks} tracks`).join("\n") : "No saved songs.";

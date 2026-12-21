@@ -4580,7 +4580,7 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
       }
     }
     if (asyncEpoch) {
-      for (const methodName of (disableOfflineSuspend ? (["resume"] as const) : (["suspend", "resume"] as const))) {
+      for (const methodName of (disableOfflineSuspend ? (["resume", "close"] as const) : (["suspend", "resume", "close"] as const))) {
         const mDesc = _ObjectGetOwnPropertyDescriptor(NativeOfflineAudioContext.prototype, methodName);
         if (mDesc && typeof mDesc.value === "function" && mDesc.configurable !== false) {
           const origMethod = mDesc.value as (this: OfflineAudioContext, ...args: unknown[]) => Promise<void>;

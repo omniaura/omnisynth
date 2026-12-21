@@ -7,7 +7,7 @@ import { engine } from "../engine/engine";
 import { DEFAULT_STRUDEL, strudel } from "../engine/strudel";
 import { DEFAULT_VISUALS, store } from "../stores/app";
 import { runGenerate } from "./run";
-import { toolContext } from "./songs";
+import { findSavedSongKeyByName, toolContext } from "./songs";
 
 const privateHistoryTool = (name: string) => name === "search_conversation_history" || name === "read_conversation_turn";
 
@@ -17,7 +17,26 @@ export function confirmBridgeToolCall(
   args: Record<string, unknown>,
   confirmFn?: (message: string) => boolean,
 ): void {
-  if (name !== "new_project" && name !== "import_project_link" && !(name === "project_link" && args.managed === true)) return;
+  if (name === "save_song") {
+    if (args.confirm !== true || typeof args.name !== "string" || !args.name.trim()) return;
+    const cleanName = args.name.trim().slice(0, 200);
+    const existing =
+      findSavedSongKeyByName(cleanName) !== null ||
+      (typeof localStorage !== "undefined" && toolContext.listSongs().some((s) => s.name === cleanName));
+    if (!existing) return;
+    if (!confirmProjectTool(name, { ...args, name: cleanName, overwrite: true }, confirmFn, "An external bridge client")) {
+      throw new Error("Declined in OmniSynth: the user did not approve this project action.");
+    }
+    return;
+  }
+  if (
+    name !== "new_project" &&
+    name !== "import_project_link" &&
+    name !== "load_song" &&
+    !(name === "project_link" && args.managed === true)
+  ) {
+    return;
+  }
   if (name === "import_project_link" && args.confirm === true && typeof args.link === "string" && args.link.trim()) {
     // Reject invalid or oversized links before rendering any blocking native confirmation dialog.
     parseProjectLink(args.link);

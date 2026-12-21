@@ -7350,6 +7350,174 @@ test("Pass 86: lockSandboxBuiltins seals CSSFontFeatureValuesMap (+ Iterator) an
   execFileSync(process.execPath, ["--input-type=module", "-e", script], { stdio: "pipe" });
 });
 
+test("Pass 87: CSSStyleRule.insertRule, CharacterData.*HTML*, HTML-in-Canvas, PEPC tags, OfflineAudioContext.close, and browser.ts pre-delete lockdown", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const script = `
+    import assert from "node:assert/strict";
+    import { readFileSync } from "node:fs";
+    import { installUntrustedFrameSandbox, isBlockedSandboxTag } from "./shared/frame-sandbox.ts";
+    import { installGraphicsAllocationGuards } from "./shared/graphics-budget.ts";
+    import { installAudioAllocationGuards } from "./shared/audio-budget.ts";
+
+    // 1. CharacterData.prototype.*HTML* & PEPC tags blocked in installUntrustedFrameSandbox().
+    class FakeCharacterData {
+      afterHTML() { return "escaped"; }
+      afterHTMLUnsafe() { return "escaped"; }
+      beforeHTML() { return "escaped"; }
+      beforeHTMLUnsafe() { return "escaped"; }
+      replaceWithHTML() { return "escaped"; }
+      replaceWithHTMLUnsafe() { return "escaped"; }
+      streamAfterHTML() { return "escaped"; }
+      streamAfterHTMLUnsafe() { return "escaped"; }
+      streamBeforeHTML() { return "escaped"; }
+      streamBeforeHTMLUnsafe() { return "escaped"; }
+      streamReplaceWithHTML() { return "escaped"; }
+      streamReplaceWithHTMLUnsafe() { return "escaped"; }
+    }
+    class FakeElementImage {
+      close() { return "open"; }
+      static from() { return null; }
+    }
+    class FakeCanvas {
+      get width() { return 64; }
+      set width(_v) {}
+      get height() { return 64; }
+      set height(_v) {}
+      captureStream() { return "stream"; }
+      captureElementImage() { return new FakeElementImage(); }
+      requestPaint() { return "paint"; }
+      updateElementGeometry() { return "geom"; }
+      clearElementGeometry() { return "clear"; }
+    }
+    class FakeCtx2D {
+      drawElementImage() { return "drawn"; }
+    }
+    class FakeOffscreenCtx2D {
+      drawElementImage() { return "drawn"; }
+    }
+    class FakeWebGL {
+      texElementSubImage2D() { return "uploaded"; }
+    }
+    class FakeWebGL2 {
+      texElementSubImage2D() { return "uploaded"; }
+    }
+    class FakeCSSStyleRule {
+      constructor() { this.rules = []; }
+      insertRule(rule) { this.rules.push(rule); return this.rules.length - 1; }
+    }
+    class FakeCSSGroupingRule {
+      constructor() { this.rules = []; }
+      insertRule(rule) { this.rules.push(rule); return this.rules.length - 1; }
+    }
+    Object.defineProperty(globalThis, "CharacterData", { value: FakeCharacterData, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "ElementImage", { value: FakeElementImage, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "HTMLCanvasElement", { value: FakeCanvas, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "CanvasRenderingContext2D", { value: FakeCtx2D, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "OffscreenCanvasRenderingContext2D", { value: FakeOffscreenCtx2D, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "WebGLRenderingContext", { value: FakeWebGL, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "WebGL2RenderingContext", { value: FakeWebGL2, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "CSSStyleRule", { value: FakeCSSStyleRule, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "CSSGroupingRule", { value: FakeCSSGroupingRule, configurable: true, writable: true });
+
+    for (const tag of ["install", "camera", "microphone", "geolocation", "usermedia", "permission"]) {
+      assert.equal(isBlockedSandboxTag(tag), true, "PEPC tag must be blocked: " + tag);
+    }
+
+    installUntrustedFrameSandbox({ label: "test frame" });
+
+    const cd = new FakeCharacterData();
+    for (const m of [
+      "afterHTML", "afterHTMLUnsafe", "beforeHTML", "beforeHTMLUnsafe",
+      "replaceWithHTML", "replaceWithHTMLUnsafe",
+      "streamAfterHTML", "streamAfterHTMLUnsafe",
+      "streamBeforeHTML", "streamBeforeHTMLUnsafe",
+      "streamReplaceWithHTML", "streamReplaceWithHTMLUnsafe",
+    ]) {
+      assert.throws(() => cd[m]("<iframe></iframe>"), /disabled/i, "CharacterData." + m + " must throw");
+    }
+    assert.equal(globalThis.ElementImage, undefined, "ElementImage global must be deleted");
+    assert.equal(Object.isExtensible(FakeElementImage.prototype), false, "ElementImage.prototype must be sealed");
+    assert.throws(() => FakeElementImage.prototype.close(), /disabled/i);
+    assert.throws(() => FakeElementImage.from(), /disabled/i);
+
+    const c = new FakeCanvas();
+    assert.throws(() => c.captureElementImage(), /disabled/i);
+    assert.throws(() => c.requestPaint(), /disabled/i);
+    assert.throws(() => c.updateElementGeometry(), /disabled/i);
+    assert.throws(() => c.clearElementGeometry(), /disabled/i);
+    assert.throws(() => new FakeCtx2D().drawElementImage(), /disabled/i);
+    assert.throws(() => new FakeOffscreenCtx2D().drawElementImage(), /disabled/i);
+    assert.throws(() => new FakeWebGL().texElementSubImage2D(), /disabled/i);
+    assert.throws(() => new FakeWebGL2().texElementSubImage2D(), /disabled/i);
+
+    // 2. CSSStyleRule.prototype.insertRule enforces assertSafeCssDataImages() with single coercion.
+    installGraphicsAllocationGuards({ maxDimension: 4096 });
+    const rule = new FakeCSSStyleRule();
+    const bombSvg = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="50000" height="50000"><rect width="50000" height="50000"/></svg>');
+    assert.throws(
+      () => rule.insertRule('& { background-image: url("' + bombSvg + '"); }', 0),
+      /exceed|svg|limit/i,
+      "CSSStyleRule.insertRule must reject oversized SVG data URL",
+    );
+    assert.throws(
+      () => rule.insertRule('& { background-image: url("blob:https://example.test/123#svgView(viewBox(0,0,1,1))"); }', 0),
+      /fragment|blob/i,
+      "CSSStyleRule.insertRule must reject blob URL fragment",
+    );
+    let coerces = 0;
+    const tricky = { toString() { coerces++; return coerces === 1 ? "& { color: green; }" : '& { background-image: url("' + bombSvg + '"); }'; } };
+    rule.insertRule(tricky, 0);
+    assert.equal(coerces, 1, "CSSStyleRule.insertRule must coerce rule argument once");
+    assert.equal(rule.rules[0], "& { color: green; }");
+
+    // 3. OfflineAudioContext.prototype.close() is gated by asyncEpoch (both inactive and cross-epoch).
+    let epoch = 1;
+    let active = true;
+    let resolveClose;
+    class FakeOAC {
+      constructor() {}
+      startRendering() { return new Promise(() => {}); }
+      resume() { return Promise.resolve(); }
+      suspend() { return Promise.resolve(); }
+      close() { return new Promise((r) => { resolveClose = r; }); }
+    }
+    installAudioAllocationGuards({
+      OfflineAudioContextCtor: FakeOAC,
+      asyncEpoch: { getEpoch: () => epoch, isActive: () => active },
+    });
+    const oac = new FakeOAC();
+    let crossEpochFired = false;
+    oac.close().then(() => { crossEpochFired = true; });
+    epoch = 2;
+    resolveClose();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(crossEpochFired, false, "OfflineAudioContext.close() must not settle after epoch advances");
+
+    active = false;
+    let inactiveFired = false;
+    let closeInvokedWhileInactive = false;
+    FakeOAC.prototype.close; // non-configurable
+    oac.close().then(() => { inactiveFired = true; }, () => { inactiveFired = true; });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(inactiveFired, false, "OfflineAudioContext.close() must stay pending while inactive");
+    assert.equal(closeInvokedWhileInactive, false);
+
+    // 4. cli/browser.ts pre-delete lockdown parity check for Pass 85/87 constructors & CharacterData.
+    const browserSrc = readFileSync("cli/browser.ts", "utf8");
+    for (const ctor of [
+      "PublicKeyCredential", "Credential", "CredentialsContainer", "DigitalCredential",
+      "IdentityCredential", "IdentityProvider", "CropTarget", "RestrictionTarget",
+      "Observable", "BackgroundFetchManager", "PushManager", "PresentationRequest", "ElementImage",
+    ]) {
+      assert.ok(browserSrc.includes('"' + ctor + '"'), "cli/browser.ts must lock " + ctor + " before deleting globals");
+    }
+    assert.ok(browserSrc.includes("CharacterData.prototype"), "cli/browser.ts must lock CharacterData.prototype HTML methods");
+    assert.ok(browserSrc.includes("captureElementImage"), "cli/browser.ts must disable captureElementImage");
+    assert.ok(browserSrc.includes("drawElementImage"), "cli/browser.ts must disable drawElementImage");
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", script], { stdio: "pipe" });
+});
+
 
 
 

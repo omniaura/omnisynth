@@ -161,6 +161,25 @@ function index(): string[] {
   }
 }
 
+export function findSavedSongKeyByName(name: string): string | null {
+  const cleanName = typeof name === "string" ? name.trim().slice(0, MAX_SONG_NAME_CHARS) : "";
+  if (!cleanName || typeof localStorage === "undefined") return null;
+  const baseKey = songKeyBase(cleanName);
+  let key = baseKey;
+  for (let suffix = 1; suffix <= MAX_COLLISION_SUFFIX; suffix++) {
+    const existing = localStorage.getItem(key);
+    if (existing === null) return null;
+    try {
+      const parsed = JSON.parse(existing) as Partial<SongFile> | null;
+      if (parsed && typeof parsed === "object" && parsed.name === cleanName) return key;
+    } catch {
+      // Ignore malformed entries when checking for overwrites.
+    }
+    key = `${baseKey}-${suffix}`;
+  }
+  return null;
+}
+
 export function saveSong(name: string): string {
   projectHistory.check();
   const cleanName = typeof name === "string" ? name.trim().slice(0, MAX_SONG_NAME_CHARS) : "";

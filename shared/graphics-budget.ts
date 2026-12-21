@@ -7217,6 +7217,45 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         },
       });
     }
+    const disableCanvasMethod = (proto: object | undefined, prop: string, label: string) => {
+      if (!proto) return;
+      const d = _ObjectGetOwnPropertyDescriptor(proto, prop);
+      if (!d || typeof d.value !== "function" || d.configurable === false) return;
+      _ObjectDefineProperty(proto, prop, {
+        configurable: false,
+        writable: false,
+        enumerable: d.enumerable ?? true,
+        value() {
+          throw new _RangeError(`${label} is disabled in this sandboxed frame.`);
+        },
+      });
+    };
+    disableCanvasMethod(CanvasCtor.prototype, "captureElementImage", "HTMLCanvasElement.captureElementImage");
+    disableCanvasMethod(CanvasCtor.prototype, "requestPaint", "HTMLCanvasElement.requestPaint");
+    if (typeof CanvasRenderingContext2D !== "undefined") {
+      disableCanvasMethod(CanvasRenderingContext2D.prototype, "drawElementImage", "CanvasRenderingContext2D.drawElementImage");
+    }
+    if (typeof OffscreenCanvasRenderingContext2D !== "undefined") {
+      disableCanvasMethod(
+        OffscreenCanvasRenderingContext2D.prototype,
+        "drawElementImage",
+        "OffscreenCanvasRenderingContext2D.drawElementImage",
+      );
+    }
+    if (typeof WebGLRenderingContext !== "undefined") {
+      disableCanvasMethod(
+        WebGLRenderingContext.prototype,
+        "texElementSubImage2D",
+        "WebGLRenderingContext.texElementSubImage2D",
+      );
+    }
+    if (typeof WebGL2RenderingContext !== "undefined") {
+      disableCanvasMethod(
+        WebGL2RenderingContext.prototype,
+        "texElementSubImage2D",
+        "WebGL2RenderingContext.texElementSubImage2D",
+      );
+    }
   }
 
   const isNativeCanvas = (value: unknown): boolean => {
@@ -12551,6 +12590,27 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const fwd: unknown[] = [ruleStr];
           for (let i = 1; i < arguments.length; i++) fwd[i] = arguments[i];
           return _ReflectApply(origInsertRule, this, fwd);
+        },
+      });
+    }
+  }
+
+  // CSS Nesting Level 1 exposes `CSSStyleRule.prototype.insertRule` directly on `CSSStyleRule`
+  // (which inherits from `CSSRule`, not `CSSGroupingRule`), so wrap it alongside `CSSGroupingRule`.
+  if (typeof CSSStyleRule !== "undefined") {
+    const srInsertDesc = _ObjectGetOwnPropertyDescriptor(CSSStyleRule.prototype, "insertRule");
+    if (srInsertDesc && typeof srInsertDesc.value === "function" && srInsertDesc.configurable !== false) {
+      const origStyleInsertRule = srInsertDesc.value as (...args: unknown[]) => unknown;
+      _ObjectDefineProperty(CSSStyleRule.prototype, "insertRule", {
+        configurable: false,
+        writable: false,
+        enumerable: srInsertDesc.enumerable ?? true,
+        value(this: CSSStyleRule, rule: unknown) {
+          const ruleStr = _String(rule);
+          assertSafeCssDataImages(ruleStr, "CSSStyleRule.insertRule", maxDim);
+          const fwd: unknown[] = [ruleStr];
+          for (let i = 1; i < arguments.length; i++) fwd[i] = arguments[i];
+          return _ReflectApply(origStyleInsertRule, this, fwd);
         },
       });
     }

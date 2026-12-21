@@ -117,7 +117,8 @@ try {
   }), { parentBlocked: true, privilegedBridgeAbsent: true });
   // Save/load must retain both projects without auto-playing imported code.
   const key = (await tool("save_song", { name: "Strudel coexistence QA" })).match(/Saved as (.*)\./)[1];
-  await tool("load_song", { key });
+  page.once("dialog", (dialog) => dialog.accept());
+  await tool("load_song", { key, confirm: true });
   const restored = await state();
   assert.equal(restored.strudel.code, code);
   assert.equal(restored.strudel.playing, false);

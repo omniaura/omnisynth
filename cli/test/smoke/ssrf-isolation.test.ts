@@ -6753,6 +6753,8 @@ test("Pass 83 (Chromium): blocks worklet Error.message ToString smuggling, seals
     assert.equal(res2.ok, true, `Pass 83 renderStrudel failed: ${res2.error ?? ""}`);
     await invokeRender(host.page, "release", "p83-microtask");
 
+    // Allow an asynchronous Blob.arrayBuffer() completion to run before checking for leaked globals.
+    await new Promise((r) => setTimeout(r, 50));
     const leakState = await host.page.evaluate(() => ({
       ran: (globalThis as Record<string, unknown>).__p83MicrotaskRan ?? null,
       resurrected: (globalThis as Record<string, unknown>).__p83AsyncResurrected ?? null,

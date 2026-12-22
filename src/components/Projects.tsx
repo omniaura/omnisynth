@@ -123,9 +123,16 @@ export default function Projects() {
       <button class="btn-primary" disabled={busy()} onClick={() => void run(async () => {
         if (sharing()) {
           if (!field.value) return;
+          // Electron denies async clipboard writes. Copy the selection during the click.
+          field.focus();
           field.select();
-          await navigator.clipboard.writeText(field.value);
-          setMessage("Copied link");
+          try {
+            if (web && navigator.clipboard?.writeText) await navigator.clipboard.writeText(field.value);
+            else if (!document.execCommand("copy")) throw new Error("Copy unavailable");
+            setMessage("Copied link");
+          } catch {
+            setMessage("Link selected. Press ⌘C or Ctrl+C to copy it.");
+          }
         } else if (replace()) {
           await paste(field.value);
           clearCredit();

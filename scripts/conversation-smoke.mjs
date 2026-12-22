@@ -172,6 +172,17 @@ try {
     const rendererInfo = await page.evaluate(() => window.omnisynth.bridge.info());
     assert.equal(resolve(rendererInfo.appPath), executablePath);
   }
+  await page.getByRole("button", { name: "Share", exact: true }).click();
+  const shareDialog = page.locator(".projects dialog");
+  const projectLink = shareDialog.getByLabel("Project link");
+  const link = await projectLink.inputValue();
+  assert.ok(link.startsWith("https://share.omnisynth.music/project/#p="));
+  await projectLink.evaluate(field => field.setSelectionRange(0, 0));
+  await shareDialog.getByText("Copy link").click();
+  await shareDialog.getByText("Copied link").waitFor({ timeout: 4000 });
+  assert.equal(readClipboardText(), link);
+  await shareDialog.getByText("Close").click();
+
   // Configure the custom loopback provider so all inference traffic hits our deterministic mock server.
   await page.evaluate(async (baseUrl) => {
     await window.omnisynth.providers.setCustom(baseUrl, "qa-model");

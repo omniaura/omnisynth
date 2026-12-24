@@ -18,6 +18,9 @@ function clearCredit() {
   document.title = store.songName() + " · OmniSynth";
 }
 export default function Projects() {
+  // Retain an interrupted import in the dialog, never in a share field.
+  // Drop the fragment so pasting the same URL fires hashchange again.
+  let pendingImport = "";
   let picker!: HTMLInputElement;
   let dialog!: HTMLDialogElement;
   let field!: HTMLTextAreaElement;
@@ -51,7 +54,7 @@ export default function Projects() {
       if (name === "share" || name === "import") {
         setSharing(name === "share");
         setMessage("");
-        field.value = "";
+        field.value = sharing() ? "" : pendingImport;
         if (sharing()) {
           try { field.value = await share(); }
           catch (error) {
@@ -74,14 +77,15 @@ export default function Projects() {
     const onPortable = () => {
       if (location.pathname !== "/project/" || !location.hash.startsWith("#p=")) return;
       const link = site + location.pathname + location.hash;
+      pendingImport = link;
       dialog.close();
       history.replaceState(null, "", "/project/");
       if (busy() || projectHistory.busy()) {
-        setError("Wait for the current project change to finish, then paste the link again.");
+        setError("Wait for the current project change to finish, then choose Import link to retry.");
         return;
       }
       if (!replace()) return;
-      void run(async () => { await paste(link); clearCredit(); });
+      void run(async () => { await paste(link); if (pendingImport === link) pendingImport = ""; clearCredit(); });
     };
     window.addEventListener("hashchange", onPortable);
     onCleanup(() => window.removeEventListener("hashchange", onPortable));
@@ -152,7 +156,9 @@ export default function Projects() {
             setMessage("Link selected. Press ⌘C or Ctrl+C to copy it.");
           }
         } else if (replace()) {
-          await paste(field.value);
+          const link = field.value;
+          await paste(link);
+          if (pendingImport === link) pendingImport = "";
           clearCredit();
           dialog.close();
         }

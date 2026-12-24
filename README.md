@@ -223,3 +223,17 @@ Use Ditto Files → My files to copy a link again or revoke future access.
 The path is `/project/@handle/title/shareId`. Ditto resolves the ID and supplies
 the current producer credit. Titles can repeat. A rename leaves old links
 usable. Offline links embed the project and cannot be revoked.
+
+### Share a producer profile
+
+Sign in through **Ditto Files** and choose **Copy profile link**. Your Ditto
+username is your producer handle at `https://share.omnisynth.music/@handle`.
+The page uses your public Ditto bio. To feature an editable project, use
+**Share → Publish with Ditto**, then add its link to your public Ditto profile
+links. Anyone who sees the link can download a copy. The page checks the
+first six distinct OmniSynth edition links and only displays projects credited
+to you. Remove a profile link to unfeature it. Use **Revoke** in Ditto Files
+to disable future downloads through that link.
+
+Private saves and chats are never listed. Unlisted editions stay off the
+profile until linked. If you rename your Ditto account, share your new URL.

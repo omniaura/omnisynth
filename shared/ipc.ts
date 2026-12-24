@@ -176,7 +176,7 @@ export interface BridgeGenerateArgs {
 }
 
 export type ArtifactRequest =
-  | {action:"begin"|"connect"|"logout"|"status"|"list"}
+  | {action:"begin"|"connect"|"logout"|"status"|"handle"|"list"}
   | {action:"open"|"revoke"|"edition";id:string}
   | {action:"save"|"share"|"publish";title:string;data:unknown};
 

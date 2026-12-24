@@ -5,7 +5,7 @@ export type Project = SongFile & { strudel?: StrudelProject };
 export const site = "https://share.omnisynth.music";
 export const maxBytes = 16 * 1024 * 1024;
 export const maxLink = 48000;
-const EDITION_HANDLE_RE = /^[A-Za-z0-9_.-]{1,128}$/;
+const EDITION_HANDLE_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
 
 export type ParsedProjectLink =
   | { kind: "edition"; id: string; url: string }
@@ -75,7 +75,7 @@ export function editionLink(handle: string, title: string, id: string) {
   return site + "/project/@" + label + "/" + slug + "/" + id;
 }
 
-type Attribution = { handle: string; url: string };
+type Attribution = { handle: string; url: string; title: string };
 export async function fromLink(input: string, onEdition?: (info: Attribution) => void): Promise<Project> {
   const parsed = parseProjectLink(input);
   if (parsed.kind === "edition") {
@@ -88,7 +88,7 @@ export async function fromLink(input: string, onEdition?: (info: Attribution) =>
         typeof item.title !== "string" || typeof item.handle !== "string" || !EDITION_HANDLE_RE.test(item.handle))
       throw Error("Expected an OmniSynth project edition.");
     const project = readProject(JSON.stringify(item.data));
-    onEdition?.({handle:item.handle, url:editionLink(item.handle, item.title, parsed.id)});
+    onEdition?.({handle:item.handle, title:item.title, url:editionLink(item.handle, item.title, parsed.id)});
     return project;
   }
   if (parsed.kind === "hosted") {

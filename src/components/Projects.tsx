@@ -4,6 +4,7 @@ import { fresh, openProject, paste, publish, share } from "../lib/projects";
 import { exportSongFile, importSongFile } from "../lib/songs";
 import { fromLink, maxBytes, readProject, site } from "../../shared/project";
 import { store } from "../stores/app";
+import { producerUrl } from "../../shared/producer";
 import { projectHistory } from "../lib/history";
 
 const web = import.meta.env.MODE === "web";
@@ -90,7 +91,7 @@ export default function Projects() {
     <button onClick={() => action("import")}>Import link</button>
     <button class="btn-primary" onClick={() => action("share")}>Share</button>
     <Show when={web}>
-      <Show when={store.editionProducer()}><span>Original by @{store.editionProducer()}</span></Show>
+      <Show when={store.editionProducer()}><span>Original by <a href={producerUrl(store.editionProducer())}>@{store.editionProducer()}</a></span></Show>
       <span>Play runs project code. Only run music you trust.</span>
       <a href="/workstation/NOTICES.txt">Licenses</a>
       <a href="/workstation/source.tar.gz" download="omnisynth-source.tar.gz">Source · AGPLv3</a>
@@ -116,7 +117,7 @@ export default function Projects() {
         <button disabled={busy()} onClick={() => void run(async () => {
           field.value = await publish();
           field.select();
-          setMessage("Published under your Ditto handle. Revoke in Ditto Files.");
+          setMessage("Unlisted link created. Add it to your public Ditto profile to feature this project. Revoke in Ditto Files.");
         })}>Publish with Ditto</button>
       </Show>
       <button onClick={() => dialog.close()}>Close</button>

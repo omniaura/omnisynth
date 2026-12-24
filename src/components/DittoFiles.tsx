@@ -7,6 +7,7 @@ import { store } from "../stores/app";
 import { projectHistory } from "../lib/history";
 import { LOOP, PROJECT, names, loopSong, projectLoop, type Loop } from "../../shared/loops";
 import { editionLink, readProject } from "../../shared/project";
+import { producerUrl } from "../../shared/producer";
 import "./DittoFiles.css";
 
 export default function DittoFiles() {
@@ -19,10 +20,12 @@ export default function DittoFiles() {
   const [pending, setPending] = createSignal(false);
   const [message, setMessage] = createSignal("");
   const [items, setItems] = createSignal<ArtifactSummary[]>([]);
+  const [profile, setProfile] = createSignal("");
   const [link, setLink] = createSignal("");
   const [preview, setPreview] = createSignal<Loop>();
   const title = () => (store.songName().trim() || "Untitled").slice(0, 80);
   async function refresh() {
+    setProfile("");
     const state = await app.artifacts({ action: "status" });
     if (state === "disabled") {
       setDisabled(true);
@@ -33,6 +36,10 @@ export default function DittoFiles() {
     setDisabled(false);
     const signed = state === true;
     setConnected(signed);
+    if (signed) {
+      const handle = await app.artifacts({action:"handle"}).catch(() => null);
+      if (typeof handle === "string" && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(handle)) setProfile(handle);
+    }
     setItems(signed ? ((await app.artifacts({ action: "list" })) as ArtifactSummary[]) : []);
   }
   async function run(fn: () => Promise<void>) {
@@ -47,10 +54,12 @@ export default function DittoFiles() {
       const state = await app.artifacts({ action: "status" }).catch(() => false);
       if (state === "disabled") {
         setDisabled(true);
+        setProfile("");
         setConnected(false);
         setItems([]);
       } else if (state !== true) {
         setDisabled(false);
+        setProfile("");
         setConnected(false);
         setItems([]);
       }
@@ -95,6 +104,7 @@ export default function DittoFiles() {
       <button
         class="btn-ghost"
         onClick={() => {
+          setProfile("");
           setLink("");
           setPreview(undefined);
           dialog.showModal();
@@ -130,7 +140,7 @@ export default function DittoFiles() {
               when={connected()}
               fallback={
                 <>
-                  <p>Connect your personal files to save projects or share a loop. Producer chats stay on this Mac.</p>
+                  <p>Sign in to use your Ditto handle as your producer name and save projects. Producer chats stay on this Mac.</p>
                   <button
                     onClick={() =>
                       void run(async () => {
@@ -158,6 +168,18 @@ export default function DittoFiles() {
                 </>
               }
             >
+              <Show when={profile()} fallback={<p>Couldn’t find a producer handle. Check your public username in Ditto.</p>}>
+                {handle => <section>
+                  <h3>Producer profile · @{handle()}</h3>
+                  <input aria-label="Producer profile link" readOnly value={producerUrl(handle())} onFocus={e => e.currentTarget.select()} />
+                  <button onClick={() => void app.shell.openExternal(producerUrl(handle()))}>View profile ↗</button>
+                  <button onClick={() => void run(async () => {
+                    await navigator.clipboard.writeText(producerUrl(handle()));
+                    setMessage("Profile link copied.");
+                  })}>Copy profile link</button>
+                  <p>Add published project links to your public Ditto profile to feature them. Other remix links stay unlisted.</p>
+                </section>}
+              </Show>
               <p>
                 Save a new private copy of <strong>{title()}</strong>, or make a separate one-bar remix.
               </p>

@@ -11,6 +11,9 @@ const web = import.meta.env.MODE === "web";
 // Studio controls remount after the full-screen visualizer. The landing URL
 // belongs to this page load and must never replace a subsequent remix.
 let handledLanding = false;
+// Retain an interrupted import in the dialog, never in a share field.
+// Drop the fragment so pasting the same URL fires hashchange again.
+let pendingImport = "";
 function clearCredit() {
   store.setEditionProducer("");
   if (!web) return;
@@ -18,9 +21,6 @@ function clearCredit() {
   document.title = store.songName() + " · OmniSynth";
 }
 export default function Projects() {
-  // Retain an interrupted import in the dialog, never in a share field.
-  // Drop the fragment so pasting the same URL fires hashchange again.
-  let pendingImport = "";
   let picker!: HTMLInputElement;
   let dialog!: HTMLDialogElement;
   let field!: HTMLTextAreaElement;

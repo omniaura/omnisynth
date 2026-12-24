@@ -70,7 +70,7 @@ export default function DittoFiles() {
     let stopped = false;
     let timer: number;
     async function check() {
-      const progress = await app.artifacts({ action: "progress" }).catch(() => "idle");
+      const progress = await app.artifacts({ action: "progress" }).catch(() => "waiting");
       if (stopped) return;
       if (progress === "waiting") {
         timer = window.setTimeout(check, 900);

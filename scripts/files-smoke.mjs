@@ -29,7 +29,7 @@ const server = await createServer({
   }], server:{host:"127.0.0.1",port:0},
 });
 await server.listen();
-const browser = await chromium.launch({executablePath:process.env.CHROME_PATH});
+const browser = await chromium.launch({executablePath:process.env.CHROME_PATH}).catch(async error => { await server.close(); throw error; });
 try {
   const page = await browser.newPage({viewport:{width:980,height:640}});
   page.on("pageerror", error => console.error(error.message));

@@ -69,9 +69,16 @@ export default function DittoFiles() {
     if (!pending() || busy()) return;
     let stopped = false;
     let timer: number;
+    let failures = 0;
     async function check() {
-      const progress = await app.artifacts({ action: "progress" }).catch(() => "waiting");
+      const progress = await app.artifacts({ action: "progress" }).catch(() => null);
       if (stopped) return;
+      if (progress === null) {
+        if (++failures < 4) timer = window.setTimeout(check, 900 * failures);
+        else setMessage("Couldn’t check sign-in. Reopen Ditto Files to check again.");
+        return;
+      }
+      failures = 0;
       if (progress === "waiting") {
         timer = window.setTimeout(check, 900);
         return;

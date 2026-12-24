@@ -1,7 +1,9 @@
 .ditto-files {
-  width: min(510px, 90vw);
-  max-height: 80vh;
-  padding: 24px;
+  margin: auto;
+  width: min(560px, 92vw);
+  max-height: 88vh;
+  padding: 18px 22px;
+  overflow-y: auto;
   border: 1px solid #49474e;
   border-radius: 14px;
   background: #18181c;
@@ -66,7 +68,6 @@
   color: #fac6a0;
   user-select: text;
 }
-.ditto-files {width:min(560px,92vw); max-height:88vh; padding:18px 22px; overflow-y:auto}
 .ditto-files header h2 {margin:0}
 .ditto-files header {margin-top:6px}
 .ditto-files button {margin:2px; font-size:13px; padding:8px 11px}

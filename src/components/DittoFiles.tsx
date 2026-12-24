@@ -24,6 +24,22 @@ export default function DittoFiles() {
   const [items, setItems] = createSignal<ArtifactSummary[]>([]);
   const [profile, setProfile] = createSignal("");
   const [link, setLink] = createSignal("");
+  let revealLink = false;
+  function showLink(value: string) {
+    setLink(value);
+    revealLink = true;
+  }
+  function selectLink() {
+    if (!revealLink) return;
+    revealLink = false;
+    queueMicrotask(() => {
+      const field = dialog.querySelector<HTMLInputElement>('input[aria-label="Share link"]');
+      if (!field || !dialog.open) return;
+      field.focus();
+      field.select();
+      field.scrollIntoView({block:"nearest"});
+    });
+  }
   const [preview, setPreview] = createSignal<Loop>();
   const title = () => (store.songName().trim() || "Untitled").slice(0, 80);
   async function refresh() {
@@ -47,7 +63,7 @@ export default function DittoFiles() {
       if (typeof handle === "string" && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(handle)) setProfile(handle);
     }
     setItems([]);
-    setItems(signed ? ((await app.artifacts({ action: "list" })) as ArtifactSummary[]) : []);
+    if (signed) setItems(await app.artifacts({ action: "list" }) as ArtifactSummary[]);
   }
   createEffect(() => {
     if (!pending() || busy()) return;
@@ -90,6 +106,7 @@ export default function DittoFiles() {
       }
     } finally {
       setBusy(false);
+      selectLink();
     }
   }
   async function open(id: string) {
@@ -120,7 +137,7 @@ export default function DittoFiles() {
       | ArtifactSummary
       | undefined;
     if (!result?.shareId) return;
-    setLink("https://share.omnisynth.music/s/" + result.shareId);
+    showLink("https://share.omnisynth.music/s/" + result.shareId);
     setPreview(undefined);
     await refresh();
   }
@@ -132,6 +149,7 @@ export default function DittoFiles() {
           setLink("");
           setPreview(undefined);
           dialog.showModal();
+          dialog.scrollTop = 0;
           void run(refresh);
         }}
       >
@@ -248,9 +266,9 @@ export default function DittoFiles() {
                       {(key) => (
                         <>
                           <button onClick={() => void run(async () => {
-                            if (item.format === LOOP) { setLink("https://share.omnisynth.music/s/" + key()); return; }
+                            if (item.format === LOOP) { showLink("https://share.omnisynth.music/s/" + key()); return; }
                             const doc = await app.artifacts({action:"edition", id:key()}) as {handle:string; title:string};
-                            setLink(editionLink(doc.handle,doc.title,key()));
+                            showLink(editionLink(doc.handle,doc.title,key()));
                           })}>Link</button>
                           <button
                             onClick={() =>

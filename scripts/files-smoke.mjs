@@ -9,6 +9,7 @@ const server = await createServer({
     resolveId(id) { if(id==="/files-entry.js") return process.cwd()+id; },
     load(id) { if (id.endsWith("/files-entry.js")) return `
     import {render} from "solid-js/web";
+    import "/src/App.css";
     import Files from "/src/components/DittoFiles.tsx";
     let state = "idle";
     window.omnisynth = {artifacts:async ({action})=>{
@@ -16,6 +17,7 @@ const server = await createServer({
       if(action==="logout") state="idle";
       if(action==="status") return state==="connected";
       if(action==="progress") return state;
+      if(action==="edition") return {handle:"artist",title:"Night Relay"};
       if(action==="handle") return "artist";
       if(action==="list") return ["one","two","three"].map((id,i)=>({
         title:"Night Relay",id,format:"project",shareId:i<2?id:undefined,
@@ -47,6 +49,13 @@ try {
   assert.equal(await page.getByRole("button",{name:"Revoke"}).count(),2);
   assert.equal(await page.locator(".entry").count(),3);
   assert.ok(await page.locator("dialog").evaluate(d=>d.scrollWidth <= d.clientWidth));
+  const box = await page.locator("dialog").boundingBox();
+  assert.ok(Math.abs(box.x * 2 + box.width - 980) < 2);
+  assert.ok(Math.abs(box.y * 2 + box.height - 640) < 2);
+  await page.getByRole("button",{name:"Link", exact:true}).first().click();
+  const field = page.getByLabel("Share link",{exact:true});
+  await field.waitFor();
+  assert.ok(await field.evaluate(input=>document.activeElement === input && input.selectionEnd === input.value.length));
   await button("Sign out of Files").click();
   await button("Sign in with Ditto").waitFor();
   console.log("PASS browser return, cancel, version grouping, linked vs private copies and logout");

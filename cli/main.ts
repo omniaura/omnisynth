@@ -353,7 +353,7 @@ async function run(argv: string[]): Promise<number> {
       const { producer } = await import("../shared/producer.ts");
       const info = await producer(positionals[0]);
       if (!info) throw Error("Producer not found.");
-      out(json, info, () => [info.url, sanitizeCliText(info.bio), ...info.tracks.map(t => sanitizeCliText(t.title) + " · " + t.url)].join("\n"));
+      out(json, info, () => [info.url, typeof info.bio === "string" ? sanitizeCliText(info.bio) : "", ...info.tracks.map(t => sanitizeCliText(t.title) + " · " + t.url)].join("\n"));
       return 0;
     }
     case "studio": {

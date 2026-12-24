@@ -75,6 +75,7 @@ export default function Projects() {
       if (location.pathname !== "/project/" || !location.hash.startsWith("#p=")) return;
       const link = site + location.pathname + location.hash;
       dialog.close();
+      history.replaceState(null, "", "/project/");
       if (busy() || projectHistory.busy()) {
         setError("Wait for the current project change to finish, then paste the link again.");
         return;

@@ -18956,7 +18956,9 @@ test("Pass 62: createImageBitmap/createPattern TOCTOU, multi-frame aspectUncerta
         globalThis.DataTransferItemList = function DataTransferItemList() {};
         globalThis.TrustedTypePolicyFactory = FakeTrustedTypePolicyFactory;
         globalThis.trustedTypes = new FakeTrustedTypePolicyFactory();
-        globalThis.chrome = { gpuBenchmarking: {} };
+        Object.defineProperty(globalThis, "chrome", {
+          value: { gpuBenchmarking: {} }, writable: true, enumerable: true, configurable: false,
+        });
         globalThis.statsCollectionController = {};
 
         for (const k of ["DataTransfer", "DataTransferItem", "DataTransferItemList", "trustedTypes", "TrustedTypePolicyFactory", "chrome", "statsCollectionController"]) {
@@ -18965,7 +18967,9 @@ test("Pass 62: createImageBitmap/createPattern TOCTOU, multi-frame aspectUncerta
         installUntrustedFrameSandbox({ label: "test" });
         assert.equal(globalThis.DataTransfer, undefined);
         assert.equal(globalThis.trustedTypes, undefined);
-        assert.equal(globalThis.chrome, undefined);
+        assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis, "chrome"), {
+          value: undefined, writable: false, enumerable: true, configurable: false,
+        });
         assert.equal(globalThis.statsCollectionController, undefined);
         assert.throws(() => FakeDataTransferItem.prototype.getAsString(() => {}), /disabled/i);
         assert.throws(() => FakeTrustedTypePolicyFactory.prototype.createPolicy("default"), /disabled/i);

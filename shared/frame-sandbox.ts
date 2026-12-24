@@ -714,11 +714,14 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
 
   const disableGlobal = (key: string) => {
     try {
+      // Chromium exposes window.chrome as enumerable and non-configurable.
+      // Its value and writability can still be locked in one operation.
+      const current = _ObjectGetOwnPropertyDescriptor(globalThis, key);
       _ObjectDefineProperty(globalThis, key, {
         value: undefined,
         writable: false,
         configurable: false,
-        enumerable: false,
+        enumerable: current?.configurable === false ? current.enumerable : false,
       });
     } catch {
       const desc = _ObjectGetOwnPropertyDescriptor(globalThis, key);

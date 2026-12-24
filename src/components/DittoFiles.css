@@ -66,3 +66,26 @@
   color: #fac6a0;
   user-select: text;
 }
+.ditto-files {width:min(560px,92vw); max-height:88vh; padding:18px 22px; overflow-y:auto}
+.ditto-files header h2 {margin:0}
+.ditto-files header {margin-top:6px}
+.ditto-files button {margin:2px; font-size:13px; padding:8px 11px}
+.ditto-files button.primary {background:#ffa17d; color:#221411; font-weight:650; border-color:transparent}
+.ditto-files button:disabled {cursor:wait; opacity:.65}
+.ditto-files section {padding:14px}
+.ditto-files section h3 {margin:0 0 8px}
+.ditto-files section p {font-size:13px; margin:8px 0 0}
+.ditto-files .signin {padding:24px; text-align:center}
+.ditto-files .signin p {margin:10px auto 16px; max-width:38ch}
+.ditto-files .identity {display:flex; align-items:center; flex-wrap:wrap; gap:4px}
+.ditto-files .identity h3 {margin:0; flex:1; min-width:110px}
+.ditto-files .identity input {width:100%; min-width:0; box-sizing:border-box; margin:0; border:none; background:transparent; color:#c9c8cd; padding:3px 0; cursor:text; font-size:13px}
+.ditto-files details {margin:10px 0}
+.ditto-files summary {cursor:pointer; padding:10px 4px}
+.ditto-files .copies {border-block:1px solid #39393e; margin:4px 0}
+.ditto-files .copies[open] {padding-bottom:6px}
+.ditto-files small {display:block; font-size:12px; color:#c5c4ca; margin-top:2px}
+.ditto-files summary small {margin-left:17px}
+.ditto-files .entry button:first-child {min-width:0; overflow-wrap:anywhere}
+.ditto-files .mix {border-top:1px solid #39393e; margin-bottom:0}
+.ditto-files [role=status]:empty {margin:0}

@@ -13,7 +13,7 @@ import { IPC } from "../shared/ipc";
 import { detectProviders } from "./providers";
 import { cancelChat, chat, listModels } from "./inference";
 import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints, logout, readDittoSession, routerKey, useEndpoint } from "./ditto";
-import { runArtifactRequest } from "./artifacts";
+import { acceptFilesReturn, runArtifactRequest } from "./artifacts";
 import { deleteSecret, getSecret, setSecret, updateSecrets } from "./secrets";
 import { Bridge } from "./bridge";
 import {
@@ -274,6 +274,15 @@ if (!qaUserData && !cliMode) {
 function handleDeepLink(raw: string): void {
   // Never process external deep links during isolated QA runs or bundled CLI invocations.
   if (qaUserData || cliMode) return;
+  if (raw.startsWith("omnisynth://files/return?")) {
+    void acceptFilesReturn(raw).then(connected => {
+      if (!connected || !win || win.isDestroyed()) return;
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+    });
+    return;
+  }
   const args = parseGenerateDeepLink(raw, PROTOCOL);
   if (!args) return;
   if (!deepLinkRateLimiter.allow()) return;

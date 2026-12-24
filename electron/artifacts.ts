@@ -16,3 +16,7 @@ const defaultController = createArtifactController<BrowserWindow>({
 export function runArtifactRequest(req: ArtifactRequest, opts: { parentWindow?: BrowserWindow } = {}) {
   return defaultController(req, opts);
 }
+
+export function acceptFilesReturn(desktopReturn: string) {
+  return defaultController({ action: "connect" }, { desktopReturn }).catch(() => false);
+}

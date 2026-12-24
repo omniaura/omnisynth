@@ -1,4 +1,5 @@
-import { createSignal, For, Show } from "solid-js";
+import { fileGroups } from "../lib/file-groups";
+import { createEffect, onCleanup, createSignal, For, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 import type { Artifact, ArtifactSummary } from "@heyditto/sdk/artifacts";
 import { exportProject, importProject, projectContainsUntrustedCode } from "../lib/songs";
@@ -26,23 +27,46 @@ export default function DittoFiles() {
   const [preview, setPreview] = createSignal<Loop>();
   const title = () => (store.songName().trim() || "Untitled").slice(0, 80);
   async function refresh() {
-    setProfile("");
     const state = await app.artifacts({ action: "status" });
     if (state === "disabled") {
+      setProfile("");
       setDisabled(true);
       setConnected(false);
       setItems([]);
       return;
     }
     setDisabled(false);
-    const signed = state === true;
+    const progress = state === true ? "connected" : await app.artifacts({ action: "progress" });
+    const signed = progress === "connected";
     setConnected(signed);
+    setPending(progress === "waiting");
+    if (!signed) setProfile("");
     if (signed) {
       const handle = await app.artifacts({action:"handle"}).catch(() => null);
+      setProfile("");
       if (typeof handle === "string" && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(handle)) setProfile(handle);
     }
+    setItems([]);
     setItems(signed ? ((await app.artifacts({ action: "list" })) as ArtifactSummary[]) : []);
   }
+  createEffect(() => {
+    if (!pending() || busy()) return;
+    let stopped = false;
+    let timer: number;
+    async function check() {
+      const progress = await app.artifacts({ action: "progress" }).catch(() => "idle");
+      if (stopped) return;
+      if (progress === "waiting") {
+        timer = window.setTimeout(check, 900);
+        return;
+      }
+      setPending(false);
+      if (progress === "connected") void run(refresh);
+      else setMessage("Sign-in ended. Start again to reconnect.");
+    }
+    timer = window.setTimeout(check, 300);
+    onCleanup(() => { stopped = true; clearTimeout(timer); });
+  });
   async function run(fn: () => Promise<void>) {
     if (busy()) return;
     setBusy(true);
@@ -121,57 +145,46 @@ export default function DittoFiles() {
               Close
             </button>
           </header>
+          <p role="status">{busy() ? message() || "Working…" : message()}</p>
           <fieldset disabled={busy() || projectHistory.busy()}>
-            <section>
-              <h3>Export an audio mix</h3>
-              <p>For editable web playback, use Share in the studio. This WAV contains an audio mix and embedded source. Offline export includes muted parts and code. No upload or sign-in.</p>
-              <Show when={strudel.selected() === "strudel"}>
-                <label>Cycles <input type="number" min="1" max="256" value={cycles()}
-                  onInput={(e) => setCycles(e.currentTarget.valueAsNumber)} /></label>
-              </Show>
-              <button onClick={() => void run(async () => {
-                setMessage("Rendering the selected engine…");
-                const saved = await app.files.exportWave(JSON.stringify(exportProject(title())), strudel.selected() === "strudel" ? cycles() : 8);
-                setMessage(saved ? "Project WAV saved. Send the original file to keep the source intact." : "Export cancelled.");
-              })}>Export project WAV</button>
-            </section>
             <Show when={!disabled()} fallback={<p>Ditto Files is disabled in packaged QA sessions.</p>}>
             <Show
               when={connected()}
               fallback={
-                <>
-                  <p>Sign in to use your Ditto handle as your producer name and save projects. Producer chats stay on this Mac.</p>
-                  <button
-                    onClick={() =>
-                      void run(async () => {
+                <section class="signin">
+                  <h3>{pending() ? "Finish in your browser" : "Your projects in Ditto"}</h3>
+                  <Show when={pending()} fallback={
+                    <>
+                      <p>Save private copies and share projects under your Ditto handle. Producer chats stay on this Mac.</p>
+                      <button class="primary" onClick={() => void run(async () => {
                         await app.artifacts({ action: "begin" });
                         setPending(true);
-                      })
-                    }
-                  >
-                    Sign in with Ditto
-                  </button>
-                  <Show when={pending()}>
-                    <p>In your browser, copy the one-time sign-in response. Then return here.</p>
-                    <button
-                      onClick={() =>
-                        void run(async () => {
-                          await app.artifacts({ action: "connect" });
-                          setPending(false);
-                          await refresh();
-                        })
-                      }
-                    >
-                      Paste response and connect
-                    </button>
+                      })}>Sign in with Ditto</button>
+                    </>
+                  }>
+                    <p>Approve access in Ditto, then choose Open OmniSynth. This window will update automatically.</p>
+                    <button onClick={() => void run(async () => {
+                      await app.artifacts({action:"begin"});
+                    })}>Restart sign-in</button>
+                    <button onClick={() => void run(async () => {
+                      await app.artifacts({action:"logout"});
+                      setPending(false);
+                    })}>Cancel</button>
+                    <details>
+                      <summary>App didn’t open?</summary>
+                      <p>Copy the one-time response from the browser, then paste it here.</p>
+                      <button onClick={() => void run(async () => {
+                        await app.artifacts({ action: "connect" });
+                        await refresh();
+                      })}>Paste response and connect</button>
+                    </details>
                   </Show>
-                </>
+                </section>
               }
             >
-              <Show when={profile()} fallback={<p>Couldn’t find a producer handle. Check your public username in Ditto.</p>}>
-                {handle => <section>
-                  <h3>Producer profile · @{handle()}</h3>
-                  <input ref={profileField} aria-label="Producer profile link" readOnly value={producerUrl(handle())} onFocus={e => e.currentTarget.select()} />
+              <Show when={profile()} fallback={<p>Check your public username in Ditto to share a profile.</p>}>
+                {handle => <section class="identity">
+                  <h3>@{handle()}</h3>
                   <button onClick={() => void app.shell.openExternal(producerUrl(handle()))}>View profile ↗</button>
                   <button onClick={() => {
                     profileField.focus();
@@ -181,23 +194,18 @@ export default function DittoFiles() {
                       if (document.execCommand("copy")) setMessage("Profile link copied.");
                     } catch { /* Keep the selection available for manual copy. */ }
                   }}>Copy profile link</button>
-                  <p>Add published project links to your public Ditto profile to feature them. Other remix links stay unlisted.</p>
+                  <input ref={profileField} aria-label="Producer profile link" readOnly value={producerUrl(handle())} onFocus={e => e.currentTarget.select()} />
                 </section>}
               </Show>
-              <p>
-                Save a new private copy of <strong>{title()}</strong>, or make a separate one-bar remix.
-              </p>
-              <button onClick={() => void run(save)}>Save to Ditto</button>
-              <button
-                onClick={() =>
-                  void run(async () => {
-                    setPreview(projectLoop(exportProject(title())));
-                    setLink("");
-                  })
-                }
-              >
-                Share a loop…
-              </button>
+              <section>
+                <h3>{title()}</h3>
+                <button class="primary" onClick={() => void run(save)}>Save private copy</button>
+                <button onClick={() => void run(async () => {
+                  setPreview(projectLoop(exportProject(title())));
+                  setLink("");
+                })}>Share a loop…</button>
+                <p>Use Share in the studio for the full project. Add its link to your Ditto profile to feature it.</p>
+              </section>
               <Show when={preview()}>
                 {(loop) => (
                   <section>
@@ -228,11 +236,13 @@ export default function DittoFiles() {
                 <h3>My files</h3>
                 <button onClick={() => void run(refresh)}>Refresh</button>
               </header>
-              <For each={items()} fallback={<p>Your saved projects and loops will appear here.</p>}>
-                {(item) => (
+              <For each={fileGroups(items())} fallback={<p>Your saved projects and loops will appear here.</p>}>
+                {(group) => {
+                  const row = (item: ArtifactSummary) => (
                   <div class="entry">
                     <button onClick={() => void run(() => open(item.id))}>
-                      {item.title} · {item.format === LOOP ? "Loop" : "Project"}
+                      <strong>{group.length === 1 ? item.title : "Copy · " + item.id.slice(-8)}</strong>
+                      <small>{item.format === LOOP ? "Loop" : "Project"} · {item.shareId ? "Shared by link" : "Private"}</small>
                     </button>
                     <Show when={item.shareId}>
                       {(key) => (
@@ -259,7 +269,16 @@ export default function DittoFiles() {
                       )}
                     </Show>
                   </div>
-                )}
+                  );
+                  return group.length === 1 ? row(group[0]) : (
+                    <details class="copies">
+                      <summary>{group[0].title} · {group[0].format === LOOP ? "Loop" : "Project"}
+                        <small>{group.length} copies · {group.filter(item => item.shareId).length} shared</small>
+                      </summary>
+                      <For each={group}>{row}</For>
+                    </details>
+                  );
+                }}
               </For>
               <button
                 onClick={() =>
@@ -275,8 +294,21 @@ export default function DittoFiles() {
               </button>
             </Show>
             </Show>
+            <details class="mix">
+              <summary>Export an audio mix</summary>
+              <p>For editable web playback, use Share in the studio. This WAV contains an audio mix and embedded source. Offline export includes muted parts and code. No upload or sign-in.</p>
+              <Show when={strudel.selected() === "strudel"}>
+                <label>Cycles <input type="number" min="1" max="256" value={cycles()}
+                  onInput={(e) => setCycles(e.currentTarget.valueAsNumber)} /></label>
+              </Show>
+              <button onClick={() => void run(async () => {
+                setMessage("Rendering the selected engine…");
+                const saved = await app.files.exportWave(JSON.stringify(exportProject(title())), strudel.selected() === "strudel" ? cycles() : 8);
+                setMessage(saved ? "Project WAV saved. Send the original file to keep the source intact." : "Export cancelled.");
+              })}>Export project WAV</button>
+            </details>
           </fieldset>
-          <p role="status">{busy() ? "Working…" : message()}</p>
+
         </dialog>
       </Portal>
     </>

@@ -74,7 +74,6 @@ export default function Projects() {
     const onPortable = () => {
       if (location.pathname !== "/project/" || !location.hash.startsWith("#p=")) return;
       const link = site + location.pathname + location.hash;
-      history.replaceState(null, "", "/project/");
       dialog.close();
       if (busy() || projectHistory.busy()) {
         setError("Wait for the current project change to finish, then paste the link again.");

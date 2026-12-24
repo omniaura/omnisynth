@@ -1069,3 +1069,10 @@ In **Ditto Files → Export project WAV**, choose the number of Strudel cycles o
 For Tone use `--engine tone` and omit `--cycles`. Bare .strudel files work too. The JSON report includes `output.embeddedSource`. Render settings affect the audio. The embedded input stays unchanged. All project data including inactive sketches, visuals and muted tracks travels with the mix. Inspect every part for sensitive content before distributing. Only render trusted sketches. This creates a local file with no uploads. Send the original file as a document since transcoding strips metadata. Ordinary WAV export remains audio only.
 
 The player at https://share.omnisynth.music/play reads files up to 256 MiB locally. A trailing RIFF chunk named OMNI contains version byte 1, kind byte 1 for project JSON or 2 for plain Strudel, then UTF-8 source. Stems do not include this chunk. Recipients play the mix without running scripts and can download the project to import into OmniSynth.
+
+### Producer profiles
+
+`omnisynth producer @handle --json` returns the public profile URL, Ditto URL,
+bio and verified featured projects. The command works without the desktop
+app or a login. It never runs project code. The unavailable count includes
+revoked links, failed fetches and projects credited to another producer.

@@ -5,7 +5,7 @@ import solid from "vite-plugin-solid";
 // (e.g. `vite preview` or self-hosted deployments). The web host also sets HTTP headers for the
 // studio and opaque engine frames (`frame-ancestors 'self'`, `sandbox allow-scripts`).
 const WEB_STUDIO_CSP =
-  "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' data: blob: https://api.heyditto.ai/app-artifacts/v1/shares/ https://share.omnisynth.music https://openrouter.ai https://router.heyditto.ai http://127.0.0.1:11434; worker-src 'self' blob:; frame-src 'self';";
+  "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' data: blob: https://api.heyditto.ai/app-artifacts/v1/shares/ https://api.heyditto.ai/app-artifacts/v1/profiles/ https://share.omnisynth.music https://openrouter.ai https://router.heyditto.ai http://127.0.0.1:11434; worker-src 'self' blob:; frame-src 'self';";
 
 export default defineConfig({
   plugins: [solid(), {

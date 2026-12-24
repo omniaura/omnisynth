@@ -4,12 +4,16 @@ import { fresh, openProject, paste, publish, share } from "../lib/projects";
 import { exportSongFile, importSongFile } from "../lib/songs";
 import { fromLink, maxBytes, readProject, site } from "../../shared/project";
 import { store } from "../stores/app";
+import { producerUrl } from "../../shared/producer";
 import { projectHistory } from "../lib/history";
 
 const web = import.meta.env.MODE === "web";
 // Studio controls remount after the full-screen visualizer. The landing URL
 // belongs to this page load and must never replace a subsequent remix.
 let handledLanding = false;
+// Retain an interrupted import in the dialog, never in a share field.
+// Drop the fragment so pasting the same URL fires hashchange again.
+let pendingImport = "";
 function clearCredit() {
   store.setEditionProducer("");
   if (!web) return;
@@ -50,7 +54,7 @@ export default function Projects() {
       if (name === "share" || name === "import") {
         setSharing(name === "share");
         setMessage("");
-        field.value = "";
+        field.value = sharing() ? "" : pendingImport;
         if (sharing()) {
           try { field.value = await share(); }
           catch (error) {
@@ -67,7 +71,25 @@ export default function Projects() {
   onMount(() => {
     const off = bridge()?.onProjectAction?.(action);
     if (off) onCleanup(off);
-    if (!web || handledLanding) return;
+    if (!web) return;
+    // Opening a portable URL while already at /project/ is a same-document
+    // navigation. Don't leave the old project under the newly pasted link.
+    const onPortable = () => {
+      if (location.pathname !== "/project/" || !location.hash.startsWith("#p=")) return;
+      const link = site + location.pathname + location.hash;
+      pendingImport = link;
+      dialog.close();
+      history.replaceState(null, "", "/project/");
+      if (busy() || projectHistory.busy()) {
+        setError("Wait for the current project change to finish, then choose Import link to retry.");
+        return;
+      }
+      if (!replace()) return;
+      void run(async () => { await paste(link); if (pendingImport === link) pendingImport = ""; clearCredit(); });
+    };
+    window.addEventListener("hashchange", onPortable);
+    onCleanup(() => window.removeEventListener("hashchange", onPortable));
+    if (handledLanding) return;
     handledLanding = true;
     if (location.hash || /^\/project\/[^/]/.test(location.pathname)) {
       void run(async () => {
@@ -90,7 +112,7 @@ export default function Projects() {
     <button onClick={() => action("import")}>Import link</button>
     <button class="btn-primary" onClick={() => action("share")}>Share</button>
     <Show when={web}>
-      <Show when={store.editionProducer()}><span>Original by @{store.editionProducer()}</span></Show>
+      <Show when={store.editionProducer()}><span>Original by <a href={producerUrl(store.editionProducer())}>@{store.editionProducer()}</a></span></Show>
       <span>Play runs project code. Only run music you trust.</span>
       <a href="/workstation/NOTICES.txt">Licenses</a>
       <a href="/workstation/source.tar.gz" download="omnisynth-source.tar.gz">Source · AGPLv3</a>
@@ -116,7 +138,7 @@ export default function Projects() {
         <button disabled={busy()} onClick={() => void run(async () => {
           field.value = await publish();
           field.select();
-          setMessage("Published under your Ditto handle. Revoke in Ditto Files.");
+          setMessage("Unlisted link created. Add it to your public Ditto profile to feature this project. Revoke in Ditto Files.");
         })}>Publish with Ditto</button>
       </Show>
       <button onClick={() => dialog.close()}>Close</button>
@@ -134,7 +156,9 @@ export default function Projects() {
             setMessage("Link selected. Press ⌘C or Ctrl+C to copy it.");
           }
         } else if (replace()) {
-          await paste(field.value);
+          const link = field.value;
+          await paste(link);
+          if (pendingImport === link) pendingImport = "";
           clearCredit();
           dialog.close();
         }

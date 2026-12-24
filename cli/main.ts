@@ -244,6 +244,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
     summary: "download the headless Chromium renders use (Node/Homebrew installs; the app uses its own)",
     flags: { force: { type: "boolean", description: "download again even if installed" }, ...common },
   },
+  producer: { usage: "omnisynth producer @handle [--json]", summary: "show a producer’s public profile link and list featured projects", flags: { ...common } },
   status: { usage: "omnisynth status [--json]", summary: "is the desktop app running? bridge port, version, current song", flags: { ...common } },
   tools: { usage: "omnisynth tools [--json]", summary: "list the running app's DAW tools (bridge GET /tools)", flags: { ...common } },
   call: {
@@ -264,7 +265,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
   },
 };
 
-const ORDER = ["studio", "render", "check", "analyze", "normalize", "mixcheck", "phone", "master", "listen", "describe", "sounds", "compose", "remember", "doctor", "setup", "status", "tools", "call", "state", "generate"];
+const ORDER = ["studio", "render", "check", "analyze", "normalize", "mixcheck", "phone", "master", "listen", "describe", "sounds", "compose", "remember", "doctor", "setup", "producer", "status", "tools", "call", "state", "generate"];
 
 function mainHelp(): string {
   return [
@@ -347,6 +348,14 @@ async function run(argv: string[]): Promise<number> {
   const seed = num(flags, "seed");
 
   switch (command) {
+    case "producer": {
+      if (positionals.length !== 1) throw new ArgError("Expected one Ditto handle.");
+      const { producer } = await import("../shared/producer.ts");
+      const info = await producer(positionals[0]);
+      if (!info) throw Error("Producer not found.");
+      out(json, info, () => [info.url, typeof info.bio === "string" ? sanitizeCliText(info.bio) : "", ...info.tracks.map(t => sanitizeCliText(t.title) + " · " + t.url)].join("\n"));
+      return 0;
+    }
     case "studio": {
       if (positionals.length > 1) throw new ArgError("Choose one style: " + styles.join(", "));
       let config: Sketch;

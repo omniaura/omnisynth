@@ -25,6 +25,7 @@ export interface ArtifactClient {
   beginSignIn(): Promise<PendingSignIn>;
   finishSignIn(pending: PendingSignIn, callbackURL: string): Promise<void>;
   signOut(): void;
+  myHandle?(): Promise<string | null>;
   list(): Promise<unknown>;
   open(id: string): Promise<unknown>;
   save(input: { format: string; title: string; data: unknown }): Promise<unknown>;
@@ -150,6 +151,8 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
         return;
       case "status":
         return deps.files.signedIn;
+      case "handle":
+        return deps.files.myHandle?.() ?? null;
       case "list":
         return deps.files.list();
       case "open": {

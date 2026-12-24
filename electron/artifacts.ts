@@ -4,7 +4,7 @@ import type { ArtifactRequest } from "../shared/ipc";
 import { createArtifactController, DITTO_FILES_ORIGIN } from "./artifacts-controller";
 
 const defaultController = createArtifactController<BrowserWindow>({
-  files: new DittoArtifacts("omnisynth-15ab81", DITTO_FILES_ORIGIN + "/desktop"),
+  files: new DittoArtifacts("omnisynth-15ab81", DITTO_FILES_ORIGIN + "/desktop", { profile: true }),
   clipboard,
   openExternal: (url) => shell.openExternal(url),
   showMessageBox: (options, parentWindow) =>

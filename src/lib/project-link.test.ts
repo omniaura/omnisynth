@@ -73,3 +73,31 @@ test("Pass 84: editionLink guards non-string handle/title and fromLink rejects m
     globalThis.fetch = original;
   }
 });
+
+test("producer pages only credit verified public links and never list private files", async () => {
+  const { producer, producerUrl } = await import("../../shared/producer");
+  const { editionLink } = await import("../../shared/project");
+  const original = globalThis.fetch;
+  const urls: string[] = [];
+  const link = (id:string) => editionLink("alice","Typed title",id);
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    urls.push(url);
+    assert.equal(init?.credentials,"omit");
+    if (url.endsWith("/profiles/alice")) return Response.json({
+      handle:"Alice", bio:"Live", links:[link("one"),link("one"),link("other"),link("gone"),
+        "https://example.org/",site+"/project/example"].map(url=>({title:"link",url})),
+    });
+    if (url.endsWith("/gone")) return new Response(null,{status:404});
+    return Response.json({clientId:"omnisynth-15ab81",handle:url.endsWith("/one")?"alice":"bob",
+      title:"Actual title",format:"music.omnisynth.project",data:song});
+  };
+  try {
+    assert.equal(producerUrl("@Alice"), site+"/@alice");
+    assert.throws(() => producerUrl("../alice"));
+    const result = await producer("@Alice");
+    assert.deepEqual(result?.tracks,[{title:"Actual title",bpm:127,url:editionLink("alice","Actual title","one")}]);
+    assert.equal(result?.unavailable,2);
+    assert.deepEqual(urls,["profiles/alice","shares/one","shares/other","shares/gone"].map(path=>"https://api.heyditto.ai/app-artifacts/v1/"+path));
+  } finally { globalThis.fetch=original; }
+});

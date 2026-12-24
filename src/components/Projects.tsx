@@ -68,7 +68,24 @@ export default function Projects() {
   onMount(() => {
     const off = bridge()?.onProjectAction?.(action);
     if (off) onCleanup(off);
-    if (!web || handledLanding) return;
+    if (!web) return;
+    // Opening a portable URL while already at /project/ is a same-document
+    // navigation. Don't leave the old project under the newly pasted link.
+    const onPortable = () => {
+      if (location.pathname !== "/project/" || !location.hash.startsWith("#p=")) return;
+      const link = site + location.pathname + location.hash;
+      history.replaceState(null, "", "/project/");
+      dialog.close();
+      if (busy() || projectHistory.busy()) {
+        setError("Wait for the current project change to finish, then paste the link again.");
+        return;
+      }
+      if (!replace()) return;
+      void run(async () => { await paste(link); clearCredit(); });
+    };
+    window.addEventListener("hashchange", onPortable);
+    onCleanup(() => window.removeEventListener("hashchange", onPortable));
+    if (handledLanding) return;
     handledLanding = true;
     if (location.hash || /^\/project\/[^/]/.test(location.pathname)) {
       void run(async () => {

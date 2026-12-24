@@ -12,6 +12,7 @@ import "./DittoFiles.css";
 
 export default function DittoFiles() {
   let dialog!: HTMLDialogElement;
+  let profileField!: HTMLInputElement;
   const app = window.omnisynth!;
   const [cycles, setCycles] = createSignal(8);
   const [busy, setBusy] = createSignal(false);
@@ -104,7 +105,6 @@ export default function DittoFiles() {
       <button
         class="btn-ghost"
         onClick={() => {
-          setProfile("");
           setLink("");
           setPreview(undefined);
           dialog.showModal();
@@ -171,12 +171,16 @@ export default function DittoFiles() {
               <Show when={profile()} fallback={<p>Couldn’t find a producer handle. Check your public username in Ditto.</p>}>
                 {handle => <section>
                   <h3>Producer profile · @{handle()}</h3>
-                  <input aria-label="Producer profile link" readOnly value={producerUrl(handle())} onFocus={e => e.currentTarget.select()} />
+                  <input ref={profileField} aria-label="Producer profile link" readOnly value={producerUrl(handle())} onFocus={e => e.currentTarget.select()} />
                   <button onClick={() => void app.shell.openExternal(producerUrl(handle()))}>View profile ↗</button>
-                  <button onClick={() => void run(async () => {
-                    await navigator.clipboard.writeText(producerUrl(handle()));
-                    setMessage("Profile link copied.");
-                  })}>Copy profile link</button>
+                  <button onClick={() => {
+                    profileField.focus();
+                    profileField.select();
+                    setMessage("Profile link selected. Press ⌘C or Ctrl+C to copy it.");
+                    try {
+                      if (document.execCommand("copy")) setMessage("Profile link copied.");
+                    } catch { /* Keep the selection available for manual copy. */ }
+                  }}>Copy profile link</button>
                   <p>Add published project links to your public Ditto profile to feature them. Other remix links stay unlisted.</p>
                 </section>}
               </Show>

@@ -72,6 +72,7 @@ export function validateArtifactTitle(raw: unknown): string {
 // uses the system browser and a single-use response from the verified domain.
 export function createArtifactController<W = unknown>(deps: ArtifactControllerDeps<W>) {
   let pending: PendingSignIn | undefined;
+  let exchanging = false;
   let sessionGeneration = 0;
   let dialogOpen = false;
 
@@ -96,31 +97,53 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
     return true;
   }
 
-  return async function runRequest(req: unknown, opts: { parentWindow?: W } = {}) {
+  return async function runRequest(req: unknown, opts: { parentWindow?: W; desktopReturn?: string } = {}) {
     if (!req || typeof req !== "object" || Array.isArray(req)) {
       throw Error("Invalid Ditto Files request.");
     }
     const r = req as Partial<ArtifactRequest> & Record<string, unknown>;
     switch (r.action) {
+      case "progress":
+        if (pending && Date.now() - pending.createdAt > 600000) pending = undefined;
+        return exchanging ? "waiting" : deps.files.signedIn ? "connected" : pending ? "waiting" : "idle";
       case "begin": {
+        if (exchanging) throw Error("Finishing sign-in. Please wait.");
         const gen = ++sessionGeneration;
         pending = undefined;
         const nextPending = await deps.files.beginSignIn();
         if (gen !== sessionGeneration) return;
         const safeUrl = validateArtifactSignInUrl(nextPending?.url);
         pending = nextPending;
-        await deps.openExternal(safeUrl);
+        try { await deps.openExternal(safeUrl); }
+        catch {
+          if (pending === nextPending) pending = undefined;
+          throw Error("Could not open your browser. Try signing in again.");
+        }
         return;
       }
       case "connect": {
         if (!pending) throw Error("Copy the response from the Ditto sign-in page first.");
-        const response = deps.clipboard.readText().trim();
+        const raw = opts.desktopReturn;
+        let response: string;
+        if (raw !== undefined) {
+          // Only the OS protocol handler can supply this option. Never accept a
+          // callback from renderer IPC or consume the pending login on a mismatch.
+          if (raw.length > MAX_CALLBACK_CHARS || !raw.startsWith("omnisynth://files/return?") || raw.includes("#")) return false;
+          const params = new URL(raw).searchParams;
+          if (params.getAll("state").length !== 1 || params.get("state") !== pending.state ||
+              params.getAll("code").length !== 1 || !params.get("code") || params.has("error") ||
+              params.getAll("iss").length > 1 || (params.has("iss") && params.get("iss") !== AUTH_ORIGIN)) return false;
+          response = DITTO_FILES_ORIGIN + "/desktop?" + params.toString();
+        } else {
+          response = deps.clipboard.readText().trim();
+        }
         if (!response.startsWith(DITTO_FILES_ORIGIN + "/desktop?") || response.length > MAX_CALLBACK_CHARS) {
           throw Error("Copy the response from the Ditto sign-in page first.");
         }
         const request = pending;
         pending = undefined;
         const gen = sessionGeneration;
+        exchanging = true;
         let cancelled = false;
         try {
           await deps.files.finishSignIn(request, response);
@@ -137,8 +160,10 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
         } catch {
           throw Error("Sign-in expired or was declined. Please start again.");
         } finally {
-          if (deps.clipboard.readText().trim() === response) deps.clipboard.clear();
+          exchanging = false;
+          if (raw === undefined && deps.clipboard.readText().trim() === response) deps.clipboard.clear();
         }
+        if (raw !== undefined) return !cancelled;
         if (cancelled) {
           throw Error("Sign-in was cancelled. Please start again.");
         }

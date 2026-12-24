@@ -120,7 +120,7 @@ function DittoCard() {
           <span class="badge ok">signed in{sourceLabel()}</span>
         </Show>
       </div>
-      <p class="muted">Use your Ditto account's inference. Sign in opens your browser; then one click creates a Ditto Router endpoint that powers OmniSynth.</p>
+      <p class="muted">Connect Producer to Ditto Router to use your Ditto credits. Project storage has its own sign-in under Ditto Files.</p>
       <Show when={credits()}>
         {(c) => (
           <div class="credits" data-testid="credits">
@@ -165,10 +165,10 @@ function DittoCard() {
       <Show when={code()}>
         {(c) => (
           <div class="device-code">
-            <span>Enter this code in the browser:</span>
+            <span>Confirm this code in your browser</span>
             <strong>{c().user_code}</strong>
             <button class="btn-ghost small" onClick={() => void b?.shell.openExternal(c().verification_url)}>
-              Open page
+              Reopen browser
             </button>
           </div>
         )}
@@ -183,7 +183,7 @@ function DittoCard() {
         <div class="error">{err()}</div>
       </Show>
       <div class="row">
-        <Show when={!status()?.loggedIn}>
+        <Show when={!status()?.loggedIn && !code()}>
           <button class="btn-primary" onClick={() => void signIn()} disabled={Boolean(busy())} data-testid="ditto-signin">
             Sign in with Ditto
           </button>

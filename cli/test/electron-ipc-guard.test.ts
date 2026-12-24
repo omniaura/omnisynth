@@ -21831,6 +21831,20 @@ test("Pass 78: Ditto Files / Artifacts IPC enforces packaged QA blocks, input va
   await assert.rejects(() => controller({ action: "connect" }), /Copy the response/);
   assert.equal(clipReads, 0, "connect without pending sign-in must not read clipboard");
 
+  // The OS return path uses neither clipboard nor renderer-supplied data.
+  await controller({ action: "begin" });
+  const desktopReturn = "omnisynth://files/return?code=example&state=" + "a".repeat(43);
+  for (const invalid of [desktopReturn + "b", desktopReturn + "&code=again", desktopReturn + "#extra"]) {
+    assert.equal(await controller({ action: "connect" }, {desktopReturn:invalid}), false);
+    assert.equal(await controller({ action: "progress" }), "waiting");
+  }
+  assert.equal(await controller({ action: "connect" }, {desktopReturn}), true);
+  assert.equal(await controller({ action: "progress" }), "connected");
+  await assert.rejects(() => controller({ action: "connect" }, {desktopReturn}));
+  assert.equal(clipReads, 0);
+  await controller({ action: "logout" });
+  openedUrls = [];
+
   // begin rejects untrusted URL from SDK before openExternal
   nextBeginUrl = "https://evil.example/authorize";
   await assert.rejects(() => controller({ action: "begin" }), /Invalid Ditto sign-in URL/);

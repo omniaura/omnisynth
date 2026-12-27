@@ -580,7 +580,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
 
 /** Shared by the first message, the mood buttons, the producer and `omnisynth call play_starter`. */
 export async function playStarter(prompt: string, setVisuals: (code: string) => void, arrange = true): Promise<string> {
-  if (engine.tracks.size) return "Error: this project already has tracks. Start a new project first.";
+  if (engine.tracks.size || strudel.code().trim()) return "Error: this project already has content. Start a new project first.";
   const { starter, bpm } = chooseStarter(prompt);
   await strudel.select("tone");
   const ids = editTone(() => buildStarter(starter, bpm, arrange));

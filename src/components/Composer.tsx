@@ -9,6 +9,7 @@ import Microphone from "./Microphone";
 import { setShowFeedback } from "../lib/feedback";
 import { chats } from "../lib/chats";
 import { projectHistory } from "../lib/history";
+import { isAgentProviderId } from "../../shared/agents";
 import Conversation from "./Conversation";
 
 /**
@@ -188,7 +189,8 @@ export default function Composer() {
     if (e.dataTransfer?.files?.length) void onFiles(e.dataTransfer.files);
   }
 
-  const blocked = () => recording() || reading() > 0 || (store.settings.skipPerceive && store.attachments().some(a => a.kind === "audio"));
+  const agent = () => isAgentProviderId(store.settings.orchestrateProvider);
+  const blocked = () => recording() || reading() > 0 || (!agent() && store.settings.skipPerceive && store.attachments().some(a => a.kind === "audio"));
   function send() {
     if (busy() || blocked() || (!store.prompt().trim() && !store.attachments().length)) return;
     prompt?.focus();
@@ -211,7 +213,8 @@ export default function Composer() {
       prompt?.focus();
     } catch { store.showToast("Could not save this chat. Check local storage and try again."); }
   }
-  const orchestrator = () => resolveModel("orchestrate");
+  const producer = () => store.providers().find((p) => p.id === store.settings.orchestrateProvider);
+  const producerLabel = () => producer()?.authenticated ? `with ${producer()!.label}` : "Choose your AI";
   const perceiver = () => resolveModel("perceive");
 
   return (
@@ -273,10 +276,10 @@ export default function Composer() {
       </div>
 
       <Show when={store.attachments().some(a => a.kind === "audio")}>
-        <Show when={!store.settings.skipPerceive} fallback={
+        <Show when={agent() || !store.settings.skipPerceive} fallback={
           <button class="btn-ghost small" onClick={() => store.updateSettings({ skipPerceive: false })}>Enable perception to send audio</button>
         }>
-          <span class="muted tiny audio-note">Send shares audio or its analysis with {perceiver().model || perceiver().provider}.</span>
+          <span class="muted tiny audio-note">Send shares audio or its analysis with {agent() ? producerLabel() : perceiver().model || perceiver().provider}.</span>
         </Show>
       </Show>
       <div class="run-row">
@@ -289,11 +292,7 @@ export default function Composer() {
             Send <kbd>↵</kbd>
           </button>
         </Show>
-        <div class="run-models muted" title="Perceive → Orchestrate models (change in Settings)">
-          <span>{store.settings.skipPerceive ? "perceive off" : perceiver().model || perceiver().provider}</span>
-          <span>→</span>
-          <span>{orchestrator().model || orchestrator().provider}</span>
-        </div>
+        <button class="run-models muted" title="Change which AI makes the music" onClick={() => store.setSettingsOpen(true)} data-testid="producer-pick">{producerLabel()}</button>
       </div>
 
       <Show when={store.status()}>

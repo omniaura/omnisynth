@@ -29,7 +29,7 @@ import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
-import type { ChatRequest, ProviderId } from "../shared/ipc";
+import type { ChatRequest, InferenceProviderId, ProviderId } from "../shared/ipc";
 import { assertSafePathSegment, isLoopbackServiceUrl, validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
 import {
   buildBudgetedResponse,
@@ -484,7 +484,8 @@ export const VALID_PROVIDER_IDS: ReadonlySet<string> = new Set<ProviderId>([
 /** Providers whose API keys may be stored/cleared from Settings via IPC. */
 export const ALLOWED_SECRET_PROVIDERS: ReadonlySet<string> = new Set(["openrouter", "custom"]);
 
-export function isValidProviderId(value: unknown): value is ProviderId {
+/** HTTP providers only: an installed agent never goes through the chat proxy or the key store. */
+export function isValidProviderId(value: unknown): value is InferenceProviderId {
   return typeof value === "string" && VALID_PROVIDER_IDS.has(value);
 }
 

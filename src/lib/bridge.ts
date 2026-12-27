@@ -2,6 +2,7 @@ import type { Attachment, BridgeCall, BridgeGenerateArgs } from "../../shared/ip
 import { formatGenerateConsent } from "../../shared/consent";
 import { parseProjectLink } from "../../shared/project";
 import { bridge as desktopBridge } from "../agent/client";
+import { agentTools, executeAgentTool, isAgentRun } from "../agent/agent-run";
 import { compactState, confirmProjectTool, executeTool, toolDefinitions } from "../agent/tools";
 import { engine } from "../engine/engine";
 import { DEFAULT_STRUDEL, strudel } from "../engine/strudel";
@@ -181,11 +182,18 @@ export function installBridgeHandlers(): () => void {
   const offCall = b.bridge.onCall(async (call: BridgeCall) => {
     switch (call.kind) {
       case "tools":
+        if (call.agentRun) return agentTools(call.agentRun).map((t) => ({ name: t.function.name, description: t.function.description, parameters: t.function.parameters }));
         return toolDefinitions().filter((t) => !privateHistoryTool(t.function.name)).map((t) => ({ name: t.function.name, description: t.function.description, parameters: t.function.parameters }));
       case "state":
         await engine.init();
         return compactState(engine.getState());
       case "tool": {
+        if (call.agentRun) {
+          const runId = call.agentRun;
+          if (!isAgentRun(runId)) throw new Error("This session has ended. Stop here.");
+          if (call.args !== undefined && call.args !== null && (typeof call.args !== "object" || Array.isArray(call.args))) throw new Error("tool arguments must be a JSON object");
+          return serialize(() => executeAgentTool(runId, call.name ?? "", (call.args as Record<string, unknown>) ?? {}));
+        }
         if (privateHistoryTool(call.name ?? "")) throw new Error("Conversation history is private to the local Producer chat.");
         if (call.args !== undefined && call.args !== null && (typeof call.args !== "object" || Array.isArray(call.args))) {
           throw new Error("tool arguments must be a JSON object");

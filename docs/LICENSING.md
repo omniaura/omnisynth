@@ -7,7 +7,9 @@ projects rather than replace them for licensing reasons.
 Hydra (`hydra-synth`) is retained under its upstream AGPL terms. The current
 typed DAW engine uses Tone.js and includes code ported from Omar Barazanji's
 MIT-licensed MIDI Gen; its original MIT notice is retained in
-`third-party/midi-gen-MIT.txt`. Third-party components retain their own
+`third-party/midi-gen-MIT.txt`. The agent provider format follows T3 Code (MIT,
+`third-party/t3code-MIT.txt`); OmniSynth is independent of and not affiliated
+with T3 Tools. Third-party components retain their own
 licenses. The independent `bevy-slice/` remains MIT under its own LICENSE.
 
 The packaging step includes LICENSE, upstream notices and corresponding

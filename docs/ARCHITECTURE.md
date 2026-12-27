@@ -29,6 +29,8 @@ audio-reactive visuals.
   points at the router), OpenRouter, Ollama, and coding-agent gateways (Claude
   Code, Codex, OpenCode). Reads the user's login shell once so packaged apps
   see the same env as the terminal.
+- `agents.ts` / `agent-runner.ts` — runs an installed agent (Claude Code, Codex,
+  Antigravity, Cursor, OpenCode, custom ACP) as the producer. See [PROVIDERS.md](PROVIDERS.md).
 - `inference.ts` — OpenAI-compatible `/chat/completions` proxy. Keys never
   reach the renderer; no CORS. Retries without sampling params when a model
   rejects them.

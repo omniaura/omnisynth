@@ -1,0 +1,34 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import type { ProviderInfo } from "../../shared/ipc";
+import { errorMessage } from "../../shared/errors";
+import { agentPrompt } from "../agent/agent-run";
+import { preferredProvider } from "./run";
+
+const provider = (id: string, note = ""): ProviderInfo => ({ id: id as ProviderInfo["id"], label: id, baseUrl: "", authenticated: true, note });
+
+test("a connected account wins, then a signed-in plan, then anything else", () => {
+  const claude = provider("agent:claudeAgent", "Installed");
+  const cursor = provider("agent:cursor", "Signed in · uses your Cursor plan");
+  assert.equal(preferredProvider([provider("ollama"), claude, cursor, provider("ditto")]).id, "ditto");
+  assert.equal(preferredProvider([provider("ollama"), claude, cursor]).id, "agent:cursor");
+  assert.equal(preferredProvider([provider("claude-code"), claude]).id, "agent:claudeAgent");
+  assert.equal(preferredProvider([provider("custom"), provider("ollama")]).id, "ollama");
+});
+
+test("an agent gets instructions, chat, song state and the request apart from each other", () => {
+  const { system, prompt } = agentPrompt([
+    { role: "system", content: "RULES" }, { role: "user", content: "first idea" }, { role: "assistant", content: null, tool_calls: [] },
+    { role: "tool", content: "tool noise" }, { role: "assistant", content: "made it" }, { role: "user", content: "SONG STATE" }, { role: "user", content: "slower" },
+  ], ["hum.wav: 90 BPM"]);
+  assert.equal(system, "RULES");
+  assert.ok(!prompt.includes("tool noise"));
+  assert.ok(prompt.indexOf("Artist: first idea") < prompt.indexOf("SONG STATE"));
+  assert.ok(prompt.includes("hum.wav: 90 BPM"));
+  assert.equal(prompt.endsWith("THE ARTIST SAYS\nslower"), true);
+});
+
+test("Electron's wrapper is removed from messages people see", () => {
+  assert.equal(errorMessage(new Error("Error invoking remote method 'agents:run': Error: Sign in again.")), "Sign in again.");
+  assert.equal(errorMessage(new Error("plain")), "plain");
+});

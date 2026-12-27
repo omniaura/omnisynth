@@ -1,3 +1,4 @@
+import { isAgentProviderId } from "../../shared/agents";
 import { errorMessage } from "../../shared/errors";
 import { readBoundedResponseJson, readBoundedResponseText } from "../../shared/http";
 import type { ChatRequest, ChatResponse, ModelInfo, OmniSynthBridge, ProviderId, ProviderInfo } from "../../shared/ipc";
@@ -117,6 +118,8 @@ export async function cancelChat(requestId: string): Promise<void> {
 }
 
 export async function listModels(provider: ProviderId): Promise<ModelInfo[]> {
+  // An installed agent picks its own default; a name can be typed in Settings.
+  if (isAgentProviderId(provider)) return [];
   const b = bridge();
   if (b) return b.inference.models(provider);
   const base = Object.hasOwn(BROWSER_BASES, provider) ? BROWSER_BASES[provider] : undefined;

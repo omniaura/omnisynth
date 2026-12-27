@@ -276,8 +276,8 @@ kbd { font-family: var(--font-mono); font-size: 10px; opacity: 0.7; margin-left:
 .attach-btn:hover { border-color: var(--accent-secondary); color: var(--accent-secondary); }
 
 .run-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
-.run-models { display: flex; gap: 6px; font-family: var(--font-mono); font-size: 10px; overflow: hidden; }
-.run-models span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px; }
+.run-models { min-width: 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.run-models:hover { color: var(--text-primary); }
 
 .status-line { display: flex; align-items: center; gap: 8px; padding: 4px 12px; color: var(--text-secondary); font-size: 12px; }
 .spinner {
@@ -510,3 +510,6 @@ kbd { font-family: var(--font-mono); font-size: 10px; opacity: 0.7; margin-left:
   font-size: 12px;
 }
 .chat-picker button { flex: none; color: var(--accent-secondary); }
+
+.advanced summary { cursor: pointer; color: var(--text-secondary); padding: 8px 0; }
+.advanced .stage { margin-top: 10px; }

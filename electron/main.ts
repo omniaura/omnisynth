@@ -10,7 +10,10 @@ import { dittoApiBase, dittoRouterBase } from "../shared/ditto-cli-login";
 import { errorMessage } from "../shared/errors";
 import type { Attachment, ChatRequest, ProviderId } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
+import { sanitizeAttachmentMime } from "../shared/sanitize";
 import { detectProviders } from "./providers";
+import { agentProviders, allowAgentsInQa, cancelAgent, cancelAllAgents, listAgents, removeAgent, saveAgent, startAgent } from "./agents";
+import { DRIVER_INFO, isAgentInstanceId, type AgentInstance, type AgentRunRequest } from "../shared/agents";
 import { cancelChat, chat, listModels } from "./inference";
 import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints, logout, readDittoSession, routerKey, useEndpoint } from "./ditto";
 import { acceptFilesReturn, runArtifactRequest } from "./artifacts";
@@ -137,6 +140,7 @@ const resolvedQaUserData =
 const qaConsentAllowed = resolvedQaUserData !== null;
 const qaUserData = resolvedQaUserData ?? undefined;
 if (qaConsentAllowed) setQaCredentialsIsolated(true);
+if (qaConsentAllowed && !app.isPackaged && process.env.OMNISYNTH_QA_AGENTS === "1") allowAgentsInQa();
 if (qaConsentAllowed) {
   // Keep `OMNISYNTH_QA_USER_DATA_DIR` normalized to the validated canonical path.
   process.env.OMNISYNTH_QA_USER_DATA_DIR = qaUserData;
@@ -535,6 +539,50 @@ function assertMainFrame(e: Electron.IpcMainInvokeEvent): void {
 
 let lastManualUpdateCheckAt = 0;
 
+const MAX_AGENT_TEXT_CHARS = 1_000_000;
+function parseAgentRun(raw: unknown): AgentRunRequest {
+  const value = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const text = (key: string, max: number) => {
+    const item = value[key];
+    if (typeof item !== "string" || item.length > max) throw new Error(`invalid agent ${key}`);
+    return item;
+  };
+  if (!isAgentInstanceId(value.instanceId)) throw new Error("invalid agent instanceId");
+  // Leading dashes would be read as command-line flags.
+  const model = value.model === undefined || value.model === "" ? undefined : text("model", 256);
+  if (model !== undefined && !/^[a-zA-Z0-9][\w./:@+\[\]-]*$/.test(model)) throw new Error("That is not a valid model name.");
+  const media = Array.isArray(value.media) ? value.media.slice(0, 32) : [];
+  let bytes = 0;
+  return {
+    runId: text("runId", 128), instanceId: value.instanceId, model,
+    system: text("system", MAX_AGENT_TEXT_CHARS), prompt: text("prompt", MAX_AGENT_TEXT_CHARS),
+    media: media.flatMap((item): AgentRunRequest["media"] => {
+      const entry = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
+      if ((entry.kind !== "image" && entry.kind !== "audio") || typeof entry.data !== "string") return [];
+      const mime = sanitizeAttachmentMime(entry.kind, typeof entry.mime === "string" ? entry.mime : "");
+      bytes += entry.data.length;
+      if (!mime || bytes > MAX_TOTAL_ATTACHMENT_BYTES * 1.4) return [];
+      return [{ kind: entry.kind, mime, data: entry.data }];
+    }),
+  };
+}
+
+async function approveAgent(instance: AgentInstance): Promise<boolean> {
+  if (!win || win.isDestroyed()) return false;
+  const { response } = await dialog.showMessageBox(win, {
+    type: "warning", buttons: ["Cancel", "Save"], defaultId: 0, cancelId: 0,
+    message: `Let OmniSynth run “${instance.displayName}”?`,
+    detail: [
+      `Program: ${instance.config.binaryPath || DRIVER_INFO[instance.driver].binary}`,
+      instance.config.commandArgs?.length ? `Arguments: ${instance.config.commandArgs.join(" ")}` : "",
+      instance.config.homePath ? `Settings folder: ${instance.config.homePath}` : "",
+      instance.environment.length ? `Environment: ${instance.environment.map((item) => item.name).join(", ")}` : "",
+      "", "It runs as you, with access to your files. Only add programs you trust.",
+    ].filter((line, index) => line || index === 4).join("\n"),
+  });
+  return response === 1;
+}
+
 function registerIpc(): void {
   ipcMain.on(IPC.updateStatus, (event) => {
     if (isMainFrameSender(event)) event.reply(IPC.updateStatus, updateLabel);
@@ -546,9 +594,45 @@ function registerIpc(): void {
     lastManualUpdateCheckAt = now;
     checkUpdates?.(true);
   });
-  ipcMain.handle(IPC.providersDetect, (e) => {
+  ipcMain.handle(IPC.providersDetect, async (e) => {
     assertMainFrame(e);
-    return detectProviders();
+    const [providers, agents] = await Promise.all([detectProviders(), agentProviders().catch(() => [])]);
+    return [...providers, ...agents];
+  });
+  ipcMain.handle(IPC.agentsList, (e, refresh: unknown) => {
+    assertMainFrame(e);
+    return listAgents(refresh === true);
+  });
+  ipcMain.handle(IPC.agentsSave, (e, instance: unknown) => {
+    assertMainFrame(e);
+    return saveAgent(instance, approveAgent);
+  });
+  ipcMain.handle(IPC.agentsRemove, (e, id: unknown) => {
+    assertMainFrame(e);
+    if (!isAgentInstanceId(id)) throw new Error("invalid provider id");
+    removeAgent(id);
+  });
+  ipcMain.handle(IPC.agentsRun, async (e, raw: unknown) => {
+    assertMainFrame(e);
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) throw new Error("Installed agents are disabled in packaged QA sessions.");
+    const request = parseAgentRun(raw);
+    const text = await startAgent(request, {
+      openSession: (runId) => bridge.openAgentSession(runId),
+      onText: (value) => { if (!e.sender.isDestroyed()) e.sender.send(IPC.agentsEvent, { runId: request.runId, type: "text", text: value }); },
+      askPermission: async (instance, description) => {
+        if (!win || win.isDestroyed()) return false;
+        const { response } = await dialog.showMessageBox(win, {
+          type: "question", buttons: ["Don’t allow", "Allow once"], defaultId: 0, cancelId: 0,
+          message: `Allow ${instance.displayName} to continue?`, detail: description,
+        });
+        return response === 1;
+      },
+    });
+    return { text };
+  });
+  ipcMain.handle(IPC.agentsCancel, (e, runId: unknown) => {
+    assertMainFrame(e);
+    if (typeof runId === "string") cancelAgent(runId);
   });
   ipcMain.handle(IPC.providersSetKey, (e, provider: ProviderId, key: string) => {
     assertMainFrame(e);
@@ -1135,6 +1219,7 @@ app.on("window-all-closed", () => {
 });
 let quittingAfterWaveCleanup = false;
 app.on("before-quit", (event) => {
+  cancelAllAgents();
   if (!quittingAfterWaveCleanup && hasActiveProjectWaveExport()) {
     event.preventDefault();
     quittingAfterWaveCleanup = true;

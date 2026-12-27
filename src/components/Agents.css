@@ -1,0 +1,14 @@
+.agents-head { display: flex; align-items: center; justify-content: space-between; }
+.agents-list { list-style: none; display: grid; gap: 8px; margin: 12px 0; }
+.agent.chosen { border-color: var(--accent-secondary); }
+.agent.quiet .agent-text strong { color: var(--text-secondary); }
+.agent-row { display: flex; align-items: center; gap: 10px; }
+.agent-row .dot { flex: none; }
+.agent-text { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.agent-form { display: grid; gap: 8px; }
+li .agent-form { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border-color); }
+.agent-form > label { display: grid; grid-template-columns: 116px 1fr; align-items: center; gap: 10px; }
+.agent-form > label > span { color: var(--text-secondary); }
+.agent-form fieldset { border: 0; display: grid; gap: 6px; justify-items: start; }
+.agent-form legend { color: var(--text-secondary); margin-bottom: 6px; }
+.agent-env { display: grid; grid-template-columns: 1fr 1fr auto auto; gap: 6px; align-items: center; width: 100%; }

@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { userInfo } from "node:os";
 import { delimiter, join } from "node:path";
 import { execFile } from "node:child_process";
-import type { ProviderId, ProviderInfo } from "../shared/ipc";
+import type { InferenceProviderId, ProviderId, ProviderInfo } from "../shared/ipc";
 import { readBoundedResponseJson } from "../shared/http";
 import { buildLoginEnvCommand, buildSafeLoginShellEnv, isQaCredentialsIsolated, isValidProviderId, mergeLoginEnv, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveClaudeCodeGateway, resolveCodexEnvKeyName, resolveSafeLoginShell, resolveTrustedUserHome, validateCustomBaseUrl } from "./ipc-guard";
 import { getSecret, hasRawSecretEntry, setSecret } from "./secrets";
@@ -351,7 +351,7 @@ export async function detectProviders(): Promise<ProviderInfo[]> {
 
 export async function resolveProvider(id: ProviderId): Promise<ResolvedProvider> {
   if (!isValidProviderId(id)) throw new Error(`unknown provider "${String(id)}"`);
-  const providers: Record<ProviderId, () => Promise<ProviderInfo>> = {
+  const providers: Record<InferenceProviderId, () => Promise<ProviderInfo>> = {
     ditto: async () => dittoProvider(),
     openrouter: async () => openrouterProvider(),
     "claude-code": async () => claudeCodeProvider(),

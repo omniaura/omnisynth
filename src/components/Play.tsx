@@ -63,15 +63,15 @@ function Part(props: { track: TrackState; index: number }) {
   return <li class="part" classList={{ off: props.track.muted, hit: hit() }} style={{ "--part": COLORS[props.index % COLORS.length] }} data-testid={`part-${props.track.id}`}>
     <button class="part-name" aria-pressed={!props.track.muted} disabled={projectHistory.busy()} title={props.track.muted ? "Bring this part back" : "Take this part out"}
       onClick={() => editTone(() => engine.setMute(props.track.id, !props.track.muted))}>
-      <span class="part-light" /><strong>{props.track.name}</strong><small>{props.track.muted ? "off" : "on"}</small>
+      <span class="part-light" /><strong>{props.track.name}</strong><small>{props.track.muted ? "Off" : "On"}</small>
     </button>
     <div class="part-cells" role="group" aria-label={`${props.track.name} rhythm`}>
       <Index each={Array.from({ length: CELLS })}>{(_, i) => <Show when={i < cells()}>
         <button aria-label={`Beat ${i + 1}`} aria-pressed={!notes()[start() + i]?.rest} classList={{ now: step() === start() + i }} onClick={() => tap(i)} />
       </Show>}</Index>
     </div>
-    <label class="part-volume"><span class="sr-only">{props.track.name} volume</span>
-      <input type="range" min="-36" max="3" step="0.5" value={props.track.volume} disabled={projectHistory.busy()} onInput={(event) => {
+    <label class="part-volume"><span>Volume</span>
+      <input type="range" aria-label={`${props.track.name} volume`} min="-36" max="3" step="0.5" value={props.track.volume} disabled={projectHistory.busy()} onInput={(event) => {
         const id = props.track.id;
         const before = engine.trackMixValue(id, "volume");
         const after = event.currentTarget.valueAsNumber;
@@ -94,6 +94,8 @@ export default function Play() {
   const provider = () => store.providers().find((item) => item.id === store.settings.orchestrateProvider && item.authenticated);
   const doing = createMemo(() => activity(store.log().filter((event) => event.type === "tool_call").at(-1)));
   const turn = () => conversation.turns().at(-1);
+  /** Until the AI has changed something, what is playing is only the quick version. */
+  const placeholder = () => working() && !store.log().some((event) => event.type === "tool_result" && event.ok && /^(?:add_track|update_track|remove_track)$/.test(event.tool ?? ""));
   const reply = () => turn()?.events.filter((event) => event.type === "assistant" || event.type === "done" || event.type === "error").at(-1);
 
   onMount(() => { void conversation.load(); input?.focus(); });
@@ -145,7 +147,7 @@ export default function Play() {
       <Show when={started()}>
         <button class="btn-ghost" disabled={!projectHistory.canUndo()} onClick={() => void projectHistory.undo().catch((error) => store.showToast(errorMessage(error)))}>Undo</button>
       </Show>
-      <Projects simple />
+      <Projects simple empty={!started()} />
       <button class="btn-ghost" onClick={() => store.setMode("studio")} data-testid="mode-studio" title="Every track, sound and setting">Studio</button>
     </header>
 
@@ -181,7 +183,7 @@ export default function Play() {
           <Show when={reply()}>{(event) => <p class="play-reply" classList={{ failed: event().type === "error" }} role="status" data-testid="play-reply">{event().text}
             <Show when={!provider()}> <button onClick={() => store.setSettingsOpen(true)}>Choose your AI</button></Show></p>}</Show>
         }>
-          <p class="play-reply working" role="status" data-testid="play-doing"><span class="spinner" />{doing()}</p>
+          <p class="play-reply working" role="status" data-testid="play-doing"><span class="spinner" />{placeholder() && provider() ? `Playing a quick version while ${provider()!.label} writes yours…` : doing()}</p>
         </Show>
         <Show when={!working() && provider()}>
           <div class="play-ideas"><For each={IDEAS}>{(idea) => <button onClick={() => send(idea)}>{idea}</button>}</For></div>

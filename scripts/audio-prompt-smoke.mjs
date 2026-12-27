@@ -5,6 +5,7 @@ import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { _electron as electron } from "playwright-core";
+import { openStudio } from "./open-studio.mjs";
 
 const home = mkdtempSync(join(tmpdir(), "omnisynth-audio-"));
 const app = await electron.launch({
@@ -27,6 +28,7 @@ try {
     });
   });
   const page = await app.firstWindow();
+  await openStudio(page);
   const record = page.getByTestId("record");
   await record.click();
   await page.getByText("Stop · 1s").waitFor({ timeout: 8000 });

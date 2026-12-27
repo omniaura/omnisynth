@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import type { ProviderInfo } from "../../shared/ipc";
 import { errorMessage } from "../../shared/errors";
 import { agentPrompt } from "../agent/agent-run";
+import { sanitizeSettings, store } from "../stores/app";
 import { preferredProvider, titleFrom, wantsStarter } from "./run";
 
 const provider = (id: string, note = ""): ProviderInfo => ({ id: id as ProviderInfo["id"], label: id, baseUrl: "", authenticated: true, note });
@@ -42,7 +43,17 @@ test("a song is named after what was asked for", () => {
 });
 
 test("a request for music starts playing at once and a question does not", () => {
+  store.setMode("simple");
   assert.equal(wantsStarter("chill beat"), true);
   assert.equal(wantsStarter("What can you do?"), false);
   assert.equal(wantsStarter("how do I add drums"), false);
+  store.setMode("studio");
+  assert.equal(wantsStarter("chill beat"), false, "the studio never adds parts nobody asked for");
+});
+
+test("an installed agent never stays selected as another producer's first step", () => {
+  const mixed = sanitizeSettings({ perceiveProvider: "agent:claudeAgent", perceiveModel: "x", orchestrateProvider: "openrouter" });
+  assert.equal(mixed.perceiveProvider, "openrouter");
+  assert.equal(mixed.perceiveModel, "");
+  assert.equal(sanitizeSettings({ perceiveProvider: "agent:cursor", orchestrateProvider: "agent:cursor" }).perceiveProvider, "agent:cursor");
 });

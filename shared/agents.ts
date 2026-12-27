@@ -72,8 +72,8 @@ export const DRIVER_INFO: Record<AgentDriver, AgentDriverInfo> = {
 
 const ID = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 const ENV_NAME = /^[a-zA-Z_][a-zA-Z0-9_]{0,127}$/;
-/** Variables that change what code a child process loads rather than how the agent is configured. */
-const ENV_BLOCKED = /^(?:DYLD_.*|LD_.*|NODE_OPTIONS|ELECTRON_.*|PATH|HOME|OMNISYNTH_.*)$/i;
+/** Variables that change what code a child process loads or weaken TLS, rather than configure the agent. */
+const ENV_BLOCKED = /^(?:DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|BASH_ENV|ENV|ZDOTDIR|CDPATH|ELECTRON_.*|PATH|HOME|OMNISYNTH_.*)$/i;
 const MAX_TEXT = 4096;
 const MAX_VARIABLES = 32;
 const MAX_ARGS = 32;
@@ -179,8 +179,8 @@ export function changesExecution(next: AgentInstance, previous: AgentInstance | 
     instance?.driver, instance?.config.binaryPath ?? "", instance?.config.homePath ?? "", instance?.config.commandArgs ?? [],
     (instance?.environment ?? []).map(({ name, value }) => [name, value]),
   ]);
-  const custom = Boolean(next.config.binaryPath || next.config.homePath || next.config.commandArgs?.length || next.environment.length);
-  return custom && shape(next) !== shape(previous);
+  const custom = (instance: AgentInstance | undefined) => Boolean(instance && (instance.config.binaryPath || instance.config.homePath || instance.config.commandArgs?.length || instance.environment.length));
+  return (custom(next) || custom(previous)) && shape(next) !== shape(previous);
 }
 
 export interface AgentRunRequest {

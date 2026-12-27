@@ -82,16 +82,18 @@ export async function produceWithAgent(opts: {
   const unsubscribe = desktop.agents.onEvent((event) => {
     if (event.runId !== runId || active !== run) return;
     last = event.text;
-    opts.onEvent({ type: "assistant", text: event.text });
+    // Switching chats makes this callback cancel the run and throw; the run itself reports that.
+    try { opts.onEvent({ type: "assistant", text: event.text }); } catch { opts.handle.cancel(); }
   });
-  opts.onEvent({ type: "status", text: "Listening to your idea…" });
-  const request = messages[messages.length - 1];
-  opts.onMessages?.([request]);
   try {
+    opts.onEvent({ type: "status", text: "Listening to your idea…" });
+    const request = messages[messages.length - 1];
+    opts.onMessages?.([request]);
     const { text } = await desktop.agents.run({
       runId, instanceId: agentInstanceId(opts.provider), model: opts.model || undefined, system: system + AGENT_RULES, prompt,
       media: opts.attachments.flatMap((item) => item.kind === "text" ? [] : [{ kind: item.kind, mime: item.mime, data: item.data }]),
     });
+    if (opts.handle.cancelled) throw new Error("cancelled");
     const reply = text.trim() || last || "Done.";
     if (reply !== last) opts.onEvent({ type: "assistant", text: reply });
     opts.onMessages?.([request, { role: "assistant", content: reply }]);

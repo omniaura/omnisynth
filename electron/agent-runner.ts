@@ -56,6 +56,8 @@ export function claudeArguments(launch: Pick<AgentLaunch, "request">, files: { m
     // No shell, file or web tools: only the studio's MCP server is reachable.
     "--tools", "", "--strict-mcp-config", "--mcp-config", files.mcp, "--allowedTools", `mcp__${MCP_SERVER}`,
     "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence",
+    // Someone is listening while it works; quick changes beat long deliberation.
+    "--effort", "low",
     "--system-prompt-file", files.system,
     ...(launch.request.model ? ["--model", launch.request.model] : []),
   ];
@@ -143,7 +145,7 @@ function lines(child: ChildProcessWithoutNullStreams, onLine: (value: unknown) =
       try { value = JSON.parse(line); } catch { continue; } // Progress text some agents print.
       onLine(value);
     }
-    if (buffer.length > MAX_LINE_CHARS) child.kill("SIGKILL");
+    if (buffer.length > MAX_LINE_CHARS) stop(child);
   });
 }
 

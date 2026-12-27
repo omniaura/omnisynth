@@ -101,7 +101,7 @@ export function resolveModel(stage: "perceive" | "orchestrate", tier: Tier = sto
 
 /** A new project where the person asked for music rather than a question. */
 export function wantsStarter(prompt: string): boolean {
-  return engine.tracks.size === 0 && strudel.selected() === "tone"
+  return store.mode() === "simple" && engine.tracks.size === 0 && strudel.selected() === "tone"
     && !/\?\s*$|^\s*(?:how|what|why|who|when|where|which|is|are|does|do|explain)\b/i.test(prompt);
 }
 
@@ -149,7 +149,7 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
     let note = "";
     // Sound first: something fitting plays straight away, with or without an AI.
     if (!input && wantsStarter(prompt)) {
-      const started = await playStarter(prompt, toolContext.setVisuals);
+      const started = await playStarter(prompt, toolContext.setVisuals, !connected);
       if (!started.startsWith("Error")) note = STARTER_NOTE;
       if (store.songName() === "Untitled") store.setSongName(titleFrom(prompt));
       if (handle.cancelled) throw new Error("cancelled");

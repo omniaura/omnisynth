@@ -20,7 +20,7 @@ function clearCredit() {
   history.replaceState(null, "", "/project/");
   document.title = store.songName() + " · OmniSynth";
 }
-export default function Projects(props: { simple?: boolean }) {
+export default function Projects(props: { simple?: boolean; empty?: boolean }) {
   let picker!: HTMLInputElement;
   let dialog!: HTMLDialogElement;
   let field!: HTMLTextAreaElement;
@@ -112,7 +112,7 @@ export default function Projects(props: { simple?: boolean }) {
       <button onClick={() => action("save")}>Save project</button>
       <button onClick={() => action("import")}>Import link</button>
     </Show>
-    <button class="btn-primary" onClick={() => action("share")}>Share</button>
+    <Show when={!props.empty}><button class="btn-primary" onClick={() => action("share")}>Share</button></Show>
     <Show when={web}>
       <Show when={store.editionProducer()}><span>Original by <a href={producerUrl(store.editionProducer())}>@{store.editionProducer()}</a></span></Show>
       <span>Play runs project code. Only run music you trust.</span>

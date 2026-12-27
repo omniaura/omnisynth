@@ -25,21 +25,25 @@ export interface Starter {
   key: string;
   progression: string;
   mode?: string;
+  /** Milliseconds the off-beat sixteenths lean back, so it feels played rather than typed. */
+  swing?: number;
   parts: Part[];
   visuals: string;
 }
 
-const visuals = (a: string, b: string, speed: number, shape: string) => `osc(6, ${speed}, 0.4)
+/** Bright enough to read as the song's own light behind the parts, and driven by its bass and mids. */
+const visuals = (a: string, b: string, speed: number, shape: string) => `osc(7, ${speed}, 0.6)
   .color(${a})
-  .blend(noise(2, ${speed * 2}).color(${b}), 0.55)
-  .modulate(noise(1.6, 0.08), () => 0.12 + a.fft[0] * 0.35)
+  .add(noise(1.8, ${speed * 2}).color(${b}), 0.9)
+  .modulate(noise(1.6, 0.08), () => 0.15 + a.fft[0] * 0.5)
   ${shape}
-  .brightness(() => a.fft[1] * 0.18 - 0.12)
+  .saturate(1.5)
+  .brightness(() => 0.04 + a.fft[0] * 0.2 + a.fft[1] * 0.2)
   .out()`;
 
 export const STARTERS: Starter[] = [
   {
-    id: "rainy", label: "Rainy day", mood: "a slow, cozy rainy-day beat", words: /rain|chill|lo-?fi|study|cozy|cosy|relax|coffee|calm|mellow|sunday|jazz/, bpm: 78, key: "D", progression: "i7-IV-dorian",
+    id: "rainy", label: "Rainy day", mood: "a slow, cozy rainy-day beat", words: /rain|chill|lo-?fi|study|cozy|cosy|relax|coffee|calm|mellow|sunday|jazz/, bpm: 78, key: "D", progression: "i7-IV-dorian", swing: 24,
     parts: [
       { id: "kick", name: "Soft kick", instrument: "kick-808", volume: -7, drum: "breaks-kick-funk" },
       { id: "snare", name: "Lazy snare", instrument: "rim-808", volume: -13, drum: "breaks-snare-24-ghost" },
@@ -48,17 +52,17 @@ export const STARTERS: Starter[] = [
       { id: "keys", name: "Electric piano", instrument: "keys-rhodes", volume: -13, tones: "chord", rhythm: "x.........x.....", length: "2n", voicing: "root" },
       { id: "melody", name: "Little bells", instrument: "bell-dx-ep", volume: -19, tones: "melody", rhythm: "....x..x....x...", length: "4n" },
     ],
-    visuals: visuals("0.1, 0.25, 0.45", "0.35, 0.3, 0.55", 0.02, ".scrollY(0, 0.03)"),
+    visuals: visuals("0.1, 0.25, 0.45", "0.35, 0.3, 0.55", 0.02, ".rotate(0.6, 0.01)"),
   },
   {
-    id: "dance", label: "Dance floor", mood: "an upbeat dance-floor groove", words: /danc|party|club|house|disco|edm|rave|energetic|upbeat|workout|gym|festival/, bpm: 124, key: "A", progression: "i-VI-III-VII",
+    id: "dance", label: "Dance floor", mood: "an upbeat dance-floor groove", words: /danc|party|club|house|disco|edm|rave|energetic|upbeat|workout|gym|festival/, bpm: 124, key: "A", progression: "i-VI-III-VII", swing: 8,
     parts: [
       { id: "kick", name: "Kick", instrument: "kick-909", volume: -5, drum: "techno-kick-4x4-rumble" },
       { id: "clap", name: "Clap", instrument: "clap-909", volume: -13, drum: "house-clap-24" },
-      { id: "hats", name: "Hats", instrument: "hat-closed-909", volume: -20, drum: "house-hat-16ths" },
-      { id: "openhat", name: "Open hat", instrument: "hat-open-909", volume: -20, drum: "house-hat-offbeat-open" },
+      { id: "hats", name: "Hi-hats", instrument: "hat-closed-909", volume: -20, drum: "house-hat-16ths" },
+      { id: "openhat", name: "Splashy hat", instrument: "hat-open-909", volume: -20, drum: "house-hat-offbeat-open" },
       { id: "bass", name: "Bouncy bass", instrument: "bass-juno-house", volume: -9, tones: "bass", rhythm: "..x...x...x..xx.", length: "16n" },
-      { id: "chords", name: "Piano stabs", instrument: "keys-m1-piano", volume: -14, tones: "chord", rhythm: "x..x..x...x..x..", length: "8n", voicing: "stab" },
+      { id: "chords", name: "Piano chords", instrument: "keys-m1-piano", volume: -14, tones: "chord", rhythm: "x..x..x...x..x..", length: "8n", voicing: "stab" },
     ],
     visuals: visuals("0.9, 0.2, 0.5", "0.1, 0.7, 0.8", 0.09, ".kaleid(4)"),
   },
@@ -67,10 +71,11 @@ export const STARTERS: Starter[] = [
     parts: [
       { id: "kick", name: "Pounding kick", instrument: "kick-dnb", volume: -5, drum: "breaks-kick-funk" },
       { id: "snare", name: "Big snare", instrument: "snare-dnb", volume: -9, drum: "house-clap-24" },
-      { id: "ride", name: "Ride", instrument: "ride-909", volume: -23, drum: "techno-ride-16" },
-      { id: "bass", name: "Growling bass", instrument: "bass-moog", volume: -9, tones: "bass", rhythm: "x.xxx.xxx.xxx.xx", length: "16n" },
+      { id: "ride", name: "Cymbals", instrument: "hat-open-909", volume: -27, drum: "house-hat-offbeat-open" },
+      { id: "bass", name: "Growling bass", instrument: "bass-moog", volume: -9, tones: "bass", rhythm: "x.xxx.xxx.xxx.x.", length: "16n" },
       { id: "chords", name: "Dark brass", instrument: "chords-dark-stab", volume: -14, tones: "chord", rhythm: "x..x..x.........", length: "8n", voicing: "root" },
-      { id: "lead", name: "Lead", instrument: "lead-pwm-synthwave", volume: -17, tones: "melody", rhythm: "x.x.x..xx.x.x...", length: "16n", octave: 5 },
+      { id: "lead", name: "Hero tune", instrument: "bell-dx-ep", volume: -17, tones: "melody", rhythm: "x.....x...x.....", length: "4n", octave: 4 },
+      { id: "strings", name: "Dark strings", instrument: "pad-juno-strings", volume: -19, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread" },
     ],
     visuals: visuals("0.9, 0.1, 0.05", "0.4, 0.05, 0.2", 0.12, ".pixelate(() => 90 + a.fft[0] * 160, 70)"),
   },
@@ -89,15 +94,15 @@ export const STARTERS: Starter[] = [
     parts: [
       { id: "kick", name: "Kick", instrument: "kick-909", volume: -6, drum: "techno-kick-4x4-rumble" },
       { id: "snare", name: "Big snare", instrument: "snare-909", volume: -10, drum: "house-clap-24" },
-      { id: "hats", name: "Hats", instrument: "hat-closed-909", volume: -22, drum: "techno-hat-16-roll" },
+      { id: "hats", name: "Hi-hats", instrument: "hat-closed-909", volume: -22, drum: "techno-hat-16-roll" },
       { id: "bass", name: "Pulsing bass", instrument: "bass-moog", volume: -10, tones: "bass", rhythm: "x.x.x.x.x.x.x.x.", length: "16n" },
       { id: "pad", name: "Glowing strings", instrument: "pad-juno-strings", volume: -18, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread" },
-      { id: "lead", name: "Neon lead", instrument: "lead-pwm-synthwave", volume: -18, tones: "melody", rhythm: "x.....x...x.x...", length: "8n" },
+      { id: "lead", name: "Neon lead", instrument: "lead-pwm-synthwave", volume: -22, tones: "melody", rhythm: "x.....x...x.x...", length: "8n" },
     ],
-    visuals: visuals("0.9, 0.2, 0.7", "0.15, 0.2, 0.8", 0.05, ".scrollX(0, 0.05)"),
+    visuals: visuals("0.9, 0.2, 0.7", "0.15, 0.2, 0.8", 0.05, ".rotate(1.2, 0.03)"),
   },
   {
-    id: "sunny", label: "Sunny morning", mood: "a bright, sunny tune", words: /sun|happy|summer|beach|joy|fun|cute|bright|birthday|pop|cheer|morning|love|holiday/, bpm: 108, key: "G", progression: "I-V-vi-IV",
+    id: "sunny", label: "Sunny morning", mood: "a bright, sunny tune", words: /sun|happy|summer|beach|joy|fun|cute|bright|birthday|pop|cheer|morning|love|holiday/, bpm: 108, key: "G", progression: "I-V-vi-IV", swing: 12,
     parts: [
       { id: "kick", name: "Kick", instrument: "kick-909", volume: -8, drum: "breaks-kick-funk" },
       { id: "clap", name: "Claps", instrument: "clap-909", volume: -15, drum: "house-clap-24" },
@@ -124,10 +129,10 @@ export const STARTERS: Starter[] = [
     parts: [
       { id: "kick", name: "Deep kick", instrument: "kick-rumble", volume: -6, drum: "techno-kick-4x4-rumble" },
       { id: "clap", name: "Clap", instrument: "clap-909", volume: -17, drum: "techno-clap-sparse" },
-      { id: "hats", name: "Hats", instrument: "hat-closed-909", volume: -21, drum: "techno-hat-16-roll" },
+      { id: "hats", name: "Hi-hats", instrument: "hat-closed-909", volume: -21, drum: "techno-hat-16-roll" },
       { id: "perc", name: "Metal taps", instrument: "rim-808", volume: -20, drum: "techno-perc-3-step" },
-      { id: "bass", name: "Acid bass", instrument: "bass-303", volume: -13, tones: "bass", rhythm: "..x.x.xx..x.xx.x", length: "16n" },
-      { id: "stab", name: "Echo stab", instrument: "chords-dark-stab", volume: -18, tones: "chord", rhythm: "...x.......x....", length: "8n", voicing: "stab" },
+      { id: "bass", name: "Squelchy bass", instrument: "bass-303", volume: -13, tones: "bass", rhythm: "..x.x.xx..x.xx.x", length: "16n" },
+      { id: "stab", name: "Echo chords", instrument: "chords-dark-stab", volume: -18, tones: "chord", rhythm: "...x.......x....", length: "8n", voicing: "stab" },
     ],
     visuals: visuals("0.2, 0.25, 0.3", "0.35, 0.05, 0.1", 0.06, ".posterize(5, 0.7)"),
   },
@@ -155,6 +160,10 @@ export function chooseStarter(text: string): { starter: Starter; bpm: number } {
 const CONTOUR = [0, 2, 1, 3, 2, 4, 1, 3];
 
 export function starterSteps(starter: Starter, part: Part): Step[] {
+  return partSteps(starter, part).map((step, i) => step.rest || !starter.swing || i % 2 === 0 ? step : { ...step, nudge: starter.swing });
+}
+
+function partSteps(starter: Starter, part: Part): Step[] {
   if ("drum" in part) return usePattern(part.drum).steps;
   const harmony = useProgression(starter.progression, { key: starter.key, mode: starter.mode, voicing: part.voicing ?? "root", octave: part.tones === "melody" ? part.octave ?? 4 : part.octave ?? 3, bassOctave: 1 });
   const barsPerChord = Math.max(1, harmony.beatsPerChord / 4);
@@ -169,13 +178,28 @@ export function starterSteps(starter: Starter, part: Part): Step[] {
   })).flat());
 }
 
-/** Build a starter in the current project. Call inside one undoable edit. */
-export function buildStarter(starter: Starter, bpm: number): string[] {
+const isBeat = (part: Part) => "drum" in part && /kick|snare|clap|drums/.test(part.id);
+
+/**
+ * Build a starter in the current project. Call inside one undoable edit.
+ * `arrange` turns the loop into a short song; a producer about to rework it gets the bare loop.
+ */
+export function buildStarter(starter: Starter, bpm: number, arrange: boolean): string[] {
   engine.setBPM(bpm);
   engine.setTimeSignature(4, 4);
   engine.setKey(starter.key, starter.progression.startsWith("I-") ? "major" : starter.id === "rainy" ? "dorian" : "minor");
   for (const part of starter.parts) {
     engine.addTrack({ id: part.id, name: part.name, instrument: part.instrument, volume: part.volume, pan: 0, pattern: { subdivision: "16n", notes: starterSteps(starter, part) } });
+  }
+  // Take the edge off the top, hold the parts together and leave headroom.
+  engine.setMasterFx([{ type: "eq", low: 1.5, mid: -1.5, high: -3 }, { type: "compressor", threshold: -20, ratio: 2.5, attack: 0.02, release: 0.2 }, { type: "limiter", threshold: -1.5 }]);
+  if (arrange && starter.parts.some(isBeat)) {
+    const rest = (): Step[] => Array.from({ length: 16 }, () => ({ rest: true }));
+    engine.createSection("groove", "Groove", 8);
+    engine.createSection("break", "Breather", 4);
+    engine.createSection("return", "Bring it back", 8);
+    for (const part of starter.parts) if (isBeat(part)) engine.setSectionPattern("break", part.id, rest());
+    engine.setArrangement(["groove", "break", "return"]);
   }
   return starter.parts.map((part) => part.id);
 }

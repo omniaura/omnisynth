@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { launchOverCdp } from "./qa-launch.mjs";
 import { checkTempoHistory } from "./tempo-history-qa.mjs";
 import { withCleanup } from "./with-cleanup.mjs";
+import { openStudio } from "./open-studio.mjs";
 
 const executablePath = process.argv[2];
 if (!executablePath) throw new Error("Usage: node scripts/package-smoke.mjs /path/to/OmniSynth.app/Contents/MacOS/OmniSynth");
@@ -30,6 +31,8 @@ try {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.getByTestId("app").waitFor({ timeout: 30000 });
+  assert.ok(await page.getByTestId("play-view").isVisible(), "A new install opens on the simple view");
+  await openStudio(page);
   const appVersion = await page.evaluate(() => window.omnisynth.version);
   const appTitle = await page.title();
   assert.equal(appVersion, pkg.version);
@@ -82,10 +85,24 @@ try {
   await page.reload();
   await page.getByTestId("app").waitFor();
   assert.equal(await page.evaluate(() => localStorage.getItem("omnisynth.release-qa")), "profile persists");
+  // The first thing a new person does, with no AI connected: ask for music and touch it.
+  await page.getByTestId("mode-simple").click();
+  page.once("dialog", (dialog) => void dialog.accept());
+  await page.getByRole("button", { name: "New", exact: true }).click();
+  await page.getByTestId("play-input").fill("music for a party");
+  await page.getByTestId("play-input").press("Enter");
+  await page.getByTestId("part-kick").waitFor();
+  await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+  const kick = page.getByTestId("part-kick").locator(".part-name");
+  await kick.click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="part-kick"] .part-name')?.getAttribute("aria-pressed") === "false");
+  await page.getByTestId("play-reply").filter({ hasText: "choose your AI" }).waitFor();
+  await page.screenshot({ path: "release/package-simple.png" });
+  await page.getByTestId("play-toggle").click();
   assert.equal(readFileSync(sentinel, "utf8"), '{"preserve":"Ditto fixture"}');
   assert.deepEqual(errors, []);
   mkdirSync("release", { recursive: true });
-  writeFileSync("release/package-qa.json", JSON.stringify({ identity, checks: ["packaged identity", "settings", "track edit", "play/stop UI", "bridge auth", "bridge state", "tempo typing and dragging", "Strudel scheduler tempo", "project undo/redo", "profile reload", "Ditto fixture untouched"], limitations: ["No production credentials or inference", "No audio-output assertion", "No simultaneous live Ditto process or real keychain encryption assertion"] }, null, 2));
+  writeFileSync("release/package-qa.json", JSON.stringify({ identity, checks: ["packaged identity", "settings", "track edit", "play/stop UI", "bridge auth", "bridge state", "tempo typing and dragging", "Strudel scheduler tempo", "project undo/redo", "profile reload", "simple view plays with no AI", "Ditto fixture untouched"], limitations: ["No production credentials or inference", "No audio-output assertion", "No simultaneous live Ditto process or real keychain encryption assertion"] }, null, 2));
   console.log("Packaged OmniSynth smoke passed (isolated profile; Ditto fixture preserved).");
 } catch (error) {
   try {

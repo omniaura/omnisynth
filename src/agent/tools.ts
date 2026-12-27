@@ -13,6 +13,8 @@ import { applyTemplate, listLibrary, usePatch, usePattern, useProgression } from
 import { KNOWLEDGE } from "../library/knowledge";
 import { listInputs } from "../engine/recorder";
 import { mixStudio, strudel } from "../engine/strudel";
+
+import { DEFAULT_STRUDEL, mixStudio, strudel } from "../engine/strudel";
 import { conversation } from "../lib/conversation";
 import { findSavedSongKeyByName } from "../lib/songs";
 import { maxLink, parseProjectLink } from "../../shared/project";
@@ -613,9 +615,17 @@ async function recordAudio(args: Record<string, unknown>): Promise<string> {
   return `Recording onto "${id}"${bars ? ` after a ${bars}-bar count-in` : ""}. Call stop to finish the take.`;
 }
 
+/**
+ * Whether someone has already made something here. A new project carries a
+ * Strudel demo, and a starter leaves Strudel code alone, so code only counts
+ * when it is what they are working in.
+ */
+export const hasMusic = (): boolean => engine.tracks.size > 0
+  || (strudel.selected() === "strudel" && Boolean(strudel.code().trim()) && strudel.code() !== DEFAULT_STRUDEL);
+
 /** Shared by the first message, the mood buttons, the producer and `omnisynth call play_starter`. */
 export async function playStarter(prompt: string, setVisuals: (code: string) => void, arrange = true): Promise<string> {
-  if (engine.tracks.size) return "Error: this project already has tracks. Start a new project first.";
+  if (hasMusic()) return "Error: this project already has content. Start a new project first.";
   const { starter, bpm } = chooseStarter(prompt);
   await strudel.select("tone");
   const ids = editTone(() => buildStarter(starter, bpm, arrange));

@@ -102,7 +102,7 @@ export function resolveModel(stage: "perceive" | "orchestrate", tier: Tier = sto
 /** A new project where the person asked for music rather than a question. */
 export function wantsStarter(prompt: string): boolean {
   return store.mode() === "simple" && engine.tracks.size === 0 && strudel.selected() === "tone"
-    && !/\?\s*$|^\s*(?:how|what|why|who|when|where|which|is|are|does|do|explain)\b/i.test(prompt);
+    && !/\?\s*$|^\s*(?:how|what|why|who|when|where|which|is|are|does|do\s+(?:you|i|we|they|he|she|it)\b|explain)\b/i.test(prompt);
 }
 
 /** "make me a chill beat for a rainy day" → "A chill beat for a rainy day" */
@@ -147,17 +147,21 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
     store.clearLog();
     const connected = store.providers().some((p) => p.authenticated && p.id === store.settings.orchestrateProvider);
     let note = "";
+    let starterError = "";
     // Sound first: something fitting plays straight away, with or without an AI.
     if (!input && wantsStarter(prompt)) {
       const started = await playStarter(prompt, toolContext.setVisuals, !connected);
       if (!started.startsWith("Error")) note = STARTER_NOTE;
+      else starterError = started.replace(/^Error:\s*(.)/, (_, first: string) => first.toUpperCase());
       if (store.songName() === "Untitled") store.setSongName(titleFrom(prompt));
       if (handle.cancelled) throw new Error("cancelled");
     }
     if (!connected && !input) {
       summary = note
         ? `Here’s ${chooseStarter(prompt).starter.mood}. Tap a part to take it out or bring it back, and tap the squares to change its rhythm. To shape the song by describing it, choose your AI.`
-        : "I can play you something new any time. To change this song by describing it, choose your AI: the Claude, ChatGPT, Gemini or Cursor plan you already have works.";
+        : starterError
+          ? `${starterError} To change this song by describing it, choose your AI: the Claude, ChatGPT, Gemini or Cursor plan you already have works.`
+          : "I can play you something new any time. To change this song by describing it, choose your AI: the Claude, ChatGPT, Gemini or Cursor plan you already have works.";
       store.pushLog({ type: "assistant", text: summary });
       return { status: "complete", summary };
     }

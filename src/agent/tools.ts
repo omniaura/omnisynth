@@ -620,7 +620,7 @@ async function recordAudio(args: Record<string, unknown>): Promise<string> {
  * when it is what they are working in.
  */
 export const hasMusic = (): boolean => engine.tracks.size > 0
-  || (strudel.selected() === "strudel" && !["", DEFAULT_STRUDEL.trim()].includes(strudel.code().trim()));
+  || (strudel.selected() === "strudel" && Boolean(strudel.code().trim()) && strudel.code().trim() !== DEFAULT_STRUDEL.trim());
 
 /** Shared by the first message, the mood buttons, the producer and `omnisynth call play_starter`. */
 export async function playStarter(prompt: string, setVisuals: (code: string) => void, arrange = true): Promise<string> {

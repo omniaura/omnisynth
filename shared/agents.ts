@@ -71,13 +71,18 @@ export const DRIVER_INFO: Record<AgentDriver, AgentDriverInfo> = {
 };
 
 const ID = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
+const MODEL_NAME = /^[a-zA-Z0-9][\w./:@+\[\]-]{0,255}$/;
 const ENV_NAME = /^[a-zA-Z_][a-zA-Z0-9_]{0,127}$/;
-/** Variables that change what code a child process loads or weaken TLS, rather than configure the agent. */
-const ENV_BLOCKED = /^(?:DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|BASH_ENV|ENV|ZDOTDIR|CDPATH|ELECTRON_.*|PATH|HOME|OMNISYNTH_.*)$/i;
+/** Variables that change what code a child process loads, weaken TLS, or redirect hooks/temp dirs rather than configure the agent. */
+const ENV_BLOCKED = /^(?:DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|ENV|ZDOTDIR|CDPATH|SHELL|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG_PARAMETERS|CONFIG_GLOBAL|EXTERNAL_DIFF|ASKPASS)|SSH_ASKPASS|GCONV_PATH|HOSTALIASES|TMPDIR|TEMP|TMP|XDG_(?:CONFIG_HOME|DATA_HOME)|ELECTRON_.*|PATH|HOME|OMNISYNTH_.*)$/i;
 const MAX_TEXT = 4096;
 const MAX_VARIABLES = 32;
 const MAX_ARGS = 32;
 export const MAX_AGENT_INSTANCES = 32;
+
+export function isValidAgentModel(value: unknown): value is string {
+  return typeof value === "string" && MODEL_NAME.test(value);
+}
 
 export function isAgentDriver(value: unknown): value is AgentDriver {
   return typeof value === "string" && (AGENT_DRIVERS as readonly string[]).includes(value);
@@ -96,7 +101,7 @@ export const agentInstanceId = (provider: string): string => provider.slice("age
 
 function text(value: unknown, field: string, max = MAX_TEXT): string {
   if (value === undefined || value === null) return "";
-  if (typeof value !== "string" || value.length > max || /[\u0000-\u001f\u007f]/.test(value)) throw new Error(`${field} is not valid text`);
+  if (typeof value !== "string" || value.length > max || /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/.test(value)) throw new Error(`${field} is not valid text`);
   return value.trim();
 }
 
@@ -127,6 +132,8 @@ export function parseAgentInstance(raw: unknown): AgentInstance {
     const redacted = entry.valueRedacted === true;
     return { name, value: redacted ? "" : text(entry.value, name, 16_384), sensitive: entry.sensitive === true, ...(redacted ? { valueRedacted: true } : {}) };
   });
+  const model = text(rawConfig.model, "Model", 256);
+  if (model && !isValidAgentModel(model)) throw new Error("That is not a valid model name.");
   return {
     id: value.id,
     driver: value.driver,
@@ -137,7 +144,7 @@ export function parseAgentInstance(raw: unknown): AgentInstance {
       ...(binaryPath ? { binaryPath } : {}),
       ...(homePath ? { homePath } : {}),
       ...(value.driver === "acp" ? { commandArgs: args.map((arg) => text(arg, "Argument")) } : {}),
-      ...(text(rawConfig.model, "Model", 256) ? { model: text(rawConfig.model, "Model", 256) } : {}),
+      ...(model ? { model } : {}),
     },
   };
 }

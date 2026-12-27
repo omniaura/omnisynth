@@ -28,6 +28,7 @@ export interface AudioTrack {
 export const MAX_AUDIO_TRACKS = 16;
 export const MAX_CLIPS = 200;
 export const MAX_TAKE_SECONDS = 15 * 60;
+export const MAX_CLIP_START_BEATS = 16_384;
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const RESERVED = new Set(["bpm", "master", "constructor", "prototype", "__proto__"]);
 
@@ -46,6 +47,7 @@ export function parseAudioTracks(raw: unknown): AudioTrack[] {
     if (!isAudioId(track.id) || seen.has(track.id)) return [];
     seen.add(track.id);
     const clips = Array.isArray(track.clips) ? track.clips.slice(0, MAX_CLIPS) : [];
+    const seenClips = new Set<string>();
     return [{
       id: track.id,
       name: typeof track.name === "string" && track.name.trim() ? track.name.trim().slice(0, 80) : "Voice",
@@ -53,9 +55,11 @@ export function parseAudioTracks(raw: unknown): AudioTrack[] {
       muted: track.muted === true, solo: track.solo === true,
       clips: clips.flatMap((entry): AudioClip[] => {
         const clip = entry && typeof entry === "object" ? entry as Record<string, unknown> : {};
-        if (!isAudioId(clip.id) || !isAudioId(clip.take)) return [];
+        if (!isAudioId(clip.id) || !isAudioId(clip.take) || seenClips.has(clip.id)) return [];
         const duration = between(clip.duration, 0, 0, MAX_TAKE_SECONDS);
-        return duration > 0 ? [{ id: clip.id, take: clip.take, start: between(clip.start, 0, 0, 1e6), offset: between(clip.offset, 0, 0, MAX_TAKE_SECONDS), duration }] : [];
+        if (!(duration > 0)) return [];
+        seenClips.add(clip.id);
+        return [{ id: clip.id, take: clip.take, start: between(clip.start, 0, 0, MAX_CLIP_START_BEATS), offset: between(clip.offset, 0, 0, MAX_TAKE_SECONDS), duration }];
       }),
     }];
   }).slice(0, MAX_AUDIO_TRACKS);
@@ -71,20 +75,27 @@ export interface SongShape {
   loopBeats: number;
 }
 
-export const beatsPerBar = ([beats, unit]: [number, number]): number => (beats * 4) / unit;
+export const beatsPerBar = ([beats, unit]: [number, number]): number => {
+  const safeBeats = Number.isFinite(beats) && beats > 0 ? Math.min(32, beats) : 4;
+  const safeUnit = Number.isFinite(unit) && unit > 0 ? Math.min(32, unit) : 4;
+  return (safeBeats * 4) / safeUnit;
+};
 
 export function layout(song: SongShape): { sections: TimelineSection[]; length: number } {
   let start = 0;
   const sections = song.arrangement.flatMap((id, index): TimelineSection[] => {
     const section = song.sections.find((item) => item.id === id);
     if (!section) return [];
-    const beats = section.bars * beatsPerBar(section.timeSignature ?? song.timeSignature);
-    const placed = { index, id, name: section.name, start, beats, bars: section.bars };
+    const safeBars = Number.isFinite(section.bars) && section.bars > 0 ? Math.min(512, section.bars) : 0;
+    if (safeBars <= 0) return [];
+    const beats = safeBars * beatsPerBar(section.timeSignature ?? song.timeSignature);
+    const placed = { index, id, name: section.name, start, beats, bars: safeBars };
     start += beats;
     return [placed];
   });
   const bar = beatsPerBar(song.timeSignature);
-  return { sections, length: start || Math.max(4, Math.ceil(song.loopBeats / bar)) * bar };
+  const loopBeats = Number.isFinite(song.loopBeats) && song.loopBeats > 0 ? Math.min(MAX_CLIP_START_BEATS, song.loopBeats) : 0;
+  return { sections, length: start || Math.max(4, Math.ceil(loopBeats / bar)) * bar };
 }
 
 /** Converts between recorded seconds and song beats, following sections that set their own tempo. */
@@ -95,11 +106,15 @@ export interface Tempo {
   seconds(from: number, to: number): number;
 }
 
+const clampBpm = (value: unknown, fallback = 120): number =>
+  typeof value === "number" && Number.isFinite(value) ? Math.max(20, Math.min(300, value)) : fallback;
+
 export function tempoOf(song: SongShape, bpm: number): Tempo {
+  const safeBpm = clampBpm(bpm, 120);
   const { sections, length } = layout(song);
   const spans = sections.length
-    ? sections.map((section) => ({ start: section.start, end: section.start + section.beats, bpm: song.sections.find((item) => item.id === section.id)?.bpm ?? bpm }))
-    : [{ start: 0, end: length, bpm }];
+    ? sections.map((section) => ({ start: section.start, end: section.start + section.beats, bpm: clampBpm(song.sections.find((item) => item.id === section.id)?.bpm, safeBpm) }))
+    : [{ start: 0, end: length, bpm: safeBpm }];
   if (spans.every((span) => span.bpm === spans[0].bpm)) {
     const beat = 60 / spans[0].bpm;
     return { end: (start, seconds) => start + seconds / beat, seconds: (from, to) => (to - from) * beat };
@@ -126,8 +141,10 @@ export function tempoOf(song: SongShape, bpm: number): Tempo {
 
 /** The beat keeps looping under a longer recording; the whole song repeats after a whole number of loops. */
 export function lapBeats(length: number, tracks: AudioTrack[], tempo: Tempo): number {
+  const safeLength = Number.isFinite(length) && length > 0 ? length : 4;
   const end = Math.max(0, ...tracks.flatMap((track) => track.clips.map((clip) => tempo.end(clip.start, clip.duration))));
-  return Math.max(1, Math.ceil(end / length - 1e-6)) * length;
+  if (!Number.isFinite(end)) return safeLength;
+  return Math.max(1, Math.ceil(end / safeLength - 1e-6)) * safeLength;
 }
 
 /** Record over what is there: the new clip wins, and older clips keep whatever it does not cover. */

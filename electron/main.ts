@@ -10,10 +10,10 @@ import { dittoApiBase, dittoRouterBase } from "../shared/ditto-cli-login";
 import { errorMessage } from "../shared/errors";
 import type { Attachment, ChatRequest, ProviderId } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
-import { sanitizeAttachmentMime } from "../shared/sanitize";
+import { sanitizeAttachmentMime, sanitizeCliBlock, sanitizeCliText } from "../shared/sanitize";
 import { detectProviders } from "./providers";
 import { agentProviders, allowAgentsInQa, cancelAgent, cancelAllAgents, listAgents, removeAgent, saveAgent, startAgent } from "./agents";
-import { DRIVER_INFO, isAgentInstanceId, type AgentInstance, type AgentRunRequest } from "../shared/agents";
+import { DRIVER_INFO, isAgentInstanceId, isValidAgentModel, type AgentInstance, type AgentRunRequest } from "../shared/agents";
 import { cancelChat, chat, listModels } from "./inference";
 import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints, logout, readDittoSession, routerKey, useEndpoint } from "./ditto";
 import { acceptFilesReturn, runArtifactRequest } from "./artifacts";
@@ -550,13 +550,15 @@ function parseAgentRun(raw: unknown): AgentRunRequest {
     return item;
   };
   if (!isAgentInstanceId(value.instanceId)) throw new Error("invalid agent instanceId");
+  const runId = text("runId", 128).trim();
+  if (!runId) throw new Error("invalid agent runId");
   // Leading dashes would be read as command-line flags.
   const model = value.model === undefined || value.model === "" ? undefined : text("model", 256);
-  if (model !== undefined && !/^[a-zA-Z0-9][\w./:@+\[\]-]*$/.test(model)) throw new Error("That is not a valid model name.");
+  if (model !== undefined && !isValidAgentModel(model)) throw new Error("That is not a valid model name.");
   const media = Array.isArray(value.media) ? value.media.slice(0, 32) : [];
   let bytes = 0;
   return {
-    runId: text("runId", 128), instanceId: value.instanceId, model,
+    runId, instanceId: value.instanceId, model,
     system: text("system", MAX_AGENT_TEXT_CHARS), prompt: text("prompt", MAX_AGENT_TEXT_CHARS),
     media: media.flatMap((item): AgentRunRequest["media"] => {
       const entry = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
@@ -572,14 +574,17 @@ function parseAgentRun(raw: unknown): AgentRunRequest {
 
 async function approveAgent(instance: AgentInstance): Promise<boolean> {
   if (!win || win.isDestroyed()) return false;
+  const envSummary = instance.environment
+    .map((item) => item.sensitive ? `${item.name}=(secret)` : `${item.name}=${sanitizeCliText(item.value, 120)}`)
+    .join(", ");
   const { response } = await dialog.showMessageBox(win, {
     type: "warning", buttons: ["Cancel", "Save"], defaultId: 0, cancelId: 0,
-    message: `Let OmniSynth run “${instance.displayName}”?`,
+    message: `Let OmniSynth run “${sanitizeCliText(instance.displayName, 80)}”?`,
     detail: [
-      `Program: ${instance.config.binaryPath || DRIVER_INFO[instance.driver].binary}`,
-      instance.config.commandArgs?.length ? `Arguments: ${instance.config.commandArgs.join(" ")}` : "",
-      instance.config.homePath ? `Settings folder: ${instance.config.homePath}` : "",
-      instance.environment.length ? `Environment: ${instance.environment.map((item) => item.name).join(", ")}` : "",
+      `Program: ${sanitizeCliText(instance.config.binaryPath || DRIVER_INFO[instance.driver].binary, 400)}`,
+      instance.config.commandArgs?.length ? `Arguments: ${sanitizeCliText(instance.config.commandArgs.join(" "), 400)}` : "",
+      instance.config.homePath ? `Settings folder: ${sanitizeCliText(instance.config.homePath, 400)}` : "",
+      instance.environment.length ? `Environment: ${sanitizeCliText(envSummary, 500)}` : "",
       "", "It runs as you, with access to your files. Only add programs you trust.",
     ].filter((line, index) => line || index === 4).join("\n"),
   });
@@ -608,12 +613,18 @@ function registerIpc(): void {
   });
   ipcMain.handle(IPC.agentsSave, (e, instance: unknown) => {
     assertMainFrame(e);
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) {
+      throw new Error("Installed agents cannot be modified in packaged QA sessions.");
+    }
     return saveAgent(instance, approveAgent);
   });
   ipcMain.handle(IPC.agentsRemove, (e, id: unknown) => {
     assertMainFrame(e);
+    if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) {
+      throw new Error("Installed agents cannot be modified in packaged QA sessions.");
+    }
     if (!isAgentInstanceId(id)) throw new Error("invalid provider id");
-    removeAgent(id);
+    return removeAgent(id, approveAgent);
   });
   ipcMain.handle(IPC.agentsRun, async (e, raw: unknown) => {
     assertMainFrame(e);
@@ -626,7 +637,8 @@ function registerIpc(): void {
         if (!win || win.isDestroyed()) return false;
         const { response } = await dialog.showMessageBox(win, {
           type: "question", buttons: ["Don’t allow", "Allow once"], defaultId: 0, cancelId: 0,
-          message: `Allow ${instance.displayName} to continue?`, detail: description,
+          message: `Allow ${sanitizeCliText(instance.displayName, 80)} to continue?`,
+          detail: sanitizeCliBlock(description, 600),
         });
         return response === 1;
       },

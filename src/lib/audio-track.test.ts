@@ -96,3 +96,41 @@ test("a song that is only a recording is not treated as empty", () => {
     assert.equal(hasExistingSongState(), true);
   } finally { engine.deck.tracks = before; }
 });
+
+test("audio track parsing caps clip start beats and deduplicates clip ids per track", () => {
+  const [t] = parseAudioTracks([{
+    id: "voice",
+    clips: [
+      { id: "c1", take: "t1", start: 999_999, duration: 4 },
+      { id: "c1", take: "t2", start: 8, duration: 2 },
+    ],
+  }]);
+  assert.equal(t.clips.length, 1, "duplicate clip ids must be dropped");
+  assert.equal(t.clips[0].start, 16_384, "clip start beats must be capped");
+});
+
+test("layout, tempoOf, and lapBeats handle zero, negative, and non-finite inputs safely", () => {
+  const badLayout = layout({
+    timeSignature: [0, 0],
+    arrangement: ["a"],
+    sections: [{ id: "a", name: "A", bars: 0, timeSignature: [-4, 0] as [number, number] }],
+    loopBeats: -10,
+  });
+  assert.ok(Number.isFinite(badLayout.length) && badLayout.length > 0);
+  const badTempo = tempoOf({ timeSignature: [0, 0], arrangement: ["a"], sections: [{ id: "a", name: "A", bars: -1, bpm: 0 }], loopBeats: 0 }, Number.NaN);
+  assert.ok(Number.isFinite(badTempo.end(0, 4)) && badTempo.end(0, 4) > 0);
+  assert.ok(Number.isFinite(badTempo.seconds(0, 8)) && badTempo.seconds(0, 8) > 0);
+  assert.ok(Number.isFinite(lapBeats(0, [track([clip("a", 0, 4)])], badTempo)));
+  assert.ok(Number.isFinite(lapBeats(Number.NaN, [], badTempo)));
+});
+
+test("assemble bounds sample allocation and ignores empty or negative-offset blocks", () => {
+  const block = (frame: number, sample: number) => ({ frame, channels: [new Float32Array(4).fill(sample)] });
+  // Huge frame jump must be clipped to maxSamples rather than allocating gigabytes.
+  const capped = assemble([block(0, 0.5), block(100_000_000, 1)], 1024);
+  assert.equal(capped.length, 4);
+  const clamped = assemble([block(0, 0.5), block(100, 0.25)], 64);
+  assert.equal(clamped.length, 4);
+  assert.equal(assemble([block(10, 0.5), block(2, 0.5)]).length, 4, "out-of-order negative-offset block is skipped");
+  assert.equal(assemble([{ frame: 0, channels: [] }]).length, 0);
+});

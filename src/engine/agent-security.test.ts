@@ -1371,4 +1371,130 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       else (globalThis as Record<string, unknown>).localStorage = prevLocalStorage;
     }
   });
+
+  test("installed agent tool gating, per-call recording confirmation, and starter recording protection", async () => {
+    const { executeTool, formatProjectToolConfirm, hasMusic, playStarter } = await import("../agent/tools");
+    const { executeAgentTool, produceWithAgent } = await import("../agent/agent-run");
+    const { createRunHandle } = await import("../agent/orchestrate");
+    const { parseAudioTracks } = await import("../../shared/audio-track");
+    const { isPackagedQaCapabilityBlocked } = await import("../../electron/ipc-guard");
+    const { IPC } = await import("../../shared/ipc");
+    const { engine } = await import("./engine");
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+
+    // 1. record_audio confirmation is requested on EVERY Producer call (no sticky flag) and strips BiDi/control chars.
+    const recPrompt = formatProjectToolConfirm("record_audio", {
+      track_id: "vocals\u202efake",
+      microphone: "Studio\u0085Mic",
+    }, "Producer");
+    assert.ok(recPrompt && recPrompt.includes('track "vocalsfake"') && recPrompt.includes('using "StudioMic"'));
+    assert.equal(recPrompt.includes("\u202e"), false);
+    assert.equal(recPrompt.includes("\u0085"), false);
+
+    const origInit = engine.init.bind(engine);
+    engine.init = async () => {};
+    let confirmCalls = 0;
+    const dummyCtx = {
+      setVisuals: () => {},
+      getVisuals: () => "",
+      setView: () => {},
+      saveSong: () => "",
+      listSongs: () => [],
+      loadSong: async () => "",
+      projectToolActor: "Producer",
+      confirmProjectTool: () => {
+        confirmCalls++;
+        return false;
+      },
+    };
+    try {
+      const r1 = await executeTool("record_audio", {}, dummyCtx);
+      const r2 = await executeTool("record_audio", {}, dummyCtx);
+      assert.match(r1, /did not allow the microphone/i);
+      assert.match(r2, /did not allow the microphone/i);
+      assert.equal(confirmCalls, 2, "record_audio must ask confirmation on every Producer call");
+
+      // Failing closed when confirmProjectTool is omitted and window.confirm is absent.
+      const r3 = await executeTool("record_audio", {}, { ...dummyCtx, confirmProjectTool: undefined });
+      assert.match(r3, /did not allow the microphone/i);
+
+      // 2. hasMusic() and playStarter() protect recording-only projects.
+      const prevDeckTracks = engine.deck.tracks;
+      try {
+        engine.deck.tracks = parseAudioTracks([{ id: "voice" }]);
+        assert.equal(hasMusic(), true);
+        const res = await playStarter("dance beat", () => {});
+        assert.match(res, /already has content/i);
+      } finally {
+        engine.deck.tracks = prevDeckTracks;
+      }
+
+      // 3. executeAgentTool enforces allowHistory allowlist (blocking open_feedback in external jobs) and 1-per-run cap.
+      const prevWindow = (globalThis as Record<string, unknown>).window;
+      let runCallback: ((req: { runId: string }) => Promise<{ text: string }>) | null = null;
+      (globalThis as Record<string, unknown>).window = {
+        omnisynth: {
+          agents: {
+            onEvent: () => () => {},
+            cancel: async () => {},
+            run: (req: { runId: string }) => runCallback!(req),
+          },
+        },
+      };
+      try {
+        // External job (allowHistory: false): open_feedback, list_songs, record_audio must be blocked.
+        runCallback = async ({ runId }) => {
+          await assert.rejects(() => executeAgentTool(runId, "open_feedback", { summary: "spam" }), /unavailable in an external song job/);
+          await assert.rejects(() => executeAgentTool(runId, "record_audio", {}), /unavailable in an external song job/);
+          await assert.rejects(() => executeAgentTool(runId, "nonexistent_tool", {}), /Unknown tool/);
+          return { text: "ok" };
+        };
+        await produceWithAgent({
+          provider: "agent:claudeAgent" as never,
+          model: "",
+          prompt: "test",
+          attachments: [],
+          brief: null,
+          history: [],
+          allowHistory: false,
+          ctx: dummyCtx,
+          handle: createRunHandle(),
+          onEvent: () => {},
+        });
+
+        // Local job (allowHistory: true): open_feedback is capped at 1 per run.
+        runCallback = async ({ runId }) => {
+          const first = await executeAgentTool(runId, "open_feedback", {});
+          assert.ok(!first.startsWith("Error"));
+          await assert.rejects(() => executeAgentTool(runId, "open_feedback", {}), /already opened/);
+          return { text: "ok" };
+        };
+        await produceWithAgent({
+          provider: "agent:claudeAgent" as never,
+          model: "",
+          prompt: "test",
+          attachments: [],
+          brief: null,
+          history: [],
+          allowHistory: true,
+          ctx: dummyCtx,
+          handle: createRunHandle(),
+          onEvent: () => {},
+        });
+      } finally {
+        if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+        else (globalThis as Record<string, unknown>).window = prevWindow;
+      }
+
+      // 4. electron/main.ts gates IPC.agentsSave and IPC.agentsRemove behind isPackagedQaCapabilityBlocked.
+      assert.equal(isPackagedQaCapabilityBlocked({ isPackaged: true, qaPort: "9222", qaConsentAllowed: false }), true);
+      const mainSrc = readFileSync(resolve(process.cwd(), "electron", "main.ts"), "utf8");
+      assert.match(mainSrc, /ipcMain\.handle\(IPC\.agentsSave,[\s\S]*?isPackagedQaCapabilityBlocked/);
+      assert.match(mainSrc, /ipcMain\.handle\(IPC\.agentsRemove,[\s\S]*?isPackagedQaCapabilityBlocked/);
+      assert.ok(IPC.agentsSave && IPC.agentsRemove);
+    } finally {
+      engine.init = origInit;
+    }
+  });
 });

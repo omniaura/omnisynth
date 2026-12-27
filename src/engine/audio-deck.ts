@@ -95,6 +95,11 @@ export class AudioDeck {
     if (this.pass) void this.finish();
     this.generation++;
     this.tracks = parseAudioTracks(raw);
+    const activeTakes = new Set(this.tracks.flatMap((track) => track.clips.map((clip) => clip.take)));
+    this.missing.clear();
+    for (const id of this.takes.keys()) {
+      if (!activeTakes.has(id)) this.takes.delete(id);
+    }
     this.refresh();
     void this.prepare();
   }

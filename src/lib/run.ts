@@ -101,7 +101,7 @@ export function resolveModel(stage: "perceive" | "orchestrate", tier: Tier = sto
 
 /** A new project where the person asked for music rather than a question. */
 export function wantsStarter(prompt: string): boolean {
-  return store.mode() === "simple" && engine.tracks.size === 0 && strudel.selected() === "tone"
+  return store.mode() === "simple" && engine.tracks.size === 0 && engine.deck.tracks.length === 0 && strudel.selected() === "tone"
     && !/\?\s*$|^\s*(?:how|what|why|who|when|where|which|is|are|does|do\s+(?:you|i|we|they|he|she|it)\b|explain)\b/i.test(prompt);
 }
 

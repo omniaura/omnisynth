@@ -34,6 +34,6 @@ its audio from the Mac.
 
 The producer can use `add_audio_track`, `update_audio_track`,
 `remove_audio_track`, `record_audio`, `list_microphones` and `set_metronome`.
-Recordings are not sent to the AI. The first time the producer wants to record
-after you open OmniSynth, it asks you. When another app asks to record, OmniSynth
-asks you first. Jobs started from links cannot record.
+Recordings are not sent to the AI. When the producer wants to record, OmniSynth
+asks you first. When another app asks to record, OmniSynth asks you first. Jobs
+started from links cannot record.

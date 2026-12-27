@@ -6,17 +6,28 @@
  * No Electron imports: the protocol handling is tested directly under Node.
  */
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DRIVER_INFO, type AgentInstance, type AgentRunRequest } from "../shared/agents.ts";
+import { sanitizedChildEnv } from "../cli/env.ts";
+import { DRIVER_INFO, isValidAgentModel, type AgentInstance, type AgentRunRequest } from "../shared/agents.ts";
+import { sanitizeCliBlock } from "../shared/sanitize.ts";
 
 export const MCP_SERVER = "omnisynth";
 const TOKEN_ENV = "OMNISYNTH_AGENT_TOKEN";
 const MAX_LINE_CHARS = 32 * 1024 * 1024;
 const MAX_REPLY_CHARS = 200_000;
+const MAX_ACP_TRACKED_CALLS = 2000;
+const MAX_PENDING_PERMISSIONS = 16;
 const RUN_TIMEOUT_MS = 20 * 60_000;
 const HANDSHAKE_TIMEOUT_MS = 45_000;
+const IMAGE_MIME_EXT: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
+const ANTIGRAVITY_MCP_INPUT_KEYS = new Set(["ServerName", "ToolName", "Arguments", "toolName", "arguments", "args", "name"]);
 
 export interface AgentLaunch {
   instance: AgentInstance;
@@ -37,12 +48,22 @@ type Json = Record<string, unknown>;
 const record = (value: unknown): Json => value && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
 const string = (value: unknown): string => typeof value === "string" ? value : "";
 
-/** Markers of a parent agent session; inherited, they make a nested agent refuse to start or misreport itself. */
-const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION)|ELECTRON_RUN_AS_NODE|OMNISYNTH_.*|VITE_.*)$/;
+/** Markers of a parent agent session, unrelated OmniSynth/Ditto/OpenRouter credentials, and loader/TLS hijack hooks. */
+const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION)|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|ENV|ZDOTDIR|PYTHONSTARTUP|PERL5OPT|RUBYOPT)$/i;
+
+/** Each built-in agent only inherits its own provider namespace from the parent shell; unrelated secrets are stripped. */
+const DRIVER_ENV_ALLOW: Partial<Record<AgentInstance["driver"], RegExp>> = {
+  claudeAgent: /^(?:ANTHROPIC_|CLAUDE_)/i,
+  codex: /^(?:OPENAI_|CODEX_)/i,
+  antigravity: /^(?:GEMINI_|GOOGLE_API_KEY|GOOGLE_CLOUD_|ANTIGRAVITY_|AGY_)/i,
+  cursor: /^CURSOR_/i,
+  opencode: /^OPENCODE_/i,
+};
 
 export function agentEnvironment(base: NodeJS.ProcessEnv, instance: AgentInstance, token = ""): NodeJS.ProcessEnv {
+  const scrubbed = sanitizedChildEnv(base, { allowNames: DRIVER_ENV_ALLOW[instance.driver] });
   const env: NodeJS.ProcessEnv = {};
-  for (const [name, value] of Object.entries(base)) if (value !== undefined && !INHERITED.test(name)) env[name] = value;
+  for (const [name, value] of Object.entries(scrubbed)) if (!INHERITED.test(name)) env[name] = value;
   const home = DRIVER_INFO[instance.driver].homeEnv;
   if (home && instance.config.homePath) env[home] = instance.config.homePath;
   for (const { name, value } of instance.environment) env[name] = value;
@@ -50,7 +71,14 @@ export function agentEnvironment(base: NodeJS.ProcessEnv, instance: AgentInstanc
   return env;
 }
 
+function validatedModel(model: string | undefined): string | undefined {
+  if (!model) return undefined;
+  if (!isValidAgentModel(model)) throw new Error("That is not a valid model name.");
+  return model;
+}
+
 export function claudeArguments(launch: Pick<AgentLaunch, "request">, files: { mcp: string; system: string }): string[] {
+  const model = validatedModel(launch.request.model);
   return [
     "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
     // No shell, file or web tools: only the studio's MCP server is reachable.
@@ -59,19 +87,33 @@ export function claudeArguments(launch: Pick<AgentLaunch, "request">, files: { m
     // Someone is listening while it works; quick changes beat long deliberation.
     "--effort", "low",
     "--system-prompt-file", files.system,
-    ...(launch.request.model ? ["--model", launch.request.model] : []),
+    ...(model ? ["--model", model] : []),
   ];
 }
 
 export function codexArguments(launch: Pick<AgentLaunch, "request" | "mcpUrl">, images: string[]): string[] {
+  const model = validatedModel(launch.request.model);
   const server = `mcp_servers.${MCP_SERVER}`;
   return [
-    "exec", "--json", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "--disable", "shell_tool",
+    "exec", "--json", "--ephemeral", "--skip-git-repo-check",
+    // Ignore user config/rules so unrelated MCP servers, hooks, web search, shell/file/browser tools,
+    // subagents and saved memories cannot run under approval_policy="never". Auth still reads CODEX_HOME.
+    "--ignore-user-config", "--ignore-rules",
+    "--web-search", "disabled", "--no-read-memories", "--no-subagents",
+    "-s", "read-only",
+    "--disable", "shell_tool",
+    "--disable", "unified_exec",
+    "--disable", "apps",
+    "--disable", "browser_use",
+    "--disable", "computer_use",
+    "--disable", "in_app_browser",
+    "--disable", "multi_agent",
+    "--disable", "view_image",
     "-c", 'approval_policy="never"',
     "-c", `${server}.url=${JSON.stringify(launch.mcpUrl)}`,
     "-c", `${server}.bearer_token_env_var=${JSON.stringify(TOKEN_ENV)}`,
     "-c", `${server}.default_tools_approval_mode="approve"`,
-    ...(launch.request.model ? ["-m", launch.request.model] : []),
+    ...(model ? ["-m", model] : []),
     ...images.flatMap((path) => ["-i", path]),
     "-",
   ];
@@ -110,9 +152,15 @@ export function parseCodexEvent(raw: unknown): ParsedEvent {
  */
 export function isStudioToolCall(driver: AgentInstance["driver"], seen: Json): boolean {
   const input = record(seen.rawInput);
-  if (driver === "antigravity") return seen.name === "call_mcp_tool" && input.ServerName === MCP_SERVER;
+  if (driver === "antigravity") {
+    return seen.name === "call_mcp_tool"
+      && (seen.kind === undefined || seen.kind === "other")
+      && Object.hasOwn(input, "ServerName")
+      && input.ServerName === MCP_SERVER
+      && Object.keys(input).every((key) => ANTIGRAVITY_MCP_INPUT_KEYS.has(key));
+  }
   if (driver === "cursor") {
-    return seen.kind === "other" && input.providerIdentifier === MCP_SERVER && typeof input.toolName === "string"
+    return seen.kind === "other" && Object.hasOwn(input, "providerIdentifier") && input.providerIdentifier === MCP_SERVER && typeof input.toolName === "string"
       && Object.keys(input).every((key) => ["providerIdentifier", "toolName", "args"].includes(key));
   }
   return false;
@@ -163,12 +211,15 @@ function stop(child: ChildProcessWithoutNullStreams): void {
 
 export async function runAgent(launch: AgentLaunch): Promise<string> {
   if (launch.signal.aborted) throw new Error("cancelled");
+  validatedModel(launch.request.model);
   const dir = mkdtempSync(join(tmpdir(), "omnisynth-agent-"));
+  if (process.platform !== "win32") chmodSync(dir, 0o700);
   let child: ChildProcessWithoutNullStreams | undefined;
   const timeout = AbortSignal.timeout(RUN_TIMEOUT_MS);
   try {
     const { driver } = launch.instance;
     const start = (args: string[]) => {
+      if (child) stop(child);
       child = spawn(launch.binary, args, {
         cwd: dir, env: agentEnvironment(launch.env, launch.instance, launch.token),
         stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32",
@@ -193,7 +244,13 @@ export async function runAgent(launch: AgentLaunch): Promise<string> {
 type Start = (args: string[]) => ChildProcessWithoutNullStreams;
 
 /** One request in on stdin, JSON lines out until a final or failed event. */
-function streamTurn(launch: AgentLaunch, child: ChildProcessWithoutNullStreams, input: string, parse: (raw: unknown) => ParsedEvent): Promise<string> {
+function streamTurn(
+  launch: AgentLaunch,
+  child: ChildProcessWithoutNullStreams,
+  input: string,
+  parse: (raw: unknown) => ParsedEvent,
+  state?: { sawJsonEvent: boolean },
+): Promise<string> {
   return new Promise((resolve, reject) => {
     let last = "";
     let errors = "";
@@ -203,10 +260,15 @@ function streamTurn(launch: AgentLaunch, child: ChildProcessWithoutNullStreams, 
     child.on("error", (error) => fail(error.message));
     child.on("close", () => fail(errors));
     lines(child, (raw) => {
+      if (state) state.sawJsonEvent = true;
       const event = parse(raw);
-      if (event.text) { last = event.text; launch.onText(event.text); }
+      if (event.text) {
+        const clipped = event.text.slice(0, MAX_REPLY_CHARS);
+        last = clipped;
+        launch.onText(clipped);
+      }
       if (event.error !== undefined) fail(event.error);
-      if (event.final !== undefined) resolve(event.final || last);
+      if (event.final !== undefined) resolve((event.final || last).slice(0, MAX_REPLY_CHARS));
     });
     child.stdin.end(input);
   });
@@ -224,17 +286,21 @@ async function runClaude(launch: AgentLaunch, dir: string, start: Start): Promis
   ];
   const args = claudeArguments(launch, { mcp, system });
   const input = `${JSON.stringify({ type: "user", message: { role: "user", content } })}\n`;
-  return streamTurn(launch, start(args), input, parseClaudeEvent).catch((error: Error) => {
-    // Older versions reject the option before doing anything, so it is safe to run again without it.
-    if (launch.signal.aborted || !/unknown option.*--effort/i.test(error.message)) throw error;
-    args.splice(args.indexOf("--effort"), 2);
+  const attempt = { sawJsonEvent: false };
+  return streamTurn(launch, start(args), input, parseClaudeEvent, attempt).catch((error: Error) => {
+    // Older versions reject the option before emitting any JSON event, so only retry when startup failed cleanly.
+    const effortAt = args.indexOf("--effort");
+    if (launch.signal.aborted || attempt.sawJsonEvent || effortAt < 0 || !/unknown option.*--effort/i.test(error.message)) throw error;
+    args.splice(effortAt, 2);
     return streamTurn(launch, start(args), input, parseClaudeEvent);
   });
 }
 
 function runCodex(launch: AgentLaunch, dir: string, start: Start): Promise<string> {
   const images = launch.request.media.filter((item) => item.kind === "image").map((item, index) => {
-    const path = join(dir, `image-${index}.${item.mime.split("/")[1] === "jpeg" ? "jpg" : item.mime.split("/")[1]}`);
+    const ext = Object.hasOwn(IMAGE_MIME_EXT, item.mime) ? IMAGE_MIME_EXT[item.mime] : undefined;
+    if (!ext) throw new Error(`Unsupported image MIME type: ${item.mime}`);
+    const path = join(dir, `image-${index}.${ext}`);
     writeFileSync(path, Buffer.from(item.data, "base64"), { mode: 0o600 });
     return path;
   });
@@ -251,11 +317,21 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
   let errors = "";
   let message = "";
   let replying = false;
+  let permissionQueue: Promise<void> = Promise.resolve();
+  let pendingPermissions = 0;
   /** Agents stream word by word; show each message once it is complete. */
-  const flush = () => { if (message.trim()) launch.onText(message.trim()); const done = message.trim(); message = ""; return done; };
+  const flush = () => {
+    const done = message.trim().slice(0, MAX_REPLY_CHARS);
+    message = "";
+    if (done) launch.onText(done);
+    return done;
+  };
   let last = "";
 
-  const send = (value: Json) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`);
+  const send = (value: Json) => {
+    if (child.stdin.destroyed || child.stdin.writableEnded) return;
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`);
+  };
   const failAll = (detail: string) => { for (const { reject } of waiting.values()) reject(new Error(explainFailure(instance, detail))); waiting.clear(); };
   const call = (method: string, params: Json, timeoutMs?: number) => new Promise<Json>((resolve, reject) => {
     const id = ++nextId;
@@ -271,11 +347,26 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
   async function permission(id: unknown, params: Json): Promise<void> {
     const tool = record(params.toolCall);
     const options = Array.isArray(params.options) ? params.options.map(record) : [];
-    const seen = { ...calls.get(string(tool.toolCallId)), ...tool, rawInput: tool.rawInput ?? calls.get(string(tool.toolCallId))?.rawInput };
+    const callId = string(tool.toolCallId);
+    const prior = callId ? calls.get(callId) : undefined;
+    const seen: Json = Object.assign(Object.create(null) as Json, prior ?? {}, tool, {
+      rawInput: tool.rawInput !== undefined ? tool.rawInput : prior?.rawInput,
+    });
     let allowed = isStudioToolCall(instance.driver, seen);
     // Antigravity and Cursor identify our tools reliably, so anything else is refused. Other agents are asked about.
     if (!allowed && (instance.driver === "acp" || instance.driver === "opencode")) {
-      allowed = await launch.askPermission?.(`${string(tool.title) || "use a tool"}\n${JSON.stringify(tool.rawInput ?? {})}`.slice(0, 600)) ?? false;
+      if (!launch.signal.aborted && pendingPermissions < MAX_PENDING_PERMISSIONS) {
+        pendingPermissions++;
+        const description = sanitizeCliBlock(`${string(tool.title) || "use a tool"}\n${JSON.stringify(tool.rawInput ?? {})}`, 600);
+        const ask = () => (launch.signal.aborted ? Promise.resolve(false) : (launch.askPermission?.(description) ?? Promise.resolve(false)));
+        const ticket = permissionQueue.then(ask, ask);
+        permissionQueue = ticket.then(() => undefined, () => undefined);
+        try {
+          allowed = await ticket;
+        } finally {
+          pendingPermissions = Math.max(0, pendingPermissions - 1);
+        }
+      }
     }
     const option = options.find((item) => item.kind === (allowed ? "allow_once" : "reject_once"));
     send({ id, result: { outcome: option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" } } });
@@ -297,14 +388,27 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
     }
     if (rpc.method === "session/update") {
       const update = record(params.update);
-      if (update.sessionUpdate === "agent_message_chunk" && replying) message += string(record(update.content).text);
+      if (update.sessionUpdate === "agent_message_chunk" && replying && message.length < MAX_REPLY_CHARS) {
+        const chunk = string(record(update.content).text);
+        if (chunk) message = (message + chunk).slice(0, MAX_REPLY_CHARS);
+      }
       // Thinking between two messages separates them.
       if (update.sessionUpdate === "agent_thought_chunk") last = flush() || last;
       if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
         last = flush() || last;
         const key = string(update.toolCallId);
-        // Merge, but never let a later update blank out the identity seen earlier.
-        calls.set(key, { ...calls.get(key), ...Object.fromEntries(Object.entries(update).filter(([, value]) => value !== undefined)) });
+        // Never coalesce calls that omit toolCallId under "", and cap map size against unbounded updates.
+        if (key) {
+          const merged: Json = Object.assign(Object.create(null) as Json, calls.get(key) ?? {});
+          for (const [k, v] of Object.entries(update)) {
+            if (v !== undefined && k !== "__proto__" && k !== "constructor" && k !== "prototype") merged[k] = v;
+          }
+          if (!calls.has(key) && calls.size >= MAX_ACP_TRACKED_CALLS) {
+            const oldest = calls.keys().next().value;
+            if (oldest !== undefined) calls.delete(oldest);
+          }
+          calls.set(key, merged);
+        }
       }
       return;
     }

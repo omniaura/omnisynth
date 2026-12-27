@@ -7171,6 +7171,76 @@ test("Pass 83 (Chromium): blocks worklet Error.message ToString smuggling, seals
         if (workletMsg88.qeeExtensible !== false) fail('WORKLET_QEE_EXTENSIBLE');
         if (workletMsg88.domExtensible !== false) fail('WORKLET_DOMEX_EXTENSIBLE');
 
+        // Pass 89: Navigator.prototype.install, PEPC/Web Install globals, CSSFontFaceRule.style.src,
+        // and HTMLInputElement/HTMLSelectElement picker & <input type="file"> activation defenses.
+        if (navigator.install !== undefined) fail('NAV_INSTALL_ALIVE');
+        const navInstDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'install');
+        if (navInstDesc && navInstDesc.configurable !== false) fail('NAV_INSTALL_CONFIGURABLE');
+        for (const gName of [
+          'HTMLInstallElement',
+          'InstallResultEvent',
+          'BeforeInstallPromptEvent',
+          'HTMLCameraElement',
+          'HTMLMicrophoneElement',
+          'HTMLGeolocationElement',
+          'HTMLUserMediaElement',
+          'HTMLPermissionElement',
+          'LaunchParams',
+        ]) {
+          if (globalThis[gName] !== undefined) fail('GLOBAL_' + gName);
+        }
+
+        // CSSFontFaceRule.style.src must enforce assertSafeCssDataImages while allowing benign local().
+        const ffSheet89 = new CSSStyleSheet();
+        ffSheet89.replaceSync('@font-face { font-family: p89; }');
+        const ffRule89 = ffSheet89.cssRules[0];
+        ffRule89.style.src = 'local(' + q + 'Arial' + q + ')';
+        if (!ffRule89.style.src.includes('Arial')) fail('FF_SRC_BENIGN');
+        let ffSvgBlocked = false;
+        try {
+          ffRule89.style.src = 'url(' + q + 'data:image/svg+xml,<svg width=99999999></svg>' + q + ')';
+        } catch {
+          ffSvgBlocked = true;
+        }
+        if (!ffSvgBlocked) fail('FF_SRC_SVG');
+        let ffBlobBlocked = false;
+        try {
+          ffRule89.style.src = 'url(' + q + 'blob:https://example.invalid/p89#frag' + q + ')';
+        } catch {
+          ffBlobBlocked = true;
+        }
+        if (!ffBlobBlocked) fail('FF_SRC_BLOB');
+
+        // HTMLInputElement / HTMLSelectElement showPicker(), <input type="file"> via all attr sinks,
+        // and <input>/<label> .click() activation must be blocked.
+        const inp89 = document.createElement('input');
+        const sel89 = document.createElement('select');
+        const lbl89 = document.createElement('label');
+        const span89 = document.createElement('span');
+        lbl89.appendChild(inp89);
+        lbl89.appendChild(span89);
+        for (const [label, fn] of [
+          ['INPUT_SHOW_PICKER', () => inp89.showPicker()],
+          ['SELECT_SHOW_PICKER', () => sel89.showPicker()],
+          ['INPUT_TYPE_PROP', () => { inp89.type = 'file'; }],
+          ['INPUT_TYPE_PROP_WS', () => { inp89.type = ' FILE '; }],
+          ['INPUT_SET_ATTR', () => inp89.setAttribute('type', 'file')],
+          ['INPUT_SET_ATTR_NS', () => inp89.setAttributeNS(null, 'type', 'file')],
+          ['INPUT_SET_ATTR_NODE', () => { const a = document.createAttribute('type'); a.value = 'file'; inp89.setAttributeNode(a); }],
+          ['INPUT_SET_NAMED_ITEM', () => { const a = document.createAttribute('type'); a.value = 'file'; inp89.attributes.setNamedItem(a); }],
+          ['INPUT_ATTR_MUTATE', () => { inp89.setAttribute('type', 'text'); const a = inp89.getAttributeNode('type'); a.value = 'file'; }],
+          ['INPUT_CLICK', () => inp89.click()],
+          ['LABEL_CLICK', () => lbl89.click()],
+          ['SPAN_IN_LABEL_CLICK', () => span89.click()],
+        ]) {
+          let blocked = false;
+          try { fn(); } catch { blocked = true; }
+          if (!blocked) fail(label);
+        }
+        // Unrelated element click() remains allowed.
+        const div89 = document.createElement('div');
+        div89.click();
+
         s('sine')
       `,
       cycles: 0.25,

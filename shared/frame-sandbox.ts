@@ -64,6 +64,7 @@ const _WeakMap = WeakMap;
 const _WeakMapGet = WeakMap.prototype.get;
 const _WeakMapSet = WeakMap.prototype.set;
 const _StringToLowerCase = String.prototype.toLowerCase;
+const _StringTrim = String.prototype.trim;
 const _StringLastIndexOf = String.prototype.lastIndexOf;
 const _StringSlice = String.prototype.slice;
 const _StringStartsWith = String.prototype.startsWith;
@@ -424,6 +425,16 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   // HTML-in-Canvas unbudgeted ElementImage & TrustedHTML parser options (Chromium 160+)
   "ElementImage",
   "TrustedHTMLParserOptions",
+  // Chromium 160+ Web Install, PEPC, and Launch Handler globals
+  "HTMLInstallElement",
+  "InstallResultEvent",
+  "BeforeInstallPromptEvent",
+  "HTMLCameraElement",
+  "HTMLMicrophoneElement",
+  "HTMLGeolocationElement",
+  "HTMLUserMediaElement",
+  "HTMLPermissionElement",
+  "LaunchParams",
 ];
 
 /**
@@ -511,10 +522,11 @@ export const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
   "updateAdInterestGroups",
   "registerProtocolHandler",
   "unregisterProtocolHandler",
-  // WebNN, Built-in AI, and Sub-Apps browser-IPC surfaces
+  // WebNN, Built-in AI, Sub-Apps, and Web Install (Chromium 160+) browser-IPC surfaces
   "ml",
   "ai",
   "subApps",
+  "install",
 ];
 
 export function isBlockedSandboxTag(name: string): boolean {
@@ -1482,6 +1494,125 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "parentElement")?.get : undefined;
   const origNodeParentNodeGet =
     typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "parentNode")?.get : undefined;
+  const origShadowRootHostGet =
+    typeof ShadowRoot !== "undefined" ? _ObjectGetOwnPropertyDescriptor(ShadowRoot.prototype, "host")?.get : undefined;
+  // Disable native OS picker dialogs (`showPicker()`, `<input type="file">`, and `<input>`/`<label>` activation via `.click()`).
+  if (typeof HTMLInputElement !== "undefined") {
+    const pickerDesc = _ObjectGetOwnPropertyDescriptor(HTMLInputElement.prototype, "showPicker");
+    if (pickerDesc && typeof pickerDesc.value === "function" && pickerDesc.configurable !== false) {
+      _ObjectDefineProperty(HTMLInputElement.prototype, "showPicker", {
+        configurable: false,
+        writable: false,
+        enumerable: pickerDesc.enumerable ?? true,
+        value() {
+          throw new _Error(`HTMLInputElement.prototype.showPicker is disabled in ${label}.`);
+        },
+      });
+    }
+  }
+  if (typeof HTMLSelectElement !== "undefined") {
+    const pickerDesc = _ObjectGetOwnPropertyDescriptor(HTMLSelectElement.prototype, "showPicker");
+    if (pickerDesc && typeof pickerDesc.value === "function" && pickerDesc.configurable !== false) {
+      _ObjectDefineProperty(HTMLSelectElement.prototype, "showPicker", {
+        configurable: false,
+        writable: false,
+        enumerable: pickerDesc.enumerable ?? true,
+        value() {
+          throw new _Error(`HTMLSelectElement.prototype.showPicker is disabled in ${label}.`);
+        },
+      });
+    }
+  }
+  const origInputTypeDesc =
+    typeof HTMLInputElement !== "undefined"
+      ? _ObjectGetOwnPropertyDescriptor(HTMLInputElement.prototype, "type")
+      : undefined;
+  const origInputTypeGet = origInputTypeDesc?.get;
+  if (origInputTypeDesc?.get && origInputTypeDesc.set && origInputTypeDesc.configurable !== false) {
+    const origGet = origInputTypeDesc.get;
+    const origSet = origInputTypeDesc.set;
+    _ObjectDefineProperty(HTMLInputElement.prototype, "type", {
+      configurable: false,
+      enumerable: origInputTypeDesc.enumerable ?? true,
+      get() {
+        return _ReflectApply(origGet, this, []);
+      },
+      set(value: unknown) {
+        const str = _String(value);
+        const norm = _ReflectApply(_StringTrim, _ReflectApply(_StringToLowerCase, str, []), []) as string;
+        if (norm === "file") {
+          throw new _Error(`Setting HTMLInputElement.type to "file" is disabled in ${label}.`);
+        }
+        _ReflectApply(origSet, this, [str]);
+      },
+    });
+  }
+  const origLabelControlGet =
+    typeof HTMLLabelElement !== "undefined"
+      ? _ObjectGetOwnPropertyDescriptor(HTMLLabelElement.prototype, "control")?.get
+      : undefined;
+  if (typeof HTMLElement !== "undefined") {
+    const clickDesc = _ObjectGetOwnPropertyDescriptor(HTMLElement.prototype, "click");
+    if (clickDesc && typeof clickDesc.value === "function" && clickDesc.configurable !== false) {
+      const origClick = clickDesc.value as (this: unknown) => void;
+      const isNativeInput = (node: unknown): boolean => {
+        if (!origInputTypeGet || !node || typeof node !== "object") return false;
+        try {
+          _ReflectApply(origInputTypeGet, node, []);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      const getLabelControl = (node: unknown): unknown => {
+        if (!origLabelControlGet || !node || typeof node !== "object") return null;
+        try {
+          return _ReflectApply(origLabelControlGet, node, []);
+        } catch {
+          return null;
+        }
+      };
+      _ObjectDefineProperty(HTMLElement.prototype, "click", {
+        configurable: false,
+        writable: false,
+        enumerable: clickDesc.enumerable ?? true,
+        value(this: unknown) {
+          let cur: unknown = this;
+          let depth = 0;
+          while (cur && typeof cur === "object" && depth < 512) {
+            if (isNativeInput(cur)) {
+              throw new _Error(`HTMLInputElement activation is disabled in ${label}.`);
+            }
+            const ctrl = getLabelControl(cur);
+            if (ctrl && isNativeInput(ctrl)) {
+              throw new _Error(`HTMLInputElement activation is disabled in ${label}.`);
+            }
+            let next: unknown = null;
+            if (origNodeParentNodeGet) {
+              try {
+                next = _ReflectApply(origNodeParentNodeGet, cur, []);
+              } catch {
+                next = null;
+              }
+            }
+            if (next == null && origShadowRootHostGet) {
+              try {
+                next = _ReflectApply(origShadowRootHostGet, cur, []);
+              } catch {
+                next = null;
+              }
+            }
+            cur = next;
+            depth++;
+          }
+          if (cur && typeof cur === "object" && depth >= 512) {
+            throw new _Error(`Element activation exceeded maximum ancestor depth in ${label}.`);
+          }
+          return _ReflectApply(origClick, this, []);
+        },
+      });
+    }
+  }
   const origNodeFirstChildGet =
     typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "firstChild")?.get : undefined;
   const origNodeNextSiblingGet =

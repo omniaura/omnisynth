@@ -37,14 +37,14 @@ function executable(path: string): boolean {
   try {
     accessSync(path, constants.X_OK);
     const st = statSync(path);
-    return st.isFile() && (st.mode & 0o002) === 0;
+    return st.isFile() && (process.platform === "win32" || (st.mode & 0o002) === 0);
   } catch { return false; }
 }
 
 function safePathDir(dir: string): boolean {
   try {
     const st = statSync(dir);
-    return st.isDirectory() && (st.mode & 0o002) === 0;
+    return st.isDirectory() && (process.platform === "win32" || (st.mode & 0o002) === 0);
   } catch { return false; }
 }
 

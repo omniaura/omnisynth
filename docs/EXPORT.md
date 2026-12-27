@@ -15,6 +15,9 @@ Every WAV starts at bar 1 and has the same length, so drag them all in at the st
 of the project. Part stems leave out the song's overall compression and limiting, so
 adding them together does not exactly match the full mix.
 
+Recorded voices are added after the song's overall effects, so an echo or reverb placed on
+the whole song is heard on the music but not on the voice.
+
 Parts that are muted, or silenced because another is soloed, are left out of the audio.
 The MIDI file has every part. A song without sections is repeated to at least 16 bars.
 

@@ -3,10 +3,15 @@ import { importProject, exportProject } from "./songs";
 import { DEFAULT_VISUALS, store } from "../stores/app";
 
 export const snapshot = () => exportProject(store.songName());
-export const share = () => projectLink(snapshot());
+/** Recordings stay on this computer, so a link must not point at sound nobody else has. */
+function shareable() {
+  const { audioTracks: _recorded, ...project } = snapshot();
+  return project;
+}
+export const share = () => projectLink(shareable());
 export async function publish() {
   if (!window.omnisynth) throw Error("Publish from desktop OmniSynth with Ditto Files connected.");
-  const data = snapshot();
+  const data = shareable();
   const item = await window.omnisynth.artifacts({action:"publish", title:(store.songName().trim() || "Untitled").slice(0,80), data}) as
     {handle:string; title:string; shareId:string} | undefined;
   if (!item) throw Error("Publication cancelled.");

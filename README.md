@@ -37,6 +37,7 @@ get a complete groove to play with.
 - Tap a part's name to take it out or bring it back.
 - Tap its squares to change the rhythm. Drag to change the volume.
 - Type what should change, or hum it.
+- Choose **Sing or rap over it** to record yourself. See [recording](docs/RECORDING.md).
 - **Studio** opens every track, sound and setting. **Simple** brings you back.
 
 ## How it works

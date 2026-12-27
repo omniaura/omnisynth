@@ -18,6 +18,10 @@ export function confirmBridgeToolCall(
   args: Record<string, unknown>,
   confirmFn?: (message: string) => boolean,
 ): void {
+  if (name === "record_audio") {
+    if (confirmFn?.("Another app on this computer wants OmniSynth to record from your microphone. Allow it?")) return;
+    throw new Error("Declined in OmniSynth: the user did not allow recording.");
+  }
   if (name === "save_song") {
     if (args.confirm !== true || typeof args.name !== "string" || !args.name.trim()) return;
     const cleanName = args.name.trim().slice(0, 200);

@@ -6,6 +6,7 @@ import "./App.css";
 import HydraCanvas from "./components/HydraCanvas";
 import Transport from "./components/Transport";
 import TrackList from "./components/TrackList";
+import Timeline from "./components/Timeline";
 import Arrangement from "./components/Arrangement";
 import ModPanel from "./components/ModPanel";
 import Composer from "./components/Composer";
@@ -24,6 +25,7 @@ import { registerLibraryPatches } from "./library";
 import { executeTool } from "./agent/tools";
 import { toolContext } from "./lib/songs";
 import { projectHistory } from "./lib/history";
+import { editTone } from "./lib/tone-history";
 import { errorMessage } from "../shared/errors";
 
 export default function App() {
@@ -160,6 +162,8 @@ export default function App() {
 
   onMount(() => {
     registerLibraryPatches();
+    engine.deck.onRecorded = (_id, apply) => editTone(apply);
+    engine.deck.onProblem = store.showToast;
     const uninstallBridge = installBridgeHandlers();
     onCleanup(uninstallBridge);
     const unsubHistory = bridge()?.onProjectHistory?.((direction) => {
@@ -199,6 +203,7 @@ export default function App() {
             <div class="center">
               <Studio />
               <Show when={strudel.selected() === "tone"} fallback={<StrudelPanel />}>
+              <Timeline />
               <Arrangement />
               <TrackList />
               <ModPanel />

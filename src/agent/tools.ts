@@ -11,6 +11,7 @@ import { MOD_SOURCE_DOC, parseModSource, type Modulation } from "../engine/modul
 import { buildStarter, chooseStarter, STARTERS } from "../library/starters";
 import { applyTemplate, listLibrary, usePatch, usePattern, useProgression } from "../library";
 import { KNOWLEDGE } from "../library/knowledge";
+import { listInputs } from "../engine/recorder";
 import { mixStudio, strudel } from "../engine/strudel";
 import { conversation } from "../lib/conversation";
 import { findSavedSongKeyByName } from "../lib/songs";
@@ -412,6 +413,12 @@ export function toolDefinitions(): ChatToolDefinition[] {
     ),
     def("apply_template", "Create sections + arrangement from a genre arrangement template (bars, per-section meter/tempo, and a recipe describing what to do in each section). Then fill sections with set_section_pattern.", { id: { type: "string" }, scale: { type: "number", description: "shrink/stretch all section lengths (0.5 = half)" } }, ["id"]),
     def("play_starter", "Start a complete, editable groove instantly, offline, from a mood in plain words. Use it for an empty project; it refuses to touch existing tracks.", { prompt: { type: "string", description: `Describe the mood, or name one: ${STARTERS.map((starter) => starter.id).join(", ")}` } }, ["prompt"]),
+    def("add_audio_track", "Add a track for recording a voice or instrument from the microphone.", { name: { type: "string" }, id: { type: "string" } }, []),
+    def("update_audio_track", "Mix a recorded track: volume in dB (-60..6), pan (-1..1), mute, solo, name.", { id: { type: "string" }, name: { type: "string" }, volume: { type: "number" }, pan: { type: "number" }, muted: { type: "boolean" }, solo: { type: "boolean" } }, ["id"]),
+    def("remove_audio_track", "Remove a recorded track. Undo brings it back.", { id: { type: "string" } }, ["id"]),
+    def("record_audio", "Start recording the artist's microphone onto a recorded track, after a count-in, while the song plays. Only when they ask to record. Call stop to finish the take.", { track_id: { type: "string", description: "Existing recorded track; omit to use or create the first one" }, count_in_bars: { type: "number", description: "0..4, default 1" }, microphone: { type: "string", description: "Name from list_microphones; omit for the current one" } }, []),
+    def("list_microphones", "List connected microphones and audio interfaces.", {}),
+    def("set_metronome", "Turn the click on or off. It is never part of the song.", { on: { type: "boolean" } }, ["on"]),
     def("get_state", "Return the current song state (tracks, patterns, sections, arrangement, modulations, rules).", {}),
     def("done", "Call when all changes are made. Summarize what you built for the artist in 1-3 sentences.", { summary: { type: "string" } }, ["summary"]),
   ];
@@ -573,9 +580,28 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     }
     return ctx.loadSong(args.key, ctx.projectToolActor === "Producer");
   }
+  if (name === "record_audio") return recordAudio(args);
+  if (name === "list_microphones") {
+    const inputs = await listInputs();
+    return inputs.length ? inputs.map((input) => input.label).join("\n") : "No microphone found.";
+  }
   if (name === "play_starter") return playStarter(typeof args.prompt === "string" ? args.prompt : "", ctx.setVisuals);
   const apply = () => applyTool(name, args, ctx);
   return TONE_EDITS.has(name) ? editTone(apply) : apply();
+}
+
+async function recordAudio(args: Record<string, unknown>): Promise<string> {
+  const wanted = typeof args.microphone === "string" ? args.microphone.trim().toLowerCase() : "";
+  const device = wanted ? (await listInputs()).find((input) => input.label.toLowerCase().includes(wanted)) : undefined;
+  if (wanted && !device) return "Error: no microphone with that name. Call list_microphones.";
+  await strudel.select("tone");
+  const requested = typeof args.track_id === "string" && args.track_id ? args.track_id : undefined;
+  if (requested && !engine.deck.tracks.some((track) => track.id === requested)) return `Error: no recorded track "${requested}"`;
+  const id = requested ?? engine.deck.tracks[0]?.id ?? editTone(() => engine.deck.add()).id;
+  const bars = Math.max(0, Math.min(4, argNum(args, "count_in_bars") ?? 1));
+  await engine.init();
+  await engine.deck.record(id, { device: device?.id, countIn: bars });
+  return `Recording onto "${id}"${bars ? ` after a ${bars}-bar count-in` : ""}. Call stop to finish the take.`;
 }
 
 /** Shared by the first message, the mood buttons, the producer and `omnisynth call play_starter`. */
@@ -595,6 +621,7 @@ const TONE_EDITS = new Set([
   "automate_param", "add_modulation", "remove_modulation", "set_macro", "create_section",
   "update_section", "set_section_pattern", "set_arrangement", "mutate_pattern", "set_evolution",
   "evolve_now", "clear_evolution", "use_patch", "apply_template",
+  "add_audio_track", "update_audio_track", "remove_audio_track",
 ]);
 
 function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext): string {
@@ -854,6 +881,23 @@ function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext
       const r = applyTemplate(String(args.id), { scale: argNum(args, "scale") });
       return `Sections ${r.sections.join(", ")}; arrangement ${r.arrangement.join(" → ")}.\nRecipes:\n${Object.values(r.recipes).join("\n")}`;
     }
+    case "add_audio_track":
+      return `Recorded track "${engine.deck.add(typeof args.name === "string" ? args.name : undefined, typeof args.id === "string" && args.id ? args.id : undefined).id}" added.`;
+    case "update_audio_track": {
+      const change: Record<string, unknown> = {};
+      for (const key of ["volume", "pan"]) if (argNum(args, key) !== undefined) change[key] = argNum(args, key);
+      for (const key of ["muted", "solo"]) if (typeof args[key] === "boolean") change[key] = args[key];
+      if (typeof args.name === "string") change.name = args.name;
+      engine.deck.update(String(args.id), change);
+      return `Recorded track "${String(args.id)}" updated.`;
+    }
+    case "remove_audio_track":
+      if (!engine.deck.tracks.some((track) => track.id === args.id)) return `Error: no recorded track "${String(args.id)}"`;
+      engine.deck.remove(String(args.id));
+      return `Recorded track "${String(args.id)}" removed.`;
+    case "set_metronome":
+      engine.deck.setMetronome(args.on === true);
+      return `Metronome ${args.on === true ? "on" : "off"}.`;
     case "get_state":
       return JSON.stringify(compactState(engine.getState()));
     case "get_audio_status":
@@ -948,6 +992,8 @@ export function compactState(state: SongState): Record<string, unknown> {
       fx: t.fx.length ? t.fx.map((f, i) => `${i}:${f.type}`).join(">") : undefined,
       evolution: t.rules.length ? t.rules.map((r) => `${r.id}@${r.every}b[${r.ops.map((o) => o.type).join(",")}]`) : undefined,
     })),
+    recordedTracks: state.audioTracks.length ? state.audioTracks.map((t) => ({ id: t.id, name: t.name, volume: t.volume, muted: t.muted || undefined, solo: t.solo || undefined, takes: t.clips.map((c) => `beat ${c.start.toFixed(1)}, ${c.duration.toFixed(1)}s`) })) : undefined,
+    recording: state.recording ?? undefined,
     sections: state.sections.map((s) => `${s.id}(${s.bars}${s.timeSignature ? ` ${s.timeSignature.join("/")}` : ""}${s.bpm ? ` ${s.bpm}bpm` : ""})`),
     arrangement: state.arrangement,
     currentSection: state.currentSection,

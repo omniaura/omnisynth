@@ -13,6 +13,7 @@ import { store } from "../stores/app";
 import { attachmentRoom, fileToAttachment } from "./Composer";
 import Microphone from "./Microphone";
 import Projects from "./Projects";
+import Timeline from "./Timeline";
 import "./Play.css";
 
 /**
@@ -90,7 +91,7 @@ export default function Play() {
   const working = () => store.running() !== "idle";
   const playing = () => song.isPlaying || strudel.status().playing;
   const code = () => strudel.selected() === "strudel";
-  const started = () => song.tracks.length > 0 || code() || working();
+  const started = () => song.tracks.length > 0 || song.audioTracks.length > 0 || code() || working();
   const provider = () => store.providers().find((item) => item.id === store.settings.orchestrateProvider && item.authenticated);
   const doing = createMemo(() => activity(store.log().filter((event) => event.type === "tool_call").at(-1)));
   const turn = () => conversation.turns().at(-1);
@@ -176,6 +177,7 @@ export default function Play() {
           </Show>
         </div>
         <Show when={!code()} fallback={<p class="play-code">This song is written as code. <button onClick={() => store.setMode("studio")}>Open it in Studio</button></p>}>
+          <Timeline simple />
           <ul class="play-parts"><For each={song.tracks}>{(track, i) => <Part track={track} index={i()} />}</For></ul>
         </Show>
       </main>

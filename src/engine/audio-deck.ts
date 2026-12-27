@@ -1,0 +1,349 @@
+import * as Tone from "tone";
+import { alignTake, beatsPerBar, isAudioId, lapBeats, layout, MAX_AUDIO_TRACKS, parseAudioTracks, placeClip, type AudioClip, type AudioTrack, type SongShape } from "../../shared/audio-track";
+import { openInput, type Input } from "./recorder";
+import { peaks, readTake, saveTake, type Take } from "./takes";
+
+/** Voice and other recorded tracks: playback in time with the song, the metronome, and recording. */
+
+export interface DeckHost {
+  shape(): SongShape;
+  bpm(): number;
+  output(): Tone.Gain;
+  sectionIndex(): number;
+  playing(): boolean;
+  play(countInBars: number): Promise<number>;
+  stop(): void;
+  otherSolo(): boolean;
+  changed(): void;
+}
+
+export interface DeckState {
+  audioTracks: AudioTrack[];
+  metronome: boolean;
+  recording: { track: string; start: number } | null;
+}
+
+interface Strip { gate: Tone.Gain; channel: Tone.Channel }
+
+const newId = (prefix: string) => `${prefix}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+const FADE = 0.005;
+
+/** Tone wraps the browser context and leaves out the speaker delay it reports. */
+export function nativeContext(): AudioContext {
+  const raw = Tone.getContext().rawContext as unknown as AudioContext & { _nativeAudioContext?: AudioContext; _nativeContext?: AudioContext };
+  return raw._nativeAudioContext ?? raw._nativeContext ?? raw;
+}
+
+export class AudioDeck {
+  tracks: AudioTrack[] = [];
+  metronome = false;
+  private host: DeckHost;
+  private strips = new Map<string, Strip>();
+  private takes = new Map<string, { buffer: AudioBuffer; samples: Int16Array }>();
+  private missing = new Set<string>();
+  private sources = new Set<AudioBufferSourceNode>();
+  private click: Tone.Synth | null = null;
+  private pulse: number | null = null;
+  /** Transport tick of beat 0 of the song. Jumping to a section moves it. */
+  private origin = 0;
+  private catchUp = false;
+  private monitoring = false;
+  private input: { device: string; handle: Input } | null = null;
+  private pass: { track: string; start: number; musicStart: number } | null = null;
+
+  constructor(host: DeckHost) { this.host = host; }
+
+  state(): DeckState {
+    return { audioTracks: this.tracks.map((track) => ({ ...track, clips: track.clips.map((clip) => ({ ...clip })) })), metronome: this.metronome, recording: this.pass && { track: this.pass.track, start: this.pass.start } };
+  }
+
+  // --- Tracks ---
+  add(name = "Voice", id?: string): AudioTrack {
+    if (this.tracks.length >= MAX_AUDIO_TRACKS) throw new Error(`A song can have ${MAX_AUDIO_TRACKS} recorded tracks`);
+    let next = id ?? "voice";
+    if (!isAudioId(next)) throw new Error("Track id must use letters, numbers, - or _");
+    if (id && this.tracks.some((track) => track.id === id)) throw new Error(`"${id}" already exists`);
+    for (let n = 2; this.tracks.some((track) => track.id === next); n++) next = `voice-${n}`;
+    const track: AudioTrack = { id: next, name: name.trim().slice(0, 80) || "Voice", volume: 0, pan: 0, muted: false, solo: false, clips: [] };
+    this.tracks = [...this.tracks, track];
+    this.refresh();
+    return track;
+  }
+
+  update(id: string, change: Partial<Omit<AudioTrack, "id">>): void {
+    if (!this.tracks.some((track) => track.id === id)) throw new Error(`no recorded track "${id}"`);
+    const [clean] = parseAudioTracks([{ ...this.tracks.find((track) => track.id === id), ...change, id }]);
+    const clips = change.clips !== undefined;
+    this.tracks = this.tracks.map((track) => track.id === id ? clean : track);
+    if (clips) this.reschedule();
+    this.refresh();
+  }
+
+  remove(id: string): void {
+    if (this.pass?.track === id) throw new Error("Stop recording first");
+    this.tracks = this.tracks.filter((track) => track.id !== id);
+    this.reschedule();
+    this.refresh();
+  }
+
+  /** Replace everything, for opening a project and for undo. */
+  load(raw: unknown): void {
+    this.silence();
+    this.pass = null;
+    this.tracks = parseAudioTracks(raw);
+    this.refresh();
+    void this.prepare();
+  }
+
+  /** Apply mute, solo, volume and pan. Called again when a synth track's solo changes. */
+  refresh(): void {
+    const solo = this.host.otherSolo() || this.tracks.some((track) => track.solo);
+    for (const [id, strip] of this.strips) {
+      if (this.tracks.some((track) => track.id === id)) continue;
+      strip.gate.dispose();
+      strip.channel.dispose();
+      this.strips.delete(id);
+    }
+    for (const track of this.tracks) {
+      const strip = this.strips.get(track.id);
+      if (!strip) continue;
+      strip.gate.gain.rampTo(track.muted || (solo && !track.solo) ? 0 : 1, 0.02);
+      strip.channel.volume.rampTo(track.volume, 0.02);
+      strip.channel.pan.rampTo(track.pan, 0.02);
+    }
+    this.host.changed();
+  }
+
+  private strip(track: AudioTrack): Strip {
+    const existing = this.strips.get(track.id);
+    if (existing) return existing;
+    const channel = new Tone.Channel(track.volume, track.pan).connect(this.host.output());
+    const solo = this.host.otherSolo() || this.tracks.some((item) => item.solo);
+    const gate = new Tone.Gain(track.muted || (solo && !track.solo) ? 0 : 1).connect(channel);
+    const strip = { gate, channel };
+    this.strips.set(track.id, strip);
+    return strip;
+  }
+
+  // --- Takes ---
+  private keep(take: Take): void {
+    const buffer = Tone.getContext().createBuffer(1, take.samples.length, take.sampleRate) as AudioBuffer;
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = take.samples[i] / 32768;
+    this.takes.set(take.id, { buffer, samples: take.samples });
+  }
+
+  private async prepare(): Promise<void> {
+    const wanted = new Set(this.tracks.flatMap((track) => track.clips.map((clip) => clip.take)));
+    let loaded = false;
+    for (const id of wanted) {
+      if (this.takes.has(id) || this.missing.has(id)) continue;
+      const take = await readTake(id).catch(() => undefined);
+      if (take) { this.keep(take); loaded = true; } else this.missing.add(id);
+    }
+    if (loaded && this.host.playing()) this.reschedule();
+    this.host.changed();
+  }
+
+  /** The recording is on another computer or was cleared from this one. */
+  isMissing(clip: AudioClip): boolean { return this.missing.has(clip.take); }
+
+  waveform(clip: AudioClip, count: number): number[] | null {
+    const take = this.takes.get(clip.take);
+    if (!take) return null;
+    const rate = take.buffer.sampleRate;
+    return peaks(take.samples, clip.offset * rate, (clip.offset + clip.duration) * rate, count);
+  }
+
+  // --- Playback ---
+  length(): number { return layout(this.host.shape()).length; }
+  lap(): number { return lapBeats(this.length(), this.tracks, this.host.bpm()); }
+
+  private sectionStart(): number {
+    return layout(this.host.shape()).sections.find((section) => section.index === this.host.sectionIndex())?.start ?? 0;
+  }
+
+  /** Song position in beats, wrapped to where the song repeats. While recording it keeps counting. */
+  position(): number {
+    if (!this.host.playing()) return this.sectionStart();
+    const transport = Tone.getTransport();
+    if (transport.state !== "started") return this.sectionStart();
+    const heard = Tone.getContext().currentTime;
+    const beat = (transport.getTicksAtTime(heard) - this.origin) / transport.PPQ;
+    if (beat < 0) return this.sectionStart();
+    return this.pass ? beat : beat % this.lap();
+  }
+
+  onPlay(): void {
+    const transport = Tone.getTransport();
+    this.origin = Math.round(-this.sectionStart() * transport.PPQ);
+    this.catchUp = true;
+    if (this.pulse !== null) transport.clear(this.pulse);
+    this.pulse = transport.scheduleRepeat((time) => this.beat(time), "4n", 0);
+  }
+
+  onJump(nextTick: number): void {
+    if (!this.host.playing()) return;
+    this.origin = Math.round(nextTick - this.sectionStart() * Tone.getTransport().PPQ);
+    this.reschedule();
+  }
+
+  onStop(): void {
+    this.silence();
+    if (this.pulse !== null) Tone.getTransport().clear(this.pulse);
+    this.pulse = null;
+    if (this.pass) void this.finish();
+  }
+
+  private silence(): void {
+    for (const source of this.sources) { try { source.stop(); } catch { /* not started */ } }
+    this.sources.clear();
+  }
+
+  /** Clips moved: stop what is sounding and pick up from the next beat. */
+  private reschedule(): void {
+    this.silence();
+    this.catchUp = true;
+  }
+
+  private beat(time: number): void {
+    const transport = Tone.getTransport();
+    const absolute = (Math.round(transport.getTicksAtTime(time)) - this.origin) / transport.PPQ;
+    if (absolute < 0) return;
+    const lap = this.pass ? Infinity : this.lap();
+    const beat = lap === Infinity ? absolute : absolute % lap;
+    const seconds = 60 / transport.bpm.value;
+    if (this.metronome || this.pass) this.tick(time, absolute);
+    for (const track of this.tracks) {
+      // The part being recorded over stays quiet so the performer hears only themselves.
+      if (track.id === this.pass?.track) continue;
+      for (const clip of track.clips) {
+        const ahead = clip.start - beat;
+        if (ahead >= 0 && ahead < 1) this.start(track, clip, time + ahead * seconds, 0);
+        else if (this.catchUp && ahead < 0 && -ahead * seconds < clip.duration) this.start(track, clip, time, -ahead * seconds);
+      }
+    }
+    this.catchUp = false;
+  }
+
+  private start(track: AudioTrack, clip: AudioClip, time: number, skip: number): void {
+    const take = this.takes.get(clip.take);
+    const length = Math.min(clip.duration - skip, (take?.buffer.duration ?? 0) - clip.offset - skip);
+    if (!take || length <= 0) return;
+    const context = Tone.getContext().rawContext as unknown as AudioContext;
+    const source = context.createBufferSource();
+    const edge = context.createGain();
+    source.buffer = take.buffer;
+    // Tiny fades keep cuts from clicking.
+    edge.gain.setValueAtTime(0, time);
+    edge.gain.linearRampToValueAtTime(1, time + FADE);
+    edge.gain.setValueAtTime(1, Math.max(time + FADE, time + length - FADE));
+    edge.gain.linearRampToValueAtTime(0, time + length);
+    source.connect(edge);
+    Tone.connect(edge as unknown as AudioNode, this.strip(track).gate);
+    source.start(time, clip.offset + skip, length);
+    this.sources.add(source);
+    source.onended = () => { this.sources.delete(source); edge.disconnect(); };
+  }
+
+  // --- Metronome ---
+  setMetronome(on: boolean): void { this.metronome = on; this.host.changed(); }
+
+  private tick(time: number, beat: number): void {
+    const shape = this.host.shape();
+    const { sections, length } = layout(shape);
+    const at = beat % length;
+    const section = sections.find((item) => at >= item.start && at < item.start + item.beats);
+    const meter = shape.sections.find((item) => item.id === section?.id)?.timeSignature ?? shape.timeSignature;
+    this.playClick(time, Math.abs((at - (section?.start ?? 0)) % beatsPerBar(meter)) < 0.01);
+  }
+
+  private playClick(time: number, accent: boolean): void {
+    // Straight to the speakers: a click must never end up in the mix.
+    this.click ??= new Tone.Synth({ volume: -14, oscillator: { type: "square" }, envelope: { attack: 0.001, decay: 0.03, sustain: 0, release: 0.02 } }).toDestination();
+    this.click.triggerAttackRelease(accent ? "C6" : "G5", 0.03, time);
+  }
+
+  countIn(first: number, bars: number): number {
+    const beat = 60 / this.host.bpm();
+    const perBar = beatsPerBar(this.host.shape().timeSignature);
+    const count = Math.round(bars * perBar);
+    for (let i = 0; i < count; i++) this.playClick(first + i * beat, i % Math.round(perBar) === 0);
+    return first + count * beat;
+  }
+
+  // --- Recording ---
+  async openMicrophone(device = ""): Promise<Input> {
+    if (this.input?.device === device) return this.input.handle;
+    this.closeMicrophone();
+    const handle = await openInput(Tone.getContext(), device || undefined, () => {
+      this.input = null;
+      if (this.pass) this.host.stop();
+    });
+    this.input = { device, handle };
+    return handle;
+  }
+
+  closeMicrophone(): void {
+    if (this.pass) return;
+    this.input?.handle.close();
+    this.input = null;
+  }
+
+  /** Hear the microphone through the speakers. The microphone stays open while this is on. */
+  async setMonitor(on: boolean, device = ""): Promise<void> {
+    this.monitoring = on;
+    if (on) (await this.openMicrophone(device)).monitor(true);
+    else { this.input?.handle.monitor(false); this.closeMicrophone(); }
+  }
+
+  level(): number { return this.input?.handle.level() ?? 0; }
+
+  /** Count in, play the song and record onto a track until the song is stopped. */
+  async record(id: string, options: { device?: string; countIn?: number } = {}): Promise<void> {
+    if (this.pass) throw new Error("Already recording");
+    if (!this.tracks.some((track) => track.id === id)) throw new Error(`no recorded track "${id}"`);
+    const input = await this.openMicrophone(options.device);
+    input.monitor(this.monitoring);
+    if (this.host.playing()) this.host.stop();
+    input.record();
+    this.pass = { track: id, start: this.sectionStart(), musicStart: 0 };
+    try {
+      this.pass.musicStart = await this.host.play(options.countIn ?? 1);
+    } catch (error) {
+      input.finish();
+      this.pass = null;
+      if (!this.monitoring) this.closeMicrophone();
+      throw error;
+    }
+    this.host.changed();
+  }
+
+  /** Called with the finished clip so the caller can make it one undo step. */
+  onRecorded: (id: string, apply: () => void) => void = (_id, apply) => apply();
+  onProblem: (message: string) => void = () => {};
+
+  private async finish(): Promise<void> {
+    const pass = this.pass;
+    this.pass = null;
+    const capture = this.input?.handle.finish();
+    // The microphone is only on while it is being used.
+    if (!this.monitoring) this.closeMicrophone();
+    this.host.changed();
+    if (!pass || !capture) return;
+    const context = nativeContext();
+    const placed = alignTake({
+      captureStart: capture.start, musicStart: pass.musicStart, startBeat: pass.start,
+      outputLatency: (context.outputLatency || 0) + (context.baseLatency || 0), inputLatency: capture.inputLatency,
+      length: capture.samples.length / capture.sampleRate,
+    });
+    if (!placed) return;
+    const take: Take = { id: newId("take"), createdAt: Date.now(), sampleRate: capture.sampleRate, samples: capture.samples };
+    this.keep(take);
+    try { await saveTake(take); }
+    catch { this.onProblem("This take could not be saved to disk. It will be lost when OmniSynth closes."); }
+    const track = this.tracks.find((item) => item.id === pass.track);
+    if (!track) return;
+    this.onRecorded(track.id, () => this.update(track.id, { clips: placeClip(track.clips, { id: newId("clip"), take: take.id, ...placed }, this.host.bpm()) }));
+  }
+}

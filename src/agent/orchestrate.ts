@@ -157,6 +157,8 @@ export const EXTERNAL_JOB_BLOCKED_TOOLS = new Set([
   "get_project",
   "project_link",
   "import_project_link",
+  "record_audio",
+  "list_microphones",
 ]);
 
 export { formatProjectToolConfirm };

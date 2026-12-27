@@ -1,3 +1,5 @@
+import { AudioDeck, type DeckState } from "./audio-deck";
+import type { AudioTrack } from "../../shared/audio-track";
 import * as Tone from "tone";
 import { DRUM_INSTRUMENTS, INSTRUMENT_PRESETS, MEMBRANE_INSTRUMENTS, MONO_TYPES, type EffectConfig, type Patch, type SynthType } from "./presets";
 import { MAX_EXPANDED_STEPS, STEPS_PER_BAR, expandToBars, isValidMeter, meterOrThrow, parseSteps, stepFires, stepsPerBar, type Pattern, type Step, type Subdivision } from "./patterns";
@@ -91,7 +93,7 @@ export interface TrackState {
   modCount: number;
 }
 
-export interface SongState {
+export interface SongState extends DeckState {
   bpm: number;
   timeSignature: [number, number];
   key: string;
@@ -128,6 +130,8 @@ export interface SongFile {
   automations?: Automation[];
   macros?: Record<string, number>;
   visuals?: string;
+  /** Recorded tracks. The audio itself stays on the computer that recorded it. */
+  audioTracks?: AudioTrack[];
 }
 
 export interface EvolveEvent {
@@ -660,6 +664,8 @@ export class AudioEngine {
   /** Raw Web Audio analyser for visuals (Hydra consumes an AnalyserNode). */
   analyserNode: AnalyserNode | null = null;
   readonly mods: ModMatrix;
+  /** Recorded tracks, metronome and microphone. */
+  readonly deck: AudioDeck;
   private stepListeners: Listener<{ trackId: string; step: number }>[] = [];
   private changeListeners: Listener<SongState>[] = [];
   private sectionListeners: Listener<{ section: Section | null; index: number }>[] = [];
@@ -674,6 +680,20 @@ export class AudioEngine {
       (path) => this.resolveParam(path),
       (trackId) => this.tracks.get(trackId)?.channel ?? null,
     );
+    this.deck = new AudioDeck({
+      shape: () => ({
+        timeSignature: this.timeSignature, arrangement: this.arrangement, sections: [...this.sections.values()],
+        loopBeats: Math.max(0, ...[...this.tracks.values()].map((t) => (t.config.pattern.notes.length * subdivisionTicks(t.config.pattern.subdivision ?? "16n")) / Tone.getTransport().PPQ)),
+      }),
+      bpm: () => this.bpm,
+      output: () => this.master,
+      sectionIndex: () => this.currentSectionIndex,
+      playing: () => this.isPlaying,
+      play: async (bars) => { await this.play(bars); return this.startedAt; },
+      stop: () => this.stop(),
+      otherSolo: () => this.anySynthSolo(),
+      changed: () => this.emitChange(),
+    });
   }
 
   async init(resume = true): Promise<void> {
@@ -768,7 +788,10 @@ export class AudioEngine {
     this.emitChange();
   }
 
-  async play(): Promise<void> {
+  /** Audio-clock time at which the current playback began. */
+  private startedAt = 0;
+
+  async play(countInBars = 0): Promise<void> {
     await this.init();
     // Asking a playing song to play must not jump back to the start.
     if (this.isPlaying) return;
@@ -784,7 +807,10 @@ export class AudioEngine {
     this.applySectionPatterns();
     this.applySectionTransport();
     this.mods.start();
-    Tone.getTransport().start("+0.05");
+    const first = Tone.now() + 0.05;
+    this.startedAt = countInBars > 0 ? this.deck.countIn(first, countInBars) : first;
+    this.deck.onPlay();
+    Tone.getTransport().start(this.startedAt);
     this.isPlaying = true;
     this.emitChange();
   }
@@ -804,6 +830,7 @@ export class AudioEngine {
     });
     this.mods.stop();
     this.isPlaying = false;
+    this.deck.onStop();
     this.currentBar = 0;
     this.barSteps = 0;
     this.evolutionStepTokens = MAX_EVOLUTION_STEP_BUDGET;
@@ -1685,9 +1712,13 @@ export class AudioEngine {
     if (!Tone.getContext().isOffline) this.emitChange();
   }
 
-  private anySolo(): boolean {
+  private anySynthSolo(): boolean {
     for (const t of this.tracks.values()) if (t.solo) return true;
     return false;
+  }
+
+  private anySolo(): boolean {
+    return this.anySynthSolo() || this.deck.tracks.some((track) => track.solo);
   }
 
   private rebuildTrack(config: TrackConfig): void {
@@ -1795,6 +1826,7 @@ export class AudioEngine {
     const t = this.tracks.get(id);
     if (!t) return;
     t.solo = solo;
+    this.deck.refresh();
     this.emitChange();
   }
 
@@ -1996,6 +2028,7 @@ export class AudioEngine {
     this.offlineEvolutionRemaining = MAX_OFFLINE_EVOLUTION_STEP_BUDGET;
     this.applySectionPatterns();
     this.applySectionTransport();
+    this.deck.onJump(this.tracks.values().next().value?.nextTick ?? (this.started ? Tone.getTransport().ticks : 0));
     this.notifySection();
     this.emitChange();
   }
@@ -2215,6 +2248,7 @@ export class AudioEngine {
       .filter(([, p]) => p.custom)
       .map(([id, p]) => ({ id, type: p.type, effects: p.effects ?? [] }));
     return {
+      ...this.deck.state(),
       bpm: this.bpm,
       timeSignature: this.timeSignature,
       key: this.key,
@@ -2255,6 +2289,7 @@ export class AudioEngine {
       macros: Object.fromEntries(this.mods.macros),
       visuals,
       automations: [...this.mods.automations.values()],
+      ...(this.deck.tracks.length ? { audioTracks: this.deck.state().audioTracks } : {}),
     };
   }
 
@@ -2359,6 +2394,7 @@ export class AudioEngine {
     this.mods.macros.clear();
     [...this.tracks.keys()].forEach((id) => this.removeTrack(id, false));
     this.setMasterFx([]);
+    this.deck.load(song.audioTracks);
     this.sections.clear();
     this.sectionSources.clear();
     this.parameterEdits.clear();
@@ -2487,6 +2523,7 @@ export class AudioEngine {
 
   clear(): void {
     this.stop();
+    this.deck.load([]);
     this.mods.clear();
     this.mods.macros.clear();
     [...this.tracks.keys()].forEach((id) => this.removeTrack(id, false));

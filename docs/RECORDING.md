@@ -1,0 +1,37 @@
+# Recording
+
+**Simple view:** press **Sing or rap over it**. **Studio:** press **Record** in
+the timeline. You hear one bar of clicks, then the song plays while you record.
+Press **Stop recording** when you are done. Undo removes the take.
+
+- **Microphone** lists every input macOS sees, including wireless receivers and
+  audio interfaces. macOS asks for permission the first time.
+- Wear headphones, or the microphone picks up the beat.
+- Recording again over the same bars replaces that stretch and keeps the rest.
+- A take longer than the song keeps the beat looping underneath.
+- Each voice track has mute, solo, volume and a name. In Studio you can add more
+  tracks, turn on the metronome, or hear yourself through the speakers.
+- Click a section name to start from there.
+
+The metronome and count-in are never part of the song. The microphone is only on
+during a take, or while **Hear myself** is on.
+
+## Timing
+
+Takes are captured on the same audio clock that plays the music. OmniSynth then
+removes the delay your speakers and microphone report. Bluetooth headphones often
+report less delay than they have, so wired headphones give the tightest result.
+
+## Where recordings live
+
+Audio stays in OmniSynth's storage on the Mac that recorded it. Project files,
+share links, Ditto Files and WAV export do **not** include it yet. A project opened
+elsewhere shows where the take was. Deleting a track or using Undo does not erase
+its audio from the Mac.
+
+## Agents
+
+The producer can use `add_audio_track`, `update_audio_track`,
+`remove_audio_track`, `record_audio`, `list_microphones` and `set_metronome`.
+Recordings are not sent to the AI. When another app asks to record, OmniSynth
+asks you first. Jobs started from links cannot record.

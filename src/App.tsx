@@ -1,5 +1,6 @@
 import Projects from "./components/Projects";
 import Studio from "./components/Studio";
+import Play from "./components/Play";
 import { createEffect, Show, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import "./App.css";
 import HydraCanvas from "./components/HydraCanvas";
@@ -190,6 +191,7 @@ export default function App() {
     <div class={`app view-${store.view()} ${cursorHidden() && store.view() === "visualizer" ? "cursor-hidden" : ""}`} data-testid="app" data-view={store.view()}>
       <HydraCanvas onError={setVisualError} />
       <Show when={store.view() === "studio"}>
+        <Show when={store.mode() === "studio"} fallback={<Play />}>
         <div class="chrome">
           <Transport onToggleView={toggleView} />
           <Projects />
@@ -232,6 +234,7 @@ export default function App() {
             </Show>
           </main>
         </div>
+        </Show>
       </Show>
       <Show when={store.view() === "visualizer"}>
         <div class="visualizer-overlay" data-testid="visualizer-overlay">

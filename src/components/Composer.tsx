@@ -39,7 +39,7 @@ const EXT_MIME: Record<string, { kind: Attachment["kind"]; mime: string }> = {
   ".lrc": { kind: "text", mime: "text/plain" },
 };
 
-async function fileToAttachment(file: File, remainingBytes = MAX_TOTAL_ATTACHMENT_BYTES): Promise<Attachment | null> {
+export async function fileToAttachment(file: File, remainingBytes = MAX_TOTAL_ATTACHMENT_BYTES): Promise<Attachment | null> {
   const dot = file.name.lastIndexOf(".");
   const ext = dot >= 0 ? file.name.slice(dot).toLowerCase() : "";
   const byExt = Object.hasOwn(EXT_MIME, ext) ? EXT_MIME[ext] : undefined;

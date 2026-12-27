@@ -25,7 +25,8 @@ export interface RunEvent {
   type: "status" | "tool_call" | "tool_result" | "assistant" | "error" | "done";
   text: string;
   tool?: string;
-  args?: Record<string, unknown>;
+  /** The part being worked on, short enough to show as is. */
+  label?: string;
   ok?: boolean;
 }
 
@@ -35,7 +36,7 @@ export interface RunHandle {
   cancel(): void;
 }
 
-export function buildOrchestrateMessages(brief: Brief | null, prompt: string, history: ChatMessage[], allowHistory = true): ChatMessage[] {
+export function buildOrchestrateMessages(brief: Brief | null, prompt: string, history: ChatMessage[], allowHistory = true, note = ""): ChatMessage[] {
   const state = compactState(engine.getState());
   const briefText = brief ? `CREATIVE BRIEF\n${briefToText(brief)}` : "";
   const knowledge = `PRODUCER KNOWLEDGE\n${KNOWLEDGE}`;
@@ -55,6 +56,7 @@ export function buildOrchestrateMessages(brief: Brief | null, prompt: string, hi
         (allowHistory
           ? "This is a continuing conversation. Recent turns are included; search_conversation_history and read_conversation_turn retrieve older decisions when needed."
           : "This is an external music job. Work from the supplied prompt and current song only; private local chat history and saved songs are unavailable.") +
+        (note ? `\n\n${note}` : "") +
         `\n\n${knowledge}`,
     },
     ...history,
@@ -64,10 +66,6 @@ export function buildOrchestrateMessages(brief: Brief | null, prompt: string, hi
     },
     { role: "user", content: prompt.trim() || "Work from the attached creative brief." },
   ];
-}
-
-function buildMessages(brief: Brief | null, prompt: string, history: ChatMessage[], allowHistory = true): ChatMessage[] {
-  return buildOrchestrateMessages(brief, prompt, history, allowHistory);
 }
 
 export const MAX_ORCHESTRATE_TURNS = 60;
@@ -181,11 +179,13 @@ export async function orchestrate(opts: {
   maxTurns?: number;
   history?: ChatMessage[];
   allowHistory?: boolean;
+  /** One-off instruction for this turn. */
+  note?: string;
   onMessages?: (messages: ChatMessage[]) => void;
   confirmProjectTool?: (message: string) => boolean;
 }): Promise<string> {
   const { onEvent, handle } = opts;
-  const messages = buildMessages(opts.brief, opts.prompt, opts.history ?? [], opts.allowHistory);
+  const messages = buildOrchestrateMessages(opts.brief, opts.prompt, opts.history ?? [], opts.allowHistory, opts.note);
   const start = messages.length - 1;
   const checkpoint = () => opts.onMessages?.(messages.slice(start));
   checkpoint();
@@ -273,7 +273,7 @@ export async function orchestrate(opts: {
         continue;
       }
       const args = parseArgs(call);
-      onEvent({ type: "tool_call", text: describeCall(name, args), tool: name });
+      onEvent({ type: "tool_call", text: describeCall(name, args), tool: name, label: partLabel(args) });
       let result: string;
       let ok = true;
       try {
@@ -320,6 +320,10 @@ export async function orchestrate(opts: {
   }
   return "Reached the turn limit; the song may be incomplete.";
 }
+
+/** Only a short name leaves the raw arguments, which can be very large. */
+export const partLabel = (args: Record<string, unknown>): string | undefined =>
+  typeof args.name === "string" && args.name.trim() && args.name.length <= 40 ? args.name.trim() : undefined;
 
 const MAX_DESCRIBE_CALL_CHARS = 400;
 

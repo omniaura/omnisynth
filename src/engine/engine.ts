@@ -63,6 +63,8 @@ interface Track {
   muted: boolean;
   solo: boolean;
   stepIndex: number;
+  /** Transport tick of the step this loop has not played yet. */
+  nextTick?: number;
   rules: EvolveRule[];
   isDrum: boolean;
   isMembrane: boolean;
@@ -627,6 +629,8 @@ export function sanitizeFxList(input: unknown): EffectConfig[] {
   return out;
 }
 
+const subdivisionTicks = (subdivision: Subdivision): number => Math.round(Tone.Time(subdivision).toTicks());
+
 export class AudioEngine {
   /** Pre-shrink section patterns by `${sectionId}\u0000${trackId}`, restored on regrow. */
   private sectionSources = new Map<string, Step[]>();
@@ -766,8 +770,11 @@ export class AudioEngine {
 
   async play(): Promise<void> {
     await this.init();
+    // Asking a playing song to play must not jump back to the start.
+    if (this.isPlaying) return;
     this.tracks.forEach((t) => {
       t.stepIndex = 0;
+      t.nextTick = 0;
       t.loop.start(0);
     });
     this.currentBar = 0;
@@ -1442,6 +1449,7 @@ export class AudioEngine {
     const seed = existing?.seed ?? config.pattern.notes.map((s) => ({ ...s }));
     const rules = existing?.rules ?? [];
     const existingIndex = existing ? [...this.tracks.keys()].indexOf(config.id) : -1;
+    const resume = existing && { stepIndex: existing.stepIndex, nextTick: existing.nextTick, subdivision: existing.config.pattern.subdivision ?? "16n" };
     const preset = Object.hasOwn(INSTRUMENT_PRESETS, config.instrument) ? INSTRUMENT_PRESETS[config.instrument] : undefined;
     const incomingFxBudget = fxResourceUsage([...(preset?.effects ?? []), ...safeFx], preset?.type);
     const excludeTrackIds = this.budgetExcludeTrackIds ? new Set(this.budgetExcludeTrackIds) : undefined;
@@ -1520,6 +1528,7 @@ export class AudioEngine {
     };
 
     track.loop = new Tone.Loop((time) => {
+      if (!Tone.getContext().isOffline) track.nextTick = Math.round(Tone.getTransport().getTicksAtTime(time)) + subdivisionTicks(subdivision);
       const steps = track.current.notes;
       if (!steps || steps.length === 0) {
         this.advanceBarClock(track, subdivision, time);
@@ -1577,7 +1586,6 @@ export class AudioEngine {
       }
     }, subdivision);
 
-    if (this.isPlaying) track.loop.start(Tone.getTransport().nextSubdivision("1m"));
     // A rebuilt track keeps its place: the first track owns the bar clock (advanceBarClock).
     const order = existing ? [...this.tracks.keys()] : null;
     this.tracks.set(config.id, track);
@@ -1588,6 +1596,7 @@ export class AudioEngine {
       this.tracks.clear();
       for (const [k, v] of entries) this.tracks.set(k, v);
     }
+    if (this.isPlaying) this.joinPlayback(track, subdivision, resume);
     this.mods.invalidate();
 
     this.sections.forEach((section) => {
@@ -1600,11 +1609,42 @@ export class AudioEngine {
     return this.trackState(track);
   }
 
-  /**
-   * Only the first track's clock advances the bar counter; bars drive sections, automation and evolution.
-   * `time` is the scheduled time of the step that completes the bar, so a section's tempo takes
-   * effect one step later, exactly on the next bar line (not during the bar's last step).
-   */
+  /** Start a loop while the song runs, in phase with the parts already playing. */
+  private joinPlayback(track: Track, subdivision: Subdivision, resume?: { stepIndex: number; subdivision: Subdivision; nextTick?: number }): void {
+    // Positions are transport ticks: every loop sits on the grid that starts at tick 0, and
+    // context time (what nextSubdivision returns) runs ahead of the song by the app's uptime.
+    const now = Tone.getTransport().ticks;
+    const step = subdivisionTicks(subdivision);
+    const [beats, unit] = this.activeTimeSignature();
+    const perBar = stepsPerBar(subdivision, beats, unit);
+    const ownsClock = this.tracks.keys().next().value === track.config.id;
+    let at: number;
+    if (resume?.nextTick !== undefined) {
+      // A new sound for a playing part carries on from the same moment.
+      const scale = perBar / stepsPerBar(resume.subdivision, beats, unit);
+      at = Math.ceil(resume.nextTick / step) * step;
+      track.stepIndex = Math.ceil(resume.stepIndex * scale);
+      if (ownsClock) this.barSteps = Math.ceil(this.barSteps * scale);
+    } else {
+      // A new part joins at the next bar, in the same bar of the phrase as everything else.
+      const clock = ownsClock ? undefined : this.tracks.values().next().value;
+      const clockSubdivision = clock?.config.pattern.subdivision ?? "16n";
+      const clockPerBar = stepsPerBar(clockSubdivision, beats, unit);
+      const left = (clockPerBar - (this.barSteps % clockPerBar)) % clockPerBar;
+      at = clock?.nextTick === undefined ? Math.ceil(now / step) * step : clock.nextTick + left * subdivisionTicks(clockSubdivision);
+      track.stepIndex = clock?.nextTick === undefined ? 0 : (this.currentBar + (left ? 1 : 0)) * perBar;
+      if (ownsClock) this.barSteps = 0;
+    }
+    // A loop cannot start in the past; step over anything already due so it stays in phase.
+    while (at <= now) {
+      at += step;
+      track.stepIndex++;
+      if (ownsClock) this.advanceBarClock(track, subdivision);
+    }
+    track.nextTick = at;
+    track.loop.start(`${at}i`);
+  }
+
   private scheduleStepDraw(trackId: string, step: number, time: number): void {
     if (this.stepListeners.length === 0 || Tone.getContext().isOffline) return;
     Tone.getDraw().schedule(() => {
@@ -1612,6 +1652,11 @@ export class AudioEngine {
     }, time);
   }
 
+  /**
+   * Only the first track's clock advances the bar counter; bars drive sections, automation and evolution.
+   * `time` is the scheduled time of the step that completes the bar, so a section's tempo takes
+   * effect one step later, exactly on the next bar line (not during the bar's last step).
+   */
   private advanceBarClock(track: Track, subdivision: Subdivision, time?: number): void {
     const first = this.tracks.keys().next().value;
     if (first !== track.config.id) return;
@@ -1649,12 +1694,10 @@ export class AudioEngine {
     const old = this.tracks.get(config.id);
     const muted = old?.muted ?? false;
     const solo = old?.solo ?? false;
-    const wasPlaying = this.isPlaying;
     this.addTrack(config);
     const t = this.tracks.get(config.id)!;
     t.muted = muted;
     t.solo = solo;
-    if (wasPlaying) t.loop.start(0);
     this.applySectionPatterns();
   }
 

@@ -20,7 +20,7 @@ function clearCredit() {
   history.replaceState(null, "", "/project/");
   document.title = store.songName() + " · OmniSynth";
 }
-export default function Projects() {
+export default function Projects(props: { simple?: boolean }) {
   let picker!: HTMLInputElement;
   let dialog!: HTMLDialogElement;
   let field!: HTMLTextAreaElement;
@@ -108,8 +108,10 @@ export default function Projects() {
   return <div class="projects">
     <button onClick={() => action("new")}>New</button>
     <button onClick={() => action("open")}>Open</button>
-    <button onClick={() => action("save")}>Save project</button>
-    <button onClick={() => action("import")}>Import link</button>
+    <Show when={!props.simple}>
+      <button onClick={() => action("save")}>Save project</button>
+      <button onClick={() => action("import")}>Import link</button>
+    </Show>
     <button class="btn-primary" onClick={() => action("share")}>Share</button>
     <Show when={web}>
       <Show when={store.editionProducer()}><span>Original by <a href={producerUrl(store.editionProducer())}>@{store.editionProducer()}</a></span></Show>
@@ -129,8 +131,8 @@ export default function Projects() {
       });
     }} />
     <dialog ref={dialog} onKeyDown={e => e.stopPropagation()}>
-      <h2>{sharing() ? "Share editable project" : "Import share link"}</h2>
-      <p>{sharing() ? "Anyone with the link gets a permanent copy including both engines and visuals. Paste it in OmniSynth under Import link." :
+      <h2>{sharing() ? "Share this song" : "Import share link"}</h2>
+      <p>{sharing() ? "Anyone with the link can play it in a browser, take it apart and make their own version. The link is a permanent copy and cannot be taken back." :
         "Paste a share.omnisynth.music project link. Only press Play or Run if you trust the code."}</p>
       <textarea aria-label="Project link" ref={field} readOnly={sharing()} placeholder="https://share.omnisynth.music/project/…" />
       <p role="status">{message()}</p>

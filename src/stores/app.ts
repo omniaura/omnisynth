@@ -122,6 +122,11 @@ export const store = createRoot(() => {
   const [editionProducer, setEditionProducer] = createSignal("");
   const [toast, setToast] = createSignal<string | null>(null);
   const [view, setView] = createSignal<"studio" | "visualizer">("studio");
+  // New installs open on the simple view. Someone already using the studio keeps it.
+  const savedMode = storageGet("omnisynth.mode");
+  const [mode, writeMode] = createSignal<"simple" | "studio">(
+    import.meta.env?.MODE === "web" ? "studio" : savedMode === "simple" || savedMode === "studio" ? savedMode : storageGet("omnisynth.settings") ? "studio" : "simple");
+  function setMode(value: "simple" | "studio") { writeMode(value); storageSet("omnisynth.mode", value); }
   const [credits, setCredits] = createSignal<CreditSnapshot | null>(null);
   let logId = 0;
   let promptRevision = 0;
@@ -270,6 +275,8 @@ export const store = createRoot(() => {
     showToast,
     view,
     setView,
+    mode,
+    setMode,
     credits,
     setCredits,
   };

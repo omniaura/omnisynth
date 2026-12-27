@@ -114,6 +114,7 @@ export default function Transport(props: { onToggleView: () => void }) {
       </div>
 
       <div class="transport-right">
+        <Show when={import.meta.env.MODE !== "web"}><button class="btn-ghost" onClick={() => store.setMode("simple")} data-testid="mode-simple" title="Just the song and your message">Simple</button></Show>
         <Show when={window.omnisynth?.artifacts}><DittoFiles /></Show>
         <button class="btn-ghost" disabled={!projectHistory.canUndo()} onClick={() => void projectHistory.undo().catch((error) => store.showToast(error.message))} aria-label="Undo" title="Undo" data-testid="undo">↶</button>
         <button class="btn-ghost" disabled={!projectHistory.canRedo()} onClick={() => void projectHistory.redo().catch((error) => store.showToast(error.message))} aria-label="Redo" title="Redo" data-testid="redo">↷</button>

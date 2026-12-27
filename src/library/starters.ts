@@ -1,0 +1,181 @@
+import { engine } from "../engine/engine";
+import type { Step } from "../engine/patterns";
+import { useProgression, usePattern } from "./index";
+import type { Voicing } from "./theory";
+
+/**
+ * Starter grooves: complete, editable loops built offline from the library.
+ * They play the moment someone asks for music, so there is sound while an AI
+ * producer works and something to enjoy when none is connected.
+ */
+
+/** Drums name a library grid. Tonal parts give a 16-step rhythm that follows the chords. */
+type Part =
+  | { id: string; name: string; instrument: string; volume: number; drum: string }
+  | { id: string; name: string; instrument: string; volume: number; tones: "bass" | "chord" | "melody"; rhythm: string; length?: string; octave?: number; voicing?: Voicing };
+
+export interface Starter {
+  id: string;
+  /** What someone taps. */
+  label: string;
+  /** What we say is playing. */
+  mood: string;
+  words: RegExp;
+  bpm: number;
+  key: string;
+  progression: string;
+  mode?: string;
+  parts: Part[];
+  visuals: string;
+}
+
+const visuals = (a: string, b: string, speed: number, shape: string) => `osc(6, ${speed}, 0.4)
+  .color(${a})
+  .blend(noise(2, ${speed * 2}).color(${b}), 0.55)
+  .modulate(noise(1.6, 0.08), () => 0.12 + a.fft[0] * 0.35)
+  ${shape}
+  .brightness(() => a.fft[1] * 0.18 - 0.12)
+  .out()`;
+
+export const STARTERS: Starter[] = [
+  {
+    id: "rainy", label: "Rainy day", mood: "a slow, cozy rainy-day beat", words: /rain|chill|lo-?fi|study|cozy|cosy|relax|coffee|calm|mellow|sunday|jazz/, bpm: 78, key: "D", progression: "i7-IV-dorian",
+    parts: [
+      { id: "kick", name: "Soft kick", instrument: "kick-808", volume: -7, drum: "breaks-kick-funk" },
+      { id: "snare", name: "Lazy snare", instrument: "rim-808", volume: -13, drum: "breaks-snare-24-ghost" },
+      { id: "hats", name: "Shaker", instrument: "hat-closed-909", volume: -22, drum: "deep-house-perc-shaker" },
+      { id: "bass", name: "Warm bass", instrument: "sub-sine", volume: -9, tones: "bass", rhythm: "x.....x...x....." , length: "8n" },
+      { id: "keys", name: "Electric piano", instrument: "keys-rhodes", volume: -13, tones: "chord", rhythm: "x.........x.....", length: "2n", voicing: "root" },
+      { id: "melody", name: "Little bells", instrument: "bell-dx-ep", volume: -19, tones: "melody", rhythm: "....x..x....x...", length: "4n" },
+    ],
+    visuals: visuals("0.1, 0.25, 0.45", "0.35, 0.3, 0.55", 0.02, ".scrollY(0, 0.03)"),
+  },
+  {
+    id: "dance", label: "Dance floor", mood: "an upbeat dance-floor groove", words: /danc|party|club|house|disco|edm|rave|energetic|upbeat|workout|gym|festival/, bpm: 124, key: "A", progression: "i-VI-III-VII",
+    parts: [
+      { id: "kick", name: "Kick", instrument: "kick-909", volume: -5, drum: "techno-kick-4x4-rumble" },
+      { id: "clap", name: "Clap", instrument: "clap-909", volume: -13, drum: "house-clap-24" },
+      { id: "hats", name: "Hats", instrument: "hat-closed-909", volume: -20, drum: "house-hat-16ths" },
+      { id: "openhat", name: "Open hat", instrument: "hat-open-909", volume: -20, drum: "house-hat-offbeat-open" },
+      { id: "bass", name: "Bouncy bass", instrument: "bass-juno-house", volume: -9, tones: "bass", rhythm: "..x...x...x..xx.", length: "16n" },
+      { id: "chords", name: "Piano stabs", instrument: "keys-m1-piano", volume: -14, tones: "chord", rhythm: "x..x..x...x..x..", length: "8n", voicing: "stab" },
+    ],
+    visuals: visuals("0.9, 0.2, 0.5", "0.1, 0.7, 0.8", 0.09, ".kaleid(4)"),
+  },
+  {
+    id: "boss", label: "Boss fight", mood: "a tense boss-fight theme", words: /boss|fight|battle|game|epic|war|chase|action|villain|intense|aggressive|metal/, bpm: 150, key: "E", progression: "andalusian",
+    parts: [
+      { id: "kick", name: "Pounding kick", instrument: "kick-dnb", volume: -5, drum: "breaks-kick-funk" },
+      { id: "snare", name: "Big snare", instrument: "snare-dnb", volume: -9, drum: "house-clap-24" },
+      { id: "ride", name: "Ride", instrument: "ride-909", volume: -23, drum: "techno-ride-16" },
+      { id: "bass", name: "Growling bass", instrument: "bass-moog", volume: -9, tones: "bass", rhythm: "x.xxx.xxx.xxx.xx", length: "16n" },
+      { id: "chords", name: "Dark brass", instrument: "chords-dark-stab", volume: -14, tones: "chord", rhythm: "x..x..x.........", length: "8n", voicing: "root" },
+      { id: "lead", name: "Lead", instrument: "lead-pwm-synthwave", volume: -17, tones: "melody", rhythm: "x.x.x..xx.x.x...", length: "16n", octave: 5 },
+    ],
+    visuals: visuals("0.9, 0.1, 0.05", "0.4, 0.05, 0.2", 0.12, ".pixelate(() => 90 + a.fft[0] * 160, 70)"),
+  },
+  {
+    id: "sleep", label: "Falling asleep", mood: "a soft drift to fall asleep to", words: /sleep|dream|lullaby|ambient|meditat|peace|float|space|soft|gentle|baby|spa|yoga/, bpm: 60, key: "C", progression: "I-V-vi-IV",
+    parts: [
+      { id: "pad", name: "Warm air", instrument: "pad-airy", volume: -14, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread" },
+      { id: "bass", name: "Low hum", instrument: "sub-sine", volume: -14, tones: "bass", rhythm: "x...............", length: "1m" },
+      { id: "bells", name: "Tiny bells", instrument: "bell-fm-silver", volume: -24, tones: "melody", rhythm: "..x.....x....x..", length: "2n", octave: 5 },
+      { id: "keys", name: "Music box", instrument: "bell-dx-ep", volume: -21, tones: "melody", rhythm: "x...x...x...x...", length: "4n", octave: 4 },
+    ],
+    visuals: visuals("0.15, 0.2, 0.5", "0.5, 0.35, 0.65", 0.01, ".rotate(0.1, 0.01)"),
+  },
+  {
+    id: "drive", label: "Night drive", mood: "a neon night drive", words: /drive|driving|night|neon|80s|eighties|retro|synthwave|car|city|cruis/, bpm: 98, key: "F#", progression: "i-VI-III-VII",
+    parts: [
+      { id: "kick", name: "Kick", instrument: "kick-909", volume: -6, drum: "techno-kick-4x4-rumble" },
+      { id: "snare", name: "Big snare", instrument: "snare-909", volume: -10, drum: "house-clap-24" },
+      { id: "hats", name: "Hats", instrument: "hat-closed-909", volume: -22, drum: "techno-hat-16-roll" },
+      { id: "bass", name: "Pulsing bass", instrument: "bass-moog", volume: -10, tones: "bass", rhythm: "x.x.x.x.x.x.x.x.", length: "16n" },
+      { id: "pad", name: "Glowing strings", instrument: "pad-juno-strings", volume: -18, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread" },
+      { id: "lead", name: "Neon lead", instrument: "lead-pwm-synthwave", volume: -18, tones: "melody", rhythm: "x.....x...x.x...", length: "8n" },
+    ],
+    visuals: visuals("0.9, 0.2, 0.7", "0.15, 0.2, 0.8", 0.05, ".scrollX(0, 0.05)"),
+  },
+  {
+    id: "sunny", label: "Sunny morning", mood: "a bright, sunny tune", words: /sun|happy|summer|beach|joy|fun|cute|bright|birthday|pop|cheer|morning|love|holiday/, bpm: 108, key: "G", progression: "I-V-vi-IV",
+    parts: [
+      { id: "kick", name: "Kick", instrument: "kick-909", volume: -8, drum: "breaks-kick-funk" },
+      { id: "clap", name: "Claps", instrument: "clap-909", volume: -15, drum: "house-clap-24" },
+      { id: "shaker", name: "Shaker", instrument: "hat-closed-909", volume: -24, drum: "deep-house-perc-shaker" },
+      { id: "bass", name: "Round bass", instrument: "bass-juno-house", volume: -11, tones: "bass", rhythm: "x..x..x.x..x..x.", length: "16n" },
+      { id: "pluck", name: "Plucked strings", instrument: "pluck-karplus", volume: -10, tones: "melody", rhythm: "x.xx.xx.x.xx.x.x", length: "8n" },
+      { id: "keys", name: "Piano", instrument: "keys-m1-piano", volume: -17, tones: "chord", rhythm: "x.......x..x....", length: "4n", voicing: "root" },
+    ],
+    visuals: visuals("1, 0.6, 0.2", "0.9, 0.35, 0.45", 0.04, ".kaleid(6)"),
+  },
+  {
+    id: "movie", label: "Movie scene", mood: "a big, emotional movie scene", words: /movie|film|cinema|sad|emotion|orchestr|dramatic|story|heart|cry|wedding|lonely|melanchol/, bpm: 72, key: "D", progression: "i-iv-VII-III",
+    parts: [
+      { id: "drums", name: "Distant drums", instrument: "tom-808", volume: -10, drum: "euclid-bossa-5-16" },
+      { id: "strings", name: "Strings", instrument: "pad-juno-strings", volume: -13, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread" },
+      { id: "choir", name: "Glass choir", instrument: "pad-choir-glass", volume: -22, tones: "chord", rhythm: "x.......x.......", length: "2n", voicing: "stab" },
+      { id: "bass", name: "Deep bass", instrument: "sub-sine", volume: -11, tones: "bass", rhythm: "x.......x.......", length: "2n" },
+      { id: "keys", name: "Piano", instrument: "keys-rhodes", volume: -14, tones: "melody", rhythm: "x.x.x.x.x.x.x.x.", length: "4n" },
+    ],
+    visuals: visuals("0.6, 0.4, 0.2", "0.15, 0.2, 0.35", 0.015, ".rotate(0.2, 0.015)"),
+  },
+  {
+    id: "dark", label: "Underground", mood: "a dark, late-night pulse", words: /dark|techno|underground|scary|horror|creepy|spooky|evil|industrial|hypno|trap|drill/, bpm: 130, key: "F", progression: "i-VII-VI-VII",
+    parts: [
+      { id: "kick", name: "Deep kick", instrument: "kick-rumble", volume: -6, drum: "techno-kick-4x4-rumble" },
+      { id: "clap", name: "Clap", instrument: "clap-909", volume: -17, drum: "techno-clap-sparse" },
+      { id: "hats", name: "Hats", instrument: "hat-closed-909", volume: -21, drum: "techno-hat-16-roll" },
+      { id: "perc", name: "Metal taps", instrument: "rim-808", volume: -20, drum: "techno-perc-3-step" },
+      { id: "bass", name: "Acid bass", instrument: "bass-303", volume: -13, tones: "bass", rhythm: "..x.x.xx..x.xx.x", length: "16n" },
+      { id: "stab", name: "Echo stab", instrument: "chords-dark-stab", volume: -18, tones: "chord", rhythm: "...x.......x....", length: "8n", voicing: "stab" },
+    ],
+    visuals: visuals("0.2, 0.25, 0.3", "0.35, 0.05, 0.1", 0.06, ".posterize(5, 0.7)"),
+  },
+];
+
+const DEFAULT = STARTERS[0];
+const count = (text: string, words: RegExp) => [...text.matchAll(new RegExp(words.source, "g"))].length;
+
+/** The starter whose words appear most, plus an explicit tempo if one was asked for. */
+export function chooseStarter(text: string): { starter: Starter; bpm: number } {
+  const brief = text.toLowerCase().slice(0, 2000);
+  const exact = STARTERS.find((starter) => starter.id === brief.trim());
+  let starter = exact ?? DEFAULT;
+  let best = exact ? Infinity : 0;
+  for (const candidate of STARTERS) {
+    const score = count(brief, candidate.words);
+    if (score > best) { best = score; starter = candidate; }
+  }
+  const asked = Number(brief.match(/\b(\d{2,3})\s*bpm\b/)?.[1]);
+  const feel = /\b(?:slow|slower|sleepy)\b/.test(brief) ? 0.9 : /\b(?:fast|faster|quick)\b/.test(brief) ? 1.12 : 1;
+  return { starter, bpm: asked >= 40 && asked <= 300 ? asked : Math.round(starter.bpm * feel) };
+}
+
+/** Rising then falling through the chord, so a melody stays in key without sounding like a scale. */
+const CONTOUR = [0, 2, 1, 3, 2, 4, 1, 3];
+
+export function starterSteps(starter: Starter, part: Part): Step[] {
+  if ("drum" in part) return usePattern(part.drum).steps;
+  const harmony = useProgression(starter.progression, { key: starter.key, mode: starter.mode, voicing: part.voicing ?? "root", octave: part.tones === "melody" ? part.octave ?? 4 : part.octave ?? 3, bassOctave: 1 });
+  const barsPerChord = Math.max(1, harmony.beatsPerChord / 4);
+  let hit = 0;
+  return harmony.chords.flatMap((chord) => Array.from({ length: barsPerChord }, (_, bar) => [...part.rhythm].map((mark, i): Step => {
+    if (mark !== "x") return { rest: true };
+    const velocity = i === 0 ? 0.85 : i % 4 === 0 ? 0.75 : 0.62;
+    if (part.tones === "bass") return { note: chord.bass, duration: part.length ?? "8n", velocity };
+    if (part.tones === "chord") return { note: chord.notes, duration: part.length ?? "4n", velocity: velocity * 0.9 };
+    // The second bar of a longer chord answers the first from a different place in the contour.
+    return { note: chord.notes[CONTOUR[(hit++ + bar * 3) % CONTOUR.length] % chord.notes.length], duration: part.length ?? "8n", velocity };
+  })).flat());
+}
+
+/** Build a starter in the current project. Call inside one undoable edit. */
+export function buildStarter(starter: Starter, bpm: number): string[] {
+  engine.setBPM(bpm);
+  engine.setTimeSignature(4, 4);
+  engine.setKey(starter.key, starter.progression.startsWith("I-") ? "major" : starter.id === "rainy" ? "dorian" : "minor");
+  for (const part of starter.parts) {
+    engine.addTrack({ id: part.id, name: part.name, instrument: part.instrument, volume: part.volume, pan: 0, pattern: { subdivision: "16n", notes: starterSteps(starter, part) } });
+  }
+  return starter.parts.map((part) => part.id);
+}

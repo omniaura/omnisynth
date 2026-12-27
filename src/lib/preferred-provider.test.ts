@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import type { ProviderInfo } from "../../shared/ipc";
 import { errorMessage } from "../../shared/errors";
 import { agentPrompt } from "../agent/agent-run";
-import { preferredProvider } from "./run";
+import { preferredProvider, titleFrom, wantsStarter } from "./run";
 
 const provider = (id: string, note = ""): ProviderInfo => ({ id: id as ProviderInfo["id"], label: id, baseUrl: "", authenticated: true, note });
 
@@ -31,4 +31,18 @@ test("an agent gets instructions, chat, song state and the request apart from ea
 test("Electron's wrapper is removed from messages people see", () => {
   assert.equal(errorMessage(new Error("Error invoking remote method 'agents:run': Error: Sign in again.")), "Sign in again.");
   assert.equal(errorMessage(new Error("plain")), "plain");
+});
+
+test("a song is named after what was asked for", () => {
+  assert.equal(titleFrom("make me a chill beat for a rainy day"), "A chill beat for a rainy day");
+  assert.equal(titleFrom("Can you please write a sad song?"), "A sad song");
+  assert.equal(titleFrom("boss fight"), "Boss fight");
+  assert.ok(titleFrom("something ".repeat(20)).length <= 43);
+  assert.equal(titleFrom("  "), "Untitled");
+});
+
+test("a request for music starts playing at once and a question does not", () => {
+  assert.equal(wantsStarter("chill beat"), true);
+  assert.equal(wantsStarter("What can you do?"), false);
+  assert.equal(wantsStarter("how do I add drums"), false);
 });

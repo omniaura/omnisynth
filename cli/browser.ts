@@ -359,6 +359,13 @@ export function initScript(seed: number): string {
     "PushManager",
     "PresentationRequest",
     "ElementImage",
+    "Gamepad",
+    "GamepadHapticActuator",
+    "ModelContext",
+    "ModelContextClient",
+    "ContactsManager",
+    "HandwritingRecognizer",
+    "TimelineTrigger",
   ]) {
     const blockedCtor = globalThis[blockedCtorName];
     const blockedProto = typeof blockedCtor === "function" ? blockedCtor.prototype : null;
@@ -536,6 +543,7 @@ export function initScript(seed: number): string {
       "browsingTopics",
       "hasPrivateToken",
       "hasRedemptionRecord",
+      "ariaNotify",
     ]) {
       const mDesc = _getOwnProp(Document.prototype, docMethod);
       if (mDesc && mDesc.configurable !== false) {
@@ -549,7 +557,7 @@ export function initScript(seed: number): string {
     }
   }
   if (typeof Element !== "undefined") {
-    for (const elMethod of ["requestFullscreen", "webkitRequestFullscreen", "webkitRequestFullScreen", "requestPointerLock"]) {
+    for (const elMethod of ["requestFullscreen", "webkitRequestFullscreen", "webkitRequestFullScreen", "requestPointerLock", "ariaNotify"]) {
       const mDesc = _getOwnProp(Element.prototype, elMethod);
       if (mDesc && mDesc.configurable !== false) {
         _defineProperty(Element.prototype, elMethod, {
@@ -559,6 +567,15 @@ export function initScript(seed: number): string {
           value() { throw new Error("Element.prototype." + elMethod + " is disabled in the render host."); },
         });
       }
+    }
+    const attachShadowDesc = _getOwnProp(Element.prototype, "attachShadow");
+    if (attachShadowDesc && attachShadowDesc.configurable !== false) {
+      _defineProperty(Element.prototype, "attachShadow", {
+        configurable: false,
+        writable: false,
+        enumerable: attachShadowDesc.enumerable !== undefined ? attachShadowDesc.enumerable : true,
+        value() { throw new Error("The render host disables Element.prototype.attachShadow()."); },
+      });
     }
   }
   if (typeof ScreenOrientation !== "undefined") {
@@ -633,47 +650,80 @@ export function initScript(seed: number): string {
     });
   }
   const origLabelControlGet = typeof HTMLLabelElement !== "undefined" ? _getOwnProp(HTMLLabelElement.prototype, "control")?.get : undefined;
+  const origElementAssignedSlotGet = typeof Element !== "undefined" ? _getOwnProp(Element.prototype, "assignedSlot")?.get : undefined;
+  const origTextAssignedSlotGet = typeof Text !== "undefined" ? _getOwnProp(Text.prototype, "assignedSlot")?.get : undefined;
+  const isNativeInput = (node) => {
+    if (!origInputTypeGet || !node || typeof node !== "object") return false;
+    try { _reflectApply(origInputTypeGet, node, []); return true; } catch { return false; }
+  };
+  const getLabelControl = (node) => {
+    if (!origLabelControlGet || !node || typeof node !== "object") return null;
+    try { return _reflectApply(origLabelControlGet, node, []); } catch { return null; }
+  };
+  const assertNotInputActivationTarget = (start) => {
+    let cur = start;
+    let depth = 0;
+    while (cur && typeof cur === "object" && depth < 512) {
+      if (isNativeInput(cur)) {
+        throw new Error("HTMLInputElement activation is disabled in the render host.");
+      }
+      const ctrl = getLabelControl(cur);
+      if (ctrl && isNativeInput(ctrl)) {
+        throw new Error("HTMLInputElement activation is disabled in the render host.");
+      }
+      let next = null;
+      if (origElementAssignedSlotGet) {
+        try { next = _reflectApply(origElementAssignedSlotGet, cur, []); } catch { next = null; }
+      }
+      if (next == null && origTextAssignedSlotGet) {
+        try { next = _reflectApply(origTextAssignedSlotGet, cur, []); } catch { next = null; }
+      }
+      if (next == null && origNodeParentNodeGet) {
+        try { next = _reflectApply(origNodeParentNodeGet, cur, []); } catch { next = null; }
+      }
+      if (next == null && origShadowRootHostGet) {
+        try { next = _reflectApply(origShadowRootHostGet, cur, []); } catch { next = null; }
+      }
+      cur = next;
+      depth++;
+    }
+    if (cur && typeof cur === "object" && depth >= 512) {
+      throw new Error("Element activation exceeded maximum ancestor depth in the render host.");
+    }
+  };
   if (typeof HTMLElement !== "undefined") {
     const clickDesc = _getOwnProp(HTMLElement.prototype, "click");
     if (clickDesc && typeof clickDesc.value === "function" && clickDesc.configurable !== false) {
       const origClick = clickDesc.value;
-      const isNativeInput = (node) => {
-        if (!origInputTypeGet || !node || typeof node !== "object") return false;
-        try { _reflectApply(origInputTypeGet, node, []); return true; } catch { return false; }
-      };
-      const getLabelControl = (node) => {
-        if (!origLabelControlGet || !node || typeof node !== "object") return null;
-        try { return _reflectApply(origLabelControlGet, node, []); } catch { return null; }
-      };
       _defineProperty(HTMLElement.prototype, "click", {
         configurable: false,
         writable: false,
         enumerable: clickDesc.enumerable !== undefined ? clickDesc.enumerable : true,
         value() {
-          let cur = this;
-          let depth = 0;
-          while (cur && typeof cur === "object" && depth < 512) {
-            if (isNativeInput(cur)) {
-              throw new Error("HTMLInputElement activation is disabled in the render host.");
-            }
-            const ctrl = getLabelControl(cur);
-            if (ctrl && isNativeInput(ctrl)) {
-              throw new Error("HTMLInputElement activation is disabled in the render host.");
-            }
-            let next = null;
-            if (origNodeParentNodeGet) {
-              try { next = _reflectApply(origNodeParentNodeGet, cur, []); } catch { next = null; }
-            }
-            if (next == null && origShadowRootHostGet) {
-              try { next = _reflectApply(origShadowRootHostGet, cur, []); } catch { next = null; }
-            }
-            cur = next;
-            depth++;
-          }
-          if (cur && typeof cur === "object" && depth >= 512) {
-            throw new Error("Element activation exceeded maximum ancestor depth in the render host.");
-          }
+          assertNotInputActivationTarget(this);
           return _reflectApply(origClick, this, []);
+        },
+      });
+    }
+  }
+  const origEventTypeGet = typeof Event !== "undefined" ? _getOwnProp(Event.prototype, "type")?.get : undefined;
+  if (typeof EventTarget !== "undefined" && origEventTypeGet) {
+    const dispatchDesc = _getOwnProp(EventTarget.prototype, "dispatchEvent");
+    if (dispatchDesc && typeof dispatchDesc.value === "function" && dispatchDesc.configurable !== false) {
+      const origDispatchEvent = dispatchDesc.value;
+      _defineProperty(EventTarget.prototype, "dispatchEvent", {
+        configurable: false,
+        writable: false,
+        enumerable: dispatchDesc.enumerable !== undefined ? dispatchDesc.enumerable : true,
+        value(event) {
+          let evType = undefined;
+          if (event && typeof event === "object") {
+            try { evType = _reflectApply(origEventTypeGet, event, []); } catch { evType = undefined; }
+          }
+          if (evType === "click" || evType === "DOMActivate") {
+            assertNotInputActivationTarget(this);
+          }
+          return _reflectApply(origDispatchEvent, this, [event]);
         },
       });
     }

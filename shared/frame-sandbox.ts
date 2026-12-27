@@ -435,6 +435,19 @@ export const DEFAULT_BLOCKED_GLOBALS: readonly string[] = [
   "HTMLUserMediaElement",
   "HTMLPermissionElement",
   "LaunchParams",
+  // Hardware gamepad, WebMCP, OS Contacts, Handwriting Recognition, and TimelineTrigger globals
+  "Gamepad",
+  "GamepadButton",
+  "GamepadHapticActuator",
+  "GamepadEvent",
+  "ModelContext",
+  "ModelContextClient",
+  "ContactsManager",
+  "HandwritingRecognizer",
+  "HandwritingDrawing",
+  "TimelineTrigger",
+  "TimelineTriggerRange",
+  "TimelineTriggerRangeList",
 ];
 
 /**
@@ -527,6 +540,12 @@ export const BLOCKED_NAVIGATOR_GETTERS: readonly string[] = [
   "ai",
   "subApps",
   "install",
+  // Hardware gamepad, WebMCP agent context, OS contacts picker, and handwriting recognition
+  "getGamepads",
+  "modelContext",
+  "contacts",
+  "createHandwritingRecognizer",
+  "queryHandwritingRecognizer",
 ];
 
 export function isBlockedSandboxTag(name: string): boolean {
@@ -1035,6 +1054,13 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     "PushManager",
     "PresentationRequest",
     "ElementImage",
+    "Gamepad",
+    "GamepadHapticActuator",
+    "ModelContext",
+    "ModelContextClient",
+    "ContactsManager",
+    "HandwritingRecognizer",
+    "TimelineTrigger",
   ] as const) {
     const blockedCtor = (globalThis as Record<string, unknown>)[blockedCtorName];
     const blockedProto =
@@ -1423,6 +1449,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
       "browsingTopics",
       "hasPrivateToken",
       "hasRedemptionRecord",
+      "ariaNotify",
     ] as const) {
       const mDesc = _ObjectGetOwnPropertyDescriptor(Document.prototype, docMethod);
       if (mDesc && mDesc.configurable !== false) {
@@ -1438,7 +1465,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     }
   }
   if (typeof Element !== "undefined") {
-    for (const elMethod of ["requestFullscreen", "webkitRequestFullscreen", "webkitRequestFullScreen", "requestPointerLock"] as const) {
+    for (const elMethod of ["requestFullscreen", "webkitRequestFullscreen", "webkitRequestFullScreen", "requestPointerLock", "ariaNotify"] as const) {
       const mDesc = _ObjectGetOwnPropertyDescriptor(Element.prototype, elMethod);
       if (mDesc && mDesc.configurable !== false) {
         _ObjectDefineProperty(Element.prototype, elMethod, {
@@ -1450,6 +1477,17 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
           },
         });
       }
+    }
+    const attachShadowDesc = _ObjectGetOwnPropertyDescriptor(Element.prototype, "attachShadow");
+    if (attachShadowDesc && attachShadowDesc.configurable !== false) {
+      _ObjectDefineProperty(Element.prototype, "attachShadow", {
+        configurable: false,
+        writable: false,
+        enumerable: attachShadowDesc.enumerable ?? true,
+        value() {
+          throw new _Error(`${label} disables Element.prototype.attachShadow().`);
+        },
+      });
     }
   }
   if (typeof ScreenOrientation !== "undefined") {
@@ -1551,64 +1589,116 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     typeof HTMLLabelElement !== "undefined"
       ? _ObjectGetOwnPropertyDescriptor(HTMLLabelElement.prototype, "control")?.get
       : undefined;
+  const origElementAssignedSlotGet =
+    typeof Element !== "undefined"
+      ? _ObjectGetOwnPropertyDescriptor(Element.prototype, "assignedSlot")?.get
+      : undefined;
+  const origTextAssignedSlotGet =
+    typeof Text !== "undefined"
+      ? _ObjectGetOwnPropertyDescriptor(Text.prototype, "assignedSlot")?.get
+      : undefined;
+  const isNativeInput = (node: unknown): boolean => {
+    if (!origInputTypeGet || !node || typeof node !== "object") return false;
+    try {
+      _ReflectApply(origInputTypeGet, node, []);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const getLabelControl = (node: unknown): unknown => {
+    if (!origLabelControlGet || !node || typeof node !== "object") return null;
+    try {
+      return _ReflectApply(origLabelControlGet, node, []);
+    } catch {
+      return null;
+    }
+  };
+  const assertNotInputActivationTarget = (start: unknown): void => {
+    let cur: unknown = start;
+    let depth = 0;
+    while (cur && typeof cur === "object" && depth < 512) {
+      if (isNativeInput(cur)) {
+        throw new _Error(`HTMLInputElement activation is disabled in ${label}.`);
+      }
+      const ctrl = getLabelControl(cur);
+      if (ctrl && isNativeInput(ctrl)) {
+        throw new _Error(`HTMLInputElement activation is disabled in ${label}.`);
+      }
+      let next: unknown = null;
+      if (origElementAssignedSlotGet) {
+        try {
+          next = _ReflectApply(origElementAssignedSlotGet, cur, []);
+        } catch {
+          next = null;
+        }
+      }
+      if (next == null && origTextAssignedSlotGet) {
+        try {
+          next = _ReflectApply(origTextAssignedSlotGet, cur, []);
+        } catch {
+          next = null;
+        }
+      }
+      if (next == null && origNodeParentNodeGet) {
+        try {
+          next = _ReflectApply(origNodeParentNodeGet, cur, []);
+        } catch {
+          next = null;
+        }
+      }
+      if (next == null && origShadowRootHostGet) {
+        try {
+          next = _ReflectApply(origShadowRootHostGet, cur, []);
+        } catch {
+          next = null;
+        }
+      }
+      cur = next;
+      depth++;
+    }
+    if (cur && typeof cur === "object" && depth >= 512) {
+      throw new _Error(`Element activation exceeded maximum ancestor depth in ${label}.`);
+    }
+  };
   if (typeof HTMLElement !== "undefined") {
     const clickDesc = _ObjectGetOwnPropertyDescriptor(HTMLElement.prototype, "click");
     if (clickDesc && typeof clickDesc.value === "function" && clickDesc.configurable !== false) {
       const origClick = clickDesc.value as (this: unknown) => void;
-      const isNativeInput = (node: unknown): boolean => {
-        if (!origInputTypeGet || !node || typeof node !== "object") return false;
-        try {
-          _ReflectApply(origInputTypeGet, node, []);
-          return true;
-        } catch {
-          return false;
-        }
-      };
-      const getLabelControl = (node: unknown): unknown => {
-        if (!origLabelControlGet || !node || typeof node !== "object") return null;
-        try {
-          return _ReflectApply(origLabelControlGet, node, []);
-        } catch {
-          return null;
-        }
-      };
       _ObjectDefineProperty(HTMLElement.prototype, "click", {
         configurable: false,
         writable: false,
         enumerable: clickDesc.enumerable ?? true,
         value(this: unknown) {
-          let cur: unknown = this;
-          let depth = 0;
-          while (cur && typeof cur === "object" && depth < 512) {
-            if (isNativeInput(cur)) {
-              throw new _Error(`HTMLInputElement activation is disabled in ${label}.`);
-            }
-            const ctrl = getLabelControl(cur);
-            if (ctrl && isNativeInput(ctrl)) {
-              throw new _Error(`HTMLInputElement activation is disabled in ${label}.`);
-            }
-            let next: unknown = null;
-            if (origNodeParentNodeGet) {
-              try {
-                next = _ReflectApply(origNodeParentNodeGet, cur, []);
-              } catch {
-                next = null;
-              }
-            }
-            if (next == null && origShadowRootHostGet) {
-              try {
-                next = _ReflectApply(origShadowRootHostGet, cur, []);
-              } catch {
-                next = null;
-              }
-            }
-            cur = next;
-            depth++;
-          }
-          if (cur && typeof cur === "object" && depth >= 512) {
-            throw new _Error(`Element activation exceeded maximum ancestor depth in ${label}.`);
-          }
+          assertNotInputActivationTarget(this);
           return _ReflectApply(origClick, this, []);
+        },
+      });
+    }
+  }
+  const origEventTypeGet =
+    typeof Event !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Event.prototype, "type")?.get : undefined;
+  if (typeof EventTarget !== "undefined" && origEventTypeGet) {
+    const dispatchDesc = _ObjectGetOwnPropertyDescriptor(EventTarget.prototype, "dispatchEvent");
+    if (dispatchDesc && typeof dispatchDesc.value === "function" && dispatchDesc.configurable !== false) {
+      const origDispatchEvent = dispatchDesc.value as (this: unknown, event: Event) => boolean;
+      _ObjectDefineProperty(EventTarget.prototype, "dispatchEvent", {
+        configurable: false,
+        writable: false,
+        enumerable: dispatchDesc.enumerable ?? true,
+        value(this: unknown, event: Event) {
+          let evType: unknown = undefined;
+          if (event && typeof event === "object") {
+            try {
+              evType = _ReflectApply(origEventTypeGet, event, []);
+            } catch {
+              evType = undefined;
+            }
+          }
+          if (evType === "click" || evType === "DOMActivate") {
+            assertNotInputActivationTarget(this);
+          }
+          return _ReflectApply(origDispatchEvent, this, [event]);
         },
       });
     }

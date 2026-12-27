@@ -67,7 +67,7 @@ function checkReplacement(next?: string, fromProducer = false) {
     throw Error("Stop Producer or wait for the current turn before switching projects.");
   }
   if (next !== chats.project() && store.attachments().length &&
-      !confirm("Remove unsent attachments and switch projects? Your text draft will be kept.")) {
+      !(typeof confirm === "function" && confirm("Remove unsent attachments and switch projects? Your text draft will be kept."))) {
     throw Error("Project change cancelled. Your attachments are still in this chat.");
   }
 }
@@ -103,10 +103,10 @@ export async function importProject(file: ProjectFile, fallbackName: string, opt
     await engine.importSong(file);
     const validCode = typeof file.strudel?.code === "string" && file.strudel.code.length <= 32000;
     if (typeof file.strudel?.code === "string" && !validCode) store.showToast(`Strudel code from "${name}" could not be loaded.`);
-    const noAutoResume = (opts.noAutoResume === true && validCode) || (!validCode && strudel.isUntrustedDraft());
+    const noAutoResume = opts.noAutoResume === true && validCode;
     await strudel.restoreProject({
-      code: validCode ? file.strudel!.code : strudel.code(),
-      selected: file.strudel?.selected === true,
+      code: validCode ? file.strudel!.code : "",
+      selected: validCode && file.strudel?.selected === true,
       tempo: validCode ? file.strudel?.tempo : undefined,
       noAutoResume,
     });
@@ -116,8 +116,8 @@ export async function importProject(file: ProjectFile, fallbackName: string, opt
       } else {
         store.syncProjectVisuals(file.visuals, null);
       }
-    } else if (opts.deferVisuals) {
-      store.syncProjectVisuals(store.visuals(), null);
+    } else {
+      store.syncProjectVisuals(DEFAULT_VISUALS, null);
     }
     store.setSongName(name, false);
     store.changeChat(() => chats.open(opts.localChatProject));

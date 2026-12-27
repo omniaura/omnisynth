@@ -7241,6 +7241,54 @@ test("Pass 83 (Chromium): blocks worklet Error.message ToString smuggling, seals
         const div89 = document.createElement('div');
         div89.click();
 
+        // Pass 90: synthetic EventTarget.prototype.dispatchEvent("click"/"DOMActivate") on <input>/<label>/descendants
+        // must also be blocked, alongside ariaNotify, attachShadow, getGamepads/Gamepad/TimelineTrigger, and CSSFunctionDescriptors.result.
+        const colorInp90 = document.createElement('input');
+        colorInp90.type = 'color';
+        const lbl90 = document.createElement('label');
+        const span90 = document.createElement('span');
+        const txt90 = document.createTextNode('pick');
+        span90.appendChild(txt90);
+        lbl90.appendChild(colorInp90);
+        lbl90.appendChild(span90);
+        for (const [label, fn] of [
+          ['INPUT_DISPATCH_MOUSE_CLICK', () => colorInp90.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))],
+          ['INPUT_DISPATCH_POINTER_CLICK', () => colorInp90.dispatchEvent(new PointerEvent('click', { bubbles: true, cancelable: true }))],
+          ['INPUT_DISPATCH_DOMACTIVATE', () => colorInp90.dispatchEvent(new Event('DOMActivate', { bubbles: true }))],
+          ['LABEL_DISPATCH_CLICK', () => lbl90.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))],
+          ['SPAN_IN_LABEL_DISPATCH_CLICK', () => span90.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))],
+          ['TEXT_IN_LABEL_DISPATCH_CLICK', () => txt90.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))],
+          ['ATTACH_SHADOW', () => div89.attachShadow({ mode: 'open' })],
+        ]) {
+          let blocked = false;
+          try { fn(); } catch { blocked = true; }
+          if (!blocked) fail(label);
+        }
+        if (typeof document.ariaNotify === 'function') {
+          let blocked = false;
+          try { document.ariaNotify('blocked'); } catch { blocked = true; }
+          if (!blocked) fail('DOC_ARIA_NOTIFY');
+        }
+        if (typeof div89.ariaNotify === 'function') {
+          let blocked = false;
+          try { div89.ariaNotify('blocked'); } catch { blocked = true; }
+          if (!blocked) fail('EL_ARIA_NOTIFY');
+        }
+        if (navigator.getGamepads !== undefined) fail('NAV_GET_GAMEPADS');
+        if (navigator.modelContext !== undefined) fail('NAV_MODEL_CONTEXT');
+        if (navigator.contacts !== undefined) fail('NAV_CONTACTS');
+        for (const g of ['Gamepad', 'GamepadButton', 'GamepadHapticActuator', 'GamepadEvent', 'TimelineTrigger', 'TimelineTriggerRange', 'TimelineTriggerRangeList', 'ModelContext', 'ContactsManager']) {
+          if (globalThis[g] !== undefined) fail('GLOBAL_' + g);
+        }
+        // Unrelated element dispatchEvent("click") and non-click dispatchEvent on input remain allowed.
+        div89.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        colorInp90.dispatchEvent(new Event('input'));
+        // CSSFunctionDescriptors.prototype.result guard (Chromium 153+).
+        if (typeof CSSFunctionDescriptors === 'function') {
+          const resultDesc = Object.getOwnPropertyDescriptor(CSSFunctionDescriptors.prototype, 'result');
+          if (!resultDesc || resultDesc.configurable !== false) fail('CSS_FN_RESULT_NOT_LOCKED');
+        }
+
         s('sine')
       `,
       cycles: 0.25,

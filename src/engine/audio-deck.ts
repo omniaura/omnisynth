@@ -167,6 +167,28 @@ export class AudioDeck {
     return peaks(take.samples, clip.offset * rate, (clip.offset + clip.duration) * rate, count);
   }
 
+  // --- Export ---
+  /** One recorded track exactly as it plays, from the start of the song. */
+  async render(id: string, seconds: number, sampleRate: number): Promise<{ left: Int16Array; right: Int16Array }> {
+    await this.prepare();
+    const track = this.tracks.find((item) => item.id === id);
+    if (!track) throw new Error(`no recorded track "${id}"`);
+    if (track.clips.some((clip) => !this.takes.has(clip.take))) throw new Error(`“${track.name}” has a recording that is not on this computer.`);
+    const tempo = this.tempo();
+    const context = new OfflineAudioContext(2, Math.max(1, Math.round(seconds * sampleRate)), sampleRate);
+    const pan = context.createStereoPanner();
+    pan.pan.value = track.pan;
+    const gain = context.createGain();
+    // The song's own output level, so the balance matches what was heard.
+    gain.gain.value = 10 ** (track.volume / 20) * 0.8;
+    gain.connect(pan).connect(context.destination);
+    // Once only: an export is one pass of the song, and what follows it is the ending.
+    for (const clip of track.clips) this.voice(context, gain, clip, tempo.seconds(0, clip.start), 0);
+    const buffer = await context.startRendering();
+    const whole = (channel: Float32Array) => Int16Array.from(channel, (value) => Math.round(Math.max(-1, Math.min(1, value)) * 32767));
+    return { left: whole(buffer.getChannelData(0)), right: whole(buffer.getChannelData(1)) };
+  }
+
   // --- Playback ---
   length(): number { return layout(this.host.shape()).length; }
   lap(): number { return lapBeats(this.length(), this.tracks, this.tempo()); }
@@ -247,23 +269,32 @@ export class AudioDeck {
   }
 
   private start(track: AudioTrack, clip: AudioClip, time: number, skip: number): void {
-    const take = this.takes.get(clip.take);
-    const length = Math.min(clip.duration - skip, (take?.buffer.duration ?? 0) - clip.offset - skip);
-    if (!take || length <= 0) return;
     const context = Tone.getContext().rawContext as unknown as AudioContext;
-    const source = context.createBufferSource();
     const edge = context.createGain();
-    source.buffer = take.buffer;
-    // Tiny fades keep cuts from clicking.
-    edge.gain.setValueAtTime(0, time);
-    edge.gain.linearRampToValueAtTime(1, time + FADE);
-    edge.gain.setValueAtTime(1, Math.max(time + FADE, time + length - FADE));
-    edge.gain.linearRampToValueAtTime(0, time + length);
-    source.connect(edge);
+    const source = this.voice(context, edge, clip, time, skip);
+    if (!source) return;
     Tone.connect(edge as unknown as AudioNode, this.strip(track).gate);
-    source.start(time, clip.offset + skip, length);
     this.sources.add(source);
     source.onended = () => { this.sources.delete(source); edge.disconnect(); };
+  }
+
+  /** Schedule one clip into `output`. Playback and export share this, so they cannot drift apart. */
+  private voice(context: BaseAudioContext, output: AudioNode, clip: AudioClip, time: number, skip: number): AudioBufferSourceNode | null {
+    const take = this.takes.get(clip.take);
+    const length = Math.min(clip.duration - skip, (take?.buffer.duration ?? 0) - clip.offset - skip);
+    if (!take || length <= 0) return null;
+    const source = context.createBufferSource();
+    const fade = context.createGain();
+    source.buffer = take.buffer;
+    // Tiny fades keep cuts from clicking.
+    fade.gain.setValueAtTime(0, time);
+    fade.gain.linearRampToValueAtTime(1, time + FADE);
+    fade.gain.setValueAtTime(1, Math.max(time + FADE, time + length - FADE));
+    fade.gain.linearRampToValueAtTime(0, time + length);
+    source.connect(fade);
+    fade.connect(output);
+    source.start(time, clip.offset + skip, length);
+    return source;
   }
 
   // --- Metronome ---

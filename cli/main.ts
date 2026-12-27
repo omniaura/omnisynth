@@ -11,6 +11,7 @@ import { basename, resolve, sep } from "node:path";
 import { analyzeFile, decodeAudioFile, decodedPcmBytes, formatAnalyze, maxDecodedBytes } from "./analyze.ts";
 import { applyFades, clampFiniteSample, integratedLoudness, round, samplePeak, toDb } from "./dsp.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
+import { songToMidi } from "../shared/midi.ts";
 import { encodeWav } from "./wav.ts";
 import { ArgError, bool, bpmToCps, formatHelp, list, num, parseArgs, parseMeter, str, type FlagSpecs } from "./args.ts";
 import { bridgeCall, bridgeGenerate, bridgeState, bridgeStatus, bridgeTools } from "./bridge-client.ts";
@@ -237,6 +238,12 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
     usage: "omnisynth describe <audio> [--json]",
     summary: "deterministic summary: tempo, key, sections from energy and novelty, instrument families per section (no model)",
     flags: { ...common },
+  },
+  midi: {
+    usage: "omnisynth midi <song.omnisynth|.omnisynth.json> --out song.mid [--json]",
+    summary: "write a song as a MIDI file: one track per part, with tempo, meter and section names",
+    flags: { out: { type: "string", value: "FILE", description: "output MIDI file (required)" }, ...common },
+    notes: "Example: omnisynth midi song.omnisynth --out song.mid\nDrums go to channel 10 with General MIDI notes. Muted parts are included. Strudel code cannot be written as MIDI.",
   },
   doctor: { usage: "omnisynth doctor [--json]", summary: "which runtime and renderer the CLI uses, and whether a render can run", flags: { ...common } },
   setup: {
@@ -957,6 +964,22 @@ async function run(argv: string[]): Promise<number> {
       const content = `Made with OmniSynth: ${basename(file)} (${facts}).${note ? ` ${note}` : ""}`;
       const saved = await saveMemory(content, { sourceContext: basename(file) });
       out(json, { ok: true, content, ...saved }, () => `saved to Ditto${saved.id ? ` (${sanitizeCliText(saved.id, 128)})` : ""}: ${sanitizeCliText(content, 1024)}`);
+      return 0;
+    }
+    case "midi": {
+      const file = needFile(positionals[0], "input file");
+      const outPath = str(flags, "out");
+      if (!outPath) throw new ArgError("--out is required");
+      const input = loadInput(file, "tone");
+      if (input.kind !== "tone") throw new ArgError("MIDI export needs an OmniSynth song; Strudel code cannot be written as MIDI");
+      const { song } = input;
+      // Sounds do not matter for MIDI, so only the length check decides. Older
+      // projects also list the built-in sounds as custom ones.
+      const checked = validateSong({ ...song, customPatches: [] }, Array.isArray(song.tracks) ? song.tracks.map((track) => track?.instrument) : []);
+      if (checked.lengthSec <= 0) throw new Fail(checked.errors[0] ?? "The song is empty", checked);
+      const bytes = songToMidi({ ...song, sections: song.sections ?? [], arrangement: song.arrangement ?? [], timeSignature: song.timeSignature ?? [4, 4] });
+      writeOutputFileAtomic(resolve(outPath), bytes);
+      out(json, { ok: true, path: resolve(outPath), tracks: song.tracks.length, bytes: bytes.length }, () => `${resolve(outPath)} · ${song.tracks.length} tracks`);
       return 0;
     }
     case "doctor": {

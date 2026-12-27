@@ -1,4 +1,4 @@
-import { cleanupProjectWaveExports, exportProjectWave, hasActiveProjectWaveExport } from "./project-wave";
+import { cleanupProjectWaveExports, exportProjectWave, exportSong, parseSongExport, hasActiveProjectWaveExport } from "./project-wave";
 import { createUpdates } from "./updates";
 import { app, autoUpdater, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
 import { mkdirSync, readFileSync, existsSync, writeSync } from "node:fs";
@@ -145,6 +145,11 @@ if (qaConsentAllowed) {
   // Keep `OMNISYNTH_QA_USER_DATA_DIR` normalized to the validated canonical path.
   process.env.OMNISYNTH_QA_USER_DATA_DIR = qaUserData;
 } else if (rawQaUserData !== undefined) {
+  // A test that asked for a throwaway profile must never open the person's own one.
+  if (!app.isPackaged) {
+    console.error("OMNISYNTH_QA_USER_DATA_DIR was refused. Use a new, empty folder: a used profile holds secrets.json.");
+    process.exit(1);
+  }
   // Scrub rejected QA user-data paths so `bridgeDir()` and child helpers never chmod or write
   // the real profile's `bridge.json` into an untrusted or non-disposable directory.
   delete process.env.OMNISYNTH_QA_USER_DATA_DIR;
@@ -938,6 +943,11 @@ function registerIpc(): void {
     assertMainFrame(e);
     if (!win || isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return false;
     return exportProjectWave(win, json, cycles);
+  });
+  ipcMain.handle(IPC.filesExportSong, (e, request: unknown) => {
+    assertMainFrame(e);
+    if (!win || isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return null;
+    return exportSong(win, parseSongExport(request));
   });
   ipcMain.handle(IPC.filesSaveJson, async (e, suggestedName: string, json: string) => {
     assertMainFrame(e);

@@ -6,6 +6,8 @@ import { fromLink, maxBytes, readProject, site } from "../../shared/project";
 import { store } from "../stores/app";
 import { producerUrl } from "../../shared/producer";
 import { projectHistory } from "../lib/history";
+import { exportSongAs } from "../lib/export-song";
+import { errorMessage } from "../../shared/errors";
 
 const web = import.meta.env.MODE === "web";
 // Studio controls remount after the full-screen visualizer. The landing URL
@@ -24,6 +26,18 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
   let picker!: HTMLInputElement;
   let dialog!: HTMLDialogElement;
   let field!: HTMLTextAreaElement;
+  let exporter!: HTMLDialogElement;
+  const [exporting, setExporting] = createSignal("");
+  async function exportAs(kind: "mix" | "stems") {
+    if (exporting()) return;
+    setExporting(kind === "mix" ? "Making your song… this can take a minute." : "Making each part… this can take a few minutes.");
+    try {
+      const path = await exportSongAs(kind);
+      if (path) { exporter.close(); store.showToast(`Saved to ${path}`); }
+    } catch (error) { setExportError(errorMessage(error)); }
+    finally { setExporting(""); }
+  }
+  const [exportError, setExportError] = createSignal("");
   const [sharing, setSharing] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [message, setMessage] = createSignal("");
@@ -112,6 +126,7 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
       <button onClick={() => action("save")}>Save project</button>
       <button onClick={() => action("import")}>Import link</button>
     </Show>
+    <Show when={!web && !props.empty}><button disabled={projectHistory.busy()} onClick={() => { setExportError(""); exporter.showModal(); }} data-testid="export">Export</button></Show>
     <Show when={!props.empty}><button class="btn-primary" onClick={() => action("share")}>Share</button></Show>
     <Show when={!web && !props.simple}><button style={{ "margin-left": "auto" }} onClick={() => store.setMode("simple")} data-testid="mode-simple" title="Just the song and your message">Simple view</button></Show>
     <Show when={web}>
@@ -131,6 +146,16 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
         clearCredit();
       });
     }} />
+    <dialog ref={exporter} onKeyDown={(event) => event.stopPropagation()} onCancel={(event) => { if (exporting()) event.preventDefault(); }}>
+      <h2>Export</h2>
+      <div class="export-choices">
+        <button disabled={Boolean(exporting())} onClick={() => void exportAs("mix")} data-testid="export-mix"><strong>Finished song</strong><span>One audio file (WAV) with everything you hear, your voice included.</span></button>
+        <button disabled={Boolean(exporting())} onClick={() => void exportAs("stems")} data-testid="export-stems"><strong>For another music app</strong><span>A folder with every part as its own WAV, plus MIDI. For Logic, Ableton, Studio One and others.</span></button>
+      </div>
+      <p role="status">{exporting()}</p>
+      <Show when={exportError()}><p class="error" role="alert">{exportError()}</p></Show>
+      <button disabled={Boolean(exporting())} onClick={() => exporter.close()}>Close</button>
+    </dialog>
     <dialog ref={dialog} onKeyDown={e => e.stopPropagation()}>
       <h2>{sharing() ? "Share this song" : "Import share link"}</h2>
       <p>{sharing() ? "Anyone with the link can play it in a browser, take it apart and make their own version. The link is a permanent copy and cannot be taken back." :

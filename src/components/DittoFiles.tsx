@@ -329,7 +329,7 @@ export default function DittoFiles() {
               <button onClick={() => void run(async () => {
                 setMessage("Rendering the selected engine…");
                 const saved = await app.files.exportWave(JSON.stringify(exportProject(title())), strudel.selected() === "strudel" ? cycles() : 8);
-                setMessage(!saved ? "Export cancelled." : store.song.audioTracks.some((track) => track.clips.length) ? "Project WAV saved without your recorded voice. Exporting recordings is not available yet." : "Project WAV saved. Send the original file to keep the source intact.");
+                setMessage(!saved ? "Export cancelled." : store.song.audioTracks.some((track) => track.clips.length) ? "Project WAV saved without your recorded voice. Use Export at the top to include it." : "Project WAV saved. Send the original file to keep the source intact.");
               })}>Export project WAV</button>
             </details>
           </fieldset>

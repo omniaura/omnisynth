@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -27,6 +27,10 @@ export function findFreePort() {
  * exercises the exact hardened fuse set (`enableNodeCliInspectArguments: false`).
  */
 export async function launchOverCdp({ executablePath, args = [], env = {}, timeout = 60000 }) {
+  // The app refuses a used profile and would fall back to the person's own one.
+  if (env.OMNISYNTH_QA_USER_DATA_DIR && existsSync(join(env.OMNISYNTH_QA_USER_DATA_DIR, "secrets.json"))) {
+    throw new Error("This QA profile was already used. Give every launch a new, empty folder.");
+  }
   const cdpPort = await findFreePort();
   const childEnv = { ...env, OMNISYNTH_QA_PORT: String(cdpPort) };
   const child = spawn(executablePath, args, { env: childEnv, stdio: ["ignore", "pipe", "pipe"] });

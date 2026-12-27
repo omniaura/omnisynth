@@ -9920,8 +9920,65 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) || isXmlMimeType(lowerMime) || isCssMimeType(lowerMime);
   };
 
+  // W3C File API §3.1 / §3.2: if a Blob/File/slice `type` contains any character outside
+  // U+0020..U+007E, the platform silently normalizes `blob.type` to `""`. Mirror that
+  // normalization before classifying so `{ type: "x\u0080" }` or `{ type: "text/plain\n" }`
+  // cannot bypass empty-MIME CSS inspection or empty-MIME retype checks.
+  const normalizeBlobMimeType = (rawMime: string): string => {
+    for (let i = 0; i < rawMime.length; i++) {
+      const c = _ReflectApply(_StringCharCodeAt, rawMime, [i]) as number;
+      if (c < 0x20 || c > 0x7e) return "";
+    }
+    return _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, rawMime, []), []) as string;
+  };
+
+  // CSS Syntax §3.2: an exact ASCII `@charset "<label>";` at byte 0 switches the stylesheet
+  // decoder to `<label>` (e.g. `iso-2022-jp`, `shift_jis`, `windows-1252`). Reject any non-UTF-8
+  // / non-ASCII `@charset` declaration fail-closed so decoder differentials cannot hide `@import`.
+  const hasUnsupportedCssAtCharset = (bytes: Uint8Array): boolean => {
+    if (
+      bytes.length < 13 ||
+      bytes[0] !== 0x40 || // @
+      bytes[1] !== 0x63 || // c
+      bytes[2] !== 0x68 || // h
+      bytes[3] !== 0x61 || // a
+      bytes[4] !== 0x72 || // r
+      bytes[5] !== 0x73 || // s
+      bytes[6] !== 0x65 || // e
+      bytes[7] !== 0x74 || // t
+      bytes[8] !== 0x20 || // ' '
+      bytes[9] !== 0x22 // "
+    ) {
+      return false;
+    }
+    const maxEnd = _MathMin(bytes.length, 1024);
+    let closeQuote = -1;
+    for (let i = 10; i < maxEnd; i++) {
+      if (bytes[i] === 0x22) {
+        closeQuote = i;
+        break;
+      }
+    }
+    if (closeQuote < 0 || closeQuote + 1 >= bytes.length || bytes[closeQuote + 1] !== 0x3b) {
+      return false;
+    }
+    let label = "";
+    for (let i = 10; i < closeQuote; i++) {
+      label += _StringFromCharCode(bytes[i]);
+    }
+    const lower = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, label, []), []) as string;
+    return (
+      lower !== "utf-8" &&
+      lower !== "utf8" &&
+      lower !== "us-ascii" &&
+      lower !== "ascii" &&
+      lower !== "unicode-1-1-utf-8"
+    );
+  };
+
   const inspectCssBlobPayload = (bytes: Uint8Array, mimeType: string): { ok: true } | { ok: false } => {
     if (bytes.length > MAX_SVG_INSPECT_BYTES) return { ok: false };
+    if (hasUnsupportedCssAtCharset(bytes)) return { ok: false };
     const declaredCharset = extractMimeCharset(mimeType);
     if (
       declaredCharset &&
@@ -9957,6 +10014,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   const inspectEmptyMimeCssCandidate = (bytes: Uint8Array): { ok: true } | { ok: false } => {
     if (bytes.length === 0) return { ok: true };
     if (bytes.length > MAX_SVG_INSPECT_BYTES) return { ok: false };
+    if (hasUnsupportedCssAtCharset(bytes)) return { ok: false };
     let text: string | null = null;
     if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe && _sharedUtf16LeDecoder && _tdDecode) {
       try {
@@ -10111,14 +10169,15 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       // empty MIME type (Chromium loads empty-MIME `blob:` stylesheets in Standards Mode),
       // because a typed non-CSS Blob (e.g. `text/plain`) that bypassed CSS/SVG sniffing could
       // otherwise be retyped and loaded as CSS/SVG.
+      const normalizedMime = normalizeBlobMimeType(mimeType);
       const nestedMime =
         cleanParts.length === 1 && _blobTypeGet
-          ? (_ReflectApply(_StringTrim, _String(_ReflectApply(_blobTypeGet, cleanParts[0] as Blob, [])), []) as string)
+          ? normalizeBlobMimeType(_String(_ReflectApply(_blobTypeGet, cleanParts[0] as Blob, [])))
           : "";
-      const retypedToEmpty =
-        (_ReflectApply(_StringTrim, mimeType, []) as string) === "" && nestedMime !== "";
+      const retypedToEmpty = normalizedMime === "" && nestedMime !== "";
       if (
         !isImageOrXmlMimeType(mimeType) &&
+        !isImageOrXmlMimeType(normalizedMime) &&
         !retypedToEmpty &&
         cleanParts.length === 1 &&
         _ReflectApply(_WeakSetHas, blobRasterSafe, [cleanParts[0] as object])
@@ -10181,12 +10240,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     if (totalBytes === 0) {
       return { cleanParts, verdict: "safe" };
     }
+    const normalizedMime = normalizeBlobMimeType(mimeType);
     const headSlice =
       headLen < SVG_PROBE_BYTES ? (_ReflectApply(_u8Subarray, headBuf, [0, headLen]) as Uint8Array) : headBuf;
-    const headKind = classifyBlobHead(headSlice, mimeType);
+    const headKind = classifyBlobHead(headSlice, normalizedMime);
     if (headKind === "safe") {
-      const trimmedMime = _ReflectApply(_StringTrim, mimeType, []) as string;
-      if (trimmedMime === "") {
+      if (normalizedMime === "") {
         if (totalBytes > MAX_SVG_INSPECT_BYTES) {
           return { cleanParts, verdict: "blocked" };
         }
@@ -10346,12 +10405,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                     ? [s]
                     : [];
             const origMime = _blobTypeGet
-              ? (_ReflectApply(_StringTrim, _String(_ReflectApply(_blobTypeGet, this, [])), []) as string)
+              ? normalizeBlobMimeType(_String(_ReflectApply(_blobTypeGet, this, [])))
               : "";
-            const targetMime = ct === undefined ? "" : (_ReflectApply(_StringTrim, ct, []) as string);
+            const targetMime = ct === undefined ? "" : normalizeBlobMimeType(ct);
             const sliced = _ReflectApply(_blobSlice, this, fwd) as Blob;
-            const retypedImage = ct !== undefined && isImageOrXmlMimeType(ct);
-            const retypedToEmpty = targetMime === "" && origMime !== "";
+            const slicedMime =
+              sliced && typeof sliced === "object" && _blobTypeGet
+                ? normalizeBlobMimeType(_String(_ReflectApply(_blobTypeGet, sliced, [])))
+                : "";
+            const retypedImage =
+              (ct !== undefined && (isImageOrXmlMimeType(ct) || isImageOrXmlMimeType(targetMime))) ||
+              isImageOrXmlMimeType(slicedMime);
+            const retypedToEmpty = (targetMime === "" || slicedMime === "") && origMime !== "";
             if (
               sliced &&
               typeof sliced === "object" &&
@@ -10454,7 +10519,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
             return b;
           }
-          const mime = _blobTypeGet ? _String(_ReflectApply(_blobTypeGet, b, [])) : "";
+          const mime = _blobTypeGet ? normalizeBlobMimeType(_String(_ReflectApply(_blobTypeGet, b, []))) : "";
           const headBlob = _ReflectApply(_blobSlice, b, [0, _MathMin(SVG_PROBE_BYTES, sz)]) as Blob;
           const headP = _ReflectApply(_blobArrayBuffer, headBlob, []) as Promise<ArrayBuffer>;
           return safePromiseThen(
@@ -10464,7 +10529,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               const headBytes = new _Uint8Array(headAb);
               const headKind = classifyBlobHead(headBytes, mime);
               if (headKind === "safe") {
-                if ((_ReflectApply(_StringTrim, mime, []) as string) === "") {
+                if (mime === "") {
                   if (sz > MAX_SVG_INSPECT_BYTES) {
                     _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
                     return b;

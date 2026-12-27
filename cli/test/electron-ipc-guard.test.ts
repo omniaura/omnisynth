@@ -22594,6 +22594,22 @@ test("Pass 88: CSS addRule split bypass, CSS null/surrogate/out-of-range hex esc
     const rawOversizedEmpty = new MockBlob([paddedImport], { type: "" });
     const asyncOversizedEmpty = await new Response(rawOversizedEmpty).blob();
     assert.throws(() => URL.createObjectURL(asyncOversizedEmpty), RangeError, "async Response.blob() oversized empty-MIME Blob must fail closed");
+
+    // W3C File API normalizes Blob/slice types containing chars outside 0x20..0x7E to ""; guard must mirror that normalization.
+    const invalidCharMimeCss = new Blob(['@import url("blob:https://example.invalid/nonascii");'], { type: "x\\u0080" });
+    assert.throws(() => URL.createObjectURL(invalidCharMimeCss), RangeError, "invalid-char MIME normalizing to empty must be CSS-inspected");
+    const newlineMimeCss = new Blob(['@import url("blob:https://example.invalid/nl");'], { type: "text/plain\\n" });
+    assert.throws(() => URL.createObjectURL(newlineMimeCss), RangeError, "control-char MIME normalizing to empty must be CSS-inspected");
+    assert.throws(() => URL.createObjectURL(plainCss.slice(0, plainCss.size, "x\\u0080")), RangeError, "slice() with invalid-char MIME normalizing to empty must not inherit safe verdict");
+    assert.throws(() => URL.createObjectURL(new Blob([plainCss], { type: "x\\u0080" })), RangeError, "new Blob([plain], {type:invalid}) normalizing to empty must not inherit safe verdict");
+
+    // Non-UTF-8 @charset declarations must fail closed in both empty-MIME and text/css Blobs; benign @charset "utf-8" allowed.
+    const isoCharsetEmpty = new Blob(['@charset "iso-2022-jp"; body { color: red; }'], { type: "" });
+    assert.throws(() => URL.createObjectURL(isoCharsetEmpty), RangeError, "empty-MIME Blob with non-UTF-8 @charset must fail closed");
+    const isoCharsetCss = new Blob(['@charset "iso-2022-jp"; body { color: red; }'], { type: "text/css" });
+    assert.throws(() => URL.createObjectURL(isoCharsetCss), RangeError, "text/css Blob with non-UTF-8 @charset must fail closed");
+    const utf8CharsetCss = new Blob(['@charset "utf-8"; body { color: red; }'], { type: "text/css" });
+    assert.equal(URL.createObjectURL(utf8CharsetCss), "blob:mock/1");
   `;
   execFileSync(process.execPath, ["--input-type=module", "-e", domGuardScript], {
     cwd: process.cwd(),

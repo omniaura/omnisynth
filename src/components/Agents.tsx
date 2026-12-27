@@ -27,7 +27,10 @@ function AgentForm(props: { value: AgentInstance; isNew: boolean; builtIn: boole
     setSaving(true);
     try {
       const value = structuredClone(unwrap(form));
-      await bridge()!.agents.save({ ...value, environment: value.environment.filter((item) => item.name.trim()) });
+      await bridge()!.agents.save({
+        ...value, environment: value.environment.filter((item) => item.name.trim()),
+        config: { ...value.config, commandArgs: value.config.commandArgs?.filter((line) => line.trim()) },
+      });
       props.done();
     } catch (cause) {
       const message = errorMessage(cause);
@@ -54,7 +57,7 @@ function AgentForm(props: { value: AgentInstance; isNew: boolean; builtIn: boole
       <label><span>Settings folder</span><input value={form.config.homePath ?? ""} placeholder="The agent’s default" title={`Sets ${info().homeEnv}, for a second account`} onInput={(event) => setForm("config", "homePath", event.currentTarget.value)} /></label>
     </Show>
     <Show when={form.driver === "acp"}>
-      <label><span>Arguments</span><textarea rows={2} value={(form.config.commandArgs ?? []).join("\n")} placeholder={"One per line, e.g.\nacp"} onInput={(event) => setForm("config", "commandArgs", event.currentTarget.value.split("\n").filter((line) => line.trim()))} /></label>
+      <label><span>Arguments</span><textarea rows={2} value={(form.config.commandArgs ?? []).join("\n")} placeholder={"One per line, e.g.\nacp"} onInput={(event) => setForm("config", "commandArgs", event.currentTarget.value.split("\n"))} /></label>
       <p class="muted tiny">Any program that speaks the Agent Client Protocol with HTTP tools.</p>
     </Show>
     <fieldset>

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import type { ProviderInfo } from "../../shared/ipc";
 import { errorMessage } from "../../shared/errors";
 import { agentPrompt } from "../agent/agent-run";
+import { sanitizeSettings } from "../stores/app";
 import { preferredProvider } from "./run";
 
 const provider = (id: string, note = ""): ProviderInfo => ({ id: id as ProviderInfo["id"], label: id, baseUrl: "", authenticated: true, note });
@@ -31,4 +32,11 @@ test("an agent gets instructions, chat, song state and the request apart from ea
 test("Electron's wrapper is removed from messages people see", () => {
   assert.equal(errorMessage(new Error("Error invoking remote method 'agents:run': Error: Sign in again.")), "Sign in again.");
   assert.equal(errorMessage(new Error("plain")), "plain");
+});
+
+test("an installed agent never stays selected as another producer's first step", () => {
+  const mixed = sanitizeSettings({ perceiveProvider: "agent:claudeAgent", perceiveModel: "x", orchestrateProvider: "openrouter" });
+  assert.equal(mixed.perceiveProvider, "openrouter");
+  assert.equal(mixed.perceiveModel, "");
+  assert.equal(sanitizeSettings({ perceiveProvider: "agent:cursor", orchestrateProvider: "agent:cursor" }).perceiveProvider, "agent:cursor");
 });

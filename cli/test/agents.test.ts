@@ -14,7 +14,7 @@ test("provider settings reject what could run or load unexpected code", () => {
   assert.throws(() => instance({ id: "../x" }), /id must/);
   assert.throws(() => instance({ driver: "shell" }), /supported agent/);
   assert.throws(() => parseAgentInstance({ id: "mine", driver: "acp" }), /needs a program path/);
-  for (const name of ["DYLD_INSERT_LIBRARIES", "NODE_OPTIONS", "PATH", "OMNISYNTH_AGENT_TOKEN"]) {
+  for (const name of ["DYLD_INSERT_LIBRARIES", "NODE_OPTIONS", "NODE_TLS_REJECT_UNAUTHORIZED", "BASH_ENV", "PATH", "OMNISYNTH_AGENT_TOKEN"]) {
     assert.throws(() => instance({ environment: [{ name, value: "x" }] }), /cannot be changed/, name);
   }
   assert.throws(() => instance({ environment: [{ name: "A", value: "1" }, { name: "A", value: "2" }] }), /listed twice/);
@@ -46,6 +46,7 @@ test("saving asks first only when a different program or environment would run",
   assert.equal(changesExecution(instance({ environment: [{ name: "A", value: "1" }] }), plain), true);
   const custom = instance({ config: { binaryPath: "/tmp/claude" } });
   assert.equal(changesExecution(instance({ enabled: false, config: { binaryPath: "/tmp/claude" } }), custom), false);
+  assert.equal(changesExecution(plain, custom), true, "going back to the default program is also a change");
 });
 
 test("Claude and Codex start with only the studio's tools and no token in their arguments", () => {

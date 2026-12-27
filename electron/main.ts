@@ -407,16 +407,18 @@ function createWindow(): void {
   }
   win.webContents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
     // Only reset bridge state on top-level document reloads/navigations — never on Strudel/Hydra subframe loads.
-    if (isMainFrame && !isInPlace) bridge.resetRendererState();
+    if (isMainFrame && !isInPlace) { bridge.resetRendererState(); cancelAllAgents(); }
   });
   win.webContents.on("render-process-gone", () => {
     bridge.resetRendererState();
+    cancelAllAgents();
   });
   win.webContents.on("did-finish-load", () => {
     while (win && pendingGenerate.length) win.webContents.send(IPC.bridgeGenerateRequest, pendingGenerate.shift());
   });
   win.on("closed", () => {
     bridge.resetRendererState();
+    cancelAllAgents();
     win = null;
   });
 }

@@ -143,7 +143,7 @@ function lines(child: ChildProcessWithoutNullStreams, onLine: (value: unknown) =
       try { value = JSON.parse(line); } catch { continue; } // Progress text some agents print.
       onLine(value);
     }
-    if (buffer.length > MAX_LINE_CHARS) child.kill("SIGKILL");
+    if (buffer.length > MAX_LINE_CHARS) stop(child);
   });
 }
 

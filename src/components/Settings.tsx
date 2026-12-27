@@ -290,7 +290,7 @@ function StagePicker(props: { stage: "perceive" | "orchestrate" }) {
       <p class="muted tiny">{STAGE_HELP[props.stage]}</p>
       <div class="row">
         <select value={providerId()} onChange={(e) => store.updateSettings({ [providerKey]: e.currentTarget.value as ProviderId, [modelKey]: "", autoProvider: false })} data-testid={`${props.stage}-provider`}>
-          <For each={store.providers()}>
+          <For each={store.providers().filter((p) => props.stage === "orchestrate" || !isAgentProviderId(p.id))}>
             {(p) => (
               <option value={p.id} disabled={!p.authenticated}>
                 {p.label}
@@ -364,7 +364,7 @@ export default function Settings() {
             </section>
             <details class="advanced">
               <summary>Advanced: choose a model for each step</summary>
-              <StagePicker stage="perceive" />
+              <Show when={!isAgentProviderId(store.settings.orchestrateProvider)}><StagePicker stage="perceive" /></Show>
               <StagePicker stage="orchestrate" />
             </details>
           </div>

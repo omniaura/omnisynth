@@ -75,10 +75,14 @@ export function sanitizeSettings(raw: unknown): Settings {
   };
   const budgetVal = Object.hasOwn(r, "budget") ? r.budget : undefined;
   const budget = typeof budgetVal === "string" && VALID_BUDGETS.has(budgetVal as Settings["budget"]) ? (budgetVal as Settings["budget"]) : defaults.budget;
+  const orchestrateProvider = providerOf("orchestrateProvider", defaults.orchestrateProvider);
+  const perceiveProvider = providerOf("perceiveProvider", defaults.perceiveProvider);
+  // An installed agent reads attachments itself; it cannot serve another producer's first step.
+  const strayAgent = isAgentProviderId(perceiveProvider) && !isAgentProviderId(orchestrateProvider);
   return {
-    perceiveProvider: providerOf("perceiveProvider", defaults.perceiveProvider),
-    perceiveModel: modelOf("perceiveModel"),
-    orchestrateProvider: providerOf("orchestrateProvider", defaults.orchestrateProvider),
+    perceiveProvider: strayAgent ? orchestrateProvider : perceiveProvider,
+    perceiveModel: strayAgent ? "" : modelOf("perceiveModel"),
+    orchestrateProvider,
     orchestrateModel: modelOf("orchestrateModel"),
     skipPerceive: boolOf("skipPerceive", defaults.skipPerceive),
     autoProvider: boolOf("autoProvider", defaults.autoProvider),

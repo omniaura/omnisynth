@@ -43,7 +43,7 @@ function executable(path: string): boolean {
 /** Resolve to a full path so a run never depends on the working directory. */
 export function findBinary(instance: AgentInstance, env: NodeJS.ProcessEnv): string | null {
   if (instance.config.binaryPath) return executable(instance.config.binaryPath) ? instance.config.binaryPath : null;
-  const names = process.platform === "win32" ? [".exe", ".cmd"].map((ext) => DRIVER_INFO[instance.driver].binary + ext) : [DRIVER_INFO[instance.driver].binary];
+  const names = process.platform === "win32" ? [`${DRIVER_INFO[instance.driver].binary}.exe`] : [DRIVER_INFO[instance.driver].binary];
   // A Finder launch can miss these when the login shell could not be read in time.
   const usual = env.HOME ? [join(env.HOME, ".local/bin"), join(env.HOME, ".bun/bin"), "/opt/homebrew/bin", "/usr/local/bin"] : [];
   for (const dir of [...(env.PATH ?? "").split(delimiter).filter((entry) => entry.startsWith("/") || /^[a-zA-Z]:/.test(entry)), ...usual]) {

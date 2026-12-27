@@ -99,6 +99,19 @@ try {
   await page.getByTestId("play-reply").filter({ hasText: "choose your AI" }).waitFor();
   await page.screenshot({ path: "release/package-simple.png" });
   await page.getByTestId("play-toggle").click();
+  // The same request while the sound output never becomes ready, as with a missing or connecting device.
+  await page.addInitScript(() => {
+    AudioContext.prototype.resume = () => new Promise(() => {});
+    Object.defineProperty(AudioContext.prototype, "state", { get: () => "suspended" });
+  });
+  await page.reload();
+  await page.getByTestId("part-kick").waitFor();
+  page.once("dialog", (dialog) => void dialog.accept());
+  await page.getByRole("button", { name: "New", exact: true }).click();
+  await page.getByTestId("part-kick").waitFor({ state: "detached" });
+  await page.getByTestId("play-input").fill("music for a party");
+  await page.getByTestId("play-input").press("Enter");
+  await page.getByTestId("part-kick").waitFor({ timeout: 15000 });
   assert.equal(readFileSync(sentinel, "utf8"), '{"preserve":"Ditto fixture"}');
   assert.deepEqual(errors, []);
   mkdirSync("release", { recursive: true });
@@ -107,7 +120,11 @@ try {
 } catch (error) {
   try {
     mkdirSync("release", { recursive: true });
-    if (session?.page) await session.page.screenshot({ path: "release/package-qa-failure.png" });
+    if (session?.page) {
+      // Hosted runs keep only the log, so say what was on screen.
+      console.error("On screen:", (await session.page.locator("body").innerText({ timeout: 3000 })).replace(/\s+/g, " ").slice(0, 1500));
+      await session.page.screenshot({ path: "release/package-qa-failure.png" });
+    }
   } catch { /* Screenshot failure must not hide the original UI assertion. */ }
   throw error;
 }

@@ -77,7 +77,9 @@ function chunk(events: Event[], end: number): number[] {
 /** Song length in beats, long enough for every recorded take. */
 export function songBeats(song: MidiSong): number {
   const shape = songShape(song);
-  return Math.min(MAX_BEATS, lapBeats(layout(shape).length, parseAudioTracks(song.audioTracks), tempoOf(shape, song.bpm)));
+  const beats = lapBeats(layout(shape).length, parseAudioTracks(song.audioTracks), tempoOf(shape, song.bpm));
+  if (beats > MAX_BEATS) throw new Error("This song is too long for one MIDI file");
+  return beats;
 }
 
 export function songShape(song: MidiSong): SongShape {
@@ -135,8 +137,10 @@ export function songToMidi(song: MidiSong): Uint8Array {
           const lasts = times > 1 ? (size / times) * 0.9 : drum ? size : durationBeats(step.duration, size, bar, span.bpm);
           const velocity = Math.max(1, Math.min(127, Math.round((step.velocity ?? 0.8) * 127)));
           for (let n = 0; n < times; n++) for (const note of pitches) {
+            const raw = start + (n * size) / times;
+            if (raw >= total) continue;
             if (budget-- <= 0) throw new Error("This song has too many notes for one MIDI file");
-            const at = tick(start + (n * size) / times);
+            const at = tick(raw);
             events.push({ at, order: 2, bytes: [0x90 | channel, note, velocity] });
             // Notes end before the next one at the same time begins, so repeats are not swallowed.
             events.push({ at: Math.max(at + 1, Math.min(end, tick(start + (n * size) / times + lasts))), order: 1, bytes: [0x80 | channel, note, 0] });

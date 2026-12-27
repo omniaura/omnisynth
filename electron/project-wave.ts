@@ -158,7 +158,7 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
       place("Full mix", encodeWav(mix, EXPORT_RATE, 24), "wav");
       place(name, request.midi, "mid");
       for (const voice of voices) place(voice.name, encodeWav(voice.channels, EXPORT_RATE, 24), "wav");
-      for (const [index, part] of request.parts.entries()) place(part.name, encodeWav(await render(part.song, index + 1), EXPORT_RATE, 24), "wav");
+      for (const [index, part] of request.parts.entries()) { const channels = await render(part.song, index + 1); if (stopped()) return null; place(part.name, encodeWav(channels, EXPORT_RATE, 24), "wav"); }
       made = null;
       return folder;
     } catch (error) {
@@ -224,7 +224,7 @@ export function parseSongExport(raw: unknown): SongExport {
       if (!(voice.left instanceof Int16Array) || !(voice.right instanceof Int16Array) || voice.left.length > limit || voice.right.length > limit) throw Error("A recording could not be read.");
       return { name: label(voice.name), left: voice.left, right: voice.right };
     }),
-    midi: value.midi instanceof Uint8Array && value.midi.length < 16 * 1024 * 1024 ? value.midi : new Uint8Array(),
+    midi: value.midi instanceof Uint8Array && value.midi.length < 16 * 1024 * 1024 ? value.midi : (() => { throw Error("The MIDI file could not be read."); })(),
   };
 }
 

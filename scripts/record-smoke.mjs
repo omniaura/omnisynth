@@ -27,7 +27,7 @@ const measure = (page, id) => page.evaluate(async (track) => {
     if (hit >= 0) errors.push((hit - expected) * 1000);
   }
   const level = (n) => { let most = 0; const from = Math.floor((clip.offset + n * beat - 0.03) * rate); for (let i = Math.max(0, from); i < from + rate * 0.1; i++) most = Math.max(most, Math.abs(data[i])); return most; };
-  return { first: level(0) / level(2), start: clip.start, duration: clip.duration, top, errors: errors.map((value) => Math.round(value * 10) / 10) };
+   return { first: level(2) > 0 ? level(0) / level(2) : 0, start: clip.start, duration: clip.duration, top, errors: errors.map((value) => Math.round(value * 10) / 10) };
 }, id);
 try {
   const page = await app.firstWindow();

@@ -174,7 +174,10 @@ export class AudioDeck {
     // The song's own output level, so the balance matches what was heard.
     gain.gain.value = 10 ** (track.volume / 20) * 0.8;
     gain.connect(pan).connect(context.destination);
-    for (const clip of track.clips) this.voice(context, gain, clip, tempo.seconds(0, clip.start), 0);
+    const lapSeconds = tempo.seconds(0, this.lap());
+    for (let offset = 0; offset < seconds; offset += lapSeconds) {
+      for (const clip of track.clips) this.voice(context, gain, clip, offset + tempo.seconds(0, clip.start), 0);
+    }
     const buffer = await context.startRendering();
     const whole = (channel: Float32Array) => Int16Array.from(channel, (value) => Math.round(Math.max(-1, Math.min(1, value)) * 32767));
     return { left: whole(buffer.getChannelData(0)), right: whole(buffer.getChannelData(1)) };

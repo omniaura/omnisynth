@@ -110,7 +110,7 @@ export async function checkTempoHistory(page, tool) {
   await redo.click();
   await track.waitFor();
   await page.getByRole("button", { name: "+ Section" }).click();
-  const section = page.getByRole("button", { name: /Section 1/ });
+  const section = page.getByTestId("arrangement").getByRole("button", { name: /Section 1/ });
   await section.waitFor();
   await undo.click();
   await section.waitFor({ state: "detached" });

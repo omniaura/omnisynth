@@ -4,7 +4,7 @@ import type { ProviderInfo } from "../../shared/ipc";
 import { errorMessage } from "../../shared/errors";
 import { agentPrompt } from "../agent/agent-run";
 import { hasMusic } from "../agent/tools";
-import { strudel } from "../engine/strudel";
+import { DEFAULT_STRUDEL, strudel } from "../engine/strudel";
 import { sanitizeSettings, store } from "../stores/app";
 import { preferredProvider, titleFrom, wantsStarter } from "./run";
 
@@ -45,8 +45,12 @@ test("a song is named after what was asked for", () => {
 });
 
 test("a new install counts as empty even though it comes with a Strudel demo", () => {
-  assert.ok(strudel.code().trim(), "a fresh project is not blank");
+  // Other test files share this state, so put it in place rather than assume it.
+  const before = strudel.code();
+  strudel.setCode(DEFAULT_STRUDEL);
+  assert.ok(strudel.code().trim(), "the demo is real code");
   assert.equal(hasMusic(), false);
+  strudel.setCode(before);
 });
 
 test("a request for music starts playing at once and a question does not", () => {

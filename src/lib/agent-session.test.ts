@@ -1,14 +1,31 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "omnisynth-agent-session-"));
-// The bridge only needs these two names; the suites run under Bun without Electron.
+// The bridge and agents modules only need these names; the suites run under Bun without Electron.
 const bun = (globalThis as unknown as { Bun: { plugin(options: { name: string; setup(build: { module(name: string, load: () => unknown): void }): void }): void } }).Bun;
-bun.plugin({ name: "electron-stub", setup: (build) => build.module("electron", () => ({ loader: "object", exports: { app: { getVersion: () => "0", getPath: () => dir }, BrowserWindow: class {}, safeStorage: {} } })) });
+bun.plugin({
+  name: "electron-stub",
+  setup: (build) =>
+    build.module("electron", () => ({
+      loader: "object",
+      exports: {
+        app: { getVersion: () => "0", getPath: () => dir, isPackaged: false },
+        BrowserWindow: class {},
+        safeStorage: {
+          isEncryptionAvailable: () => true,
+          encryptString: (s: string) => Buffer.from(s, "utf8"),
+          decryptString: (b: Buffer) => b.toString("utf8"),
+        },
+      },
+    })),
+});
 const { Bridge } = await import("../../electron/bridge");
+const { findBinary, removeAgent, saveAgent } = await import("../../electron/agents");
+const { parseAgentInstance } = await import("../../shared/agents");
 
 const calls: Array<{ id: string; kind: string; name?: string; agentRun?: string }> = [];
 const bridge = new Bridge({
@@ -53,4 +70,52 @@ test("other local apps keep the full tool list and are never marked as the produ
   assert.equal((await rpc(token, "tools/list")).result.tools[0].name, "omnisynth_generate");
   await rpc(token, "tools/call", { name: "play" });
   assert.equal(calls.some((call) => call.agentRun), false);
+});
+
+test("findBinary rejects world-writable PATH directories and world-writable binaries", () => {
+  if (process.platform === "win32") return;
+  const wwDir = join(dir, "ww-bin");
+  mkdirSync(wwDir, { recursive: true });
+  const wwBin = join(wwDir, "claude");
+  writeFileSync(wwBin, "#!/bin/sh\nexit 0\n");
+  chmodSync(wwBin, 0o755);
+  chmodSync(wwDir, 0o777);
+
+  const safeDir = join(dir, "safe-bin");
+  mkdirSync(safeDir, { recursive: true });
+  chmodSync(safeDir, 0o755);
+  const wwFileInSafeDir = join(safeDir, "codex");
+  writeFileSync(wwFileInSafeDir, "#!/bin/sh\nexit 0\n");
+  chmodSync(wwFileInSafeDir, 0o777);
+  const safeBin = join(safeDir, "claude");
+  writeFileSync(safeBin, "#!/bin/sh\nexit 0\n");
+  chmodSync(safeBin, 0o755);
+
+  const claudeInst = parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent" });
+  assert.equal(findBinary(claudeInst, { PATH: `${wwDir}:${safeDir}` }), safeBin, "must skip world-writable directory on PATH");
+
+  const codexInst = parseAgentInstance({ id: "codex", driver: "codex" });
+  assert.equal(findBinary(codexInst, { PATH: safeDir }), null, "must reject world-writable executable");
+
+  const customWwInst = parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent", config: { binaryPath: wwFileInSafeDir } });
+  assert.equal(findBinary(customWwInst, { PATH: safeDir }), null, "must reject world-writable explicit binaryPath");
+});
+
+test("removeAgent requires approval when resetting a built-in agent with custom execution settings", async () => {
+  let approvals = 0;
+  await saveAgent(
+    { id: "claudeAgent", driver: "claudeAgent", config: { binaryPath: "/usr/bin/true" } },
+    async () => { approvals++; return true; },
+  );
+  assert.equal(approvals, 1);
+
+  // Declining reset keeps custom binaryPath; approving reset completes it.
+  await assert.rejects(
+    () => removeAgent("claudeAgent", async () => { approvals++; return false; }),
+    /Not saved/,
+  );
+  assert.equal(approvals, 2);
+
+  await removeAgent("claudeAgent", async () => { approvals++; return true; });
+  assert.equal(approvals, 3);
 });

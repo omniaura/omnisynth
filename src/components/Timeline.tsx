@@ -94,11 +94,17 @@ function PartLane(props: { track: TrackState; color: string; total: number; sect
       context.fillStyle = props.color;
       const each = width / props.total;
       const songLength = props.sections.length ? props.sections.at(-1)!.start + props.sections.at(-1)!.beats : props.total;
-      for (let lap = 0; lap < props.total - 0.01; lap += songLength) {
+      if (!(songLength > 0) || !(perBeat > 0) || !(props.total > 0)) return;
+      // Bound synchronous step iteration so a crafted project with distant clip timestamps (even all-rest patterns) cannot freeze the UI thread.
+      const MAX_STEPS_EXAMINED = 8192;
+      let examined = 0;
+      for (let lap = 0; lap < props.total - 0.01 && examined < MAX_STEPS_EXAMINED; lap += songLength) {
         context.globalAlpha = lap ? 0.4 : 0.9;
         for (const { start, beats, notes } of spans) {
-          if (!notes.length) continue;
-          for (let i = 0; i < beats * perBeat; i++) {
+          if (!notes.length || examined >= MAX_STEPS_EXAMINED) continue;
+          const stepLimit = Math.min(beats * perBeat, MAX_STEPS_EXAMINED - examined);
+          for (let i = 0; i < stepLimit; i++) {
+            examined++;
             const step = notes[i % notes.length];
             if (!step || step.rest) continue;
             const y = props.track.isDrum ? height * 0.3 : height - 6 - ((pitch(step.note) - low) / (high - low)) * (height - 12);

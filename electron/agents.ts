@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import {
-  agentProviderId, changesExecution, DRIVER_INFO, MAX_AGENT_INSTANCES, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances,
+  AGENT_DRIVERS, agentProviderId, changesExecution, DRIVER_INFO, MAX_AGENT_INSTANCES, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances,
   type AgentHealth, type AgentInstance, type AgentRunRequest, type AgentStatus,
 } from "../shared/agents.ts";
 import type { ProviderInfo } from "../shared/ipc";
@@ -36,7 +36,15 @@ const all = () => withDefaultInstances(load());
 function executable(path: string): boolean {
   try {
     accessSync(path, constants.X_OK);
-    return statSync(path).isFile();
+    const st = statSync(path);
+    return st.isFile() && (process.platform === "win32" || (st.mode & 0o002) === 0);
+  } catch { return false; }
+}
+
+function safePathDir(dir: string): boolean {
+  try {
+    const st = statSync(dir);
+    return st.isDirectory() && (process.platform === "win32" || (st.mode & 0o002) === 0);
   } catch { return false; }
 }
 
@@ -47,6 +55,7 @@ export function findBinary(instance: AgentInstance, env: NodeJS.ProcessEnv): str
   // A Finder launch can miss these when the login shell could not be read in time.
   const usual = env.HOME ? [join(env.HOME, ".local/bin"), join(env.HOME, ".bun/bin"), "/opt/homebrew/bin", "/usr/local/bin"] : [];
   for (const dir of [...(env.PATH ?? "").split(delimiter).filter((entry) => entry.startsWith("/") || /^[a-zA-Z]:/.test(entry)), ...usual]) {
+    if (!safePathDir(dir)) continue;
     for (const name of names) if (executable(join(dir, name))) return join(dir, name);
   }
   return null;
@@ -105,22 +114,41 @@ export async function agentProviders(): Promise<ProviderInfo[]> {
   }));
 }
 
+let saveQueue: Promise<void> = Promise.resolve();
+
 /** `approve` shows the exact program before OmniSynth will ever run something other than a built-in agent's own command. */
-export async function saveAgent(raw: unknown, approve: (instance: AgentInstance) => Promise<boolean>): Promise<void> {
-  const parsed = parseAgentInstance(raw);
-  const previous = all().find((instance) => instance.id === parsed.id);
-  if (previous && previous.driver !== parsed.driver) throw new Error("That id belongs to another provider");
-  const next = restoreRedacted(parsed, previous);
-  if (changesExecution(next, previous) && !await approve(next)) throw new Error("Not saved");
-  const stored = load().filter((instance) => instance.id !== next.id);
-  if (stored.length >= MAX_AGENT_INSTANCES) throw new Error(`OmniSynth keeps at most ${MAX_AGENT_INSTANCES} providers`);
-  setSecret(STORE_KEY, JSON.stringify([...stored, next]));
-  checks.delete(next.id);
+export function saveAgent(raw: unknown, approve: (instance: AgentInstance) => Promise<boolean>): Promise<void> {
+  const work = async () => {
+    const parsed = parseAgentInstance(raw);
+    const previous = all().find((instance) => instance.id === parsed.id);
+    if (previous && previous.driver !== parsed.driver) throw new Error("That id belongs to another provider");
+    const next = restoreRedacted(parsed, previous);
+    if (changesExecution(next, previous) && !await approve(next)) throw new Error("Not saved");
+    const stored = load().filter((instance) => instance.id !== next.id);
+    if (stored.length >= MAX_AGENT_INSTANCES) throw new Error(`OmniSynth keeps at most ${MAX_AGENT_INSTANCES} providers`);
+    setSecret(STORE_KEY, JSON.stringify([...stored, next]));
+    checks.delete(next.id);
+  };
+  const next = saveQueue.then(work, work);
+  saveQueue = next.catch(() => undefined);
+  return next;
 }
 
-export function removeAgent(id: string): void {
-  setSecret(STORE_KEY, JSON.stringify(load().filter((instance) => instance.id !== id)));
-  checks.delete(id);
+export function removeAgent(id: string, approve?: (instance: AgentInstance) => Promise<boolean>): Promise<void> {
+  const work = async () => {
+    const previous = load().find((instance) => instance.id === id);
+    if (!previous) return;
+    const isBuiltIn = (AGENT_DRIVERS as readonly string[]).includes(id) && id !== "acp";
+    if (isBuiltIn && approve) {
+      const next = withDefaultInstances(load().filter((instance) => instance.id !== id)).find((instance) => instance.id === id);
+      if (next && changesExecution(next, previous) && !await approve(next)) throw new Error("Not saved");
+    }
+    setSecret(STORE_KEY, JSON.stringify(load().filter((instance) => instance.id !== id)));
+    checks.delete(id);
+  };
+  const next = saveQueue.then(work, work);
+  saveQueue = next.catch(() => undefined);
+  return next;
 }
 
 const running = new Map<string, AbortController>();

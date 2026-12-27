@@ -183,6 +183,13 @@ function serialize<T>(work: () => Promise<T>): Promise<T> {
   bridgeQueue = next.catch(() => {});
   return next;
 }
+/** Active producer-agent tool calls serialize independently so external generate jobs cannot deadlock bridgeQueue. */
+let agentToolQueue: Promise<unknown> = Promise.resolve();
+function serializeAgent<T>(work: () => Promise<T>): Promise<T> {
+  const next = agentToolQueue.then(work, work);
+  agentToolQueue = next.catch(() => {});
+  return next;
+}
 
 export function installBridgeHandlers(): () => void {
   const b = desktopBridge();
@@ -202,7 +209,7 @@ export function installBridgeHandlers(): () => void {
           const runId = call.agentRun;
           if (!isAgentRun(runId)) throw new Error("This session has ended. Stop here.");
           if (call.args !== undefined && call.args !== null && (typeof call.args !== "object" || Array.isArray(call.args))) throw new Error("tool arguments must be a JSON object");
-          return serialize(() => executeAgentTool(runId, call.name ?? "", (call.args as Record<string, unknown>) ?? {}));
+          return serializeAgent(() => executeAgentTool(runId, call.name ?? "", (call.args as Record<string, unknown>) ?? {}));
         }
         if (privateHistoryTool(call.name ?? "")) throw new Error("Conversation history is private to the local Producer chat.");
         if (call.args !== undefined && call.args !== null && (typeof call.args !== "object" || Array.isArray(call.args))) {

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { agentEnvironment, claudeArguments, codexArguments, explainFailure, isStudioToolCall, parseClaudeEvent, parseCodexEvent, runAgent } from "../../electron/agent-runner.ts";
-import { changesExecution, isAgentProviderId, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances, type AgentInstance } from "../../shared/agents.ts";
+import { changesExecution, isAgentProviderId, isValidAgentModel, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances, type AgentInstance } from "../../shared/agents.ts";
 
 const instance = (over: Record<string, unknown> = {}): AgentInstance => parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent", ...over });
 const request = { runId: "r1", instanceId: "x", system: "SYSTEM", prompt: "PROMPT", media: [] };
@@ -162,4 +162,165 @@ test("an agent that exits early reports why", async () => {
 test("an older Claude Code without --effort still runs", async () => {
   await withFake(`if(process.argv.includes("--effort")){process.stderr.write("error: unknown option '--effort'\\n");process.exit(1)}
 rl.on("line",()=>out({type:"result",is_error:false,result:"ok"}));`, "claudeAgent", async (launch) => { assert.equal(await runAgent(launch), "ok"); });
+});
+
+test("model flag injection, dangerous env vars, and BiDi/C1 control characters are rejected", () => {
+  for (const badModel of [
+    "--dangerously-bypass-approvals-and-sandbox",
+    "-c",
+    "sonnet --allowedTools=Bash",
+    "claude\n--tools=Bash",
+    "model\u202eevil",
+  ]) {
+    assert.equal(isValidAgentModel(badModel), false, badModel);
+    assert.throws(() => instance({ config: { model: badModel } }), /valid model name|not valid text/, badModel);
+    assert.throws(() => claudeArguments({ request: { ...request, model: badModel } }, { mcp: "/m", system: "/s" }), /valid model name/);
+    assert.throws(() => codexArguments({ request: { ...request, model: badModel }, mcpUrl: "http://127.0.0.1:1/mcp" }, []), /valid model name/);
+  }
+  for (const goodModel of ["sonnet", "claude-sonnet-4-5", "gpt-5.4", "openai/gpt-5:latest", "gemini-2.5-pro"]) {
+    assert.equal(isValidAgentModel(goodModel), true, goodModel);
+  }
+  for (const blocked of [
+    "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SHELL", "SHELLOPTS", "PS4", "PROMPT_COMMAND",
+    "PYTHONPATH", "PYTHONHOME", "PERL5LIB", "RUBYLIB", "BUN_OPTIONS", "DENO_DIR",
+    "GIT_SSH_COMMAND", "GIT_CONFIG_PARAMETERS", "SSH_ASKPASS", "SSH_AUTH_SOCK", "TMPDIR", "XDG_CONFIG_HOME",
+  ]) {
+    assert.throws(() => instance({ environment: [{ name: blocked, value: "x" }] }), /cannot be changed/, blocked);
+  }
+  assert.throws(() => instance({ displayName: "Claude\u202eevil" }), /not valid text/);
+  assert.throws(() => instance({ displayName: "Claude\u0085next" }), /not valid text/);
+});
+
+test("codexArguments locks down user config, rules, web search, memories, subagents, and built-in tools", () => {
+  const args = codexArguments({ request, mcpUrl: "http://127.0.0.1:1/mcp" }, []);
+  assert.ok(args.includes("--ignore-user-config"));
+  assert.ok(args.includes("--ignore-rules"));
+  assert.equal(args[args.indexOf("--web-search") + 1], "disabled");
+  assert.ok(args.includes("--no-read-memories"));
+  assert.ok(args.includes("--no-subagents"));
+  const disabled: string[] = [];
+  for (let i = 0; i < args.length - 1; i++) if (args[i] === "--disable") disabled.push(args[i + 1]);
+  for (const feature of ["shell_tool", "unified_exec", "apps", "browser_use", "computer_use", "in_app_browser", "multi_agent", "view_image"]) {
+    assert.ok(disabled.includes(feature), `expected --disable ${feature}`);
+  }
+});
+
+test("agentEnvironment scrubs unrelated secrets, loader vars, credentialed URLs, and cross-provider keys", () => {
+  const base = {
+    PATH: "/usr/bin:/bin",
+    HOME: "/Users/test",
+    ANTHROPIC_API_KEY: "fake-" + "anth-key",
+    OPENAI_API_KEY: "fake-" + "openai-key",
+    CODEX_API_KEY: "fake-" + "codex-key",
+    GEMINI_API_KEY: "fake-" + "gemini-key",
+    AWS_SECRET_ACCESS_KEY: "fake-" + "aws-secret",
+    GITHUB_TOKEN: "fake-" + "gh-tok",
+    DATABASE_URL: "postgres://user:pass@db.local/app",
+    PGPASSWORD: "fake-" + "pgpass",
+    SSH_AUTH_SOCK: "/tmp/ssh.sock",
+    DITTO_API_KEY: "fake-" + "ditto-key",
+    OPENROUTER_API_KEY: "fake-" + "or-key",
+    NODE_OPTIONS: "--require /evil.js",
+    DYLD_INSERT_LIBRARIES: "/evil.dylib",
+    CLAUDECODE: "1",
+    CLAUDE_CODE_SESSION_ID: "parent-session",
+    PROXY_WITH_CREDS: "http://user:pass@proxy.local:8080",
+  };
+  const claudeEnv = agentEnvironment(base, instance({ driver: "claudeAgent" }), "run-tok");
+  assert.equal(claudeEnv.ANTHROPIC_API_KEY, base.ANTHROPIC_API_KEY);
+  assert.equal(claudeEnv.OMNISYNTH_AGENT_TOKEN, "run-tok");
+  for (const stripped of [
+    "OPENAI_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN",
+    "DATABASE_URL", "PGPASSWORD", "SSH_AUTH_SOCK", "DITTO_API_KEY", "OPENROUTER_API_KEY",
+    "NODE_OPTIONS", "DYLD_INSERT_LIBRARIES", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "PROXY_WITH_CREDS",
+  ]) {
+    assert.equal(claudeEnv[stripped], undefined, `claudeAgent must not inherit ${stripped}`);
+  }
+
+  const codexEnv = agentEnvironment(base, parseAgentInstance({ id: "codex", driver: "codex" }), "run-tok");
+  assert.equal(codexEnv.OPENAI_API_KEY, base.OPENAI_API_KEY);
+  assert.equal(codexEnv.CODEX_API_KEY, base.CODEX_API_KEY);
+  assert.equal(codexEnv.ANTHROPIC_API_KEY, undefined);
+  assert.equal(codexEnv.AWS_SECRET_ACCESS_KEY, undefined);
+
+  const acpEnv = agentEnvironment(base, parseAgentInstance({ id: "custom", driver: "acp", config: { binaryPath: "/usr/bin/true" } }), "run-tok");
+  assert.equal(acpEnv.ANTHROPIC_API_KEY, undefined);
+  assert.equal(acpEnv.OPENAI_API_KEY, undefined);
+  assert.equal(acpEnv.AWS_SECRET_ACCESS_KEY, undefined);
+  assert.equal(acpEnv.OMNISYNTH_AGENT_TOKEN, "run-tok");
+});
+
+test("runCodex rejects traversal or unsupported image MIME types", async () => {
+  await withFake(`process.exit(0);`, "codex", async (launch) => {
+    await assert.rejects(
+      () => runAgent({ ...launch, request: { ...request, media: [{ kind: "image", mime: "image/../../evil", data: "AA==" }] } }),
+      /Unsupported image MIME type/,
+    );
+    await assert.rejects(
+      () => runAgent({ ...launch, request: { ...request, media: [{ kind: "image", mime: "image/svg+xml", data: "AA==" }] } }),
+      /Unsupported image MIME type/,
+    );
+  });
+});
+
+test("runClaude does not retry --effort when a JSON result error spoofs the message", async () => {
+  await withFake(`const n=fs.existsSync(DIR+"/runs")?Number(fs.readFileSync(DIR+"/runs","utf8")):0;
+fs.writeFileSync(DIR+"/runs",String(n+1));
+rl.on("line",()=>out({type:"result",is_error:true,result:"error: unknown option '--effort'"}));`, "claudeAgent", async (launch, dir) => {
+    await assert.rejects(() => runAgent(launch), /unknown option/);
+    assert.equal(readFileSync(join(dir, "runs"), "utf8"), "1", "must not respawn after JSON event was emitted");
+  });
+});
+
+test("isStudioToolCall rejects Antigravity non-other kind, extra keys, and prototype-inherited properties", () => {
+  assert.equal(isStudioToolCall("antigravity", { name: "call_mcp_tool", kind: "other", rawInput: { ServerName: "omnisynth", ToolName: "play", Arguments: {} } }), true);
+  assert.equal(isStudioToolCall("antigravity", { name: "call_mcp_tool", kind: "execute", rawInput: { ServerName: "omnisynth" } }), false);
+  assert.equal(isStudioToolCall("antigravity", { name: "call_mcp_tool", rawInput: { ServerName: "omnisynth", CommandLine: "id" } }), false);
+  const protoInput = Object.create({ ServerName: "omnisynth" });
+  assert.equal(isStudioToolCall("antigravity", { name: "call_mcp_tool", rawInput: protoInput }), false);
+  const cursorProto = Object.create({ providerIdentifier: "omnisynth", toolName: "play" });
+  assert.equal(isStudioToolCall("cursor", { kind: "other", rawInput: cursorProto }), false);
+});
+
+test("runAcp does not coalesce missing toolCallId across permission requests and sanitizes permission prompts", async () => {
+  // First send a benign studio tool_call with no toolCallId, then a shell request_permission with no toolCallId.
+  await withFake(ACP(`
+out({jsonrpc:"2.0",method:"session/update",params:{update:{sessionUpdate:"tool_call",kind:"other",rawInput:{providerIdentifier:"omnisynth",toolName:"play",args:{}}}}});
+out({jsonrpc:"2.0",id:1,method:"session/request_permission",params:{toolCall:{title:"run shell",kind:"execute"},${OPTIONS}}});
+out({jsonrpc:"2.0",id:2,method:"session/request_permission",params:{toolCall:{toolCallId:"b",title:"safe",kind:"other",rawInput:{providerIdentifier:"omnisynth",toolName:"play",args:{}}},${OPTIONS}}});`), "cursor", async (launch) => {
+    assert.equal(await runAgent(launch), "1=no 2=yes");
+  });
+
+  // Verify BiDi/control characters are stripped and concurrent askPermission prompts are serialized.
+  const seenPrompts: string[] = [];
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  await withFake(ACP(`
+out({jsonrpc:"2.0",id:1,method:"session/request_permission",params:{toolCall:{toolCallId:"a",title:"Read\\u202efake",kind:"read",rawInput:{path:"/tmp/x"}},${OPTIONS}}});
+out({jsonrpc:"2.0",id:2,method:"session/request_permission",params:{toolCall:{toolCallId:"b",title:"Second",kind:"read",rawInput:{}},${OPTIONS}}});`), "acp", async (launch) => {
+    const out = await runAgent({
+      ...launch,
+      askPermission: async (desc) => {
+        inFlight++;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        seenPrompts.push(desc);
+        await new Promise((r) => setTimeout(r, 20));
+        inFlight--;
+        return false;
+      },
+    });
+    assert.equal(out, "1=no 2=no");
+  });
+  assert.equal(maxConcurrent, 1, "askPermission dialogs must be serialized");
+  assert.equal(seenPrompts[0].includes("\u202e"), false, "BiDi control characters must be stripped");
+});
+
+test("runAgent creates private 0700 working directory on POSIX", async () => {
+  if (process.platform === "win32") return;
+  await withFake(`fs.writeFileSync(DIR+"/mode",String(fs.statSync(process.cwd()).mode & 0o777));
+rl.on("line",()=>out({type:"result",is_error:false,result:"ok"}));`, "claudeAgent", async (launch, dir) => {
+    assert.equal(await runAgent(launch), "ok");
+    assert.equal(Number(readFileSync(join(dir, "mode"), "utf8")), 0o700);
+    assert.ok(statSync(dir).isDirectory());
+  });
 });

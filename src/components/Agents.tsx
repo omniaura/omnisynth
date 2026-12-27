@@ -39,7 +39,10 @@ function AgentForm(props: { value: AgentInstance; isNew: boolean; builtIn: boole
   }
   async function remove() {
     try { await bridge()!.agents.remove(form.id); props.done(); }
-    catch (cause) { setError(errorMessage(cause)); }
+    catch (cause) {
+      const message = errorMessage(cause);
+      if (message !== "Not saved") setError(message);
+    }
   }
 
   return <form class="agent-form" onSubmit={(event) => void save(event)} data-testid="agent-form">

@@ -93,6 +93,13 @@ export function formatProjectToolConfirm(
       `${networkNotice} Only approve links you trust. Playback and visuals will stay stopped until you run them.\n\n${display}`
     );
   }
+  if (name === "record_audio") {
+    const rawTrack = typeof args.track_id === "string" ? args.track_id.trim().slice(0, 80).replace(CONFIRM_CONTROL_AND_BIDI_RE, "") : "";
+    const rawMic = typeof args.microphone === "string" ? args.microphone.trim().slice(0, 120).replace(CONFIRM_CONTROL_AND_BIDI_RE, "") : "";
+    const target = rawTrack ? `track "${rawTrack}"` : "a recorded track";
+    const mic = rawMic ? ` using "${rawMic}"` : "";
+    return `${actor} wants to turn on your microphone and record onto ${target}${mic}. The recording stays on this Mac. Allow it?`;
+  }
   return null;
 }
 
@@ -582,9 +589,10 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     return ctx.loadSong(args.key, ctx.projectToolActor === "Producer");
   }
   if (name === "record_audio") {
-    if (ctx.projectToolActor === "Producer" && !producerMayRecord) {
-      if (typeof window === "undefined" || !window.confirm("Let the producer turn on your microphone when you ask it to record? The recording stays on this Mac.")) return "Error: the artist did not allow the microphone.";
-      producerMayRecord = true;
+    if (ctx.projectToolActor) {
+      if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
+        return "Error: the artist did not allow the microphone.";
+      }
     }
     return recordAudio(args);
   }
@@ -596,9 +604,6 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
   const apply = () => applyTool(name, args, ctx);
   return TONE_EDITS.has(name) ? editTone(apply) : apply();
 }
-
-/** Asked once each time OmniSynth is opened: a song or message must not be able to switch the microphone on by itself. */
-let producerMayRecord = false;
 
 async function recordAudio(args: Record<string, unknown>): Promise<string> {
   const wanted = typeof args.microphone === "string" ? args.microphone.trim().toLowerCase() : "";
@@ -623,6 +628,7 @@ async function recordAudio(args: Record<string, unknown>): Promise<string> {
  * when it is what they are working in.
  */
 export const hasMusic = (): boolean => engine.tracks.size > 0
+  || engine.deck.tracks.length > 0
   || (strudel.selected() === "strudel" && Boolean(strudel.code().trim()) && strudel.code().trim() !== DEFAULT_STRUDEL.trim());
 
 /** Shared by the first message, the mood buttons, the producer and `omnisynth call play_starter`. */

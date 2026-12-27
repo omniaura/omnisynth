@@ -4,7 +4,13 @@ import { MAX_TAKE_SECONDS } from "../../shared/audio-track";
 /** Raw microphone capture on the music's own audio clock, so a take can be placed to the sample. */
 
 const WORKLET = `registerProcessor("omnisynth-capture", class extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.stopped = false;
+    this.port.onmessage = () => { this.stopped = true; };
+  }
   process(inputs) {
+    if (this.stopped) return false;
     const channels = inputs[0];
     if (channels.length) this.port.postMessage({ frame: currentFrame, channels: channels.map((c) => c.slice()) });
     return true;
@@ -37,22 +43,35 @@ const loaded = new WeakSet<object>();
 
 export interface CapturedBlock { frame: number; channels: Float32Array[] }
 
+export const MAX_ASSEMBLED_SAMPLES = MAX_TAKE_SECONDS * 192_000;
+
 /**
  * Join captured blocks into one take. The browser skips blocks when a device
  * hiccups, so each is placed by its own timestamp and gaps stay silent;
  * joining them end to end would pull the rest of the performance early.
  */
-export function assemble(blocks: CapturedBlock[]): Int16Array {
-  if (!blocks.length) return new Int16Array(0);
-  const first = blocks[0].frame;
+export function assemble(blocks: CapturedBlock[], maxSamples = MAX_ASSEMBLED_SAMPLES): Int16Array {
+  const valid = blocks.filter(({ frame, channels }) => Number.isFinite(frame) && Array.isArray(channels) && channels.length > 0 && channels[0].length > 0);
+  if (!valid.length) return new Int16Array(0);
+  const limit = Number.isFinite(maxSamples) && maxSamples > 0 ? Math.min(MAX_ASSEMBLED_SAMPLES, Math.floor(maxSamples)) : MAX_ASSEMBLED_SAMPLES;
+  const first = valid[0].frame;
   // Wireless receivers often put each transmitter on its own side; keep the side being used.
   const energy = [0, 0];
-  for (const { channels } of blocks) channels.slice(0, 2).forEach((channel, side) => { for (const value of channel) energy[side] += value * value; });
+  for (const { channels } of valid) channels.slice(0, 2).forEach((channel, side) => { for (const value of channel) energy[side] += value * value; });
   const side = energy[1] > energy[0] * 1.5 ? 1 : 0;
-  const samples = new Int16Array(blocks.reduce((end, { frame, channels }) => Math.max(end, frame - first + channels[0].length), 0));
-  for (const { frame, channels } of blocks) {
-    let at = frame - first;
-    for (const value of channels[side] ?? channels[0]) samples[at++] = Math.round(Math.max(-1, Math.min(1, value)) * 32767);
+  let total = 0;
+  for (const { frame, channels } of valid) {
+    const start = Math.floor(frame - first);
+    if (start < 0 || start >= limit) continue;
+    total = Math.max(total, Math.min(limit, start + channels[0].length));
+  }
+  const samples = new Int16Array(total);
+  for (const { frame, channels } of valid) {
+    const start = Math.floor(frame - first);
+    if (start < 0 || start >= total) continue;
+    const channel = channels[side] ?? channels[0];
+    const end = Math.min(total - start, channel.length);
+    for (let i = 0; i < end; i++) samples[start + i] = Math.round(Math.max(-1, Math.min(1, channel[i])) * 32767);
   }
   return samples;
 }
@@ -104,7 +123,7 @@ export async function openInput(context: Tone.BaseContext, deviceId: string | un
         recording = false;
         if (!blocks.length) return null;
         const start = blocks[0].frame / context.sampleRate;
-        const samples = assemble(blocks);
+        const samples = assemble(blocks, MAX_TAKE_SECONDS * context.sampleRate);
         blocks = [];
         return { start, sampleRate: context.sampleRate, samples, inputLatency: (track.getSettings() as { latency?: number }).latency ?? 0, truncated };
       },
@@ -112,9 +131,12 @@ export async function openInput(context: Tone.BaseContext, deviceId: string | un
       close() {
         track.removeEventListener("ended", onLost);
         node.port.onmessage = null;
+        try { node.port.postMessage("stop"); } catch { /* port already closed */ }
+        try { node.port.close(); } catch { /* ignore */ }
         recording = false;
         blocks = [];
         source.disconnect();
+        node.disconnect();
         through.disconnect();
         stopStream();
       },

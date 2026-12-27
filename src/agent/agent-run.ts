@@ -13,9 +13,13 @@ import { executeTool, type ToolContext } from "./tools";
  * bridge, and each call lands in executeAgentTool below.
  */
 
+const MAX_AGENT_TOOL_CALLS = 200;
+
 interface ActiveRun {
   runId: string;
   allowHistory: boolean;
+  feedbackOpened: boolean;
+  toolCalls: number;
   handle: RunHandle;
   ctx: ToolContext;
   onEvent: (event: RunEvent) => void;
@@ -70,7 +74,7 @@ export async function produceWithAgent(opts: {
   const { system, prompt } = agentPrompt(messages, await attachmentNotes(opts.attachments));
   if (opts.handle.cancelled) throw new Error("cancelled");
   const runId = newRequestId();
-  const run: ActiveRun = { runId, allowHistory: opts.allowHistory, handle: opts.handle, ctx: opts.ctx, onEvent: opts.onEvent };
+  const run: ActiveRun = { runId, allowHistory: opts.allowHistory, feedbackOpened: false, toolCalls: 0, handle: opts.handle, ctx: opts.ctx, onEvent: opts.onEvent };
   active = run;
   const cancel = opts.handle.cancel;
   opts.handle.cancel = () => {
@@ -117,13 +121,29 @@ export function agentTools(runId: string) {
 export async function executeAgentTool(runId: string, name: string, args: Record<string, unknown>): Promise<string> {
   const run = active;
   if (!run || run.runId !== runId || run.handle.cancelled) throw new Error("This session has ended. Stop here.");
-  if (!run.allowHistory && EXTERNAL_JOB_BLOCKED_TOOLS.has(name)) throw new Error("This tool is unavailable in an external song job.");
+  if (run.toolCalls >= MAX_AGENT_TOOL_CALLS) throw new Error("Too many tool calls in a single run.");
+  const allowed = orchestrateToolsForSession(run.allowHistory).some((tool) => tool.function.name === name);
+  if (!allowed) {
+    throw new Error(
+      !run.allowHistory && (EXTERNAL_JOB_BLOCKED_TOOLS.has(name) || name === feedback.definition.function.name)
+        ? "This tool is unavailable in an external song job."
+        : "Unknown tool.",
+    );
+  }
+  run.toolCalls++;
   run.onEvent({ type: "tool_call", text: describeCall(name, args), tool: name, label: partLabel(args) });
   let result: string;
   try {
-    result = name === feedback.definition.function.name
-      ? feedback.execute(args)
-      : await executeTool(name, args, { ...run.ctx, projectToolActor: "Producer" });
+    if (name === feedback.definition.function.name) {
+      if (run.feedbackOpened) {
+        result = "Error: Feedback form was already opened during this run.";
+      } else {
+        result = feedback.execute(args);
+        run.feedbackOpened = true;
+      }
+    } else {
+      result = await executeTool(name, args, { ...run.ctx, projectToolActor: "Producer" });
+    }
   } catch (error) {
     result = `Error: ${errorMessage(error)}`;
   }

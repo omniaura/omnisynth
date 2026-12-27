@@ -9979,7 +9979,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     } else {
       text = decodeSvgBytesStrictUtf8(bytes);
     }
-    if (text === null) return { ok: true };
+    if (text === null) return { ok: false };
     try {
       assertSafeCssDataImages(text, "CSS Blob", maxDim);
       return { ok: true };

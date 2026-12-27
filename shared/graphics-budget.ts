@@ -9955,7 +9955,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   };
 
   const inspectEmptyMimeCssCandidate = (bytes: Uint8Array): { ok: true } | { ok: false } => {
-    if (bytes.length === 0 || bytes.length > MAX_SVG_INSPECT_BYTES) return { ok: true };
+    if (bytes.length === 0) return { ok: true };
+    if (bytes.length > MAX_SVG_INSPECT_BYTES) return { ok: false };
     let text: string | null = null;
     if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe && _sharedUtf16LeDecoder && _tdDecode) {
       try {
@@ -10185,7 +10186,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const headKind = classifyBlobHead(headSlice, mimeType);
     if (headKind === "safe") {
       const trimmedMime = _ReflectApply(_StringTrim, mimeType, []) as string;
-      if (trimmedMime === "" && totalBytes <= MAX_SVG_INSPECT_BYTES) {
+      if (trimmedMime === "") {
+        if (totalBytes > MAX_SVG_INSPECT_BYTES) {
+          return { cleanParts, verdict: "blocked" };
+        }
         let payloadBuf: Uint8Array;
         if (byteViews.length === 1) {
           payloadBuf = byteViews[0];
@@ -10460,7 +10464,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               const headBytes = new _Uint8Array(headAb);
               const headKind = classifyBlobHead(headBytes, mime);
               if (headKind === "safe") {
-                if ((_ReflectApply(_StringTrim, mime, []) as string) === "" && sz <= MAX_SVG_INSPECT_BYTES) {
+                if ((_ReflectApply(_StringTrim, mime, []) as string) === "") {
+                  if (sz > MAX_SVG_INSPECT_BYTES) {
+                    _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
+                    return b;
+                  }
                   const fullP = readBoundedBlobForInspect(b, MAX_SVG_INSPECT_BYTES, label);
                   return safePromiseThen(
                     fullP,

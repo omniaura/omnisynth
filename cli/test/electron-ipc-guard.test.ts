@@ -18445,7 +18445,7 @@ test("Pass 61: Array.prototype/iterator bypasses, WebGL1 bufferData, Canvas2D dr
 
         // Graphics Blob URL byte cap and epoch revocation.
         const gfxGuards = installGraphicsAllocationGuards();
-        const bigBlob = new Blob([new Uint8Array(32 * 1024 * 1024)]);
+        const bigBlob = new Blob([new Uint8Array(32 * 1024 * 1024)], { type: "application/octet-stream" });
         const urls = [];
         for (let i = 0; i < Math.floor(MAX_LIVE_BLOB_URL_BYTES / (32 * 1024 * 1024)); i++) {
           urls.push(globalThis.URL.createObjectURL(bigBlob));
@@ -22537,8 +22537,13 @@ test("Pass 88: CSS addRule split bypass, CSS null/surrogate/out-of-range hex esc
     }
     globalThis.Blob = MockBlob;
     globalThis.CSSStyleSheet = MockCSSStyleSheet;
+    class MockResponse {
+      constructor(blob) { this._blob = blob; }
+      async blob() { return this._blob; }
+    }
+    globalThis.Response = MockResponse;
     URL.createObjectURL = () => "blob:mock/1";
-    const { installGraphicsAllocationGuards } = await import("./shared/graphics-budget.ts");
+    const { installGraphicsAllocationGuards, MAX_SVG_INSPECT_BYTES } = await import("./shared/graphics-budget.ts");
     installGraphicsAllocationGuards();
 
     const sheet = new CSSStyleSheet();
@@ -22576,6 +22581,14 @@ test("Pass 88: CSS addRule split bypass, CSS null/surrogate/out-of-range hex esc
     assert.throws(() => URL.createObjectURL(plainCss.slice(0)), RangeError, "slice(0) dropping MIME to empty must not inherit safe verdict");
     assert.throws(() => URL.createObjectURL(plainCss.slice(0, plainCss.size, "")), RangeError, "slice(..., '') retyping to empty must not inherit safe verdict");
     assert.throws(() => URL.createObjectURL(new Blob([plainCss])), RangeError, "new Blob([plain]) retyping to empty must not inherit safe verdict");
+
+    // Oversized (> MAX_SVG_INSPECT_BYTES) empty-MIME Blobs must fail closed in both sync new Blob() and async Response.blob().
+    const paddedImport = " ".repeat(MAX_SVG_INSPECT_BYTES + 32) + '@import url("blob:https://example.invalid/padded");';
+    const oversizedEmptyBlob = new Blob([paddedImport], { type: "" });
+    assert.throws(() => URL.createObjectURL(oversizedEmptyBlob), RangeError, "oversized empty-MIME Blob must fail closed");
+    const rawOversizedEmpty = new MockBlob([paddedImport], { type: "" });
+    const asyncOversizedEmpty = await new Response(rawOversizedEmpty).blob();
+    assert.throws(() => URL.createObjectURL(asyncOversizedEmpty), RangeError, "async Response.blob() oversized empty-MIME Blob must fail closed");
   `;
   execFileSync(process.execPath, ["--input-type=module", "-e", domGuardScript], {
     cwd: process.cwd(),
@@ -22726,6 +22739,19 @@ test("Pass 88: CSS addRule split bypass, CSS null/surrogate/out-of-range hex esc
         data: { version: 3, blob: "a".repeat(17 * 1024 * 1024) },
       })({ action: "edition", id: "share-1" }),
     /exceeds 16 MB/,
+  );
+  // Wide payload under 16 MB that exhausts the 2,000,000-step traversal cap must report complexity, not 16 MB overflow.
+  const wideNulls = new Array(1_050_000).fill(null);
+  await assert.rejects(
+    () =>
+      makeEditionController({
+        clientId: "omnisynth-15ab81",
+        format: "music.omnisynth.project",
+        title: "Track",
+        handle: "alice",
+        data: { version: 3, arr: wideNulls },
+      })({ action: "edition", id: "share-1" }),
+    /maximum JSON complexity/,
   );
 
   // 6. sanitizeCliText / sanitizeCliBlock (and cli/render.ts re-export) strip Unicode BiDi controls & LS/PS.

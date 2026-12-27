@@ -1,5 +1,5 @@
 import type { PendingSignIn } from "@heyditto/sdk/artifacts";
-import { LOOP, PROJECT, assertBoundedJsonValue, loopSchema, privateProjectData } from "../shared/loops.ts";
+import { LOOP, PROJECT, loopSchema, measureJsonBounds, privateProjectData } from "../shared/loops.ts";
 import { EDITION_HANDLE_RE, maxBytes as MAX_EDITION_BYTES } from "../shared/project.ts";
 import type { ArtifactRequest } from "../shared/ipc.ts";
 
@@ -203,11 +203,10 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
         ) {
           throw Error("Expected an OmniSynth project edition.");
         }
-        try {
-          assertBoundedJsonValue(doc, MAX_EDITION_BYTES);
-        } catch {
-          throw Error("Project edition exceeds 16 MB.");
-        }
+        const measured = measureJsonBounds(doc, MAX_EDITION_BYTES);
+        if (measured === "too-large") throw Error("Project edition exceeds 16 MB.");
+        if (measured === "too-complex") throw Error("Project edition exceeds maximum JSON complexity.");
+        if (measured === "unsupported") throw Error("Expected an OmniSynth project edition.");
         return doc;
       }
       case "publish":

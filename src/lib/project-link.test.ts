@@ -129,6 +129,13 @@ test("Pass 88: parseProjectLink rejects leading dot/dash handles and producer/re
       Response.json({ handle: "alice", bio: "a".repeat(4001), links: [] });
     await assert.rejects(producer("@alice"));
 
+    // Profile without a bio field succeeds cleanly.
+    globalThis.fetch = async () =>
+      Response.json({ handle: "alice", links: [] });
+    const noBio = await producer("@alice");
+    assert.equal(noBio?.handle, "alice");
+    assert.equal(noBio?.bio, undefined);
+
     // Oversized edition response rejected by readPublicEdition.
     globalThis.fetch = async () =>
       new Response("{}", {

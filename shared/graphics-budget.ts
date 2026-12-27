@@ -11828,6 +11828,19 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       return false;
     }
   };
+  const isNativeInputElement = (el: unknown): boolean => {
+    if (!origElementLocalNameGet || !el || typeof el !== "object") return false;
+    try {
+      const local = _ReflectApply(
+        _StringToLowerCase,
+        _String(_ReflectApply(origElementLocalNameGet, el, [])),
+        [],
+      ) as string;
+      return local === "input";
+    } catch {
+      return false;
+    }
+  };
   const validateElementAttrValue = (el: unknown, attrName: string, rawVal: unknown): string | null => {
     if (isNativeMetaOrBaseElement(el)) {
       throw new _Error("Mutating <meta> or <base> attributes is disabled in untrusted frames.");
@@ -11837,6 +11850,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const localLower = colonIdx >= 0 ? (_ReflectApply(_StringSlice, lower, [colonIdx + 1]) as string) : lower;
     if (isNativeMediaElement(el) && (localLower === "src" || localLower === "poster")) {
       throw new _Error("Mutating <audio> or <video> media attributes is disabled in untrusted frames.");
+    }
+    if (localLower === "type" && isNativeInputElement(el)) {
+      const valStr = _String(rawVal);
+      const norm = _ReflectApply(_StringTrim, _ReflectApply(_StringToLowerCase, valStr, []), []) as string;
+      if (norm === "file") {
+        throw new _Error('Setting <input type="file"> is disabled in untrusted frames.');
+      }
+      return valStr;
     }
     if (
       localLower === "style" ||
@@ -11912,6 +11933,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       lower === "marker-mid" ||
       lower === "marker-end" ||
       lower === "rel" ||
+      lower === "type" ||
       lower === "src" ||
       lower === "srcset" ||
       lower === "href" ||
@@ -12596,6 +12618,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         ["markerStart", "marker-start"],
         ["markerMid", "marker-mid"],
         ["markerEnd", "marker-end"],
+        ["src", "src"],
       ];
       // Guard both CSSStyleDeclaration.prototype AND Chromium 136+ CSS sub-interface prototypes
       // (CSSStyleProperties.prototype shadows CSSStyleDeclaration.prototype on element.style and
@@ -12607,6 +12630,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         "CSSPageDescriptors",
         "CSSPositionTryDescriptors",
         "CSSKeyframeProperties",
+        "CSSFontFaceDescriptors",
       ] as const) {
         const subCtor = gRec[subName];
         if (typeof subCtor === "function") {

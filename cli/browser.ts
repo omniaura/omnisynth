@@ -200,6 +200,7 @@ export function initScript(seed: number): string {
   const _Number = Number;
   const _String = String;
   const _toLower = String.prototype.toLowerCase;
+  const _trim = String.prototype.trim;
   const _lastIndexOf = String.prototype.lastIndexOf;
   const _indexOf = String.prototype.indexOf;
   const _slice = String.prototype.slice;
@@ -589,6 +590,94 @@ export function initScript(seed: number): string {
   const origNodeTextContentGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "textContent")?.get : undefined;
   const origNodeParentElementGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "parentElement")?.get : undefined;
   const origNodeParentNodeGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "parentNode")?.get : undefined;
+  const origShadowRootHostGet = typeof ShadowRoot !== "undefined" ? _getOwnProp(ShadowRoot.prototype, "host")?.get : undefined;
+  if (typeof HTMLInputElement !== "undefined") {
+    const pickerDesc = _getOwnProp(HTMLInputElement.prototype, "showPicker");
+    if (pickerDesc && typeof pickerDesc.value === "function" && pickerDesc.configurable !== false) {
+      _defineProperty(HTMLInputElement.prototype, "showPicker", {
+        configurable: false,
+        writable: false,
+        enumerable: pickerDesc.enumerable !== undefined ? pickerDesc.enumerable : true,
+        value() { throw new Error("HTMLInputElement.prototype.showPicker is disabled in the render host."); },
+      });
+    }
+  }
+  if (typeof HTMLSelectElement !== "undefined") {
+    const pickerDesc = _getOwnProp(HTMLSelectElement.prototype, "showPicker");
+    if (pickerDesc && typeof pickerDesc.value === "function" && pickerDesc.configurable !== false) {
+      _defineProperty(HTMLSelectElement.prototype, "showPicker", {
+        configurable: false,
+        writable: false,
+        enumerable: pickerDesc.enumerable !== undefined ? pickerDesc.enumerable : true,
+        value() { throw new Error("HTMLSelectElement.prototype.showPicker is disabled in the render host."); },
+      });
+    }
+  }
+  const origInputTypeDesc = typeof HTMLInputElement !== "undefined" ? _getOwnProp(HTMLInputElement.prototype, "type") : undefined;
+  const origInputTypeGet = origInputTypeDesc && origInputTypeDesc.get;
+  if (origInputTypeDesc && origInputTypeDesc.get && origInputTypeDesc.set && origInputTypeDesc.configurable !== false) {
+    const origGet = origInputTypeDesc.get;
+    const origSet = origInputTypeDesc.set;
+    _defineProperty(HTMLInputElement.prototype, "type", {
+      configurable: false,
+      enumerable: origInputTypeDesc.enumerable !== undefined ? origInputTypeDesc.enumerable : true,
+      get() { return _reflectApply(origGet, this, []); },
+      set(value) {
+        const str = _String(value);
+        const norm = _reflectApply(_trim, _reflectApply(_toLower, str, []), []);
+        if (norm === "file") {
+          throw new Error('Setting HTMLInputElement.type to "file" is disabled in the render host.');
+        }
+        _reflectApply(origSet, this, [str]);
+      },
+    });
+  }
+  const origLabelControlGet = typeof HTMLLabelElement !== "undefined" ? _getOwnProp(HTMLLabelElement.prototype, "control")?.get : undefined;
+  if (typeof HTMLElement !== "undefined") {
+    const clickDesc = _getOwnProp(HTMLElement.prototype, "click");
+    if (clickDesc && typeof clickDesc.value === "function" && clickDesc.configurable !== false) {
+      const origClick = clickDesc.value;
+      const isNativeInput = (node) => {
+        if (!origInputTypeGet || !node || typeof node !== "object") return false;
+        try { _reflectApply(origInputTypeGet, node, []); return true; } catch { return false; }
+      };
+      const getLabelControl = (node) => {
+        if (!origLabelControlGet || !node || typeof node !== "object") return null;
+        try { return _reflectApply(origLabelControlGet, node, []); } catch { return null; }
+      };
+      _defineProperty(HTMLElement.prototype, "click", {
+        configurable: false,
+        writable: false,
+        enumerable: clickDesc.enumerable !== undefined ? clickDesc.enumerable : true,
+        value() {
+          let cur = this;
+          let depth = 0;
+          while (cur && typeof cur === "object" && depth < 512) {
+            if (isNativeInput(cur)) {
+              throw new Error("HTMLInputElement activation is disabled in the render host.");
+            }
+            const ctrl = getLabelControl(cur);
+            if (ctrl && isNativeInput(ctrl)) {
+              throw new Error("HTMLInputElement activation is disabled in the render host.");
+            }
+            let next = null;
+            if (origNodeParentNodeGet) {
+              try { next = _reflectApply(origNodeParentNodeGet, cur, []); } catch { next = null; }
+            }
+            if (next == null && origShadowRootHostGet) {
+              try { next = _reflectApply(origShadowRootHostGet, cur, []); } catch { next = null; }
+            }
+            cur = next;
+            depth++;
+          }
+          if (cur && typeof cur === "object" && depth >= 512) {
+            throw new Error("Element activation exceeded maximum ancestor depth in the render host.");
+          }
+          return _reflectApply(origClick, this, []);
+        },
+      });
+    }
+  }
   const origNodeFirstChildGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "firstChild")?.get : undefined;
   const origNodeNextSiblingGet = typeof Node !== "undefined" ? _getOwnProp(Node.prototype, "nextSibling")?.get : undefined;
   const origElementLocalNameGet = typeof Element !== "undefined" ? _getOwnProp(Element.prototype, "localName")?.get : undefined;

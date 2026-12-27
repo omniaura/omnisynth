@@ -22781,6 +22781,376 @@ test("Pass 88: CSS addRule split bypass, CSS null/surrogate/out-of-range hex esc
   assert.equal(sanitizeCliBlock("line1\u202e\u2028line2\u2069\u2029line3"), "line1\nline2\nline3");
 });
 
+test("Pass 89 security regressions: Navigator.install, PEPC/Web Install globals, CSSFontFaceRule.style.src, and input/select picker & file-input lockdown", () => {
+  // 1. BLOCKED_NAVIGATOR_GETTERS includes Web Install API `install`, and DEFAULT_BLOCKED_GLOBALS includes PEPC/Web Install/LaunchParams globals.
+  assert.equal(BLOCKED_NAVIGATOR_GETTERS.includes("install"), true, "Navigator.prototype.install must be blocked");
+  for (const name of [
+    "HTMLInstallElement",
+    "InstallResultEvent",
+    "BeforeInstallPromptEvent",
+    "HTMLCameraElement",
+    "HTMLMicrophoneElement",
+    "HTMLGeolocationElement",
+    "HTMLUserMediaElement",
+    "HTMLPermissionElement",
+    "LaunchParams",
+  ]) {
+    assert.equal(DEFAULT_BLOCKED_GLOBALS.includes(name), true, `${name} must be in DEFAULT_BLOCKED_GLOBALS`);
+  }
+
+  // 2. Verify cli/browser.ts initScript locks Navigator.prototype.install, PEPC/Web Install globals,
+  // HTMLInputElement/HTMLSelectElement.prototype.showPicker, HTMLInputElement.prototype.type = "file",
+  // and HTMLElement.prototype.click on <input>, <label>, and descendants of <label>.
+  const makeSyntheticInputRealm = () => {
+    class MockNavigator {
+      install() {
+        return Promise.resolve();
+      }
+    }
+    class MockNode {
+      _parent: MockNode | null = null;
+      get parentNode() {
+        return this._parent;
+      }
+    }
+    class MockShadowRoot extends MockNode {
+      _host: MockNode | null = null;
+      get host() {
+        return this._host;
+      }
+    }
+    let clickCount = 0;
+    class MockHTMLElement extends MockNode {
+      click() {
+        clickCount++;
+      }
+    }
+    class MockHTMLInputElement extends MockHTMLElement {
+      _type = "text";
+      get type() {
+        if (!(this instanceof MockHTMLInputElement)) throw new TypeError("Illegal invocation");
+        return this._type;
+      }
+      set type(v: string) {
+        if (!(this instanceof MockHTMLInputElement)) throw new TypeError("Illegal invocation");
+        this._type = String(v);
+      }
+      showPicker() {
+        return "opened";
+      }
+    }
+    class MockHTMLSelectElement extends MockHTMLElement {
+      showPicker() {
+        return "opened";
+      }
+    }
+    class MockHTMLLabelElement extends MockHTMLElement {
+      _control: MockHTMLInputElement | null = null;
+      get control() {
+        if (!(this instanceof MockHTMLLabelElement)) throw new TypeError("Illegal invocation");
+        return this._control;
+      }
+    }
+    const sandbox: Record<string, unknown> = {
+      Navigator: MockNavigator,
+      navigator: new MockNavigator(),
+      Node: MockNode,
+      ShadowRoot: MockShadowRoot,
+      HTMLElement: MockHTMLElement,
+      HTMLInputElement: MockHTMLInputElement,
+      HTMLSelectElement: MockHTMLSelectElement,
+      HTMLLabelElement: MockHTMLLabelElement,
+      HTMLInstallElement: class {},
+      InstallResultEvent: class {},
+      BeforeInstallPromptEvent: class {},
+      HTMLCameraElement: class {},
+      HTMLMicrophoneElement: class {},
+      HTMLGeolocationElement: class {},
+      HTMLUserMediaElement: class {},
+      HTMLPermissionElement: class {},
+      LaunchParams: class {},
+      Math: Object.create(Math),
+    };
+    sandbox.globalThis = sandbox;
+    sandbox.window = sandbox;
+    return {
+      sandbox,
+      getClickCount: () => clickCount,
+      MockHTMLElement,
+      MockHTMLInputElement,
+      MockHTMLSelectElement,
+      MockHTMLLabelElement,
+      MockShadowRoot,
+    };
+  };
+
+  const r1 = makeSyntheticInputRealm();
+  vm.runInNewContext(initScript(42), r1.sandbox);
+  assert.equal((r1.sandbox.navigator as { install?: unknown }).install, undefined, "initScript must disable navigator.install");
+  assert.equal(
+    Object.getOwnPropertyDescriptor((r1.sandbox.Navigator as { prototype: object }).prototype, "install")?.configurable,
+    false,
+    "Navigator.prototype.install must be non-configurable",
+  );
+  for (const name of [
+    "HTMLInstallElement",
+    "InstallResultEvent",
+    "BeforeInstallPromptEvent",
+    "HTMLCameraElement",
+    "HTMLMicrophoneElement",
+    "HTMLGeolocationElement",
+    "HTMLUserMediaElement",
+    "HTMLPermissionElement",
+    "LaunchParams",
+  ]) {
+    assert.equal(r1.sandbox[name], undefined, `initScript must disable ${name}`);
+  }
+
+  const inp1 = new r1.MockHTMLInputElement();
+  const sel1 = new r1.MockHTMLSelectElement();
+  const lbl1 = new r1.MockHTMLLabelElement();
+  lbl1._control = inp1;
+  const span1 = new r1.MockHTMLElement();
+  span1._parent = lbl1;
+  const div1 = new r1.MockHTMLElement();
+
+  assert.throws(() => inp1.showPicker(), /showPicker is disabled/);
+  assert.throws(() => sel1.showPicker(), /showPicker is disabled/);
+  assert.throws(() => {
+    inp1.type = "file";
+  }, /disabled/);
+  assert.throws(() => {
+    inp1.type = " FILE ";
+  }, /disabled/);
+  inp1.type = "range";
+  assert.equal(inp1.type, "range");
+  assert.throws(() => inp1.click(), /HTMLInputElement activation is disabled/);
+  assert.throws(() => lbl1.click(), /HTMLInputElement activation is disabled/);
+  assert.throws(() => span1.click(), /HTMLInputElement activation is disabled/);
+  // ShadowRoot host traversal inside <label> must also be caught.
+  const shadowHost1 = new r1.MockHTMLElement();
+  shadowHost1._parent = lbl1;
+  const shadowRoot1 = new r1.MockShadowRoot();
+  shadowRoot1._host = shadowHost1;
+  const shadowChild1 = new r1.MockHTMLElement();
+  shadowChild1._parent = shadowRoot1;
+  assert.throws(() => shadowChild1.click(), /HTMLInputElement activation is disabled/);
+  div1.click();
+  assert.equal(r1.getClickCount(), 1, "unrelated HTMLElement.click() must still work");
+
+  // 2b. Verify shared/frame-sandbox.ts installUntrustedFrameSandbox applies the exact same locks
+  // in an isolated subprocess (so disabling DEFAULT_BLOCKED_GLOBALS does not affect this test runner).
+  const frameSandboxUrl = pathToFileURL(resolve("shared/frame-sandbox.ts")).href;
+  const subScript = `
+    import assert from "node:assert/strict";
+    import { installUntrustedFrameSandbox } from ${JSON.stringify(frameSandboxUrl)};
+    class MockNavigator { install() { return Promise.resolve(); } }
+    class MockNode { _parent = null; get parentNode() { return this._parent; } }
+    class MockShadowRoot extends MockNode { _host = null; get host() { return this._host; } }
+    let clicks = 0;
+    class MockHTMLElement extends MockNode { click() { clicks++; } }
+    class MockHTMLInputElement extends MockHTMLElement {
+      _type = "text";
+      get type() {
+        if (!(this instanceof MockHTMLInputElement)) throw new TypeError("Illegal invocation");
+        return this._type;
+      }
+      set type(v) {
+        if (!(this instanceof MockHTMLInputElement)) throw new TypeError("Illegal invocation");
+        this._type = String(v);
+      }
+      showPicker() { return "opened"; }
+    }
+    class MockHTMLSelectElement extends MockHTMLElement { showPicker() { return "opened"; } }
+    class MockHTMLLabelElement extends MockHTMLElement {
+      _control = null;
+      get control() {
+        if (!(this instanceof MockHTMLLabelElement)) throw new TypeError("Illegal invocation");
+        return this._control;
+      }
+    }
+    globalThis.Navigator = MockNavigator;
+    Object.defineProperty(globalThis, "navigator", { value: new MockNavigator(), configurable: true, writable: true });
+    globalThis.Node = MockNode;
+    globalThis.ShadowRoot = MockShadowRoot;
+    globalThis.HTMLElement = MockHTMLElement;
+    globalThis.HTMLInputElement = MockHTMLInputElement;
+    globalThis.HTMLSelectElement = MockHTMLSelectElement;
+    globalThis.HTMLLabelElement = MockHTMLLabelElement;
+    for (const n of [
+      "HTMLInstallElement", "InstallResultEvent", "BeforeInstallPromptEvent",
+      "HTMLCameraElement", "HTMLMicrophoneElement", "HTMLGeolocationElement",
+      "HTMLUserMediaElement", "HTMLPermissionElement", "LaunchParams",
+    ]) {
+      globalThis[n] = class {};
+    }
+    if (typeof fetch === "function") {
+      try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    installUntrustedFrameSandbox({ label: "unit-test-frame" });
+    assert.equal(globalThis.navigator.install, undefined);
+    assert.equal(Object.getOwnPropertyDescriptor(MockNavigator.prototype, "install")?.configurable, false);
+    for (const n of [
+      "HTMLInstallElement", "InstallResultEvent", "BeforeInstallPromptEvent",
+      "HTMLCameraElement", "HTMLMicrophoneElement", "HTMLGeolocationElement",
+      "HTMLUserMediaElement", "HTMLPermissionElement", "LaunchParams",
+    ]) {
+      assert.equal(globalThis[n], undefined, n + " must be disabled");
+    }
+    const inp = new MockHTMLInputElement();
+    const sel = new MockHTMLSelectElement();
+    const lbl = new MockHTMLLabelElement();
+    lbl._control = inp;
+    const span = new MockHTMLElement();
+    span._parent = lbl;
+    const sh = new MockHTMLElement();
+    sh._parent = lbl;
+    const sr = new MockShadowRoot();
+    sr._host = sh;
+    const sc = new MockHTMLElement();
+    sc._parent = sr;
+    assert.throws(() => inp.showPicker(), /showPicker is disabled/);
+    assert.throws(() => sel.showPicker(), /showPicker is disabled/);
+    assert.throws(() => { inp.type = "file"; }, /disabled/);
+    assert.throws(() => { inp.type = " FILE "; }, /disabled/);
+    inp.type = "number";
+    assert.equal(inp.type, "number");
+    assert.throws(() => inp.click(), /HTMLInputElement activation is disabled/);
+    assert.throws(() => lbl.click(), /HTMLInputElement activation is disabled/);
+    assert.throws(() => span.click(), /HTMLInputElement activation is disabled/);
+    assert.throws(() => sc.click(), /HTMLInputElement activation is disabled/);
+    const div = new MockHTMLElement();
+    div.click();
+    assert.equal(clicks, 1);
+  `;
+  const subRes = spawnSync(process.execPath, ["--input-type=module", "-e", subScript], { encoding: "utf8" });
+  assert.equal(subRes.status, 0, `Pass 89 frame-sandbox subprocess failed:\n${subRes.stderr}`);
+
+  // 3. Verify installGraphicsAllocationGuards wraps CSSStyleDeclaration.prototype.src (and CSSFontFaceDescriptors.prototype.src)
+  // AND blocks <input type="file"> across setAttribute / setAttributeNS / setAttributeNode / Attr.value.
+  const origCssDecl = (globalThis as Record<string, unknown>).CSSStyleDeclaration;
+  const origCssFFDesc = (globalThis as Record<string, unknown>).CSSFontFaceDescriptors;
+  const origCanvas = (globalThis as Record<string, unknown>).HTMLCanvasElement;
+  const origElem = (globalThis as Record<string, unknown>).Element;
+  const origAttr = (globalThis as Record<string, unknown>).Attr;
+  try {
+    class FakeCSSStyleDeclaration {
+      props = new Map<string, string>();
+      setProperty(p: string, v: string) {
+        this.props.set(p, v);
+      }
+      getPropertyValue(p: string) {
+        return this.props.get(p) ?? "";
+      }
+    }
+    class FakeCSSFontFaceDescriptors extends FakeCSSStyleDeclaration {}
+    class FakeCanvas {
+      get width() {
+        return 10;
+      }
+      get height() {
+        return 10;
+      }
+    }
+    class FakeAttr {
+      _ownerElement: FakeElement | null = null;
+      _localName: string;
+      private _val: string;
+      constructor(name: string, val: string) {
+        this._localName = name;
+        this._val = val;
+      }
+      get ownerElement() {
+        return this._ownerElement;
+      }
+      get localName() {
+        return this._localName;
+      }
+      get namespaceURI() {
+        return null;
+      }
+      get value() {
+        return this._val;
+      }
+      set value(v: string) {
+        this._val = String(v);
+      }
+    }
+    class FakeElement {
+      _localName: string;
+      attrs = new Map<string, string>();
+      constructor(localName: string) {
+        this._localName = localName;
+      }
+      get localName() {
+        return this._localName;
+      }
+      setAttribute(name: string, value: string) {
+        this.attrs.set(name, value);
+      }
+      setAttributeNS(_ns: string | null, name: string, value: string) {
+        this.attrs.set(name, value);
+      }
+      setAttributeNode(attr: FakeAttr) {
+        attr._ownerElement = this;
+        this.attrs.set(attr.localName, attr.value);
+        return null;
+      }
+      setAttributeNodeNS(attr: FakeAttr) {
+        return this.setAttributeNode(attr);
+      }
+    }
+    (globalThis as Record<string, unknown>).CSSStyleDeclaration = FakeCSSStyleDeclaration;
+    (globalThis as Record<string, unknown>).CSSFontFaceDescriptors = FakeCSSFontFaceDescriptors;
+    (globalThis as Record<string, unknown>).HTMLCanvasElement = FakeCanvas;
+    (globalThis as Record<string, unknown>).Element = FakeElement;
+    (globalThis as Record<string, unknown>).Attr = FakeAttr;
+
+    installGraphicsAllocationGuards();
+
+    const styleDecl = new FakeCSSStyleDeclaration() as unknown as Record<string, string> & FakeCSSStyleDeclaration;
+    styleDecl.src = 'local("Arial")';
+    assert.equal(styleDecl.src, 'local("Arial")');
+    assert.throws(() => {
+      styleDecl.src = 'url("data:image/svg+xml,<svg width=99999999></svg>")';
+    }, RangeError);
+    assert.throws(() => {
+      styleDecl.src = 'url("blob:https://example.invalid/p89#frag")';
+    }, RangeError);
+
+    const ffDesc = new FakeCSSFontFaceDescriptors() as unknown as Record<string, string> & FakeCSSFontFaceDescriptors;
+    assert.throws(() => {
+      ffDesc.src = 'url("data:image/svg+xml,<svg width=99999999></svg>")';
+    }, RangeError);
+
+    const inputEl = new FakeElement("input");
+    assert.throws(() => inputEl.setAttribute("type", "file"), /<input type="file"> is disabled/);
+    assert.throws(() => inputEl.setAttribute("TYPE", " FILE "), /<input type="file"> is disabled/);
+    assert.throws(() => inputEl.setAttributeNS(null, "type", "file"), /<input type="file"> is disabled/);
+    const badAttr = new FakeAttr("type", "file");
+    assert.throws(() => inputEl.setAttributeNode(badAttr), /<input type="file"> is disabled/);
+    const okAttr = new FakeAttr("type", "text");
+    inputEl.setAttributeNode(okAttr);
+    assert.throws(() => {
+      okAttr.value = "file";
+    }, /<input type="file"> is disabled/);
+    const divEl = new FakeElement("div");
+    divEl.setAttribute("type", "file");
+    assert.equal(divEl.attrs.get("type"), "file", "non-input elements may still hold benign type attribute");
+  } finally {
+    const restore = (k: string, v: unknown) => {
+      if (v === undefined) delete (globalThis as Record<string, unknown>)[k];
+      else (globalThis as Record<string, unknown>)[k] = v;
+    };
+    restore("CSSStyleDeclaration", origCssDecl);
+    restore("CSSFontFaceDescriptors", origCssFFDesc);
+    restore("HTMLCanvasElement", origCanvas);
+    restore("Element", origElem);
+    restore("Attr", origAttr);
+  }
+});
+
 
 
 

@@ -2,7 +2,7 @@ import { createSignal, onCleanup, Show } from "solid-js";
 import { voiceFile } from "../lib/microphone";
 import { store } from "../stores/app";
 
-export default function Microphone(props: { active: (value: boolean) => void; attach: (file: File) => Promise<void> }) {
+export default function Microphone(props: { label?: string; active: (value: boolean) => void; attach: (file: File) => Promise<void> }) {
   const [phase, setPhase] = createSignal<"idle" | "request" | "record" | "encode">("idle");
   const [seconds, setSeconds] = createSignal(0);
   let cancel: (() => void) | undefined;
@@ -69,7 +69,7 @@ export default function Microphone(props: { active: (value: boolean) => void; at
   }
 
   return <Show when={phase() !== "idle"} fallback={
-    <button class="attach-btn" data-testid="record" title="Hum or tap for up to 60 seconds. Review before sending." onClick={() => void start()}>Record</button>
+    <button class="attach-btn" data-testid="record" title="Hum or tap for up to 60 seconds. Review before sending." onClick={() => void start()}>{props.label ?? "Record"}</button>
   }>
     <Show when={phase() === "record"} fallback={<span role="status">{phase() === "request" ? "Waiting for mic…" : "Preparing audio…"}</span>}>
       <button class="btn-danger" data-testid="record-stop" onClick={() => finish?.()}>Stop · {seconds()}s</button>

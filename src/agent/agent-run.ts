@@ -4,7 +4,7 @@ import { errorMessage } from "../../shared/errors";
 import { feedback } from "../lib/feedback";
 import { attachmentNotes, type Brief } from "./perceive";
 import { bridge, newRequestId } from "./client";
-import { buildOrchestrateMessages, describeCall, EXTERNAL_JOB_BLOCKED_TOOLS, orchestrateToolsForSession, type RunEvent, type RunHandle } from "./orchestrate";
+import { buildOrchestrateMessages, describeCall, EXTERNAL_JOB_BLOCKED_TOOLS, orchestrateToolsForSession, partLabel, type RunEvent, type RunHandle } from "./orchestrate";
 import { executeTool, type ToolContext } from "./tools";
 
 /**
@@ -58,6 +58,7 @@ export async function produceWithAgent(opts: {
   brief: Brief | null;
   history: ChatMessage[];
   allowHistory: boolean;
+  note?: string;
   ctx: ToolContext;
   handle: RunHandle;
   onEvent: (event: RunEvent) => void;
@@ -65,7 +66,7 @@ export async function produceWithAgent(opts: {
 }): Promise<string> {
   const desktop = bridge();
   if (!desktop || !isAgentProviderId(opts.provider)) throw new Error("Installed agents need the OmniSynth desktop app.");
-  const messages = buildOrchestrateMessages(opts.brief, opts.prompt, opts.history, opts.allowHistory);
+  const messages = buildOrchestrateMessages(opts.brief, opts.prompt, opts.history, opts.allowHistory, opts.note);
   const { system, prompt } = agentPrompt(messages, await attachmentNotes(opts.attachments));
   if (opts.handle.cancelled) throw new Error("cancelled");
   const runId = newRequestId();
@@ -117,7 +118,7 @@ export async function executeAgentTool(runId: string, name: string, args: Record
   const run = active;
   if (!run || run.runId !== runId || run.handle.cancelled) throw new Error("This session has ended. Stop here.");
   if (!run.allowHistory && EXTERNAL_JOB_BLOCKED_TOOLS.has(name)) throw new Error("This tool is unavailable in an external song job.");
-  run.onEvent({ type: "tool_call", text: describeCall(name, args), tool: name });
+  run.onEvent({ type: "tool_call", text: describeCall(name, args), tool: name, label: partLabel(args) });
   let result: string;
   try {
     result = name === feedback.definition.function.name

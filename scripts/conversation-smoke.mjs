@@ -7,6 +7,7 @@ import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { deflateSync } from "node:zlib";
 import { launchOverCdp } from "./qa-launch.mjs";
+import { openStudio } from "./open-studio.mjs";
 
 const out = resolve(process.argv[2] || ".tmp/conversation-qa");
 const executablePath = process.argv[3] ? resolve(process.argv[3]) : undefined;
@@ -168,6 +169,7 @@ try {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.getByTestId("app").waitFor({ timeout: 30000 });
+  await openStudio(page);
   if (executablePath) {
     const rendererInfo = await page.evaluate(() => window.omnisynth.bridge.info());
     assert.equal(resolve(rendererInfo.appPath), executablePath);

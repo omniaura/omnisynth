@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { _electron as electron } from "playwright-core";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve, join } from "node:path";
+import { openStudio } from "./open-studio.mjs";
 
 const out = resolve(process.argv[2] || ".tmp/strudel-qa");
 mkdirSync(out, { recursive: true });
@@ -14,7 +15,7 @@ try {
   const page = await app.firstWindow();
   const errors = [];
   page.on("pageerror", (value) => errors.push(value.message));
-  await page.getByTestId("app").waitFor();
+  await openStudio(page);
   let info;
   for (let i = 0; i < 100; i++) {
     try {

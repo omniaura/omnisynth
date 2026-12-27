@@ -158,3 +158,8 @@ test("an agent that exits early reports why", async () => {
     await assert.rejects(runAgent(launch), /needs you to sign in again/);
   });
 });
+
+test("an older Claude Code without --effort still runs", async () => {
+  await withFake(`if(process.argv.includes("--effort")){process.stderr.write("error: unknown option '--effort'\\n");process.exit(1)}
+rl.on("line",()=>out({type:"result",is_error:false,result:"ok"}));`, "claudeAgent", async (launch) => { assert.equal(await runAgent(launch), "ok"); });
+});

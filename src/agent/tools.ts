@@ -8,9 +8,10 @@ import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS, OSCILLATOR_TYPES, SCALE_NAMES,
 import { MAX_STEPS, Mutators, STEPS_PER_BAR, describeSteps, normalizeNote, parseSteps, type Subdivision } from "../engine/patterns";
 import { EVOLVE_OP_DOC, cellular as caStep, lsystem as lsys, parseRules } from "../engine/evolution";
 import { MOD_SOURCE_DOC, parseModSource, type Modulation } from "../engine/modulation";
+import { buildStarter, chooseStarter, STARTERS } from "../library/starters";
 import { applyTemplate, listLibrary, usePatch, usePattern, useProgression } from "../library";
 import { KNOWLEDGE } from "../library/knowledge";
-import { mixStudio, strudel } from "../engine/strudel";
+import { DEFAULT_STRUDEL, mixStudio, strudel } from "../engine/strudel";
 import { conversation } from "../lib/conversation";
 import { findSavedSongKeyByName } from "../lib/songs";
 import { maxLink, parseProjectLink } from "../../shared/project";
@@ -410,6 +411,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
       ["id"],
     ),
     def("apply_template", "Create sections + arrangement from a genre arrangement template (bars, per-section meter/tempo, and a recipe describing what to do in each section). Then fill sections with set_section_pattern.", { id: { type: "string" }, scale: { type: "number", description: "shrink/stretch all section lengths (0.5 = half)" } }, ["id"]),
+    def("play_starter", "Start a complete, editable groove instantly, offline, from a mood in plain words. Use it for an empty project; it refuses to touch existing tracks.", { prompt: { type: "string", description: `Describe the mood, or name one: ${STARTERS.map((starter) => starter.id).join(", ")}` } }, ["prompt"]),
     def("get_state", "Return the current song state (tracks, patterns, sections, arrangement, modulations, rules).", {}),
     def("done", "Call when all changes are made. Summarize what you built for the artist in 1-3 sentences.", { summary: { type: "string" } }, ["summary"]),
   ];
@@ -571,8 +573,28 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     }
     return ctx.loadSong(args.key, ctx.projectToolActor === "Producer");
   }
+  if (name === "play_starter") return playStarter(typeof args.prompt === "string" ? args.prompt : "", ctx.setVisuals);
   const apply = () => applyTool(name, args, ctx);
   return TONE_EDITS.has(name) ? editTone(apply) : apply();
+}
+
+/**
+ * Whether someone has already made something here. A new project carries a
+ * Strudel demo, and a starter leaves Strudel code alone, so code only counts
+ * when it is what they are working in.
+ */
+export const hasMusic = (): boolean => engine.tracks.size > 0
+  || (strudel.selected() === "strudel" && Boolean(strudel.code().trim()) && strudel.code().trim() !== DEFAULT_STRUDEL.trim());
+
+/** Shared by the first message, the mood buttons, the producer and `omnisynth call play_starter`. */
+export async function playStarter(prompt: string, setVisuals: (code: string) => void, arrange = true): Promise<string> {
+  if (hasMusic()) return "Error: this project already has content. Start a new project first.";
+  const { starter, bpm } = chooseStarter(prompt);
+  await strudel.select("tone");
+  const ids = editTone(() => buildStarter(starter, bpm, arrange));
+  setVisuals(starter.visuals);
+  await engine.play();
+  return `Playing ${starter.mood} at ${bpm} BPM. Parts: ${ids.join(", ")}.`;
 }
 
 const TONE_EDITS = new Set([

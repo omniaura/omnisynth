@@ -562,8 +562,9 @@ function parseAgentRun(raw: unknown): AgentRunRequest {
       const entry = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
       if ((entry.kind !== "image" && entry.kind !== "audio") || typeof entry.data !== "string") return [];
       const mime = sanitizeAttachmentMime(entry.kind, typeof entry.mime === "string" ? entry.mime : "");
+      if (!mime) return [];
       bytes += entry.data.length;
-      if (!mime || bytes > MAX_TOTAL_ATTACHMENT_BYTES * 1.4) return [];
+      if (bytes > MAX_TOTAL_ATTACHMENT_BYTES * 1.4) return [];
       return [{ kind: entry.kind, mime, data: entry.data }];
     }),
   };

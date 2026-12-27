@@ -5,6 +5,9 @@ import { isAgentProviderId } from "../../shared/agents";
 import { bridge, detectProviders } from "../agent/client";
 import { engine } from "../engine/engine";
 import { store } from "../stores/app";
+import { strudel } from "../engine/strudel";
+import { chooseStarter } from "../library/starters";
+import { playStarter } from "../agent/tools";
 import { toolContext } from "./songs";
 import { projectHistory } from "./history";
 import { chats } from "./chats";
@@ -96,6 +99,21 @@ export function resolveModel(stage: "perceive" | "orchestrate", tier: Tier = sto
   return { provider: providerId, model: explicit || fallback, maxTurns: TIERS[safeTier].maxTurns };
 }
 
+/** A new project where the person asked for music rather than a question. */
+export function wantsStarter(prompt: string): boolean {
+  return store.mode() === "simple" && engine.tracks.size === 0 && strudel.selected() === "tone"
+    && !/\?\s*$|^\s*(?:how|what|why|who|when|where|which|is|are|does|do\s+(?:you|i|we|they|he|she|it)\b|explain)\b/i.test(prompt);
+}
+
+/** "make me a chill beat for a rainy day" → "A chill beat for a rainy day" */
+export function titleFrom(prompt: string): string {
+  const words = prompt.trim().split("\n")[0].replace(/^(?:hey[, ]+)?(?:can|could|would) you\s+/i, "").replace(/^(?:please\s+)?(?:make|give|create|write|play|build|generate|produce|do)\s+(?:me\s+|us\s+)?/i, "").replace(/[\s.!?]+$/, "");
+  const short = words.length > 42 ? `${words.slice(0, 42).replace(/\s+\S*$/, "")}…` : words;
+  return short ? short[0].toUpperCase() + short.slice(1) : "Untitled";
+}
+
+const STARTER_NOTE = `A placeholder groove began playing the moment the artist pressed Send, only so they had something to hear at once. Its tracks are in the song state. Turn it into what they asked for: change the tempo and key, and replace, rework or remove its parts one at a time so the music never stops. Nothing generic from the placeholder should be left by the end.`;
+
 export function cancelRun(): void {
   activeHandle?.cancel();
 }
@@ -127,6 +145,26 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
       store.setAttachments(store.attachments().filter((attachment) => !attachments.includes(attachment)));
     }
     store.clearLog();
+    const connected = store.providers().some((p) => p.authenticated && p.id === store.settings.orchestrateProvider);
+    let note = "";
+    let starterError = "";
+    // Sound first: something fitting plays straight away, with or without an AI.
+    if (!input && wantsStarter(prompt)) {
+      const started = await playStarter(prompt, toolContext.setVisuals, !connected);
+      if (!started.startsWith("Error")) note = STARTER_NOTE;
+      else starterError = started.replace(/^Error:\s*(.)/, (_, first: string) => first.toUpperCase());
+      if (store.songName() === "Untitled") store.setSongName(titleFrom(prompt));
+      if (handle.cancelled) throw new Error("cancelled");
+    }
+    if (!connected && !input) {
+      summary = note
+        ? `Here’s ${chooseStarter(prompt).starter.mood}. Tap a part to take it out or bring it back, and tap the squares to change its rhythm. To shape the song by describing it, choose your AI.`
+        : starterError
+          ? `${starterError} To change this song by describing it, choose your AI: the Claude, ChatGPT, Gemini or Cursor plan you already have works.`
+          : "I can play you something new any time. To change this song by describing it, choose your AI: the Claude, ChatGPT, Gemini or Cursor plan you already have works.";
+      store.pushLog({ type: "assistant", text: summary });
+      return { status: "complete", summary };
+    }
     if (input) store.pushLog({ type: "status", text: `Job from ${(input.source || "another app").slice(0, 80)}` });
     // Credit-aware: read the router balance and clamp the budget tier before spending.
     const credits = (await bridge()?.ditto.credits().catch(() => null)) ?? null;
@@ -166,19 +204,20 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
       handle.cancel();
       throw Error("cancelled");
     };
-    const shared = { provider: provider as ProviderId, model, prompt, brief, ctx: toolContext, onEvent, handle, history, allowHistory: !input, onMessages: conversation.messages };
+    const shared = { provider: provider as ProviderId, model, prompt, brief, ctx: toolContext, onEvent, handle, history, allowHistory: !input, note, onMessages: conversation.messages };
     summary = agent ? await produceWithAgent({ ...shared, attachments }) : await orchestrate({ ...shared, maxTurns });
     if (!store.log().some((event) => (event.type === "done" || event.type === "assistant") && event.text === summary)) store.pushLog({ type: "assistant", text: summary });
     void bridge()?.ditto.credits().then((c) => store.setCredits(c)).catch(() => undefined);
     store.setStatus("");
-    store.showToast(summary.length > 160 ? `${summary.slice(0, 160)}…` : summary);
+    // The simple view already shows the reply.
+    if (store.mode() !== "simple") store.showToast(summary.length > 160 ? `${summary.slice(0, 160)}…` : summary);
   } catch (err) {
     const msg = errorMessage(err);
     outcome = handle.cancelled || msg === "cancelled" ? "cancelled" : "error";
     summary = outcome === "cancelled" ? "Cancelled." : msg;
     if (outcome !== "cancelled") {
       store.pushLog({ type: "error", text: msg });
-      store.showToast(msg.length > 200 ? `${msg.slice(0, 200)}…` : msg);
+      if (store.mode() !== "simple") store.showToast(msg.length > 200 ? `${msg.slice(0, 200)}…` : msg);
     } else if (thread === chats.selected()) {
       store.pushLog({ type: "status", text: "Cancelled." });
     }

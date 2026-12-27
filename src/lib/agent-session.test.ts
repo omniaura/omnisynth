@@ -29,6 +29,7 @@ const post = (path: string, token: string, body: unknown) => fetch(base + path, 
 const rpc = async (token: string, method: string, params?: unknown) => (await post("/mcp", token, { jsonrpc: "2.0", id: 1, method, params })).json();
 
 test("a producer agent reaches studio tools for its own run only", async () => {
+  calls.length = 0;
   const session = bridge.openAgentSession("run-1");
   assert.equal(session.url, `${base}/mcp`);
   assert.deepEqual((await rpc(session.token, "tools/list")).result.tools.map((tool: { name: string }) => tool.name), ["play"]);

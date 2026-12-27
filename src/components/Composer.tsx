@@ -18,6 +18,8 @@ import Conversation from "./Conversation";
  */
 
 const MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+/** Room left for attachments on the message being written, shared by both views. */
+export const attachmentRoom = () => Math.max(0, MAX_TOTAL_ATTACHMENT_BYTES - store.attachments().reduce((sum, item) => sum + item.size, 0));
 const EXT_MIME: Record<string, { kind: Attachment["kind"]; mime: string }> = {
   ".png": { kind: "image", mime: "image/png" },
   ".jpg": { kind: "image", mime: "image/jpeg" },
@@ -39,7 +41,7 @@ const EXT_MIME: Record<string, { kind: Attachment["kind"]; mime: string }> = {
   ".lrc": { kind: "text", mime: "text/plain" },
 };
 
-async function fileToAttachment(file: File, remainingBytes = MAX_TOTAL_ATTACHMENT_BYTES): Promise<Attachment | null> {
+export async function fileToAttachment(file: File, remainingBytes = MAX_TOTAL_ATTACHMENT_BYTES): Promise<Attachment | null> {
   const dot = file.name.lastIndexOf(".");
   const ext = dot >= 0 ? file.name.slice(dot).toLowerCase() : "";
   const byExt = Object.hasOwn(EXT_MIME, ext) ? EXT_MIME[ext] : undefined;

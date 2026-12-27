@@ -8,6 +8,7 @@
  *   node scripts/qa.mjs smoke|generate|edit|all [--port 9333]
  */
 import { chromium } from "playwright-core";
+import { openStudio } from "./open-studio.mjs";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,6 +54,7 @@ page.on("console", (m) => {
 });
 page.on("pageerror", (e) => errors.push(`[pageerror] ${e.message}`));
 
+await openStudio(page);
 const t = (id) => page.getByTestId(id);
 const shot = async (name) => {
   const path = `${outDir}/${name}.png`;

@@ -264,6 +264,8 @@ stale discovery file was found.
 ```sh
 omnisynth status --json
 omnisynth call set_bpm --args '{"bpm": 112}'
+# A complete editable groove in an empty project, offline: rainy, dance, boss, sleep, drive, sunny, movie, dark
+omnisynth call play_starter --args '{"prompt": "a slow rainy day, 72 bpm"}'
 omnisynth call evaluate_strudel --args "$(jq -Rs '{code: .}' groove.strudel)"
 omnisynth generate "make the hats evolve every 2 bars" --mode iterate
 ```

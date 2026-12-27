@@ -28,6 +28,17 @@ Tone.js; this repository's license does not replace their upstream terms. See
 The independent Bevy experiment remains [MIT licensed](bevy-slice/LICENSE).
 Earlier revisions retain the licenses granted with those revisions.
 
+## Start here
+
+Open the app and say what you want to hear, or tap a mood. Music starts at once.
+With an AI connected, it reworks the song while you listen. Without one you still
+get a complete groove to play with.
+
+- Tap a part's name to take it out or bring it back.
+- Tap its squares to change the rhythm. Drag to change the volume.
+- Type what should change, or hum it.
+- **Studio** opens every track, sound and setting. **Simple** brings you back.
+
 ## How it works
 
 1. **Perceive** — a cheap multimodal model turns the prompt and attachments

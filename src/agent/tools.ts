@@ -602,7 +602,10 @@ let producerMayRecord = false;
 
 async function recordAudio(args: Record<string, unknown>): Promise<string> {
   const wanted = typeof args.microphone === "string" ? args.microphone.trim().toLowerCase() : "";
-  const device = wanted ? (await listInputs()).find((input) => input.label.toLowerCase().includes(wanted)) : undefined;
+  const inputs = wanted ? await listInputs() : [];
+  const exact = inputs.find((input) => input.label.toLowerCase() === wanted);
+  const matches = exact ? [exact] : inputs.filter((input) => input.label.toLowerCase().includes(wanted));
+  const device = exact ?? (matches.length === 1 ? matches[0] : undefined);
   if (wanted && !device) return "Error: no microphone with that name. Call list_microphones.";
   const requested = typeof args.track_id === "string" && args.track_id ? args.track_id : undefined;
   if (requested && !engine.deck.tracks.some((track) => track.id === requested)) return `Error: no recorded track "${requested}"`;

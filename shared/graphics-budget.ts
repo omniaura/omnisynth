@@ -6076,7 +6076,12 @@ export function isRasterImageSignature(bytes: Uint8Array): boolean {
 }
 
 function unescapeCssText(raw: string): string {
-  if ((_ReflectApply(_StringIndexOf, raw, ["\\"]) as number) < 0) return raw;
+  if (
+    (_ReflectApply(_StringIndexOf, raw, ["\\"]) as number) < 0 &&
+    (_ReflectApply(_StringIndexOf, raw, ["\0"]) as number) < 0
+  ) {
+    return raw;
+  }
   const len = raw.length;
   let out = "";
   const isHex = (c: number): boolean =>
@@ -6085,7 +6090,8 @@ function unescapeCssText(raw: string): string {
   for (let i = 0; i < len; ) {
     const c = _ReflectApply(_StringCharCodeAt, raw, [i]) as number;
     if (c !== 0x5c) {
-      out += _StringFromCharCode(c);
+      // CSS Syntax Level 3 §3.3 replaces U+0000 NULL with U+FFFD before tokenization.
+      out += c === 0x00 ? "\ufffd" : _StringFromCharCode(c);
       i++;
       continue;
     }
@@ -6099,6 +6105,11 @@ function unescapeCssText(raw: string): string {
     if (next === 0x0d) {
       i++;
       if (i < len && (_ReflectApply(_StringCharCodeAt, raw, [i]) as number) === 0x0a) i++;
+      continue;
+    }
+    if (next === 0x00) {
+      out += "\ufffd";
+      i++;
       continue;
     }
     if (isHex(next)) {
@@ -6119,9 +6130,9 @@ function unescapeCssText(raw: string): string {
           i++;
         }
       }
-      if (!_isNaN(cp) && cp > 0 && cp <= 0x10ffff) {
-        out += _StringFromCodePoint(cp);
-      }
+      // CSS Syntax Level 3 §4.3.7: zero, surrogate, or > U+10FFFF hex escapes decode to U+FFFD.
+      const validScalar = !_isNaN(cp) && cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff);
+      out += validScalar ? _StringFromCodePoint(cp) : "\ufffd";
       continue;
     }
     out += _StringFromCharCode(next);
@@ -6193,7 +6204,7 @@ export function extractCssDataUrls(cssText: string): string[] {
           p++;
         }
       }
-      const ch = !_isNaN(cp) && cp > 0 && cp <= 0x10ffff ? _StringFromCodePoint(cp) : "\ufffd";
+      const ch = !_isNaN(cp) && cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) ? _StringFromCodePoint(cp) : "\ufffd";
       return { next: p, ch };
     }
     return { next: p + 1, ch: _StringFromCharCode(c1) };
@@ -6240,7 +6251,7 @@ export function extractCssDataUrls(cssText: string): string[] {
         i++;
       }
       const rawInner = _ReflectApply(_StringSlice, cssText, [start, i]) as string;
-      const unescapedInner = (_ReflectApply(_StringIndexOf, rawInner, ["\\"]) as number) >= 0 ? unescapeCssText(rawInner) : rawInner;
+      const unescapedInner = unescapeCssText(rawInner);
       pushUnique(unescapedInner);
       if (i < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [i]) as number) === quote) i++;
       continue;
@@ -6338,7 +6349,7 @@ export function extractCssDataUrls(cssText: string): string[] {
               j++;
             }
             const rawInner = _ReflectApply(_StringSlice, cssText, [start, j]) as string;
-            const unescapedInner = (_ReflectApply(_StringIndexOf, rawInner, ["\\"]) as number) >= 0 ? unescapeCssText(rawInner) : rawInner;
+            const unescapedInner = unescapeCssText(rawInner);
             pushUnique(unescapedInner);
             i = j < rawLen && (_ReflectApply(_StringCharCodeAt, cssText, [j]) as number) === 0x29 ? j + 1 : j;
             continue;
@@ -6353,8 +6364,7 @@ export function extractCssDataUrls(cssText: string): string[] {
     i++;
   }
 
-  const hasBackslash = (_ReflectApply(_StringIndexOf, cssText, ["\\"]) as number) >= 0;
-  const text = hasBackslash ? unescapeCssText(cssText) : cssText;
+  const text = unescapeCssText(cssText);
   const lower = _ReflectApply(_StringToLowerCase, text, []) as string;
   const len = text.length;
 
@@ -6518,7 +6528,7 @@ function stripCssComments(cssText: string): string {
           p++;
         }
       }
-      const ch = !_isNaN(cp) && cp > 0 && cp <= 0x10ffff ? _StringFromCodePoint(cp) : "\ufffd";
+      const ch = !_isNaN(cp) && cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) ? _StringFromCodePoint(cp) : "\ufffd";
       return { next: p, ch };
     }
     return { next: p + 1, ch: _StringFromCharCode(c1) };
@@ -6684,7 +6694,7 @@ function stripCssComments(cssText: string): string {
 
 function hasBlockedCssBlobImport(cssText: string): boolean {
   const decommented = stripCssComments(cssText);
-  const unescaped = (_ReflectApply(_StringIndexOf, decommented, ["\\"]) as number) >= 0 ? unescapeCssText(decommented) : decommented;
+  const unescaped = unescapeCssText(decommented);
   const lowerRaw = _ReflectApply(_StringToLowerCase, unescaped, []) as string;
   const stripC0Controls = (s: string): string => {
     let out = "";
@@ -6767,7 +6777,7 @@ function hasBlockedCssBlobImport(cssText: string): boolean {
  */
 function hasBlockedCssBlobFragmentUrl(cssText: string): boolean {
   const decommented = stripCssComments(cssText);
-  const unescaped = (_ReflectApply(_StringIndexOf, decommented, ["\\"]) as number) >= 0 ? unescapeCssText(decommented) : decommented;
+  const unescaped = unescapeCssText(decommented);
   const lower = _ReflectApply(_StringToLowerCase, unescaped, []) as string;
   // Strip C0 control characters (including \t/\n/\r) which WHATWG URL parsing ignores inside URLs.
   let compact = "";
@@ -9944,6 +9954,39 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
   };
 
+  const inspectEmptyMimeCssCandidate = (bytes: Uint8Array): { ok: true } | { ok: false } => {
+    if (bytes.length === 0 || bytes.length > MAX_SVG_INSPECT_BYTES) return { ok: true };
+    let text: string | null = null;
+    if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe && _sharedUtf16LeDecoder && _tdDecode) {
+      try {
+        text = _ReflectApply(_tdDecode, _sharedUtf16LeDecoder, [bytes]) as string;
+      } catch {
+        text = null;
+      }
+    } else if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff && _sharedUtf16BeDecoder && _tdDecode) {
+      try {
+        text = _ReflectApply(_tdDecode, _sharedUtf16BeDecoder, [bytes]) as string;
+      } catch {
+        text = null;
+      }
+    } else if (_sharedUtf8Decoder && _tdDecode) {
+      try {
+        text = _ReflectApply(_tdDecode, _sharedUtf8Decoder, [bytes]) as string;
+      } catch {
+        text = null;
+      }
+    } else {
+      text = decodeSvgBytesStrictUtf8(bytes);
+    }
+    if (text === null) return { ok: true };
+    try {
+      assertSafeCssDataImages(text, "CSS Blob", maxDim);
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  };
+
   const classifyBlobHead = (
     headBytes: Uint8Array,
     mimeType: string,
@@ -10063,10 +10106,19 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
 
     if (hasNestedBlob) {
-      // Do not propagate "safe" from a nested Blob when retyped to an image/ or XML MIME type,
-      // because an untyped Blob that bypassed SVG/raster sniffing could otherwise be retyped to image/svg+xml.
+      // Do not propagate "safe" from a nested Blob when retyped to an image/, XML, CSS, or
+      // empty MIME type (Chromium loads empty-MIME `blob:` stylesheets in Standards Mode),
+      // because a typed non-CSS Blob (e.g. `text/plain`) that bypassed CSS/SVG sniffing could
+      // otherwise be retyped and loaded as CSS/SVG.
+      const nestedMime =
+        cleanParts.length === 1 && _blobTypeGet
+          ? (_ReflectApply(_StringTrim, _String(_ReflectApply(_blobTypeGet, cleanParts[0] as Blob, [])), []) as string)
+          : "";
+      const retypedToEmpty =
+        (_ReflectApply(_StringTrim, mimeType, []) as string) === "" && nestedMime !== "";
       if (
         !isImageOrXmlMimeType(mimeType) &&
+        !retypedToEmpty &&
         cleanParts.length === 1 &&
         _ReflectApply(_WeakSetHas, blobRasterSafe, [cleanParts[0] as object])
       ) {
@@ -10132,6 +10184,23 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       headLen < SVG_PROBE_BYTES ? (_ReflectApply(_u8Subarray, headBuf, [0, headLen]) as Uint8Array) : headBuf;
     const headKind = classifyBlobHead(headSlice, mimeType);
     if (headKind === "safe") {
+      const trimmedMime = _ReflectApply(_StringTrim, mimeType, []) as string;
+      if (trimmedMime === "" && totalBytes <= MAX_SVG_INSPECT_BYTES) {
+        let payloadBuf: Uint8Array;
+        if (byteViews.length === 1) {
+          payloadBuf = byteViews[0];
+        } else {
+          payloadBuf = new _Uint8Array(totalBytes);
+          let off = 0;
+          for (let i = 0; i < byteViews.length; i++) {
+            const v = byteViews[i];
+            _ReflectApply(_u8Set, payloadBuf, [v, off]);
+            off += v.byteLength;
+          }
+        }
+        const emptyCssCheck = inspectEmptyMimeCssCandidate(payloadBuf);
+        return { cleanParts, verdict: emptyCssCheck.ok ? "safe" : "blocked" };
+      }
       return { cleanParts, verdict: "safe" };
     }
     if (headKind === "svg" || headKind === "css") {
@@ -10272,12 +10341,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                   : arguments.length === 1
                     ? [s]
                     : [];
+            const origMime = _blobTypeGet
+              ? (_ReflectApply(_StringTrim, _String(_ReflectApply(_blobTypeGet, this, [])), []) as string)
+              : "";
+            const targetMime = ct === undefined ? "" : (_ReflectApply(_StringTrim, ct, []) as string);
             const sliced = _ReflectApply(_blobSlice, this, fwd) as Blob;
             const retypedImage = ct !== undefined && isImageOrXmlMimeType(ct);
+            const retypedToEmpty = targetMime === "" && origMime !== "";
             if (
               sliced &&
               typeof sliced === "object" &&
               !retypedImage &&
+              !retypedToEmpty &&
               _ReflectApply(_WeakSetHas, blobRasterSafe, [this]) &&
               (s === undefined || s === 0) &&
               (e === undefined || (origSize >= 0 && e >= origSize))
@@ -10385,6 +10460,22 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               const headBytes = new _Uint8Array(headAb);
               const headKind = classifyBlobHead(headBytes, mime);
               if (headKind === "safe") {
+                if ((_ReflectApply(_StringTrim, mime, []) as string) === "" && sz <= MAX_SVG_INSPECT_BYTES) {
+                  const fullP = readBoundedBlobForInspect(b, MAX_SVG_INSPECT_BYTES, label);
+                  return safePromiseThen(
+                    fullP,
+                    (fullBytes: Uint8Array) => {
+                      if (!isAsyncEpochCurrent(ownerEpoch)) return undefined as unknown as Blob;
+                      const check = inspectEmptyMimeCssCandidate(fullBytes);
+                      applyBlobVerdict(b, check.ok ? "safe" : "blocked");
+                      return b;
+                    },
+                    () => {
+                      _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
+                      return isAsyncEpochCurrent(ownerEpoch) ? b : (undefined as unknown as Blob);
+                    },
+                  ) as Promise<Blob>;
+                }
                 _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
                 return b;
               }
@@ -12561,6 +12652,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const styleStr = arguments.length >= 2 ? _String(style) : undefined;
           if (selStr !== undefined) assertSafeCssDataImages(selStr, "CSSStyleSheet.addRule", maxDim);
           if (styleStr !== undefined) assertSafeCssDataImages(styleStr, "CSSStyleSheet.addRule", maxDim);
+          // Blink concatenates `${selector} { ${style} }` before invoking the CSS parser, so validate
+          // the combined rule string as well to prevent split-argument `@import blob:` / `data:` SVG smuggling.
+          assertSafeCssDataImages(
+            `${selStr ?? "undefined"} { ${styleStr ?? "undefined"} }`,
+            "CSSStyleSheet.addRule",
+            maxDim,
+          );
           const fwd: unknown[] = [];
           if (arguments.length >= 1) fwd[0] = selStr;
           if (arguments.length >= 2) fwd[1] = styleStr;

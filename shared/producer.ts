@@ -1,5 +1,30 @@
 import { DittoProfiles } from "@heyditto/sdk/profiles";
-import { fromLink, parseProjectLink, site } from "./project.ts";
+import { z } from "zod";
+import { readBoundedResponseJson } from "./http.ts";
+import { EDITION_HANDLE_RE, fromLink, maxLink, parseProjectLink, site } from "./project.ts";
+
+export const MAX_PROFILE_BYTES = 256 * 1024;
+const MAX_PROFILE_BIO_CHARS = 4000;
+const MAX_PROFILE_LINKS = 200;
+
+const profileSchema = z.object({
+  handle: z.string().regex(EDITION_HANDLE_RE),
+  bio: z.string().max(MAX_PROFILE_BIO_CHARS),
+  links: z
+    .array(
+      z.object({
+        title: z.string().trim().min(1).max(200),
+        url: z
+          .string()
+          .max(maxLink)
+          .refine((raw) => {
+            const url = URL.parse(raw);
+            return !!url && url.protocol === "https:" && !url.username && !url.password && !raw.includes("\\");
+          }),
+      }),
+    )
+    .max(MAX_PROFILE_LINKS),
+});
 
 export function producerUrl(handle: string) {
   return site + "/@" + DittoProfiles.handle(handle);
@@ -8,8 +33,19 @@ export function producerUrl(handle: string) {
 export type Feature = { title: string; bpm: number; url: string };
 
 export async function producer(input: string) {
-  const profile = await DittoProfiles.get(input);
-  if (!profile) return null;
+  const expected = DittoProfiles.handle(input);
+  const response = await fetch("https://api.heyditto.ai/app-artifacts/v1/profiles/" + expected, {
+    credentials: "omit",
+    redirect: "error",
+    cache: "no-store",
+    referrerPolicy: "no-referrer",
+    signal: AbortSignal.timeout(15000),
+  });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error("Ditto profile unavailable (" + response.status + ")");
+  const parsedProfile = profileSchema.parse(await readBoundedResponseJson(response, MAX_PROFILE_BYTES));
+  if (DittoProfiles.handle(parsedProfile.handle) !== expected) throw new Error("Unexpected creator");
+  const profile = { ...parsedProfile, handle: expected };
   const links = new Map<string, string>();
   for (const { url } of profile.links) {
     try {
@@ -19,15 +55,28 @@ export async function producer(input: string) {
     } catch { /* Other links stay on the Ditto profile. */ }
   }
   // Never run a project's code or trust a title/credit typed into a URL.
-  const items = await Promise.all([...links.values()].map(async (url): Promise<Feature | null> => {
+  // Fetch featured editions sequentially to bound peak memory across up to 6 16 MB projects.
+  const items: Array<Feature | null> = [];
+  for (const url of links.values()) {
     try {
-      let credit: {handle:string; url:string; title?:string} | undefined;
+      let credit: { handle: string; url: string; title?: string } | undefined;
       const project = await fromLink(url, item => { credit = item; });
-      if (!credit?.title || DittoProfiles.handle(credit.handle) !== profile.handle) return null;
-      return { title:credit.title, bpm:project.bpm, url:credit.url };
-    } catch { return null; }
-  }));
+      if (!credit?.title || DittoProfiles.handle(credit.handle) !== profile.handle) {
+        items.push(null);
+      } else {
+        items.push({ title: credit.title, bpm: project.bpm, url: credit.url });
+      }
+    } catch {
+      items.push(null);
+    }
+  }
   const tracks = items.filter((item): item is Feature => item !== null);
-  return { handle:profile.handle, bio:profile.bio, url:producerUrl(profile.handle),
-    ditto:DittoProfiles.url(profile.handle), tracks, unavailable:items.length - tracks.length };
+  return {
+    handle: profile.handle,
+    bio: profile.bio,
+    url: producerUrl(profile.handle),
+    ditto: DittoProfiles.url(profile.handle),
+    tracks,
+    unavailable: items.length - tracks.length,
+  };
 }

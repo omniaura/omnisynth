@@ -22474,5 +22474,266 @@ test("Pass 86: pre-stringify undefined-key DAG CPU DoS bounds, packaged QA profi
   assert.deepEqual(await makeEditionController(validEdition)({ action: "edition", id: "share-1" }), validEdition);
 });
 
+test("Pass 88: CSS addRule split bypass, CSS null/surrogate/out-of-range hex escapes, empty-MIME Blobs, browser initScript non-configurable chrome, worklet QuotaExceededError/DOMException seal, bounded edition IPC, and CLI BiDi sanitization", async () => {
+  const vm = await import("node:vm");
+  const { execFileSync } = await import("node:child_process");
+  const { assertSafeCssDataImages } = await import("../../shared/graphics-budget.ts");
+  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
+  const { createArtifactController } = await import("../../electron/artifacts-controller.ts");
+  const { sanitizeCliText, sanitizeCliBlock } = await import("../../shared/sanitize.ts");
+  const { sanitizeCliText: renderSanitizeCliText } = await import("../render.ts");
+
+  // 1. CSS hex escapes (\0, > \10ffff, surrogates \d800-\dfff) and literal NUL must decode to U+FFFD,
+  // never drop silently and desync XML comments in embedded data:image/svg+xml payloads.
+  const commentDesyncPayloads = [
+    `div { background-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' data-x='%2\\0 7%3\\0 E%3\\0 C!--' width='5000' height='5000'><title>--%3\\0 E</title></svg>"); }`,
+    `div { background-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' data-x='%2\\110000 7%3\\110000 E%3\\110000 C!--' width='5000' height='5000'><title>--%3\\110000 E</title></svg>"); }`,
+    `div { background-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' data-x='%2\\d800 7%3\\d800 E%3\\d800 C!--' width='5000' height='5000'><title>--%3\\d800 E</title></svg>"); }`,
+    `div { background-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' data-x='%2\\\u00007%3\\\u0000E%3\\\u0000C!--' width='5000' height='5000'><title>--%3\\\u0000E</title></svg>"); }`,
+    `div { background-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' data-x='%2\u00007%3\u0000E%3\u0000C!--' width='5000' height='5000'><title>--%3\u0000E</title></svg>"); }`,
+  ];
+  for (const css of commentDesyncPayloads) {
+    assert.throws(
+      () => assertSafeCssDataImages(css, "Pass 88 CSS escape", 4096),
+      RangeError,
+      `must reject CSS escape comment-desync payload: ${css.slice(0, 80)}`,
+    );
+  }
+
+  // 2. CSSStyleSheet.prototype.addRule combined-rule validation + empty-MIME Blob & slice retyping hardening.
+  const domGuardScript = `
+    import assert from "node:assert/strict";
+    class MockBlob {
+      constructor(parts = [], opts = {}) {
+        const chunks = [];
+        for (const p of parts) {
+          if (p instanceof MockBlob) chunks.push(p._bytes);
+          else if (ArrayBuffer.isView(p)) chunks.push(new Uint8Array(p.buffer, p.byteOffset, p.byteLength));
+          else if (p instanceof ArrayBuffer) chunks.push(new Uint8Array(p));
+          else chunks.push(new TextEncoder().encode(String(p)));
+        }
+        const total = chunks.reduce((a, b) => a + b.byteLength, 0);
+        this._bytes = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) { this._bytes.set(c, off); off += c.byteLength; }
+        this._type = String(opts?.type ?? "").toLowerCase();
+      }
+      get size() { return this._bytes.byteLength; }
+      get type() { return this._type; }
+      slice(start = 0, end = this.size, type = "") {
+        return new MockBlob([this._bytes.slice(start, end)], { type });
+      }
+      async arrayBuffer() { return this._bytes.buffer.slice(this._bytes.byteOffset, this._bytes.byteOffset + this._bytes.byteLength); }
+    }
+    class MockCSSStyleSheet {
+      constructor() { this.rules = []; }
+      addRule(selector = "undefined", style = "undefined") {
+        this.rules.push(String(selector) + " { " + String(style) + " }");
+        return -1;
+      }
+      insertRule(rule) { this.rules.push(String(rule)); return 0; }
+      replaceSync() {}
+      async replace() { return this; }
+    }
+    globalThis.Blob = MockBlob;
+    globalThis.CSSStyleSheet = MockCSSStyleSheet;
+    URL.createObjectURL = () => "blob:mock/1";
+    const { installGraphicsAllocationGuards } = await import("./shared/graphics-budget.ts");
+    installGraphicsAllocationGuards();
+
+    const sheet = new CSSStyleSheet();
+    assert.throws(
+      () => sheet.addRule("@import /*", '*/ "blob:https://example.invalid/1"; /*'),
+      RangeError,
+      "addRule must reject split-argument @import blob:",
+    );
+    assert.throws(
+      () =>
+        sheet.addRule(
+          "div#x { content: url(\\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' data-a='",
+          "' width='5000' height='5000'></svg>\\"); } /*",
+        ),
+      RangeError,
+      "addRule must reject split-argument oversized SVG data URL",
+    );
+    sheet.addRule("div.ok", "color: blue");
+    assert.equal(sheet.rules.length, 1);
+
+    // Empty-MIME Blob with dangerous CSS must be rejected at URL.createObjectURL; benign binary/text allowed.
+    const evilCssEmptyMime = new Blob(['@import url("blob:https://example.invalid/2");'], { type: "" });
+    assert.throws(() => URL.createObjectURL(evilCssEmptyMime), RangeError, "empty-MIME @import blob must be blocked");
+    const evilSvgCssEmptyMime = new Blob(
+      ["div { background: url(\\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='5000' height='5000'/>\\"); }"],
+      { type: "" },
+    );
+    assert.throws(() => URL.createObjectURL(evilSvgCssEmptyMime), RangeError, "empty-MIME CSS oversized SVG blob must be blocked");
+    const benignBinary = new Blob([new Uint8Array([0x00, 0x01, 0x02, 0xff, 0xfe, 0x10])], { type: "" });
+    assert.equal(URL.createObjectURL(benignBinary), "blob:mock/1");
+
+    // Retyping text/plain -> "" via slice(0), slice(0, size, ""), or new Blob([plain]) must not inherit safe verdict.
+    const plainCss = new Blob(['@import url("blob:https://example.invalid/3");'], { type: "text/plain" });
+    assert.equal(URL.createObjectURL(plainCss), "blob:mock/1");
+    assert.throws(() => URL.createObjectURL(plainCss.slice(0)), RangeError, "slice(0) dropping MIME to empty must not inherit safe verdict");
+    assert.throws(() => URL.createObjectURL(plainCss.slice(0, plainCss.size, "")), RangeError, "slice(..., '') retyping to empty must not inherit safe verdict");
+    assert.throws(() => URL.createObjectURL(new Blob([plainCss])), RangeError, "new Blob([plain]) retyping to empty must not inherit safe verdict");
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", domGuardScript], {
+    cwd: process.cwd(),
+    stdio: "pipe",
+  });
+
+  // 3. cli/browser.ts initScript must not abort on Chromium's non-configurable enumerable window.chrome,
+  // must disable trailing DEFAULT_BLOCKED_GLOBALS, lock webkit* fullscreen/pointerLock methods, and seal Highlight.
+  const browserSrc = readFileSync(resolve("cli/browser.ts"), "utf8");
+  const { DEFAULT_BLOCKED_GLOBALS, BLOCKED_NAVIGATOR_GETTERS } = await import("../../shared/frame-sandbox.ts");
+  assert.match(browserSrc, /enumerable:\s*current && current\.configurable === false \? current\.enumerable : false/);
+  assert.match(browserSrc, /"webkitCancelFullScreen"/);
+  assert.match(browserSrc, /"webkitExitPointerLock"/);
+  assert.match(browserSrc, /"webkitRequestFullScreen"/);
+  const loopStart = browserSrc.indexOf("// Seal Highlight.prototype and Highlight Iterator prototype");
+  const loopEnd = browserSrc.indexOf("if (typeof CSS !== \"undefined\"", loopStart);
+  assert.ok(loopStart > 0 && loopEnd > loopStart, "must locate initScript global/DOM lockdown section");
+  const snippet = browserSrc
+    .slice(loopStart, loopEnd)
+    .replace("${JSON.stringify(DEFAULT_BLOCKED_GLOBALS)}", JSON.stringify(DEFAULT_BLOCKED_GLOBALS))
+    .replace(
+      '${JSON.stringify(["serviceWorker", ...BLOCKED_NAVIGATOR_GETTERS])}',
+      JSON.stringify(["serviceWorker", ...BLOCKED_NAVIGATOR_GETTERS]),
+    );
+  class FakeHighlight {
+    entries() {
+      return Object.create(FakeHighlightIterProto);
+    }
+  }
+  const FakeHighlightIterProto = { next() { return { done: true, value: undefined }; } };
+  const fakeDocProto: Record<string, unknown> = {
+    webkitCancelFullScreen() {},
+    webkitExitPointerLock() {},
+  };
+  const fakeElProto: Record<string, unknown> = {
+    webkitRequestFullScreen() {},
+  };
+  const ctx: Record<string, unknown> = {
+    _getOwnProp: Object.getOwnPropertyDescriptor,
+    _defineProperty: Object.defineProperty,
+    _reflectApply: Reflect.apply,
+    _sealBlockedProto: (o: object) => Object.preventExtensions(o),
+    Highlight: FakeHighlight,
+    Document: { prototype: fakeDocProto },
+    Element: { prototype: fakeElProto },
+    WebAssembly: { compile() {} },
+    Worker: function Worker() {},
+  };
+  Object.defineProperty(ctx, "chrome", {
+    value: { runtime: {} },
+    writable: true,
+    enumerable: true,
+    configurable: false,
+  });
+  vm.createContext(ctx);
+  vm.runInContext(snippet, ctx);
+  assert.equal(ctx.chrome, undefined, "chrome must be locked to undefined without aborting initScript");
+  assert.equal(Object.getOwnPropertyDescriptor(ctx, "chrome")?.writable, false);
+  assert.equal(ctx.Worker, undefined, "trailing DEFAULT_BLOCKED_GLOBALS (Worker) must be disabled");
+  assert.equal(ctx.WebAssembly, undefined, "trailing DEFAULT_BLOCKED_GLOBALS (WebAssembly) must be disabled");
+  assert.equal(Object.isExtensible(FakeHighlight.prototype), false, "Highlight.prototype must be sealed");
+  assert.equal(Object.isExtensible(FakeHighlightIterProto), false, "Highlight Iterator prototype must be sealed");
+  assert.throws(() => (fakeDocProto.webkitCancelFullScreen as () => void)(), /disabled/);
+  assert.throws(() => (fakeDocProto.webkitExitPointerLock as () => void)(), /disabled/);
+  assert.throws(() => (fakeElProto.webkitRequestFullScreen as () => void)(), /disabled/);
+
+  // 4. WORKLET_LOCKDOWN_PRELUDE must discover and seal DOMException.prototype via QuotaExceededError when
+  // globalThis.DOMException is undefined (Chromium 153 AudioWorkletGlobalScope).
+  const workletCtx: Record<string, unknown> = {
+    registerProcessor: () => {},
+  };
+  vm.createContext(workletCtx);
+  const workletProbe = vm.runInContext(
+    `
+    class HiddenDOMException extends Error {
+      get name() { return "DOMException"; }
+      get message() { return "msg"; }
+    }
+    class QuotaExceededError extends HiddenDOMException {
+      get quota() { return 1; }
+      get requested() { return 2; }
+    }
+    globalThis.QuotaExceededError = QuotaExceededError;
+    globalThis.DOMException = undefined;
+    ${WORKLET_LOCKDOWN_PRELUDE}
+    ({
+      qeeExtensible: Object.isExtensible(QuotaExceededError.prototype),
+      domExExtensible: Object.isExtensible(HiddenDOMException.prototype),
+      domExNameConfigurable: Object.getOwnPropertyDescriptor(HiddenDOMException.prototype, "name")?.configurable,
+      qeeQuotaConfigurable: Object.getOwnPropertyDescriptor(QuotaExceededError.prototype, "quota")?.configurable,
+    })
+    `,
+    workletCtx,
+  ) as {
+    qeeExtensible: boolean;
+    domExExtensible: boolean;
+    domExNameConfigurable: boolean;
+    qeeQuotaConfigurable: boolean;
+  };
+  assert.equal(workletProbe.qeeExtensible, false, "QuotaExceededError.prototype must be non-extensible in worklet");
+  assert.equal(workletProbe.domExExtensible, false, "inherited DOMException.prototype must be non-extensible in worklet");
+  assert.equal(workletProbe.domExNameConfigurable, false, "DOMException.prototype.name must be non-configurable");
+  assert.equal(workletProbe.qeeQuotaConfigurable, false, "QuotaExceededError.prototype.quota must be non-configurable");
+
+  // 5. IPC.artifacts "edition" rejects leading dot/dash handles, oversized titles, and >16 MB editions,
+  // and electron/artifacts.ts routes readEdition through bounded readPublicEdition.
+  const artifactsSrc = readFileSync(resolve("electron/artifacts.ts"), "utf8");
+  assert.match(artifactsSrc, /readEdition:\s*\(id\)\s*=>\s*readPublicEdition\(id\)/);
+  const makeEditionController = (doc: unknown) =>
+    createArtifactController({
+      files: {
+        signedIn: false,
+        beginSignIn: async () => ({ url: "https://api.heyditto.ai/authorize", state: "s", verifier: "v", createdAt: Date.now() }),
+        finishSignIn: async () => {},
+        signOut: () => {},
+        list: async () => [],
+        open: async () => ({}),
+        save: async () => ({}),
+        share: async () => ({}),
+        readEdition: async () => doc,
+        revoke: async () => {},
+      },
+      clipboard: { readText: () => "", clear: () => {} },
+      openExternal: async () => {},
+      showMessageBox: async () => ({ response: 0 }),
+    });
+  for (const badHandle of ["..", ".", ".alice", "-alice"]) {
+    await assert.rejects(
+      () =>
+        makeEditionController({
+          clientId: "omnisynth-15ab81",
+          format: "music.omnisynth.project",
+          title: "Track",
+          handle: badHandle,
+          data: { version: 3 },
+        })({ action: "edition", id: "share-1" }),
+      /Expected an OmniSynth project edition/,
+      `must reject leading dot/dash handle ${JSON.stringify(badHandle)}`,
+    );
+  }
+  await assert.rejects(
+    () =>
+      makeEditionController({
+        clientId: "omnisynth-15ab81",
+        format: "music.omnisynth.project",
+        title: "Track",
+        handle: "alice",
+        data: { version: 3, blob: "a".repeat(17 * 1024 * 1024) },
+      })({ action: "edition", id: "share-1" }),
+    /exceeds 16 MB/,
+  );
+
+  // 6. sanitizeCliText / sanitizeCliBlock (and cli/render.ts re-export) strip Unicode BiDi controls & LS/PS.
+  assert.equal(renderSanitizeCliText, sanitizeCliText, "cli/render.ts must re-export shared sanitizeCliText");
+  assert.equal(sanitizeCliText("hello \u202eworld\u2066\u200e\u061c\u2028next\u2029end"), "hello world next end");
+  assert.equal(sanitizeCliBlock("line1\u202e\u2028line2\u2069\u2029line3"), "line1\nline2\nline3");
+});
+
+
 
 

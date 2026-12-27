@@ -134,6 +134,13 @@ function measureJsonValue(
   }
 }
 
+export function assertBoundedJsonValue(value: unknown, maxBytes: number, maxSteps = 2_000_000): void {
+  const budget = { remaining: maxBytes, steps: maxSteps };
+  const measured = measureJsonValue(value, budget, new Set<object>());
+  if (measured === "too-large") throw Error(`JSON payload exceeds ${maxBytes} bytes.`);
+  if (measured === "unsupported") throw Error("Unsupported JSON payload.");
+}
+
 /** Use the same JSON representation as a local project. Electron IPC keeps
  * optional undefined properties that the Files SDK cannot accept as JSON.
  * Bounds serialized UTF-8 byte cost BEFORE calling JSON.stringify so DAG or

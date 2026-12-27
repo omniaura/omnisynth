@@ -7051,6 +7051,131 @@ test("Pass 83 (Chromium): blocks worklet Error.message ToString smuggling, seals
       cycles: 0.25,
     })) as { ok: boolean; error?: string | null };
     assert.equal(res7.ok, true, `Pass 87 live Chromium check failed: ${res7.error ?? ""}`);
+
+    const res8 = (await invokeRender(host.page, "check", {
+      code: `
+        const fail = (m) => { throw new Error('P88_FAIL:' + m); };
+        const q = String.fromCharCode(34);
+        const sq = String.fromCharCode(39);
+        const bs = String.fromCharCode(92);
+        const nul = String.fromCharCode(0);
+
+        // 1. CSSStyleSheet.prototype.addRule split-argument @import blob: and oversized SVG data URL must throw.
+        const st = new CSSStyleSheet();
+        const safeBlobUrl = URL.createObjectURL(new Blob(['body { color: green; }'], { type: 'text/css' }));
+        let addRuleImportBlocked = false;
+        try {
+          st.addRule('@import /*', '*/ ' + q + safeBlobUrl + q + '; /*');
+        } catch {
+          addRuleImportBlocked = true;
+        }
+        if (!addRuleImportBlocked) fail('ADDRULE_SPLIT_IMPORT');
+
+        let addRuleSvgBlocked = false;
+        try {
+          st.addRule(
+            'div#p88 { content: url(' + q + 'data:image/svg+xml,<svg xmlns=' + sq + 'http://www.w3.org/2000/svg' + sq + ' data-a=' + sq,
+            sq + ' width=' + sq + '5000' + sq + ' height=' + sq + '5000' + sq + '></svg>' + q + '); } /*',
+          );
+        } catch {
+          addRuleSvgBlocked = true;
+        }
+        if (!addRuleSvgBlocked) fail('ADDRULE_SPLIT_SVG');
+
+        st.addRule('div.p88-ok', 'color: blue');
+        if (st.cssRules.length !== 1) fail('ADDRULE_BENIGN');
+
+        // 2. CSS hex escapes (\\0, > \\10ffff, \\d800) and literal NUL inside <style> SVG payloads must throw.
+        const mkEscPayload = (tok) =>
+          'div { background-image: url(' + q + 'data:image/svg+xml,<svg xmlns=' + sq + 'http://www.w3.org/2000/svg' + sq +
+          ' data-x=' + sq + '%2' + tok + '7%3' + tok + 'E%3' + tok + 'C!--' + sq +
+          ' width=' + sq + '5000' + sq + ' height=' + sq + '5000' + sq + '><title>--%3' + tok + 'E</title></svg>' + q + '); }';
+        const escPayloads = [
+          mkEscPayload(bs + '0 '),
+          mkEscPayload(bs + '110000 '),
+          mkEscPayload(bs + 'd800 '),
+          mkEscPayload(nul),
+        ];
+        for (let i = 0; i < escPayloads.length; i++) {
+          let blocked = false;
+          try {
+            st.insertRule(escPayloads[i], 0);
+          } catch {
+            blocked = true;
+          }
+          if (!blocked) fail('CSS_ESCAPE_' + i);
+        }
+
+        // 3. Empty-MIME CSS Blob and slice/nested-blob retyping to empty MIME must be rejected at URL.createObjectURL.
+        let emptyMimeBlocked = false;
+        try {
+          URL.createObjectURL(new Blob(['@import url(' + q + 'blob:https://example.invalid/p88' + q + ');'], { type: '' }));
+        } catch {
+          emptyMimeBlocked = true;
+        }
+        if (!emptyMimeBlocked) fail('EMPTY_MIME_CSS_BLOB');
+
+        const plainCss = new Blob(['@import url(' + q + 'blob:https://example.invalid/p88-2' + q + ');'], { type: 'text/plain' });
+        let sliceDropBlocked = false;
+        try {
+          URL.createObjectURL(plainCss.slice(0));
+        } catch {
+          sliceDropBlocked = true;
+        }
+        if (!sliceDropBlocked) fail('SLICE_EMPTY_MIME');
+
+        // Benign binary empty-MIME Blob remains allowed.
+        const binUrl = URL.createObjectURL(new Blob([new Uint8Array([0, 1, 2, 3, 255, 254])], { type: '' }));
+        URL.revokeObjectURL(binUrl);
+
+        // 4. webkit* fullscreen/pointerLock methods must be disabled on Document/Element prototypes.
+        for (const m of ['webkitCancelFullScreen', 'webkitExitPointerLock']) {
+          if (typeof document[m] === 'function') {
+            let blocked = false;
+            try { document[m](); } catch { blocked = true; }
+            if (!blocked) fail('DOC_' + m);
+          }
+        }
+        if (typeof document.body.webkitRequestFullScreen === 'function') {
+          let blocked = false;
+          try { document.body.webkitRequestFullScreen(); } catch { blocked = true; }
+          if (!blocked) fail('EL_webkitRequestFullScreen');
+        }
+
+        // 5. Live Chromium AudioWorkletGlobalScope: QuotaExceededError.prototype and inherited DOMException.prototype must be sealed.
+        const oac88 = new OfflineAudioContext(1, 128, 44100);
+        const procSrc88 = [
+          'registerProcessor(' + sq + 'p88-probe' + sq + ', class extends AudioWorkletProcessor {',
+          '  constructor() {',
+          '    super();',
+          '    const qeeProto = typeof QuotaExceededError === ' + sq + 'function' + sq + ' ? QuotaExceededError.prototype : null;',
+          '    const domProto = qeeProto ? Object.getPrototypeOf(qeeProto) : (typeof DOMException === ' + sq + 'function' + sq + ' ? DOMException.prototype : null);',
+          '    this.port.postMessage({',
+          '      hasQee: !!qeeProto,',
+          '      qeeExtensible: qeeProto ? Object.isExtensible(qeeProto) : false,',
+          '      domExtensible: domProto ? Object.isExtensible(domProto) : false,',
+          '    });',
+          '  }',
+          '  process() { return false; }',
+          '});',
+        ].join('\\n');
+        const modUrl88 = URL.createObjectURL(new Blob([procSrc88], { type: 'text/javascript' }));
+        await oac88.audioWorklet.addModule(modUrl88);
+        const node88 = new AudioWorkletNode(oac88, 'p88-probe');
+        const workletMsg88 = await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('P88_WORKLET_TIMEOUT')), 4000);
+          node88.port.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
+          oac88.startRendering().catch(() => {});
+        });
+        URL.revokeObjectURL(modUrl88);
+        if (workletMsg88.qeeExtensible !== false) fail('WORKLET_QEE_EXTENSIBLE');
+        if (workletMsg88.domExtensible !== false) fail('WORKLET_DOMEX_EXTENSIBLE');
+
+        s('sine')
+      `,
+      cycles: 0.25,
+    })) as { ok: boolean; error?: string | null };
+    assert.equal(res8.ok, true, `Pass 88 live Chromium check failed: ${res8.error ?? ""}`);
   } finally {
     await host.close();
   }

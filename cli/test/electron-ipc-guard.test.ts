@@ -22564,9 +22564,14 @@ test("Pass 88: CSS addRule split bypass, CSS null/surrogate/out-of-range hex esc
     sheet.addRule("div.ok", "color: blue");
     assert.equal(sheet.rules.length, 1);
 
-    // Empty-MIME Blob with dangerous CSS must be rejected at URL.createObjectURL; benign binary/text allowed.
+    // Empty-MIME Blob with dangerous CSS (including trailing invalid UTF-8 bytes) must be rejected at URL.createObjectURL; benign binary/text allowed.
     const evilCssEmptyMime = new Blob(['@import url("blob:https://example.invalid/2");'], { type: "" });
     assert.throws(() => URL.createObjectURL(evilCssEmptyMime), RangeError, "empty-MIME @import blob must be blocked");
+    const evilCssInvalidUtf8 = new Blob(
+      [new TextEncoder().encode('@import url("blob:https://example.invalid/badutf8");'), new Uint8Array([0xff, 0xfe, 0x80])],
+      { type: "" },
+    );
+    assert.throws(() => URL.createObjectURL(evilCssInvalidUtf8), RangeError, "empty-MIME @import blob with trailing invalid UTF-8 must be blocked");
     const evilSvgCssEmptyMime = new Blob(
       ["div { background: url(\\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='5000' height='5000'/>\\"); }"],
       { type: "" },

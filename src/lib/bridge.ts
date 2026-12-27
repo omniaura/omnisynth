@@ -74,6 +74,7 @@ export function hasExistingSongState(): boolean {
   return (
     engine.tracks.size > 0 ||
     engine.sections.size > 0 ||
+    engineState.audioTracks.length > 0 ||
     engineState.masterFx.length > 0 ||
     engineState.customPatches.length > 0 ||
     strudel.status().playing ||

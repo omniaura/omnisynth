@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { alignTake, lapBeats, layout, parseAudioTracks, placeClip, tempoOf, type AudioClip, type AudioTrack } from "../../shared/audio-track";
 import { peaks } from "../engine/takes";
+import { engine } from "../engine/engine";
+import { hasExistingSongState } from "./bridge";
 import { assemble } from "../engine/recorder";
 
 const clip = (id: string, start: number, duration: number, offset = 0): AudioClip => ({ id, take: "t", start, offset, duration });
@@ -85,4 +87,12 @@ test("takes follow sections that change tempo", () => {
 test("damaged entries do not hide the tracks after them", () => {
   assert.deepEqual(parseAudioTracks([...Array.from({ length: 20 }, () => null), { id: "voice" }]).map((item) => item.id), ["voice"]);
   assert.equal(parseAudioTracks(Array.from({ length: 30 }, (_, i) => ({ id: `v${i}` }))).length, 16);
+});
+
+test("a song that is only a recording is not treated as empty", () => {
+  const before = engine.deck.tracks;
+  try {
+    engine.deck.tracks = parseAudioTracks([{ id: "voice" }]);
+    assert.equal(hasExistingSongState(), true);
+  } finally { engine.deck.tracks = before; }
 });

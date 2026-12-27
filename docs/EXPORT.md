@@ -19,7 +19,8 @@ Recorded voices are added after the song's overall effects, so an echo or reverb
 the whole song is heard on the music but not on the voice.
 
 Parts that are muted, or silenced because another is soloed, are left out of the audio.
-The MIDI file has every part. A song without sections is repeated to at least 16 bars.
+The MIDI file has every part. A song without sections is repeated to at least 16
+bars. Songs with sections get three extra seconds so the last notes can ring out.
 
 MIDI carries notes, not sounds. Chance steps are written when they are more likely than
 not to play. Changes made by evolution rules during playback are not written.

@@ -101,5 +101,12 @@ test("the midi command reads projects with custom sounds, and older ones that li
     const run = spawnSync(process.execPath, ["cli/omnisynth.mjs", "midi", input, "--out", output], { encoding: "utf8" });
     assert.equal(run.status, 0, run.stderr);
     assert.equal(read(readFileSync(output)).length, 4);
+    // A song without tracks is refused with a reason, not a crash.
+    for (const [bad, reason] of [[{}, /no tracks array/], [{ tracks: [] }, /tracks must be a non-empty array/]] as const) {
+      writeFileSync(input, JSON.stringify({ version: 3, ...rest, ...bad, arrangement: ["a"], sections: [{ id: "a", name: "A", bars: 1, trackPatterns: {} }] }));
+      const broken = spawnSync(process.execPath, ["cli/omnisynth.mjs", "midi", input, "--out", output], { encoding: "utf8" });
+      assert.equal(broken.status, 1);
+      assert.match(broken.stderr, reason);
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

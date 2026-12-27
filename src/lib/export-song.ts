@@ -26,6 +26,22 @@ function only(song: SongFile, ids: string[], stem: boolean): string {
   });
 }
 
+const RING_SECONDS = 3;
+
+/** Adds silence after the last section so the final notes ring out instead of being cut. A song that is one short loop has no ending. */
+export function withEnding(song: SongFile, beats: number): SongFile {
+  const { length } = layout(songShape(song));
+  const last = song.sections.find((section) => section.id === song.arrangement.at(-1));
+  if (!last || !length) return song;
+  const id = "omnisynth-ending", meter = last.timeSignature ?? song.timeSignature, bpm = last.bpm ?? song.bpm;
+  const bars = Math.ceil((RING_SECONDS + 1) / ((60 / bpm) * meter[0] * (4 / meter[1])));
+  return {
+    ...song,
+    arrangement: [...Array.from({ length: Math.max(1, Math.round(beats / length)) }, () => song.arrangement).flat(), id],
+    sections: [...song.sections, { id, name: "Ending", bars, timeSignature: meter, bpm, trackPatterns: Object.fromEntries(song.tracks.map((track) => [track.id, [{ rest: true }]])) }],
+  };
+}
+
 export async function exportSongAs(kind: "mix" | "stems"): Promise<string | null> {
   const desktop = bridge();
   if (!desktop) throw new Error("Export needs the OmniSynth desktop app.");
@@ -38,10 +54,11 @@ export async function exportSongAs(kind: "mix" | "stems"): Promise<string | null
   // A song without sections is one short loop; give it a few times around.
   const loop = layout(songShape(song)).length;
   const beats = song.arrangement.length || voices.length ? songBeats(song) : loop * Math.max(1, Math.ceil(64 / loop));
-  const seconds = engine.deck.tempo().seconds(0, beats);
+  const ending = withEnding(song, beats);
+  const seconds = engine.deck.tempo().seconds(0, beats) + (ending === song ? 0 : RING_SECONDS);
   return desktop.files.exportSong({
-    kind, name: store.songName(), seconds, song: only(song, parts, false),
-    parts: song.tracks.filter((track) => parts.includes(track.id)).map((track) => ({ name: track.name, song: kind === "stems" ? only(song, [track.id], true) : only(song, [], true) })),
+    kind, name: store.songName(), seconds, song: only(ending, parts, false),
+    parts: song.tracks.filter((track) => parts.includes(track.id)).map((track) => ({ name: track.name, song: kind === "stems" ? only(ending, [track.id], true) : only(ending, [], true) })),
     voices: await Promise.all(voices.map(async (id) => ({ name: song.audioTracks!.find((track) => track.id === id)!.name, ...await engine.deck.render(id, seconds, 48000) }))),
     midi: kind === "stems" ? songToMidi(song) : new Uint8Array(),
   });

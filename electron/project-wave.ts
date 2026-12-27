@@ -191,12 +191,14 @@ export function masterLatency(song: { masterFx?: unknown }): number {
   return 0.006 * (1 + chain.filter((fx) => fx?.type === "compressor" || fx?.type === "limiter").length);
 }
 
-/** Exactly two channels of exactly `frames` samples, so every file starts and ends together. */
+/** Exactly two channels of exactly `frames` samples, so every file starts and ends together, and without a click. */
 function fit(channels: ArrayLike<number>[], frames: number): Float32Array[] {
   return [0, 1].map((side) => {
     const out = new Float32Array(frames);
     const from = channels[side] ?? channels[0];
     if (from) { const scale = from instanceof Int16Array ? 1 / 32768 : 1; for (let i = 0; i < Math.min(frames, from.length); i++) out[i] = from[i] * scale; }
+    const fade = Math.min(2400, frames);
+    for (let i = 1; i <= fade; i++) out[frames - i] *= (i - 1) / fade;
     return out;
   });
 }

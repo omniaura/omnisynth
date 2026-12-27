@@ -149,7 +149,7 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
     <dialog ref={exporter} onKeyDown={(event) => event.stopPropagation()} onCancel={(event) => { if (exporting()) event.preventDefault(); }}>
       <h2>Export</h2>
       <div class="export-choices">
-        <button disabled={Boolean(exporting())} onClick={() => void exportAs("mix")} data-testid="export-mix"><strong>Finished song</strong><span>One WAV with everything you hear, your voice included. Ready to post.</span></button>
+        <button disabled={Boolean(exporting())} onClick={() => void exportAs("mix")} data-testid="export-mix"><strong>Finished song</strong><span>One audio file (WAV) with everything you hear, your voice included.</span></button>
         <button disabled={Boolean(exporting())} onClick={() => void exportAs("stems")} data-testid="export-stems"><strong>For another music app</strong><span>A folder with every part as its own WAV, plus MIDI. For Logic, Ableton, Studio One and others.</span></button>
       </div>
       <p role="status">{exporting()}</p>

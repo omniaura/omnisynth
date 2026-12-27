@@ -104,7 +104,7 @@ kbd { font-family: var(--font-mono); font-size: 10px; opacity: 0.7; margin-left:
 .transport button, .transport input, .transport select { -webkit-app-region: no-drag; }
 .transport-left, .transport-center, .transport-right { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .transport-right { gap: 6px; flex: none; }
-.transport-left { flex: 1; }
+.transport-left { flex: 1; overflow: hidden; }
 .transport-center { flex: none; }
 
 .brand { display: flex; align-items: center; gap: 8px; }
@@ -361,6 +361,11 @@ kbd { font-family: var(--font-mono); font-size: 10px; opacity: 0.7; margin-left:
 ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 4px; }
 ::-webkit-scrollbar-track { background: transparent; }
 
+@media (max-width: 1600px) {
+  .transport .brand-name { display: none; }
+  .transport .field span { display: none; }
+  .transport-right .btn-ghost { padding: 6px 7px; }
+}
 @media (max-width: 1280px) {
   .transport-right .btn-ghost { padding: 6px 7px; font-size: 12px; }
   .transport .field span { display: none; }

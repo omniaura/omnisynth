@@ -12619,11 +12619,22 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         ["markerMid", "marker-mid"],
         ["markerEnd", "marker-end"],
         ["src", "src"],
+        ["result", "result"],
       ];
       // Guard both CSSStyleDeclaration.prototype AND Chromium 136+ CSS sub-interface prototypes
       // (CSSStyleProperties.prototype shadows CSSStyleDeclaration.prototype on element.style and
       // CSSStyleRule.style, so property assignments would otherwise bypass CSSStyleDeclaration).
+      // Dynamically discover every constructor on globalThis inheriting from CSSStyleDeclaration
+      // alongside the known sub-interfaces so newer Chromium descriptor prototypes (e.g.
+      // CSSFunctionDescriptors) are automatically guarded.
       const cssTargetProtos: object[] = [cssProto];
+      const addCssTargetProto = (subProto: unknown): void => {
+        if (!subProto || typeof subProto !== "object") return;
+        for (let pi = 0; pi < cssTargetProtos.length; pi++) {
+          if (cssTargetProtos[pi] === subProto) return;
+        }
+        cssTargetProtos[cssTargetProtos.length] = subProto;
+      };
       const gRec = globalThis as Record<string, unknown>;
       for (const subName of [
         "CSSStyleProperties",
@@ -12631,21 +12642,33 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         "CSSPositionTryDescriptors",
         "CSSKeyframeProperties",
         "CSSFontFaceDescriptors",
+        "CSSFunctionDescriptors",
       ] as const) {
         const subCtor = gRec[subName];
         if (typeof subCtor === "function") {
-          const subProto = (subCtor as { prototype?: unknown }).prototype;
-          if (subProto && typeof subProto === "object") {
-            let dup = false;
-            for (let pi = 0; pi < cssTargetProtos.length; pi++) {
-              if (cssTargetProtos[pi] === subProto) {
-                dup = true;
-                break;
-              }
+          addCssTargetProto((subCtor as { prototype?: unknown }).prototype);
+        }
+      }
+      try {
+        const gNames = _ObjectGetOwnPropertyNames(globalThis);
+        for (let gi = 0; gi < gNames.length; gi++) {
+          const gName = gNames[gi];
+          if (!gName || gName.length < 4 || gName[0] !== "C" || gName[1] !== "S" || gName[2] !== "S") continue;
+          const desc = _ObjectGetOwnPropertyDescriptor(globalThis, gName);
+          if (!desc || !("value" in desc) || typeof desc.value !== "function") continue;
+          const subProto = (desc.value as { prototype?: unknown }).prototype;
+          if (!subProto || typeof subProto !== "object" || subProto === cssProto) continue;
+          let walk: object | null = _ObjectGetPrototypeOf(subProto) as object | null;
+          for (let hops = 0; hops < 8 && walk; hops++) {
+            if (walk === cssProto) {
+              addCssTargetProto(subProto);
+              break;
             }
-            if (!dup) cssTargetProtos[cssTargetProtos.length] = subProto;
+            walk = _ObjectGetPrototypeOf(walk) as object | null;
           }
         }
+      } catch {
+        /* ignore restricted globals */
       }
       for (let pi = 0; pi < cssTargetProtos.length; pi++) {
         const targetProto = cssTargetProtos[pi];

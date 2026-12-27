@@ -1,4 +1,4 @@
-import { createMemo, createSignal } from "solid-js";
+import { createSignal } from "solid-js";
 
 type Chat = { id: string; title: string };
 type Book = { selected: string; chats: Chat[] };
@@ -20,7 +20,7 @@ function read(id: string): Book {
 // this identity. Never read it from a project, link, or Producer arguments.
 const [project, setProject] = createSignal("legacy");
 const [book, setBook] = createSignal<Book>(read("legacy"));
-const selected = createMemo(() => book().selected);
+const selected = () => book().selected;
 const draftKey = () => selected() === "legacy" ? "omnisynth.prompt" : "omnisynth.prompt." + selected();
 
 function save(next: Book) {

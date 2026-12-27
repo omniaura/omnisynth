@@ -23151,6 +23151,293 @@ test("Pass 89 security regressions: Navigator.install, PEPC/Web Install globals,
   }
 });
 
+test("Pass 90: dispatchEvent blocks input/label/slotted click activation, blocks ariaNotify/attachShadow/Gamepad/WebMCP/TimelineTrigger, discovers CSSStyleDeclaration sub-interfaces, and bounds artifacts list/open & edition fromLink", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const { resolve } = await import("node:path");
+
+  // 1. Sandbox: dispatchEvent("click"/"DOMActivate") on input/label/slotted child, ariaNotify,
+  //    attachShadow, Navigator hardware/WebMCP APIs, and pre-delete prototype sealing.
+  const frameUrl = pathToFileURL(resolve(process.cwd(), "shared/frame-sandbox.ts")).href;
+  const graphicsUrl = pathToFileURL(resolve(process.cwd(), "shared/graphics-budget.ts")).href;
+  const sandboxRun = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+      import assert from "node:assert/strict";
+
+      // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+      // mutating Event/EventTarget globals or letting installUntrustedFrameSandbox() delete WebAssembly.
+      if (typeof fetch === "function") {
+        try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      void globalThis.Response;
+      void globalThis.Request;
+
+      class FakeEvent {
+        constructor(type) { this._type = type; }
+        get type() { return this._type; }
+      }
+      class FakeEventTarget {
+        dispatchEvent(ev) { this._dispatched = (this._dispatched || 0) + 1; return true; }
+      }
+      class FakeNode extends FakeEventTarget {
+        constructor() { super(); this._parentNode = null; }
+        get parentNode() { return this._parentNode; }
+      }
+      class FakeShadowRoot extends FakeNode {
+        constructor(host) { super(); this._host = host; }
+        get host() { return this._host; }
+      }
+      class FakeText extends FakeNode {
+        constructor(slot) { super(); this._assignedSlot = slot || null; }
+        get assignedSlot() { return this._assignedSlot; }
+      }
+      class FakeElement extends FakeNode {
+        constructor() { super(); this._assignedSlot = null; }
+        get assignedSlot() { return this._assignedSlot; }
+        attachShadow() { return {}; }
+        ariaNotify() { return "spoke"; }
+      }
+      class FakeHTMLElement extends FakeElement {
+        click() { this._clicked = (this._clicked || 0) + 1; }
+      }
+      class FakeHTMLInputElement extends FakeHTMLElement {
+        constructor() { super(); this._type = "color"; }
+        get type() { if (!(this instanceof FakeHTMLInputElement)) throw new TypeError("Illegal invocation"); return this._type; }
+        set type(v) { if (!(this instanceof FakeHTMLInputElement)) throw new TypeError("Illegal invocation"); this._type = String(v); }
+      }
+      class FakeHTMLLabelElement extends FakeHTMLElement {
+        constructor(ctrl) { super(); this._control = ctrl; }
+        get control() { if (!(this instanceof FakeHTMLLabelElement)) throw new TypeError("Illegal invocation"); return this._control; }
+      }
+      class FakeDocument extends FakeNode {
+        ariaNotify() { return "spoke"; }
+      }
+      class FakeNavigator {}
+      for (const k of ["getGamepads", "modelContext", "contacts", "createHandwritingRecognizer", "queryHandwritingRecognizer"]) {
+        Object.defineProperty(FakeNavigator.prototype, k, {
+          configurable: true,
+          enumerable: true,
+          get() { return () => "exposed"; },
+        });
+      }
+      class FakeGamepadHapticActuator { playEffect() { return "vibrated"; } }
+      class FakeModelContext { registerTool() { return "registered"; } }
+      class FakeContactsManager { select() { return "contacts"; } }
+      class FakeTimelineTrigger {}
+
+      globalThis.Event = FakeEvent;
+      globalThis.EventTarget = FakeEventTarget;
+      globalThis.Node = FakeNode;
+      globalThis.ShadowRoot = FakeShadowRoot;
+      globalThis.Text = FakeText;
+      globalThis.Element = FakeElement;
+      globalThis.HTMLElement = FakeHTMLElement;
+      globalThis.HTMLInputElement = FakeHTMLInputElement;
+      globalThis.HTMLLabelElement = FakeHTMLLabelElement;
+      globalThis.Document = FakeDocument;
+      globalThis.Navigator = FakeNavigator;
+      Object.defineProperty(globalThis, "navigator", { value: new FakeNavigator(), configurable: true, writable: true });
+      globalThis.Gamepad = class Gamepad {};
+      globalThis.GamepadHapticActuator = FakeGamepadHapticActuator;
+      globalThis.ModelContext = FakeModelContext;
+      globalThis.ContactsManager = FakeContactsManager;
+      globalThis.TimelineTrigger = FakeTimelineTrigger;
+
+      const savedHapticProto = FakeGamepadHapticActuator.prototype;
+      const savedModelContextProto = FakeModelContext.prototype;
+      const savedContactsProto = FakeContactsManager.prototype;
+
+      const { installUntrustedFrameSandbox } = await import(${JSON.stringify(frameUrl)});
+      installUntrustedFrameSandbox({ label: "Pass90Sandbox" });
+
+      const inp = new FakeHTMLInputElement();
+      const lbl = new FakeHTMLLabelElement(inp);
+      const spanInLabel = new FakeHTMLElement();
+      spanInLabel._parentNode = lbl;
+      const textInLabel = new FakeText();
+      textInLabel._parentNode = lbl;
+
+      // Shadow DOM slot projection inside <label>: light-DOM child has parentNode=host, assignedSlot=slot inside <label>.
+      const shadowHost = new FakeHTMLElement();
+      const shadowRoot = new FakeShadowRoot(shadowHost);
+      const shadowLabel = new FakeHTMLLabelElement(inp);
+      shadowLabel._parentNode = shadowRoot;
+      const slotEl = new FakeHTMLElement();
+      slotEl._parentNode = shadowLabel;
+      const slottedSpan = new FakeHTMLElement();
+      slottedSpan._parentNode = shadowHost;
+      slottedSpan._assignedSlot = slotEl;
+      const slottedText = new FakeText(slotEl);
+      slottedText._parentNode = shadowHost;
+
+      // dispatchEvent("click") and ("DOMActivate") blocked on input, label, descendants, and slotted nodes.
+      assert.throws(() => inp.dispatchEvent(new FakeEvent("click")), /HTMLInputElement activation is disabled/);
+      assert.throws(() => inp.dispatchEvent(new FakeEvent("DOMActivate")), /HTMLInputElement activation is disabled/);
+      assert.throws(() => lbl.dispatchEvent(new FakeEvent("click")), /HTMLInputElement activation is disabled/);
+      assert.throws(() => spanInLabel.dispatchEvent(new FakeEvent("click")), /HTMLInputElement activation is disabled/);
+      assert.throws(() => textInLabel.dispatchEvent(new FakeEvent("click")), /HTMLInputElement activation is disabled/);
+      assert.throws(() => slottedSpan.dispatchEvent(new FakeEvent("click")), /HTMLInputElement activation is disabled/);
+      assert.throws(() => slottedText.dispatchEvent(new FakeEvent("click")), /HTMLInputElement activation is disabled/);
+      assert.throws(() => slottedSpan.click(), /HTMLInputElement activation is disabled/);
+
+      // Non-click events on input and click events on unrelated elements remain allowed.
+      assert.equal(inp.dispatchEvent(new FakeEvent("input")), true);
+      const benign = new FakeHTMLElement();
+      assert.equal(benign.dispatchEvent(new FakeEvent("click")), true);
+      benign.click();
+      assert.equal(benign._clicked, 1);
+
+      // ariaNotify & attachShadow blocked.
+      assert.throws(() => new FakeDocument().ariaNotify("hi"), /Document\.prototype\.ariaNotify is disabled/);
+      assert.throws(() => benign.ariaNotify("hi"), /Element\.prototype\.ariaNotify is disabled/);
+      assert.throws(() => benign.attachShadow({ mode: "open" }), /disables Element\.prototype\.attachShadow/);
+
+      // Navigator hardware/WebMCP/contacts/handwriting getters & globals disabled and prototypes locked.
+      for (const k of ["getGamepads", "modelContext", "contacts", "createHandwritingRecognizer", "queryHandwritingRecognizer"]) {
+        assert.equal(globalThis.navigator[k], undefined, "navigator." + k + " must be undefined");
+      }
+      for (const g of ["Gamepad", "GamepadHapticActuator", "ModelContext", "ContactsManager", "TimelineTrigger"]) {
+        assert.equal(globalThis[g], undefined, "globalThis." + g + " must be undefined");
+      }
+      assert.throws(() => savedHapticProto.playEffect(), /GamepadHapticActuator\.playEffect is disabled/);
+      assert.throws(() => savedModelContextProto.registerTool(), /ModelContext\.registerTool is disabled/);
+      assert.throws(() => savedContactsProto.select(), /ContactsManager\.select is disabled/);
+
+      // 2. Dynamic CSSStyleDeclaration sub-interface discovery + CSSFunctionDescriptors.prototype.result.
+      class FakeCSSStyleDeclaration {
+        constructor() { this.props = new Map(); }
+        setProperty(name, value) { this.props.set(name, value); }
+        getPropertyValue(name) { return this.props.get(name) ?? ""; }
+      }
+      class FakeCSSFunctionDescriptors extends FakeCSSStyleDeclaration {}
+      class FakeCSSFutureDescriptors extends FakeCSSStyleDeclaration {}
+      globalThis.CSSStyleDeclaration = FakeCSSStyleDeclaration;
+      globalThis.CSSFunctionDescriptors = FakeCSSFunctionDescriptors;
+      globalThis.CSSFutureDescriptors = FakeCSSFutureDescriptors;
+
+      const { installGraphicsAllocationGuards } = await import(${JSON.stringify(graphicsUrl)});
+      installGraphicsAllocationGuards();
+
+      const fnDesc = new FakeCSSFunctionDescriptors();
+      fnDesc.result = "rgb(1, 2, 3)";
+      assert.equal(fnDesc.result, "rgb(1, 2, 3)");
+      assert.throws(() => {
+        fnDesc.result = 'url("data:image/svg+xml,<svg width=99999999></svg>")';
+      }, RangeError);
+      assert.throws(() => {
+        fnDesc.result = 'url("blob:https://example.invalid/p90#frag")';
+      }, RangeError);
+
+      const futureDesc = new FakeCSSFutureDescriptors();
+      assert.throws(() => {
+        futureDesc.backgroundImage = 'url("data:image/svg+xml,<svg width=99999999></svg>")';
+      }, RangeError);
+      assert.throws(() => {
+        futureDesc.result = 'url("data:image/svg+xml,<svg width=99999999></svg>")';
+      }, RangeError);
+
+      console.log("PASS90_SANDBOX_OK");
+      `,
+    ],
+    { encoding: "utf8", timeout: 15000 },
+  );
+  assert.equal(sandboxRun.status, 0, `Pass 90 sandbox subprocess failed:\n${sandboxRun.stderr}`);
+  assert.match(sandboxRun.stdout, /PASS90_SANDBOX_OK/);
+
+  // 2. cli/browser.ts initScript() parity checks.
+  const { initScript } = await import("../browser.ts");
+  const script = initScript(1);
+  assert.match(script, /assertNotInputActivationTarget/);
+  assert.match(script, /EventTarget\.prototype,\s*"dispatchEvent"/);
+  assert.match(script, /"ariaNotify"/);
+  assert.match(script, /"attachShadow"/);
+  assert.match(script, /"getGamepads"/);
+  assert.match(script, /"modelContext"/);
+  assert.match(script, /"TimelineTrigger"/);
+
+  // 3. electron/artifacts-controller.ts list/open bounds & shared/project.ts fromLink edition bounds.
+  const { createArtifactController } = await import("../../electron/artifacts-controller.ts");
+  const deepObj = () => {
+    let cur: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 40; i++) cur = { nested: cur };
+    return cur;
+  };
+  const makeCtrl = (overrides: { list?: () => Promise<unknown>; open?: (id: string) => Promise<unknown> }) =>
+    createArtifactController({
+      files: {
+        signedIn: true,
+        beginSignIn: async () => { throw Error("unused"); },
+        finishSignIn: async () => {},
+        signOut: () => {},
+        list: overrides.list ?? (async () => []),
+        open: overrides.open ?? (async () => ({})),
+        save: async () => ({}),
+        share: async () => ({}),
+        revoke: async () => {},
+      },
+      clipboard: { readText: () => "", clear: () => {} },
+      openExternal: async () => {},
+      showMessageBox: async () => ({ response: 0 }),
+    });
+
+  await assert.rejects(
+    () => makeCtrl({ list: async () => [{ id: "a", pad: "x".repeat(2_200_000) }] })({ action: "list" }),
+    /list exceeds 2 MB/i,
+  );
+  await assert.rejects(
+    () => makeCtrl({ list: async () => [deepObj()] })({ action: "list" }),
+    /Unexpected Ditto Files list response/i,
+  );
+  await assert.rejects(
+    () => makeCtrl({ open: async () => ({ id: "a", data: deepObj() }) })({ action: "open", id: "valid_id_1" }),
+    /Unexpected Ditto file response/i,
+  );
+
+  // shared/project.ts fromLink edition validation on web/CLI path (no window.omnisynth).
+  const { fromLink, MAX_EDITION_TITLE_CHARS } = await import("../../shared/project.ts");
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          clientId: "omnisynth-15ab81",
+          handle: "artist",
+          format: "music.omnisynth.project",
+          title: "A".repeat(MAX_EDITION_TITLE_CHARS + 1),
+          data: { version: 3, bpm: 120, tracks: [], sections: [], arrangement: [] },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+    await assert.rejects(
+      () => fromLink("https://share.omnisynth.music/project/@artist/demo/ed123"),
+      /Expected an OmniSynth project edition/,
+    );
+
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          clientId: "omnisynth-15ab81",
+          handle: "artist",
+          format: "music.omnisynth.project",
+          title: "Deep",
+          data: deepObj(),
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+    await assert.rejects(
+      () => fromLink("https://share.omnisynth.music/project/@artist/demo/ed123"),
+      /Expected an OmniSynth project edition/,
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+
 
 
 

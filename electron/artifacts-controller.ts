@@ -1,6 +1,6 @@
 import type { PendingSignIn } from "@heyditto/sdk/artifacts";
 import { LOOP, PROJECT, loopSchema, measureJsonBounds, privateProjectData } from "../shared/loops.ts";
-import { EDITION_HANDLE_RE, maxBytes as MAX_EDITION_BYTES } from "../shared/project.ts";
+import { EDITION_HANDLE_RE, MAX_EDITION_TITLE_CHARS, maxBytes as MAX_EDITION_BYTES } from "../shared/project.ts";
 import type { ArtifactRequest } from "../shared/ipc.ts";
 
 export const DITTO_FILES_ORIGIN = "https://share.omnisynth.music";
@@ -9,7 +9,7 @@ const AUTH_PATHNAME = "/authorize";
 const ARTIFACT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const OMNISYNTH_CLIENT_ID = "omnisynth-15ab81";
 const MAX_TITLE_CHARS = 80;
-const MAX_EDITION_TITLE_CHARS = 256;
+const MAX_ARTIFACT_LIST_BYTES = 2 * 1024 * 1024;
 const MAX_CALLBACK_CHARS = 4096;
 
 export interface ArtifactDialogOptions {
@@ -179,11 +179,22 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
         return deps.files.signedIn;
       case "handle":
         return deps.files.myHandle?.() ?? null;
-      case "list":
-        return deps.files.list();
+      case "list": {
+        const listed = await deps.files.list();
+        const measured = measureJsonBounds(listed, MAX_ARTIFACT_LIST_BYTES);
+        if (measured === "too-large") throw Error("Ditto Files list exceeds 2 MB.");
+        if (measured === "too-complex") throw Error("Ditto Files list exceeds maximum JSON complexity.");
+        if (measured === "unsupported") throw Error("Unexpected Ditto Files list response.");
+        return listed;
+      }
       case "open": {
         const id = validateArtifactId(r.id);
-        return deps.files.open(id);
+        const opened = await deps.files.open(id);
+        const measured = measureJsonBounds(opened, MAX_EDITION_BYTES);
+        if (measured === "too-large") throw Error("Ditto file exceeds 16 MB.");
+        if (measured === "too-complex") throw Error("Ditto file exceeds maximum JSON complexity.");
+        if (measured === "unsupported") throw Error("Unexpected Ditto file response.");
+        return opened;
       }
       case "edition": {
         if (!deps.files.readEdition) throw Error("Update Ditto Files to open editions.");

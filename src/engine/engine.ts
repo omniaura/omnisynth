@@ -250,6 +250,7 @@ function rangeFor(name: string, node?: unknown): [number, number] {
 export const MAX_SECTION_BARS = 256;
 const MAX_TRACKS = 64;
 const MAX_SECTIONS = 128;
+const OUTPUT_WAIT_MS = 1500;
 const MAX_ARRANGEMENT = 512;
 const MAX_CUSTOM_PATCHES = 128;
 const MAX_FX_PER_CHAIN = 32;
@@ -714,7 +715,12 @@ export class AudioEngine {
   }
 
   async init(resume = true): Promise<void> {
-    if (resume && (!this.started || Tone.getContext().state !== "running")) await Tone.start();
+    if (resume && (!this.started || Tone.getContext().state !== "running")) {
+      // An output that is missing or still connecting can leave this waiting forever.
+      // Carry on: the song appears, and sounds as soon as the output is ready.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([Tone.start(), new Promise<void>((done) => { timer = setTimeout(done, OUTPUT_WAIT_MS); })]).finally(() => clearTimeout(timer));
+    }
     this.prepareGraph();
   }
 

@@ -137,7 +137,10 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
 
   try {
     await engine.init();
-    await refreshProviders().catch(() => undefined);
+    // Looking for AI tools can take seconds. Music does not wait for it.
+    const found = refreshProviders().catch(() => undefined);
+    const starting = !input && wantsStarter(prompt);
+    if (!starting) await found;
     if (thread !== chats.selected()) throw Error("Chat changed. Send again in the intended chat.");
     await conversation.begin(prompt, attachments, input ? { external: true, source: input.source } : undefined);
     if (!input) {
@@ -145,17 +148,21 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
       store.setAttachments(store.attachments().filter((attachment) => !attachments.includes(attachment)));
     }
     store.clearLog();
-    const connected = store.providers().some((p) => p.authenticated && p.id === store.settings.orchestrateProvider);
+    const isConnected = () => store.providers().some((p) => p.authenticated && p.id === store.settings.orchestrateProvider);
     let note = "";
     let starterError = "";
     // Sound first: something fitting plays straight away, with or without an AI.
-    if (!input && wantsStarter(prompt)) {
-      const started = await playStarter(prompt, toolContext.setVisuals, !connected);
+    if (starting) {
+      const started = await playStarter(prompt, toolContext.setVisuals, !isConnected());
       if (!started.startsWith("Error")) note = STARTER_NOTE;
       else starterError = started.replace(/^Error:\s*(.)/, (_, first: string) => first.toUpperCase());
       if (store.songName() === "Untitled") store.setSongName(titleFrom(prompt));
       if (handle.cancelled) throw new Error("cancelled");
     }
+    await found;
+    if (handle.cancelled) throw new Error("cancelled");
+    if (thread !== chats.selected()) throw Error("Chat changed. Send again in the intended chat.");
+    const connected = isConnected();
     if (!connected && !input) {
       summary = note
         ? `Here’s ${chooseStarter(prompt).starter.mood}. Tap a part to take it out or bring it back, and tap the squares to change its rhythm. To shape the song by describing it, choose your AI.`

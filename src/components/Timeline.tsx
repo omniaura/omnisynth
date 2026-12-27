@@ -95,20 +95,20 @@ function PartLane(props: { track: TrackState; color: string; total: number; sect
       const each = width / props.total;
       const songLength = props.sections.length ? props.sections.at(-1)!.start + props.sections.at(-1)!.beats : props.total;
       if (!(songLength > 0) || !(perBeat > 0) || !(props.total > 0)) return;
-      // Bound synchronous canvas draws so a crafted project with distant clip timestamps cannot freeze the UI thread.
-      const MAX_RECTS = 8192;
-      let drawn = 0;
-      for (let lap = 0; lap < props.total - 0.01 && drawn < MAX_RECTS; lap += songLength) {
+      // Bound synchronous step iteration so a crafted project with distant clip timestamps (even all-rest patterns) cannot freeze the UI thread.
+      const MAX_STEPS_EXAMINED = 8192;
+      let examined = 0;
+      for (let lap = 0; lap < props.total - 0.01 && examined < MAX_STEPS_EXAMINED; lap += songLength) {
         context.globalAlpha = lap ? 0.4 : 0.9;
         for (const { start, beats, notes } of spans) {
-          if (!notes.length || drawn >= MAX_RECTS) continue;
-          const stepLimit = Math.min(beats * perBeat, MAX_RECTS - drawn);
+          if (!notes.length || examined >= MAX_STEPS_EXAMINED) continue;
+          const stepLimit = Math.min(beats * perBeat, MAX_STEPS_EXAMINED - examined);
           for (let i = 0; i < stepLimit; i++) {
+            examined++;
             const step = notes[i % notes.length];
             if (!step || step.rest) continue;
             const y = props.track.isDrum ? height * 0.3 : height - 6 - ((pitch(step.note) - low) / (high - low)) * (height - 12);
             context.fillRect((lap + start + i / perBeat) * each, y, Math.max(1.5, (each / perBeat) * 0.8), props.track.isDrum ? height * 0.4 : 4);
-            drawn++;
           }
         }
       }

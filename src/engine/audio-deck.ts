@@ -27,6 +27,7 @@ interface Strip { gate: Tone.Gain; channel: Tone.Channel }
 
 const newId = (prefix: string) => `${prefix}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 const FADE = 0.005;
+const MAX_UNSAVED_TAKES = 16;
 
 /** Tone wraps the browser context and leaves out the speaker delay it reports. */
 export function nativeContext(): AudioContext {
@@ -40,6 +41,8 @@ export class AudioDeck {
   private host: DeckHost;
   private strips = new Map<string, Strip>();
   private takes = new Map<string, { buffer: AudioBuffer; samples: Int16Array }>();
+  /** Takes whose IndexedDB save failed; retained across undo/redo until evicted by cap or session end. */
+  private unsaved = new Set<string>();
   private missing = new Set<string>();
   private sources = new Set<AudioBufferSourceNode>();
   private click: Tone.Synth | null = null;
@@ -98,7 +101,7 @@ export class AudioDeck {
     const activeTakes = new Set(this.tracks.flatMap((track) => track.clips.map((clip) => clip.take)));
     this.missing.clear();
     for (const id of this.takes.keys()) {
-      if (!activeTakes.has(id)) this.takes.delete(id);
+      if (!activeTakes.has(id) && !this.unsaved.has(id)) this.takes.delete(id);
     }
     this.refresh();
     void this.prepare();
@@ -383,7 +386,18 @@ export class AudioDeck {
     const take: Take = { id: newId("take"), createdAt: Date.now(), sampleRate: capture.sampleRate, samples: capture.samples };
     this.keep(take);
     try { await saveTake(take); }
-    catch { this.onProblem("This take could not be saved to disk. It will be lost when OmniSynth closes."); }
+    catch {
+      if (this.unsaved.size >= MAX_UNSAVED_TAKES) {
+        const oldest = this.unsaved.values().next().value;
+        if (oldest !== undefined) {
+          this.unsaved.delete(oldest);
+          const referenced = this.tracks.some((t) => t.clips.some((c) => c.take === oldest));
+          if (!referenced) this.takes.delete(oldest);
+        }
+      }
+      this.unsaved.add(take.id);
+      this.onProblem("This take could not be saved to disk. It will be lost when OmniSynth closes.");
+    }
     if (generation !== this.generation) { this.onProblem("The song changed while recording, so the take was not added to it."); return; }
     const clip = { id: newId("clip"), take: take.id, ...placed };
     this.onRecorded(pass.track, () => {

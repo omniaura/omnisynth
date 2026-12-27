@@ -183,7 +183,7 @@ test("model flag injection, dangerous env vars, and BiDi/C1 control characters a
   for (const blocked of [
     "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SHELL", "SHELLOPTS", "PS4", "PROMPT_COMMAND",
     "PYTHONPATH", "PYTHONHOME", "PERL5LIB", "RUBYLIB", "BUN_OPTIONS", "DENO_DIR",
-    "GIT_SSH_COMMAND", "GIT_CONFIG_PARAMETERS", "SSH_ASKPASS", "TMPDIR", "XDG_CONFIG_HOME",
+    "GIT_SSH_COMMAND", "GIT_CONFIG_PARAMETERS", "SSH_ASKPASS", "SSH_AUTH_SOCK", "TMPDIR", "XDG_CONFIG_HOME",
   ]) {
     assert.throws(() => instance({ environment: [{ name: blocked, value: "x" }] }), /cannot be changed/, blocked);
   }

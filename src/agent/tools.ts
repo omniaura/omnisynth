@@ -12,7 +12,6 @@ import { buildStarter, chooseStarter, STARTERS } from "../library/starters";
 import { applyTemplate, listLibrary, usePatch, usePattern, useProgression } from "../library";
 import { KNOWLEDGE } from "../library/knowledge";
 import { listInputs } from "../engine/recorder";
-import { mixStudio, strudel } from "../engine/strudel";
 
 import { DEFAULT_STRUDEL, mixStudio, strudel } from "../engine/strudel";
 import { conversation } from "../lib/conversation";

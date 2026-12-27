@@ -1,11 +1,13 @@
 import type { SongFile } from "../src/engine/engine";
 import type { StrudelProject } from "../src/engine/strudel";
 import { readBoundedResponseJson } from "./http.ts";
+import { measureJsonBounds } from "./loops.ts";
 
 export type Project = SongFile & { strudel?: StrudelProject };
 export const site = "https://share.omnisynth.music";
 export const maxBytes = 16 * 1024 * 1024;
 export const maxLink = 48000;
+export const MAX_EDITION_TITLE_CHARS = 256;
 export const EDITION_HANDLE_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
 
 export type ParsedProjectLink =
@@ -86,8 +88,13 @@ export async function fromLink(input: string, onEdition?: (info: Attribution) =>
       : await readPublicEdition(parsed.id);
     const item = doc as { clientId?: string; handle?: string; format?: string; title?: string; data?: unknown };
     if (item?.clientId !== "omnisynth-15ab81" || item.format !== "music.omnisynth.project" ||
-        typeof item.title !== "string" || typeof item.handle !== "string" || !EDITION_HANDLE_RE.test(item.handle))
+        typeof item.title !== "string" || item.title.length === 0 || item.title.length > MAX_EDITION_TITLE_CHARS ||
+        typeof item.handle !== "string" || !EDITION_HANDLE_RE.test(item.handle))
       throw Error("Expected an OmniSynth project edition.");
+    const measured = measureJsonBounds(doc, maxBytes);
+    if (measured === "too-large") throw Error("Project edition exceeds 16 MB.");
+    if (measured === "too-complex") throw Error("Project edition exceeds maximum JSON complexity.");
+    if (measured === "unsupported") throw Error("Expected an OmniSynth project edition.");
     const project = readProject(JSON.stringify(item.data));
     onEdition?.({handle:item.handle, title:item.title, url:editionLink(item.handle, item.title, parsed.id)});
     return project;

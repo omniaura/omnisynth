@@ -7,6 +7,7 @@ import { compactState, confirmProjectTool, executeTool, toolDefinitions } from "
 import { engine } from "../engine/engine";
 import { DEFAULT_STRUDEL, strudel } from "../engine/strudel";
 import { DEFAULT_VISUALS, store } from "../stores/app";
+import { fresh } from "./projects";
 import { runGenerate } from "./run";
 import { findSavedSongKeyByName, toolContext } from "./songs";
 
@@ -61,6 +62,7 @@ export function confirmBridgeToolCall(
  */
 export function hasExistingSongState(): boolean {
   const engineState = engine.getState();
+  const trimmedStrudel = strudel.code().trim();
   return (
     engine.tracks.size > 0 ||
     engine.sections.size > 0 ||
@@ -68,10 +70,11 @@ export function hasExistingSongState(): boolean {
     engineState.customPatches.length > 0 ||
     strudel.status().playing ||
     strudel.captureProject().tempo != null ||
-    strudel.code().trim() !== DEFAULT_STRUDEL.trim() ||
+    (trimmedStrudel !== "" && trimmedStrudel !== DEFAULT_STRUDEL.trim()) ||
     store.visuals().trim() !== DEFAULT_VISUALS.trim() ||
     store.visualsDraft() !== null ||
-    store.brief() !== null
+    store.brief() !== null ||
+    store.attachments().length > 0
   );
 }
 
@@ -130,9 +133,7 @@ async function generate(args: BridgeGenerateArgs, via: "bridge" | "deep link"): 
     if (store.running() !== "idle") throw new Error("OmniSynth is already generating; try again when the current run finishes.");
     const attachments = [...grantedAttachments, ...(args.attachments ?? [])];
     if (args.mode === "new") {
-      await strudel.reset();
-      engine.clear();
-      store.syncProjectVisuals(DEFAULT_VISUALS, null);
+      await fresh();
       store.setBrief(null);
     }
     const result = await runGenerate({ prompt: args.prompt, attachments, source: typeof args.source === "string" ? args.source : undefined });

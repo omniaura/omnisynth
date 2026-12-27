@@ -605,8 +605,8 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     }
     const bridgeSrc = readFileSync(resolve(process.cwd(), "src", "lib", "bridge.ts"), "utf8");
     assert.match(bridgeSrc, /hasExistingSongState\(\)/);
-    assert.match(bridgeSrc, /await strudel\.reset\(\)/);
-    assert.match(bridgeSrc, /store\.syncProjectVisuals\(DEFAULT_VISUALS,\s*null\)/);
+    assert.match(bridgeSrc, /await fresh\(\)/);
+    assert.match(bridgeSrc, /store\.setBrief\(null\)/);
   });
 
   test("Pass 81: project tools are blocked from external jobs and require interactive user confirmation in local Producer", async () => {
@@ -1220,6 +1220,153 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       engine.init = origInit;
       if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
       else (globalThis as Record<string, unknown>).window = prevWindow;
+      if (prevLocalStorage === undefined) delete (globalThis as Record<string, unknown>).localStorage;
+      else (globalThis as Record<string, unknown>).localStorage = prevLocalStorage;
+    }
+  });
+
+  test("Pass 90: importProject clears prior Strudel/visuals when omitted (Ditto loops) and bridge mode:new isolates chats and attachments", async () => {
+    const { importProject } = await import("../lib/songs");
+    const { LOOP, loopSong } = await import("../../shared/loops");
+    const { hasExistingSongState, installBridgeHandlers } = await import("../lib/bridge");
+    const { chats } = await import("../lib/chats");
+    const { engine } = await import("./engine");
+    const { strudel } = await import("./strudel");
+    const { DEFAULT_VISUALS, store } = await import("../stores/app");
+
+    const origInit = engine.init.bind(engine);
+    const origImportSong = engine.importSong.bind(engine);
+    const origStop = strudel.stop.bind(strudel);
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const prevConfirm = (globalThis as Record<string, unknown>).confirm;
+    const prevLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+    const storageMap = new Map<string, string>();
+    (globalThis as Record<string, unknown>).localStorage = {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { storageMap.set(k, String(v)); },
+      removeItem: (k: string) => { storageMap.delete(k); },
+    };
+    engine.init = async () => {};
+    engine.importSong = async () => {};
+    strudel.stop = async () => {};
+
+    try {
+      // 1. Seed Project A with private Strudel code and Hydra visuals, then import a Ditto Loop
+      //    (whose SongFile omits `strudel` and `visuals`). Neither may carry over into Project B.
+      await strudel.restoreProject({ code: 's("bd*4") // private project A', selected: true, noAutoResume: true });
+      store.syncProjectVisuals("osc(42).out()", "osc(99).out()");
+      assert.equal(strudel.isUntrustedDraft(), true);
+      const chatBeforeLoop = chats.project();
+
+      const loopData = loopSong(
+        {
+          format: LOOP,
+          version: 1,
+          bpm: 128,
+          bank: "glasshouse-v1",
+          rows: { lead: "0100100110100101", bass: "1000010010100101", hat: "1011101010111010", kick: "1000001010000100" },
+        },
+        "Clean Loop",
+      );
+      await importProject(loopData, "Clean Loop", { deferVisuals: true, noAutoResume: true });
+
+      assert.equal(strudel.code(), "", "importProject must clear prior Strudel code when file.strudel is omitted");
+      assert.equal(strudel.selected(), "tone", "importProject must deselect Strudel when file.strudel is omitted");
+      assert.equal(strudel.isUntrustedDraft(), false, "cleared Strudel code must not retain prior untrustedDraft");
+      assert.equal(store.visuals(), DEFAULT_VISUALS, "importProject must reset Hydra visuals when file.visuals is omitted");
+      assert.equal(store.visualsDraft(), null, "importProject must clear visualsDraft when file.visuals is omitted");
+      assert.notEqual(chats.project(), chatBeforeLoop, "importProject must isolate chat book for imported loop");
+
+      // 2. Oversized file.strudel.code must also clear prior Strudel code instead of retaining it.
+      await strudel.restoreProject({ code: 's("cp") // prior secret', selected: true, noAutoResume: false });
+      await importProject(
+        {
+          version: 3,
+          timestamp: Date.now(),
+          name: "Oversized Strudel",
+          bpm: 120,
+          timeSignature: [4, 4],
+          key: "C",
+          scale: "minor",
+          tracks: [],
+          sections: [],
+          arrangement: [],
+          customPatches: [],
+          strudel: { code: "x".repeat(40_000), selected: true },
+        },
+        "Oversized Strudel",
+        { deferVisuals: true, noAutoResume: true },
+      );
+      assert.equal(strudel.code(), "", "oversized file.strudel.code must clear prior Strudel code");
+      assert.equal(strudel.selected(), "tone");
+
+      // 3. hasExistingSongState detects unsent attachments and treats empty "" Strudel code as clean.
+      store.setAttachments([]);
+      store.setBrief(null);
+      store.syncProjectVisuals(DEFAULT_VISUALS, null);
+      assert.equal(hasExistingSongState(), false);
+      store.setAttachments([{ id: "att-1", name: "secret.wav", kind: "audio", mime: "audio/wav", size: 3, data: "AAAA" }]);
+      assert.equal(hasExistingSongState(), true, "unsent attachments must trigger mode:new replacement warning");
+
+      // 4. Bridge mode:new with unsent attachments must rotate chat book via fresh() when confirmed,
+      //    and must refuse to wipe state if the user declines discarding unsent attachments.
+      let onCallHandler: ((call: Record<string, unknown>) => Promise<unknown>) | null = null;
+      let confirmReplies: boolean[] = [];
+      (globalThis as Record<string, unknown>).confirm = () => confirmReplies.shift() ?? false;
+      (globalThis as Record<string, unknown>).window = {
+        confirm: () => confirmReplies.shift() ?? false,
+        omnisynth: {
+          bridge: {
+            onCall: (fn: (call: Record<string, unknown>) => Promise<unknown>) => {
+              onCallHandler = fn;
+              return () => {};
+            },
+            onGenerateRequest: () => () => {},
+          },
+        },
+      };
+      const cleanup = installBridgeHandlers();
+      try {
+        const callHandler = onCallHandler as ((call: Record<string, unknown>) => Promise<unknown>) | null;
+        assert.ok(callHandler);
+        store.setSongName("Private Project A", false);
+        await strudel.restoreProject({ code: 's("hh*8") // secret A', selected: true, noAutoResume: false });
+        const chatProjectA = chats.project();
+
+        // Approve bridge generate consent (1st confirm), decline removing unsent attachments (2nd confirm).
+        confirmReplies = [true, false];
+        await assert.rejects(
+          () => callHandler({ kind: "generate", args: { prompt: "make a beat", mode: "new" } }),
+          /Project change cancelled/,
+        );
+        assert.equal(chats.project(), chatProjectA, "declining attachment discard must keep Project A chat book");
+        assert.equal(store.songName(), "Private Project A", "declining must keep Project A title intact");
+        assert.equal(strudel.code(), 's("hh*8") // secret A', "declining must keep Project A Strudel intact");
+        assert.equal(store.attachments().length, 1, "declining must keep unsent attachments");
+
+        // Approve both consent dialogs: fresh() must rotate chat book, reset title/Strudel/visuals,
+        // and clear unsent attachments before runGenerate runs.
+        confirmReplies = [true, true];
+        await callHandler({ kind: "generate", args: { prompt: "make a beat", mode: "new" } }).catch(() => {});
+        assert.notEqual(chats.project(), chatProjectA, "bridge mode:new must switch to a fresh isolated chat book");
+        assert.equal(store.songName(), "Untitled", "bridge mode:new must reset songName to Untitled");
+        assert.equal(strudel.code(), "", "bridge mode:new must clear prior Strudel code");
+        assert.equal(strudel.isUntrustedDraft(), false, "bridge mode:new must not mark fresh empty Strudel draft untrusted");
+        assert.equal(store.attachments().length, 0, "bridge mode:new must clear prior unsent attachments");
+        assert.equal(store.brief(), null, "bridge mode:new must clear prior brief");
+      } finally {
+        cleanup();
+      }
+    } finally {
+      engine.init = origInit;
+      engine.importSong = origImportSong;
+      strudel.stop = origStop;
+      store.setAttachments([]);
+      store.setBrief(null);
+      if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWindow;
+      if (prevConfirm === undefined) delete (globalThis as Record<string, unknown>).confirm;
+      else (globalThis as Record<string, unknown>).confirm = prevConfirm;
       if (prevLocalStorage === undefined) delete (globalThis as Record<string, unknown>).localStorage;
       else (globalThis as Record<string, unknown>).localStorage = prevLocalStorage;
     }

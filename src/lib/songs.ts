@@ -103,7 +103,7 @@ export async function importProject(file: ProjectFile, fallbackName: string, opt
     await engine.importSong(file);
     const validCode = typeof file.strudel?.code === "string" && file.strudel.code.length <= 32000;
     if (typeof file.strudel?.code === "string" && !validCode) store.showToast(`Strudel code from "${name}" could not be loaded.`);
-    const noAutoResume = opts.noAutoResume === true && validCode;
+    const noAutoResume = opts.noAutoResume === true && validCode && file.strudel!.code.trim().length > 0;
     await strudel.restoreProject({
       code: validCode ? file.strudel!.code : "",
       selected: validCode && file.strudel?.selected === true,

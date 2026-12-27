@@ -1679,7 +1679,7 @@ describe("importSong validation", () => {
     assert.match(strudelSrc, /const blockAutoResume = value\.noAutoResume === true;/);
     assert.match(strudelSrc, /if \(changedEngine \|\| \(replay && \(blockAutoResume \|\| evaluating\(\)\)\)\)/);
     assert.match(strudelSrc, /if \(replay && wasPlaying && !blockAutoResume\)/);
-    assert.match(songsSrc, /const noAutoResume = opts\.noAutoResume === true && validCode;/);
+    assert.match(songsSrc, /const noAutoResume = opts\.noAutoResume === true && validCode && file\.strudel!\.code\.trim\(\)\.length > 0;/);
     assert.match(songsSrc, /noAutoResume: opts\.noAutoResume === true \|\| strudel\.isUntrustedDraft\(\)/);
   });
 });

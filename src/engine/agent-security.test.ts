@@ -1351,6 +1351,7 @@ describe("renderer settings, model resolution, song persistence, and tool guards
         assert.notEqual(chats.project(), chatProjectA, "bridge mode:new must switch to a fresh isolated chat book");
         assert.equal(store.songName(), "Untitled", "bridge mode:new must reset songName to Untitled");
         assert.equal(strudel.code(), "", "bridge mode:new must clear prior Strudel code");
+        assert.equal(strudel.isUntrustedDraft(), false, "bridge mode:new must not mark fresh empty Strudel draft untrusted");
         assert.equal(store.attachments().length, 0, "bridge mode:new must clear prior unsent attachments");
         assert.equal(store.brief(), null, "bridge mode:new must clear prior brief");
       } finally {

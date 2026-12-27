@@ -162,7 +162,11 @@ export default function App() {
 
   onMount(() => {
     registerLibraryPatches();
-    engine.deck.onRecorded = (_id, apply) => editTone(apply);
+    engine.deck.onRecorded = (_id, apply) => {
+      // Undo or a project change may still be running; the take waits its turn.
+      const place = () => { if (projectHistory.busy()) setTimeout(place, 50); else editTone(apply); };
+      place();
+    };
     engine.deck.onProblem = store.showToast;
     const uninstallBridge = installBridgeHandlers();
     onCleanup(uninstallBridge);

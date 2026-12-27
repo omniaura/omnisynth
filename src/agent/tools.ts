@@ -580,7 +580,13 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     }
     return ctx.loadSong(args.key, ctx.projectToolActor === "Producer");
   }
-  if (name === "record_audio") return recordAudio(args);
+  if (name === "record_audio") {
+    if (ctx.projectToolActor === "Producer" && !producerMayRecord) {
+      if (typeof window === "undefined" || !window.confirm("Let the producer turn on your microphone when you ask it to record? The recording stays on this Mac.")) return "Error: the artist did not allow the microphone.";
+      producerMayRecord = true;
+    }
+    return recordAudio(args);
+  }
   if (name === "list_microphones") {
     const inputs = await listInputs();
     return inputs.length ? inputs.map((input) => input.label).join("\n") : "No microphone found.";
@@ -589,6 +595,9 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
   const apply = () => applyTool(name, args, ctx);
   return TONE_EDITS.has(name) ? editTone(apply) : apply();
 }
+
+/** Asked once each time OmniSynth is opened: a song or message must not be able to switch the microphone on by itself. */
+let producerMayRecord = false;
 
 async function recordAudio(args: Record<string, unknown>): Promise<string> {
   const wanted = typeof args.microphone === "string" ? args.microphone.trim().toLowerCase() : "";

@@ -97,12 +97,14 @@ export function placeClip(clips: AudioClip[], clip: AudioClip, bpm: number): Aud
   const beats = (seconds: number) => (seconds * bpm) / 60;
   const seconds = (length: number) => (length * 60) / bpm;
   const end = clip.start + beats(clip.duration);
+  const used = new Set([clip.id, ...clips.map((item) => item.id)]);
+  const tail = (id: string) => { let n = 2; while (used.has(`${id.slice(0, 56)}-${n}`)) n++; const next = `${id.slice(0, 56)}-${n}`; used.add(next); return next; };
   const kept = clips.flatMap((old): AudioClip[] => {
     const oldEnd = old.start + beats(old.duration);
     if (oldEnd <= clip.start || old.start >= end) return [old];
     const pieces: AudioClip[] = [];
     if (old.start < clip.start) pieces.push({ ...old, duration: seconds(clip.start - old.start) });
-    if (oldEnd > end) pieces.push({ ...old, id: old.start < clip.start ? `${old.id.slice(0, 55)}-${clip.id.slice(-6)}` : old.id, start: end, offset: old.offset + seconds(end - old.start), duration: seconds(oldEnd - end) });
+    if (oldEnd > end) pieces.push({ ...old, id: old.start < clip.start ? tail(old.id) : old.id, start: end, offset: old.offset + seconds(end - old.start), duration: seconds(oldEnd - end) });
     // Slivers too short to hear only get in the way.
     return pieces.filter((piece) => piece.duration > 0.03);
   });
@@ -114,9 +116,11 @@ export function placeClip(clips: AudioClip[], clip: AudioClip, bpm: number): Aud
  * after it is scheduled and the microphone delivers their reply
  * `inputLatency` later, so that much is skipped at the front of the take.
  */
-export function alignTake(options: { captureStart: number; musicStart: number; outputLatency: number; inputLatency: number; startBeat: number; length: number }): Pick<AudioClip, "start" | "offset" | "duration"> | null {
+export function alignTake(options: { captureStart: number; musicStart: number; outputLatency: number; inputLatency: number; startBeat: number; length: number; bpm: number }): Pick<AudioClip, "start" | "offset" | "duration"> | null {
   const offset = options.musicStart + options.outputLatency + options.inputLatency - options.captureStart;
   const skip = Math.max(0, offset);
   const duration = options.length - skip;
-  return duration > 0.03 ? { start: options.startBeat, offset: skip, duration } : null;
+  // A capture that began after the music starts that much later in the song.
+  const late = Math.max(0, -offset);
+  return duration > 0.03 ? { start: options.startBeat + (late * options.bpm) / 60, offset: skip, duration } : null;
 }

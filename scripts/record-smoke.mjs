@@ -74,6 +74,19 @@ try {
   assert.ok(later.length >= 6 && later.every((ms) => Math.abs(ms) < 35), `playback is on the beat (${second.errors} ms)`);
   assert.ok(Math.max(...later) - Math.min(...later) < 15, `playback does not drift (${later} ms)`);
 
+  // A wireless microphone that drops out mid-take keeps what it already captured.
+  await page.evaluate(() => {
+    const open = navigator.mediaDevices.getUserMedia;
+    navigator.mediaDevices.getUserMedia = async (...args) => (window.__mic = await open(...args));
+    return window.__omnisynth.tools("add_audio_track", { name: "Dropout", id: "dropout" }).then(() => window.__omnisynth.tools("record_audio", { track_id: "dropout", count_in_bars: 0 }));
+  });
+  await page.waitForFunction(() => window.__omnisynth.engine.deck.position() > 3, undefined, { timeout: 15000 });
+  await page.evaluate(() => window.__mic.getAudioTracks()[0].dispatchEvent(new Event("ended")));
+  await page.waitForFunction(() => window.__omnisynth.engine.deck.tracks[2]?.clips[0]?.duration > 1);
+  assert.equal(await page.evaluate(() => window.__omnisynth.engine.deck.input), null, "a lost microphone is released");
+  for (let i = 0; i < 2; i++) await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await page.waitForFunction(() => window.__omnisynth.engine.deck.tracks.length === 2);
+
   // Undo removes the take from the song; redo and reopening bring it back with its sound.
   await page.getByRole("button", { name: "Undo", exact: true }).click();
   await page.waitForFunction(() => window.__omnisynth.engine.deck.tracks[1]?.clips.length === 0);

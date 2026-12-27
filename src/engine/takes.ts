@@ -11,7 +11,10 @@ let database: Promise<IDBDatabase> | undefined;
 const open = () => database ??= new Promise<IDBDatabase>((resolve, reject) => {
   const request = indexedDB.open("omnisynth-takes", 1);
   request.onupgradeneeded = () => request.result.createObjectStore("takes", { keyPath: "id" });
-  request.onsuccess = () => resolve(request.result);
+  request.onsuccess = () => {
+    request.result.onclose = () => { database = undefined; };
+    resolve(request.result);
+  };
   request.onerror = () => { database = undefined; reject(request.error); };
 });
 
@@ -40,7 +43,7 @@ export function peaks(samples: Int16Array, from: number, to: number, count: numb
   return Array.from({ length: count }, (_, i) => {
     let top = 0;
     const end = Math.min(samples.length, Math.floor(from + (i + 1) * size));
-    for (let at = Math.max(0, Math.floor(from + i * size)); at < end; at += Math.max(1, Math.floor(size / 200))) top = Math.max(top, Math.abs(samples[at]));
+    for (let at = Math.max(0, Math.floor(from + i * size)); at < end; at++) top = Math.max(top, Math.abs(samples[at]));
     return top / 32768;
   });
 }

@@ -143,10 +143,16 @@ export default function Timeline(props: { simple?: boolean }) {
     try {
       await strudel.select("tone");
       await engine.init();
-      const id = target()?.id ?? editTone(() => engine.deck.add()).id;
+      const before = target()?.id;
+      const id = before ?? editTone(() => engine.deck.add()).id;
       setArmed(id);
       const known = inputs().some((input) => input.id === device());
-      await engine.deck.record(id, { device: known ? device() : "", countIn: 1 });
+      try { await engine.deck.record(id, { device: known ? device() : "", countIn: 1 }); }
+      catch (error) {
+        // Do not leave an empty track behind when the microphone could not be used.
+        if (!before) await projectHistory.undo();
+        throw error;
+      }
       // Names are only available once the microphone has been allowed.
       setInputs(await listInputs());
     } catch (error) {

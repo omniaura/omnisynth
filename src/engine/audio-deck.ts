@@ -49,6 +49,9 @@ export class AudioDeck {
   private catchUp = false;
   private monitoring = false;
   private input: { device: string; handle: Input } | null = null;
+  private opening: Promise<unknown> = Promise.resolve();
+  /** Changes when another project is loaded, so a late take never lands in the wrong song. */
+  private generation = 0;
   private pass: { track: string; start: number; musicStart: number } | null = null;
 
   constructor(host: DeckHost) { this.host = host; }
@@ -89,7 +92,8 @@ export class AudioDeck {
   /** Replace everything, for opening a project and for undo. */
   load(raw: unknown): void {
     this.silence();
-    this.pass = null;
+    if (this.pass) void this.finish();
+    this.generation++;
     this.tracks = parseAudioTracks(raw);
     this.refresh();
     void this.prepare();
@@ -273,15 +277,28 @@ export class AudioDeck {
   }
 
   // --- Recording ---
-  async openMicrophone(device = ""): Promise<Input> {
-    if (this.input?.device === device) return this.input.handle;
-    this.closeMicrophone();
-    const handle = await openInput(Tone.getContext(), device || undefined, () => {
-      this.input = null;
-      if (this.pass) this.host.stop();
+  /** Opens run one at a time, so two requests can never leave a microphone on with nothing holding it. */
+  openMicrophone(device = ""): Promise<Input> {
+    const next = this.opening.then(async () => {
+      if (this.input?.device === device) return this.input.handle;
+      if (this.pass) throw new Error("Stop recording before changing the microphone");
+      this.closeMicrophone();
+      const handle: Input = await openInput(Tone.getContext(), device || undefined, () => this.lost(handle));
+      this.input = { device, handle };
+      return handle;
     });
-    this.input = { device, handle };
-    return handle;
+    this.opening = next.catch(() => undefined);
+    return next;
+  }
+
+  private lost(handle: Input): void {
+    if (this.input?.handle !== handle) return;
+    this.monitoring = false;
+    if (this.pass) {
+      // Stopping finishes the take first: what was captured before the dropout is kept.
+      this.host.stop();
+      this.onProblem("The microphone disconnected. Everything up to that point was kept.");
+    } else this.closeMicrophone();
   }
 
   closeMicrophone(): void {
@@ -326,6 +343,7 @@ export class AudioDeck {
   private async finish(): Promise<void> {
     const pass = this.pass;
     this.pass = null;
+    const generation = this.generation;
     const capture = this.input?.handle.finish();
     // The microphone is only on while it is being used.
     if (!this.monitoring) this.closeMicrophone();
@@ -333,17 +351,22 @@ export class AudioDeck {
     if (!pass || !capture) return;
     const context = nativeContext();
     const placed = alignTake({
-      captureStart: capture.start, musicStart: pass.musicStart, startBeat: pass.start,
+      captureStart: capture.start, musicStart: pass.musicStart, startBeat: pass.start, bpm: this.host.bpm(),
       outputLatency: (context.outputLatency || 0) + (context.baseLatency || 0), inputLatency: capture.inputLatency,
       length: capture.samples.length / capture.sampleRate,
     });
-    if (!placed) return;
+    if (!placed) { this.onProblem("Stopped before the song began, so nothing was recorded."); return; }
+    if (capture.truncated) this.onProblem("This take reached the 15-minute limit. The rest was not recorded.");
     const take: Take = { id: newId("take"), createdAt: Date.now(), sampleRate: capture.sampleRate, samples: capture.samples };
     this.keep(take);
     try { await saveTake(take); }
     catch { this.onProblem("This take could not be saved to disk. It will be lost when OmniSynth closes."); }
-    const track = this.tracks.find((item) => item.id === pass.track);
-    if (!track) return;
-    this.onRecorded(track.id, () => this.update(track.id, { clips: placeClip(track.clips, { id: newId("clip"), take: take.id, ...placed }, this.host.bpm()) }));
+    if (generation !== this.generation) { this.onProblem("The song changed while recording, so the take was not added to it."); return; }
+    const clip = { id: newId("clip"), take: take.id, ...placed };
+    this.onRecorded(pass.track, () => {
+      // Read the track again: it may have been edited while the take was being saved.
+      const track = this.tracks.find((item) => item.id === pass.track);
+      if (track) this.update(track.id, { clips: placeClip(track.clips, clip, this.host.bpm()) });
+    });
   }
 }

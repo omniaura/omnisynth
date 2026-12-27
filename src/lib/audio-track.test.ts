@@ -29,16 +29,19 @@ test("recording over a take keeps what the new one does not cover", () => {
   assert.equal(fresh.id, "new");
   assert.deepEqual([after.start, after.offset, after.duration], [10, 6, 5]);
   assert.notEqual(after.id, before.id);
+  const ids = placeClip([old, clip("old-2", 100, 1)], clip("new", 4, 3), 120).map((c) => c.id);
+  assert.equal(new Set(ids).size, ids.length, "clip ids stay unique");
   assert.deepEqual(placeClip([old], clip("new", 0, 12), 120).map((c) => c.id), ["new"]);
   assert.deepEqual(placeClip([old], clip("new", 20, 1), 120).map((c) => c.id), ["old", "new"]);
 });
 
 test("speaker and microphone delay are removed from a take", () => {
   // Capture began one second before the music; a clap on beat zero lands 1.03 s into the take.
-  const placed = alignTake({ captureStart: 5, musicStart: 6, outputLatency: 0.02, inputLatency: 0.01, startBeat: 0, length: 9.03 })!;
+  const placed = alignTake({ captureStart: 5, musicStart: 6, outputLatency: 0.02, inputLatency: 0.01, startBeat: 0, length: 9.03, bpm: 120 })!;
   assert.ok(Math.abs(placed.offset - 1.03) < 1e-9);
   assert.ok(Math.abs(placed.duration - 8) < 1e-9);
-  assert.equal(alignTake({ captureStart: 5, musicStart: 6, outputLatency: 0, inputLatency: 0, startBeat: 0, length: 0.5 }), null, "stopped during the count-in");
+  assert.equal(alignTake({ captureStart: 5, musicStart: 6, outputLatency: 0, inputLatency: 0, startBeat: 0, length: 0.5, bpm: 120 }), null, "stopped during the count-in");
+  assert.deepEqual(alignTake({ captureStart: 6.5, musicStart: 6, outputLatency: 0, inputLatency: 0, startBeat: 4, length: 3, bpm: 120 }), { start: 5, offset: 0, duration: 3 }, "a late capture starts later in the song");
 });
 
 test("a damaged audio track does not stop a project opening", () => {

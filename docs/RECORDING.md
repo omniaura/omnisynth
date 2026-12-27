@@ -9,6 +9,7 @@ Press **Stop recording** when you are done. Undo removes the take.
 - Wear headphones, or the microphone picks up the beat.
 - Recording again over the same bars replaces that stretch and keeps the rest.
 - A take longer than the song keeps the beat looping underneath.
+- If the microphone disconnects, everything up to that point is kept.
 - Each voice track has mute, solo, volume and a name. In Studio you can add more
   tracks, turn on the metronome, or hear yourself through the speakers.
 - Click a section name to start from there.
@@ -33,5 +34,6 @@ its audio from the Mac.
 
 The producer can use `add_audio_track`, `update_audio_track`,
 `remove_audio_track`, `record_audio`, `list_microphones` and `set_metronome`.
-Recordings are not sent to the AI. When another app asks to record, OmniSynth
+Recordings are not sent to the AI. The first time the producer wants to record
+after you open OmniSynth, it asks you. When another app asks to record, OmniSynth
 asks you first. Jobs started from links cannot record.

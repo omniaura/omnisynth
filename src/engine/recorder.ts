@@ -19,6 +19,8 @@ export interface Capture {
   sampleRate: number;
   samples: Int16Array;
   inputLatency: number;
+  /** The take hit the length limit. */
+  truncated: boolean;
 }
 
 export interface Input {
@@ -43,12 +45,11 @@ export interface CapturedBlock { frame: number; channels: Float32Array[] }
 export function assemble(blocks: CapturedBlock[]): Int16Array {
   if (!blocks.length) return new Int16Array(0);
   const first = blocks[0].frame;
-  const last = blocks[blocks.length - 1];
   // Wireless receivers often put each transmitter on its own side; keep the side being used.
   const energy = [0, 0];
   for (const { channels } of blocks) channels.slice(0, 2).forEach((channel, side) => { for (const value of channel) energy[side] += value * value; });
   const side = energy[1] > energy[0] * 1.5 ? 1 : 0;
-  const samples = new Int16Array(last.frame - first + last.channels[0].length);
+  const samples = new Int16Array(blocks.reduce((end, { frame, channels }) => Math.max(end, frame - first + channels[0].length), 0));
   for (const { frame, channels } of blocks) {
     let at = frame - first;
     for (const value of channels[side] ?? channels[0]) samples[at++] = Math.round(Math.max(-1, Math.min(1, value)) * 32767);
@@ -85,30 +86,34 @@ export async function openInput(context: Tone.BaseContext, deviceId: string | un
     let level = 0;
     let recording = false;
     let blocks: CapturedBlock[] = [];
+    let truncated = false;
     node.port.onmessage = ({ data }: MessageEvent<CapturedBlock>) => {
       let top = 0;
       for (const channel of data.channels) for (const value of channel) top = Math.max(top, Math.abs(value));
       level = Math.max(top, level * 0.92);
-      if (!recording || (blocks.length && data.frame - blocks[0].frame > MAX_TAKE_SECONDS * context.sampleRate)) return;
+      if (!recording) return;
+      if (blocks.length && data.frame - blocks[0].frame > MAX_TAKE_SECONDS * context.sampleRate) { truncated = true; return; }
       blocks.push(data);
     };
     track.addEventListener("ended", onLost);
     return {
       label: track.label || "Microphone",
       level: () => level,
-      record() { blocks = []; recording = true; },
+      record() { blocks = []; truncated = false; recording = true; },
       finish() {
         recording = false;
         if (!blocks.length) return null;
         const start = blocks[0].frame / context.sampleRate;
         const samples = assemble(blocks);
         blocks = [];
-        return { start, sampleRate: context.sampleRate, samples, inputLatency: (track.getSettings() as { latency?: number }).latency ?? 0 };
+        return { start, sampleRate: context.sampleRate, samples, inputLatency: (track.getSettings() as { latency?: number }).latency ?? 0, truncated };
       },
       monitor(on) { through.gain.setTargetAtTime(on ? 1 : 0, context.currentTime, 0.01); },
       close() {
         track.removeEventListener("ended", onLost);
         node.port.onmessage = null;
+        recording = false;
+        blocks = [];
         source.disconnect();
         through.disconnect();
         stopStream();

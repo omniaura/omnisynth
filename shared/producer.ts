@@ -9,7 +9,7 @@ const MAX_PROFILE_LINKS = 200;
 
 const profileSchema = z.object({
   handle: z.string().regex(EDITION_HANDLE_RE),
-  bio: z.string().max(MAX_PROFILE_BIO_CHARS),
+  bio: z.string().max(MAX_PROFILE_BIO_CHARS).optional(),
   links: z
     .array(
       z.object({

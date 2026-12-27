@@ -23152,7 +23152,6 @@ test("Pass 89 security regressions: Navigator.install, PEPC/Web Install globals,
 });
 
 test("Pass 90: dispatchEvent blocks input/label/slotted click activation, blocks ariaNotify/attachShadow/Gamepad/WebMCP/TimelineTrigger, discovers CSSStyleDeclaration sub-interfaces, and bounds artifacts list/open & edition fromLink", async () => {
-  const { execFileSync } = await import("node:child_process");
   const { pathToFileURL } = await import("node:url");
   const { resolve } = await import("node:path");
 
@@ -23160,13 +23159,22 @@ test("Pass 90: dispatchEvent blocks input/label/slotted click activation, blocks
   //    attachShadow, Navigator hardware/WebMCP APIs, and pre-delete prototype sealing.
   const frameUrl = pathToFileURL(resolve(process.cwd(), "shared/frame-sandbox.ts")).href;
   const graphicsUrl = pathToFileURL(resolve(process.cwd(), "shared/graphics-budget.ts")).href;
-  const out = execFileSync(
+  const sandboxRun = spawnSync(
     process.execPath,
     [
       "--input-type=module",
       "-e",
       `
       import assert from "node:assert/strict";
+
+      // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+      // mutating Event/EventTarget globals or letting installUntrustedFrameSandbox() delete WebAssembly.
+      if (typeof fetch === "function") {
+        try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      void globalThis.Response;
+      void globalThis.Request;
 
       class FakeEvent {
         constructor(type) { this._type = type; }
@@ -23335,9 +23343,10 @@ test("Pass 90: dispatchEvent blocks input/label/slotted click activation, blocks
       console.log("PASS90_SANDBOX_OK");
       `,
     ],
-    { encoding: "utf8" },
+    { encoding: "utf8", timeout: 15000 },
   );
-  assert.match(out, /PASS90_SANDBOX_OK/);
+  assert.equal(sandboxRun.status, 0, `Pass 90 sandbox subprocess failed:\n${sandboxRun.stderr}`);
+  assert.match(sandboxRun.stdout, /PASS90_SANDBOX_OK/);
 
   // 2. cli/browser.ts initScript() parity checks.
   const { initScript } = await import("../browser.ts");

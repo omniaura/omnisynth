@@ -76,6 +76,7 @@ interface RendererCall {
   kind: "tool" | "generate" | "state" | "tools";
   name?: string;
   args?: unknown;
+  agentRun?: string;
 }
 
 interface RendererReply {
@@ -113,6 +114,8 @@ export class Bridge {
   private pending = new Map<string, { resolve: (r: RendererReply) => void; timer: ReturnType<typeof setTimeout> }>();
   private attachmentGrants = new Map<string, { lexicalPaths: string[]; expiresAt: number; callId?: string }>();
   private callGrants = new Map<string, string>();
+  /** Run id by token: each producer agent gets its own token, valid only on /mcp until its run ends. */
+  private agentSessions = new Map<string, string>();
   private bodyBudget = createBridgeBodyBudget(MAX_CONCURRENT_BODY_READS, MAX_INFLIGHT_BODY_BYTES);
   private generateBudget = createBridgeGenerateBudget(MAX_QUEUED_BRIDGE_GENERATES, MAX_QUEUED_BRIDGE_INLINE_BYTES);
   private windowProvider: () => BrowserWindow | null;
@@ -141,6 +144,20 @@ export class Bridge {
     if (!this.info) return null;
     const { token: _token, ...rest } = this.info;
     return rest;
+  }
+
+  /** Let one producer agent run reach the studio's tools. */
+  openAgentSession(runId: string): { url: string; token: string; close: () => void } {
+    if (!this.info) throw new Error("OmniSynth's local bridge is not running. Reopen the app and try again.");
+    const token = randomBytes(24).toString("base64url");
+    this.agentSessions.set(token, runId);
+    return { url: `http://127.0.0.1:${this.info.port}/mcp`, token, close: () => { this.agentSessions.delete(token); } };
+  }
+
+  private agentRunFor(authorization: string): string | undefined {
+    let found: string | undefined;
+    for (const [token, runId] of this.agentSessions) if (sameSecret(authorization, `Bearer ${token}`)) found = runId;
+    return found;
   }
 
   private attachmentPolicyOpts() {
@@ -269,6 +286,7 @@ export class Bridge {
     this.server?.close();
     this.server = null;
     this.info = null;
+    this.agentSessions.clear();
     this.attachmentGrants.clear();
     this.callGrants.clear();
     this.generateBudget.clear();
@@ -281,6 +299,7 @@ export class Bridge {
 
   /** Clear renderer-bound pending calls, attachment grants, and queued generate budgets on window close/reload. */
   resetRendererState(): void {
+    this.agentSessions.clear();
     this.attachmentGrants.clear();
     this.callGrants.clear();
     this.generateBudget.clear();
@@ -386,7 +405,8 @@ export class Bridge {
       const state = authorized ? await this.callRenderer({ kind: "state" }, 3000) : null;
       return json(res, 200, { ok: true, version: this.info?.version, pid: process.pid, song: state?.ok ? state.result : null });
     }
-    if (!authorized) return json(res, 401, { error: "invalid_token", message: "Authorization: Bearer <token> from bridge.json is required." });
+    const agentRun = authorized || url.pathname !== "/mcp" ? undefined : this.agentRunFor(auth);
+    if (!authorized && !agentRun) return json(res, 401, { error: "invalid_token", message: "Authorization: Bearer <token> from bridge.json is required." });
 
     try {
       if (url.pathname === "/tools" && req.method === "GET") {
@@ -509,7 +529,7 @@ export class Bridge {
           res.end();
           return;
         }
-        return json(res, 200, await this.mcp(rpc));
+        return json(res, 200, await this.mcp(rpc, agentRun));
       }
       if (url.pathname === "/mcp" && (req.method === "GET" || req.method === "DELETE")) {
         // No server-initiated stream; sessions are stateless.
@@ -645,7 +665,7 @@ export class Bridge {
   }
 
   /** Minimal MCP server: initialize, ping, tools/list, tools/call. */
-  private async mcp(rpc: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> }): Promise<unknown> {
+  private async mcp(rpc: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> }, agentRun?: string): Promise<unknown> {
     const reply = (result: unknown) => ({ jsonrpc: "2.0", id: rpc.id ?? null, result });
     const error = (code: number, message: string) => ({ jsonrpc: "2.0", id: rpc.id ?? null, error: { code, message } });
     switch (rpc.method) {
@@ -654,18 +674,20 @@ export class Bridge {
           protocolVersion: "2025-06-18",
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: "omnisynth", version: this.info?.version ?? "0" },
-          instructions:
-            "OmniSynth is an LLM-native DAW running on this machine. Use omnisynth_generate for a whole song from a prompt (and optional image/audio/text attachments); use the individual DAW tools to add tracks, design patches, wire modulation, set evolution rules and arrange sections. Call get_state first when editing an existing song.",
+          instructions: agentRun
+            ? "The studio you are producing in. Every change to the music goes through these tools."
+            : "OmniSynth is an LLM-native DAW running on this machine. Use omnisynth_generate for a whole song from a prompt (and optional image/audio/text attachments); use the individual DAW tools to add tracks, design patches, wire modulation, set evolution rules and arrange sections. Call get_state first when editing an existing song.",
         });
       case "notifications/initialized":
         return { jsonrpc: "2.0", id: rpc.id ?? null, result: {} };
       case "ping":
         return reply({});
       case "tools/list": {
-        const r = await this.callRenderer({ kind: "tools" }, 5000);
+        const r = await this.callRenderer({ kind: "tools", agentRun }, 5000);
         if (!r.ok) return error(-32000, r.error ?? "tools unavailable");
         const tools = (r.result as Array<{ name: string; description: string; parameters: unknown }>).map((t) => ({ name: t.name, description: t.description, inputSchema: t.parameters }));
-        tools.unshift({
+        // The producer itself must not start another producer.
+        if (!agentRun) tools.unshift({
           name: "omnisynth_generate",
           description: "Run OmniSynth's Perceive→Orchestrate pipeline: build or iterate a whole song from a prompt and optional attachments (file paths to images, audio, lyrics/notes). Returns the producer's summary and the resulting song state. Takes 1-6 minutes.",
           inputSchema: {
@@ -688,6 +710,7 @@ export class Bridge {
           return error(-32602, "tool arguments must be an object");
         }
         const args = (rawArgs as Record<string, unknown> | undefined) ?? {};
+        if (agentRun && name === "omnisynth_generate") return error(-32602, "unknown tool");
         if (name === "omnisynth_generate") {
           if (typeof args.prompt !== "string" || args.prompt.length > MAX_BRIDGE_PROMPT_CHARS) {
             return reply({ content: [{ type: "text", text: `Error: prompt must be a string up to ${MAX_BRIDGE_PROMPT_CHARS} characters` }], isError: true });
@@ -748,7 +771,7 @@ export class Bridge {
             if (prepared.grantId) this.deleteAttachmentGrant(prepared.grantId);
           }
         }
-        const r = await this.callRenderer({ kind: "tool", name, args }, 60_000);
+        const r = await this.callRenderer({ kind: "tool", name, args, agentRun }, 60_000);
         const text = r.ok ? (typeof r.result === "string" ? r.result : JSON.stringify(r.result) ?? String(r.result)) : `Error: ${r.error}`;
         return reply({ content: [{ type: "text", text }], isError: !r.ok });
       }

@@ -163,6 +163,7 @@ export function prepareSource(destination, root = process.cwd()) {
       pending.push({ name: dependency, from: directory, optional: Boolean(pkg.optionalDependencies?.[dependency]) && !Object.hasOwn(requiredPeerDependencies, dependency) });
     }
   }
+  notices += "\n=== T3 Code MIT notice (provider instance format) ===\n" + readFileSync(join(root, "third-party/t3code-MIT.txt"), "utf8");
   notices += "\n=== MIDI Gen original MIT notice ===\n" + readFileSync(join(root, "third-party/midi-gen-MIT.txt"), "utf8");
   writeFileSync(join(destination, "THIRD_PARTY_NOTICES.txt"), notices);
   writeFileSync(join(source, "dependency-inventory.json"), JSON.stringify(inventory.sort((a, b) => a.name.localeCompare(b.name)), null, 2));

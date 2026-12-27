@@ -1,5 +1,7 @@
-import { createRunHandle, orchestrate, DEFAULT_ORCHESTRATE_MODEL, type RunHandle } from "../agent/orchestrate";
+import { createRunHandle, orchestrate, DEFAULT_ORCHESTRATE_MODEL, type RunEvent, type RunHandle } from "../agent/orchestrate";
 import { perceive, DEFAULT_PERCEIVE_MODEL } from "../agent/perceive";
+import { produceWithAgent } from "../agent/agent-run";
+import { isAgentProviderId } from "../../shared/agents";
 import { bridge, detectProviders } from "../agent/client";
 import { engine } from "../engine/engine";
 import { store } from "../stores/app";
@@ -8,6 +10,7 @@ import { projectHistory } from "./history";
 import { chats } from "./chats";
 import { conversation } from "./conversation";
 import { errorMessage } from "../../shared/errors";
+import type { ProviderId, ProviderInfo } from "../../shared/ipc";
 
 /**
  * Drives one "generate" run: Perceive (optional) → Orchestrate, writing
@@ -15,6 +18,20 @@ import { errorMessage } from "../../shared/errors";
  */
 
 let activeHandle: RunHandle | null = null;
+
+/**
+ * An account the artist connected on purpose comes first, then a plan they
+ * already pay for through an installed agent, then whatever else was found.
+ */
+export function preferredProvider(ready: ProviderInfo[]): ProviderInfo {
+  const find = (ids: string[]) => ids.map((id) => ready.find((p) => p.id === id)).find(Boolean);
+  const agents = ready.filter((p) => isAgentProviderId(p.id));
+  return find(["ditto", "openrouter"])
+    ?? agents.find((p) => p.note?.startsWith("Signed in"))
+    ?? agents[0]
+    ?? find(["claude-code", "codex", "opencode", "ollama", "custom"])
+    ?? ready[0];
+}
 
 export async function refreshProviders(): Promise<void> {
   const list = await detectProviders();
@@ -26,8 +43,7 @@ export async function refreshProviders(): Promise<void> {
   const s = store.settings;
   const valid = (id: string) => auth.some((p) => p.id === id);
   if (!auth.length) return;
-  const order: string[] = ["ditto", "openrouter", "claude-code", "codex", "opencode", "ollama", "custom"];
-  const preferred = order.map((id) => auth.find((p) => p.id === id)).find(Boolean) ?? auth[0];
+  const preferred = preferredProvider(auth);
   if (s.autoProvider) {
     if (s.orchestrateProvider !== preferred.id || s.perceiveProvider !== preferred.id) {
       store.updateSettings({ orchestrateProvider: preferred.id, perceiveProvider: preferred.id, orchestrateModel: "", perceiveModel: "" });
@@ -123,7 +139,9 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
     let brief = input ? null : store.brief();
     // Text chat goes directly to the producer, including ordinary questions.
     // Perception interprets attachments; an existing UI brief remains optional.
-    const wantsPerceive = !store.settings.skipPerceive && attachments.length > 0;
+    // An installed agent looks at attachments itself.
+    const agent = isAgentProviderId(store.settings.orchestrateProvider);
+    const wantsPerceive = !agent && !store.settings.skipPerceive && attachments.length > 0;
     if (wantsPerceive) {
       store.setRunning("perceiving");
       const { provider, model } = resolveModel("perceive", perceiveTier, attachments);
@@ -137,17 +155,19 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
 
     store.setRunning("orchestrating");
     const { provider, model, maxTurns } = resolveModel("orchestrate", tier);
-    if (!model) throw new Error(`No model selected for ${provider}; pick a producer model in Settings.`);
-    store.pushLog({ type: "status", text: `Producing with ${model || provider} (${tier})…` });
+    if (!model && !agent) throw new Error(`No model selected for ${provider}; pick a producer model in Settings.`);
+    if (!agent) store.pushLog({ type: "status", text: `Producing with ${model || provider} (${tier})…` });
     const history = input ? [] : await conversation.context();
-    summary = await orchestrate({ provider: provider as never, model, prompt, brief, ctx: toolContext, onEvent(event) {
+    const onEvent = (event: RunEvent) => {
       if (thread === chats.selected()) return store.pushLog(event);
       // A confirmed project tool just changed the active project. Keep its
       // result on the original turn and stop before executing another call.
       conversation.event(event);
       handle.cancel();
       throw Error("cancelled");
-    }, handle, maxTurns, history, allowHistory: !input, onMessages: conversation.messages });
+    };
+    const shared = { provider: provider as ProviderId, model, prompt, brief, ctx: toolContext, onEvent, handle, history, allowHistory: !input, onMessages: conversation.messages };
+    summary = agent ? await produceWithAgent({ ...shared, attachments }) : await orchestrate({ ...shared, maxTurns });
     if (!store.log().some((event) => (event.type === "done" || event.type === "assistant") && event.text === summary)) store.pushLog({ type: "assistant", text: summary });
     void bridge()?.ditto.credits().then((c) => store.setCredits(c)).catch(() => undefined);
     store.setStatus("");

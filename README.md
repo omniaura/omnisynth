@@ -10,10 +10,12 @@ editable track out of synthesizers, step sequencers, effects and audio-reactive
 visuals. Made for the Aphex Twin / Autechre / Four Tet lineage and anyone making
 EDM.
 
-Built with Electron + SolidJS + Tone.js + Strudel + Hydra. Inference runs through
-[Ditto Router](https://router.heyditto.ai) (sign in with your Ditto account),
-OpenRouter (for [Jev](https://openrouter.ai/typesafe/jev-router)), Ollama, or
-whatever coding agent on your machine already has a gateway configured.
+**Use the AI you already pay for.** If Claude Code, Codex, Antigravity or Cursor is
+installed and signed in on your Mac, OmniSynth finds it and makes music with that
+plan. There is no OmniSynth account. [Ditto](https://heyditto.ai), OpenRouter and
+local models through Ollama work too. See [providers](docs/PROVIDERS.md).
+
+Built with Electron + SolidJS + Tone.js + Strudel + Hydra.
 
 Logo assets and source: [branding](assets/branding/README.md).
 

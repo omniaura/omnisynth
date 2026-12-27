@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
+import type { AgentRunEvent } from "../shared/agents";
 import { IPC, type BridgeCall, type BridgeGenerateArgs, type DittoDeviceCode, type OmniSynthBridge } from "../shared/ipc";
 
 // Generate requests (deep links) can arrive after did-finish-load but before the
@@ -50,6 +51,18 @@ const bridge: OmniSynthBridge = {
     chat: (req) => ipcRenderer.invoke(IPC.inferenceChat, req),
     cancel: (requestId) => ipcRenderer.invoke(IPC.inferenceCancel, requestId),
     models: (provider) => ipcRenderer.invoke(IPC.inferenceModels, provider),
+  },
+  agents: {
+    list: (refresh) => ipcRenderer.invoke(IPC.agentsList, refresh),
+    save: (instance) => ipcRenderer.invoke(IPC.agentsSave, instance),
+    remove: (id) => ipcRenderer.invoke(IPC.agentsRemove, id),
+    run: (request) => ipcRenderer.invoke(IPC.agentsRun, request),
+    cancel: (runId) => ipcRenderer.invoke(IPC.agentsCancel, runId),
+    onEvent: (handler) => {
+      const listener = (_event: unknown, value: AgentRunEvent) => handler(value);
+      ipcRenderer.on(IPC.agentsEvent, listener);
+      return () => ipcRenderer.removeListener(IPC.agentsEvent, listener);
+    },
   },
   ditto: {
     status: () => ipcRenderer.invoke(IPC.dittoStatus),

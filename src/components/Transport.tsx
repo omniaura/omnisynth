@@ -132,9 +132,9 @@ export default function Transport(props: { onToggleView: () => void }) {
         <Show when={update() && update() !== "Check for Updates…"}>
           <button class="btn-ghost small" onClick={() => bridge()?.updates.check()}>{update()}</button>
         </Show>
-        <button class={`provider-pill ${provider()?.authenticated ? "ok" : "warn"}`} onClick={() => store.setSettingsOpen(true)} title="Inference settings" data-testid="provider-pill">
+        <button class={`provider-pill ${provider()?.authenticated ? "ok" : "warn"}`} onClick={() => store.setSettingsOpen(true)} title="Which AI makes the music" data-testid="provider-pill">
           <span class="dot" />
-          <span class="pill-label">{provider()?.authenticated ? provider()!.label : "Connect inference"}</span>
+          <span class="pill-label">{provider()?.authenticated ? provider()!.label : "Choose your AI"}</span>
         </button>
         <button class="btn-icon" onClick={() => store.setSettingsOpen(true)} title="Settings" data-testid="settings">
           <Icon.gear />

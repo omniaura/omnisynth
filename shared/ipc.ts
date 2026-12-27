@@ -4,7 +4,12 @@
  * here so both sides type-check against one contract.
  */
 
-export type ProviderId = "ditto" | "openrouter" | "ollama" | "claude-code" | "codex" | "opencode" | "custom";
+import type { AgentProviderId, AgentRunEvent, AgentRunRequest, AgentRunResult, AgentStatus } from "./agents";
+
+/** Providers OmniSynth calls over HTTP. */
+export type InferenceProviderId = "ditto" | "openrouter" | "ollama" | "claude-code" | "codex" | "opencode" | "custom";
+/** Plus agents installed on this computer, which run as their own process. */
+export type ProviderId = InferenceProviderId | AgentProviderId;
 
 export interface ProviderInfo {
   id: ProviderId;
@@ -155,6 +160,8 @@ export interface BridgeCall {
   kind: "tool" | "generate" | "state" | "tools";
   name?: string;
   args?: unknown;
+  /** Set by the main process when the caller is the producer agent for this run. */
+  agentRun?: string;
 }
 
 export interface BridgeReply {
@@ -205,6 +212,14 @@ export interface OmniSynthBridge {
     cancel(requestId: string): Promise<void>;
     models(provider: ProviderId): Promise<ModelInfo[]>;
   };
+  agents: {
+    list(refresh?: boolean): Promise<AgentStatus[]>;
+    save(instance: unknown): Promise<void>;
+    remove(id: string): Promise<void>;
+    run(request: AgentRunRequest): Promise<AgentRunResult>;
+    cancel(runId: string): Promise<void>;
+    onEvent(handler: (event: AgentRunEvent) => void): () => void;
+  };
   ditto: {
     status(): Promise<DittoStatus>;
     /** Credit snapshot for the key currently powering inference (null when no Ditto key). */
@@ -245,6 +260,12 @@ export const IPC = {
   providersSetKey: "providers:setKey",
   providersClearKey: "providers:clearKey",
   providersSetCustom: "providers:setCustom",
+  agentsList: "agents:list",
+  agentsSave: "agents:save",
+  agentsRemove: "agents:remove",
+  agentsRun: "agents:run",
+  agentsCancel: "agents:cancel",
+  agentsEvent: "agents:event",
   inferenceChat: "inference:chat",
   inferenceCancel: "inference:cancel",
   inferenceModels: "inference:models",

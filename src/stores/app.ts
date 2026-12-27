@@ -1,6 +1,7 @@
 import { batch, createSignal, createRoot } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import type { Attachment, CreditSnapshot, ProviderId, ProviderInfo } from "../../shared/ipc";
+import { isAgentProviderId } from "../../shared/agents";
 import { engine, type SongState } from "../engine/engine";
 import type { Brief } from "../agent/perceive";
 import type { RunEvent } from "../agent/orchestrate";
@@ -62,7 +63,7 @@ export function sanitizeSettings(raw: unknown): Settings {
   const r = raw as Record<string, unknown>;
   const providerOf = (k: string, fallback: ProviderId): ProviderId => {
     const v = Object.hasOwn(r, k) ? r[k] : undefined;
-    return typeof v === "string" && VALID_PROVIDERS.has(v as ProviderId) ? (v as ProviderId) : fallback;
+    return isAgentProviderId(v) || (typeof v === "string" && VALID_PROVIDERS.has(v as ProviderId)) ? (v as ProviderId) : fallback;
   };
   const modelOf = (k: string): string => {
     const v = Object.hasOwn(r, k) ? r[k] : undefined;
@@ -74,10 +75,14 @@ export function sanitizeSettings(raw: unknown): Settings {
   };
   const budgetVal = Object.hasOwn(r, "budget") ? r.budget : undefined;
   const budget = typeof budgetVal === "string" && VALID_BUDGETS.has(budgetVal as Settings["budget"]) ? (budgetVal as Settings["budget"]) : defaults.budget;
+  const orchestrateProvider = providerOf("orchestrateProvider", defaults.orchestrateProvider);
+  const perceiveProvider = providerOf("perceiveProvider", defaults.perceiveProvider);
+  // An installed agent reads attachments itself; it cannot serve another producer's first step.
+  const strayAgent = isAgentProviderId(perceiveProvider) && !isAgentProviderId(orchestrateProvider);
   return {
-    perceiveProvider: providerOf("perceiveProvider", defaults.perceiveProvider),
-    perceiveModel: modelOf("perceiveModel"),
-    orchestrateProvider: providerOf("orchestrateProvider", defaults.orchestrateProvider),
+    perceiveProvider: strayAgent ? orchestrateProvider : perceiveProvider,
+    perceiveModel: strayAgent ? "" : modelOf("perceiveModel"),
+    orchestrateProvider,
     orchestrateModel: modelOf("orchestrateModel"),
     skipPerceive: boolOf("skipPerceive", defaults.skipPerceive),
     autoProvider: boolOf("autoProvider", defaults.autoProvider),

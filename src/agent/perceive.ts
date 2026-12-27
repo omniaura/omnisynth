@@ -95,6 +95,11 @@ async function attachmentParts(attachments: Attachment[], sendAudio: boolean): P
   return { parts, textNotes };
 }
 
+/** Text an agent process can use: local audio analysis and attached notes. Images travel separately. */
+export async function attachmentNotes(attachments: Attachment[]): Promise<string[]> {
+  return (await attachmentParts(attachments.filter((item) => item.kind !== "image"), false)).textNotes;
+}
+
 export async function perceive(opts: { provider: ProviderId; model: string; prompt: string; attachments: Attachment[]; signal?: { cancelled: boolean; requestId?: string } }): Promise<Brief> {
   const sendAudio = opts.provider === "ditto" ? /^google\/gemini-/i.test(opts.model)
     : AUDIO_CAPABLE_PROVIDERS.has(opts.provider) && /gemini|jev|omni|audio/i.test(opts.model);

@@ -22,6 +22,7 @@ test("source bundle includes transitive production source and notices, excludes 
     write("scripts/signing.pem", "PRIVATE PEM FIXTURE");
     write("scripts/secret.key", "PRIVATE KEY FIXTURE");
     write("third-party/midi-gen-MIT.txt", "Original MIT fixture");
+    write("third-party/t3code-MIT.txt", "T3 Code MIT fixture");
     write("outside-secret.txt", "SECRET OUTSIDE PACKAGE DIR");
     write("node_modules/synth/package.json", JSON.stringify({ name: "synth", version: "1", license: "AGPL-3.0-only", dependencies: { oscillator: "2" } }));
     write("node_modules/synth/index.js", "synth source");
@@ -63,6 +64,7 @@ test("Pass 39: prepareSource blocks symlinks into excluded ancestor directories 
   try {
     write("LICENSE", "Application AGPL fixture");
     write("third-party/midi-gen-MIT.txt", "Original MIT fixture");
+    write("third-party/t3code-MIT.txt", "T3 Code MIT fixture");
     write("package.json", JSON.stringify({ dependencies: { synth: "1" } }));
     write("src/main.ts", "ok");
     write(".git/config", "PRIVATE GIT REMOTE CREDENTIAL FIXTURE");
@@ -96,6 +98,7 @@ test("Pass 57: prepareSource excludes uppercase and mixed-case secret/config fil
   try {
     write("LICENSE", "Application AGPL fixture");
     write("third-party/midi-gen-MIT.txt", "Original MIT fixture");
+    write("third-party/t3code-MIT.txt", "T3 Code MIT fixture");
     write("package.json", JSON.stringify({ dependencies: { synth: "1" } }));
     write("src/main.ts", "ok");
     write("src/.ENV", "UPPERCASE_SECRET=1");
@@ -122,6 +125,7 @@ test("Pass 60: prepareSource notices, copyVendorTreeSafe, and collectCliNotices 
     writeFileSync(outside, "OUTSIDE_SECRET_DO_NOT_SHIP");
     write("LICENSE", "Application AGPL fixture");
     write("third-party/midi-gen-MIT.txt", "Original MIT fixture");
+    write("third-party/t3code-MIT.txt", "T3 Code MIT fixture");
     write("package.json", JSON.stringify({ dependencies: { synth: "1" } }));
     write("src/main.ts", "ok");
     write("node_modules/synth/package.json", JSON.stringify({ name: "synth", version: "1", license: "MIT" }));
@@ -201,6 +205,7 @@ test("Pass 61: prepareSource stops package resolution at repo root and rejects o
     mkdirSync(join(repo, "node_modules", "real-dep"), { recursive: true });
     mkdirSync(join(repo, "third-party"), { recursive: true });
     writeFileSync(join(repo, "third-party", "midi-gen-MIT.txt"), "MIT\n");
+    writeFileSync(join(repo, "third-party", "t3code-MIT.txt"), "MIT\n");
     writeFileSync(join(repo, "LICENSE"), "AGPL\n");
     writeFileSync(join(repo, "package.json"), JSON.stringify({
       name: "fixture",

@@ -1,0 +1,205 @@
+/**
+ * Agent providers: coding agents already installed and signed in on this
+ * computer (Claude Code, Codex, Antigravity, Cursor, OpenCode or any Agent
+ * Client Protocol command) that can produce music with the plan the artist
+ * already pays for.
+ *
+ * The instance format (driver, displayName, environment, enabled and a
+ * driver-specific config with binaryPath/homePath) follows T3 Code's provider
+ * instances so a setup can be carried over. See third-party/t3code-MIT.txt.
+ */
+
+export const AGENT_DRIVERS = ["claudeAgent", "codex", "antigravity", "cursor", "opencode", "acp"] as const;
+export type AgentDriver = (typeof AGENT_DRIVERS)[number];
+
+/** Selected in Settings and stored as a provider id: `agent:<instance id>`. */
+export type AgentProviderId = `agent:${string}`;
+
+export interface AgentEnvironmentVariable {
+  name: string;
+  value: string;
+  sensitive: boolean;
+  /** The renderer never receives a sensitive value; true means one is stored. */
+  valueRedacted?: boolean;
+}
+
+export interface AgentConfig {
+  /** Executable to run. Empty finds the driver's usual command on PATH. */
+  binaryPath?: string;
+  /** Separate settings/sign-in directory (CLAUDE_CONFIG_DIR, CODEX_HOME). */
+  homePath?: string;
+  /** Extra arguments. Only the custom ACP driver uses them. */
+  commandArgs?: string[];
+  /** Model to request. Empty keeps the agent's own default. */
+  model?: string;
+}
+
+export interface AgentInstance {
+  id: string;
+  driver: AgentDriver;
+  displayName: string;
+  enabled: boolean;
+  environment: AgentEnvironmentVariable[];
+  config: AgentConfig;
+}
+
+export type AgentHealth = "ready" | "installed" | "signin" | "missing" | "off";
+
+export interface AgentStatus extends AgentInstance {
+  health: AgentHealth;
+  /** One plain sentence for the person looking at Settings. */
+  note: string;
+}
+
+export interface AgentDriverInfo {
+  label: string;
+  binary: string;
+  /** What someone would call the plan that pays for it. */
+  plan: string;
+  signIn: string;
+  homeEnv?: string;
+  installUrl: string;
+}
+
+export const DRIVER_INFO: Record<AgentDriver, AgentDriverInfo> = {
+  claudeAgent: { label: "Claude", binary: "claude", plan: "your Claude plan", signIn: "claude auth login", homeEnv: "CLAUDE_CONFIG_DIR", installUrl: "https://claude.com/product/claude-code" },
+  codex: { label: "ChatGPT", binary: "codex", plan: "your ChatGPT plan", signIn: "codex login", homeEnv: "CODEX_HOME", installUrl: "https://developers.openai.com/codex/cli" },
+  antigravity: { label: "Gemini", binary: "agy", plan: "your Google account", signIn: "agy login", installUrl: "https://antigravity.google" },
+  cursor: { label: "Cursor", binary: "cursor-agent", plan: "your Cursor plan", signIn: "cursor-agent login", installUrl: "https://cursor.com/cli" },
+  opencode: { label: "OpenCode", binary: "opencode", plan: "your OpenCode providers", signIn: "opencode auth login", installUrl: "https://opencode.ai" },
+  acp: { label: "Custom agent", binary: "", plan: "your own agent", signIn: "", installUrl: "https://agentclientprotocol.com" },
+};
+
+const ID = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
+const ENV_NAME = /^[a-zA-Z_][a-zA-Z0-9_]{0,127}$/;
+/** Variables that change what code a child process loads or weaken TLS, rather than configure the agent. */
+const ENV_BLOCKED = /^(?:DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|BASH_ENV|ENV|ZDOTDIR|CDPATH|ELECTRON_.*|PATH|HOME|OMNISYNTH_.*)$/i;
+const MAX_TEXT = 4096;
+const MAX_VARIABLES = 32;
+const MAX_ARGS = 32;
+export const MAX_AGENT_INSTANCES = 32;
+
+export function isAgentDriver(value: unknown): value is AgentDriver {
+  return typeof value === "string" && (AGENT_DRIVERS as readonly string[]).includes(value);
+}
+
+export function isAgentInstanceId(value: unknown): value is string {
+  return typeof value === "string" && ID.test(value);
+}
+
+export function isAgentProviderId(value: unknown): value is AgentProviderId {
+  return typeof value === "string" && value.startsWith("agent:") && ID.test(value.slice(6));
+}
+
+export const agentProviderId = (id: string): AgentProviderId => `agent:${id}`;
+export const agentInstanceId = (provider: string): string => provider.slice("agent:".length);
+
+function text(value: unknown, field: string, max = MAX_TEXT): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string" || value.length > max || /[\u0000-\u001f\u007f]/.test(value)) throw new Error(`${field} is not valid text`);
+  return value.trim();
+}
+
+/** Validate one instance from storage or Settings. Throws with a message the person can act on. */
+export function parseAgentInstance(raw: unknown): AgentInstance {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Provider settings must be an object");
+  const value = raw as Record<string, unknown>;
+  if (!isAgentInstanceId(value.id)) throw new Error("Provider id must start with a letter and use letters, numbers, - or _");
+  if (!isAgentDriver(value.driver)) throw new Error("Choose a supported agent");
+  const rawConfig = value.config && typeof value.config === "object" && !Array.isArray(value.config) ? value.config as Record<string, unknown> : {};
+  const binaryPath = text(rawConfig.binaryPath, "Program path");
+  const homePath = text(rawConfig.homePath, "Settings folder");
+  if (binaryPath && !binaryPath.startsWith("/") && !/^[a-zA-Z]:[\\/]/.test(binaryPath)) throw new Error("Program path must be a full path, such as /opt/homebrew/bin/claude");
+  if (homePath && !homePath.startsWith("/") && !/^[a-zA-Z]:[\\/]/.test(homePath)) throw new Error("Settings folder must be a full path");
+  if (value.driver === "acp" && !binaryPath) throw new Error("A custom agent needs a program path");
+  const args = rawConfig.commandArgs === undefined ? [] : rawConfig.commandArgs;
+  if (!Array.isArray(args) || args.length > MAX_ARGS) throw new Error(`Arguments must be a list of at most ${MAX_ARGS}`);
+  const environment = value.environment === undefined ? [] : value.environment;
+  if (!Array.isArray(environment) || environment.length > MAX_VARIABLES) throw new Error(`Add at most ${MAX_VARIABLES} environment variables`);
+  const seen = new Set<string>();
+  const variables = environment.map((item: unknown): AgentEnvironmentVariable => {
+    const entry = item && typeof item === "object" ? item as Record<string, unknown> : {};
+    const name = typeof entry.name === "string" ? entry.name.trim() : "";
+    if (!ENV_NAME.test(name)) throw new Error(`"${name.slice(0, 40)}" is not a valid environment variable name`);
+    if (ENV_BLOCKED.test(name)) throw new Error(`${name} cannot be changed for an agent`);
+    if (seen.has(name)) throw new Error(`${name} is listed twice`);
+    seen.add(name);
+    const redacted = entry.valueRedacted === true;
+    return { name, value: redacted ? "" : text(entry.value, name, 16_384), sensitive: entry.sensitive === true, ...(redacted ? { valueRedacted: true } : {}) };
+  });
+  return {
+    id: value.id,
+    driver: value.driver,
+    displayName: text(value.displayName, "Name", 80) || DRIVER_INFO[value.driver].label,
+    enabled: value.enabled !== false,
+    environment: variables,
+    config: {
+      ...(binaryPath ? { binaryPath } : {}),
+      ...(homePath ? { homePath } : {}),
+      ...(value.driver === "acp" ? { commandArgs: args.map((arg) => text(arg, "Argument")) } : {}),
+      ...(text(rawConfig.model, "Model", 256) ? { model: text(rawConfig.model, "Model", 256) } : {}),
+    },
+  };
+}
+
+/** Every built-in agent appears once without setup, under its driver name. */
+export function withDefaultInstances(stored: AgentInstance[]): AgentInstance[] {
+  const taken = new Set(stored.map((instance) => instance.id));
+  const defaults = AGENT_DRIVERS.filter((driver) => driver !== "acp" && !taken.has(driver))
+    .map((driver): AgentInstance => ({ id: driver, driver, displayName: DRIVER_INFO[driver].label, enabled: true, environment: [], config: {} }));
+  return [...defaults, ...stored].sort((a, b) => AGENT_DRIVERS.indexOf(a.driver) - AGENT_DRIVERS.indexOf(b.driver));
+}
+
+/** Hide sensitive values before an instance crosses into the window. */
+export function redactInstance(instance: AgentInstance): AgentInstance {
+  return {
+    ...instance,
+    environment: instance.environment.map((variable) => variable.sensitive && variable.value
+      ? { ...variable, value: "", valueRedacted: true }
+      : variable),
+  };
+}
+
+/** Put stored sensitive values back where Settings sent only the placeholder. */
+export function restoreRedacted(next: AgentInstance, previous: AgentInstance | undefined): AgentInstance {
+  return {
+    ...next,
+    environment: next.environment.map(({ valueRedacted, ...variable }) => {
+      if (!valueRedacted) return variable;
+      const stored = previous?.environment.find((item) => item.name === variable.name && item.sensitive);
+      if (!stored) throw new Error(`Enter ${variable.name} again`);
+      return { ...variable, value: stored.value, sensitive: true };
+    }),
+  };
+}
+
+/** True when saving would make OmniSynth run a different program or run it differently. */
+export function changesExecution(next: AgentInstance, previous: AgentInstance | undefined): boolean {
+  const shape = (instance: AgentInstance | undefined) => JSON.stringify([
+    instance?.driver, instance?.config.binaryPath ?? "", instance?.config.homePath ?? "", instance?.config.commandArgs ?? [],
+    (instance?.environment ?? []).map(({ name, value }) => [name, value]),
+  ]);
+  const custom = (instance: AgentInstance | undefined) => Boolean(instance && (instance.config.binaryPath || instance.config.homePath || instance.config.commandArgs?.length || instance.environment.length));
+  return (custom(next) || custom(previous)) && shape(next) !== shape(previous);
+}
+
+export interface AgentRunRequest {
+  runId: string;
+  instanceId: string;
+  model?: string;
+  /** Producer instructions. */
+  system: string;
+  /** Conversation, song state and the artist's message. */
+  prompt: string;
+  media: Array<{ kind: "image" | "audio"; mime: string; data: string }>;
+}
+
+export interface AgentRunEvent {
+  runId: string;
+  type: "text" | "status";
+  text: string;
+}
+
+export interface AgentRunResult {
+  text: string;
+}

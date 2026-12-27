@@ -3,6 +3,8 @@ import type { DittoDeviceCode, DittoStatus, ModelInfo, ProviderId } from "../../
 import { store } from "../stores/app";
 import { bridge, isDesktop, listModels, setBrowserKey } from "../agent/client";
 import { refreshProviders } from "../lib/run";
+import { isAgentProviderId } from "../../shared/agents";
+import Agents from "./Agents";
 
 /**
  * Inference settings: Sign in with Ditto (device flow) and endpoint
@@ -278,7 +280,7 @@ function StagePicker(props: { stage: "perceive" | "orchestrate" }) {
     <div class="stage">
       <div class="stage-head">
         <h4>{props.stage === "perceive" ? "1 · Perceive" : "2 · Orchestrate"}</h4>
-        <Show when={props.stage === "perceive"}>
+        <Show when={props.stage === "perceive" && !isAgentProviderId(store.settings.orchestrateProvider)}>
           <label class="check">
             <input type="checkbox" checked={store.settings.skipPerceive} onChange={(e) => store.updateSettings({ skipPerceive: e.currentTarget.checked })} />
             skip (send prompt straight to the producer)
@@ -288,7 +290,7 @@ function StagePicker(props: { stage: "perceive" | "orchestrate" }) {
       <p class="muted tiny">{STAGE_HELP[props.stage]}</p>
       <div class="row">
         <select value={providerId()} onChange={(e) => store.updateSettings({ [providerKey]: e.currentTarget.value as ProviderId, [modelKey]: "", autoProvider: false })} data-testid={`${props.stage}-provider`}>
-          <For each={store.providers()}>
+          <For each={store.providers().filter((p) => props.stage === "orchestrate" || !isAgentProviderId(p.id))}>
             {(p) => (
               <option value={p.id} disabled={!p.authenticated}>
                 {p.label}
@@ -317,7 +319,7 @@ function StagePicker(props: { stage: "perceive" | "orchestrate" }) {
 }
 
 export default function Settings() {
-  const detected = () => store.providers().filter((p) => ["claude-code", "codex", "opencode", "ollama"].includes(p.id));
+  const detected = () => store.providers().filter((p) => ["claude-code", "codex", "opencode", "ollama"].includes(p.id) && (p.authenticated || p.id === "ollama"));
   return (
     <Show when={store.settingsOpen()}>
       <div class="modal-overlay" onClick={() => store.setSettingsOpen(false)}>
@@ -332,14 +334,9 @@ export default function Settings() {
             </button>
           </div>
           <div class="modal-body">
+            <Show when={isDesktop()}><Agents /></Show>
             <section>
-              <h3 class="section-title">Pipeline</h3>
-              <StagePicker stage="perceive" />
-              <StagePicker stage="orchestrate" />
-            </section>
-
-            <section>
-              <h3 class="section-title">Providers</h3>
+              <h3 class="section-title">Other ways to connect</h3>
               <Show when={isDesktop()} fallback={<p class="muted">Running in a browser: keys are kept in memory for this session only. Use the desktop app for Ditto sign-in and local agent detection.</p>}>
                 <DittoCard />
               </Show>
@@ -351,7 +348,7 @@ export default function Settings() {
                     Rescan
                   </button>
                 </div>
-                <p class="muted">Coding agents and local runtimes whose inference OmniSynth can reuse.</p>
+                <p class="muted">Models running on this Mac and gateways other tools are set up to use.</p>
                 <ul class="detect-list">
                   <For each={detected()}>
                     {(p) => (
@@ -365,6 +362,11 @@ export default function Settings() {
                 </ul>
               </div>
             </section>
+            <details class="advanced">
+              <summary>Advanced: choose a model for each step</summary>
+              <Show when={!isAgentProviderId(store.settings.orchestrateProvider)}><StagePicker stage="perceive" /></Show>
+              <StagePicker stage="orchestrate" />
+            </details>
           </div>
         </div>
       </div>

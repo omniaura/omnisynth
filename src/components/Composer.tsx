@@ -18,6 +18,8 @@ import Conversation from "./Conversation";
  */
 
 const MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+/** Room left for attachments on the message being written, shared by both views. */
+export const attachmentRoom = () => Math.max(0, MAX_TOTAL_ATTACHMENT_BYTES - store.attachments().reduce((sum, item) => sum + item.size, 0));
 const EXT_MIME: Record<string, { kind: Attachment["kind"]; mime: string }> = {
   ".png": { kind: "image", mime: "image/png" },
   ".jpg": { kind: "image", mime: "image/jpeg" },

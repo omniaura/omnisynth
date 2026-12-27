@@ -10,7 +10,7 @@ import { cancelRun, runGenerate } from "../lib/run";
 import { editTone } from "../lib/tone-history";
 import { STARTERS } from "../library/starters";
 import { store } from "../stores/app";
-import { fileToAttachment } from "./Composer";
+import { attachmentRoom, fileToAttachment } from "./Composer";
 import Microphone from "./Microphone";
 import Projects from "./Projects";
 import "./Play.css";
@@ -124,8 +124,8 @@ export default function Play() {
     <div class="play-actions">
       <Microphone label="Hum it" active={setRecording} attach={async (file) => {
         const thread = chats.selected();
-        const attachment = await fileToAttachment(file);
-        if (!attachment) throw new Error("That recording could not be read");
+        const attachment = await fileToAttachment(file, attachmentRoom());
+        if (!attachment) throw new Error("That recording is too large to add to this message");
         if (thread !== chats.selected()) return;
         store.setAttachments([...store.attachments(), attachment]);
         input?.focus();
@@ -154,6 +154,7 @@ export default function Play() {
     <Show when={started()} fallback={
       <main class="play-home">
         <h1>What do you want to hear?</h1>
+        <Show when={reply()}>{(event) => <p class="play-reply" classList={{ failed: event().type === "error" }} role="status">{event().text}</p>}</Show>
         <Prompt placeholder="A slow song for a rainy day…" action="Make it" />
         <div class="play-moods" role="group" aria-label="Or start with a mood">
           <For each={STARTERS}>{(starter) => <button onClick={() => send(starter.label)} data-testid={`mood-${starter.id}`}>{starter.label}</button>}</For>

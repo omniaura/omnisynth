@@ -113,6 +113,7 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
       <button onClick={() => action("import")}>Import link</button>
     </Show>
     <Show when={!props.empty}><button class="btn-primary" onClick={() => action("share")}>Share</button></Show>
+    <Show when={!web && !props.simple}><button style={{ "margin-left": "auto" }} onClick={() => store.setMode("simple")} data-testid="mode-simple" title="Just the song and your message">Simple view</button></Show>
     <Show when={web}>
       <Show when={store.editionProducer()}><span>Original by <a href={producerUrl(store.editionProducer())}>@{store.editionProducer()}</a></span></Show>
       <span>Play runs project code. Only run music you trust.</span>

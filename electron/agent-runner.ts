@@ -212,7 +212,7 @@ function streamTurn(launch: AgentLaunch, child: ChildProcessWithoutNullStreams, 
   });
 }
 
-function runClaude(launch: AgentLaunch, dir: string, start: Start): Promise<string> {
+async function runClaude(launch: AgentLaunch, dir: string, start: Start): Promise<string> {
   const mcp = join(dir, "mcp.json");
   const system = join(dir, "system.md");
   // Claude Code expands the variable itself, so the token never touches disk or the process list.
@@ -222,7 +222,14 @@ function runClaude(launch: AgentLaunch, dir: string, start: Start): Promise<stri
     ...launch.request.media.filter((item) => item.kind === "image").map((item) => ({ type: "image", source: { type: "base64", media_type: item.mime, data: item.data } })),
     { type: "text", text: launch.request.prompt },
   ];
-  return streamTurn(launch, start(claudeArguments(launch, { mcp, system })), `${JSON.stringify({ type: "user", message: { role: "user", content } })}\n`, parseClaudeEvent);
+  const args = claudeArguments(launch, { mcp, system });
+  const input = `${JSON.stringify({ type: "user", message: { role: "user", content } })}\n`;
+  return streamTurn(launch, start(args), input, parseClaudeEvent).catch((error: Error) => {
+    // Older versions reject the option before doing anything, so it is safe to run again without it.
+    if (launch.signal.aborted || !/unknown option.*--effort/i.test(error.message)) throw error;
+    args.splice(args.indexOf("--effort"), 2);
+    return streamTurn(launch, start(args), input, parseClaudeEvent);
+  });
 }
 
 function runCodex(launch: AgentLaunch, dir: string, start: Start): Promise<string> {

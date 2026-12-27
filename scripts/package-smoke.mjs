@@ -92,7 +92,7 @@ try {
   await page.getByTestId("play-input").fill("music for a party");
   await page.getByTestId("play-input").press("Enter");
   await page.getByTestId("part-kick").waitFor();
-  await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
+  await page.waitForFunction(() => document.querySelector('[data-testid="play-toggle"]')?.getAttribute("aria-label") === "Stop");
   const kick = page.getByTestId("part-kick").locator(".part-name");
   await kick.click();
   await page.waitForFunction(() => document.querySelector('[data-testid="part-kick"] .part-name')?.getAttribute("aria-pressed") === "false");

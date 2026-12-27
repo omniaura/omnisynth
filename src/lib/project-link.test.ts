@@ -101,3 +101,74 @@ test("producer pages only credit verified public links and never list private fi
     assert.deepEqual(urls,["profiles/alice","shares/one","shares/other","shares/gone"].map(path=>"https://api.heyditto.ai/app-artifacts/v1/"+path));
   } finally { globalThis.fetch=original; }
 });
+
+test("Pass 88: parseProjectLink rejects leading dot/dash handles and producer/readPublicEdition enforce byte, schema, and sequential fetch bounds", async () => {
+  const { parseProjectLink, editionLink, readPublicEdition } = await import("../../shared/project");
+  const { producer, MAX_PROFILE_BYTES } = await import("../../shared/producer");
+
+  for (const bad of ["..", ".", ".alice", "-alice"]) {
+    assert.throws(
+      () => parseProjectLink(`${site}/project/@${bad}/track/take-A`),
+      /OmniSynth project link/,
+      `parseProjectLink must reject handle ${JSON.stringify(bad)}`,
+    );
+  }
+
+  const original = globalThis.fetch;
+  try {
+    // Oversized profile response (> MAX_PROFILE_BYTES) rejected before JSON parsing.
+    globalThis.fetch = async () =>
+      new Response("x".repeat(MAX_PROFILE_BYTES + 16), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    await assert.rejects(producer("@alice"), /exceeded maximum size/);
+
+    // Oversized bio (> 4000 chars) rejected by schema.
+    globalThis.fetch = async () =>
+      Response.json({ handle: "alice", bio: "a".repeat(4001), links: [] });
+    await assert.rejects(producer("@alice"));
+
+    // Profile without a bio field succeeds cleanly.
+    globalThis.fetch = async () =>
+      Response.json({ handle: "alice", links: [] });
+    const noBio = await producer("@alice");
+    assert.equal(noBio?.handle, "alice");
+    assert.equal(noBio?.bio, undefined);
+
+    // Oversized edition response rejected by readPublicEdition.
+    globalThis.fetch = async () =>
+      new Response("{}", {
+        status: 200,
+        headers: { "content-length": String(20 * 1024 * 1024) },
+      });
+    await assert.rejects(readPublicEdition("take-A"), /exceeded maximum size/);
+
+    // Featured editions must be fetched sequentially (max in-flight = 1) to bound peak memory.
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const links = ["a1", "a2", "a3"].map((id) => ({ title: id, url: editionLink("alice", id, id) }));
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/profiles/alice")) {
+        return Response.json({ handle: "alice", bio: "ok", links });
+      }
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+      return Response.json({
+        clientId: "omnisynth-15ab81",
+        handle: "alice",
+        title: "Track",
+        format: "music.omnisynth.project",
+        data: song,
+      });
+    };
+    const p = await producer("@alice");
+    assert.equal(p?.tracks.length, 3);
+    assert.equal(maxInFlight, 1, "producer() must fetch featured editions sequentially");
+  } finally {
+    globalThis.fetch = original;
+  }
+});

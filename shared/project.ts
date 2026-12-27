@@ -1,11 +1,12 @@
 import type { SongFile } from "../src/engine/engine";
 import type { StrudelProject } from "../src/engine/strudel";
+import { readBoundedResponseJson } from "./http.ts";
 
 export type Project = SongFile & { strudel?: StrudelProject };
 export const site = "https://share.omnisynth.music";
 export const maxBytes = 16 * 1024 * 1024;
 export const maxLink = 48000;
-const EDITION_HANDLE_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
+export const EDITION_HANDLE_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
 
 export type ParsedProjectLink =
   | { kind: "edition"; id: string; url: string }
@@ -15,7 +16,7 @@ export type ParsedProjectLink =
 export function parseProjectLink(input: string): ParsedProjectLink {
   const link = input.trim();
   if (link.length > maxLink) throw Error("Link too long.");
-  const edition = /^https:\/\/share\.omnisynth\.music\/project\/@[A-Za-z0-9_.-]{1,128}\/[a-z0-9-]{1,80}\/([A-Za-z0-9_-]{1,128})\/?$/.exec(link);
+  const edition = /^https:\/\/share\.omnisynth\.music\/project\/@[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\/[a-z0-9-]{1,80}\/([A-Za-z0-9_-]{1,128})\/?$/.exec(link);
   if (edition) return { kind: "edition", id: edition[1], url: link };
   const hosted = /^https:\/\/share\.omnisynth\.music\/project\/([a-z0-9-]{1,80})\/?$/.exec(link);
   if (hosted) return { kind: "hosted", id: hosted[1], url: link };
@@ -103,11 +104,12 @@ export async function fromLink(input: string, onEdition?: (info: Attribution) =>
   return readProject(new TextDecoder().decode(await collect(stream, maxBytes)));
 }
 
-async function readPublicEdition(id: string) {
+export async function readPublicEdition(id: string) {
+  if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw Error("Invalid share ID.");
   const response = await fetch("https://api.heyditto.ai/app-artifacts/v1/shares/" + id, {
     credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer",
     signal: AbortSignal.timeout(15000),
   });
-  if (!response.ok || !response.body) throw Error("Project unavailable. The producer may have revoked the link.");
-  return JSON.parse(new TextDecoder().decode(await collect(response.body, maxBytes)));
+  if (!response.ok) throw Error("Project unavailable. The producer may have revoked the link.");
+  return await readBoundedResponseJson(response, maxBytes);
 }

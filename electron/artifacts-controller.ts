@@ -1,14 +1,15 @@
 import type { PendingSignIn } from "@heyditto/sdk/artifacts";
-import { LOOP, PROJECT, loopSchema, privateProjectData } from "../shared/loops.ts";
+import { LOOP, PROJECT, loopSchema, measureJsonBounds, privateProjectData } from "../shared/loops.ts";
+import { EDITION_HANDLE_RE, maxBytes as MAX_EDITION_BYTES } from "../shared/project.ts";
 import type { ArtifactRequest } from "../shared/ipc.ts";
 
 export const DITTO_FILES_ORIGIN = "https://share.omnisynth.music";
 const AUTH_ORIGIN = "https://api.heyditto.ai";
 const AUTH_PATHNAME = "/authorize";
 const ARTIFACT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
-const EDITION_HANDLE_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 const OMNISYNTH_CLIENT_ID = "omnisynth-15ab81";
 const MAX_TITLE_CHARS = 80;
+const MAX_EDITION_TITLE_CHARS = 256;
 const MAX_CALLBACK_CHARS = 4096;
 
 export interface ArtifactDialogOptions {
@@ -195,11 +196,17 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
           item.clientId !== OMNISYNTH_CLIENT_ID ||
           item.format !== PROJECT ||
           typeof item.title !== "string" ||
+          item.title.length === 0 ||
+          item.title.length > MAX_EDITION_TITLE_CHARS ||
           typeof item.handle !== "string" ||
           !EDITION_HANDLE_RE.test(item.handle)
         ) {
           throw Error("Expected an OmniSynth project edition.");
         }
+        const measured = measureJsonBounds(doc, MAX_EDITION_BYTES);
+        if (measured === "too-large") throw Error("Project edition exceeds 16 MB.");
+        if (measured === "too-complex") throw Error("Project edition exceeds maximum JSON complexity.");
+        if (measured === "unsupported") throw Error("Expected an OmniSynth project edition.");
         return doc;
       }
       case "publish":

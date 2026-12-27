@@ -18445,7 +18445,7 @@ test("Pass 61: Array.prototype/iterator bypasses, WebGL1 bufferData, Canvas2D dr
 
         // Graphics Blob URL byte cap and epoch revocation.
         const gfxGuards = installGraphicsAllocationGuards();
-        const bigBlob = new Blob([new Uint8Array(32 * 1024 * 1024)]);
+        const bigBlob = new Blob([new Uint8Array(32 * 1024 * 1024)], { type: "application/octet-stream" });
         const urls = [];
         for (let i = 0; i < Math.floor(MAX_LIVE_BLOB_URL_BYTES / (32 * 1024 * 1024)); i++) {
           urls.push(globalThis.URL.createObjectURL(bigBlob));
@@ -22473,6 +22473,314 @@ test("Pass 86: pre-stringify undefined-key DAG CPU DoS bounds, packaged QA profi
   };
   assert.deepEqual(await makeEditionController(validEdition)({ action: "edition", id: "share-1" }), validEdition);
 });
+
+test("Pass 88: CSS addRule split bypass, CSS null/surrogate/out-of-range hex escapes, empty-MIME Blobs, browser initScript non-configurable chrome, worklet QuotaExceededError/DOMException seal, bounded edition IPC, and CLI BiDi sanitization", async () => {
+  const vm = await import("node:vm");
+  const { execFileSync } = await import("node:child_process");
+  const { assertSafeCssDataImages } = await import("../../shared/graphics-budget.ts");
+  const { WORKLET_LOCKDOWN_PRELUDE } = await import("../../shared/worklet-guard.ts");
+  const { createArtifactController } = await import("../../electron/artifacts-controller.ts");
+  const { sanitizeCliText, sanitizeCliBlock } = await import("../../shared/sanitize.ts");
+  const { sanitizeCliText: renderSanitizeCliText } = await import("../render.ts");
+
+  // 1. CSS hex escapes (\0, > \10ffff, surrogates \d800-\dfff) and literal NUL must decode to U+FFFD,
+  // never drop silently and desync XML comments in embedded data:image/svg+xml payloads.
+  const commentDesyncPayloads = [
+    `div { background-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' data-x='%2\\0 7%3\\0 E%3\\0 C!--' width='5000' height='5000'><title>--%3\\0 E</title></svg>"); }`,
+    `div { background-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' data-x='%2\\110000 7%3\\110000 E%3\\110000 C!--' width='5000' height='5000'><title>--%3\\110000 E</title></svg>"); }`,
+    `div { background-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' data-x='%2\\d800 7%3\\d800 E%3\\d800 C!--' width='5000' height='5000'><title>--%3\\d800 E</title></svg>"); }`,
+    `div { background-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' data-x='%2\\\u00007%3\\\u0000E%3\\\u0000C!--' width='5000' height='5000'><title>--%3\\\u0000E</title></svg>"); }`,
+    `div { background-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' data-x='%2\u00007%3\u0000E%3\u0000C!--' width='5000' height='5000'><title>--%3\u0000E</title></svg>"); }`,
+  ];
+  for (const css of commentDesyncPayloads) {
+    assert.throws(
+      () => assertSafeCssDataImages(css, "Pass 88 CSS escape", 4096),
+      RangeError,
+      `must reject CSS escape comment-desync payload: ${css.slice(0, 80)}`,
+    );
+  }
+
+  // 2. CSSStyleSheet.prototype.addRule combined-rule validation + empty-MIME Blob & slice retyping hardening.
+  const domGuardScript = `
+    import assert from "node:assert/strict";
+    class MockBlob {
+      constructor(parts = [], opts = {}) {
+        const chunks = [];
+        for (const p of parts) {
+          if (p instanceof MockBlob) chunks.push(p._bytes);
+          else if (ArrayBuffer.isView(p)) chunks.push(new Uint8Array(p.buffer, p.byteOffset, p.byteLength));
+          else if (p instanceof ArrayBuffer) chunks.push(new Uint8Array(p));
+          else chunks.push(new TextEncoder().encode(String(p)));
+        }
+        const total = chunks.reduce((a, b) => a + b.byteLength, 0);
+        this._bytes = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) { this._bytes.set(c, off); off += c.byteLength; }
+        this._type = String(opts?.type ?? "").toLowerCase();
+      }
+      get size() { return this._bytes.byteLength; }
+      get type() { return this._type; }
+      slice(start = 0, end = this.size, type = "") {
+        return new MockBlob([this._bytes.slice(start, end)], { type });
+      }
+      async arrayBuffer() { return this._bytes.buffer.slice(this._bytes.byteOffset, this._bytes.byteOffset + this._bytes.byteLength); }
+    }
+    class MockCSSStyleSheet {
+      constructor() { this.rules = []; }
+      addRule(selector = "undefined", style = "undefined") {
+        this.rules.push(String(selector) + " { " + String(style) + " }");
+        return -1;
+      }
+      insertRule(rule) { this.rules.push(String(rule)); return 0; }
+      replaceSync() {}
+      async replace() { return this; }
+    }
+    globalThis.Blob = MockBlob;
+    globalThis.CSSStyleSheet = MockCSSStyleSheet;
+    class MockResponse {
+      constructor(blob) { this._blob = blob; }
+      async blob() { return this._blob; }
+    }
+    globalThis.Response = MockResponse;
+    URL.createObjectURL = () => "blob:mock/1";
+    const { installGraphicsAllocationGuards, MAX_SVG_INSPECT_BYTES } = await import("./shared/graphics-budget.ts");
+    installGraphicsAllocationGuards();
+
+    const sheet = new CSSStyleSheet();
+    assert.throws(
+      () => sheet.addRule("@import /*", '*/ "blob:https://example.invalid/1"; /*'),
+      RangeError,
+      "addRule must reject split-argument @import blob:",
+    );
+    assert.throws(
+      () =>
+        sheet.addRule(
+          "div#x { content: url(\\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' data-a='",
+          "' width='5000' height='5000'></svg>\\"); } /*",
+        ),
+      RangeError,
+      "addRule must reject split-argument oversized SVG data URL",
+    );
+    sheet.addRule("div.ok", "color: blue");
+    assert.equal(sheet.rules.length, 1);
+
+    // Empty-MIME Blob with dangerous CSS (including trailing invalid UTF-8 bytes) must be rejected at URL.createObjectURL; benign binary/text allowed.
+    const evilCssEmptyMime = new Blob(['@import url("blob:https://example.invalid/2");'], { type: "" });
+    assert.throws(() => URL.createObjectURL(evilCssEmptyMime), RangeError, "empty-MIME @import blob must be blocked");
+    const evilCssInvalidUtf8 = new Blob(
+      [new TextEncoder().encode('@import url("blob:https://example.invalid/badutf8");'), new Uint8Array([0xff, 0xfe, 0x80])],
+      { type: "" },
+    );
+    assert.throws(() => URL.createObjectURL(evilCssInvalidUtf8), RangeError, "empty-MIME @import blob with trailing invalid UTF-8 must be blocked");
+    const evilSvgCssEmptyMime = new Blob(
+      ["div { background: url(\\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='5000' height='5000'/>\\"); }"],
+      { type: "" },
+    );
+    assert.throws(() => URL.createObjectURL(evilSvgCssEmptyMime), RangeError, "empty-MIME CSS oversized SVG blob must be blocked");
+    const benignBinary = new Blob([new Uint8Array([0x00, 0x01, 0x02, 0xff, 0xfe, 0x10])], { type: "" });
+    assert.equal(URL.createObjectURL(benignBinary), "blob:mock/1");
+
+    // Retyping text/plain -> "" via slice(0), slice(0, size, ""), or new Blob([plain]) must not inherit safe verdict.
+    const plainCss = new Blob(['@import url("blob:https://example.invalid/3");'], { type: "text/plain" });
+    assert.equal(URL.createObjectURL(plainCss), "blob:mock/1");
+    assert.throws(() => URL.createObjectURL(plainCss.slice(0)), RangeError, "slice(0) dropping MIME to empty must not inherit safe verdict");
+    assert.throws(() => URL.createObjectURL(plainCss.slice(0, plainCss.size, "")), RangeError, "slice(..., '') retyping to empty must not inherit safe verdict");
+    assert.throws(() => URL.createObjectURL(new Blob([plainCss])), RangeError, "new Blob([plain]) retyping to empty must not inherit safe verdict");
+
+    // Oversized (> MAX_SVG_INSPECT_BYTES) empty-MIME Blobs must fail closed in both sync new Blob() and async Response.blob().
+    const paddedImport = " ".repeat(MAX_SVG_INSPECT_BYTES + 32) + '@import url("blob:https://example.invalid/padded");';
+    const oversizedEmptyBlob = new Blob([paddedImport], { type: "" });
+    assert.throws(() => URL.createObjectURL(oversizedEmptyBlob), RangeError, "oversized empty-MIME Blob must fail closed");
+    const rawOversizedEmpty = new MockBlob([paddedImport], { type: "" });
+    const asyncOversizedEmpty = await new Response(rawOversizedEmpty).blob();
+    assert.throws(() => URL.createObjectURL(asyncOversizedEmpty), RangeError, "async Response.blob() oversized empty-MIME Blob must fail closed");
+
+    // W3C File API normalizes Blob/slice types containing chars outside 0x20..0x7E to ""; guard must mirror that normalization.
+    const invalidCharMimeCss = new Blob(['@import url("blob:https://example.invalid/nonascii");'], { type: "x\\u0080" });
+    assert.throws(() => URL.createObjectURL(invalidCharMimeCss), RangeError, "invalid-char MIME normalizing to empty must be CSS-inspected");
+    const newlineMimeCss = new Blob(['@import url("blob:https://example.invalid/nl");'], { type: "text/plain\\n" });
+    assert.throws(() => URL.createObjectURL(newlineMimeCss), RangeError, "control-char MIME normalizing to empty must be CSS-inspected");
+    assert.throws(() => URL.createObjectURL(plainCss.slice(0, plainCss.size, "x\\u0080")), RangeError, "slice() with invalid-char MIME normalizing to empty must not inherit safe verdict");
+    assert.throws(() => URL.createObjectURL(new Blob([plainCss], { type: "x\\u0080" })), RangeError, "new Blob([plain], {type:invalid}) normalizing to empty must not inherit safe verdict");
+
+    // Non-UTF-8 @charset declarations must fail closed in both empty-MIME and text/css Blobs; benign @charset "utf-8" allowed.
+    const isoCharsetEmpty = new Blob(['@charset "iso-2022-jp"; body { color: red; }'], { type: "" });
+    assert.throws(() => URL.createObjectURL(isoCharsetEmpty), RangeError, "empty-MIME Blob with non-UTF-8 @charset must fail closed");
+    const isoCharsetCss = new Blob(['@charset "iso-2022-jp"; body { color: red; }'], { type: "text/css" });
+    assert.throws(() => URL.createObjectURL(isoCharsetCss), RangeError, "text/css Blob with non-UTF-8 @charset must fail closed");
+    const utf8CharsetCss = new Blob(['@charset "utf-8"; body { color: red; }'], { type: "text/css" });
+    assert.equal(URL.createObjectURL(utf8CharsetCss), "blob:mock/1");
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", domGuardScript], {
+    cwd: process.cwd(),
+    stdio: "pipe",
+  });
+
+  // 3. cli/browser.ts initScript must not abort on Chromium's non-configurable enumerable window.chrome,
+  // must disable trailing DEFAULT_BLOCKED_GLOBALS, lock webkit* fullscreen/pointerLock methods, and seal Highlight.
+  const browserSrc = readFileSync(resolve("cli/browser.ts"), "utf8");
+  const { DEFAULT_BLOCKED_GLOBALS, BLOCKED_NAVIGATOR_GETTERS } = await import("../../shared/frame-sandbox.ts");
+  assert.match(browserSrc, /enumerable:\s*current && current\.configurable === false \? current\.enumerable : false/);
+  assert.match(browserSrc, /"webkitCancelFullScreen"/);
+  assert.match(browserSrc, /"webkitExitPointerLock"/);
+  assert.match(browserSrc, /"webkitRequestFullScreen"/);
+  const loopStart = browserSrc.indexOf("// Seal Highlight.prototype and Highlight Iterator prototype");
+  const loopEnd = browserSrc.indexOf("if (typeof CSS !== \"undefined\"", loopStart);
+  assert.ok(loopStart > 0 && loopEnd > loopStart, "must locate initScript global/DOM lockdown section");
+  const snippet = browserSrc
+    .slice(loopStart, loopEnd)
+    .replace("${JSON.stringify(DEFAULT_BLOCKED_GLOBALS)}", JSON.stringify(DEFAULT_BLOCKED_GLOBALS))
+    .replace(
+      '${JSON.stringify(["serviceWorker", ...BLOCKED_NAVIGATOR_GETTERS])}',
+      JSON.stringify(["serviceWorker", ...BLOCKED_NAVIGATOR_GETTERS]),
+    );
+  class FakeHighlight {
+    entries() {
+      return Object.create(FakeHighlightIterProto);
+    }
+  }
+  const FakeHighlightIterProto = { next() { return { done: true, value: undefined }; } };
+  const fakeDocProto: Record<string, unknown> = {
+    webkitCancelFullScreen() {},
+    webkitExitPointerLock() {},
+  };
+  const fakeElProto: Record<string, unknown> = {
+    webkitRequestFullScreen() {},
+  };
+  const ctx: Record<string, unknown> = {
+    _getOwnProp: Object.getOwnPropertyDescriptor,
+    _defineProperty: Object.defineProperty,
+    _reflectApply: Reflect.apply,
+    _sealBlockedProto: (o: object) => Object.preventExtensions(o),
+    Highlight: FakeHighlight,
+    Document: { prototype: fakeDocProto },
+    Element: { prototype: fakeElProto },
+    WebAssembly: { compile() {} },
+    Worker: function Worker() {},
+  };
+  Object.defineProperty(ctx, "chrome", {
+    value: { runtime: {} },
+    writable: true,
+    enumerable: true,
+    configurable: false,
+  });
+  vm.createContext(ctx);
+  vm.runInContext(snippet, ctx);
+  assert.equal(ctx.chrome, undefined, "chrome must be locked to undefined without aborting initScript");
+  assert.equal(Object.getOwnPropertyDescriptor(ctx, "chrome")?.writable, false);
+  assert.equal(ctx.Worker, undefined, "trailing DEFAULT_BLOCKED_GLOBALS (Worker) must be disabled");
+  assert.equal(ctx.WebAssembly, undefined, "trailing DEFAULT_BLOCKED_GLOBALS (WebAssembly) must be disabled");
+  assert.equal(Object.isExtensible(FakeHighlight.prototype), false, "Highlight.prototype must be sealed");
+  assert.equal(Object.isExtensible(FakeHighlightIterProto), false, "Highlight Iterator prototype must be sealed");
+  assert.throws(() => (fakeDocProto.webkitCancelFullScreen as () => void)(), /disabled/);
+  assert.throws(() => (fakeDocProto.webkitExitPointerLock as () => void)(), /disabled/);
+  assert.throws(() => (fakeElProto.webkitRequestFullScreen as () => void)(), /disabled/);
+
+  // 4. WORKLET_LOCKDOWN_PRELUDE must discover and seal DOMException.prototype via QuotaExceededError when
+  // globalThis.DOMException is undefined (Chromium 153 AudioWorkletGlobalScope).
+  const workletCtx: Record<string, unknown> = {
+    registerProcessor: () => {},
+  };
+  vm.createContext(workletCtx);
+  const workletProbe = vm.runInContext(
+    `
+    class HiddenDOMException extends Error {
+      get name() { return "DOMException"; }
+      get message() { return "msg"; }
+    }
+    class QuotaExceededError extends HiddenDOMException {
+      get quota() { return 1; }
+      get requested() { return 2; }
+    }
+    globalThis.QuotaExceededError = QuotaExceededError;
+    globalThis.DOMException = undefined;
+    ${WORKLET_LOCKDOWN_PRELUDE}
+    ({
+      qeeExtensible: Object.isExtensible(QuotaExceededError.prototype),
+      domExExtensible: Object.isExtensible(HiddenDOMException.prototype),
+      domExNameConfigurable: Object.getOwnPropertyDescriptor(HiddenDOMException.prototype, "name")?.configurable,
+      qeeQuotaConfigurable: Object.getOwnPropertyDescriptor(QuotaExceededError.prototype, "quota")?.configurable,
+    })
+    `,
+    workletCtx,
+  ) as {
+    qeeExtensible: boolean;
+    domExExtensible: boolean;
+    domExNameConfigurable: boolean;
+    qeeQuotaConfigurable: boolean;
+  };
+  assert.equal(workletProbe.qeeExtensible, false, "QuotaExceededError.prototype must be non-extensible in worklet");
+  assert.equal(workletProbe.domExExtensible, false, "inherited DOMException.prototype must be non-extensible in worklet");
+  assert.equal(workletProbe.domExNameConfigurable, false, "DOMException.prototype.name must be non-configurable");
+  assert.equal(workletProbe.qeeQuotaConfigurable, false, "QuotaExceededError.prototype.quota must be non-configurable");
+
+  // 5. IPC.artifacts "edition" rejects leading dot/dash handles, oversized titles, and >16 MB editions,
+  // and electron/artifacts.ts routes readEdition through bounded readPublicEdition.
+  const artifactsSrc = readFileSync(resolve("electron/artifacts.ts"), "utf8");
+  assert.match(artifactsSrc, /readEdition:\s*\(id\)\s*=>\s*readPublicEdition\(id\)/);
+  const makeEditionController = (doc: unknown) =>
+    createArtifactController({
+      files: {
+        signedIn: false,
+        beginSignIn: async () => ({ url: "https://api.heyditto.ai/authorize", state: "s", verifier: "v", createdAt: Date.now() }),
+        finishSignIn: async () => {},
+        signOut: () => {},
+        list: async () => [],
+        open: async () => ({}),
+        save: async () => ({}),
+        share: async () => ({}),
+        readEdition: async () => doc,
+        revoke: async () => {},
+      },
+      clipboard: { readText: () => "", clear: () => {} },
+      openExternal: async () => {},
+      showMessageBox: async () => ({ response: 0 }),
+    });
+  for (const badHandle of ["..", ".", ".alice", "-alice"]) {
+    await assert.rejects(
+      () =>
+        makeEditionController({
+          clientId: "omnisynth-15ab81",
+          format: "music.omnisynth.project",
+          title: "Track",
+          handle: badHandle,
+          data: { version: 3 },
+        })({ action: "edition", id: "share-1" }),
+      /Expected an OmniSynth project edition/,
+      `must reject leading dot/dash handle ${JSON.stringify(badHandle)}`,
+    );
+  }
+  await assert.rejects(
+    () =>
+      makeEditionController({
+        clientId: "omnisynth-15ab81",
+        format: "music.omnisynth.project",
+        title: "Track",
+        handle: "alice",
+        data: { version: 3, blob: "a".repeat(17 * 1024 * 1024) },
+      })({ action: "edition", id: "share-1" }),
+    /exceeds 16 MB/,
+  );
+  // Wide payload under 16 MB that exhausts the 2,000,000-step traversal cap must report complexity, not 16 MB overflow.
+  const wideNulls = new Array(1_050_000).fill(null);
+  await assert.rejects(
+    () =>
+      makeEditionController({
+        clientId: "omnisynth-15ab81",
+        format: "music.omnisynth.project",
+        title: "Track",
+        handle: "alice",
+        data: { version: 3, arr: wideNulls },
+      })({ action: "edition", id: "share-1" }),
+    /maximum JSON complexity/,
+  );
+
+  // 6. sanitizeCliText / sanitizeCliBlock (and cli/render.ts re-export) strip Unicode BiDi controls & LS/PS.
+  assert.equal(renderSanitizeCliText, sanitizeCliText, "cli/render.ts must re-export shared sanitizeCliText");
+  assert.equal(sanitizeCliText("hello \u202eworld\u2066\u200e\u061c\u2028next\u2029end"), "hello world next end");
+  assert.equal(sanitizeCliBlock("line1\u202e\u2028line2\u2069\u2029line3"), "line1\nline2\nline3");
+});
+
 
 
 

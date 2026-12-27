@@ -50,9 +50,9 @@ function measureJsonValue(
   budget: { remaining: number; steps: number },
   ancestors: Set<object>,
   depth = 0,
-): "ok" | "too-large" | "unsupported" {
+): "ok" | "too-large" | "too-complex" | "unsupported" {
   if (depth > MAX_PRIVATE_PROJECT_DEPTH) return "unsupported";
-  if (--budget.steps < 0) return "too-large";
+  if (--budget.steps < 0) return "too-complex";
   if (value === null || value === undefined) {
     budget.remaining -= 4;
     return budget.remaining < 0 ? "too-large" : "ok";
@@ -90,7 +90,7 @@ function measureJsonValue(
       budget.remaining -= 2;
       if (budget.remaining < 0) return "too-large";
       for (let i = 0; i < obj.length; i++) {
-        if (--budget.steps < 0) return "too-large";
+        if (--budget.steps < 0) return "too-complex";
         if (i > 0) {
           budget.remaining -= 1;
           if (budget.remaining < 0) return "too-large";
@@ -113,7 +113,7 @@ function measureJsonValue(
     let first = true;
     const rec = obj as Record<string, unknown>;
     for (const k in rec) {
-      if (--budget.steps < 0) return "too-large";
+      if (--budget.steps < 0) return "too-complex";
       if (!Object.hasOwn(rec, k)) continue;
       const v = rec[k];
       if (v === undefined || typeof v === "function" || typeof v === "symbol") continue;
@@ -134,6 +134,22 @@ function measureJsonValue(
   }
 }
 
+export function measureJsonBounds(
+  value: unknown,
+  maxBytes: number,
+  maxSteps = 2_000_000,
+): "ok" | "too-large" | "too-complex" | "unsupported" {
+  const budget = { remaining: maxBytes, steps: maxSteps };
+  return measureJsonValue(value, budget, new Set<object>());
+}
+
+export function assertBoundedJsonValue(value: unknown, maxBytes: number, maxSteps = 2_000_000): void {
+  const measured = measureJsonBounds(value, maxBytes, maxSteps);
+  if (measured === "too-large") throw Error(`JSON payload exceeds ${maxBytes} bytes.`);
+  if (measured === "too-complex") throw Error(`JSON payload exceeds maximum traversal complexity (${maxSteps} steps).`);
+  if (measured === "unsupported") throw Error("Unsupported JSON payload.");
+}
+
 /** Use the same JSON representation as a local project. Electron IPC keeps
  * optional undefined properties that the Files SDK cannot accept as JSON.
  * Bounds serialized UTF-8 byte cost BEFORE calling JSON.stringify so DAG or
@@ -144,7 +160,7 @@ export function privateProjectData(data: unknown) {
   }
   const budget = { remaining: MAX_PRIVATE_PROJECT_BYTES, steps: MAX_PRIVATE_PROJECT_STEPS };
   const measured = measureJsonValue(data, budget, new Set<object>());
-  if (measured === "too-large") throw Error("Project exceeds 1 MB.");
+  if (measured === "too-large" || measured === "too-complex") throw Error("Project exceeds 1 MB.");
   if (measured === "unsupported") throw Error("Unsupported project.");
   const json = JSON.stringify(data);
   if (new TextEncoder().encode(json).length > MAX_PRIVATE_PROJECT_BYTES) throw Error("Project exceeds 1 MB.");

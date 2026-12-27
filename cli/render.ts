@@ -16,7 +16,10 @@ import { projectWave } from "./project-wave.ts";
 import { encodeWav, type BitDepth } from "./wav.ts";
 import { applyFx, directiveMix, hasOrbitFx, type MixConfig } from "./mixchain.ts";
 import { readStudio } from "../shared/studio.ts";
+import { sanitizeCliText } from "../shared/sanitize.ts";
 import { monoBelow, normalizeForExport } from "./master.ts";
+
+export { sanitizeCliText };
 
 export const MAX_SONG_FILE_BYTES = 16 * 1024 * 1024;
 export const MAX_STRUDEL_FILE_BYTES = 1 * 1024 * 1024;
@@ -619,14 +622,6 @@ function maxRenderFrames(sampleRate: number): number {
     Math.ceil((MAX_RENDER_SECONDS + MAX_RENDER_TAIL_SECONDS) * sampleRate),
     Math.floor(maxRenderStereoBytes() / (2 * 4)),
   );
-}
-
-/** Strip C0/C1 terminal control characters and collapse CR/LF so untrusted outputs cannot forge terminal lines or escape sequences. */
-export function sanitizeCliText(value: string, maxChars = 4000): string {
-  return value
-    .replace(/[\r\n]+/g, " ")
-    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
-    .slice(0, maxChars);
 }
 
 function sanitizeStringList(value: unknown, maxItems = 500, maxChars = 2000): string[] {

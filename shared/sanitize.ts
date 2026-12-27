@@ -41,18 +41,22 @@ export function isSafeCssColor(raw: unknown): raw is string {
   return SAFE_HEX_COLOR.test(s) || SAFE_FUNC_COLOR.test(s);
 }
 
-/** Strip C0/C1 terminal control characters and collapse CR/LF so untrusted outputs cannot forge terminal lines or escape sequences. */
+const CLI_BIDI_CONTROL_RE = /[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g;
+
+/** Strip C0/C1/BiDi terminal control characters and collapse CR/LF/LS/PS so untrusted outputs cannot forge terminal lines or reorder text. */
 export function sanitizeCliText(value: string, maxChars = 4000): string {
   return value
-    .replace(/[\r\n]+/g, " ")
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
     .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
+    .replace(CLI_BIDI_CONTROL_RE, "")
     .slice(0, maxChars);
 }
 
-/** Strip C0/C1 terminal control characters while preserving multi-line LF/tab formatting for CLI stdout reports. */
+/** Strip C0/C1/BiDi terminal control characters while preserving multi-line LF/tab formatting for CLI stdout reports. */
 export function sanitizeCliBlock(value: string, maxChars?: number): string {
   const cleaned = value
-    .replace(/\r\n?/g, "\n")
-    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+    .replace(/\r\n?|[\u2028\u2029]/g, "\n")
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
+    .replace(CLI_BIDI_CONTROL_RE, "");
   return maxChars !== undefined ? cleaned.slice(0, maxChars) : cleaned;
 }

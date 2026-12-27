@@ -398,11 +398,30 @@ export function initScript(seed: number): string {
       _sealBlockedProto(blockedCtor);
     }
   }
+  // Seal Highlight.prototype and Highlight Iterator prototype BEFORE deleting globalThis.Highlight.
+  try {
+    if (typeof Highlight === "function") {
+      _sealBlockedProto(Highlight.prototype);
+      const hlIter = new Highlight().entries?.();
+      const hlIterProto = hlIter && typeof hlIter === "object" ? Object.getPrototypeOf(hlIter) : null;
+      if (hlIterProto && hlIterProto !== Object.prototype) {
+        _sealBlockedProto(hlIterProto);
+      }
+    }
+  } catch {}
   // Disable WebRTC, Worker, WebAssembly, WebCodecs, network transports, persistent storage, and picker constructors
   // before untrusted scripts execute so code cannot bypass --offline, CSP, OOM caps, or route()/protocol handlers.
   for (const key of ${JSON.stringify(DEFAULT_BLOCKED_GLOBALS)}) {
     try {
-      _defineProperty(globalThis, key, { value: undefined, writable: false, configurable: false, enumerable: false });
+      // Chromium exposes window.chrome as enumerable and non-configurable.
+      // Its value and writability can still be locked in one operation.
+      const current = _getOwnProp(globalThis, key);
+      _defineProperty(globalThis, key, {
+        value: undefined,
+        writable: false,
+        configurable: false,
+        enumerable: current && current.configurable === false ? current.enumerable : false,
+      });
     } catch {
       const desc = _getOwnProp(globalThis, key);
       if (!desc || desc.configurable || desc.get || desc.value !== undefined) {
@@ -509,7 +528,9 @@ export function initScript(seed: number): string {
       "requestStorageAccessFor",
       "exitFullscreen",
       "webkitExitFullscreen",
+      "webkitCancelFullScreen",
       "exitPointerLock",
+      "webkitExitPointerLock",
       "exitPictureInPicture",
       "browsingTopics",
       "hasPrivateToken",
@@ -527,7 +548,7 @@ export function initScript(seed: number): string {
     }
   }
   if (typeof Element !== "undefined") {
-    for (const elMethod of ["requestFullscreen", "webkitRequestFullscreen", "requestPointerLock"]) {
+    for (const elMethod of ["requestFullscreen", "webkitRequestFullscreen", "webkitRequestFullScreen", "requestPointerLock"]) {
       const mDesc = _getOwnProp(Element.prototype, elMethod);
       if (mDesc && mDesc.configurable !== false) {
         _defineProperty(Element.prototype, elMethod, {

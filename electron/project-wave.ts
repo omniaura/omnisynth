@@ -1,8 +1,11 @@
 import { execFile, type ChildProcess } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { app, dialog, type BrowserWindow } from "electron";
 import { writeOutputFileAtomic } from "../cli/fs-safe";
+import { normalizeLoudness } from "../cli/dsp";
+import { PLAY_DELAY_SECONDS } from "../shared/audio-track";
+import { decodeWav, encodeWav } from "../cli/wav";
 import { readRegularFileBounded, resolveTrustedUserHome, sanitizeSuggestedFilename } from "./ipc-guard";
 
 let rendering = false;
@@ -75,6 +78,160 @@ export async function cleanupProjectWaveExports(): Promise<void> {
   }
 }
 
+/** Render in a separate process with no access to the network or the person's environment. */
+async function runRenderer(args: string[], dir: string, stopped: () => boolean): Promise<void> {
+  const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", HOME: resolveTrustedUserHome(), TMPDIR: app.getPath("temp") };
+  args.forEach((arg, i) => { env["OMNISYNTH_CLI_ARG_" + i] = arg; });
+  env.OMNISYNTH_CLI_ARGC = String(args.length);
+  await new Promise<void>((resolve, reject) => {
+    if (stopped()) { reject(Error("Export cancelled.")); return; }
+    const child = execFile(
+      process.execPath,
+      [...(app.isPackaged ? [] : [app.getAppPath()]), "--omnisynth-cli"],
+      { env, cwd: dir, timeout: 900000, maxBuffer: 4 * 1024 * 1024 },
+      (err) => {
+        if (activeChild === child) activeChild = null;
+        if (err) reject(err);
+        else resolve();
+      },
+    );
+    activeChild = child;
+  });
+}
+
+/**
+ * Finished song, or separate files for another DAW. The beat is rendered by
+ * the same engine that plays it; recorded voices arrive already placed on the
+ * song's timeline and are added to it here.
+ */
+export async function exportSong(parent: BrowserWindow, request: SongExport): Promise<string | null> {
+  if (rendering) throw Error("Another export is running.");
+  rendering = true;
+  try {
+    const name = sanitizeSuggestedFilename(request.name, "Song").slice(0, 80);
+    const chosen = request.kind === "mix"
+      ? (await dialog.showSaveDialog(parent, { defaultPath: `${name}.wav`, filters: [{ name: "WAV audio", extensions: ["wav"] }] })).filePath
+      : (await dialog.showOpenDialog(parent, { properties: ["openDirectory", "createDirectory"], buttonLabel: "Export here", message: "Choose where to put the folder of stems and MIDI" })).filePaths[0];
+    if (!chosen || parent.isDestroyed()) return null;
+    const dir = await mkdtemp(join(app.getPath("temp"), "omnisynth-wave-"));
+    activeTempDir = dir;
+    let aborted = false;
+    const stopped = () => aborted || parent.isDestroyed();
+    const onParentClosed = () => { aborted = true; void terminateChildAndWait(activeChild); };
+    parent.once("closed", onParentClosed);
+    activeAbort = () => { aborted = true; };
+    let made: string | null = null;
+    try {
+      const frames = Math.round(request.seconds * EXPORT_RATE);
+      const render = async (song: { masterFx?: unknown }, id: number): Promise<Float32Array[]> => {
+        const input = join(dir, `part-${id}.omnisynth.json`), output = join(dir, `part-${id}.wav`);
+        await writeFile(input, JSON.stringify(song), { mode: 0o600 });
+        await runRenderer(["render", input, "--engine", "tone", "--out", output, "--offline", "--seed", "11", "--bit-depth", "32",
+          "--sample-rate", String(EXPORT_RATE), "--start", (PLAY_DELAY_SECONDS + masterLatency(song)).toFixed(6), "--seconds", request.seconds.toFixed(4)], dir, stopped);
+        const { channels } = decodeWav(readRegularFileBounded(output, 1024 * 1024 * 1024, { noFollow: true }));
+        await rm(output, { force: true });
+        return fit(channels, frames);
+      };
+      const voices = request.voices.map((voice) => ({ name: voice.name, channels: fit([voice.left, voice.right], frames) }));
+      const beat = request.parts.length ? await render(request.song, 0) : fit([], frames);
+      const mix = beat.map((channel, side) => { const sum = channel.slice(); for (const voice of voices) for (let i = 0; i < frames; i++) sum[i] += voice.channels[side][i]; return sum; });
+      normalizeLoudness(mix, EXPORT_RATE, -14, -1);
+      if (request.kind === "mix") {
+        if (stopped()) return null;
+        writeOutputFileAtomic(chosen, encodeWav(mix, EXPORT_RATE, 24), { mode: 0o644 });
+        return chosen;
+      }
+      let folder = join(chosen, `${name} stems`);
+      for (let n = 2; ; n++) {
+        try { await mkdir(folder); break; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST" || n > 99) throw error; folder = join(chosen, `${name} stems ${n}`); }
+      }
+      made = folder;
+      const used = new Set<string>();
+      const place = (label: string, bytes: Uint8Array, extension: string) => {
+        const base = sanitizeSuggestedFilename(label, "Part").slice(0, 60);
+        let file = base;
+        for (let n = 2; used.has(`${file}.${extension}`.toLowerCase()); n++) file = `${base} ${n}`;
+        used.add(`${file}.${extension}`.toLowerCase());
+        writeOutputFileAtomic(join(folder, `${file}.${extension}`), bytes, { mode: 0o644 });
+      };
+      place("Full mix", encodeWav(mix, EXPORT_RATE, 24), "wav");
+      place(name, request.midi, "mid");
+      for (const voice of voices) place(voice.name, encodeWav(voice.channels, EXPORT_RATE, 24), "wav");
+      for (const [index, part] of request.parts.entries()) place(part.name, encodeWav(await render(part.song, index + 1), EXPORT_RATE, 24), "wav");
+      made = null;
+      return folder;
+    } catch (error) {
+      if (stopped()) return null;
+      throw Error(`Export failed. ${(error as Error).message.split("\n")[0].slice(0, 200)}`);
+    } finally {
+      parent.removeListener("closed", onParentClosed);
+      activeAbort = null;
+      const leftover = activeChild;
+      activeChild = null;
+      await terminateChildAndWait(leftover);
+      if (activeTempDir === dir) activeTempDir = null;
+      await rm(dir, { recursive: true, force: true });
+      // Only ever a folder this export created a moment ago.
+      if (made) await rm(made, { recursive: true, force: true });
+    }
+  } finally { rendering = false; }
+}
+
+const EXPORT_RATE = 48000;
+const MAX_EXPORT_SECONDS = 15 * 60;
+
+/**
+ * How late the renderer's output is. Web Audio compressors look 6 ms ahead, and
+ * the engine always ends in one (its limiter). Live, voices pass through the
+ * same chain; here they are added afterwards, so the beat has to line up first.
+ */
+export function masterLatency(song: { masterFx?: unknown }): number {
+  const chain = Array.isArray(song.masterFx) ? song.masterFx as Array<{ type?: unknown } | null> : [];
+  return 0.006 * (1 + chain.filter((fx) => fx?.type === "compressor" || fx?.type === "limiter").length);
+}
+
+/** Exactly two channels of exactly `frames` samples, so every file starts and ends together. */
+function fit(channels: ArrayLike<number>[], frames: number): Float32Array[] {
+  return [0, 1].map((side) => {
+    const out = new Float32Array(frames);
+    const from = channels[side] ?? channels[0];
+    if (from) { const scale = from instanceof Int16Array ? 1 / 32768 : 1; for (let i = 0; i < Math.min(frames, from.length); i++) out[i] = from[i] * scale; }
+    return out;
+  });
+}
+
+export function parseSongExport(raw: unknown): SongExport {
+  const value = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const songOf = (song: unknown) => {
+    if (typeof song !== "string" || Buffer.byteLength(song) > 16 * 1024 * 1024) throw Error("Expected a project up to 16 MiB.");
+    const parsed = JSON.parse(song) as { version?: unknown; tracks?: unknown; masterFx?: unknown };
+    if (parsed?.version !== 3 || !Array.isArray(parsed.tracks)) throw Error("Expected a version 3 project.");
+    return parsed;
+  };
+  const seconds = Number(value.seconds);
+  if (!(seconds > 0) || seconds > MAX_EXPORT_SECONDS) throw Error("Songs up to 15 minutes can be exported.");
+  if (value.kind !== "mix" && value.kind !== "stems") throw Error("Choose a mix or stems.");
+  const list = (items: unknown, max: number) => { if (!Array.isArray(items) || items.length > max) throw Error("Too many parts to export."); return items as Array<Record<string, unknown>>; };
+  const label = (name: unknown) => typeof name === "string" ? name.slice(0, 120) : "Part";
+  const limit = Math.ceil(seconds * EXPORT_RATE) + EXPORT_RATE;
+  return {
+    kind: value.kind, seconds, name: label(value.name), song: songOf(value.song),
+    parts: list(value.parts, 64).map((part) => ({ name: label(part.name), song: songOf(part.song) })),
+    voices: list(value.voices, 16).map((voice) => {
+      if (!(voice.left instanceof Int16Array) || !(voice.right instanceof Int16Array) || voice.left.length > limit || voice.right.length > limit) throw Error("A recording could not be read.");
+      return { name: label(voice.name), left: voice.left, right: voice.right };
+    }),
+    midi: value.midi instanceof Uint8Array && value.midi.length < 16 * 1024 * 1024 ? value.midi : new Uint8Array(),
+  };
+}
+
+interface SongExport {
+  kind: "mix" | "stems"; seconds: number; name: string; song: { masterFx?: unknown }; midi: Uint8Array;
+  parts: Array<{ name: string; song: { masterFx?: unknown } }>;
+  voices: Array<{ name: string; left: Int16Array; right: Int16Array }>;
+}
+
 // Use the bundled renderer with fixed arguments. Neither project data nor the
 // chosen destination belongs on a Chromium command line.
 export async function exportProjectWave(parent: BrowserWindow, json: string, cycles: number) {
@@ -116,28 +273,8 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
       const args = ["render", input, "--engine", useCode ? "strudel" : "tone", "--out", output,
         "--embed-project", "--offline", "--normalize", "-16", "--seed", "11"];
       if (useCode) args.push("--cycles", String(cycles));
-      const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", HOME: resolveTrustedUserHome(), TMPDIR: app.getPath("temp") };
-      args.forEach((arg, i) => { env["OMNISYNTH_CLI_ARG_" + i] = arg; });
-      env.OMNISYNTH_CLI_ARGC = String(args.length);
       try {
-        await new Promise<void>((resolve, reject) => {
-          if (aborted || parent.isDestroyed()) {
-            aborted = true;
-            reject(Error("Export cancelled."));
-            return;
-          }
-          const child = execFile(
-            process.execPath,
-            [...(app.isPackaged ? [] : [app.getAppPath()]), "--omnisynth-cli"],
-            { env, cwd: dir, timeout: 900000, maxBuffer: 4 * 1024 * 1024 },
-            (err) => {
-              if (activeChild === child) activeChild = null;
-              if (err) reject(err);
-              else resolve();
-            },
-          );
-          activeChild = child;
-        });
+        await runRenderer(args, dir, () => aborted || parent.isDestroyed());
       } catch {
         if (aborted || parent.isDestroyed()) return false;
         throw Error("Offline render failed. Check the selected engine and local sounds, or try fewer cycles.");

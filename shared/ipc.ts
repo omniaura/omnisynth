@@ -182,6 +182,19 @@ export interface BridgeGenerateArgs {
   source?: string;
 }
 
+export interface SongExportRequest {
+  kind: "mix" | "stems";
+  name: string;
+  seconds: number;
+  /** The whole song without recordings, as project JSON. */
+  song: string;
+  /** Each part on its own, as project JSON. Empty when the song has no parts. */
+  parts: Array<{ name: string; song: string }>;
+  /** Recorded tracks at 48 kHz, starting with the song. */
+  voices: Array<{ name: string; left: Int16Array; right: Int16Array }>;
+  midi: Uint8Array;
+}
+
 export type ArtifactRequest =
   | {action:"progress"|"begin"|"connect"|"logout"|"status"|"handle"|"list"}
   | {action:"open"|"revoke"|"edition";id:string}
@@ -235,6 +248,8 @@ export interface OmniSynthBridge {
   files: {
     pick(kinds: Array<"image" | "audio" | "text">): Promise<Attachment[]>;
     exportWave(json: string, cycles: number): Promise<boolean>;
+    /** Asks where to save, then writes a finished song or a folder of stems and MIDI. Resolves to the path, or null when cancelled. */
+    exportSong(request: SongExportRequest): Promise<string | null>;
     saveJson(suggestedName: string, json: string): Promise<string | null>;
     openJson(): Promise<{path:string; json:string} | null>;
   };
@@ -278,6 +293,7 @@ export const IPC = {
   dittoUseEndpoint: "ditto:useEndpoint",
   filesPick: "files:pick",
   filesExportWave: "files:exportWave",
+  filesExportSong: "files:exportSong",
   filesSaveJson: "files:saveJson",
   filesOpenJson: "files:openJson",
   projectAction: "project:action",

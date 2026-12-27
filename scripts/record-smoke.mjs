@@ -26,7 +26,8 @@ const measure = (page, id) => page.evaluate(async (track) => {
     for (let i = Math.max(0, Math.floor((expected - 0.06) * rate)); i < (expected + 0.1) * rate; i++) if (Math.abs(data[i]) > top * 0.2) { hit = i / rate; break; }
     if (hit >= 0) errors.push((hit - expected) * 1000);
   }
-  return { start: clip.start, duration: clip.duration, top, errors: errors.map((value) => Math.round(value * 10) / 10) };
+  const level = (n) => { let most = 0; const from = Math.floor((clip.offset + n * beat - 0.03) * rate); for (let i = Math.max(0, from); i < from + rate * 0.1; i++) most = Math.max(most, Math.abs(data[i])); return most; };
+  return { first: level(0) / level(2), start: clip.start, duration: clip.duration, top, errors: errors.map((value) => Math.round(value * 10) / 10) };
 }, id);
 try {
   const page = await app.firstWindow();
@@ -56,6 +57,7 @@ try {
   assert.equal(await page.evaluate(() => window.__omnisynth.engine.deck.input), null, "the microphone closes when the take ends");
   const first = await measure(page, "voice");
   console.log("take", JSON.stringify(first));
+  assert.ok(first.first > 0.8, `the first kick is as loud as the others (${first.first})`);
   assert.ok(first.errors.length >= 6, "the kicks are in the take");
   // The browser's stand-in microphone adds 3 to 18 ms and may adjust its buffer once, so this checks for
   // a small offset that does not grow. Exact alignment needs a real microphone.

@@ -1,5 +1,5 @@
 import { AudioDeck, type DeckState } from "./audio-deck";
-import type { AudioTrack } from "../../shared/audio-track";
+import { PLAY_DELAY_SECONDS, type AudioTrack } from "../../shared/audio-track";
 import * as Tone from "tone";
 import { DRUM_INSTRUMENTS, INSTRUMENT_PRESETS, MEMBRANE_INSTRUMENTS, MONO_TYPES, type EffectConfig, type Patch, type SynthType } from "./presets";
 import { MAX_EXPANDED_STEPS, STEPS_PER_BAR, expandToBars, isValidMeter, meterOrThrow, parseSteps, stepFires, stepsPerBar, type Pattern, type Step, type Subdivision } from "./patterns";
@@ -255,6 +255,23 @@ const MAX_CUSTOM_PATCHES = 128;
 const MAX_FX_PER_CHAIN = 32;
 /** Engine-wide cap on live Tone effect nodes across all tracks and master bus. */
 export const MAX_TOTAL_EFFECTS = 192;
+/**
+ * A compressor made while audio is already running holds back the first sound it
+ * hears, which took the punch out of a song's first kick. Half a second at
+ * -120 dB settles it before anything plays.
+ */
+function wake<T extends Tone.ToneAudioNode>(node: T): T {
+  const context = Tone.getContext();
+  if (context.isOffline) return node;
+  const signal = context.createConstantSource();
+  signal.offset.value = 1e-6;
+  Tone.connect(signal, node);
+  signal.onended = () => signal.disconnect();
+  signal.start();
+  signal.stop(context.currentTime + 0.5);
+  return node;
+}
+
 /** Engine-wide cap on live Tone.Reverb nodes (each spawns an OfflineAudioContext IR render). */
 export const MAX_TOTAL_REVERBS = 16;
 /** Engine-wide cap on cumulative Tone.Reverb (decay + preDelay) IR seconds across all live reverbs. */
@@ -705,7 +722,7 @@ export class AudioEngine {
   // still populate the editors before that gesture, without starting audio.
   private prepareGraph(): void {
     if (this.started) return;
-    this.limiter = new Tone.Limiter(-1).toDestination();
+    this.limiter = wake(new Tone.Limiter(-1)).toDestination();
     this.master = new Tone.Gain(0.8);
     this.master.connect(this.limiter);
     this.analyser = new Tone.Analyser("fft", 256);
@@ -807,7 +824,7 @@ export class AudioEngine {
     this.applySectionPatterns();
     this.applySectionTransport();
     this.mods.start();
-    const first = Tone.now() + 0.05;
+    const first = Tone.now() + PLAY_DELAY_SECONDS;
     this.startedAt = countInBars > 0 ? this.deck.countIn(first, countInBars) : first;
     this.deck.onPlay();
     Tone.getTransport().start(this.startedAt);
@@ -975,15 +992,15 @@ export class AudioEngine {
           highFrequency: clampFinite(fx.highFrequency, 2500, 500, 20000),
         });
       case "compressor":
-        return new Tone.Compressor({
+        return wake(new Tone.Compressor({
           threshold: clampFinite(fx.threshold, -24, -60, 0),
           ratio: clampFinite(fx.ratio, 4, 1, 20),
           attack: clampFinite(fx.attack, 0.003, 0, 1),
           release: clampFinite(fx.release, 0.25, 0.01, 5),
           knee: clampFinite(fx.knee, 30, 0, 40),
-        });
+        }));
       case "limiter":
-        return new Tone.Limiter(clampFinite(fx.threshold, -1, -60, 0));
+        return wake(new Tone.Limiter(clampFinite(fx.threshold, -1, -60, 0)));
       case "gate":
         return new Tone.Gate(clampFinite(fx.threshold, -40, -100, 0), clampFinite(fx.smoothing, 0.1, 0.001, 1));
       case "filter": {
@@ -1555,6 +1572,9 @@ export class AudioEngine {
     };
 
     track.loop = new Tone.Loop((time) => {
+      // Tone looks ahead, so a tick from before a quick stop can arrive after the
+      // restart. Counting it would put this part a step early for the whole song.
+      if (!Tone.getContext().isOffline && (!this.isPlaying || time < this.startedAt - 0.005)) return;
       if (!Tone.getContext().isOffline) track.nextTick = Math.round(Tone.getTransport().getTicksAtTime(time)) + subdivisionTicks(subdivision);
       const steps = track.current.notes;
       if (!steps || steps.length === 0) {

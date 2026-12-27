@@ -25,8 +25,9 @@ report less delay than they have, so wired headphones give the tightest result.
 
 ## Where recordings live
 
-Audio stays in OmniSynth's storage on the Mac that recorded it. Project files,
-share links, Ditto Files and WAV export do **not** include it yet. A project opened
+Audio stays in OmniSynth's storage on the Mac that recorded it. **Export** puts it
+in a finished song or in stems. Project files, share links and Ditto Files do **not**
+include it. A project opened
 elsewhere shows where the take was. Deleting a track or using Undo does not erase
 its audio from the Mac.
 

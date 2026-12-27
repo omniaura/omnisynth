@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { drumNote, durationBeats, pitch, songToMidi, type MidiSong } from "../../shared/midi.ts";
 
@@ -83,4 +87,19 @@ test("note names, lengths and drum choices", () => {
   assert.deepEqual(["C4", "A4", "Bb3", "F#-1", "H4", "C12"].map(pitch), [60, 69, 58, 6, null, null]);
   assert.deepEqual(["8n", "8n.", "8t", "2m", "0.5", "junk", undefined].map((value) => durationBeats(value, 9, 4, 120)), [0.5, 0.75, 1 / 3, 8, 1, 9, 9]);
   assert.deepEqual([drumNote("snare-909", "x"), drumNote("custom", "Dusty Hats"), drumNote("hat-open-909", "Hats"), drumNote("?", "?")], [38, 42, 46, 37]);
+});
+
+test("the midi command reads projects with custom sounds, and older ones that list built-in sounds as custom", () => {
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-midi-"));
+  try {
+    const input = join(dir, "old.omnisynth.json"), output = join(dir, "old.mid");
+    const { tracks, ...rest } = song();
+    writeFileSync(input, JSON.stringify({
+      version: 3, ...rest, tracks: [...tracks, { ...tracks[0], id: "mine", instrument: "my-sound" }],
+      customPatches: [{ id: "kick-909", type: "MembraneSynth", options: {} }, { id: "my-sound", type: "Synth", options: {} }],
+    }));
+    const run = spawnSync(process.execPath, ["cli/omnisynth.mjs", "midi", input, "--out", output], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(read(readFileSync(output)).length, 4);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

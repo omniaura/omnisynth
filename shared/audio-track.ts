@@ -25,6 +25,9 @@ export interface AudioTrack {
   clips: AudioClip[];
 }
 
+/** The engine waits this long before beat 0. Rendered audio has to drop it to line up with anything else. */
+export const PLAY_DELAY_SECONDS = 0.05;
+
 export const MAX_AUDIO_TRACKS = 16;
 export const MAX_CLIPS = 200;
 export const MAX_TAKE_SECONDS = 15 * 60;

@@ -266,6 +266,11 @@ omnisynth status --json
 omnisynth call set_bpm --args '{"bpm": 112}'
 # A complete editable groove in an empty project, offline: rainy, dance, boss, sleep, drive, sunny, movie, dark
 omnisynth call play_starter --args '{"prompt": "a slow rainy day, 72 bpm"}'
+# Record the microphone over the song. OmniSynth asks the person at the screen first.
+omnisynth call list_microphones
+omnisynth call record_audio --args '{"count_in_bars": 1, "microphone": "DJI"}'
+omnisynth call stop
+omnisynth call update_audio_track --args '{"id": "voice", "volume": -3}'
 omnisynth call evaluate_strudel --args "$(jq -Rs '{code: .}' groove.strudel)"
 omnisynth generate "make the hats evolve every 2 bars" --mode iterate
 ```

@@ -19,6 +19,14 @@ export function confirmBridgeToolCall(
   args: Record<string, unknown>,
   confirmFn?: (message: string) => boolean,
 ): void {
+  if (name === "record_audio") {
+    if (confirmFn?.("Another app on this computer wants OmniSynth to record from your microphone. Allow it?")) return;
+    throw new Error("Declined in OmniSynth: the user did not allow recording.");
+  }
+  if (name === "list_microphones") {
+    if (confirmFn?.("Another app on this computer wants to see which microphones you have connected. Allow it?")) return;
+    throw new Error("Declined in OmniSynth: the user did not share the microphone list.");
+  }
   if (name === "save_song") {
     if (args.confirm !== true || typeof args.name !== "string" || !args.name.trim()) return;
     const cleanName = args.name.trim().slice(0, 200);
@@ -66,6 +74,7 @@ export function hasExistingSongState(): boolean {
   return (
     engine.tracks.size > 0 ||
     engine.sections.size > 0 ||
+    engineState.audioTracks.length > 0 ||
     engineState.masterFx.length > 0 ||
     engineState.customPatches.length > 0 ||
     strudel.status().playing ||

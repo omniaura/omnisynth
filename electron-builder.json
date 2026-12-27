@@ -16,7 +16,7 @@
     "onlyLoadAppFromAsar": true
   },
   "mac": {
-    "extendInfo": { "NSMicrophoneUsageDescription": "Record a melody or rhythm to preview and send to the producer." },
+    "extendInfo": { "NSMicrophoneUsageDescription": "Record your voice or an instrument into a song, or hum an idea for the producer." },
     "category": "public.app-category.music",
     "target": [{ "target": "dmg", "arch": ["arm64"] }, { "target": "zip", "arch": ["arm64"] }],
     "hardenedRuntime": true,

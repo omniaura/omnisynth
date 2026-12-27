@@ -11,7 +11,7 @@ import { MOD_SOURCE_DOC, parseModSource, type Modulation } from "../engine/modul
 import { buildStarter, chooseStarter, STARTERS } from "../library/starters";
 import { applyTemplate, listLibrary, usePatch, usePattern, useProgression } from "../library";
 import { KNOWLEDGE } from "../library/knowledge";
-import { mixStudio, strudel } from "../engine/strudel";
+import { DEFAULT_STRUDEL, mixStudio, strudel } from "../engine/strudel";
 import { conversation } from "../lib/conversation";
 import { findSavedSongKeyByName } from "../lib/songs";
 import { maxLink, parseProjectLink } from "../../shared/project";
@@ -578,9 +578,17 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
   return TONE_EDITS.has(name) ? editTone(apply) : apply();
 }
 
+/**
+ * Whether someone has already made something here. A new project carries a
+ * Strudel demo, and a starter leaves Strudel code alone, so code only counts
+ * when it is what they are working in.
+ */
+export const hasMusic = (): boolean => engine.tracks.size > 0
+  || (strudel.selected() === "strudel" && Boolean(strudel.code().trim()) && strudel.code() !== DEFAULT_STRUDEL);
+
 /** Shared by the first message, the mood buttons, the producer and `omnisynth call play_starter`. */
 export async function playStarter(prompt: string, setVisuals: (code: string) => void, arrange = true): Promise<string> {
-  if (engine.tracks.size || strudel.code().trim()) return "Error: this project already has content. Start a new project first.";
+  if (hasMusic()) return "Error: this project already has content. Start a new project first.";
   const { starter, bpm } = chooseStarter(prompt);
   await strudel.select("tone");
   const ids = editTone(() => buildStarter(starter, bpm, arrange));

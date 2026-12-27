@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import type { ProviderInfo } from "../../shared/ipc";
 import { errorMessage } from "../../shared/errors";
 import { agentPrompt } from "../agent/agent-run";
+import { hasMusic } from "../agent/tools";
+import { strudel } from "../engine/strudel";
 import { sanitizeSettings, store } from "../stores/app";
 import { preferredProvider, titleFrom, wantsStarter } from "./run";
 
@@ -42,11 +44,18 @@ test("a song is named after what was asked for", () => {
   assert.equal(titleFrom("  "), "Untitled");
 });
 
+test("a new install counts as empty even though it comes with a Strudel demo", () => {
+  assert.ok(strudel.code().trim(), "a fresh project is not blank");
+  assert.equal(hasMusic(), false);
+});
+
 test("a request for music starts playing at once and a question does not", () => {
   store.setMode("simple");
   assert.equal(wantsStarter("chill beat"), true);
   assert.equal(wantsStarter("What can you do?"), false);
   assert.equal(wantsStarter("how do I add drums"), false);
+  assert.equal(wantsStarter("Do you like jazz"), false);
+  assert.equal(wantsStarter("Do a chill beat for me"), true);
   store.setMode("studio");
   assert.equal(wantsStarter("chill beat"), false, "the studio never adds parts nobody asked for");
 });

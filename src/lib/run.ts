@@ -152,7 +152,7 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
     if (!input && wantsStarter(prompt)) {
       const started = await playStarter(prompt, toolContext.setVisuals, !connected);
       if (!started.startsWith("Error")) note = STARTER_NOTE;
-      else starterError = started;
+      else starterError = started.replace(/^Error:\s*(.)/, (_, first: string) => first.toUpperCase());
       if (store.songName() === "Untitled") store.setSongName(titleFrom(prompt));
       if (handle.cancelled) throw new Error("cancelled");
     }

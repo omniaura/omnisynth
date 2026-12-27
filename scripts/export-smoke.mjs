@@ -49,6 +49,7 @@ try {
   assert.equal(frames.size, 1, "every file has the same length");
   assert.ok(Math.abs([...frames][0] / 48000 - 80 * beat - 3) < 0.01, "the whole song is there, with room to ring out");
   const tail = (file, from) => { let most = 0; for (let i = Math.round((80 * beat + from) * 48000); i < file.channels[0].length; i++) most = Math.max(most, Math.abs(file.channels[0][i])); return most; };
+  assert.equal(tail(wav["My voice.wav"], 0), 0, "the voice does not start again after the ending");
   assert.ok(tail(wav["Kick.wav"], 1) < 0.001 && tail(wav["Full mix.wav"], 2.99) < 0.01, "nothing starts again after the ending");
   for (const [name, file] of Object.entries(wav)) assert.ok(file.channels.length === 2 && file.sampleRate === 48000 && peak(file) > 0.01, `${name} has sound`);
   const voice = onset(wav["My voice.wav"], 4 * beat), kick = onset(wav["Kick.wav"], 4 * beat);

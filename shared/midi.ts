@@ -78,7 +78,7 @@ function chunk(events: Event[], end: number): number[] {
 export function songBeats(song: MidiSong): number {
   const shape = songShape(song);
   const beats = lapBeats(layout(shape).length, parseAudioTracks(song.audioTracks), tempoOf(shape, song.bpm));
-  if (beats > MAX_BEATS) throw new Error("This song is too long for one MIDI file");
+  if (beats > MAX_BEATS) throw new Error("This song is too long to export");
   return beats;
 }
 

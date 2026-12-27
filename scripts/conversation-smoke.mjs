@@ -175,7 +175,7 @@ try {
     assert.equal(resolve(rendererInfo.appPath), executablePath);
   }
   await page.getByRole("button", { name: "Share", exact: true }).click();
-  const shareDialog = page.locator(".projects dialog");
+  const shareDialog = page.locator(".projects dialog[open]");
   await shareDialog.locator("h2").waitFor({ state: "visible" });
   const projectLink = shareDialog.getByLabel("Project link");
   const link = await projectLink.inputValue();

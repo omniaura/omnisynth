@@ -1,5 +1,5 @@
 import * as Tone from "tone";
-import { alignTake, beatsPerBar, isAudioId, lapBeats, layout, MAX_AUDIO_TRACKS, parseAudioTracks, placeClip, type AudioClip, type AudioTrack, type SongShape } from "../../shared/audio-track";
+import { alignTake, beatsPerBar, isAudioId, lapBeats, layout, MAX_AUDIO_TRACKS, MAX_CLIPS, parseAudioTracks, placeClip, tempoOf, type AudioClip, type AudioTrack, type SongShape, type Tempo } from "../../shared/audio-track";
 import { openInput, type Input } from "./recorder";
 import { peaks, readTake, saveTake, type Take } from "./takes";
 
@@ -161,7 +161,8 @@ export class AudioDeck {
 
   // --- Playback ---
   length(): number { return layout(this.host.shape()).length; }
-  lap(): number { return lapBeats(this.length(), this.tracks, this.host.bpm()); }
+  lap(): number { return lapBeats(this.length(), this.tracks, this.tempo()); }
+  tempo(): Tempo { return tempoOf(this.host.shape(), this.host.bpm()); }
 
   private sectionStart(): number {
     return layout(this.host.shape()).sections.find((section) => section.index === this.host.sectionIndex())?.start ?? 0;
@@ -197,6 +198,9 @@ export class AudioDeck {
     if (this.pulse !== null) Tone.getTransport().clear(this.pulse);
     this.pulse = null;
     if (this.pass) void this.finish();
+    // Count-in clicks are already queued on the click itself.
+    this.click?.dispose();
+    this.click = null;
   }
 
   private silence(): void {
@@ -217,6 +221,7 @@ export class AudioDeck {
     const lap = this.pass ? Infinity : this.lap();
     const beat = lap === Infinity ? absolute : absolute % lap;
     const seconds = 60 / transport.bpm.value;
+    const tempo = this.catchUp ? this.tempo() : null;
     if (this.metronome || this.pass) this.tick(time, absolute);
     for (const track of this.tracks) {
       // The part being recorded over stays quiet so the performer hears only themselves.
@@ -224,7 +229,10 @@ export class AudioDeck {
       for (const clip of track.clips) {
         const ahead = clip.start - beat;
         if (ahead >= 0 && ahead < 1) this.start(track, clip, time + ahead * seconds, 0);
-        else if (this.catchUp && ahead < 0 && -ahead * seconds < clip.duration) this.start(track, clip, time, -ahead * seconds);
+        else if (tempo && ahead < 0) {
+          const skip = tempo.seconds(clip.start, beat);
+          if (skip < clip.duration) this.start(track, clip, time, skip);
+        }
       }
     }
     this.catchUp = false;
@@ -269,8 +277,10 @@ export class AudioDeck {
   }
 
   countIn(first: number, bars: number): number {
-    const beat = 60 / this.host.bpm();
-    const perBar = beatsPerBar(this.host.shape().timeSignature);
+    const shape = this.host.shape();
+    const section = shape.sections.find((item) => item.id === shape.arrangement[this.host.sectionIndex()]);
+    const beat = 60 / (section?.bpm ?? this.host.bpm());
+    const perBar = beatsPerBar(section?.timeSignature ?? shape.timeSignature);
     const count = Math.round(bars * perBar);
     for (let i = 0; i < count; i++) this.playClick(first + i * beat, i % Math.round(perBar) === 0);
     return first + count * beat;
@@ -319,15 +329,23 @@ export class AudioDeck {
   /** Count in, play the song and record onto a track until the song is stopped. */
   async record(id: string, options: { device?: string; countIn?: number } = {}): Promise<void> {
     if (this.pass) throw new Error("Already recording");
-    if (!this.tracks.some((track) => track.id === id)) throw new Error(`no recorded track "${id}"`);
+    const track = this.tracks.find((item) => item.id === id);
+    if (!track) throw new Error(`no recorded track "${id}"`);
+    // A take can add two clips by splitting an old one. Refuse up front rather than drop an earlier take later.
+    if (track.clips.length > MAX_CLIPS - 2) throw new Error("This track is full. Add another voice track and record there.");
     const input = await this.openMicrophone(options.device);
     input.monitor(this.monitoring);
     if (this.host.playing()) this.host.stop();
     input.record();
-    this.pass = { track: id, start: this.sectionStart(), musicStart: 0 };
+    const pass = { track: id, start: this.sectionStart(), musicStart: Infinity };
+    this.pass = pass;
     try {
-      this.pass.musicStart = await this.host.play(options.countIn ?? 1);
+      const musicStart = await this.host.play(options.countIn ?? 1);
+      // The microphone may have disconnected while the song was starting.
+      if (this.pass !== pass) return;
+      pass.musicStart = musicStart;
     } catch (error) {
+      if (this.pass !== pass) return;
       input.finish();
       this.pass = null;
       if (!this.monitoring) this.closeMicrophone();
@@ -351,7 +369,7 @@ export class AudioDeck {
     if (!pass || !capture) return;
     const context = nativeContext();
     const placed = alignTake({
-      captureStart: capture.start, musicStart: pass.musicStart, startBeat: pass.start, bpm: this.host.bpm(),
+      captureStart: capture.start, musicStart: pass.musicStart, startBeat: pass.start, tempo: this.tempo(),
       outputLatency: (context.outputLatency || 0) + (context.baseLatency || 0), inputLatency: capture.inputLatency,
       length: capture.samples.length / capture.sampleRate,
     });
@@ -366,7 +384,7 @@ export class AudioDeck {
     this.onRecorded(pass.track, () => {
       // Read the track again: it may have been edited while the take was being saved.
       const track = this.tracks.find((item) => item.id === pass.track);
-      if (track) this.update(track.id, { clips: placeClip(track.clips, clip, this.host.bpm()) });
+      if (track) this.update(track.id, { clips: placeClip(track.clips, clip, this.tempo()) });
     });
   }
 }

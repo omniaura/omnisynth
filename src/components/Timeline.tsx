@@ -42,7 +42,10 @@ function Drawing(props: { draw: (context: CanvasRenderingContext2D, width: numbe
 }
 
 function Clip(props: { clip: AudioClip; total: number }) {
-  const beats = () => (props.clip.duration * store.song.bpm) / 60;
+  const beats = () => {
+    void [store.song.bpm, store.song.arrangement.length, ...store.song.sections.map((section) => section.bpm)];
+    return engine.deck.tempo().end(props.clip.start, props.clip.duration) - props.clip.start;
+  };
   return <div class="clip" classList={{ missing: engine.deck.isMissing(props.clip) }} style={{ left: `${(props.clip.start / props.total) * 100}%`, width: `${(beats() / props.total) * 100}%` }}
     title={engine.deck.isMissing(props.clip) ? "This recording is not on this computer" : `${props.clip.duration.toFixed(1)} seconds`}>
     <Drawing draw={(context, width, height) => {

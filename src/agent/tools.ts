@@ -604,9 +604,9 @@ async function recordAudio(args: Record<string, unknown>): Promise<string> {
   const wanted = typeof args.microphone === "string" ? args.microphone.trim().toLowerCase() : "";
   const device = wanted ? (await listInputs()).find((input) => input.label.toLowerCase().includes(wanted)) : undefined;
   if (wanted && !device) return "Error: no microphone with that name. Call list_microphones.";
-  await strudel.select("tone");
   const requested = typeof args.track_id === "string" && args.track_id ? args.track_id : undefined;
   if (requested && !engine.deck.tracks.some((track) => track.id === requested)) return `Error: no recorded track "${requested}"`;
+  await strudel.select("tone");
   const id = requested ?? engine.deck.tracks[0]?.id ?? editTone(() => engine.deck.add()).id;
   const bars = Math.max(0, Math.min(4, argNum(args, "count_in_bars") ?? 1));
   await engine.init();

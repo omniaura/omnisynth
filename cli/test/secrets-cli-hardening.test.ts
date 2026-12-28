@@ -1125,9 +1125,7 @@ test("Pass 47: bundled packaged CLI blocks OMNISYNTH_FFMPEG/HEYDITTO_BIN/PATH hi
     symlinkSync(fakeAttacker, escapingLink);
 
     // 1. Pure-JS PATH search finds executables without spawning `which`.
-    // Windows finds the extension through PATHEXT, whose entries are upper case.
-    const found = findExecutableOnPath("ffmpeg", [attackerDir, "/usr/bin"].join(delimiter));
-    assert.equal(WINDOWS ? found?.toLowerCase() : found, WINDOWS ? fakeAttacker.toLowerCase() : fakeAttacker);
+    assert.equal(findExecutableOnPath("ffmpeg", [attackerDir, "/usr/bin"].join(delimiter)), fakeAttacker);
     assert.equal(findExecutableOnPath("../ffmpeg", attackerDir), null);
 
     // 2. Packaged bundled CLI ignores OMNISYNTH_FFMPEG / HEYDITTO_BIN and attacker PATH entries,

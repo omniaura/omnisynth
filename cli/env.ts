@@ -153,7 +153,8 @@ export function findExecutableOnPath(
 ): string | null {
   if (!name || /[\/\\\u0000]/.test(name)) return null;
   const dirs = (pathEnv || "").split(delimiter).filter(Boolean);
-  const exts = platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean) : [""];
+  // Only what directCommand can start: an unrelated .bat must not hide a later .exe.
+  const exts = platform === "win32" ? [".exe", ".cmd"] : [""];
   for (const dir of dirs) {
     if (!isAbsolute(dir)) continue;
     for (const ext of exts) {

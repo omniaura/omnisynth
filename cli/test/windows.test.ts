@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { directCommand, findExecutableOnPath, resolveTrustedCliBinary } from "../env.ts";
 import { findSafeAgentBinary, removeWorkDir, withPrivateTemp } from "../../electron/agent-runner.ts";
 import { isSameConsentedAttachmentPath, resolveAllowedBridgeAttachmentPath, validateBridgeAttachmentPathLexical } from "../../electron/ipc-guard.ts";
@@ -51,6 +51,18 @@ test("both Windows launchers clear every setting the macOS launcher clears", () 
   assert.match(sh, /exec "\$app" --omnisynth-cli -- "\$@"/);
 });
 
+test("CDPATH cannot divert the Git Bash launcher", { skip: process.platform === "win32" }, (t) => {
+  const dir = folder(t);
+  const launcher = readFileSync(new URL("../../build/win/omnisynth", import.meta.url), "utf8");
+  for (const [name, says] of [["real", "REAL"], ["decoy", "DECOY"]]) {
+    mkdirSync(join(dir, name, "resources/bin"), { recursive: true });
+    writeFileSync(join(dir, name, "OmniSynth.exe"), `#!/bin/sh\necho ${says} "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(dir, name, "resources/bin/omnisynth"), launcher, { mode: 0o755 });
+  }
+  const run = spawnSync("/bin/sh", ["resources/bin/omnisynth", "--version"], { cwd: join(dir, "real"), env: { PATH: "/usr/bin:/bin", CDPATH: join(dir, "decoy") }, encoding: "utf8" });
+  assert.equal(run.stdout, "REAL --omnisynth-cli -- --version\n", run.stderr);
+});
+
 test("finds agents and helpers in the places Windows installs them", windowsOnly, (t) => {
   const dir = folder(t);
   const bin = join(dir, "bin");
@@ -66,7 +78,8 @@ test("finds agents and helpers in the places Windows installs them", windowsOnly
   assert.equal(findSafeAgentBinary(instance, { PATH: "", USERPROFILE: dir }, () => dir), join(local, "codex.exe"));
 
   writeFileSync(join(bin, "ffmpeg.exe"), "");
-  assert.equal(findExecutableOnPath("ffmpeg", bin)?.toLowerCase(), join(bin, "ffmpeg.exe").toLowerCase());
+  writeFileSync(join(local, "ffmpeg.bat"), "@echo off\r\n");
+  assert.equal(findExecutableOnPath("ffmpeg", `${local};${bin}`), join(bin, "ffmpeg.exe"), "an unrelated .bat must not hide a real program");
   assert.equal(resolveTrustedCliBinary("ffmpeg", undefined, { packagedCli: true, trustedDirs: [bin], trustedRealPrefixes: [dir] }), join(bin, "ffmpeg.exe"));
   assert.equal(resolveTrustedCliBinary("ffmpeg", undefined, { packagedCli: true, trustedDirs: [bin], trustedRealPrefixes: [local] }), null);
 });

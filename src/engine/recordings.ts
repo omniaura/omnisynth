@@ -16,6 +16,8 @@ export const isRecordedSound = (value: unknown): value is RecordedSound => typeo
 const MAX_VOICES = 32;
 const MAX_LIVE_VOICES = 128;
 const MAX_OFFLINE_VOICES = 24_000;
+export const MAX_GLOBAL_LIVE_VOICES = 512;
+export const MAX_GLOBAL_OFFLINE_VOICES = 24_000;
 const MAX_CHORD_NOTES = 16;
 const MAX_NOTE_LENGTH_SECONDS = 30;
 const MIN_PLAYBACK_RATE = 0.0625;
@@ -23,6 +25,70 @@ const MAX_PLAYBACK_RATE = 16;
 const LAP = 0.005;
 /** How long a note keeps ringing after its key is let go. */
 const DAMP = 0.22;
+
+interface RecordingVoice {
+  source: AudioBufferSourceNode;
+  gain: GainNode;
+  contextKey: object;
+  liveEntry?: { drop: () => void };
+}
+
+/** Shared per-AudioContext/OfflineAudioContext voice accounting across all RecordingSynth instances. */
+const contextVoiceCounts = new WeakMap<object, number>();
+const liveContextVoices = new WeakMap<object, Set<{ drop: () => void }>>();
+
+export function getRecordingContextVoiceCount(key: object): number {
+  return contextVoiceCounts.get(key) ?? 0;
+}
+
+function incrementContextVoiceCount(key: object): void {
+  contextVoiceCounts.set(key, (contextVoiceCounts.get(key) ?? 0) + 1);
+}
+
+function decrementContextVoiceCount(key: object): void {
+  const next = (contextVoiceCounts.get(key) ?? 0) - 1;
+  if (next > 0) contextVoiceCounts.set(key, next);
+  else contextVoiceCounts.delete(key);
+}
+
+/**
+ * Enforce global per-context voice limits across all `RecordingSynth` instances and
+ * register a newly created voice. Offline contexts fail closed at `MAX_GLOBAL_OFFLINE_VOICES`;
+ * live contexts voice-steal the oldest active voice across instances at `MAX_GLOBAL_LIVE_VOICES`.
+ */
+export function claimRecordingVoiceSlot(
+  contextKey: object,
+  isOffline: boolean,
+  onDrop: () => void,
+): { drop: () => void } | undefined {
+  if (isOffline) {
+    if (getRecordingContextVoiceCount(contextKey) >= MAX_GLOBAL_OFFLINE_VOICES) {
+      throw new Error("This song has too many recorded-instrument notes to render; simplify the pattern or split the export.");
+    }
+    incrementContextVoiceCount(contextKey);
+    return undefined;
+  }
+  let liveSet = liveContextVoices.get(contextKey);
+  if (!liveSet) {
+    liveSet = new Set();
+    liveContextVoices.set(contextKey, liveSet);
+  }
+  while (liveSet.size >= MAX_GLOBAL_LIVE_VOICES) {
+    const oldest = liveSet.values().next().value;
+    if (!oldest) break;
+    liveSet.delete(oldest);
+    oldest.drop();
+  }
+  const entry = { drop: onDrop };
+  liveSet.add(entry);
+  incrementContextVoiceCount(contextKey);
+  return entry;
+}
+
+export function releaseRecordingVoiceSlot(contextKey: object, liveEntry?: { drop: () => void }): void {
+  decrementContextVoiceCount(contextKey);
+  if (liveEntry) liveContextVoices.get(contextKey)?.delete(liveEntry);
+}
 
 const buffers = new Map<string, AudioBuffer>();
 const loading = new Map<string, Promise<void>>();
@@ -78,9 +144,9 @@ export class RecordingSynth extends Tone.ToneAudioNode {
   readonly name = "RecordingSynth";
   readonly input = undefined;
   readonly output = new Tone.Gain(1);
-  private voices: Array<{ source: AudioBufferSourceNode; gain: GainNode }> = [];
+  private voices: RecordingVoice[] = [];
   /** Tracks every live and fading voice until onended so dispose() never leaks shifted nodes. */
-  private allVoices = new Set<{ source: AudioBufferSourceNode; gain: GainNode }>();
+  private allVoices = new Set<RecordingVoice>();
   private turn = 0;
 
   constructor(private readonly sound: RecordedSound) {
@@ -111,13 +177,16 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     const buffer = buffers.get(bufferKey(take.file));
     if (!buffer) return;
     const toneContext = Tone.getContext();
+    const context = toneContext.rawContext as unknown as AudioContext;
+    const contextKey: object = (context as unknown as object) ?? (toneContext as unknown as object);
     if (toneContext.isOffline) {
-      if (this.allVoices.size >= MAX_OFFLINE_VOICES) throw new Error("This song has too many recorded-instrument notes to render; simplify the pattern or split the export.");
+      if (this.allVoices.size >= MAX_OFFLINE_VOICES || getRecordingContextVoiceCount(contextKey) >= MAX_GLOBAL_OFFLINE_VOICES) {
+        throw new Error("This song has too many recorded-instrument notes to render; simplify the pattern or split the export.");
+      }
     } else if (this.allVoices.size >= MAX_LIVE_VOICES) {
       const oldest = this.allVoices.values().next().value;
       if (oldest) this.drop(oldest);
     }
-    const context = toneContext.rawContext as unknown as AudioContext;
     const source = context.createBufferSource(), gain = context.createGain();
     source.buffer = buffer;
     if (midi !== undefined) {
@@ -133,36 +202,49 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     }
     source.connect(gain);
     Tone.connect(gain as unknown as AudioNode, this.output);
-    const voice = { source, gain };
+    const voice: RecordingVoice = { source, gain, contextKey };
+    voice.liveEntry = claimRecordingVoiceSlot(contextKey, toneContext.isOffline, () => this.drop(voice));
     this.voices.push(voice);
     this.allVoices.add(voice);
     source.onended = () => {
       try { gain.disconnect(); } catch { /* already disconnected */ }
-      this.allVoices.delete(voice);
+      this.releaseVoiceTracking(voice);
       const index = this.voices.indexOf(voice);
       if (index >= 0) this.voices.splice(index, 1);
     };
-    source.start(at);
-    if (pitched) source.stop(at + length + DAMP * 2);
+    try {
+      source.start(at);
+      if (pitched) source.stop(at + length + DAMP * 2);
+    } catch {
+      this.drop(voice);
+      return;
+    }
     if (this.voices.length > MAX_VOICES) this.quiet(this.voices.shift()!, at);
   }
 
-  private drop(voice: { source: AudioBufferSourceNode; gain: GainNode }): void {
+  private releaseVoiceTracking(voice: RecordingVoice): void {
+    if (this.allVoices.delete(voice) && voice.contextKey) {
+      releaseRecordingVoiceSlot(voice.contextKey, voice.liveEntry);
+    }
+  }
+
+  private drop(voice: RecordingVoice): void {
     try { voice.source.stop(); } catch { /* already finished */ }
     try { voice.gain.disconnect(); } catch { /* already disconnected */ }
-    this.allVoices.delete(voice);
+    this.releaseVoiceTracking(voice);
     const index = this.voices.indexOf(voice);
     if (index >= 0) this.voices.splice(index, 1);
   }
 
-  private quiet(voice: { source: AudioBufferSourceNode; gain: GainNode }, at: number): void {
+  private quiet(voice: RecordingVoice, at: number): void {
     try { voice.gain.gain.setTargetAtTime(0, at, LAP); voice.source.stop(at + LAP * 6); } catch { /* already finished */ }
   }
 
   dispose(): this {
-    for (const { source, gain } of this.allVoices) {
-      try { source.stop(); } catch { /* not started */ }
-      try { gain.disconnect(); } catch { /* already disconnected */ }
+    for (const voice of [...this.allVoices]) {
+      try { voice.source.stop(); } catch { /* not started */ }
+      try { voice.gain.disconnect(); } catch { /* already disconnected */ }
+      this.releaseVoiceTracking(voice);
     }
     this.voices = [];
     this.allVoices.clear();

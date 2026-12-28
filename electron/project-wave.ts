@@ -4,7 +4,16 @@ import { join } from "node:path";
 import { app, dialog, type BrowserWindow } from "electron";
 import { writeOutputFileAtomic } from "../cli/fs-safe";
 import { normalizeLoudness } from "../cli/dsp";
-import { PLAY_DELAY_SECONDS } from "../shared/audio-track";
+import {
+  EXPORT_RATE,
+  MAX_EXPORT_PARTS,
+  MAX_EXPORT_SECONDS,
+  MAX_EXPORT_VOICES,
+  MAX_SONG_JSON_BYTES,
+  MAX_TOTAL_SONG_JSON_BYTES,
+  MAX_TOTAL_VOICE_SAMPLES,
+  PLAY_DELAY_SECONDS,
+} from "../shared/audio-track";
 import { decodeWav, encodeWav } from "../cli/wav";
 import { readRegularFileBounded, resolveTrustedUserHome, sanitizeSuggestedFilename } from "./ipc-guard";
 
@@ -212,11 +221,6 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
   } finally { rendering = false; }
 }
 
-const EXPORT_RATE = 48000;
-const MAX_EXPORT_SECONDS = 15 * 60;
-const MAX_SONG_JSON_BYTES = 16 * 1024 * 1024;
-const MAX_TOTAL_SONG_JSON_BYTES = 64 * 1024 * 1024;
-const MAX_TOTAL_VOICE_SAMPLES = 256 * 1024 * 1024;
 const MAX_MASTER_FX_ITEMS = 32;
 const MAX_RENDER_STEP_MS = 15 * 60_000;
 const MAX_TOTAL_EXPORT_MS = 20 * 60_000;
@@ -313,8 +317,8 @@ export function parseSongExport(raw: unknown): SongExport {
   }
   return {
     kind: value.kind, seconds, fade: Math.max(0.01, Math.min(5, Number(value.fade) || 0.05)), name: label(value.name), song: songOf(value.song),
-    parts: list(value.parts, 64).map((part) => ({ name: label(part.name), song: songOf(part.song) })),
-    voices: list(value.voices, 16).map((voice) => {
+    parts: list(value.parts, MAX_EXPORT_PARTS).map((part) => ({ name: label(part.name), song: songOf(part.song) })),
+    voices: list(value.voices, MAX_EXPORT_VOICES).map((voice) => {
       if (!(voice.left instanceof Int16Array) || !(voice.right instanceof Int16Array) || voice.left.length > limit || voice.right.length > limit) throw Error("A recording could not be read.");
       totalVoiceSamples += voice.left.length + voice.right.length;
       if (totalVoiceSamples > MAX_TOTAL_VOICE_SAMPLES) throw Error("Recorded voices exceed the export size limit.");

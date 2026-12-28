@@ -47,16 +47,57 @@ function role(track: RemixTrack): Role | null {
   return /snare|clap|snap/i.test(`${track.instrument} ${track.name}`) ? "back" : null;
 }
 
-const pitches = (step: Step): number[] => step.rest || step.note === undefined ? [] : (Array.isArray(step.note) ? step.note : [step.note]).map(pitch).filter((value): value is number => value !== null);
+const MAX_REMIX_CHORD_NOTES = 16;
+const MAX_REMIX_BARS_PER_PASS = 512;
+const MAX_REMIX_TOTAL_BARS = 2048;
+const MAX_REMIX_SECTIONS = 128;
+const MAX_REMIX_PASS_STEPS = MAX_REMIX_BARS_PER_PASS * BAR;
+const pitches = (step: Step): number[] => {
+  if (step.rest || step.note === undefined) return [];
+  const list = Array.isArray(step.note) ? step.note : [step.note];
+  const limit = Math.min(list.length, MAX_REMIX_CHORD_NOTES);
+  const out: number[] = [];
+  for (let i = 0; i < limit; i++) {
+    const value = pitch(list[i]);
+    if (value !== null) out.push(value);
+  }
+  return out;
+};
+const stepToneMask = (step: Step): number => {
+  if (step.rest || step.note === undefined) return 0;
+  const list = Array.isArray(step.note) ? step.note : [step.note];
+  const limit = Math.min(list.length, MAX_REMIX_CHORD_NOTES);
+  let mask = 0;
+  for (let i = 0; i < limit; i++) {
+    const value = pitch(list[i]);
+    if (value !== null) mask |= 1 << (((value % 12) + 12) % 12);
+  }
+  return mask;
+};
 const middle = (values: number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
-/** Parts that carry a tune: one note at a time, above the bass. */
-function sings(track: RemixTrack): boolean {
-  if (track.isDrum) return false;
-  const played = track.notes.map(pitches).filter((notes) => notes.length);
-  return played.length > 1 && played.every((notes) => notes.length === 1) && middle(played.flat()) >= 57;
+/**
+ * Classify a melodic track across the full remixable window (`MAX_REMIX_PASS_STEPS`):
+ * - `"chord"` if any step plays multiple notes (short-circuits on first chord)
+ * - `"lead"` if it plays single notes above the bass (`average >= 57`)
+ * - `"none"` otherwise.
+ */
+function classifyTrack(track: RemixTrack): "lead" | "chord" | "none" {
+  if (track.isDrum) return "none";
+  const limit = Math.min(track.notes.length, MAX_REMIX_PASS_STEPS);
+  let count = 0;
+  let sum = 0;
+  for (let i = 0; i < limit; i++) {
+    const step = track.notes[i];
+    if (!step || step.rest || step.note === undefined) continue;
+    const notes = pitches(step);
+    if (notes.length > 1) return "chord";
+    if (notes.length === 1) {
+      count++;
+      sum += notes[0];
+    }
+  }
+  return count > 1 && sum / count >= 57 ? "lead" : "none";
 }
-/** Parts that play whole chords. They get the new rhythm when nothing in the song carries a tune. */
-const strums = (track: RemixTrack) => !track.isDrum && track.notes.some((step) => pitches(step).length > 1);
 const isFourFourSong = (song: RemixSong) =>
   song.timeSignature[0] === 4 && song.timeSignature[1] === 4 &&
   song.sections.every((section) => {
@@ -73,8 +114,15 @@ const sectionPattern = (section: RemixSong["sections"][number], trackId: string)
 /** One part carries the new tune: the loudest that can, so it is heard and does not fight another. */
 function leads(song: RemixSong): (track: RemixTrack) => boolean {
   if (!isFourFourSong(song)) return () => false;
-  const loudest = (can: (track: RemixTrack) => boolean) => song.tracks.filter((track) => track.subdivision === "16n" && can(track)).sort((a, b) => b.volume - a.volume)[0]?.id;
-  const id = loudest(sings) ?? loudest(strums);
+  let bestLead: RemixTrack | undefined;
+  let bestChord: RemixTrack | undefined;
+  for (const track of song.tracks) {
+    if (track.subdivision !== "16n") continue;
+    const kind = classifyTrack(track);
+    if (kind === "lead" && (!bestLead || track.volume > bestLead.volume)) bestLead = track;
+    else if (kind === "chord" && (!bestChord || track.volume > bestChord.volume)) bestChord = track;
+  }
+  const id = bestLead?.id ?? bestChord?.id;
   return (track) => track.id === id;
 }
 
@@ -86,19 +134,19 @@ export const canChangeTune = (song: RemixSong) => song.tracks.some(leads(song));
 
 const hits = (bar: Step[]) => bar.map((step) => step.rest ? "." : "x").join("");
 const bars = (steps: Step[]) => Array.from({ length: Math.ceil(steps.length / BAR) }, (_, index) => Array.from({ length: BAR }, (_, i) => steps[(index * BAR + i) % steps.length]));
-const MAX_REMIX_BARS_PER_PASS = 512;
-const MAX_REMIX_SECTIONS = 128;
 
 /** Run one change over the loop and every section, leaving silent bars silent. */
 function over(song: RemixSong, change: (track: RemixTrack, bar: Step[], index: number, patternOf: (track: RemixTrack) => Step[]) => Step[], applies: (track: RemixTrack) => boolean): Remix {
   if (!isFourFourSong(song)) return { base: {}, sections: {} };
+  let totalBarBudget = MAX_REMIX_TOTAL_BARS;
   const pass = (patternOf: (track: RemixTrack) => Step[], only: (track: RemixTrack) => boolean) => {
     let barBudget = MAX_REMIX_BARS_PER_PASS;
     return Object.fromEntries(song.tracks.filter((track) => track.subdivision === "16n" && applies(track) && only(track)).map((track) => {
       const steps = patternOf(track);
       return [track.id, bars(steps).flatMap((bar, index) => {
-        if (!bar.some((step) => !step.rest) || barBudget <= 0) return bar;
+        if (!bar.some((step) => !step.rest) || barBudget <= 0 || totalBarBudget <= 0) return bar;
         barBudget--;
+        totalBarBudget--;
         return change(track, bar, index, patternOf);
       })];
     }));
@@ -140,29 +188,71 @@ export function changeTune(song: RemixSong, random: () => number): Remix {
   const lead = leads(song);
   const melodicTracks = song.tracks.filter((other) => !other.isDrum && other.subdivision === "16n");
   const trackById = new Map(song.tracks.map((item) => [item.id, item]));
-  const trackPitchCache = new Map(song.tracks.map((item) => [item.id, item.notes.flatMap(pitches)]));
+  const trackMetaCache = new Map(song.tracks.map((item) => {
+    const notes = item.notes;
+    const limit = Math.min(notes.length, MAX_REMIX_BARS_PER_PASS * BAR);
+    let sum = 0;
+    let count = 0;
+    let mask = 0;
+    for (let i = 0; i < limit; i++) {
+      for (const midi of pitches(notes[i])) {
+        sum += midi;
+        count++;
+        mask |= 1 << (((midi % 12) + 12) % 12);
+      }
+    }
+    return [item.id, { count, centre: count ? sum / count : 0, mask }] as const;
+  }));
+  // Lazily cache 12-bit pitch-class masks per Step[] reference so regex pitch parsing runs at most once per visited step.
+  const MASK_COMPUTED = 0x1000;
+  const MAX_MASK_ARRAY_STEPS = 65_536;
+  const stepMasksCache = new Map<Step[], Uint16Array>();
+  const toneMaskAt = (steps: Step[], idx: number): number => {
+    if (steps.length <= MAX_MASK_ARRAY_STEPS) {
+      let masks = stepMasksCache.get(steps);
+      if (!masks) {
+        masks = new Uint16Array(steps.length);
+        stepMasksCache.set(steps, masks);
+      }
+      let entry = masks[idx];
+      if (!entry) {
+        entry = MASK_COMPUTED | stepToneMask(steps[idx]);
+        masks[idx] = entry;
+      }
+      return entry & 0xfff;
+    }
+    return stepToneMask(steps[idx]);
+  };
   // A tune saved for later in the song comes in from the start, so the press is heard at once.
-  const early: RemixSong = { ...song, sections: song.sections.map((section) => ({ ...section, trackPatterns: Object.fromEntries(Object.entries(section.trackPatterns).map(([id, steps]) => {
+  const early: RemixSong = { ...song, sections: song.sections.slice(0, MAX_REMIX_SECTIONS).map((section) => ({ ...section, trackPatterns: Object.fromEntries(Object.entries(section.trackPatterns).map(([id, steps]) => {
     const track = trackById.get(id);
     return [id, track && lead(track) && Array.isArray(steps) && steps.every((step) => step.rest) ? track.notes : steps];
   })) })) };
   return over(early, (track, bar, index, patternOf) => {
     // Only notes already sounding in this bar, moved next to where the tune sits.
-    const ownPitches = trackPitchCache.get(track.id) ?? [];
-    if (!ownPitches.length) return bar;
-    const centre = middle(ownPitches);
-    const tones = new Set<number>();
+    const meta = trackMetaCache.get(track.id);
+    if (!meta || !meta.count) return bar;
+    const centre = meta.centre;
+    let toneMask = 0;
     for (const other of melodicTracks) {
       const steps = patternOf(other);
-      if (!steps.length) continue;
+      const len = steps.length;
+      if (!len) continue;
+      const start = (index * BAR) % len;
       for (let i = 0; i < BAR; i++) {
-        for (const midi of pitches(steps[(index * BAR + i) % steps.length])) tones.add(midi % 12);
+        toneMask |= toneMaskAt(steps, (start + i) % len);
+        if (toneMask === 0xfff) break;
+      }
+      if (toneMask === 0xfff) break;
+    }
+    if (!toneMask) toneMask = meta.mask;
+    const near: number[] = [];
+    for (let tone = 0; tone < 12; tone++) {
+      if ((toneMask & (1 << tone)) !== 0) {
+        near.push(Math.max(0, Math.min(127, Math.round((centre - tone) / 12) * 12 + tone)));
       }
     }
-    if (!tones.size) {
-      for (const midi of ownPitches) tones.add(midi % 12);
-    }
-    const near = [...tones].map((tone) => Math.max(0, Math.min(127, Math.round((centre - tone) / 12) * 12 + tone))).sort((a, b) => a - b);
+    near.sort((a, b) => a - b);
     if (!near.length) return bar;
     const played = bar.find((step) => !step.rest)!;
     const { rhythm, answer, stab, shape } = plans.get(track.id)!;
@@ -183,10 +273,19 @@ export function changeTune(song: RemixSong, random: () => number): Remix {
 
 /** Whether someone would hear a different rhythm or different notes. */
 export function differs(song: RemixSong, remix: Remix): boolean {
-  const shape = (steps: Step[]) => steps.map((step) => step.rest ? "" : `${pitches(step)}!`).join();
+  const maxSteps = MAX_REMIX_BARS_PER_PASS * BAR;
+  const shape = (steps: Step[], length: number) => {
+    const limit = Math.min(length, maxSteps);
+    const out: string[] = [];
+    for (let i = 0; i < limit; i++) {
+      const step = steps[i % steps.length];
+      out.push(step.rest ? "" : `${pitches(step)}!`);
+    }
+    return out.join();
+  };
   return song.tracks.some((track) => {
     const next = remix.base[track.id];
-    return next && shape(next) !== shape(Array.from(next, (_, i) => track.notes[i % track.notes.length]));
+    return next && track.notes.length > 0 && shape(next, next.length) !== shape(track.notes, next.length);
   });
 }
 

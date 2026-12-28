@@ -6,6 +6,7 @@ import { stepsPerBar } from "../engine/patterns";
 import { listInputs, type InputDevice } from "../engine/recorder";
 import { strudel } from "../engine/strudel";
 import { projectHistory } from "../lib/history";
+import { computePartPitchRange, notePitch } from "../lib/timeline-pitch";
 import { editTone } from "../lib/tone-history";
 import { store } from "../stores/app";
 import "./Timeline.css";
@@ -84,13 +85,11 @@ function PartLane(props: { track: TrackState; color: string; total: number; sect
   return <div class="lane" classList={{ off: props.track.muted }}>
     <div class="lane-head"><i style={{ background: props.color }} /><span>{props.track.name}</span></div>
     <div class="lane-body"><Drawing draw={(context, width, height) => {
-      const pitch = (note: unknown) => { const name = Array.isArray(note) ? note[0] : note; const match = typeof name === "string" ? /^([A-G])([#b]?)(-?\d)/.exec(name) : null; return match ? Number(match[3]) * 12 + "C D EF G A B".indexOf(match[1]) + (match[2] === "#" ? 1 : match[2] === "b" ? -1 : 0) : 48; };
       const base = props.track.pattern;
       const meter = store.song.timeSignature;
       const perBeat = stepsPerBar(base.subdivision, meter[0], meter[1]) / ((meter[0] * 4) / meter[1]);
       const spans = props.sections.length ? props.sections.map((section) => ({ start: section.start, beats: section.beats, notes: engine.sections.get(section.id)?.trackPatterns[props.track.id] ?? base.notes })) : [{ start: 0, beats: props.total, notes: base.notes }];
-      const heights = spans.flatMap((span) => span.notes.filter((step) => !step.rest).map((step) => pitch(step.note)));
-      const low = Math.min(...heights, 48), high = Math.max(...heights, low + 1);
+      const { low, high } = props.track.isDrum ? { low: 48, high: 49 } : computePartPitchRange(spans);
       context.fillStyle = props.color;
       const each = width / props.total;
       const songLength = props.sections.length ? props.sections.at(-1)!.start + props.sections.at(-1)!.beats : props.total;
@@ -107,7 +106,7 @@ function PartLane(props: { track: TrackState; color: string; total: number; sect
             examined++;
             const step = notes[i % notes.length];
             if (!step || step.rest) continue;
-            const y = props.track.isDrum ? height * 0.3 : height - 6 - ((pitch(step.note) - low) / (high - low)) * (height - 12);
+            const y = props.track.isDrum ? height * 0.3 : height - 6 - ((notePitch(step.note) - low) / (high - low)) * (height - 12);
             context.fillRect((lap + start + i / perBeat) * each, y, Math.max(1.5, (each / perBeat) * 0.8), props.track.isDrum ? height * 0.4 : 4);
           }
         }

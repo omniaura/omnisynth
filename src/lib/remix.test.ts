@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { pitch } from "../../shared/midi";
 import type { Step } from "../engine/patterns";
@@ -168,4 +170,75 @@ test("remix resists prototype-key track IDs, pitchless section bars, and large m
   assert.ok(Date.now() - started < 1500, "changeTune must finish quickly on 64-track / 64-section songs");
   // Base budget must not starve later sections: the final section (sec-63) must still be remixed.
   assert.notDeepEqual(largeRes.sections["sec-63"]?.t0, hugeNotes, "final section must be remixed without budget starvation");
+
+  // 4. Worst-case 128-section × 4096-step × 16-note-chord × 64-track song completes fast via cached pitch-class masks + total-bar cap.
+  const denseChordNotes: Step[] = Array.from({ length: 4096 }, () => ({
+    note: ["C4", "D4", "E4", "F4", "G4", "A4", "B4", "C5", "D5", "E5", "F5", "G5", "A5", "B5", "C6", "D6"],
+  }));
+  const leadNotes: Step[] = Array.from({ length: 4096 }, () => ({ note: "C5" }));
+  const extremeSong: RemixSong = {
+    bpm: 120,
+    timeSignature: [4, 4],
+    sections: Array.from({ length: 128 }, (_, s) => ({
+      id: `ext-${s}`,
+      trackPatterns: { lead: leadNotes },
+    })),
+    tracks: [
+      { id: "lead", name: "Lead", instrument: "synth", isDrum: false, volume: 0, subdivision: "16n", notes: leadNotes },
+      ...Array.from({ length: 63 }, (_, i) => ({
+        id: `pad-${i}`,
+        name: `Pad ${i}`,
+        instrument: "synth",
+        isDrum: false,
+        volume: -12,
+        subdivision: "16n",
+        notes: denseChordNotes,
+      })),
+    ],
+  };
+  const extStart = Date.now();
+  const extRes = changeTune(extremeSong, () => 0.5);
+  const extMs = Date.now() - extStart;
+  assert.ok(Object.keys(extRes.base).length === 1);
+  assert.ok(extMs < 1500, `changeTune took ${extMs}ms on worst-case 128-section/64-track/16-chord song`);
+
+  // 5. Late chords occurring after step 512 are still classified accurately (not missed or misclassified as a singing lead).
+  const lateChordOnly: Step[] = [
+    ...Array.from({ length: 528 }, (): Step => ({ rest: true })),
+    { note: ["C4", "E4", "G4"] },
+    ...Array.from({ length: 15 }, (): Step => ({ rest: true })),
+  ];
+  const lateChordSong: RemixSong = {
+    bpm: 120,
+    timeSignature: [4, 4],
+    sections: [],
+    tracks: [{ id: "chords", name: "Chords", instrument: "synth", isDrum: false, volume: -3, subdivision: "16n", notes: lateChordOnly }],
+  };
+  assert.equal(canChangeTune(lateChordSong), true, "track whose first chord arrives after step 512 must remain remixable");
+  assert.ok(changeTune(lateChordSong, () => 0.5).base.chords?.length === lateChordOnly.length);
+
+  const mixedLateChord: Step[] = [
+    { note: "C5" },
+    { note: "E5" },
+    ...Array.from({ length: 526 }, (): Step => ({ rest: true })),
+    { note: ["C4", "E4", "G4"] },
+    ...Array.from({ length: 15 }, (): Step => ({ rest: true })),
+  ];
+  const quietLead: Step[] = [{ note: "G5" }, { note: "A5" }, ...Array.from({ length: 14 }, (): Step => ({ rest: true }))];
+  const mixedSong: RemixSong = {
+    bpm: 120,
+    timeSignature: [4, 4],
+    sections: [],
+    tracks: [
+      { id: "hybrid", name: "Hybrid", instrument: "synth", isDrum: false, volume: 0, subdivision: "16n", notes: mixedLateChord },
+      { id: "melody", name: "Melody", instrument: "synth", isDrum: false, volume: -6, subdivision: "16n", notes: quietLead },
+    ],
+  };
+  assert.deepEqual(Object.keys(changeTune(mixedSong, () => 0.5).base), ["melody"], "track with a late chord after step 512 must not steal lead classification from a true single-note lead");
+
+  // 6. Listen.tsx memoizes remixable/allowBeat/allowTune instead of recomputing on every reactive pass.
+  const listenSrc = readFileSync(join(process.cwd(), "src", "components", "Listen.tsx"), "utf8");
+  assert.ok(listenSrc.includes("const remixable = createMemo("), "Listen.tsx must memoize remixable");
+  assert.ok(listenSrc.includes("const allowBeat = createMemo("), "Listen.tsx must memoize canChangeBeat");
+  assert.ok(listenSrc.includes("const allowTune = createMemo("), "Listen.tsx must memoize canChangeTune");
 });

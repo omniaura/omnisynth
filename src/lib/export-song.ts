@@ -1,4 +1,14 @@
-import { layout, tempoOf } from "../../shared/audio-track";
+import {
+  EXPORT_RATE,
+  layout,
+  MAX_EXPORT_PARTS,
+  MAX_EXPORT_SECONDS,
+  MAX_EXPORT_VOICES,
+  MAX_SONG_JSON_BYTES,
+  MAX_TOTAL_SONG_JSON_BYTES,
+  MAX_TOTAL_VOICE_SAMPLES,
+  tempoOf,
+} from "../../shared/audio-track";
 import { songBeats, songShape, songToMidi } from "../../shared/midi";
 import { bridge } from "../agent/client";
 import { engine, type SongFile } from "../engine/engine";
@@ -87,6 +97,42 @@ export function exportDurationBeats(song: SongFile, ending: SongFile, requestedB
   return Math.max(Math.min(requestedBeats, arrangedBeats), Math.min(requestedBeats, audioExtent));
 }
 
+const utf8ByteLength = (text: string): number => new TextEncoder().encode(text).byteLength;
+const MINIMAL_MIX_PART_SONG = '{"version":3,"tracks":[]}';
+
+/** Pre-validate renderer export bounds before allocating OfflineAudioContext buffers or IPC payloads. */
+export function validateExportLimits(seconds: number, voiceCount: number, sampleRate = EXPORT_RATE): void {
+  if (!Number.isFinite(seconds) || !(seconds > 0) || seconds > MAX_EXPORT_SECONDS) {
+    throw new Error("Songs up to 15 minutes can be exported.");
+  }
+  if (!Number.isFinite(sampleRate) || sampleRate < 8000 || sampleRate > 192000) {
+    throw new Error("Unsupported export sample rate.");
+  }
+  if (!Number.isInteger(voiceCount) || voiceCount < 0 || voiceCount > MAX_EXPORT_VOICES) {
+    throw new Error("Too many parts to export.");
+  }
+  const perVoiceSamples = Math.max(1, Math.round(seconds * sampleRate)) * 2;
+  if (voiceCount * perVoiceSamples > MAX_TOTAL_VOICE_SAMPLES) {
+    throw new Error("Recorded voices exceed the export size limit.");
+  }
+}
+
+/** Build the per-part export descriptors without duplicating the full song JSON 64× for a mix export. */
+export function buildExportParts(
+  ending: SongFile,
+  partIds: string[],
+  kind: "mix" | "stems",
+): Array<{ name: string; song: string }> {
+  if (partIds.length > MAX_EXPORT_PARTS) throw new Error("Too many parts to export.");
+  if (kind === "mix") {
+    return partIds.length ? [{ name: "Mix", song: MINIMAL_MIX_PART_SONG }] : [];
+  }
+  const active = new Set(partIds);
+  return ending.tracks
+    .filter((track) => active.has(track.id))
+    .map((track) => ({ name: track.name, song: only(ending, [track.id], true) }));
+}
+
 export async function exportSongAs(kind: "mix" | "stems"): Promise<string | null> {
   const desktop = bridge();
   if (!desktop) throw new Error("Export needs the OmniSynth desktop app.");
@@ -102,10 +148,32 @@ export async function exportSongAs(kind: "mix" | "stems"): Promise<string | null
   const ending = withEnding(song, beats);
   const effectiveBeats = exportDurationBeats(song, ending, beats);
   const seconds = engine.deck.tempo().seconds(0, effectiveBeats) + (ending === song ? 0 : RING_SECONDS);
+  validateExportLimits(seconds, voices.length, EXPORT_RATE);
+  const songJson = only(ending, parts, false);
+  const songBytes = utf8ByteLength(songJson);
+  if (songBytes > MAX_SONG_JSON_BYTES) throw new Error("Expected a project up to 16 MiB.");
+  const exportParts = buildExportParts(ending, parts, kind);
+  let totalJsonBytes = songBytes;
+  for (const part of exportParts) {
+    const bytes = utf8ByteLength(part.song);
+    if (bytes > MAX_SONG_JSON_BYTES) throw new Error("Expected a project up to 16 MiB.");
+    totalJsonBytes += bytes;
+    if (totalJsonBytes > MAX_TOTAL_SONG_JSON_BYTES) throw new Error("Total export project payload is too large.");
+  }
+  // Render recorded voices sequentially so only one OfflineAudioContext allocates buffers at a time.
+  const renderedVoices: Array<{ name: string; left: Int16Array; right: Int16Array }> = [];
+  let totalVoiceSamples = 0;
+  for (const id of voices) {
+    const track = song.audioTracks!.find((item) => item.id === id)!;
+    const rendered = await engine.deck.render(id, seconds, EXPORT_RATE);
+    totalVoiceSamples += rendered.left.length + rendered.right.length;
+    if (totalVoiceSamples > MAX_TOTAL_VOICE_SAMPLES) throw new Error("Recorded voices exceed the export size limit.");
+    renderedVoices.push({ name: track.name, ...rendered });
+  }
   return desktop.files.exportSong({
-    kind, name: store.songName(), seconds, fade: ending === song ? 0.05 : 1, song: only(ending, parts, false),
-    parts: song.tracks.filter((track) => parts.includes(track.id)).map((track) => ({ name: track.name, song: kind === "stems" ? only(ending, [track.id], true) : only(ending, [], true) })),
-    voices: await Promise.all(voices.map(async (id) => ({ name: song.audioTracks!.find((track) => track.id === id)!.name, ...await engine.deck.render(id, seconds, 48000) }))),
+    kind, name: store.songName(), seconds, fade: ending === song ? 0.05 : 1, song: songJson,
+    parts: exportParts,
+    voices: renderedVoices,
     midi: kind === "stems" ? songToMidi(song) : new Uint8Array(),
   });
 }

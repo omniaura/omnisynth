@@ -1,4 +1,4 @@
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { errorMessage } from "../../shared/errors";
 import { engine } from "../engine/engine";
 import { strudel } from "../engine/strudel";
@@ -57,14 +57,19 @@ export default function Listen() {
     if (!playing()) void toggle();
   }
 
-  const remixable = (): RemixSong => ({
-    bpm: song.bpm, timeSignature: engine.timeSignature, sections: [...engine.sections.values()],
-    // The part's own loop, not what the section playing now has made of it: that may be silence.
-    tracks: song.tracks.map((track) => {
-      const { pattern } = engine.tracks.get(track.id)?.config ?? track;
-      return { id: track.id, name: track.name, instrument: track.instrument, isDrum: track.isDrum, volume: track.volume, subdivision: pattern.subdivision ?? "16n", notes: pattern.notes };
-    }),
+  const remixable = createMemo((): RemixSong => {
+    void song.sections.length;
+    return {
+      bpm: song.bpm, timeSignature: song.timeSignature, sections: [...engine.sections.values()],
+      // The part's own loop, not what the section playing now has made of it: that may be silence.
+      tracks: song.tracks.map((track) => {
+        const { pattern } = engine.tracks.get(track.id)?.config ?? track;
+        return { id: track.id, name: track.name, instrument: track.instrument, isDrum: track.isDrum, volume: track.volume, subdivision: pattern.subdivision ?? "16n", notes: pattern.notes };
+      }),
+    };
   });
+  const allowBeat = createMemo(() => canChangeBeat(remixable()));
+  const allowTune = createMemo(() => canChangeTune(remixable()));
   function change(make: (from: RemixSong) => Remix) {
     try {
       const { base, sections } = make(remixable());
@@ -110,8 +115,8 @@ export default function Listen() {
           </Show>
           <Show when={remix()}>
             <div class="listen-change" role="group" aria-label="Change the song">
-              <Show when={canChangeBeat(remixable())}><button onClick={() => change((from) => until(from, () => changeBeat(from, ++beat)))} data-testid="new-beat"><span aria-hidden="true">🥁</span>Different beat</button></Show>
-              <Show when={canChangeTune(remixable())}><button onClick={() => change((from) => until(from, () => changeTune(from, Math.random)))} data-testid="new-tune"><span aria-hidden="true">🎵</span>New tune</button></Show>
+              <Show when={allowBeat()}><button onClick={() => change((from) => until(from, () => changeBeat(from, ++beat)))} data-testid="new-beat"><span aria-hidden="true">🥁</span>Different beat</button></Show>
+              <Show when={allowTune()}><button onClick={() => change((from) => until(from, () => changeTune(from, Math.random)))} data-testid="new-tune"><span aria-hidden="true">🎵</span>New tune</button></Show>
               <button onClick={() => speed(0.92)}><span aria-hidden="true">🐢</span>Slower</button>
               <button onClick={() => speed(1.08)}><span aria-hidden="true">🐇</span>Faster</button>
             </div>

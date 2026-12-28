@@ -1,5 +1,22 @@
 import * as Tone from "tone";
-import { alignTake, beatsPerBar, isAudioId, lapBeats, layout, MAX_AUDIO_TRACKS, MAX_CLIPS, parseAudioTracks, placeClip, tempoOf, type AudioClip, type AudioTrack, type SongShape, type Tempo } from "../../shared/audio-track";
+import {
+  alignTake,
+  beatsPerBar,
+  isAudioId,
+  lapBeats,
+  layout,
+  MAX_AUDIO_TRACKS,
+  MAX_CLIPS,
+  MAX_EXPORT_SECONDS,
+  MAX_TOTAL_VOICE_SAMPLES,
+  parseAudioTracks,
+  placeClip,
+  tempoOf,
+  type AudioClip,
+  type AudioTrack,
+  type SongShape,
+  type Tempo,
+} from "../../shared/audio-track";
 import { openInput, type Input } from "./recorder";
 import { peaks, readTake, saveTake, type Take } from "./takes";
 
@@ -180,12 +197,22 @@ export class AudioDeck {
   // --- Export ---
   /** One recorded track exactly as it plays, from the start of the song. */
   async render(id: string, seconds: number, sampleRate: number): Promise<{ left: Int16Array; right: Int16Array }> {
+    if (!Number.isFinite(seconds) || !(seconds > 0) || seconds > MAX_EXPORT_SECONDS) {
+      throw new Error("Songs up to 15 minutes can be exported.");
+    }
+    if (!Number.isFinite(sampleRate) || sampleRate < 8000 || sampleRate > 192000) {
+      throw new Error("Unsupported export sample rate.");
+    }
+    const frames = Math.max(1, Math.round(seconds * sampleRate));
+    if (frames * 2 > MAX_TOTAL_VOICE_SAMPLES) {
+      throw new Error("Recorded voices exceed the export size limit.");
+    }
     await this.prepare();
     const track = this.tracks.find((item) => item.id === id);
     if (!track) throw new Error(`no recorded track "${id}"`);
     if (track.clips.some((clip) => !this.takes.has(clip.take))) throw new Error(`“${track.name}” has a recording that is not on this computer.`);
     const tempo = this.tempo();
-    const context = new OfflineAudioContext(2, Math.max(1, Math.round(seconds * sampleRate)), sampleRate);
+    const context = new OfflineAudioContext(2, frames, sampleRate);
     const pan = context.createStereoPanner();
     pan.pan.value = track.pan;
     const gain = context.createGain();

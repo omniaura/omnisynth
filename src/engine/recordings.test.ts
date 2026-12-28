@@ -7,7 +7,16 @@ import * as Tone from "tone";
 import { PATCH_LIBRARY } from "../library/patches";
 import { isAllowedSynthType } from "./engine";
 import { DRUM_INSTRUMENTS } from "./presets";
-import { fitting, isRecordedSound, RecordingSynth } from "./recordings";
+import {
+  claimRecordingVoiceSlot,
+  fitting,
+  getRecordingContextVoiceCount,
+  isRecordedSound,
+  MAX_GLOBAL_LIVE_VOICES,
+  MAX_GLOBAL_OFFLINE_VOICES,
+  RecordingSynth,
+  releaseRecordingVoiceSlot,
+} from "./recordings";
 import kit from "./recordings/kit.json";
 
 const folder = join(dirname(fileURLToPath(import.meta.url)), "recordings");
@@ -120,4 +129,50 @@ test("fitting handles NaN velocity/midi and RecordingSynth bounds chords, playba
   } finally {
     Tone.setContext(prevContext);
   }
+});
+
+test("RecordingSynth enforces global per-context offline and live voice ceilings across instances", () => {
+  // 1. Offline context ceiling is shared across all tracks/instances (not multiplied by 64 tracks).
+  const offlineCtxA = {};
+  const offlineCtxB = {};
+  for (let i = 0; i < MAX_GLOBAL_OFFLINE_VOICES; i++) {
+    claimRecordingVoiceSlot(offlineCtxA, true, () => {});
+  }
+  assert.equal(getRecordingContextVoiceCount(offlineCtxA), MAX_GLOBAL_OFFLINE_VOICES);
+  assert.throws(
+    () => claimRecordingVoiceSlot(offlineCtxA, true, () => {}),
+    /too many recorded-instrument notes/,
+  );
+  // A distinct OfflineAudioContext has its own independent budget.
+  assert.doesNotThrow(() => claimRecordingVoiceSlot(offlineCtxB, true, () => {}));
+  assert.equal(getRecordingContextVoiceCount(offlineCtxB), 1);
+  releaseRecordingVoiceSlot(offlineCtxB);
+  assert.equal(getRecordingContextVoiceCount(offlineCtxB), 0);
+
+  // 2. Live context voice-steals the oldest voice globally across instances at MAX_GLOBAL_LIVE_VOICES.
+  const liveCtx = {};
+  let stolen = 0;
+  const active: Array<{ entry: { drop: () => void } | undefined; released: boolean }> = [];
+  for (let i = 0; i < MAX_GLOBAL_LIVE_VOICES + 25; i++) {
+    const rec = { entry: undefined as { drop: () => void } | undefined, released: false };
+    rec.entry = claimRecordingVoiceSlot(liveCtx, false, () => {
+      if (!rec.released) {
+        rec.released = true;
+        stolen++;
+        releaseRecordingVoiceSlot(liveCtx, rec.entry);
+      }
+    });
+    active.push(rec);
+  }
+  assert.equal(stolen, 25);
+  assert.equal(getRecordingContextVoiceCount(liveCtx), MAX_GLOBAL_LIVE_VOICES);
+
+  // Releasing all remaining entries cleanly drops the count back to 0 without underflow.
+  for (const rec of active) {
+    if (!rec.released) {
+      rec.released = true;
+      releaseRecordingVoiceSlot(liveCtx, rec.entry);
+    }
+  }
+  assert.equal(getRecordingContextVoiceCount(liveCtx), 0);
 });

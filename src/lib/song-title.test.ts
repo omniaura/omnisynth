@@ -106,6 +106,15 @@ test("a text prompt has no brief, so the producer is asked for a title", async (
   assert.equal(store.songName(), "Glass Harbor");
 });
 
+test("a voice prompt sent straight to the producer still gets the producer's title", async () => {
+  store.updateSettings({ orchestrateModel: "google/gemini-4-neon" });
+  toolTitle = { title: "Laminate Cathedral" };
+  await generate("", [{ id: "v", name: "Voice prompt.wav", kind: "audio", mime: "audio/wav", size: 4, data: "AAAA" }]);
+  assert.equal(requests.some((request) => !request.tools), false, "no brief is written");
+  assert.equal(asked(), true);
+  assert.equal(store.songName(), "Laminate Cathedral");
+});
+
 test("music the producer left untitled is named after the prompt until a real title arrives", async () => {
   // There is no audio context here; the tool only has to succeed.
   const addTrack = engine.addTrack;

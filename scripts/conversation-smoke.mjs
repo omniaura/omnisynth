@@ -6,14 +6,14 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { deflateSync } from "node:zlib";
-import { launchOverCdp } from "./qa-launch.mjs";
-import { openStudio } from "./open-studio.mjs";
+import { launchOverCdp, WINDOWS_ENV } from "./qa-launch.mjs";
+import { chooseEngine, openMenu, openStudio } from "./open-studio.mjs";
 
 const out = resolve(process.argv[2] || ".tmp/conversation-qa");
 const executablePath = process.argv[3] ? resolve(process.argv[3]) : undefined;
 mkdirSync(out, { recursive: true });
 const profile = join(out, "profile");
-const env = Object.fromEntries(["PATH", "DISPLAY", "XAUTHORITY", "TMPDIR", "PULSE_SERVER", "ALSA_CONFIG_PATH", "LP_NUM_THREADS"].filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
+const env = Object.fromEntries([...WINDOWS_ENV, "PATH", "DISPLAY", "XAUTHORITY", "TMPDIR", "PULSE_SERVER", "ALSA_CONFIG_PATH", "LP_NUM_THREADS"].filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
 Object.assign(env, { HOME: join(out, "home"), XDG_CONFIG_HOME: join(out, "home/.config"), SHELL: "/bin/sh", OMNISYNTH_QA_USER_DATA_DIR: profile });
 
 function buildOnePixelPng() {
@@ -50,7 +50,16 @@ function buildOnePixelPng() {
   ]);
 }
 
+/** Windows PowerShell's clipboard needs a single-threaded apartment; values travel in the environment, not the command. */
+function windowsClipboard(command, env = {}) {
+  return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", command], { encoding: "utf8", env: { ...process.env, ...env } });
+}
+
 function writeClipboardText(text) {
+  if (process.platform === "win32") {
+    windowsClipboard("Set-Clipboard -Value $env:QA_TEXT", { QA_TEXT: text });
+    return;
+  }
   if (process.platform === "darwin") {
     execFileSync("/usr/bin/pbcopy", [], { input: text });
     return;
@@ -59,6 +68,8 @@ function writeClipboardText(text) {
 }
 
 function readClipboardText() {
+  // The Windows clipboard stores line breaks as CRLF.
+  if (process.platform === "win32") return windowsClipboard("Get-Clipboard -Raw").replace(/\r\n/g, "\n").replace(/\n$/, "");
   if (process.platform === "darwin") {
     return execFileSync("/usr/bin/pbpaste", [], { encoding: "utf8" });
   }
@@ -66,6 +77,10 @@ function readClipboardText() {
 }
 
 function writeClipboardPng(pngPath) {
+  if (process.platform === "win32") {
+    windowsClipboard("Add-Type -AssemblyName System.Windows.Forms, System.Drawing; [Windows.Forms.Clipboard]::SetImage([Drawing.Image]::FromFile($env:QA_PNG))", { QA_PNG: pngPath });
+    return;
+  }
   if (process.platform === "darwin") {
     execFileSync("/usr/bin/osascript", [
       "-e", "on run argv",
@@ -198,7 +213,7 @@ try {
       skipPerceive: true,
     });
   }, mockBaseUrl);
-  await page.getByTestId("music-engine").selectOption("strudel");
+  await chooseEngine(page, "strudel");
   const draft = page.getByTestId("prompt");
   const mod = process.platform === "darwin" ? "Meta" : "Control";
   await draft.focus();
@@ -403,6 +418,7 @@ try {
   ]);
   assert.ok(await page.getByRole("button", {name:"New chat", exact:true}).isDisabled());
   // The busy-switch check throws before confirm(), so this click opens no dialog.
+  await openMenu(page, "project-menu");
   await page.getByRole("button", {name:"New", exact:true}).click();
   await page.getByText(/Stop Producer or wait/).waitFor();
   await page.getByTestId("cancel").click();
@@ -429,7 +445,10 @@ try {
     assert.equal(denied.ok, false);
   }
   await tool("stop");
+  await tool("set_song_title", { title: "Cedar Line" });
+  assert.equal(await page.getByTestId("song-name").inputValue(), "Cedar Line", "A title set through the bridge did not reach the title field");
   const state = await fetch(base + "/state", { headers }).then((response) => response.json());
+  assert.equal(state.title, "Cedar Line");
   assert.ok(state.tracks.some((track) => track.id === "retained"));
   assert.equal(await page.getByTestId("prompt").inputValue(), "Unsent draft survives reload", "A bridge job overwrote an unsent artist draft");
   await page.reload();
@@ -512,6 +531,7 @@ try {
   await form.getByText(/Copied\./).waitFor({ timeout: 4000 });
   assert.equal(readClipboardText(), "OmniSynth feedback\n\nPreserve my swing");
   await form.getByText("Discard").click();
+  await openMenu(page, "more-menu");
   await page.getByRole("button", { name: "Feedback", exact: true }).click();
   assert.equal(await message.inputValue(), "");
   await message.press("Escape");
@@ -526,12 +546,14 @@ try {
   await removeImage.waitFor();
   const handleDialog = dialog => dialog.message().includes("unsent attachments") ? dialog.dismiss() : dialog.accept();
   page.on("dialog", handleDialog);
+  await openMenu(page, "project-menu");
   await page.getByRole("button", {name:"New", exact:true}).click();
   await page.getByText(/Your attachments are still/).waitFor();
   page.off("dialog", handleDialog);
   assert.equal(await picker.inputValue(), firstChat);
   await removeImage.click();
   page.once("dialog", dialog => dialog.accept());
+  await openMenu(page, "project-menu");
   await page.getByRole("button", { name:"New", exact:true }).click();
   await page.waitForFunction(id => document.querySelector('[aria-label="Project chats"]')?.value !== id, firstChat);
   assert.equal(await picker.locator("option").count(), 1);

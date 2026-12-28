@@ -98,6 +98,8 @@ test("parseSongExport enforces aggregate JSON and voice sample budgets across pa
 test("masterLatency clamps unbounded masterFx chains and exportSong enforces private modes, baseDir, and post-render deadlines", () => {
   const hugeFx = Array.from({ length: 10_000 }, () => ({ type: "limiter" }));
   assert.ok(Math.abs(masterLatency({ masterFx: hugeFx }) - 0.006 * 33) < 1e-9);
+  // A bypassed effect is not in the signal path, so it adds no delay.
+  assert.equal(masterLatency({ masterFx: [{ type: "limiter", bypass: true }] }), 0.006);
 
   // Post-render deadline enforcement: assertExportBudget rejects expired deadlines and
   // fitAudioFrames aborts mid-buffer when the clock crosses the deadline.

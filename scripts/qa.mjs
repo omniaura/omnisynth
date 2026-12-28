@@ -8,7 +8,7 @@
  *   node scripts/qa.mjs smoke|generate|edit|all [--port 9333]
  */
 import { chromium } from "playwright-core";
-import { openStudio } from "./open-studio.mjs";
+import { openMenu, openStudio } from "./open-studio.mjs";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -76,6 +76,7 @@ async function smoke() {
       1,
     ),
   );
+  await openMenu(page, "more-menu");
   await t("settings").click();
   await page.waitForSelector('[data-testid="settings-modal"]');
   await shot("02-settings");

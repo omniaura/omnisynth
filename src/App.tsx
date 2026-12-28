@@ -1,4 +1,4 @@
-import Projects from "./components/Projects";
+import { WebNotice } from "./components/Projects";
 import Studio from "./components/Studio";
 import Play from "./components/Play";
 import Listen from "./components/Listen";
@@ -23,6 +23,7 @@ import { store } from "./stores/app";
 import { refreshProviders } from "./lib/run";
 import { installBridgeHandlers } from "./lib/bridge";
 import { bridge } from "./agent/client";
+import { EVALUATE_KEYS } from "./lib/keys";
 import { registerLibraryPatches } from "./library";
 import { executeTool } from "./agent/tools";
 import { toolContext } from "./lib/songs";
@@ -102,6 +103,9 @@ export default function App() {
   });
   const [cursorHidden, setCursorHidden] = createSignal(false);
   let cursorTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Sketches are a way to start, so they step aside once the project has music of its own. */
+  const showSketches = () => store.sketchesOpen() || strudel.selected() === "strudel" || !(store.song.tracks.length || store.song.audioTracks.length);
 
   const toggleView = () => store.setView(store.view() === "visualizer" ? "studio" : "visualizer");
 
@@ -186,6 +190,7 @@ export default function App() {
     if (unsubHistory) onCleanup(unsubHistory);
     document.addEventListener("keydown", onKeyDown);
     document.addEventListener("pointermove", onPointerMove);
+    if (bridge() && bridge()?.platform !== "darwin") document.body.classList.add("no-traffic-lights");
     if (import.meta.env.MODE === "web") {
       document.body.classList.add("web");
       store.setComposerOpen(false);
@@ -211,12 +216,12 @@ export default function App() {
       <HydraCanvas onError={setVisualError} />
       <Show when={store.view() === "studio"}>
         <Show when={store.mode() === "studio"} fallback={<Play />}>
-        <div class="chrome">
+        <div class="chrome" classList={{ "visuals-open": store.visualsOpen() }}>
           <Transport onToggleView={toggleView} />
-          <Projects />
+          <Show when={import.meta.env.MODE === "web"}><WebNotice /></Show>
           <main class={`workspace ${store.composerOpen() ? "" : "composer-hidden"}`}>
             <div class="center">
-              <Studio />
+              <Show when={showSketches()}><Studio /></Show>
               <Show when={strudel.selected() === "tone"} fallback={<StrudelPanel />}>
               <Timeline />
               <Arrangement />
@@ -224,7 +229,7 @@ export default function App() {
               <ModPanel />
               </Show>
               <Show when={store.visualsOpen()}>
-                <section class="panel visuals-panel" data-testid="visuals">
+                <section class="panel visuals-panel" data-testid="visuals" ref={(panel) => requestAnimationFrame(() => panel.scrollIntoView({ block: "nearest" }))}>
                   <div class="panel-head">
                     <h2>Visuals</h2>
                     <span class="muted">Hydra · a.fft[0..3], level(), time, bpm</span>
@@ -233,7 +238,7 @@ export default function App() {
                     </Show>
                     <div class="spacer" />
                     <button class="btn-primary small" disabled={projectHistory.busy()} onClick={runDraft}>
-                      Run ⌘↵
+                      Run {EVALUATE_KEYS}
                     </button>
                   </div>
                   <div class="visuals-editor">
@@ -242,16 +247,7 @@ export default function App() {
                 </section>
               </Show>
             </div>
-            <Show
-              when={store.composerOpen()}
-              fallback={
-                <button class="composer-tab" onClick={() => store.setComposerOpen(true)} title="Open composer">
-                  ‹ Compose
-                </button>
-              }
-            >
-              <Composer />
-            </Show>
+            <Show when={store.composerOpen()}><Composer /></Show>
           </main>
         </div>
         </Show>

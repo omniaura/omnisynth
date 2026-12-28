@@ -186,11 +186,11 @@ export default function Timeline(props: { simple?: boolean }) {
 
   return <section class="timeline" classList={{ simple: props.simple, panel: !props.simple }} aria-label="Timeline" data-testid="timeline">
     <div class="timeline-bar">
-      <button class="record" classList={{ on: recording() }} disabled={starting() || projectHistory.busy()} onClick={() => void record()} data-testid="record-take"><i />{recording() ? "Stop recording" : props.simple && !song.audioTracks.length ? "Sing or rap over it" : "Record"}</button>
+      <button class="record" classList={{ on: recording() }} disabled={starting() || projectHistory.busy()} onClick={() => void record()} data-testid="record-take"><i />{recording() ? "Stop recording" : starting() ? "Opening microphone…" : props.simple && !song.audioTracks.length ? "Sing or rap over it" : "Record"}</button>
       <Show when={!props.simple || song.audioTracks.length}>
         <label class="mic"><span>Microphone</span>
           <select value={device()} disabled={recording()} onChange={(event) => choose(event.currentTarget.value)}>
-            <option value="">Mac default</option>
+            <option value="">System default</option>
             <For each={inputs()}>{(input) => <option value={input.id} selected={input.id === device()}>{input.label}</option>}</For>
           </select>
         </label>

@@ -24,12 +24,13 @@ export default function ModPanel() {
   });
 
   const rules = () => song.tracks.flatMap((t) => t.rules.map((r, index) => ({ track: t.id, rule: r, index })));
-  const hasContent = () => song.modulations.length + song.automations.length + rules().length + Object.keys(song.macros).length > 0;
+  const hasContent = () => song.modulations.length + song.automations.length + rules().length + Object.keys(song.macros).length + song.masterFx.length > 0;
 
+  // Nothing here can be added by hand, so an empty panel would only take up room.
   return (
-    <section class="panel mods" data-testid="mods">
+    <Show when={hasContent()}><section class="panel mods" data-testid="mods">
       <div class="panel-head">
-        <h2>Modulation & Evolution</h2>
+        <h2>Modulation</h2>
         <span class="muted">
           {song.modulations.length} mods · {song.automations.length} auto · {rules().length} rules
         </span>
@@ -38,7 +39,6 @@ export default function ModPanel() {
           <span class="muted tiny">master: {song.masterFx.map((f) => f.type).join(" › ")}</span>
         </Show>
       </div>
-      <Show when={hasContent()} fallback={<div class="empty small">No modulation yet. Ask for sidechain, LFO movement, automation across the build, or evolution rules that mutate patterns every few bars.</div>}>
         <div class="mods-body">
           <For each={song.modulations}>
             {(m) => (
@@ -123,8 +123,7 @@ export default function ModPanel() {
             </div>
           </Show>
         </div>
-      </Show>
-    </section>
+    </section></Show>
   );
 }
 

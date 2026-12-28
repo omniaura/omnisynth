@@ -180,7 +180,7 @@ export default function DittoFiles() {
                   <h3>{pending() ? "Finish in your browser" : "Your projects in Ditto"}</h3>
                   <Show when={pending()} fallback={
                     <>
-                      <p>Save private copies and share projects under your Ditto handle. Producer chats stay on this Mac.</p>
+                      <p>Save private copies and share projects under your Ditto handle. Producer chats stay on this computer.</p>
                       <button class="primary" onClick={() => void run(async () => {
                         await app.artifacts({ action: "begin" });
                         setPending(true);

@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { renderHomebrew } from "./homebrew-formula.mjs";
@@ -37,7 +38,7 @@ test("rejects malformed input", () => {
 });
 
 test("notice collection maps bundled files to their npm package", () => {
-  assert.deepEqual(packageOf("/r/node_modules/@strudel/core/dist/index.mjs"), { name: "@strudel/core", dir: "/r/node_modules/@strudel/core" });
-  assert.deepEqual(packageOf("/r/node_modules/a/node_modules/tone/build/esm/index.js"), { name: "tone", dir: "/r/node_modules/a/node_modules/tone" });
+  assert.deepEqual(packageOf("/r/node_modules/@strudel/core/dist/index.mjs"), { name: "@strudel/core", dir: join("/r/node_modules/@strudel/core") });
+  assert.deepEqual(packageOf("/r/node_modules/a/node_modules/tone/build/esm/index.js"), { name: "tone", dir: join("/r/node_modules/a/node_modules/tone") });
   assert.equal(packageOf("/r/cli/main.ts"), null);
 });

@@ -5,7 +5,7 @@
  * --remember). Keys are never printed.
  */
 import { execFile } from "node:child_process";
-import { resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
+import { directCommand, resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
@@ -650,7 +650,14 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
 function run(bin: string, args: string[], timeoutMs = 60_000): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     const env = sanitizedChildEnv(process.env, { allowNames: /^(?:DITTO|HEYDITTO)_/i });
-    execFile(bin, args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env }, (error, stdout, stderr) => {
+    let command: { file: string; args: string[] };
+    try {
+      command = directCommand(bin, args);
+    } catch (error) {
+      resolve({ code: 1, stdout: "", stderr: (error as Error).message });
+      return;
+    }
+    execFile(command.file, command.args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env }, (error, stdout, stderr) => {
       const code = error ? (typeof (error as NodeJS.ErrnoException & { code?: unknown }).code === "number" ? Number((error as { code?: number }).code) : 1) : 0;
       resolve({ code, stdout: String(stdout), stderr: String(stderr || (error ? error.message : "")) });
     });

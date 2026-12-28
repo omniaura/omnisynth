@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 import {
   ALLOWED_STRUDEL_MODULATOR_CONTROLS,
@@ -2345,7 +2346,6 @@ test("Pass 40: Strudel freezes singleton Patterns & blocks voicing/RNG mutators,
 test("Pass 41: materializeGuardedStrudelHaps shadows stripped overrideCps and strudel/main blocks queryArc setcps/tempoOverride bypass", async () => {
   const { readFileSync } = await import("node:fs");
   const { resolve } = await import("node:path");
-  const { pathToFileURL } = await import("node:url");
   const { spawnSync } = await import("node:child_process");
 
   // 1. overrideCps must strip and shadow sanitized.cps even without maxCps and even when Object.prototype.cps is polluted.
@@ -4909,7 +4909,7 @@ test("Pass 75: WORKLET_LOCKDOWN_PRELUDE blocks worklet-side MessagePort transfer
   //    node.port (simulating cross-origin top.postMessage(null, "*", [node.port])) cannot stop
   //    postHostWorkletStop(node) from delivering "__omnisynth_stop__" to the native worklet port.
   const { spawnSync } = await import("node:child_process");
-  const audioBudgetPath = JSON.stringify(resolve(process.cwd(), "shared", "audio-budget.ts"));
+  const audioBudgetPath = JSON.stringify(pathToFileURL(resolve(process.cwd(), "shared", "audio-budget.ts")).href);
   const bridgeScript = `
     import assert from "node:assert/strict";
     const nativeStructuredClone = globalThis.structuredClone;
@@ -5103,9 +5103,9 @@ test("Pass 76: WORKLET_LOCKDOWN_PRELUDE closes processor port on stop & blocks s
   // 2. Active/drained AudioWorkletNode gating, unstarted OAC with worklet slot retention,
   //    main->worklet MessagePort transfer blocking & count cap, and postHostWorkletStop closing realPort.
   const { spawnSync } = await import("node:child_process");
-  const audioBudgetPath = JSON.stringify(resolve(process.cwd(), "shared", "audio-budget.ts"));
-  const graphicsBudgetPath = JSON.stringify(resolve(process.cwd(), "shared", "graphics-budget.ts"));
-  const workletGuardPath = JSON.stringify(resolve(process.cwd(), "shared", "worklet-guard.ts"));
+  const audioBudgetPath = JSON.stringify(pathToFileURL(resolve(process.cwd(), "shared", "audio-budget.ts")).href);
+  const graphicsBudgetPath = JSON.stringify(pathToFileURL(resolve(process.cwd(), "shared", "graphics-budget.ts")).href);
+  const workletGuardPath = JSON.stringify(pathToFileURL(resolve(process.cwd(), "shared", "worklet-guard.ts")).href);
   const runtimeScript = `
     import assert from "node:assert/strict";
     const nativePortClose = MessagePort.prototype.close;
@@ -7521,6 +7521,135 @@ test("Pass 87: CSSStyleRule.insertRule, CharacterData.*HTML*, HTML-in-Canvas, PE
     assert.ok(browserSrc.includes("CharacterData.prototype"), "cli/browser.ts must lock CharacterData.prototype HTML methods");
     assert.ok(browserSrc.includes("captureElementImage"), "cli/browser.ts must disable captureElementImage");
     assert.ok(browserSrc.includes("drawElementImage"), "cli/browser.ts must disable drawElementImage");
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", script], { stdio: "pipe" });
+});
+
+test("Pass 91: AudioWorklet.prototype.port and AudioWorkletGlobalScope.port are closed/disabled and worklet MessagePort.postMessage enforces caps on all ports", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const script = `
+    import assert from "node:assert/strict";
+    import vm from "node:vm";
+
+    // 1. installAudioAllocationGuards locks AudioWorklet.prototype.port (preserving brand check)
+    //    and proactively closes native audioWorklet.port on newly constructed contexts.
+    let closedPorts = 0;
+    class FakePort {
+      close() { closedPorts++; }
+    }
+    const brandMap = new WeakMap();
+    class FakeAudioWorklet {
+      constructor() { brandMap.set(this, new FakePort()); }
+      get port() {
+        if (!brandMap.has(this)) throw new TypeError("Illegal invocation");
+        return brandMap.get(this);
+      }
+      addModule() { return Promise.resolve(); }
+    }
+    class FakeBaseAudioContext {
+      constructor() { this._aw = new FakeAudioWorklet(); }
+      get audioWorklet() { return this._aw; }
+    }
+    class FakeOfflineAudioContext extends FakeBaseAudioContext {
+      constructor() { super(); }
+    }
+    class FakeAudioContext extends FakeBaseAudioContext {
+      constructor() { super(); }
+    }
+    globalThis.MessagePort = FakePort;
+    globalThis.AudioWorklet = FakeAudioWorklet;
+    globalThis.BaseAudioContext = FakeBaseAudioContext;
+    globalThis.OfflineAudioContext = FakeOfflineAudioContext;
+    globalThis.AudioContext = FakeAudioContext;
+
+    const { installAudioAllocationGuards } = await import("./shared/audio-budget.ts");
+    const { installUntrustedFrameSandbox } = await import("./shared/frame-sandbox.ts");
+    const { WORKLET_LOCKDOWN_PRELUDE } = await import("./shared/worklet-guard.ts");
+
+    installAudioAllocationGuards();
+    const oac = new OfflineAudioContext(1, 128, 44100);
+    const ac = new AudioContext();
+    assert.equal(closedPorts, 2, "native audioWorklet.port must be closed on OfflineAudioContext and AudioContext construction");
+    assert.equal(oac.audioWorklet.port, undefined, "AudioWorklet.prototype.port must return undefined");
+    assert.equal(ac.audioWorklet.port, undefined, "AudioContext.audioWorklet.port must return undefined");
+    const desc = Object.getOwnPropertyDescriptor(AudioWorklet.prototype, "port");
+    assert.equal(desc?.configurable, false, "AudioWorklet.prototype.port must be non-configurable");
+    assert.throws(() => Reflect.apply(desc.get, {}, []), TypeError, "AudioWorklet.prototype.port getter must preserve native brand check");
+
+    // 2. WORKLET_LOCKDOWN_PRELUDE closes globalThis.port, locks port on globalThis & prototype,
+    //    and enforces 64-message and 65536-byte postMessage caps on non-processor MessagePorts too.
+    let globalPortClosed = 0;
+    let sentMessages = 0;
+    class WorkletFakePort {
+      constructor(isGlobal = false) { this._isGlobal = isGlobal; this._listeners = []; }
+      addEventListener(type, fn) { this._listeners.push([type, fn]); }
+      start() {}
+      close() { if (this._isGlobal) globalPortClosed++; }
+      postMessage() { sentMessages++; }
+    }
+    const awgsProto = {};
+    Object.defineProperty(awgsProto, "port", {
+      configurable: true,
+      enumerable: true,
+      get() { return this._globalPort; },
+    });
+    const ctxObj = {
+      _globalPort: new WorkletFakePort(true),
+      _awgsProto: awgsProto,
+      MessagePort: WorkletFakePort,
+      EventTarget: { prototype: { addEventListener() {}, removeEventListener() {}, dispatchEvent() {} } },
+      MessageEvent: { prototype: {} },
+      Event: { prototype: { stopImmediatePropagation() {}, stopPropagation() {} } },
+      AudioWorkletProcessor: class AudioWorkletProcessor {
+        constructor() { this._p = new WorkletFakePort(false); }
+        get port() { return this._p; }
+      },
+      registerProcessor: () => {},
+    };
+    const ctx = vm.createContext(ctxObj);
+    const vmRes = vm.runInContext(
+      "Object.setPrototypeOf(globalThis, _awgsProto);" +
+        WORKLET_LOCKDOWN_PRELUDE +
+        ";({ port: globalThis.port, configurable: Object.getOwnPropertyDescriptor(globalThis, 'port')?.configurable })",
+      ctx,
+    );
+
+    assert.equal(globalPortClosed, 1, "WORKLET_LOCKDOWN_PRELUDE must close globalThis.port");
+    assert.equal(vmRes.port, undefined, "globalThis.port must be undefined");
+    assert.equal(awgsProto.port, undefined, "AudioWorkletGlobalScope.prototype.port must be undefined");
+    assert.equal(vmRes.configurable, false);
+    assert.equal(Object.getOwnPropertyDescriptor(awgsProto, "port")?.configurable, false);
+
+    // Non-processor MessagePort inside AudioWorkletGlobalScope must still be capped at 64 msgs and 65536 bytes.
+    const extraPort = new WorkletFakePort(false);
+    assert.throws(() => extraPort.postMessage("x".repeat(40_000)), /payload exceeds limit/i, "non-processor port must enforce 65536-byte limit");
+    for (let i = 0; i < 64; i++) extraPort.postMessage("ok");
+    assert.throws(() => extraPort.postMessage("overflow"), /limit exceeded/i, "non-processor port must enforce 64-message limit");
+    assert.equal(sentMessages, 64);
+
+    // 3. installUntrustedFrameSandbox with extraBlockedGlobals: ["AudioWorklet"] also locks AudioWorklet.prototype.port.
+    const awBrand = new WeakSet();
+    class HydraAudioWorklet {
+      constructor() { awBrand.add(this); }
+      get port() {
+        if (!awBrand.has(this)) throw new TypeError("Illegal invocation");
+        return {};
+      }
+      addModule() { return Promise.resolve(); }
+    }
+    const hydraAwInstance = new HydraAudioWorklet();
+    Object.defineProperty(globalThis, "AudioWorklet", { value: HydraAudioWorklet, configurable: true, writable: true });
+    // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+    // installUntrustedFrameSandbox() deletes globalThis.WebAssembly.
+    if (typeof fetch === "function") {
+      try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 50));
+    installUntrustedFrameSandbox({ label: "hydra-test", extraBlockedGlobals: ["Worklet", "AudioWorklet"] });
+    const hDesc = Object.getOwnPropertyDescriptor(HydraAudioWorklet.prototype, "port");
+    assert.equal(hDesc?.configurable, false);
+    assert.equal(hydraAwInstance.port, undefined);
+    assert.throws(() => Reflect.apply(hDesc.get, {}, []), TypeError);
   `;
   execFileSync(process.execPath, ["--input-type=module", "-e", script], { stdio: "pipe" });
 });

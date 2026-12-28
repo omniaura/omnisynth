@@ -5,6 +5,7 @@ import { editTone } from "../lib/tone-history";
 import type { ChatToolDefinition } from "../../shared/ipc";
 import { inspectTuning, parseTuning, requireKey, requireScale, scaleCatalog, TUNING_NAMES, tuningLabel } from "../../shared/tuning";
 import { AudioEngine, engine, type SongState } from "../engine/engine";
+import { FX_ACTIONS, FX_TYPES, describeChain, type FxEdit } from "../engine/fx";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS, OSCILLATOR_TYPES, SCALE_NAMES, SYNTH_TYPES, type EffectConfig, type Patch, type SynthType } from "../engine/presets";
 import { MAX_STEPS, Mutators, STEPS_PER_BAR, describeSteps, normalizeNote, parseSteps, type Subdivision } from "../engine/patterns";
 import { EVOLVE_OP_DOC, cellular as caStep, lsystem as lsys, parseRules } from "../engine/evolution";
@@ -17,6 +18,8 @@ import { listInputs } from "../engine/recorder";
 import { DEFAULT_STRUDEL, mixStudio, strudel } from "../engine/strudel";
 import { conversation } from "../lib/conversation";
 import { findSavedSongKeyByName } from "../lib/songs";
+import { titleSong } from "../lib/song-title";
+import { store } from "../stores/app";
 import { maxLink, parseProjectLink } from "../../shared/project";
 import { errorMessage } from "../../shared/errors";
 
@@ -99,7 +102,10 @@ export function formatProjectToolConfirm(
     const rawMic = typeof args.microphone === "string" ? args.microphone.trim().slice(0, 120).replace(CONFIRM_CONTROL_AND_BIDI_RE, "") : "";
     const target = rawTrack ? `track "${rawTrack}"` : "a recorded track";
     const mic = rawMic ? ` using "${rawMic}"` : "";
-    return `${actor} wants to turn on your microphone and record onto ${target}${mic}. The recording stays on this Mac. Allow it?`;
+    return `${actor} wants to turn on your microphone and record onto ${target}${mic}. The recording stays on this computer. Allow it?`;
+  }
+  if (name === "list_microphones") {
+    return `${actor} wants to see which microphones you have connected. Allow it?`;
   }
   return null;
 }
@@ -132,6 +138,22 @@ const TUNING_ARGS = {
 /** Only the tuning fields of a tool call; parseTuning checks and bounds the values. */
 function tuningArgs(args: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.keys(TUNING_ARGS).filter((key) => Object.hasOwn(args, key)).map((key) => [key, args[key]]));
+}
+
+/** Settings and ranges, from the same table that validates them. */
+const FX_SETTINGS_DOC = Object.entries(FX_TYPES).map(([type, { settings, choices }]) => `${type}(${[
+  ...Object.entries(settings).map(([name, { min, max }]) => `${name} ${min}..${max}`),
+  ...Object.entries(choices ?? {}).map(([name, options]) => `${name} ${options.join("|")}`),
+].join(", ")})`).join("; ");
+
+function jsonArg(value: unknown, name: string): unknown {
+  if (typeof value !== "string") return value;
+  try { return JSON.parse(value) as unknown; } catch { throw new Error(`${name} is not valid JSON`); }
+}
+
+function fxEdit(args: Record<string, unknown>): FxEdit {
+  const index = argNum(args, "index");
+  return { action: args.action, index, to: argNum(args, "to"), bypass: args.bypass, effect: jsonArg(args.effect, "effect"), settings: jsonArg(args.settings, "settings") } as FxEdit;
 }
 
 export function instrumentEnum(): string[] {
@@ -175,6 +197,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("strudel_status", "Read the Strudel draft, evaluation/scheduler error, playing state, events per cycle, audio-context state, measured RMS and four frequency bands.", {}),
     def("select_music_engine", "Stop playback and choose Strudel live code or the existing Tone DAW. Switching preserves Tone tracks and the Strudel draft.", { engine: { type: "string", enum: ["tone", "strudel"] } }, ["engine"]),
     // --- Transport / song ---
+    def("set_song_title", "Title the song. Works only while it is untitled; pass replace=true only when the artist asks to rename it. get_state returns the current title.", { title: { type: "string", maxLength: 80 }, replace: { type: "boolean" } }, ["title"]),
     def("set_bpm", "Set the tempo of the selected music engine.", { bpm: { type: "number", description: "40-300" } }, ["bpm"]),
     def(
       "set_key",
@@ -260,6 +283,22 @@ export function toolDefinitions(): ChatToolDefinition[] {
       ["id", "fx"],
     ),
     def("set_master_fx", "Set the master bus chain (glue compressor, eq, saturation, reverb, limiter). Params addressable as master.fx.<index>.<param>.", { fx: { type: "string", description: FX_DOC } }, ["fx"]),
+
+    def("get_fx", "Read an effects chain: every effect in order with its index, settings, ranges, whether it is bypassed, whether it came with the instrument, and which modulations move it.", { target: { type: "string", description: "track id or master" } }, ["target"]),
+    def(
+      "edit_fx",
+      `Change one thing in a track's or the master's effects chain while it plays. Prefer this to set_track_fx/set_master_fx: nothing restarts, and modulations and automations follow their effect when it moves. Works on every effect, including the ones that came with the instrument (changed for this track only). A bypassed effect uses no CPU and keeps its settings. Actions: add (effect, optional index), remove (index), move (index, to), bypass (index, bypass true/false), set (index, settings), replace (index, effect), clear, reset (back to the instrument's own effects). Returns the new chain; indexes shift after add, remove and move. Settings: ${FX_SETTINGS_DOC}. delayTime and the autofilter/autopanner frequency also take note lengths like "8n.".`,
+      {
+        target: { type: "string", description: "track id or master" },
+        action: { type: "string", enum: [...FX_ACTIONS] },
+        index: { type: "integer", minimum: 0 },
+        to: { type: "integer", minimum: 0, description: "move: the effect's new index" },
+        bypass: { type: "boolean", description: "bypass: true turns it off, false turns it on; omit to toggle" },
+        effect: { type: "string", description: 'add/replace: JSON object, e.g. {"type":"delay","delayTime":"8n.","wet":0.25}' },
+        settings: { type: "string", description: 'set: JSON object, e.g. {"wet":0.4,"feedback":0.5}' },
+      },
+      ["target", "action"],
+    ),
 
     // --- Parameter graph ---
     def(
@@ -445,7 +484,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("record_audio", "Start recording the artist's microphone onto a recorded track, after a count-in, while the song plays. Only when they ask to record. Call stop to finish the take.", { track_id: { type: "string", description: "Existing recorded track; omit to use or create the first one" }, count_in_bars: { type: "number", description: "0..4, default 1" }, microphone: { type: "string", description: "Name from list_microphones; omit for the current one" } }, []),
     def("list_microphones", "List connected microphones and audio interfaces.", {}),
     def("set_metronome", "Turn the click on or off. It is never part of the song.", { on: { type: "boolean" } }, ["on"]),
-    def("get_state", "Return the current song state (tracks, patterns, sections, arrangement, modulations, rules).", {}),
+    def("get_state", "Return the current song state (title, tracks, patterns, sections, arrangement, modulations, rules).", {}),
     def("done", "Call when all changes are made. Summarize what you built for the artist in 1-3 sentences.", { summary: { type: "string" } }, ["summary"]),
   ];
 }
@@ -541,6 +580,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     if (typeof args.code !== "string") return "Error: Strudel code is required.";
     try { return await strudel.evaluate(args.code); } catch (error) { return `Error: ${errorMessage(error)}`; }
   }
+  if (name === "set_song_title") return titleSong(args);
   if (name === "strudel_status") return JSON.stringify({ engine: strudel.selected(), code: strudel.code(), ...strudel.status() });
   if (name === "select_music_engine") {
     if (args.engine !== "tone" && args.engine !== "strudel") return "Error: choose tone or strudel.";
@@ -607,14 +647,15 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     return ctx.loadSong(args.key, ctx.projectToolActor === "Producer");
   }
   if (name === "record_audio") {
-    if (ctx.projectToolActor) {
-      if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
-        return "Error: the artist did not allow the microphone.";
-      }
+    if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
+      return "Error: the artist did not allow the microphone.";
     }
     return recordAudio(args);
   }
   if (name === "list_microphones") {
+    if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
+      return "Error: the artist did not share the microphone list.";
+    }
     const inputs = await listInputs();
     return inputs.length ? inputs.map((input) => input.label).join("\n") : "No microphone found.";
   }
@@ -662,7 +703,7 @@ export async function playStarter(prompt: string, setVisuals: (code: string) => 
 
 const TONE_EDITS = new Set([
   "set_bpm", "set_key", "set_tuning", "set_time_signature", "add_track", "update_track", "remove_track",
-  "mute_track", "create_patch", "set_track_fx", "set_master_fx", "set_param",
+  "mute_track", "create_patch", "set_track_fx", "set_master_fx", "edit_fx", "set_param",
   "automate_param", "add_modulation", "remove_modulation", "set_macro", "create_section",
   "update_section", "set_section_pattern", "set_arrangement", "mutate_pattern", "set_evolution",
   "evolve_now", "clear_evolution", "use_patch", "apply_template",
@@ -770,6 +811,14 @@ function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext
       const chain = parseFx(args.fx);
       engine.setMasterFx(chain);
       return `Master chain: ${chain.map((f, i) => `${i}:${f.type}`).join(" > ") || "none"}.`;
+    }
+
+    case "get_fx":
+      return JSON.stringify(engine.getFx(String(args.target)));
+    case "edit_fx": {
+      const target = String(args.target);
+      const dropped = engine.editFx(target, fxEdit(args));
+      return `FX on "${target}": ${describeChain(engine.getFx(target).map(({ type, bypassed }) => ({ type, bypass: bypassed })))}.${dropped.length ? ` Removed ${dropped.join(", ")}, which moved an effect that is gone.` : ""}`;
     }
 
     case "list_params": {
@@ -1031,6 +1080,7 @@ function generatePattern(args: Record<string, unknown>): unknown {
 /** Song state trimmed for the model's context: patterns as short strings. */
 export function compactState(state: SongState): Record<string, unknown> {
   return {
+    title: store.songName(),
     musicEngine: strudel.selected(),
     strudel: { code: strudel.code(), ...strudel.status() },
     bpm: state.bpm,
@@ -1047,7 +1097,7 @@ export function compactState(state: SongState): Record<string, unknown> {
       solo: t.solo || undefined,
       grid: t.pattern.subdivision,
       steps: describeSteps(t.pattern.notes, 64),
-      fx: t.fx.length ? t.fx.map((f, i) => `${i}:${f.type}`).join(">") : undefined,
+      fx: t.fx.length ? describeChain(t.fx) : undefined,
       evolution: t.rules.length ? t.rules.map((r) => `${r.id}@${r.every}b[${r.ops.map((o) => o.type).join(",")}]`) : undefined,
     })),
     recordedTracks: state.audioTracks.length ? state.audioTracks.map((t) => ({ id: t.id, name: t.name, volume: t.volume, muted: t.muted || undefined, solo: t.solo || undefined, takes: t.clips.map((c) => `beat ${c.start.toFixed(1)}, ${c.duration.toFixed(1)}s`) })) : undefined,
@@ -1055,7 +1105,7 @@ export function compactState(state: SongState): Record<string, unknown> {
     sections: state.sections.map((s) => `${s.id}(${s.bars}${s.timeSignature ? ` ${s.timeSignature.join("/")}` : ""}${s.bpm ? ` ${s.bpm}bpm` : ""})`),
     arrangement: state.arrangement,
     currentSection: state.currentSection,
-    masterFx: state.masterFx.map((f, i) => `${i}:${f.type}`),
+    masterFx: state.masterFx.map((f, i) => `${i}:${f.type}${f.bypass ? " (bypassed)" : ""}`),
     modulations: state.modulations.map((m) => `${m.id}: ${m.source.type} → ${m.target}`),
     automations: state.automations.map((a) => `${a.id}: ${a.target} ${a.from}→${a.to} /${a.bars}b`),
     macros: state.macros,

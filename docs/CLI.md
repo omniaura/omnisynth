@@ -29,11 +29,12 @@ failure (render/check errors, silent audio from `analyze`, app not running for
 
 ## Install and run
 
-Three ways to get `omnisynth`, all the same program:
+Four ways to get `omnisynth`, all the same program:
 
 | Install | Runs on | Renders with |
 |---|---|---|
 | **OmniSynth.app** (menu: *Install 'omnisynth' Command in PATH…*) | the app's own Electron; no Node, Bun or download | the app's built-in Chromium, in a hidden window |
+| **OmniSynth for Windows** (Help menu: *Install 'omnisynth' Command in PATH…*) | the app's own Electron; no Node, Bun or download | the app's built-in Chromium, in a hidden window |
 | **Homebrew**: `brew install omniaura/tap/omnisynth` | Homebrew's Node | Playwright's headless Chromium, downloaded on first render (`omnisynth setup`) |
 | **Checkout** (after `bun install`): `bun cli/omnisynth.mjs` or `node cli/omnisynth.mjs` (Node >= 22 strips the TypeScript) | Bun or Node | Playwright's headless Chromium (`omnisynth setup`) |
 
@@ -44,9 +45,16 @@ item symlinks it into `/usr/local/bin` (or `~/.local/bin` when that is not
 writable) and tells you if the directory is not on your PATH. Symlink it
 yourself if you prefer; the launcher follows the link back to the app.
 
+On Windows the launchers are in
+`%LOCALAPPDATA%\Programs\omnisynth\resources\bin`: `omnisynth.cmd` for cmd and
+PowerShell, `omnisynth` for Git Bash. The menu item adds that folder to your
+user PATH, and uninstalling removes it. Open a new terminal afterwards. The app's
+CLI finds ffmpeg when winget, Chocolatey or Scoop installed it, or in
+`C:\Program Files\ffmpeg\bin`.
+
 Without the app, rendering needs a headless Chromium: the first render (or
 `omnisynth setup`) downloads Playwright's build (about 90 MB) into
-`~/Library/Caches/ms-playwright`. `--offline` and
+`~/Library/Caches/ms-playwright` (`%LOCALAPPDATA%\ms-playwright` on Windows). `--offline` and
 `OMNISYNTH_NO_BROWSER_DOWNLOAD=1` never download it; `OMNISYNTH_CHROMIUM`
 points at any Chrome/Chromium binary instead. In a checkout the first command
 builds the headless render page (`cli/render-page/` → `dist-cli/render-page/`)
@@ -79,6 +87,7 @@ render page (`dist-cli/pkg`, what the app bundles); `--tarball` also writes
 | `status` | Is the desktop app running? Bridge port, version, current song |
 | `tools` | The running app's DAW tool catalog |
 | `call <tool> --args '{…}'` | Run one DAW tool in the running app |
+| `fx` | Show or change a track's or the master's effects chain in the running app |
 | `state` | The running app's compact song state |
 | `generate "<prompt>"` | Run the in-app Producer on a prompt |
 
@@ -271,6 +280,8 @@ omnisynth call set_bpm --args '{"bpm": 112}'
 omnisynth call set_key --args '{"key": "D", "scale": "maqam_bayati"}'
 omnisynth call set_tuning --args '{"system": "24-edo", "a4Hz": 442}'
 omnisynth call inspect_tuning
+# Titles an untitled song. Add "replace": true to rename one; `omnisynth state` shows the title.
+omnisynth call set_song_title --args '{"title": "Laminate Cathedral"}'
 # A complete editable groove in an empty project, offline: rainy, dance, boss, sleep, drive, sunny, movie, dark
 omnisynth call play_starter --args '{"prompt": "a slow rainy day, 72 bpm"}'
 # Record the microphone over the song. OmniSynth asks the person at the screen first.
@@ -281,6 +292,30 @@ omnisynth call update_audio_track --args '{"id": "voice", "volume": -3}'
 omnisynth call evaluate_strudel --args "$(jq -Rs '{code: .}' groove.strudel)"
 omnisynth generate "make the hats evolve every 2 bars" --mode iterate
 ```
+
+#### Effects chains
+
+`omnisynth fx` changes the running app's chains without stopping the music. It
+makes the same edits as the producer's `edit_fx` tool and the fx button on each
+track. A chain is numbered from 0, starting with the instrument's own effects.
+
+```bash
+omnisynth fx types                      # every effect, its settings and ranges (offline)
+omnisynth fx bass                       # the chain, its settings and what moves them
+omnisynth fx bass add delay --set delayTime=8n. --set wet=0.25
+omnisynth fx bass add filter --at 0 --set frequency=900
+omnisynth fx bass set 1 --set wet=0.4
+omnisynth fx bass move 2 0
+omnisynth fx bass bypass 1              # keeps the settings, uses no CPU; `enable 1` brings it back
+omnisynth fx bass replace reverb --at 1 --set decay=4
+omnisynth fx bass remove 1
+omnisynth fx bass reset                 # back to the instrument's own effects; `clear` empties the chain
+omnisynth fx master add compressor --set threshold=-18
+```
+
+Indexes shift after `add`, `remove` and `move`, so read the chain it prints.
+To move a setting over time, use `call add_modulation` or `call automate_param`
+with the path `bass.fx.1.wet`. Modulations follow their effect when it moves.
 
 ## Tempo, cycles and meters
 

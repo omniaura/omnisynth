@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { availableVersion, nextVersion, feed } from "./semantic-release.mjs";
-import { createUpdates } from "../electron/updates.ts";
+import { createDownloadUpdates, createUpdates, isNewerVersion, MAX_UPDATE_FEED_BYTES, readWindowsUpdateFeed } from "../electron/updates.ts";
 
 test("highest change since last release wins, including unclassified patches", () => {
   const next = (...messages) => nextVersion("0.2.9", "0.2.3", messages);
@@ -100,4 +100,40 @@ test("Pass 41: rapid manual update checks do not stack concurrent finish dialogs
   check(true);
   assert.equal(openDialogs, 2, "manual check after dismissing previous dialog must still work");
   resolveDialog(0);
+});
+
+test("Windows offers the download, never installs, and stays quiet in the background", async () => {
+  assert.equal(isNewerVersion("0.10.0", "0.9.9"), true);
+  for (const next of ["0.9.9", "0.9.8", "0.10.0-beta", "https://evil.example", undefined]) assert.equal(isNewerVersion(next, "0.9.9"), false);
+  let feed = async () => ({ version: "0.4.0" }), choice = 1;
+  const labels = [], dialogs = [], opened = [];
+  const check = createDownloadUpdates(() => feed(), "0.3.0", label => labels.push(label), async options => { dialogs.push(options); return choice; }, async url => { opened.push(url); });
+  await check();
+  assert.equal(labels.at(-1), "Download OmniSynth 0.4.0…");
+  assert.equal(dialogs.length, 0);
+  await check(true);
+  assert.equal(opened.length, 0);
+  choice = 0;
+  await check(true);
+  assert.deepEqual(opened, ["https://github.com/omniaura/omnisynth/releases/latest/download/OmniSynth-windows-x64.exe"]);
+  feed = async () => { throw Error("offline"); };
+  await check();
+  assert.equal(dialogs.length, 2);
+  assert.equal(labels.at(-1), "Check for Updates…");
+  await check(true);
+  assert.match(dialogs.at(-1).message, /Couldn’t check/);
+});
+
+test("readWindowsUpdateFeed enforces HTTPS final URL and response size bounds", async () => {
+  const okRes = new Response(JSON.stringify({ version: "0.23.0" }), { status: 200 });
+  Object.defineProperty(okRes, "url", { value: "https://objects.githubusercontent.com/windows-x64.json" });
+  assert.deepEqual(await readWindowsUpdateFeed(okRes), { version: "0.23.0" });
+
+  const httpRes = new Response(JSON.stringify({ version: "0.23.0" }), { status: 200 });
+  Object.defineProperty(httpRes, "url", { value: "http://downgraded.example/windows-x64.json" });
+  await assert.rejects(() => readWindowsUpdateFeed(httpRes), /non-HTTPS/);
+
+  const hugeRes = new Response(`{"version":"0.23.0","pad":"${"a".repeat(MAX_UPDATE_FEED_BYTES + 128)}"}`, { status: 200 });
+  Object.defineProperty(hugeRes, "url", { value: "https://objects.githubusercontent.com/windows-x64.json" });
+  await assert.rejects(() => readWindowsUpdateFeed(hugeRes), /exceeded maximum size/);
 });

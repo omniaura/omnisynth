@@ -1,7 +1,8 @@
 import { execFile, type ChildProcess } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { app, dialog, type BrowserWindow } from "electron";
+import { resolveTrustedWindowsSystemRoot } from "../cli/env";
 import { writeOutputFileAtomic } from "../cli/fs-safe";
 import { normalizeLoudness } from "../cli/dsp";
 import {
@@ -15,7 +16,20 @@ import {
   PLAY_DELAY_SECONDS,
 } from "../shared/audio-track";
 import { decodeWav, encodeWav } from "../cli/wav";
-import { readRegularFileBounded, resolveTrustedUserHome, sanitizeSuggestedFilename } from "./ipc-guard";
+import {
+  ensurePrivateDirNoFollow,
+  readRegularFileBounded,
+  resolveTrustedUserHome,
+  sanitizeSuggestedFilename,
+} from "./ipc-guard";
+
+async function createPrivateWaveWorkDir(): Promise<string> {
+  const base = join(app.getPath("userData"), "wave-exports");
+  ensurePrivateDirNoFollow(base);
+  const dir = await mkdtemp(join(base, "omnisynth-wave-"));
+  if (process.platform !== "win32") await chmod(dir, 0o700);
+  return dir;
+}
 
 let rendering = false;
 let activeChild: ChildProcess | null = null;
@@ -80,17 +94,28 @@ export async function cleanupProjectWaveExports(): Promise<void> {
   activeTempDir = null;
   if (dir) {
     try {
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     } catch {
       /* ignore */
     }
   }
 }
 
+/** Only what the system needs to start the renderer; nothing from the person's own environment. */
+function rendererEnv(dir: string): NodeJS.ProcessEnv {
+  if (process.platform !== "win32") return { PATH: "/usr/bin:/bin", HOME: resolveTrustedUserHome(), TMPDIR: dir };
+  const home = resolveTrustedUserHome();
+  const root = resolveTrustedWindowsSystemRoot();
+  return {
+    SystemRoot: root, windir: root, SystemDrive: root.slice(0, 2), PATH: `${join(root, "System32")};${root}`,
+    USERPROFILE: home, APPDATA: app.getPath("appData"), LOCALAPPDATA: join(home, "AppData", "Local"), TEMP: dir, TMP: dir,
+  };
+}
+
 /** Render in a separate process with no access to the network or the person's environment. */
 async function runRenderer(args: string[], dir: string, stopped: () => boolean, timeoutMs = MAX_RENDER_STEP_MS): Promise<void> {
   if (!(timeoutMs > 0)) throw Error("Export timed out.");
-  const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", HOME: resolveTrustedUserHome(), TMPDIR: app.getPath("temp") };
+  const env = rendererEnv(dir);
   args.forEach((arg, i) => { env["OMNISYNTH_CLI_ARG_" + i] = arg; });
   env.OMNISYNTH_CLI_ARGC = String(args.length);
   await new Promise<void>((resolve, reject) => {
@@ -127,7 +152,7 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
       ? (await dialog.showSaveDialog(parent, { defaultPath: `${name}.wav`, filters: [{ name: "WAV audio", extensions: ["wav"] }] })).filePath
       : (await dialog.showOpenDialog(parent, { properties: ["openDirectory", "createDirectory"], buttonLabel: "Export here", message: "Choose where to put the folder of stems and MIDI" })).filePaths[0];
     if (!chosen || parent.isDestroyed()) return null;
-    const dir = await mkdtemp(join(app.getPath("temp"), "omnisynth-wave-"));
+    const dir = await createPrivateWaveWorkDir();
     activeTempDir = dir;
     let aborted = false;
     const stopped = () => aborted || parent.isDestroyed();
@@ -145,7 +170,7 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
         await runRenderer(["render", input, "--engine", "tone", "--out", output, "--offline", "--seed", "11", "--bit-depth", "32",
           "--sample-rate", String(EXPORT_RATE), "--start", (PLAY_DELAY_SECONDS + masterLatency(song)).toFixed(6), "--seconds", request.seconds.toFixed(4)], dir, stopped, remainingMs);
         assertExportBudget(deadline);
-        const { channels } = decodeWav(readRegularFileBounded(output, 1024 * 1024 * 1024, { noFollow: true }));
+        const { channels } = decodeWav(readRegularFileBounded(output, 1024 * 1024 * 1024, { noFollow: true, noFollowAncestors: true }));
         await rm(output, { force: true });
         return fitAudioFrames(channels, frames, request.fade, deadline);
       };
@@ -214,7 +239,7 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
       activeChild = null;
       await terminateChildAndWait(leftover);
       if (activeTempDir === dir) activeTempDir = null;
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       // Only ever a folder this export created a moment ago.
       if (made) await rm(made, { recursive: true, force: true });
     }
@@ -232,9 +257,9 @@ const MAX_TOTAL_EXPORT_MS = 20 * 60_000;
  */
 export function masterLatency(song: { masterFx?: unknown }): number {
   const chain = Array.isArray(song.masterFx)
-    ? (song.masterFx as Array<{ type?: unknown } | null>).slice(0, MAX_MASTER_FX_ITEMS)
+    ? (song.masterFx as Array<{ type?: unknown; bypass?: unknown } | null>).slice(0, MAX_MASTER_FX_ITEMS)
     : [];
-  return 0.006 * (1 + chain.filter((fx) => fx?.type === "compressor" || fx?.type === "limiter").length);
+  return 0.006 * (1 + chain.filter((fx) => fx?.bypass !== true && (fx?.type === "compressor" || fx?.type === "limiter")).length);
 }
 
 export function assertExportBudget(deadline: number, now = Date.now()): number {
@@ -357,7 +382,7 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
       filters: [{ name: "OmniSynth project WAV", extensions: ["wav"] }],
     });
     if (dest.canceled || !dest.filePath || parent.isDestroyed()) return false;
-    const dir = await mkdtemp(join(app.getPath("temp"), "omnisynth-wave-"));
+    const dir = await createPrivateWaveWorkDir();
     activeTempDir = dir;
     let aborted = false;
     const onParentClosed = () => {
@@ -382,7 +407,7 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
         throw Error("Offline render failed. Check the selected engine and local sounds, or try fewer cycles.");
       }
       if (aborted || parent.isDestroyed()) return false;
-      const wavBytes = readRegularFileBounded(output, 256 * 1024 * 1024, { noFollow: true });
+      const wavBytes = readRegularFileBounded(output, 256 * 1024 * 1024, { noFollow: true, noFollowAncestors: true });
       writeOutputFileAtomic(dest.filePath, wavBytes, { mode: 0o600 });
       return true;
     } finally {
@@ -392,7 +417,7 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
       activeChild = null;
       await terminateChildAndWait(leftover);
       if (activeTempDir === dir) activeTempDir = null;
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   } finally {
     rendering = false;

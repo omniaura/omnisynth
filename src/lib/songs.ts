@@ -305,7 +305,7 @@ export async function exportSongFile(): Promise<void> {
     if (path) {
       try {
         localStorage.setItem(await fileChatKey(path, json), project);
-        store.showToast(file.audioTracks?.some((track) => track.clips.length) ? "Saved. Your recordings stay in OmniSynth on this Mac and are not in the file. Use Export to save them as audio." : `Exported to ${path}`);
+        store.showToast(file.audioTracks?.some((track) => track.clips.length) ? "Saved. Your recordings stay in OmniSynth on this computer and are not in the file. Use Export to save them as audio." : `Exported to ${path}`);
       } catch { store.showToast("Project saved. Could not remember its local chats."); }
     }
     return;

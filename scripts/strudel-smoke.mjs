@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { _electron as electron } from "playwright-core";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve, join } from "node:path";
-import { openStudio } from "./open-studio.mjs";
+import { chooseEngine, openStudio } from "./open-studio.mjs";
 
 const out = resolve(process.argv[2] || ".tmp/strudel-qa");
 mkdirSync(out, { recursive: true });
@@ -78,7 +78,7 @@ try {
   await page.getByLabel("bass bite", { exact: true }).press("ArrowRight");
   assert.match((await studioState()).code, /"bite":49/);
   await page.screenshot({ path: join(out, "voices.png") });
-  await page.getByTestId("music-engine").selectOption("tone");
+  await chooseEngine(page, "tone");
   await page.getByTestId("strudel-panel").waitFor({ state: "hidden" });
   await tool("add_track", { id: "tone-retained", name: "Retained Tone", instrument: "synth", subdivision: "16n", notes: '["C3",null,"Eb3",null]', volume: -18 });
   await tool("play");
@@ -91,7 +91,7 @@ try {
   assert.ok(toneAudio.tone.tracks.some((track) => Number(track.level) > 0.001), "Preserved Tone engine produced no signal");
   await tool("stop");
   await tool("automate_param", { id: "preserved-automation", path: "tone-retained.volume", from: -18, to: -12, bars: 8 });
-  await page.getByTestId("music-engine").selectOption("strudel");
+  await chooseEngine(page, "strudel");
   await page.getByTestId("strudel-panel").waitFor();
   await assert.rejects(tool("evaluate_strudel", { code: "stack(" }));
   await page.getByTestId("strudel-status").filter({ hasText: /error|unexpected|token|expression|syntax/i }).waitFor();
@@ -145,7 +145,7 @@ try {
   await tool("stop");
   await new Promise((resolve) => setTimeout(resolve, 1200));
   assert.equal((await state()).strudel.playing, false);
-  await page.getByTestId("music-engine").selectOption("tone");
+  await chooseEngine(page, "tone");
   let tone;
   for (let i = 0; i < 50; i++) {
     tone = await state();

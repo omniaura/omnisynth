@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { launchOverCdp } from "./qa-launch.mjs";
+import { launchOverCdp, WINDOWS_ENV } from "./qa-launch.mjs";
 import { checkTempoHistory } from "./tempo-history-qa.mjs";
 import { withCleanup } from "./with-cleanup.mjs";
-import { openStudio } from "./open-studio.mjs";
+import { chooseEngine, findFrame, openMenu, openStudio } from "./open-studio.mjs";
 
 const executablePath = process.argv[2];
 if (!executablePath) throw new Error("Usage: node scripts/package-smoke.mjs /path/to/OmniSynth.app/Contents/MacOS/OmniSynth");
@@ -20,7 +20,7 @@ mkdirSync(ditto, { recursive: true });
 const sentinel = join(ditto, "coexistence.json");
 writeFileSync(sentinel, '{"preserve":"Ditto fixture"}');
 // No real home, agent logins, env credentials, login-shell config or user data.
-const env = Object.fromEntries(["PATH", "DISPLAY", "XAUTHORITY", "TMPDIR", "TEMP", "TMP", "SystemRoot"].filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
+const env = Object.fromEntries([...WINDOWS_ENV, "PATH", "DISPLAY", "XAUTHORITY", "TMPDIR"].filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
 Object.assign(env, { HOME: home, XDG_CONFIG_HOME: join(home, ".config"), SHELL: "/bin/sh", OMNISYNTH_QA_USER_DATA_DIR: profile });
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
 let session;
@@ -37,6 +37,7 @@ try {
   const appTitle = await page.title();
   assert.equal(appVersion, pkg.version);
   assert.match(appTitle, /OmniSynth/);
+  await openMenu(page, "more-menu");
   await page.getByTestId("settings").click();
   await page.getByTestId("settings-modal").waitFor();
   await page.getByTestId("settings-close").click();
@@ -66,13 +67,14 @@ try {
     const response = await fetch(`${base}/tools/${name}`, { method: "POST", headers: { Authorization: `Bearer ${discovery.token}`, "Content-Type": "application/json" }, body: JSON.stringify(args) });
     return response.json();
   };
-  await page.getByTestId("music-engine").selectOption("strudel");
+  await chooseEngine(page, "strudel");
   assert.equal((await tool("evaluate_strudel", { code: "stack(" })).ok, false);
   const evaluated = await tool("evaluate_strudel", { code: 'setcpm(30); note("c3 eb3 g3 bb3").s("sine").gain(0.2)' });
   assert.equal(evaluated.ok, true, evaluated.error);
   assert.equal(JSON.parse(evaluated.result).playing, true);
-  const audioFrame = page.frames().find((frame) => frame.url().includes("/strudel/index.html"));
-  assert.ok(audioFrame, "Packaged Strudel frame did not load");
+  // The tool replies over HTTP, so it can overtake the browser's own report that the frame loaded.
+  const audioFrame = await findFrame(page, "/strudel/index.html");
+  assert.ok(audioFrame, `Packaged Strudel frame did not load; frames: ${page.frames().map((frame) => frame.url()).join(", ")}`);
   assert.equal(await audioFrame.evaluate(() => typeof window.omnisynth), "undefined");
   const strudelState = await (await fetch(`${base}/state`, { headers: { Authorization: `Bearer ${discovery.token}` } })).json();
   assert.equal(strudelState.musicEngine, "strudel");
@@ -85,10 +87,18 @@ try {
   await page.reload();
   await page.getByTestId("app").waitFor();
   assert.equal(await page.evaluate(() => localStorage.getItem("omnisynth.release-qa")), "profile persists");
+  // Text typed while the old project is still closing is discarded, so wait for that to finish.
+  const newProject = async () => {
+    await page.getByRole("button", { name: "New", exact: true }).click();
+    await page.locator(".projects").getByText("Working…").waitFor({ state: "hidden" });
+    // The old song's view, prompt included, is replaced a moment later. Only a song can be exported.
+    await page.getByTestId("export").waitFor({ state: "detached" });
+  };
   // The first thing a new person does, with no AI connected: ask for music and touch it.
+  await openMenu(page, "more-menu");
   await page.getByTestId("mode-simple").click();
   page.once("dialog", (dialog) => void dialog.accept());
-  await page.getByRole("button", { name: "New", exact: true }).click();
+  await newProject();
   await page.getByTestId("play-input").fill("music for a party");
   await page.getByTestId("play-input").press("Enter");
   await page.getByTestId("part-kick").waitFor();
@@ -107,7 +117,7 @@ try {
   await page.reload();
   await page.getByTestId("part-kick").waitFor();
   page.once("dialog", (dialog) => void dialog.accept());
-  await page.getByRole("button", { name: "New", exact: true }).click();
+  await newProject();
   await page.getByTestId("part-kick").waitFor({ state: "detached" });
   await page.getByTestId("play-input").fill("music for a party");
   await page.getByTestId("play-input").press("Enter");

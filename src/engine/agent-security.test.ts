@@ -1419,6 +1419,13 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       const r3 = await executeTool("record_audio", {}, { ...dummyCtx, confirmProjectTool: undefined });
       assert.match(r3, /did not allow the microphone/i);
 
+      // Failing closed even when projectToolActor is omitted (no fail-open bypass).
+      const r4 = await executeTool("record_audio", {}, { ...dummyCtx, projectToolActor: undefined });
+      assert.match(r4, /did not allow the microphone/i);
+      assert.equal(confirmCalls, 3, "record_audio must ask confirmation even when projectToolActor is omitted");
+      const r5 = await executeTool("record_audio", {}, { ...dummyCtx, projectToolActor: undefined, confirmProjectTool: undefined });
+      assert.match(r5, /did not allow the microphone/i);
+
       // 2. hasMusic() and playStarter() protect recording-only projects.
       const prevDeckTracks = engine.deck.tracks;
       try {
@@ -1493,6 +1500,72 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       assert.match(mainSrc, /ipcMain\.handle\(IPC\.agentsSave,[\s\S]*?isPackagedQaCapabilityBlocked/);
       assert.match(mainSrc, /ipcMain\.handle\(IPC\.agentsRemove,[\s\S]*?isPackagedQaCapabilityBlocked/);
       assert.ok(IPC.agentsSave && IPC.agentsRemove);
+    } finally {
+      engine.init = origInit;
+    }
+  });
+
+  test("Pass 93: list_microphones fails closed behind confirmProjectTool", async () => {
+    const { executeTool, formatProjectToolConfirm } = await import("../agent/tools");
+    const { engine } = await import("./engine");
+    const origInit = engine.init;
+    engine.init = async () => {};
+    try {
+      const prompt = formatProjectToolConfirm("list_microphones", {}, "Producer");
+      assert.ok(prompt && /microphones/i.test(prompt), "list_microphones must produce a confirmation prompt");
+
+      const dummyCtx = {
+        setVisuals: () => {},
+        getVisuals: () => "",
+        setView: () => {},
+        setSongName: () => {},
+        saveSong: () => "saved",
+        loadSong: async () => "loaded",
+        listSongs: () => [],
+        searchHistory: () => "[]",
+        readTurn: () => "{}",
+        openFeedback: () => "opened",
+      };
+
+      // Missing confirmProjectTool and missing window.confirm must fail closed.
+      const noConfirmRes = await executeTool("list_microphones", {}, dummyCtx);
+      assert.match(noConfirmRes, /did not share the microphone list/i);
+
+      // Explicit denial must fail closed.
+      let prompted = "";
+      const deniedRes = await executeTool("list_microphones", {}, {
+        ...dummyCtx,
+        projectToolActor: "Producer",
+        confirmProjectTool: (msg) => {
+          prompted = msg;
+          return false;
+        },
+      });
+      assert.match(prompted, /Producer wants to see which microphones/i);
+      assert.match(deniedRes, /did not share the microphone list/i);
+
+      // Approval proceeds to device enumeration.
+      const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        writable: true,
+        value: {
+          mediaDevices: {
+            enumerateDevices: async () => [{ kind: "audioinput", deviceId: "mic-1", label: "Studio Mic" }],
+          },
+        },
+      });
+      try {
+        const approvedRes = await executeTool("list_microphones", {}, {
+          ...dummyCtx,
+          projectToolActor: "Producer",
+          confirmProjectTool: () => true,
+        });
+        assert.equal(approvedRes, "Studio Mic");
+      } finally {
+        if (prevNavDesc) Object.defineProperty(globalThis, "navigator", prevNavDesc);
+        else delete (globalThis as Record<string, unknown>).navigator;
+      }
     } finally {
       engine.init = origInit;
     }

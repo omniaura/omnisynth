@@ -84,7 +84,7 @@ export default function Listen() {
 
   async function send() {
     try {
-      const url = await share();
+      const url = await share({ toneOnly: true });
       const message = { title: store.songName(), text: `I made “${store.songName()}”. Tap to play it, then make yours.`, url };
       if (navigator.share) { await navigator.share(message); setSent("Sent!"); }
       else { await navigator.clipboard.writeText(url); setSent("Link copied. Paste it to a friend."); }
@@ -126,7 +126,7 @@ export default function Listen() {
           <Show when={heard() || remix()}><ul class="play-parts"><For each={song.tracks}>{(track, i) => <Part track={track} index={i()} />}</For></ul></Show>
           <Show when={remix()}>
             <button class="listen-hand" aria-expanded={byHand()} onClick={() => setByHand(!byHand())}>{byHand() ? "Hide the squares" : "Change it by hand"}</button>
-            <p class="listen-more">Want to sing over it? <a href="https://omnisynth.music/" target="_blank" rel="noopener">Get the free Mac app</a>
+            <p class="listen-more">Want to sing over it? <a href="https://omnisynth.music/" target="_blank" rel="noopener">Get the free desktop app</a>
               {" "}or <button onClick={() => setListening(false)}>open the full studio here</button>.</p>
           </Show>
         </Show>

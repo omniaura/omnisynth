@@ -13,7 +13,7 @@ import Agents from "./Agents";
  */
 
 const STAGE_HELP: Record<"perceive" | "orchestrate", string> = {
-  perceive: "Cheap multimodal model that reads your images/audio/text into a brief. Gemini Flash-Lite class works well.",
+  perceive: "Cheap multimodal model that reads your images/audio/text into a brief. Gemini Flash-Lite class works well. Audio skips this step when your producer model can hear it.",
   orchestrate: "The producer agent that calls DAW tools. Jev (typesafe/jev-router) works through Ditto Router or OpenRouter; any tool-calling model works.",
 };
 
@@ -326,7 +326,7 @@ export default function Settings() {
         <div class="modal" onClick={(e) => e.stopPropagation()} data-testid="settings-modal">
           <div class="modal-head">
             <h2>Settings</h2>
-            <Show when={bridge()?.platform === "darwin"}>
+            <Show when={bridge()?.version}>
               <span class="muted">OmniSynth {bridge()?.version}</span>
             </Show>
             <button class="btn-icon" onClick={() => store.setSettingsOpen(false)} title="Close" data-testid="settings-close">
@@ -348,7 +348,7 @@ export default function Settings() {
                     Rescan
                   </button>
                 </div>
-                <p class="muted">Models running on this Mac and gateways other tools are set up to use.</p>
+                <p class="muted">Models running on this computer and gateways other tools are set up to use.</p>
                 <ul class="detect-list">
                   <For each={detected()}>
                     {(p) => (

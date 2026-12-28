@@ -75,6 +75,11 @@ describe("tunings", () => {
     for (let i = 0; i < 12; i++) assert.equal(pitchTable("minor", parseTuning("24-edo"))[i], i * 100);
   });
 
+  test("a cent list longer than twelve plays its pitch nearest to each name", () => {
+    const table = pitchTable("maqam_bayati", parseTuning({ cents: [0, 55, 110, 205, 310, 395, 505, 610, 705, 790, 815, 905, 1010, 1105] }));
+    assert.deepEqual(table, [0, 110, 205, 310, 395, 505, 610, 705, 790, 905, 1010, 1105]);
+  });
+
   test("a custom cent list overrides the scale and gives each pitch a name", () => {
     const tuning = parseTuning({ cents: [0, 50, 100, 350, 700] });
     const table = pitchTable("maqam_bayati", tuning);
@@ -192,8 +197,8 @@ describe("UI, Producer and CLI parity", () => {
 
   test("the panel edits through the shared engine call with undo", () => {
     const panel = readFileSync("src/components/TuningControl.tsx", "utf8");
-    assert.match(panel, /editTone\(\(\) => engine\.setTuning\(value\)\)/);
-    for (const field of ["system", "a4Hz", "edo", "cents"]) assert.ok(panel.includes(`change({ ${field}:`), field);
+    assert.match(panel, /editTone\(\(\) => engine\.setTuning\(\{ \[field\]: value \}\)\)/);
+    for (const field of ["system", "a4Hz", "edo", "cents"]) assert.ok(panel.includes(`change("${field}",`), field);
     assert.match(readFileSync("src/components/Transport.tsx", "utf8"), /<ScaleOptions \/>[\s\S]*<TuningControl \/>/);
   });
 });

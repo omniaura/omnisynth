@@ -83,7 +83,7 @@ export function formatDoctor(r: DoctorReport): string {
     `renderer:     ${renderer}`,
     `render page:  ${r.renderPage.built ? "built" : r.renderPage.source ? "builds on first render" : "MISSING"} · ${r.renderPage.path}`,
     `sample cache: ${r.sampleCache}`,
-    `ffmpeg:       ${r.ffmpeg ?? "not found (analyze reads WAV only; brew install ffmpeg for other formats)"}`,
+    `ffmpeg:       ${r.ffmpeg ?? `not found (analyze reads WAV only; ${process.platform === "win32" ? "winget install Gyan.FFmpeg" : "brew install ffmpeg"} for other formats)`}`,
     r.problems.length ? `problems:\n${r.problems.map((p) => `  - ${p}`).join("\n")}` : "status:       ready",
   ].join("\n");
 }

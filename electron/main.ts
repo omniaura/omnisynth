@@ -1,12 +1,13 @@
 import { cleanupProjectWaveExports, exportProjectWave, exportSong, parseSongExport, hasActiveProjectWaveExport } from "./project-wave";
-import { createUpdates } from "./updates";
+import { createDownloadUpdates, createUpdates, readWindowsUpdateFeed, RELEASE_DOWNLOADS } from "./updates";
 import { app, autoUpdater, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
 import { mkdirSync, readFileSync, existsSync, writeSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { writeOutputFileAtomic } from "../cli/fs-safe";
-import { applyCliLink, planCliLink } from "./cli-link";
+import { addToWindowsPath, applyCliLink, planCliLink } from "./cli-link";
 import { dittoApiBase, dittoRouterBase } from "../shared/ditto-cli-login";
+import { validateDeviceVerificationUrl } from "../shared/http";
 import { errorMessage } from "../shared/errors";
 import type { Attachment, ChatRequest, ProviderId } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
@@ -54,12 +55,15 @@ import {
   MAX_SECRET_VALUE_CHARS,
   MAX_TOTAL_ATTACHMENT_BYTES,
   parseGenerateDeepLink,
+  parseSafeBase64Attachment,
   readRegularFileBounded,
+  resolveProtectedDefaultUserDataDirs,
   resolveTrustedDefaultUserDataDir,
   resolveTrustedDevServerUrl,
   resolveTrustedQaPort,
   resolveTrustedUserHome,
   sanitizeSuggestedFilename,
+  SCRUBBED_PACKAGED_DESKTOP_ENV_VARS,
   SCRUBBED_PACKAGED_ENV_VARS,
   setQaCredentialsIsolated,
   shouldExposeQaDebugHandle,
@@ -108,8 +112,15 @@ if (app.isPackaged || cliMode) {
   for (const key of SCRUBBED_PACKAGED_ENV_VARS) {
     delete process.env[key];
   }
+  if (app.isPackaged && !cliMode) {
+    for (const key of SCRUBBED_PACKAGED_DESKTOP_ENV_VARS) {
+      delete process.env[key];
+    }
+  }
   for (const key of Object.keys(process.env)) {
-    if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/i.test(key) || /^BASH_FUNC_/i.test(key)) delete process.env[key];
+    if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/i.test(key) || /^BASH_FUNC_/i.test(key) || /^OTEL_/i.test(key)) {
+      delete process.env[key];
+    }
   }
   // Reject child-process launcher, extension, V8, and sandbox/SOP-weakening Chromium flags
   // fail-closed before any browser/utility/renderer child process or profile state initializes.
@@ -128,13 +139,13 @@ if (app.isPackaged || cliMode) {
 // Keep the keychain service, Chromium profile and instance lock independent of
 // Ditto and of the Electron executable used during development.
 app.setName("OmniSynth");
+// Match the installer's shortcut, so Windows groups the window with the pinned icon.
+if (process.platform === "win32") app.setAppUserModelId("com.omniaura.omnisynth");
 // Derive the canonical OS default profile path from `os.userInfo().homedir` (and also protect
 // `app.getPath("appData")`) so caller-supplied `--user-data-dir`, `XDG_CONFIG_HOME`, or `HOME`
 // cannot spoof `defaultUserData` to bypass `isDisposableQaProfileDir` or split `requestSingleInstanceLock()`.
-const appDataDefaultUserData = join(app.getPath("appData"), "OmniSynth");
 const defaultUserData = resolveTrustedDefaultUserDataDir({ appDataPath: app.getPath("appData") });
-const protectedDefaultUserDataDirs =
-  appDataDefaultUserData === defaultUserData ? [defaultUserData] : [defaultUserData, appDataDefaultUserData];
+const protectedDefaultUserDataDirs = resolveProtectedDefaultUserDataDirs({ appDataPath: app.getPath("appData") });
 const launchServicesManaged = isLaunchServicesManagedProcess();
 const rawQaUserData = process.env.OMNISYNTH_QA_USER_DATA_DIR;
 const resolvedQaUserData =
@@ -347,7 +358,7 @@ function createWindow(): void {
     minHeight: 640,
     backgroundColor: "#0a0a0f",
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
-    trafficLightPosition: { x: 14, y: 14 },
+    trafficLightPosition: { x: 16, y: 17 },
     webPreferences: {
       preload: join(__dirname, "preload.cjs"),
       // Only a verified disposable QA profile (distinct from the default userData dir and without
@@ -579,9 +590,10 @@ function parseAgentRun(raw: unknown): AgentRunRequest {
       if ((entry.kind !== "image" && entry.kind !== "audio") || typeof entry.data !== "string") return [];
       const mime = sanitizeAttachmentMime(entry.kind, typeof entry.mime === "string" ? entry.mime : "");
       if (!mime) return [];
-      bytes += entry.data.length;
-      if (bytes > MAX_TOTAL_ATTACHMENT_BYTES * 1.4) return [];
-      return [{ kind: entry.kind, mime, data: entry.data }];
+      const parsed = parseSafeBase64Attachment(entry.data);
+      if (!parsed || bytes + parsed.bytes > MAX_TOTAL_ATTACHMENT_BYTES) return [];
+      bytes += parsed.bytes;
+      return [{ kind: entry.kind, mime, data: parsed.data }];
     }),
   };
 }
@@ -868,19 +880,14 @@ function registerIpc(): void {
       assertPackagedQaDittoAllowed();
       await deviceLogin((code) => {
         if (!e.sender.isDestroyed()) e.sender.send(IPC.dittoLoginCode, code);
-        // Only open a credential-free https verification page; never another scheme from a network response.
+        // Only open a verified Ditto verification page matching the configured API origin.
         try {
-          const v = new URL(code.verification_url);
-          if (
-            !isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed }) &&
-            v.protocol === "https:" &&
-            !v.username &&
-            !v.password
-          ) {
-            void shell.openExternal(code.verification_url);
+          const safeUrl = validateDeviceVerificationUrl(code.verification_url, dittoApiBase());
+          if (!isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) {
+            void shell.openExternal(safeUrl);
           }
         } catch {
-          /* malformed URL: the code is still shown in Settings */
+          /* malformed or untrusted URL: the code is still shown in Settings */
         }
       });
       return { ok: true };
@@ -996,6 +1003,23 @@ async function installCliCommand(): Promise<void> {
     await dialog.showMessageBox({ type: "info", message: "The omnisynth command ships with the packaged app.", detail: "From a source checkout, run: bun cli/omnisynth.mjs --help" });
     return;
   }
+  if (process.platform === "win32") {
+    const { response } = await dialog.showMessageBox({
+      type: "question", buttons: ["Install", "Cancel"], defaultId: 0, cancelId: 1,
+      message: "Install the omnisynth command?",
+      detail:
+        "OmniSynth includes `omnisynth`, a command-line tool that renders, checks and analyzes Strudel code and OmniSynth songs headlessly with this app's own engine, and drives the open app. It is handy in a terminal and for coding agents.\n\n" +
+        `This adds one folder to your user PATH:\n  ${join(process.resourcesPath, "bin")}\n\nUninstalling OmniSynth removes it.`,
+    });
+    if (response !== 0) return;
+    try {
+      const result = await addToWindowsPath(process.resourcesPath);
+      await dialog.showMessageBox({ type: "info", message: result === "present" ? "The omnisynth command is already installed." : "Installed the omnisynth command.", detail: "Open a new terminal, then try:\n  omnisynth doctor\n  omnisynth --help" });
+    } catch (err) {
+      await dialog.showMessageBox({ type: "error", message: "Could not install the omnisynth command.", detail: `${errorMessage(err)}\n\nAdd this folder to your PATH yourself:\n  ${join(process.resourcesPath, "bin")}` });
+    }
+    return;
+  }
   if (launcher.startsWith("/Volumes/") || launcher.includes("/AppTranslocation/")) {
     await dialog.showMessageBox({ type: "warning", message: "Move OmniSynth to Applications first.", detail: "The command links into this copy of the app, so it must not run from a disk image or a temporary location." });
     return;
@@ -1028,30 +1052,42 @@ async function installCliCommand(): Promise<void> {
 }
 
 let updateLabel = "";
-let checkUpdates: ReturnType<typeof createUpdates> | null = null;
+let checkUpdates: ((userInitiated?: boolean) => void) | null = null;
 
 function installMenu(): void {
-  if (process.platform !== "darwin") return;
-  const enabled = app.isPackaged && !qaUserData && !qaPort && process.arch === "arm64" &&
+  const mac = process.platform === "darwin";
+  const windows = process.platform === "win32";
+  if (!mac && !windows) return;
+  const enabled = app.isPackaged && !qaUserData && !qaPort && process.arch === (mac ? "arm64" : "x64") &&
     JSON.parse(readFileSync(join(app.getAppPath(), "package.json"), "utf8")).updatesEnabled === true;
-  const check = enabled ? createUpdates(autoUpdater, app.getVersion(), (text) => {
+  const setLabel = (text: string) => {
     const item = Menu.getApplicationMenu()?.getMenuItemById("updates");
     if (item) item.label = text;
     updateLabel = text;
     if (win && !win.isDestroyed()) win.webContents.send(IPC.updateStatus, text);
-  }, async (options) => (await dialog.showMessageBox(options)).response) : null;
+  };
+  const show = async (options: Electron.MessageBoxOptions) => (await dialog.showMessageBox(options)).response;
+  const check = !enabled ? null
+    : mac ? createUpdates(autoUpdater, app.getVersion(), setLabel, show)
+    : createDownloadUpdates(async () => {
+        const response = await net.fetch(`${RELEASE_DOWNLOADS}/windows-x64.json`, { bypassCustomProtocolHandlers: true, credentials: "omit", signal: AbortSignal.timeout(30_000) });
+        return readWindowsUpdateFeed(response);
+      }, app.getVersion(), setLabel, show, (url) => shell.openExternal(url));
+  const appItems: MenuItemConstructorOptions[] = [
+    { label: "Download Latest Release…", visible: !!check, click: () => {
+      void shell.openExternal("https://github.com/omniaura/omnisynth/releases/latest").catch(() =>
+        dialog.showErrorBox("Couldn’t open your browser", "Visit github.com/omniaura/omnisynth/releases/latest"));
+    } },
+    { id: "updates", label: "Check for Updates…", visible: !!check, click: () => void check?.(true) },
+    { type: "separator" },
+    { label: "Install 'omnisynth' Command in PATH…", click: () => void installCliCommand() },
+  ];
   const template: MenuItemConstructorOptions[] = [
-    {
+    ...(mac ? [{
       label: app.name,
       submenu: [
         { role: "about" },
-        { label: "Download Latest Release…", visible: !!check, click: () => {
-          void shell.openExternal("https://github.com/omniaura/omnisynth/releases/latest").catch(() =>
-            dialog.showErrorBox("Couldn’t open your browser", "Visit github.com/omniaura/omnisynth/releases/latest"));
-        } },
-        { id: "updates", label: "Check for Updates…", visible: !!check, click: () => check?.(true) },
-        { type: "separator" },
-        { label: "Install 'omnisynth' Command in PATH…", click: () => void installCliCommand() },
+        ...appItems,
         { type: "separator" },
         { role: "services" },
         { type: "separator" },
@@ -1061,26 +1097,26 @@ function installMenu(): void {
         { type: "separator" },
         { role: "quit" },
       ],
-    },
+    } satisfies MenuItemConstructorOptions] : []),
     { label: "File", submenu: [
       ...[
-        ["New Project", "Command+N", "new"],
-        ["Open Project…", "Command+O", "open"],
-        ["Import Share Link…", "Command+Shift+O", "import"],
-        ["Save Project…", "Command+S", "save"],
-        ["Share Project…", "Command+Shift+S", "share"],
+        ["New Project", "CommandOrControl+N", "new"],
+        ["Open Project…", "CommandOrControl+O", "open"],
+        ["Import Share Link…", "CommandOrControl+Shift+O", "import"],
+        ["Save Project…", "CommandOrControl+S", "save"],
+        ["Share Project…", "CommandOrControl+Shift+S", "share"],
       ].map(([label, accelerator, action]) => ({
         label, accelerator, click: () => {
           if (win && !win.isDestroyed()) win.webContents.send(IPC.projectAction, action);
         },
       })),
-      { type: "separator" }, { role: "close" },
+      { type: "separator" }, { role: mac ? "close" : "quit" },
     ] },
     {
       label: "Edit",
       submenu: [
-        { label: "Undo", accelerator: "Command+Z", click: () => { if (win && !win.isDestroyed()) win.webContents.send(IPC.projectHistory, "undo"); } },
-        { label: "Redo", accelerator: "Command+Shift+Z", click: () => { if (win && !win.isDestroyed()) win.webContents.send(IPC.projectHistory, "redo"); } },
+        { label: "Undo", accelerator: "CommandOrControl+Z", click: () => { if (win && !win.isDestroyed()) win.webContents.send(IPC.projectHistory, "undo"); } },
+        { label: "Redo", accelerator: "CommandOrControl+Shift+Z", click: () => { if (win && !win.isDestroyed()) win.webContents.send(IPC.projectHistory, "redo"); } },
         { type: "separator" },
         { role: "cut" },
         { role: "copy" },
@@ -1092,6 +1128,7 @@ function installMenu(): void {
     },
     { role: "viewMenu" },
     { role: "windowMenu" },
+    ...(windows ? [{ label: "Help", submenu: [...appItems, { type: "separator" }, { role: "about" }] } satisfies MenuItemConstructorOptions] : []),
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
   if (check) {

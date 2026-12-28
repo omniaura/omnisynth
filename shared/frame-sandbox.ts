@@ -1227,6 +1227,20 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     };
     lockDisabledAddModule(workletProtoBeforeDisable);
     lockDisabledAddModule(audioWorkletProtoBeforeDisable);
+    if (audioWorkletProtoBeforeDisable) {
+      const portDesc = _ObjectGetOwnPropertyDescriptor(audioWorkletProtoBeforeDisable, "port");
+      if (portDesc && portDesc.configurable !== false) {
+        const origPortGet = portDesc.get;
+        _ObjectDefineProperty(audioWorkletProtoBeforeDisable, "port", {
+          configurable: false,
+          enumerable: portDesc.enumerable ?? true,
+          get() {
+            if (typeof origPortGet === "function") _ReflectApply(origPortGet, this, []);
+            return undefined;
+          },
+        });
+      }
+    }
   } else {
     // Harden Worklet.prototype.addModule (inherited by AudioWorklet.prototype) using the shared
     // single-fetch transitive graph guard (`shared/worklet-guard.ts`) BEFORE disabling globals.
@@ -1463,6 +1477,32 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         });
       }
     }
+    const xmlStandaloneDesc = _ObjectGetOwnPropertyDescriptor(Document.prototype, "xmlStandalone");
+    if (xmlStandaloneDesc && xmlStandaloneDesc.configurable !== false) {
+      _ObjectDefineProperty(Document.prototype, "xmlStandalone", {
+        configurable: false,
+        enumerable: xmlStandaloneDesc.enumerable ?? true,
+        get() {
+          return false;
+        },
+        set() {
+          throw new _Error(`Document.prototype.xmlStandalone is disabled in ${label}.`);
+        },
+      });
+    }
+    const xmlVersionDesc = _ObjectGetOwnPropertyDescriptor(Document.prototype, "xmlVersion");
+    if (xmlVersionDesc && xmlVersionDesc.configurable !== false) {
+      _ObjectDefineProperty(Document.prototype, "xmlVersion", {
+        configurable: false,
+        enumerable: xmlVersionDesc.enumerable ?? true,
+        get() {
+          return null;
+        },
+        set() {
+          throw new _Error(`Document.prototype.xmlVersion is disabled in ${label}.`);
+        },
+      });
+    }
   }
   if (typeof Element !== "undefined") {
     for (const elMethod of ["requestFullscreen", "webkitRequestFullscreen", "webkitRequestFullScreen", "requestPointerLock", "ariaNotify"] as const) {
@@ -1486,6 +1526,69 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
         enumerable: attachShadowDesc.enumerable ?? true,
         value() {
           throw new _Error(`${label} disables Element.prototype.attachShadow().`);
+        },
+      });
+    }
+    // Disable ARIAMixin element-reflection accessors (`ariaActionsElements`, `ariaControlsElements`, etc.)
+    // because Blink stores element references in internal C++ rare-data slots that can survive
+    // content-attribute removal across reused-frame epoch resets.
+    const ariaElementProps = new _Set<string>([
+      "ariaActionsElements",
+      "ariaActiveDescendantElement",
+      "ariaControlsElements",
+      "ariaDescribedByElements",
+      "ariaDetailsElements",
+      "ariaErrorMessageElements",
+      "ariaFlowToElements",
+      "ariaLabelledByElements",
+      "ariaOwnsElements",
+    ]);
+    for (const hostInfo of [
+      { proto: Element.prototype as unknown as Record<string, unknown>, name: "Element" },
+      ...(typeof ElementInternals !== "undefined" && ElementInternals?.prototype
+        ? [{ proto: ElementInternals.prototype as unknown as Record<string, unknown>, name: "ElementInternals" }]
+        : []),
+    ]) {
+      for (const propName of _ObjectGetOwnPropertyNames(hostInfo.proto)) {
+        if (/^aria.*Elements?$/.test(propName)) _ReflectApply(_SetAdd, ariaElementProps, [propName]);
+      }
+      for (const propName of ariaElementProps) {
+        const desc = _ObjectGetOwnPropertyDescriptor(hostInfo.proto, propName);
+        if (desc && desc.configurable !== false) {
+          _ObjectDefineProperty(hostInfo.proto, propName, {
+            configurable: false,
+            enumerable: desc.enumerable ?? true,
+            get() {
+              return null;
+            },
+            set() {
+              throw new _Error(`${hostInfo.name}.prototype.${propName} is disabled in ${label}.`);
+            },
+          });
+        }
+      }
+    }
+  }
+  // Disable `HTMLOrSVGElement.nonce` on HTMLElement/SVGElement/MathMLElement prototypes because
+  // WHATWG CSP nonce hiding stores arbitrary strings in an internal C++ slot without creating a
+  // `nonce` content attribute, allowing unbounded cross-epoch covert channels on baseline DOM nodes.
+  for (const ctorInfo of [
+    { ctor: typeof HTMLElement === "function" ? HTMLElement : undefined, name: "HTMLElement" },
+    { ctor: typeof SVGElement === "function" ? SVGElement : undefined, name: "SVGElement" },
+    { ctor: typeof MathMLElement === "function" ? MathMLElement : undefined, name: "MathMLElement" },
+  ]) {
+    const proto = ctorInfo.ctor?.prototype as Record<string, unknown> | undefined;
+    if (!proto) continue;
+    const nonceDesc = _ObjectGetOwnPropertyDescriptor(proto, "nonce");
+    if (nonceDesc && nonceDesc.configurable !== false) {
+      _ObjectDefineProperty(proto, "nonce", {
+        configurable: false,
+        enumerable: nonceDesc.enumerable ?? true,
+        get() {
+          return "";
+        },
+        set() {
+          throw new _Error(`${ctorInfo.name}.prototype.nonce is disabled in ${label}.`);
         },
       });
     }
@@ -3637,7 +3740,9 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
   const origWindowStatusDesc =
     _ObjectGetOwnPropertyDescriptor(target, "status") ??
     (winProtoForName ? _ObjectGetOwnPropertyDescriptor(winProtoForName, "status") : undefined);
+  const origWindowStatusGet = origWindowStatusDesc?.get;
   const origWindowStatusSet = origWindowStatusDesc?.set;
+  const origWindowStatusIsOwn = _ObjectGetOwnPropertyDescriptor(target, "status") !== undefined;
   const origDocGetSelection =
     docProtoForAnim && typeof _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getSelection")?.value === "function"
       ? (_ObjectGetOwnPropertyDescriptor(docProtoForAnim, "getSelection")!.value as (this: unknown) => unknown)
@@ -3654,6 +3759,31 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     docProtoForAnim ? _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "designMode")?.set : undefined;
   const origDocDirSet =
     docProtoForAnim ? _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "dir")?.set : undefined;
+  const docXmlStandaloneDesc = docProtoForAnim
+    ? _ObjectGetOwnPropertyDescriptor(docProtoForAnim, "xmlStandalone")
+    : undefined;
+  const origDocXmlStandaloneSet =
+    docXmlStandaloneDesc && docXmlStandaloneDesc.configurable !== false ? docXmlStandaloneDesc.set : undefined;
+  const origElementNonceSetters: Array<(this: unknown, value: string) => void> = [];
+  for (const ctorName of ["HTMLElement", "SVGElement", "MathMLElement"] as const) {
+    const ctor = target[ctorName];
+    const proto = typeof ctor === "function" ? ((ctor as { prototype?: Record<string, unknown> }).prototype ?? undefined) : undefined;
+    if (!proto) continue;
+    const d = _ObjectGetOwnPropertyDescriptor(proto, "nonce");
+    if (d && d.configurable !== false && typeof d.set === "function") {
+      origElementNonceSetters[origElementNonceSetters.length] = d.set as (this: unknown, value: string) => void;
+    }
+  }
+  const origAriaElementSetters: Array<(this: unknown, value: null) => void> = [];
+  if (elemProtoForStyle) {
+    for (const propName of _ObjectGetOwnPropertyNames(elemProtoForStyle)) {
+      if (!/^aria.*Elements?$/.test(propName)) continue;
+      const d = _ObjectGetOwnPropertyDescriptor(elemProtoForStyle, propName);
+      if (d && d.configurable !== false && typeof d.set === "function") {
+        origAriaElementSetters[origAriaElementSetters.length] = d.set as (this: unknown, value: null) => void;
+      }
+    }
+  }
   const capturedHistory =
     target.history && typeof target.history === "object" ? (target.history as Record<string, unknown>) : null;
   const historyProtoForReset =
@@ -5319,6 +5449,12 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
           }
         }
       }
+      for (let ai = 0; ai < origElementNonceSetters.length; ai++) {
+        try { _ReflectApply(origElementNonceSetters[ai], snap.node, [""]); } catch { /* ignore */ }
+      }
+      for (let ai = 0; ai < origAriaElementSetters.length; ai++) {
+        try { _ReflectApply(origAriaElementSetters[ai], snap.node, [null]); } catch { /* ignore */ }
+      }
     }
     // Clear persistent browser timeline/state stores (`performance` marks/measures/resource timings,
     // `CSS.highlights`, and `window.name`) so closures, objects, and strings from Epoch 1 cannot
@@ -5373,6 +5509,36 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
     if (origWindowNameSet) {
       try { _ReflectApply(origWindowNameSet, target, [""]); } catch { /* ignore */ }
     }
+    const ownStatusDesc = _ObjectGetOwnPropertyDescriptor(target, "status");
+    if (ownStatusDesc) {
+      const isNativeAccessor =
+        origWindowStatusSet !== undefined &&
+        ownStatusDesc.get === origWindowStatusGet &&
+        ownStatusDesc.set === origWindowStatusSet;
+      if (!isNativeAccessor) {
+        if (origWindowStatusSet && !origWindowStatusIsOwn && ownStatusDesc.configurable !== false) {
+          try { _ReflectDeleteProperty(target, "status"); } catch { /* ignore */ }
+        } else if (origWindowStatusSet && origWindowStatusIsOwn && ownStatusDesc.configurable !== false) {
+          try {
+            _ObjectDefineProperty(target, "status", {
+              get: origWindowStatusGet,
+              set: origWindowStatusSet,
+              enumerable: origWindowStatusDesc?.enumerable ?? true,
+              configurable: origWindowStatusDesc?.configurable ?? true,
+            });
+          } catch { /* ignore */ }
+        } else if (ownStatusDesc.configurable !== false || ("value" in ownStatusDesc && ownStatusDesc.writable !== false)) {
+          try {
+            _ObjectDefineProperty(target, "status", {
+              value: "",
+              writable: "value" in ownStatusDesc ? ownStatusDesc.writable : true,
+              enumerable: ownStatusDesc.enumerable,
+              configurable: ownStatusDesc.configurable,
+            });
+          } catch { /* ignore */ }
+        }
+      }
+    }
     if (origWindowStatusSet) {
       try { _ReflectApply(origWindowStatusSet, target, [""]); } catch { /* ignore */ }
     }
@@ -5402,6 +5568,9 @@ export function installScopedEventListeners(opts: InstallScopedEventListenersOpt
       }
       if (origDocDirSet) {
         try { _ReflectApply(origDocDirSet, doc, [""]); } catch { /* ignore */ }
+      }
+      if (origDocXmlStandaloneSet) {
+        try { _ReflectApply(origDocXmlStandaloneSet, doc, [false]); } catch { /* ignore */ }
       }
     }
     if (capturedHistory && origHistoryScrollRestorationSet) {

@@ -66,17 +66,16 @@ export default function Studio() {
   }
   return <section class="panel studio" aria-label="Studio">
     <div class="panel-head">
-      <h2>Play a sketch</h2>
+      <h2 title="Built in and offline, in F minor">Play a sketch</h2>
       <For each={styles}>{(style, i) =>
         <button disabled={busy()} aria-pressed={!!active() && current()?.style === style}
           onClick={() => start(style)}>{["House · 124", "Broken beat · 86", "Gallop · 7/8", "Afterglow · 122"][i()]}</button>}
       </For>
-      <span class="muted tiny">Offline · F minor</span>
-    </div>
-    <form class="brief" onSubmit={event => {event.preventDefault(); start();}}>
-      <input aria-label="Sketch keywords" maxLength={240} placeholder="Try warm dreamy house 118 bpm, no hats" value={brief()} onInput={e => setBrief(e.currentTarget.value)}/>
-      <button disabled={busy() || !brief().trim()}>Play keywords</button>
+      <form class="sketch-prompt" onSubmit={event => {event.preventDefault(); start();}}>
+      <input aria-label="Sketch keywords" maxLength={240} placeholder="Or try “warm dreamy house 118 bpm, no hats”" value={brief()} onInput={e => setBrief(e.currentTarget.value)}/>
+      <Show when={brief().trim()}><button disabled={busy()}>Play keywords</button></Show>
     </form>
+    </div>
     <Show when={active()}>{value => <>
       <div class="studio-row">
         <For each={sections}>{section =>

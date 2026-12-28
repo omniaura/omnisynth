@@ -86,8 +86,9 @@ export interface SongShape {
 }
 
 export const beatsPerBar = ([beats, unit]: [number, number]): number => {
-  const safeBeats = Number.isFinite(beats) && beats > 0 ? Math.min(32, beats) : 4;
-  const safeUnit = Number.isFinite(unit) && unit > 0 ? Math.min(32, unit) : 4;
+  const safeBeats = Number.isFinite(beats) && beats > 0 ? Math.max(1, Math.min(32, Math.round(beats))) : 4;
+  const clampedUnit = Number.isFinite(unit) && unit > 0 ? Math.max(1, Math.min(32, Math.round(unit))) : 4;
+  const safeUnit = 2 ** Math.max(0, Math.min(5, Math.round(Math.log2(clampedUnit))));
   return (safeBeats * 4) / safeUnit;
 };
 

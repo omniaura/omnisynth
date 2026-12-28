@@ -1,4 +1,72 @@
 import type { AutoUpdater, MessageBoxOptions } from "electron";
+import { readBoundedResponseJson } from "../shared/http.ts";
+
+export const RELEASE_DOWNLOADS = "https://github.com/omniaura/omnisynth/releases/latest/download";
+export const WINDOWS_INSTALLER = "OmniSynth-windows-x64.exe";
+export const MAX_UPDATE_FEED_BYTES = 64 * 1024;
+
+/** Parse a Windows update feed response with HTTPS verification and a hard byte cap. */
+export async function readWindowsUpdateFeed(response: Response, maxBytes = MAX_UPDATE_FEED_BYTES): Promise<unknown> {
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  if (response.url && URL.parse(response.url)?.protocol !== "https:") {
+    throw new Error("Update feed redirected to a non-HTTPS URL");
+  }
+  return readBoundedResponseJson(response, maxBytes);
+}
+
+/** True when `next` is a later stable version than `current`. */
+export function isNewerVersion(next: unknown, current: string): next is string {
+  const parse = (value: unknown) => typeof value === "string" ? /^(\d{1,9})\.(\d{1,9})\.(\d{1,9})$/.exec(value)?.slice(1).map(Number) : undefined;
+  const a = parse(next), b = parse(current);
+  if (!a || !b) return false;
+  const i = a.findIndex((part, index) => part !== b[index]);
+  return i >= 0 && a[i] > b[i];
+}
+
+/**
+ * Windows installers are not signed yet, so the app never installs one by itself.
+ * It says when a newer version exists and opens the download in the browser.
+ */
+export function createDownloadUpdates(
+  readFeed: () => Promise<unknown>,
+  version: string,
+  setLabel: (text: string) => void,
+  show: (options: MessageBoxOptions) => Promise<number>,
+  open: (url: string) => Promise<void>,
+) {
+  let busy = false;
+  return async function check(userInitiated = false): Promise<void> {
+    if (busy) return;
+    busy = true;
+    const idle = "Check for Updates…";
+    let label = idle;
+    try {
+      setLabel("Checking for Updates…");
+      const next = (await readFeed() as { version?: unknown } | null)?.version;
+      const newer = isNewerVersion(next, version);
+      if (newer) label = `Download OmniSynth ${next}…`;
+      setLabel(label);
+      if (!userInitiated) return;
+      if (!newer) {
+        await show({ type: "info", message: "OmniSynth is up to date", detail: `You’re running ${version}.` });
+        return;
+      }
+      const choice = await show({
+        type: "info", message: `OmniSynth ${next} is available`,
+        detail: `You’re running ${version}. Your browser downloads the installer. Save your work and close OmniSynth before you run it. Your songs and settings are kept.`,
+        buttons: ["Download", "Later"], defaultId: 0, cancelId: 1,
+      });
+      if (choice === 0) await open(`${RELEASE_DOWNLOADS}/${WINDOWS_INSTALLER}`);
+    } catch {
+      setLabel(label);
+      if (userInitiated) {
+        await show({ type: "warning", message: "Couldn’t check for updates", detail: "Check your connection and try again, or visit github.com/omniaura/omnisynth/releases/latest" }).catch(() => -1);
+      }
+    } finally {
+      busy = false;
+    }
+  };
+}
 
 export function createUpdates(
   updater: AutoUpdater,

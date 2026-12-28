@@ -1,8 +1,11 @@
+import FxChain from "./FxChain";
 import { editTone } from "../lib/tone-history";
 import { projectHistory } from "../lib/history";
 import { For, Show, createEffect, createSignal, onCleanup, onMount } from "solid-js";
 import { engine, type TrackState } from "../engine/engine";
 import { store } from "../stores/app";
+import Icon from "./Icon";
+import Menu, { MenuItem } from "./Menu";
 import { INSTRUMENT_PRESETS } from "../engine/presets";
 import { MAX_EXPANDED_STEPS, parseSteps, type Step } from "../engine/patterns";
 
@@ -15,6 +18,9 @@ import { MAX_EXPANDED_STEPS, parseSteps, type Step } from "../engine/patterns";
 
 const BUTTON_GRID_MAX = 64;
 
+/** The same color a part has in the timeline and the simple view. */
+const COLORS = ["#ff8768", "#ffbc72", "#edda81", "#53d8ae", "#68bafd", "#c89bff", "#ff8fc7", "#9be36d"];
+
 function stepLabel(s: Step): string {
   if (s.rest) return "";
   if (s.hit) return "●";
@@ -22,13 +28,8 @@ function stepLabel(s: Step): string {
   return s.note ?? "";
 }
 
-function cssVar(name: string, fallback: string): string {
-  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-  return v || fallback;
-}
-
 /** Canvas strip for long patterns: velocity-shaded cells, beat ticks, locks, playhead. */
-function StepStrip(props: { track: TrackState; onToggle: (i: number) => void }) {
+function StepStrip(props: { track: TrackState; color: string; onToggle: (i: number) => void }) {
   let canvas: HTMLCanvasElement | undefined;
   let playhead: HTMLDivElement | undefined;
   const current = () => store.currentStep[props.track.id] ?? -1;
@@ -50,11 +51,7 @@ function StepStrip(props: { track: TrackState; onToggle: (i: number) => void }) 
     ctx.clearRect(0, 0, w, h);
     const n = notes.length || 1;
     const cw = w / n;
-    const accent = cssVar("--accent-primary", "#ff3366");
-    const bg = cssVar("--bg-secondary", "#12121a");
-    const border = cssVar("--border-strong", "#363648");
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, w, h);
+    const accent = props.color;
     for (let i = 0; i < n; i++) {
       const s = notes[i];
       const x = i * cw;
@@ -82,7 +79,7 @@ function StepStrip(props: { track: TrackState; onToggle: (i: number) => void }) 
         ctx.setLineDash([]);
       }
       if (i % 16 === 0) {
-        ctx.fillStyle = border;
+        ctx.fillStyle = "rgba(255,255,255,0.18)";
         ctx.fillRect(Math.floor(x), 0, 1, h);
       } else if (i % 4 === 0 && cw >= 3) {
         ctx.fillStyle = "rgba(255,255,255,0.08)";
@@ -103,6 +100,7 @@ function StepStrip(props: { track: TrackState; onToggle: (i: number) => void }) 
       void s.prob;
       void s.lock;
     }
+    void props.color;
     queueMicrotask(draw);
   });
   function placePlayhead(i: number): void {
@@ -137,10 +135,12 @@ function StepStrip(props: { track: TrackState; onToggle: (i: number) => void }) 
   );
 }
 
-function TrackRow(props: { track: TrackState }) {
+function TrackRow(props: { track: TrackState; index: number }) {
   const [editing, setEditing] = createSignal(false);
+  const [showFx, setShowFx] = createSignal(false);
   const [notesText, setNotesText] = createSignal("");
   const current = () => store.currentStep[props.track.id] ?? -1;
+  const color = () => COLORS[props.index % COLORS.length];
   const isDrum = () => props.track.isDrum;
   const dense = () => props.track.pattern.notes.length > BUTTON_GRID_MAX;
 
@@ -206,18 +206,19 @@ function TrackRow(props: { track: TrackState }) {
   }
 
   return (
-    <div class={`track ${props.track.muted ? "muted" : ""} ${props.track.solo ? "solo" : ""}`} data-testid={`track-${props.track.id}`}>
+    <div class={`track ${props.track.muted ? "muted" : ""} ${props.track.solo ? "solo" : ""}`} style={{ "--part": color() }} data-testid={`track-${props.track.id}`}>
       <div class="track-head">
         <div class="track-title">
+          <i class="track-color" />
           <input disabled={projectHistory.busy()} class="track-name" value={props.track.name} onChange={(e) => editTone(() => engine.updateTrack(props.track.id, { name: e.currentTarget.value }))} />
           <select disabled={projectHistory.busy()} class="track-instrument" value={props.track.instrument} onChange={(e) => editTone(() => engine.updateTrack(props.track.id, { instrument: e.currentTarget.value }))} title="Instrument">
             <For each={Object.keys(INSTRUMENT_PRESETS)}>{(name) => <option value={name}>{name}</option>}</For>
           </select>
         </div>
         <div class="track-controls">
-          <Show when={props.track.fx.length}>
-            <span class="badge tiny" title={props.track.fx.map((f) => f.type).join(" › ")}>fx {props.track.fx.length}</span>
-          </Show>
+          <button class="badge tiny" aria-expanded={showFx()} onClick={() => setShowFx(!showFx())} title={props.track.fx.map((f) => f.type).join(" › ") || "Add effects"} data-testid={`fx-toggle-${props.track.id}`}>
+            fx {props.track.fx.length || "+"}
+          </button>
           <Show when={props.track.modCount}>
             <span class="badge tiny mod" title="modulations">mod {props.track.modCount}</span>
           </Show>
@@ -248,18 +249,14 @@ function TrackRow(props: { track: TrackState }) {
             apply(after);
             projectHistory.record(before, after, apply, e.currentTarget);
           }} title="Pan" />
-          <span class="grid-label">
-            {props.track.pattern.notes.length}·{props.track.pattern.subdivision}
-          </span>
-          <button disabled={projectHistory.busy()} class="chip" onClick={openEditor} title="Edit pattern JSON">
-            {"{}"}
-          </button>
-          <button disabled={projectHistory.busy()} class="chip danger" onClick={() => editTone(() => engine.removeTrack(props.track.id))} title="Remove track">
-            ×
-          </button>
+          <Menu label={`More for ${props.track.name}`} align="end" class="btn-icon small" trigger={<Icon name="more" size={16} />}>
+            <div class="menu-note">{props.track.pattern.notes.length} steps of {props.track.pattern.subdivision}</div>
+            <MenuItem disabled={projectHistory.busy()} onClick={openEditor}>Edit pattern as JSON</MenuItem>
+            <MenuItem danger disabled={projectHistory.busy()} onClick={() => editTone(() => engine.removeTrack(props.track.id))}>Remove track</MenuItem>
+          </Menu>
         </div>
       </div>
-      <Show when={!dense()} fallback={<StepStrip track={props.track} onToggle={toggleStep} />}>
+      <Show when={!dense()} fallback={<StepStrip track={props.track} color={color()} onToggle={toggleStep} />}>
         <div class="steps" style={{ "--count": props.track.pattern.notes.length }}>
           <For each={props.track.pattern.notes}>
             {(step, i) => (
@@ -272,6 +269,9 @@ function TrackRow(props: { track: TrackState }) {
             )}
           </For>
         </div>
+      </Show>
+      <Show when={showFx()}>
+        <FxChain target={props.track.id} />
       </Show>
       <Show when={editing()}>
         <div class="pattern-editor">
@@ -292,6 +292,12 @@ function TrackRow(props: { track: TrackState }) {
 
 export default function TrackList() {
   const song = store.song;
+  const [showMaster, setShowMaster] = createSignal(false);
+
+  async function openMaster(): Promise<void> {
+    await engine.init(false);
+    setShowMaster(!showMaster());
+  }
 
   async function addEmptyTrack(): Promise<void> {
     await engine.init();
@@ -307,21 +313,27 @@ export default function TrackList() {
         <h2>Tracks</h2>
         <span class="muted">{song.tracks.length}</span>
         <div class="spacer" />
+        <button class="btn-ghost small" aria-expanded={showMaster()} onClick={() => void openMaster()} data-testid="fx-toggle-master">
+          Master fx{song.masterFx.length ? ` ${song.masterFx.length}` : ""}
+        </button>
         <button disabled={projectHistory.busy()} class="btn-ghost small" onClick={() => void addEmptyTrack().catch((error) => store.showToast(error instanceof Error ? error.message : String(error)))} data-testid="add-track">
           + Track
         </button>
       </div>
+      <Show when={showMaster()}>
+        <FxChain target="master" />
+      </Show>
       <Show
         when={song.tracks.length > 0}
         fallback={
           <div class="empty">
             <p>No tracks yet.</p>
-            <p class="muted">Describe a track, drop in reference images or a song, and hit Generate — or add a track and draw steps.</p>
+            <p class="muted">Tell the Producer what you want to hear, or add a track and draw the steps yourself.</p>
           </div>
         }
       >
         <div class="track-list">
-          <For each={song.tracks}>{(t) => <TrackRow track={t} />}</For>
+          <For each={song.tracks}>{(t, i) => <TrackRow track={t} index={i()} />}</For>
         </div>
       </Show>
     </section>

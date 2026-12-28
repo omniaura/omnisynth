@@ -6,6 +6,8 @@
  */
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { request as httpRequest } from "node:http";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { discoveryPath } from "../shared/bridge-discovery.ts";
 import { assertSafePathSegment } from "../shared/http.ts";
 import { redactSecrets } from "../shared/redact.ts";
@@ -40,7 +42,11 @@ export interface BridgeStatus {
 }
 
 function installedApp(): string | null {
-  const candidates = process.platform === "darwin" ? ["/Applications/OmniSynth.app", `${process.env.HOME}/Applications/OmniSynth.app`] : [];
+  const candidates = process.platform === "darwin"
+    ? ["/Applications/OmniSynth.app", `${process.env.HOME}/Applications/OmniSynth.app`]
+    : process.platform === "win32"
+      ? [join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "Programs", "omnisynth", "OmniSynth.exe")]
+      : [];
   return candidates.find((p) => existsSync(p)) ?? null;
 }
 
@@ -166,7 +172,7 @@ export function readDiscovery(): Discovery | null {
 export async function bridgeStatus(): Promise<BridgeStatus> {
   const file = discoveryPath();
   const d = readDiscovery();
-  const home = process.env.HOME?.replace(/[/\\]+$/, "");
+  const home = (process.platform === "win32" ? process.env.USERPROFILE : process.env.HOME)?.replace(/[/\\]+$/, "");
   const displayFile = home && (file === home || file.startsWith(`${home}/`) || file.startsWith(`${home}\\`)) ? `~${file.slice(home.length)}` : file;
   const base: BridgeStatus = { discoveryFile: displayFile, discovered: Boolean(d), running: false, installedApp: installedApp() };
   if (!d) return { ...base, error: "OmniSynth is not running (no bridge discovery file)." };

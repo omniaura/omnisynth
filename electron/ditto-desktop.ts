@@ -61,7 +61,9 @@ export function detectDittoDesktop(): DittoDesktopInstall | null {
     const secret = join(userdata, "secrets", "ditto-account.bin");
     if (existsSync(secret)) {
       try {
-        const parsed: unknown = JSON.parse(readRegularFileBounded(secret, MAX_DITTO_ACCOUNT_BYTES, { noFollow: true }).toString("utf8"));
+        const parsed: unknown = JSON.parse(
+          readRegularFileBounded(secret, MAX_DITTO_ACCOUNT_BYTES, { noFollow: true, noFollowAncestors: true }).toString("utf8"),
+        );
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
           const rec = parsed as Record<string, unknown>;
           const apiKey = typeof rec.apiKey === "string" && rec.apiKey.trim() ? rec.apiKey : undefined;

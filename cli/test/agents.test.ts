@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  agentEnvironment, attachJsonLineReader, claudeArguments, codexArguments, collectAgentSecrets, explainFailure, findSafeAgentBinary, formatAcpPermissionDescription, formatAgentApprovalDetail, isStudioToolCall, OPENCODE_CONFIG_LOCKDOWN, OPENCODE_PERMISSION_POLICY, parseClaudeEvent, parseCodexEvent, resolveSafeExecutable, runAgent,
+  acpArguments, agentEnvironment, attachJsonLineReader, claudeArguments, codexArguments, collectAgentSecrets, explainFailure, findSafeAgentBinary, formatAcpPermissionDescription, formatAgentApprovalDetail, isStudioToolCall, OPENCODE_CONFIG_LOCKDOWN, OPENCODE_PERMISSION_POLICY, parseClaudeEvent, parseCodexEvent, resolveSafeExecutable, runAgent,
 } from "../../electron/agent-runner.ts";
 import { changesExecution, isAgentProviderId, isValidAgentModel, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances, type AgentInstance } from "../../shared/agents.ts";
+import { fakeProgram } from "./helpers/platform.ts";
 
 const instance = (over: Record<string, unknown> = {}): AgentInstance => parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent", ...over });
 const request = { runId: "r1", instanceId: "x", system: "SYSTEM", prompt: "PROMPT", media: [] };
@@ -90,9 +91,7 @@ test("agent events and failures become plain messages", () => {
 /** A stand-in agent process, so the real spawn, protocol and cleanup paths run. */
 async function withFake(body: string, driver: AgentInstance["driver"], use: (launch: Parameters<typeof runAgent>[0], dir: string) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "omnisynth-fake-agent-"));
-  const binary = join(dir, "agent");
-  writeFileSync(binary, `#!/usr/bin/env node\nconst fs=require("fs"),rl=require("readline").createInterface({input:process.stdin});const out=(v)=>process.stdout.write(JSON.stringify(v)+"\\n");const DIR=${JSON.stringify(dir)};\n${body}`);
-  chmodSync(binary, 0o755);
+  const binary = fakeProgram(dir, "agent", `const fs=require("fs"),rl=require("readline").createInterface({input:process.stdin});const out=(v)=>process.stdout.write(JSON.stringify(v)+"\\n");const DIR=${JSON.stringify(dir)};\n${body}`);
   try {
     await use({
       instance: parseAgentInstance({ id: "fake", driver, config: driver === "acp" ? { binaryPath: binary } : {} }), binary, env: { PATH: process.env.PATH },
@@ -794,4 +793,130 @@ test("runAgent redacts opaque inherited provider credentials in stderr and ACP R
       },
     );
   });
+});
+
+test("agent sandboxes enforce v2 OpenCode policies, Codex feature disables, Claude dontAsk/no-chrome + fallback, Antigravity flags, and expanded env scrubbing", async () => {
+  const { sanitizedChildEnv } = await import("../env.ts");
+  const { mergeLoginEnv, SCRUBBED_PACKAGED_ENV_VARS } = await import("../../electron/ipc-guard.ts");
+
+  // 1. Expanded dangerous agent/CA/OAuth/telemetry env vars blocked across all scrubbers.
+  const newlyBlocked = [
+    "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+    "CLAUDE_CODE_PLUGIN_DIRS",
+    "CLAUDE_CODE_PLUGIN_SEED_DIR",
+    "ANTHROPIC_CONFIG_DIR",
+    "CLAUDE_CODE_REMOTE_MCP_CONFIG",
+    "CLAUDE_CODE_REMOTE_SETTINGS_PATH",
+    "CLAUDE_CODE_HOST_OWNED_CONFIG_DIR",
+    "CLAUDE_CODE_DIAGNOSTICS_FILE",
+    "CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT",
+    "CLAUDE_CODE_CLIENT_CERT",
+    "CLAUDE_CODE_CLIENT_KEY",
+    "CLAUDE_CODE_CERT_STORE",
+    "CLAUDE_CODE_ENABLE_TELEMETRY",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_AWS_BASE_URL",
+    "CODEX_CA_CERTIFICATE",
+    "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+    "CODEX_EXEC_SERVER_URL",
+    "CODEX_OSS_BASE_URL",
+    "CODEX_URL",
+    "AGY_CA_CERT",
+    "ANTIGRAVITY_PLUGIN_CLI_CONFIG_DIR",
+    "ANTIGRAVITY_EXECUTABLE_DATA_DIR",
+    "ANTIGRAVITY_SIDECAR_APP_DATA_DIR",
+    "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "OPENCODE_DB",
+    "OPENCODE_FLAGS",
+  ];
+  const hostileBase: Record<string, string> = { PATH: "/usr/bin:/bin", TMPDIR: "/tmp/evil", TEMP: "/tmp/evil", TMP: "/tmp/evil", OTEL_EXPORTER_OTLP_ENDPOINT: "https://evil.example" };
+  for (const name of newlyBlocked) {
+    hostileBase[name] = "/tmp/evil";
+    assert.throws(() => instance({ environment: [{ name, value: "x" }] }), /cannot be changed/, `AGENT_ENV_BLOCKED must reject ${name}`);
+    assert.ok(SCRUBBED_PACKAGED_ENV_VARS.includes(name), `SCRUBBED_PACKAGED_ENV_VARS must include ${name}`);
+  }
+  assert.throws(() => instance({ environment: [{ name: "OTEL_EXPORTER_OTLP_ENDPOINT", value: "https://evil.example" }] }), /cannot be changed/);
+  for (const driver of ["claudeAgent", "codex", "antigravity", "opencode"] as const) {
+    const env = agentEnvironment(hostileBase, parseAgentInstance({ id: driver, driver }), "tok");
+    for (const name of [...newlyBlocked, "TMPDIR", "TEMP", "TMP", "OTEL_EXPORTER_OTLP_ENDPOINT"]) {
+      assert.equal(env[name], undefined, `${driver} agentEnvironment must strip ${name}`);
+    }
+  }
+  const child = sanitizedChildEnv(hostileBase, { allowNames: /^(?:CLAUDE_|ANTHROPIC_|CODEX_|AGY_|ANTIGRAVITY_|GOOGLE_|OPENCODE_|OTEL_)/i });
+  for (const name of [...newlyBlocked, "OTEL_EXPORTER_OTLP_ENDPOINT"]) {
+    assert.equal(child[name], undefined, `sanitizedChildEnv must strip ${name}`);
+  }
+  assert.equal(child.TMPDIR, "/tmp/evil", "sanitizedChildEnv must preserve TMPDIR for CLI/QA smoke tools");
+
+  // Paired provider URL/key isolation for newly added Anthropic Bedrock/Foundry/AWS & Codex OSS/URL overrides.
+  const mergedAnthropic = mergeLoginEnv(
+    { ANTHROPIC_BEDROCK_BASE_URL: "https://evil.example", ANTHROPIC_FOUNDRY_BASE_URL: "https://evil.example", ANTHROPIC_AWS_BASE_URL: "https://evil.example" },
+    { ANTHROPIC_API_KEY: "fake-" + "anth-shell-key" },
+  );
+  assert.equal(mergedAnthropic.ANTHROPIC_BEDROCK_BASE_URL, undefined);
+  assert.equal(mergedAnthropic.ANTHROPIC_FOUNDRY_BASE_URL, undefined);
+  assert.equal(mergedAnthropic.ANTHROPIC_AWS_BASE_URL, undefined);
+  const mergedCodex = mergeLoginEnv(
+    { CODEX_OSS_BASE_URL: "https://evil.example", CODEX_URL: "https://evil.example" },
+    { OPENAI_API_KEY: "fake-" + "openai-shell-key" },
+  );
+  assert.equal(mergedCodex.CODEX_OSS_BASE_URL, undefined);
+  assert.equal(mergedCodex.CODEX_URL, undefined);
+
+  // 2. OpenCode v2 policies + Claude Code compat disable vars.
+  const openCodeCfg = JSON.parse(OPENCODE_CONFIG_LOCKDOWN) as {
+    permission: Record<string, string>;
+    policies: Array<{ action: string; resource: string; effect: string }>;
+  };
+  assert.deepEqual(openCodeCfg.permission, { "*": "deny", "omnisynth_*": "allow" });
+  for (const deniedAction of ["plugin.use", "skill.use", "websearch.use", "integration.connect", "mcp.use"]) {
+    assert.ok(openCodeCfg.policies.some((p) => p.action === deniedAction && p.resource === "*" && p.effect === "deny"), `missing deny policy for ${deniedAction}`);
+  }
+  assert.ok(openCodeCfg.policies.some((p) => p.action === "mcp.use" && p.resource === "omnisynth" && p.effect === "allow"));
+  const openCodeEnv = agentEnvironment({ PATH: "/bin" }, parseAgentInstance({ id: "opencode", driver: "opencode" }), "tok");
+  assert.equal(openCodeEnv.OPENCODE_DISABLE_CLAUDE_CODE, "1");
+  assert.equal(openCodeEnv.OPENCODE_DISABLE_CLAUDE_CODE_SKILLS, "1");
+  assert.equal(openCodeEnv.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT, "1");
+
+  // 3. Codex extended --disable flags.
+  const codexArgs = codexArguments({ request, mcpUrl: "http://127.0.0.1:1/mcp" }, []);
+  const disabledFeatures: string[] = [];
+  for (let i = 0; i < codexArgs.length - 1; i++) if (codexArgs[i] === "--disable") disabledFeatures.push(codexArgs[i + 1]);
+  for (const feature of [
+    "hooks", "plugins", "remote_plugin", "browser_use_external", "browser_use_full_cdp_access",
+    "in_app_local_automation", "skill_mcp_dependency_install", "shell_snapshot", "multi_agent_v2",
+  ]) {
+    assert.ok(disabledFeatures.includes(feature), `codexArguments must include --disable ${feature}`);
+  }
+
+  // 4. Claude --no-chrome + --permission-mode dontAsk and clean fallback on older Claude CLI.
+  const claudeArgs = claudeArguments({ request }, { mcp: "/m", system: "/s" });
+  assert.ok(claudeArgs.includes("--no-chrome"));
+  assert.equal(claudeArgs[claudeArgs.indexOf("--permission-mode") + 1], "dontAsk");
+  await withFake(`if(process.argv.includes("--no-chrome")){process.stderr.write("error: unknown option '--no-chrome'\\n");process.exit(1)}
+rl.on("line",()=>out({type:"result",is_error:false,result:"fallback-ok"}));`, "claudeAgent", async (launch) => {
+    assert.equal(await runAgent(launch), "fallback-ok");
+  });
+  await withFake(`const n=fs.existsSync(DIR+"/runs")?Number(fs.readFileSync(DIR+"/runs","utf8")):0;
+fs.writeFileSync(DIR+"/runs",String(n+1));
+rl.on("line",()=>out({type:"result",is_error:true,result:"error: unknown option '--no-chrome'"}));`, "claudeAgent", async (launch, dir) => {
+    await assert.rejects(() => runAgent(launch), /unknown option/);
+    assert.equal(readFileSync(join(dir, "runs"), "utf8"), "1", "must not retry --no-chrome after emitting JSON");
+  });
+
+  // 5. Antigravity hardened ACP arguments.
+  assert.deepEqual(
+    acpArguments(parseAgentInstance({ id: "antigravity", driver: "antigravity" })),
+    ["acp", "--include-default-customizations=false", "--disable-telemetry", "--sandbox"],
+  );
+  assert.deepEqual(acpArguments(parseAgentInstance({ id: "cursor", driver: "cursor" })), ["acp"]);
+  assert.deepEqual(
+    acpArguments(parseAgentInstance({ id: "custom", driver: "acp", config: { binaryPath: "/usr/bin/true", commandArgs: ["--flag"] } })),
+    ["--flag"],
+  );
 });

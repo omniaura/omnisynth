@@ -60,8 +60,11 @@ export function writeOutputFileAtomic(
   }
   mkdirSync(parent, { recursive: true });
   if (opts.baseDir !== undefined) {
-    const realBase = realpathSync(resolve(opts.baseDir));
-    const realParent = realpathSync(parent);
+    const canonical = process.platform === "win32" && typeof realpathSync.native === "function"
+      ? realpathSync.native
+      : realpathSync;
+    const realBase = canonical(resolve(opts.baseDir));
+    const realParent = canonical(parent);
     const fold = process.platform === "win32" || process.platform === "darwin";
     const normBase = fold ? realBase.toLowerCase() : realBase;
     const normParent = fold ? realParent.toLowerCase() : realParent;

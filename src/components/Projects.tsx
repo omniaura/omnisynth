@@ -1,7 +1,11 @@
 import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import { bridge } from "../agent/client";
 import { fresh, openProject, paste, publish, share } from "../lib/projects";
-import { exportSongFile, importSongFile } from "../lib/songs";
+import { exportSongFile, importSongFile, saveSong } from "../lib/songs";
+import { keys } from "../lib/keys";
+import DittoFiles from "./DittoFiles";
+import Icon from "./Icon";
+import Menu, { MenuItem } from "./Menu";
 import { maxBytes, readProject, site } from "../../shared/project";
 import { store } from "../stores/app";
 import { producerUrl } from "../../shared/producer";
@@ -20,6 +24,20 @@ function clearCredit() {
   history.replaceState(null, "", "/project/");
   document.title = store.songName() + " · OmniSynth";
 }
+/** The mounted project controls; lets a button elsewhere in the bar start one of their actions. */
+let act: ((name: string) => void) | undefined;
+export const projectAction = (name: string) => act?.(name);
+
+/** Credits, license and source links the browser studio has to keep in view. */
+export function WebNotice() {
+  return <div class="web-notice">
+    <Show when={store.editionProducer()}><span>Original by <a href={producerUrl(store.editionProducer())}>@{store.editionProducer()}</a></span></Show>
+    <span>Play runs project code. Only run music you trust.</span>
+    <a href="/workstation/NOTICES.txt">Licenses</a>
+    <a href="/workstation/source.tar.gz" download="omnisynth-source.tar.gz">Source · AGPLv3</a>
+  </div>;
+}
+
 export default function Projects(props: { simple?: boolean; empty?: boolean }) {
   let picker!: HTMLInputElement;
   let dialog!: HTMLDialogElement;
@@ -80,7 +98,15 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
       }
     });
   }
+  function openExport() { setExportError(""); exporter.showModal(); }
+  function saveToLibrary() {
+    const name = store.songName() || "Untitled";
+    try { saveSong(name); store.showToast(`Saved “${name}” to your library`); }
+    catch { store.showToast("Could not save song (storage unavailable or full)"); }
+  }
   onMount(() => {
+    act = action;
+    onCleanup(() => { if (act === action) act = undefined; });
     const off = bridge()?.onProjectAction?.(action);
     if (off) onCleanup(off);
     if (!web) return;
@@ -104,23 +130,28 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
     void run(() => openLanding(() => !(projectHistory.canUndo() || store.songName() !== "Untitled") || replace()));
   });
   return <div class="projects">
-    <button onClick={() => action("new")}>New</button>
-    <button onClick={() => action("open")}>Open</button>
-    <Show when={!props.simple}>
-      <button onClick={() => action("save")}>Save project</button>
-      <button onClick={() => action("import")}>Import link</button>
+    <Show when={props.simple} fallback={
+      <Menu label="Project menu" testid="project-menu" trigger={<Icon name="chevron" size={16} />}>
+        <MenuItem keys={web ? undefined : keys("N")} onClick={() => action("new")}>New</MenuItem>
+        <MenuItem keys={web ? undefined : keys("O")} onClick={() => action("open")}>Open</MenuItem>
+        <MenuItem keys={web ? undefined : keys("Shift+O")} onClick={() => action("import")}>Import link</MenuItem>
+        <hr />
+        <MenuItem keys={web ? undefined : keys("S")} onClick={() => action("save")}>Save project</MenuItem>
+        <MenuItem disabled={projectHistory.busy()} onClick={saveToLibrary}>Save to library</MenuItem>
+        <Show when={window.omnisynth?.artifacts}><DittoFiles /></Show>
+        <Show when={!web}>
+          <hr />
+          <MenuItem disabled={projectHistory.busy()} onClick={openExport} testid="export">Export</MenuItem>
+        </Show>
+      </Menu>
+    }>
+      <button onClick={() => action("new")}>New</button>
+      <button onClick={() => action("open")}>Open</button>
+      <Show when={!web && !props.empty}><button disabled={projectHistory.busy()} onClick={openExport} data-testid="export">Export</button></Show>
+      <Show when={!props.empty}><button class="btn-primary" onClick={() => action("share")}>Share</button></Show>
     </Show>
-    <Show when={!web && !props.empty}><button disabled={projectHistory.busy()} onClick={() => { setExportError(""); exporter.showModal(); }} data-testid="export">Export</button></Show>
-    <Show when={!props.empty}><button class="btn-primary" onClick={() => action("share")}>Share</button></Show>
-    <Show when={!web && !props.simple}><button style={{ "margin-left": "auto" }} onClick={() => store.setMode("simple")} data-testid="mode-simple" title="Just the song and your message">Simple view</button></Show>
-    <Show when={web}>
-      <Show when={store.editionProducer()}><span>Original by <a href={producerUrl(store.editionProducer())}>@{store.editionProducer()}</a></span></Show>
-      <span>Play runs project code. Only run music you trust.</span>
-      <a href="/workstation/NOTICES.txt">Licenses</a>
-      <a href="/workstation/source.tar.gz" download="omnisynth-source.tar.gz">Source · AGPLv3</a>
-    </Show>
-    <Show when={busy()}>Working…</Show>
-    <Show when={error()}><button class="error" onClick={() => setError("")}>{error()} ×</button></Show>
+    <Show when={busy()}><span class="projects-busy">Working…</span></Show>
+    <Show when={error()}><button class="error" title="Dismiss" onClick={() => setError("")}>{error()} ×</button></Show>
     <input hidden ref={picker} type="file" accept=".omnisynth,.json" onChange={() => {
       const file = picker.files?.[0];
       picker.value = "";
@@ -145,7 +176,7 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
       <p>{sharing() ? "Anyone with the link can play it in a browser, take it apart and make their own version. The link is a permanent copy and cannot be taken back." :
         "Paste a share.omnisynth.music project link. Only press Play or Run if you trust the code."}</p>
       <textarea aria-label="Project link" ref={field} readOnly={sharing()} placeholder="https://share.omnisynth.music/project/…" />
-      <Show when={sharing() && store.song.audioTracks.some((track) => track.clips.length)}><p>Your recorded voice stays on this Mac. The link has the beat without it.</p></Show>
+      <Show when={sharing() && store.song.audioTracks.some((track) => track.clips.length)}><p>Your recorded voice stays on this computer. The link has the beat without it.</p></Show>
       <p role="status">{message()}</p>
       <Show when={sharing() && !web}>
         <button disabled={busy()} onClick={() => void run(async () => {

@@ -17,6 +17,8 @@ import { ArgError, bool, bpmToCps, formatHelp, list, num, parseArgs, parseMeter,
 import { bridgeCall, bridgeGenerate, bridgeState, bridgeStatus, bridgeTools } from "./bridge-client.ts";
 import { inElectronMain, installPlaywrightChromium, invokeRender, openRenderHost, playwrightChromium } from "./browser.ts";
 import { doctorReport, formatDoctor } from "./doctor.ts";
+import { FX_NOTES, FX_USAGE, formatFx, formatFxTypes, fxCall } from "./fx.ts";
+import { FX_TYPES } from "../src/engine/fx.ts";
 import { compose } from "./compose.ts";
 import { saveMemory } from "./ditto.ts";
 import { checkStrudel, loadInput, renderInput, sanitizeCliText, songLength, validateSong, withSongMeter, withSongTempo, withWatchdog } from "./render.ts";
@@ -289,6 +291,17 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
     usage: "omnisynth call <tool> --args '{\"bpm\":112}' [--json]",
     summary: "run a DAW tool, e.g. omnisynth call project_link or omnisynth call get_project > song.omnisynth",
     flags: { args: { type: "string", value: "JSON", description: "tool arguments as a JSON object (default {})" }, ...common },
+    notes: "Title an untitled song with omnisynth call set_song_title --args '{\"title\":\"Laminate Cathedral\"}'. Add \"replace\":true to rename one. omnisynth state shows the title.",
+  },
+  fx: {
+    usage: FX_USAGE,
+    summary: "see and change a track's or the master's effects while the app plays",
+    flags: {
+      set: { type: "string", multiple: true, value: "NAME=VALUE", description: "a setting for add, set or replace" },
+      at: { type: "number", description: "where to add, or which index to replace (default: the end)" },
+      ...common,
+    },
+    notes: FX_NOTES,
   },
   state: { usage: "omnisynth state [--json]", summary: "the running app's compact song state (bridge GET /state)", flags: { ...common } },
   generate: {
@@ -303,7 +316,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
   },
 };
 
-const ORDER = ["studio", "render", "check", "analyze", "normalize", "mixcheck", "phone", "master", "listen", "describe", "sounds", "scales", "tuning", "compose", "remember", "doctor", "setup", "producer", "status", "tools", "call", "state", "generate"];
+const ORDER = ["studio", "render", "check", "analyze", "normalize", "mixcheck", "phone", "master", "listen", "describe", "sounds", "scales", "tuning", "compose", "remember", "doctor", "setup", "producer", "status", "tools", "call", "fx", "state", "generate"];
 
 function mainHelp(): string {
   return [
@@ -1117,6 +1130,22 @@ async function run(argv: string[]): Promise<number> {
       const r = await bridgeCall(name, args);
       if (!r.ok) throw new Fail(`${name} failed: ${r.error}`, r);
       out(json, r, () => (typeof r.result === "string" ? r.result : JSON.stringify(r.result, null, 2)));
+      return 0;
+    }
+    case "fx": {
+      if (positionals[0] === "types" && positionals.length === 1) {
+        out(json, FX_TYPES, formatFxTypes);
+        return 0;
+      }
+      const { tool, args } = fxCall(positionals, list(flags, "set"), num(flags, "at"));
+      const r = await bridgeCall(tool, args);
+      if (!r.ok) throw new Fail(`fx failed: ${r.error}`, r);
+      const text = String(r.result);
+      if (tool === "edit_fx") out(json, r, () => text);
+      else {
+        const chain = JSON.parse(text) as Parameters<typeof formatFx>[0];
+        out(json, chain, () => formatFx(chain));
+      }
       return 0;
     }
     case "state": {

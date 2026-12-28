@@ -28,8 +28,9 @@ import type { IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { homedir, userInfo } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve, sep, win32 as win32Path, posix as posixPath } from "node:path";
 import type { ChatRequest, InferenceProviderId, ProviderId } from "../shared/ipc";
+import { resolveTrustedWindowsSystemRoot } from "../cli/env.ts";
 import { assertSafePathSegment, isLoopbackServiceUrl, validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
 import {
   buildBudgetedResponse,
@@ -59,6 +60,7 @@ export const MAX_BRIDGE_INLINE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const MAX_BRIDGE_TOTAL_INLINE_BYTES = 60 * 1024 * 1024;
 /** Maximum queued/active bridge `POST /generate` and MCP `omnisynth_generate` jobs across renderer consent/generation. */
 export const MAX_QUEUED_BRIDGE_GENERATES = 2;
+export const MAX_QUEUED_BRIDGE_GENERATE_TTL_MS = 15 * 60_000;
 /** Maximum aggregate retained inline-attachment bytes across queued/active bridge generate jobs. */
 export const MAX_QUEUED_BRIDGE_INLINE_BYTES = 96 * 1024 * 1024;
 // 50 MiB of binary attachments expands to ~67 MiB of base64, fitting inside MAX_CHAT_REQUEST_BYTES (80 MiB) with framing.
@@ -153,34 +155,64 @@ export interface BridgeGenerateBudget {
 export function createBridgeGenerateBudget(
   maxQueued = MAX_QUEUED_BRIDGE_GENERATES,
   maxQueuedInlineBytes = MAX_QUEUED_BRIDGE_INLINE_BYTES,
+  opts: { ttlMs?: number; now?: () => number } = {},
 ): BridgeGenerateBudget {
-  const active = new Map<string, number>();
+  const ttlMs =
+    typeof opts.ttlMs === "number" && Number.isFinite(opts.ttlMs) && opts.ttlMs > 0
+      ? opts.ttlMs
+      : MAX_QUEUED_BRIDGE_GENERATE_TTL_MS;
+  const now = opts.now ?? Date.now;
+  const active = new Map<string, { bytes: number; expiresAt: number }>();
   let queuedBytes = 0;
+  const pruneExpired = () => {
+    const current = now();
+    for (const [id, entry] of active) {
+      if (entry.expiresAt <= current) {
+        active.delete(id);
+        queuedBytes = Math.max(0, queuedBytes - entry.bytes);
+      }
+    }
+  };
   return {
     maxQueued,
     maxQueuedInlineBytes,
-    activeCount: () => active.size,
-    queuedBytes: () => queuedBytes,
+    activeCount: () => {
+      pruneExpired();
+      return active.size;
+    },
+    queuedBytes: () => {
+      pruneExpired();
+      return queuedBytes;
+    },
     tryReserve(id, inlineBytes) {
+      pruneExpired();
       if (active.has(id)) return { ok: true };
       const bytes = Number.isFinite(inlineBytes) && inlineBytes > 0 ? Math.ceil(inlineBytes) : 0;
       if (active.size >= maxQueued) return { ok: false, reason: "queue_full" };
       if (queuedBytes + bytes > maxQueuedInlineBytes) return { ok: false, reason: "memory_budget" };
-      active.set(id, bytes);
+      active.set(id, { bytes, expiresAt: now() + ttlMs });
       queuedBytes += bytes;
       return { ok: true };
     },
     release(id) {
-      const bytes = active.get(id);
-      if (bytes === undefined) return;
+      const entry = active.get(id);
+      if (entry === undefined) return;
       active.delete(id);
-      queuedBytes = Math.max(0, queuedBytes - bytes);
+      queuedBytes = Math.max(0, queuedBytes - entry.bytes);
     },
     clear() {
       active.clear();
       queuedBytes = 0;
     },
   };
+}
+
+/** Validate and normalize an inline base64 agent attachment payload, returning exact decoded byte length. */
+export function parseSafeBase64Attachment(raw: string): { data: string; bytes: number } | null {
+  const cleaned = raw.replace(/\s+/g, "");
+  if (!cleaned || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) return null;
+  const padding = cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0;
+  return { data: cleaned, bytes: (cleaned.length / 4) * 3 - padding };
 }
 
 function readBoundedBridgeJson(
@@ -660,6 +692,11 @@ function assertNoSymlinkAncestors(filePath: string): void {
     const seg = parts[i];
     if (!seg) continue;
     cur = cur === sep ? `${sep}${seg}` : `${cur}${sep}${seg}`;
+    // Permit macOS top-level OS links (/tmp -> /private/tmp, /var -> /private/var, /etc -> /private/etc)
+    // so standard macOS temp/userData paths work while still rejecting any user-controllable symlink ancestor.
+    if (process.platform === "darwin" && (cur === "/tmp" || cur === "/var" || cur === "/etc")) {
+      continue;
+    }
     const st = lstatSync(cur);
     if (st.isSymbolicLink()) {
       throw new Error(`${basename(filePath)}: symlinked ancestor directory is not allowed`);
@@ -1005,8 +1042,16 @@ export function buildSafeLoginShellEnv(
 }
 
 const PAIRED_PROVIDER_ENV_GROUPS: readonly (readonly string[])[] = [
-  ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"],
-  ["OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY", "CODEX_API_KEY"],
+  [
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_AWS_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_MODEL",
+  ],
+  ["OPENAI_BASE_URL", "OPENAI_API_BASE", "CODEX_OSS_BASE_URL", "CODEX_URL", "OPENAI_API_KEY", "CODEX_API_KEY"],
   ["GOOGLE_GEMINI_BASE_URL", "GEMINI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
 ];
 
@@ -1252,13 +1297,13 @@ function stripMacosDataVolumePrefix(p: string): string {
 
 /**
  * Canonicalize a path even if trailing segments do not yet exist on disk by walking up to
- * the nearest existing ancestor, resolving symlinks with `realpathSync`, and re-appending
- * the non-existent suffix segments.
+ * the nearest existing ancestor, resolving symlinks (and Windows 8.3 short names via
+ * `realpathSync.native`), and re-appending the non-existent suffix segments.
  */
 function canonicalizePathOrAncestor(targetPath: string): string {
   const abs = resolve(targetPath);
   try {
-    return realpathSync(abs);
+    return realPath(abs);
   } catch {
     const suffix: string[] = [];
     let cur = abs;
@@ -1268,7 +1313,7 @@ function canonicalizePathOrAncestor(targetPath: string): string {
       suffix.unshift(basename(cur));
       cur = parent;
       try {
-        return join(realpathSync(cur), ...suffix);
+        return join(realPath(cur), ...suffix);
       } catch {
         /* keep walking up */
       }
@@ -1297,6 +1342,31 @@ export function resolveTrustedDefaultUserDataDir(opts: {
     return join(home, ".config", appName);
   }
   return join(opts.appDataPath, appName);
+}
+
+/**
+ * Compute all default `userData` locations that must never be accepted as a disposable QA profile
+ * (including both Electron's `appData` path and the OS account home's standard Roaming AppData
+ * folder on Windows).
+ */
+export function resolveProtectedDefaultUserDataDirs(opts: {
+  platform?: NodeJS.Platform;
+  trustedHome?: string;
+  appDataPath: string;
+  appName?: string;
+}): string[] {
+  const platform = opts.platform ?? process.platform;
+  const appName = opts.appName ?? "OmniSynth";
+  const home = opts.trustedHome ?? resolveTrustedUserHome();
+  const pathImpl = platform === "win32" ? win32Path : posixPath;
+  const dirs = new Set<string>([
+    resolveTrustedDefaultUserDataDir(opts),
+    pathImpl.join(opts.appDataPath, appName),
+  ]);
+  if (platform === "win32") {
+    dirs.add(win32Path.join(home, "AppData", "Roaming", appName));
+  }
+  return [...dirs];
 }
 
 function assertNoSymlinkAncestorsForPrivateDir(absDir: string, opts: { allowMissing?: boolean } = {}): void {
@@ -1439,15 +1509,21 @@ export function resolveDisposableQaProfileDir(
     resolveReal?: (p: string) => string;
     hasSecretsFile?: (dir: string) => boolean;
     isSymlink?: (p: string) => boolean;
+    platform?: NodeJS.Platform;
   } = {},
 ): string | null {
   if (typeof rawQaDir !== "string" || !rawQaDir.trim() || /[\u0000-\u001f\u007f]/.test(rawQaDir)) return null;
+  const platform = opts.platform ?? process.platform;
+  const pathImpl = platform === "win32" ? win32Path : { resolve };
+  if (platform === "win32" && (isUnsafeWindowsPath(rawQaDir) || isUnsafeWindowsPath(rawQaDir.trim()))) return null;
+  const trimmedQaDir = rawQaDir.trim();
   const defaultDirs = (Array.isArray(defaultUserDataDir) ? defaultUserDataDir : [defaultUserDataDir]).filter(
     (d): d is string => typeof d === "string" && d.trim().length > 0,
   );
   if (defaultDirs.length === 0) return null;
   const resolveReal = opts.resolveReal ?? canonicalizePathOrAncestor;
-  const qaResolved = resolve(rawQaDir.trim());
+  const qaResolved = pathImpl.resolve(trimmedQaDir);
+  if (platform === "win32" && isUnsafeWindowsPath(qaResolved)) return null;
   const isSymlinkLeaf =
     opts.isSymlink ??
     ((p: string) => {
@@ -1459,27 +1535,28 @@ export function resolveDisposableQaProfileDir(
     });
   if (isSymlinkLeaf(qaResolved)) return null;
   const qaReal = resolveReal(qaResolved);
+  if (platform === "win32" && isUnsafeWindowsPath(qaReal)) return null;
   if (qaReal !== qaResolved && isSymlinkLeaf(qaReal)) return null;
   // Reject macOS APFS volume paths (`/System/Volumes/...`, including `/System/Volumes/Data/...`
   // firmlink aliases of `/Users/...` and `/private/...`) outright as QA profile directories.
-  if (isInsideDirRaw(qaResolved, "/System/Volumes") || isInsideDirRaw(qaReal, "/System/Volumes")) {
+  if (platform !== "win32" && (isInsideDirRaw(qaResolved, "/System/Volumes", platform) || isInsideDirRaw(qaReal, "/System/Volumes", platform))) {
     return null;
   }
   const qaNormResolved = stripMacosDataVolumePrefix(qaResolved);
   const qaNormReal = stripMacosDataVolumePrefix(qaReal);
   for (const dir of defaultDirs) {
-    const defaultResolved = resolve(dir.trim());
+    const defaultResolved = pathImpl.resolve(dir.trim());
     const defaultReal = resolveReal(defaultResolved);
     if (
-      isInsideDir(qaNormResolved, defaultResolved) ||
-      isInsideDir(defaultResolved, qaNormResolved) ||
-      isInsideDir(qaNormReal, defaultReal) ||
-      isInsideDir(defaultReal, qaNormReal)
+      isInsideDir(qaNormResolved, defaultResolved, platform) ||
+      isInsideDir(defaultResolved, qaNormResolved, platform) ||
+      isInsideDir(qaNormReal, defaultReal, platform) ||
+      isInsideDir(defaultReal, qaNormReal, platform)
     ) {
       return null;
     }
   }
-  const hasSecrets = opts.hasSecretsFile ?? ((dir: string) => existsSync(resolve(dir, "secrets.json")));
+  const hasSecrets = opts.hasSecretsFile ?? ((dir: string) => existsSync(pathImpl.resolve(dir, "secrets.json")));
   if (
     hasSecrets(qaResolved) ||
     (qaReal !== qaResolved && hasSecrets(qaReal)) ||
@@ -1497,6 +1574,7 @@ export function isDisposableQaProfileDir(
     resolveReal?: (p: string) => string;
     hasSecretsFile?: (dir: string) => boolean;
     isSymlink?: (p: string) => boolean;
+    platform?: NodeJS.Platform;
   } = {},
 ): boolean {
   return resolveDisposableQaProfileDir(rawQaDir, defaultUserDataDir, opts) !== null;
@@ -1726,6 +1804,11 @@ const SENSITIVE_HOME_REL_DIRS = [
   "Library/Application Support",
 ];
 
+/** Windows keeps app data, browser profiles and tokens here. Local\\Temp stays usable, as on macOS. */
+const SENSITIVE_WINDOWS_HOME_REL_DIRS = ["AppData/Roaming", "AppData/LocalLow", "AppData/Local"];
+const ALLOWED_WINDOWS_HOME_REL_DIR = "AppData/Local/Temp";
+const SENSITIVE_WINDOWS_SYSTEM_DIRS = ["C:\\Windows", "C:\\ProgramData"];
+
 const SENSITIVE_XDG_CONFIG_SUBDIRS = ["heyditto", "omnisynth", "gh", "gcloud", "opencode", "1Password"];
 const SENSITIVE_SYSTEM_DIRS = ["/etc", "/private/etc", "/var/db", "/private/var/db", "/dev", "/private/var/run", "/var/run", "/run", "/proc", "/sys", "/System/Volumes"];
 
@@ -1745,19 +1828,20 @@ const SENSITIVE_BASENAMES = new Set([
   "id_dsa",
 ]);
 
-function isInsideDirRaw(file: string, dir: string): boolean {
-  const normFile = process.platform === "darwin" || process.platform === "win32" ? file.toLowerCase() : file;
-  const normDir = process.platform === "darwin" || process.platform === "win32" ? dir.toLowerCase() : dir;
-  const prefix = normDir.endsWith(sep) ? normDir : `${normDir}${sep}`;
+function isInsideDirRaw(file: string, dir: string, platform: NodeJS.Platform = process.platform): boolean {
+  const activeSep = platform === "win32" ? "\\" : sep;
+  const normFile = platform === "darwin" || platform === "win32" ? file.toLowerCase() : file;
+  const normDir = platform === "darwin" || platform === "win32" ? dir.toLowerCase() : dir;
+  const prefix = normDir.endsWith(activeSep) ? normDir : `${normDir}${activeSep}`;
   return normFile === normDir || normFile.startsWith(prefix);
 }
 
-function isInsideDir(file: string, dir: string): boolean {
-  if (isInsideDirRaw(file, dir)) return true;
+function isInsideDir(file: string, dir: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (isInsideDirRaw(file, dir, platform)) return true;
   const strippedFile = stripMacosDataVolumePrefix(file);
   const strippedDir = stripMacosDataVolumePrefix(dir);
   if (strippedFile !== file || strippedDir !== dir) {
-    return isInsideDirRaw(strippedFile, strippedDir);
+    return isInsideDirRaw(strippedFile, strippedDir, platform);
   }
   return false;
 }
@@ -1772,6 +1856,7 @@ export interface BridgeAttachmentPolicyOptions {
   dittoHomeDirs?: ReadonlyArray<string | undefined>;
   resolveReal?: (p: string) => string;
   isRegularFile?: (p: string) => boolean;
+  platform?: NodeJS.Platform;
 }
 
 export const SUPPORTED_BRIDGE_ATTACHMENT_EXTS: ReadonlySet<string> = new Set([
@@ -1794,21 +1879,58 @@ export const SUPPORTED_BRIDGE_ATTACHMENT_EXTS: ReadonlySet<string> = new Set([
   ".lrc",
 ]);
 
+/** Canonical path. Windows also needs the native call: it expands short names such as `APPDAT~1`. */
+function realPath(p: string): string {
+  return process.platform === "win32" && typeof realpathSync.native === "function" ? realpathSync.native(p) : realpathSync(p);
+}
+
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]|conin\$|conout\$)(?:\.|$)/i;
+
+/**
+ * Windows paths that must never be opened:
+ * - UNC shares (`\\server\share`, `//server/share`) that leak NTLM sign-in hashes
+ * - Device/extended-length namespaces (`\\?\...`, `\\.\...`)
+ * - Alternate Data Streams and drive-relative paths (any `:` other than `<drive>:\` or `<drive>:/`)
+ * - Reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, `CONIN$`, `CONOUT$`)
+ * - Segments with trailing dots or spaces (which Win32 silently strips, evading lexical folder rules)
+ */
+export function isUnsafeWindowsPath(p: string): boolean {
+  if (!p) return true;
+  // Reject UNC shares (`\\server\share`, `//server/share`, `/\server\share`, `\/server\share`),
+  // device/extended paths (`\\?\`, `\\.\`), and backslash drive-root-relative paths (`\Windows\...`).
+  if (/^[\\/]{2}|^\\/.test(p)) return true;
+  const firstColon = p.indexOf(":");
+  if (firstColon >= 0) {
+    if (!/^[a-zA-Z]:[\\/]/.test(p) || p.indexOf(":", 2) >= 0) return true;
+  }
+  const rest = firstColon === 1 ? p.slice(2) : p;
+  for (const seg of rest.split(/[\\/]/)) {
+    if (!seg || seg === "." || seg === "..") continue;
+    if (/[.\s]$/.test(seg)) return true;
+    const stripped = seg.replace(/[.\s]+$/, "");
+    if (!stripped || WINDOWS_RESERVED_DEVICE_RE.test(stripped)) return true;
+  }
+  return false;
+}
+
 function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): (candidate: string) => string | null {
-  const resolveReal = opts.resolveReal ?? ((p: string) => realpathSync(p));
+  const platform = opts.platform ?? process.platform;
+  const windows = platform === "win32";
+  const pathImpl = windows ? win32Path : { resolve, basename, sep };
+  const resolveReal = opts.resolveReal ?? realPath;
   const canonicalDir = (d: string | undefined): string | null => {
     if (!d) return null;
     try {
-      return resolveReal(resolve(d));
+      return resolveReal(pathImpl.resolve(d));
     } catch {
-      return resolve(d);
+      return pathImpl.resolve(d);
     }
   };
   const addCanonicalAndLexical = (list: string[], rawDir: string | undefined) => {
     if (!rawDir || !rawDir.trim()) return;
     const canon = canonicalDir(rawDir);
     if (canon && !list.includes(canon)) list.push(canon);
-    const lexical = resolve(rawDir);
+    const lexical = pathImpl.resolve(rawDir);
     if (!list.includes(lexical)) list.push(lexical);
   };
   const blockedAppDirs: string[] = [];
@@ -1823,16 +1945,27 @@ function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): 
       addCanonicalAndLexical(homeVariants, rawHome);
       for (const dir of homeVariants) {
         for (const sub of ["userdata", "secrets"]) {
-          addCanonicalAndLexical(blockedDittoDesktopDirs, resolve(dir, sub));
+          addCanonicalAndLexical(blockedDittoDesktopDirs, pathImpl.resolve(dir, sub));
         }
       }
     }
   }
   const blockedSysDirs: Array<{ sysDir: string; blocked: string }> = [];
-  for (const sysDir of SENSITIVE_SYSTEM_DIRS) {
+  let trustedWindowsRoot = "C:\\Windows";
+  if (windows) {
+    try {
+      trustedWindowsRoot = resolveTrustedWindowsSystemRoot();
+    } catch {
+      trustedWindowsRoot = "C:\\Windows";
+    }
+  }
+  const systemDirs = windows
+    ? [...new Set([...SENSITIVE_WINDOWS_SYSTEM_DIRS, trustedWindowsRoot, process.env.ProgramData].filter((d): d is string => Boolean(d)))]
+    : SENSITIVE_SYSTEM_DIRS;
+  for (const sysDir of systemDirs) {
     const canon = canonicalDir(sysDir) ?? sysDir;
     blockedSysDirs.push({ sysDir, blocked: canon });
-    const lexical = resolve(sysDir);
+    const lexical = pathImpl.resolve(sysDir);
     if (lexical !== canon) {
       blockedSysDirs.push({ sysDir, blocked: lexical });
     }
@@ -1846,10 +1979,13 @@ function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): 
     for (const h of opts.additionalHomes) addHome(h);
   }
   const blockedHomeRelDirs: Array<{ rel: string; blocked: string }> = [];
+  const allowedHomeDirs: string[] = [];
+  const homeRelDirs = windows ? [...SENSITIVE_HOME_REL_DIRS, ...SENSITIVE_WINDOWS_HOME_REL_DIRS] : SENSITIVE_HOME_REL_DIRS;
   for (const home of homes) {
-    for (const rel of SENSITIVE_HOME_REL_DIRS) {
-      blockedHomeRelDirs.push({ rel, blocked: canonicalDir(resolve(home, rel)) ?? resolve(home, rel) });
-      const lexicalBlocked = resolve(home, rel);
+    if (windows) addCanonicalAndLexical(allowedHomeDirs, pathImpl.resolve(home, ALLOWED_WINDOWS_HOME_REL_DIR));
+    for (const rel of homeRelDirs) {
+      blockedHomeRelDirs.push({ rel, blocked: canonicalDir(pathImpl.resolve(home, rel)) ?? pathImpl.resolve(home, rel) });
+      const lexicalBlocked = pathImpl.resolve(home, rel);
       if (lexicalBlocked !== blockedHomeRelDirs[blockedHomeRelDirs.length - 1].blocked) {
         blockedHomeRelDirs.push({ rel, blocked: lexicalBlocked });
       }
@@ -1860,11 +1996,11 @@ function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): 
   const blockedXdgDirs: Array<{ sub: string; blocked: string }> = [];
   for (const xdgConfig of xdgConfigVariants) {
     for (const sub of SENSITIVE_XDG_CONFIG_SUBDIRS) {
-      const canonSub = canonicalDir(resolve(xdgConfig, sub)) ?? resolve(xdgConfig, sub);
+      const canonSub = canonicalDir(pathImpl.resolve(xdgConfig, sub)) ?? pathImpl.resolve(xdgConfig, sub);
       if (!blockedXdgDirs.some((e) => e.blocked === canonSub)) {
         blockedXdgDirs.push({ sub, blocked: canonSub });
       }
-      const lexSub = resolve(xdgConfig, sub);
+      const lexSub = pathImpl.resolve(xdgConfig, sub);
       if (lexSub !== canonSub && !blockedXdgDirs.some((e) => e.blocked === lexSub)) {
         blockedXdgDirs.push({ sub, blocked: lexSub });
       }
@@ -1872,25 +2008,27 @@ function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): 
   }
 
   return (candidate: string): string | null => {
+    if (windows && isUnsafeWindowsPath(candidate)) return "network and device paths are blocked";
     for (const dir of blockedAppDirs) {
-      if (isInsideDir(candidate, dir)) return "access to OmniSynth application data is blocked";
+      if (isInsideDir(candidate, dir, platform)) return "access to OmniSynth application data is blocked";
     }
     for (const dir of dittoConfigDirs) {
-      if (isInsideDir(candidate, dir)) return "access to Ditto CLI configuration is blocked";
+      if (isInsideDir(candidate, dir, platform)) return "access to Ditto CLI configuration is blocked";
     }
     for (const blocked of blockedDittoDesktopDirs) {
-      if (isInsideDir(candidate, blocked)) return "access to Ditto Desktop data is blocked";
+      if (isInsideDir(candidate, blocked, platform)) return "access to Ditto Desktop data is blocked";
     }
     for (const { sysDir, blocked } of blockedSysDirs) {
-      if (isInsideDir(candidate, blocked)) return `access to system directory (${sysDir}) is blocked`;
+      if (isInsideDir(candidate, blocked, platform)) return `access to system directory (${sysDir}) is blocked`;
     }
     for (const { rel, blocked } of blockedHomeRelDirs) {
-      if (isInsideDir(candidate, blocked)) return `access to sensitive directory (~/${rel}) is blocked`;
+      if (rel === "AppData/Local" && allowedHomeDirs.some((dir) => isInsideDir(candidate, dir, platform))) continue;
+      if (isInsideDir(candidate, blocked, platform)) return `access to sensitive directory (~/${rel}) is blocked`;
     }
     for (const { sub, blocked } of blockedXdgDirs) {
-      if (isInsideDir(candidate, blocked)) return `access to sensitive config directory (${sub}) is blocked`;
+      if (isInsideDir(candidate, blocked, platform)) return `access to sensitive config directory (${sub}) is blocked`;
     }
-    const base = basename(candidate);
+    const base = pathImpl.basename(candidate);
     const lower = base.toLowerCase();
     if (base.startsWith(".")) return `access to hidden dotfiles (${base}) is blocked`;
     // Block VCS metadata directories anywhere in the path (e.g. .git/config may hold embedded credentials).
@@ -1902,8 +2040,8 @@ function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): 
     const normCandForHome = stripMacosDataVolumePrefix(candidate);
     for (const home of homes) {
       const normHome = stripMacosDataVolumePrefix(home);
-      if (isInsideDirRaw(normCandForHome, normHome) && normCandForHome.length > normHome.length) {
-        const relFromHome = normCandForHome.slice(normHome.endsWith(sep) ? normHome.length : normHome.length + 1);
+      if (isInsideDirRaw(normCandForHome, normHome, platform) && normCandForHome.length > normHome.length) {
+        const relFromHome = normCandForHome.slice(normHome.endsWith(pathImpl.sep) ? normHome.length : normHome.length + 1);
         const firstHomeSeg = relFromHome.split(/[\\/]/)[0];
         if (firstHomeSeg && firstHomeSeg.startsWith(".") && firstHomeSeg !== ".t3") {
           return `access to hidden home directory (~/${firstHomeSeg}) is blocked`;
@@ -1927,11 +2065,17 @@ export function validateBridgeAttachmentPathLexical(
   if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) {
     return { ok: false, reason: "attachment path must be a non-empty string" };
   }
-  const lexicalPath = resolve(rawPath);
+  const platform = opts.platform ?? process.platform;
+  const windows = platform === "win32";
+  if (windows && (isUnsafeWindowsPath(rawPath) || isUnsafeWindowsPath(rawPath.trim()))) {
+    return { ok: false, reason: "network and device paths are blocked" };
+  }
+  const pathImpl = windows ? win32Path : { resolve, extname };
+  const lexicalPath = pathImpl.resolve(rawPath);
   const checkPathPolicy = buildBridgeAttachmentPolicyCheck(opts);
   const blocked = checkPathPolicy(lexicalPath);
   if (blocked) return { ok: false, reason: blocked };
-  const ext = extname(lexicalPath).toLowerCase();
+  const ext = pathImpl.extname(lexicalPath).toLowerCase();
   if (!SUPPORTED_BRIDGE_ATTACHMENT_EXTS.has(ext)) {
     return { ok: false, reason: `unsupported attachment extension (${ext || "none"})` };
   }
@@ -1952,6 +2096,8 @@ export function isSameConsentedAttachmentPath(
   const normLex = stripMacosDataVolumePrefix(resolve(lexicalPath));
   const normReal = stripMacosDataVolumePrefix(resolve(realPath));
   if (normLex === normReal) return true;
+  // The canonical Windows path has the case stored on disk, which can differ from what was typed.
+  if (platform === "win32") return normLex.toLowerCase() === normReal.toLowerCase();
   if (platform === "darwin") {
     for (const prefix of ["/tmp/", "/var/"] as const) {
       if (normLex.startsWith(prefix) && `/private${normLex}` === normReal) {
@@ -1977,12 +2123,18 @@ export function resolveAllowedBridgeAttachmentPath(
   if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) {
     return { ok: false, reason: "attachment path must be a non-empty string" };
   }
-  const resolveReal = opts.resolveReal ?? ((p: string) => realpathSync(p));
+  const platform = opts.platform ?? process.platform;
+  const windows = platform === "win32";
+  if (windows && (isUnsafeWindowsPath(rawPath) || isUnsafeWindowsPath(rawPath.trim()))) {
+    return { ok: false, reason: "network and device paths are blocked" };
+  }
+  const pathImpl = windows ? win32Path : { resolve, basename };
+  const resolveReal = opts.resolveReal ?? realPath;
   const checkPathPolicy = buildBridgeAttachmentPolicyCheck(opts);
 
   // Run lexical policy checks BEFORE touching the filesystem (`realpathSync` / `openSync`) so
   // probes inside blocked sensitive directories fail identically whether or not a target exists.
-  const lexicalTarget = resolve(rawPath);
+  const lexicalTarget = pathImpl.resolve(rawPath);
   const lexicalBlocked = checkPathPolicy(lexicalTarget);
   if (lexicalBlocked) return { ok: false, reason: lexicalBlocked };
 
@@ -1990,12 +2142,12 @@ export function resolveAllowedBridgeAttachmentPath(
   try {
     real = resolveReal(lexicalTarget);
   } catch {
-    return { ok: false, reason: `attachment is not readable: ${basename(rawPath)}` };
+    return { ok: false, reason: `attachment is not readable: ${pathImpl.basename(rawPath)}` };
   }
   const realBlocked = checkPathPolicy(real);
   if (realBlocked) return { ok: false, reason: realBlocked };
 
-  const base = basename(real);
+  const base = pathImpl.basename(real);
   if (opts.resolveReal || opts.isRegularFile) {
     const checkRegular = opts.isRegularFile ?? ((p: string) => statSync(p).isFile());
     let regular = false;
@@ -2021,7 +2173,7 @@ export function resolveAllowedBridgeAttachmentPath(
     const st = fstatSync(fd);
     if (!st.isFile()) return { ok: false, reason: `attachment must be a regular file (${base})` };
     assertNoSymlinkAncestors(real);
-    if (realpathSync(real) !== real) {
+    if (realPath(real) !== real) {
       return { ok: false, reason: `attachment path changed during validation (${base})` };
     }
     const post = lstatSync(real);
@@ -2125,9 +2277,11 @@ export function extractBundledCliArgs(
     return out;
   }
   const idx = argv.indexOf(cliFlag);
-  const argCount = idx >= 0 ? argv.length - idx - 1 : 0;
+  // The Windows launchers put `--` after the flag, so Chromium stops reading switches there.
+  const start = argv[idx + 1] === "--" ? idx + 2 : idx + 1;
+  const argCount = idx >= 0 ? argv.length - start : 0;
   if (argCount > MAX_CLI_ARGS) throw new RangeError(`CLI argument count exceeds ${MAX_CLI_ARGS}`);
-  return idx >= 0 ? argv.slice(idx + 1) : [];
+  return idx >= 0 ? argv.slice(start) : [];
 }
 
 /**
@@ -2941,17 +3095,49 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "CLAUDE_CONFIG_DIR",
   "CLAUDE_CODE_SHELL",
   "CLAUDE_CODE_SHELL_PREFIX",
+  "CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT",
   "CLAUDE_CODE_TMPDIR",
   "CLAUDE_CODE_EXTRA_BODY",
+  "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+  "CLAUDE_CODE_PLUGIN_DIRS",
+  "CLAUDE_CODE_PLUGIN_SEED_DIR",
+  "CLAUDE_CODE_REMOTE_MCP_CONFIG",
+  "CLAUDE_CODE_REMOTE_SETTINGS_PATH",
+  "CLAUDE_CODE_HOST_OWNED_CONFIG_DIR",
+  "CLAUDE_CODE_DIAGNOSTICS_FILE",
+  "CLAUDE_CODE_CLIENT_CERT",
+  "CLAUDE_CODE_CLIENT_KEY",
+  "CLAUDE_CODE_CERT_STORE",
+  "CLAUDE_CODE_ENABLE_TELEMETRY",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
   "CLAUDE_SETTINGS_PATH",
   "CLAUDE_ENV_FILE",
+  "ANTHROPIC_CONFIG_DIR",
   "ANTHROPIC_CUSTOM_HEADERS",
+  "ANTHROPIC_BEDROCK_BASE_URL",
+  "ANTHROPIC_FOUNDRY_BASE_URL",
+  "ANTHROPIC_AWS_BASE_URL",
   "CODEX_HOME",
   "CODEX_SQLITE_HOME",
+  "CODEX_CA_CERTIFICATE",
+  "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+  "CODEX_EXEC_SERVER_URL",
+  "CODEX_OSS_BASE_URL",
+  "CODEX_URL",
+  "AGY_CA_CERT",
+  "ANTIGRAVITY_PLUGIN_CLI_CONFIG_DIR",
+  "ANTIGRAVITY_EXECUTABLE_DATA_DIR",
+  "ANTIGRAVITY_SIDECAR_APP_DATA_DIR",
+  "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES",
+  "GOOGLE_APPLICATION_CREDENTIALS",
   "OPENCODE_CONFIG",
   "OPENCODE_CONFIG_CONTENT",
   "OPENCODE_CONFIG_DIR",
   "OPENCODE_PERMISSION",
+  "OPENCODE_DB",
+  "OPENCODE_FLAGS",
   "ANTHROPIC_BASE_URL",
   "OPENAI_BASE_URL",
   "OPENAI_API_BASE",
@@ -3012,6 +3198,22 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "BASH_ENV",
   "ENV",
   "ZDOTDIR",
+];
+
+/**
+ * Ditto service/credential and local bridge port environment overrides scrubbed on packaged
+ * desktop launches (`app.isPackaged && !cliMode`). Bundled CLI mode keeps `DITTO_*` functional
+ * for legitimate CLI workflows.
+ */
+export const SCRUBBED_PACKAGED_DESKTOP_ENV_VARS: readonly string[] = [
+  "DITTO_API_BASE",
+  "DITTO_ROUTER_BASE",
+  "DITTO_CONFIG_DIR",
+  "DITTO_DESKTOP_HOME",
+  "DITTO_HOME",
+  "T3CODE_HOME",
+  "DITTO_API_KEY",
+  "OMNISYNTH_BRIDGE_PORT",
 ];
 
 /**

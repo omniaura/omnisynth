@@ -62,9 +62,10 @@ audio-reactive visuals.
 
 ## Tool surface
 
-Transport/song: `set_bpm`, `set_key`, `set_tuning`, `inspect_tuning`, `list_scales`, `set_time_signature`
+Transport/song: `set_song_title`, `set_bpm`, `set_key`, `set_tuning`, `inspect_tuning`, `list_scales`, `set_time_signature`
 Tracks: `add_track`, `update_track`, `remove_track`, `mute_track`
 Sound design: `create_patch`, `set_track_fx`, `set_master_fx`
+Effects chains: `get_fx`, `edit_fx` (add, remove, move, bypass, set, replace, clear, reset)
 Parameter graph: `list_params`, `set_param`, `automate_param`
 Modulation: `add_modulation`, `remove_modulation`, `set_macro`
 Structure: `create_section` (optional per-section meter/tempo), `update_section`, `set_section_pattern`, `set_arrangement`, `jump_to_section`
@@ -90,6 +91,32 @@ then the track chain set by `add_track`/`set_track_fx`. Signals/Params
 (filter frequency, wet, feedback, detune, volume…) get audio-rate handles;
 option leaves (PolySynth envelope.attack, oscillator.spread, Reverb.decay)
 go through `node.set()`. Ranges are clamped per parameter name.
+
+## Effects chains (`engine/fx.ts`, `engine/resting.ts`)
+
+`fx.ts` holds the catalog of effects with their settings and ranges, and works
+out every chain edit without touching audio. `engine.editFx(target, edit)`
+applies the plan to the running graph. The producer (`edit_fx`), the CLI
+(`omnisynth fx`) and the interface (`components/FxChain.tsx`) all call it.
+
+- An edit never restarts the instrument. Untouched effects keep playing, and
+  modulations, automations and evolution rules follow their effect to its new
+  index. They are removed when their effect is.
+- `bypass: true` in an effect's config leaves it out of the signal path, so
+  its settings stay but it is not processed.
+- Changing an effect that came with the instrument gives that track its own
+  copy, saved as `patchFx`. `reset` drops it. Choosing another instrument, or
+  redesigning the patch's effects, drops it too.
+- Tone runs a constant source for every knob. `resting.ts` writes an idle knob
+  straight into the audio parameter and unplugs its signal. The signal is
+  plugged back in when a modulation or a long ramp needs it. Code that connects
+  to `ParamHandle.signal` must call `wake()` first.
+- `node scripts/fx-bench.mjs` measures what each effect and a whole song cost
+  the audio thread, and `--compare` checks that the sound did not change.
+  `node scripts/fx-smoke.mjs` edits chains in the built app all three ways.
+
+Effects that are on still use CPU. The two reverbs and the phaser cost the most.
+Recorded audio tracks have no effects chain yet.
 
 ## Mod matrix (`engine/modulation.ts`)
 
@@ -135,8 +162,10 @@ patterns swap.
 ## Views
 
 `studio` (transport, arrangement, tracks, modulation panel, composer) and
-`visualizer` (Hydra full-window; `F`/⛶ toggles, Esc returns, cursor
-auto-hides). The agent can switch with `set_view`.
+`visualizer` (Hydra full-window; `F` toggles, Esc returns, cursor
+auto-hides). The agent can switch with `set_view`. The studio bar keeps play,
+tempo, undo and Share in reach. Everything else sits in a `Menu.tsx` popover:
+project, key/time/engine, view and settings, and one per track.
 
 
 ## Models
@@ -148,6 +177,14 @@ auto-hides). The agent can switch with `set_view`.
 
 Jev Router selects a chat model through the existing passthrough endpoint.
 The raw Jev decisions API cannot produce a tool-calling assistant reply.
+
+Audio skips Perceive when the producer model can hear it (`hearsAudio` in
+`src/agent/perceive.ts`): any Gemini model, or one whose provider model list
+declares audio input. The producer then gets every attachment plus the local
+analysis, on every turn of that run, and no brief is written. WAV and MP3 only;
+other formats, and endpoints that refuse audio, use Perceive. The bridge's
+`omnisynth_generate` and the CLI follow the same path.
+
 Frugal keeps GLM and Lavish keeps Opus. Explicit model choices take precedence.
 
 ## QA
@@ -166,6 +203,7 @@ engine and store for inspection.
 bun install
 bun run dev        # Vite + Electron with HMR
 bun run dist:unsigned  # release/OmniSynth-<version>-mac-arm64.dmg
+bun run dist:win       # release/OmniSynth-<version>-windows-x64.exe
 ```
 
 

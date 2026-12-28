@@ -85,6 +85,19 @@ function stripRemoteAudioTracks(project: Project): Project {
   return rest;
 }
 
+/**
+ * Strip unreviewed Hydra visuals and inactive Strudel code when sharing a Tone-only remix
+ * from the mobile listening view, which never displays or runs code editors.
+ */
+export function sanitizeToneShareProject(project: Project, defaultVisuals: string): Project {
+  const clean = stripRemoteAudioTracks(project);
+  return {
+    ...clean,
+    visuals: defaultVisuals,
+    strudel: { code: "", selected: false },
+  };
+}
+
 type Attribution = { handle: string; url: string; title: string };
 export async function fromLink(input: string, onEdition?: (info: Attribution) => void): Promise<Project> {
   const parsed = parseProjectLink(input);

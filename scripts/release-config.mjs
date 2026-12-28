@@ -112,6 +112,15 @@ export function releaseConfig(env, { unsigned = false } = {}) {
   return config;
 }
 
+/** Windows builds carry no certificate yet, so they are always unsigned (docs/MACOS_RELEASE.md, Windows). */
+export function windowsConfig() {
+  const config = JSON.parse(readFileSync(new URL("../electron-builder.json", import.meta.url), "utf8"));
+  config.forceCodeSigning = false;
+  config.win.icon = resolve(config.win.icon);
+  config.nsis.include = resolve(config.nsis.include);
+  return config;
+}
+
 // electron-builder's zip/notarization helpers spawn `ditto` by name. The
 // @heyditto/cli executable must never shadow Apple's archive utility.
 export function packagingEnv(env, unsigned) {

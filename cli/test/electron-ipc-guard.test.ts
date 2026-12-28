@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import type { RequestOptions as HttpsRequestOptions } from "node:https";
 import { tmpdir } from "node:os";
@@ -10,6 +10,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
+import { WINDOWS, assertMode } from "./helpers/platform.ts";
 import {
   assertSafePathSegment,
   BridgeBodyBudgetError,
@@ -366,7 +367,7 @@ test("parseEnvNullSeparated and buildLoginEnvCommand capture shell env portably,
   }
 });
 
-test("resolveSafeLoginShell requires an allowlisted executable shell and rejects arbitrary binaries", () => {
+test("resolveSafeLoginShell requires an allowlisted executable shell and rejects arbitrary binaries", { skip: WINDOWS && "Windows has no login shell; the app never resolves one there" }, () => {
   const root = mkdtempSync(join(tmpdir(), "omnisynth-shell-"));
   try {
     const execShell = join(root, "fake-sh");
@@ -487,12 +488,12 @@ test("resolveAllowedBridgeAttachmentPath blocks sensitive directories, dotfiles,
 
     const okDirect = resolveAllowedBridgeAttachmentPath(safeFile, opts);
     assert.equal(okDirect.ok, true);
-    if (okDirect.ok) assert.equal(okDirect.realPath, realpathSync(safeFile));
+    if (okDirect.ok) assert.equal(okDirect.realPath, realpathSync.native(safeFile));
 
     // Symlink to a permitted file resolves to its canonical realPath so consent displays the true target.
     const okLink = resolveAllowedBridgeAttachmentPath(symlinkToSafe, opts);
     assert.equal(okLink.ok, true);
-    if (okLink.ok) assert.equal(okLink.realPath, realpathSync(safeFile));
+    if (okLink.ok) assert.equal(okLink.realPath, realpathSync.native(safeFile));
 
     // Sensitive files and symlinks pointing to them are blocked.
     for (const blockedPath of [dotFile, secretsNamed, bridgeJson, sshKey, awsCreds, dittoCli, xdgDitto, symlinkToBridge, join(safeDir, "missing.txt"), ""]) {
@@ -859,8 +860,7 @@ test("Pass 10: Ditto endpoint privacy, device-login URL/timing bounds, noFollow 
   // 4. resolveAllowedBridgeAttachmentPath blocks /proc, /sys, password managers, browser profiles, and Group Containers.
   const mockOpts = { home: "/Users/alice", resolveReal: (p: string) => p, isRegularFile: () => true };
   for (const blocked of [
-    "/proc/self/environ",
-    "/sys/class/net/eth0/address",
+    ...(WINDOWS ? ["C:\\Windows\\System32\\config\\notes.txt", "\\\\server\\share\\notes.txt"] : ["/proc/self/environ", "/sys/class/net/eth0/address"]),
     "/Users/alice/Library/Group Containers/2BUA8C4S2C.com.1password/vault.txt",
     "/Users/alice/.config/1Password/vault.txt",
     "/Users/alice/.password-store/work.gpg",
@@ -4267,6 +4267,7 @@ test("bundled CLI launcher passes user args via env transport (preventing Electr
   // Direct appBinary invocation without env transport preserves trailing argv fallback (used by verify-macos.mjs).
   const directEnv: NodeJS.ProcessEnv = { OMNISYNTH_CLI_ARG_0: "stale" };
   assert.deepEqual(extractBundledCliArgs(["OmniSynth", "--omnisynth-cli", "--version"], directEnv), ["--version"]);
+  assert.deepEqual(extractBundledCliArgs(["OmniSynth", "--omnisynth-cli", "--", "render", "--", "-x"], {}), ["render", "--", "-x"]);
   assert.equal(Object.hasOwn(directEnv, "OMNISYNTH_CLI_ARG_0"), false);
 
   // Enforces MAX_CLI_ARGS (4096) cap on both env transport and trailing argv fallback while scrubbing all transport keys.
@@ -12174,7 +12175,7 @@ test("Pass 46: MP4 container-box recursion, SVG CDATA/viewBox/filter/CSS, frame 
   assert.match(mainSrc, /blockFilePathAttachments:\s*isPackagedQaFileReadBlocked\(/);
   assert.match(mainSrc, /if \(isPackagedQaFileReadBlocked\(\{ isPackaged: app\.isPackaged, qaPort, qaConsentAllowed \}\)\) return \[\];/);
   assert.match(mainSrc, /packagedQaBlocked:\s*isPackagedQaCapabilityBlocked\(/);
-  assert.match(mainSrc, /!isPackagedQaCapabilityBlocked\(\{ isPackaged: app\.isPackaged, qaPort, qaConsentAllowed \}\) &&\s*v\.protocol === "https:"/);
+  assert.match(mainSrc, /const safeUrl = validateDeviceVerificationUrl\(code\.verification_url, dittoApiBase\(\)\);[\s\S]*?!isPackagedQaCapabilityBlocked\(\{ isPackaged: app\.isPackaged, qaPort, qaConsentAllowed \}\)/);
 
   const bridgeSrc = readFileSync(resolve(process.cwd(), "electron", "bridge.ts"), "utf8");
   assert.match(bridgeSrc, /if \(this\.blockFilePathAttachments\)/);
@@ -13386,7 +13387,7 @@ test("Pass 49: MP4 stsd framing/hdlr/elst & Ogg Opus continuation parsers, UTF-8
     installAudioAllocationGuards();
     const scoped = installScopedEventListeners({ label: "Pass49Frame" });
 
-    // 4a. Blob/File with endings: "native" cannot use CRLF->LF differential to mark a 65535x65535 JPEG as blobRasterSafe.
+    // 4a. Blob/File with endings: "native" cannot use the host's line-ending differential to mark a 65535x65535 JPEG as blobRasterSafe.
     const decoySofAndSos = new Uint8Array([
       0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
       0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
@@ -13397,9 +13398,16 @@ test("Pass 49: MP4 stsd framing/hdlr/elst & Ogg Opus continuation parsers, UTF-8
     ]);
     const N = decoySofAndSos.length; // 23
     const soiAndCom = new Uint8Array([0xff, 0xd8, 0xff, 0xfe, 0x00, 2 + 2 * N]);
-    const evilBlob = new Blob([soiAndCom, "\\r\\n".repeat(N), decoySofAndSos, real65535Sof], { type: "image/jpeg", endings: "native" });
+    // The parts as written show the decoy. After conversion (CRLF->LF, or LF->CRLF on Windows) a decoder reaches the real SOF.
+    const paddedReal = new Uint8Array(N);
+    paddedReal.set(real65535Sof.subarray(0, 13));
+    paddedReal.set(decoySofAndSos.subarray(13), 13);
+    const parts = process.platform === "win32"
+      ? [soiAndCom, "\\n".repeat(N), paddedReal, decoySofAndSos]
+      : [soiAndCom, "\\r\\n".repeat(N), decoySofAndSos, real65535Sof];
+    const evilBlob = new Blob(parts, { type: "image/jpeg", endings: "native" });
     assert.throws(() => URL.createObjectURL(evilBlob), /rejected oversized or invalid raster image Blob/, "Blob with endings:'native' must reject 65535x65535 JPEG");
-    const evilFile = new File([soiAndCom, "\\r\\n".repeat(N), decoySofAndSos, real65535Sof], "a.jpg", { type: "image/jpeg", endings: "native" });
+    const evilFile = new File(parts, "a.jpg", { type: "image/jpeg", endings: "native" });
     assert.throws(() => URL.createObjectURL(evilFile), /rejected oversized or invalid raster image Blob/, "File with endings:'native' must reject 65535x65535 JPEG");
 
     // 4b. AudioWorkletNode processorOptions rejects ImageData structured-clone smuggling.
@@ -13495,14 +13503,17 @@ test("Pass 49: MP4 stsd framing/hdlr/elst & Ogg Opus continuation parsers, UTF-8
     writeFileSync(realLauncher, launcherSrc);
     chmodSync(realLauncher, 0o755);
 
-    const res = spawnSync("/bin/sh", ["Contents/Resources/bin/omnisynth", "--version"], {
-      cwd: join(tmpDir, "real"),
-      env: { PATH: "/usr/bin:/bin", CDPATH: join(tmpDir, "decoy") },
-      encoding: "utf8",
-      timeout: 5000,
-    });
-    assert.equal(res.status, 0, `Launcher failed under CDPATH: ${res.stderr}`);
-    assert.equal(res.stdout.trim(), "REAL_OK", "CDPATH must not divert bundled CLI launcher to decoy binary");
+    // This launcher ships only in the Mac app; scripts/verify-windows.mjs runs the Windows ones.
+    if (!WINDOWS) {
+      const res = spawnSync("/bin/sh", ["Contents/Resources/bin/omnisynth", "--version"], {
+        cwd: join(tmpDir, "real"),
+        env: { PATH: "/usr/bin:/bin", CDPATH: join(tmpDir, "decoy") },
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      assert.equal(res.status, 0, `Launcher failed under CDPATH: ${res.stderr}`);
+      assert.equal(res.stdout.trim(), "REAL_OK", "CDPATH must not divert bundled CLI launcher to decoy binary");
+    }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -13763,13 +13774,13 @@ test("Pass 50: MP4 wfex/out-of-stsd codec boxes & srat resampling, SecureContext
     trustedHome: "/home/alice",
     appDataPath: "/tmp/spoofed-xdg",
   });
-  assert.equal(linuxTrusted, "/home/alice/.config/OmniSynth");
+  assert.equal(linuxTrusted, join("/home/alice", ".config", "OmniSynth"));
   const macTrusted = resolveTrustedDefaultUserDataDir({
     platform: "darwin",
     trustedHome: "/Users/alice",
     appDataPath: "/tmp/spoofed-appdata",
   });
-  assert.equal(macTrusted, "/Users/alice/Library/Application Support/OmniSynth");
+  assert.equal(macTrusted, join("/Users/alice", "Library", "Application Support", "OmniSynth"));
   assert.equal(
     isDisposableQaProfileDir("/home/alice/.config/OmniSynth", [linuxTrusted, "/tmp/spoofed-xdg/OmniSynth"], {
       resolveReal: (p) => p,
@@ -13993,7 +14004,8 @@ test("Pass 51: MP4 multi-frame/ADTS-in-mp4a & ADTS subframe amplification, SVG t
     resolveReal: (p: string) => p,
     isRegularFile: () => true,
   };
-  for (const blockedPath of [
+  // These volume paths exist only on macOS; Windows resolves them against the current drive.
+  for (const blockedPath of WINDOWS ? [] : [
     "/System/Volumes/Data/private/etc/hosts",
     "/System/Volumes/Data/Users/alice/.config/heyditto/cli/config.json",
     "/System/Volumes/Data/Users/alice/.docker/config.json",
@@ -14007,7 +14019,7 @@ test("Pass 51: MP4 multi-frame/ADTS-in-mp4a & ADTS subframe amplification, SVG t
     );
   }
   const macDefaultUserData = "/Users/alice/Library/Application Support/OmniSynth";
-  for (const badQaDir of [
+  for (const badQaDir of WINDOWS ? [] : [
     `/System/Volumes/Data${macDefaultUserData}`,
     `/System/Volumes/Data${macDefaultUserData}/Default`,
     "/System/Volumes/Data/Users/alice/Library/Application Support",
@@ -19064,7 +19076,11 @@ test("Pass 62: createImageBitmap/createPattern TOCTOU, multi-frame aspectUncerta
       // swapping the ancestor symlink afterwards cannot redirect to defaultProfile.
       const resolvedChild = resolveDisposableQaProfileDir(join(ancestorLink, "sub"), defaultProfile);
       assert.ok(resolvedChild, "valid disposable QA child should resolve");
-      assert.equal(resolvedChild, join(realpathSync(emptyTarget), "sub"));
+      const canonicalEmptyTarget =
+        process.platform === "win32" && typeof realpathSync.native === "function"
+          ? realpathSync.native(emptyTarget)
+          : realpathSync(emptyTarget);
+      assert.equal(resolvedChild, join(canonicalEmptyTarget, "sub"));
 
       // ensurePrivateDirNoFollow refuses symlinked directory without touching target permissions.
       const permTarget = join(tmpDir, "perm-target");
@@ -19073,13 +19089,12 @@ test("Pass 62: createImageBitmap/createPattern TOCTOU, multi-frame aspectUncerta
       const permLink = join(tmpDir, "perm-link");
       symlinkSync(permTarget, permLink);
       assert.throws(() => ensurePrivateDirNoFollow(permLink), /Refusing symlink/i);
-      const { statSync } = await import("node:fs");
-      assert.equal(statSync(permTarget).mode & 0o777, 0o755, "symlink target permissions must remain untouched");
+      assertMode(permTarget, 0o755, "symlink target permissions must remain untouched");
 
       // Normal directory succeeds and gets mode 0o700.
       const cleanPriv = join(tmpDir, "clean-private-dir");
       ensurePrivateDirNoFollow(cleanPriv);
-      assert.equal(statSync(cleanPriv).mode & 0o777, 0o700);
+      assertMode(cleanPriv, 0o700);
 
       // Verify electron/main.ts uses resolveDisposableQaProfileDir and re-verifies in app.whenReady().
       const mainSrc = readFileSync(resolve(process.cwd(), "electron/main.ts"), "utf8");
@@ -19574,8 +19589,10 @@ test("Pass 63: WebGL2/ImageData RAB TOCTOU, OCULUS_multiview MSAA billing, Audio
     assert.equal(touchedUserPath, false);
 
     // isSameConsentedAttachmentPath permits macOS /tmp & /var root symlinks and rejects user symlink redirection.
-    assert.equal(isSameConsentedAttachmentPath("/tmp/a.txt", "/private/tmp/a.txt", "darwin"), true);
-    assert.equal(isSameConsentedAttachmentPath("/var/folders/x/a.wav", "/private/var/folders/x/a.wav", "darwin"), true);
+    if (!WINDOWS) {
+      assert.equal(isSameConsentedAttachmentPath("/tmp/a.txt", "/private/tmp/a.txt", "darwin"), true);
+      assert.equal(isSameConsentedAttachmentPath("/var/folders/x/a.wav", "/private/var/folders/x/a.wav", "darwin"), true);
+    }
     assert.equal(isSameConsentedAttachmentPath("/Users/alice/link.txt", "/Users/alice/secret.txt", "darwin"), false);
     assert.equal(isSameConsentedAttachmentPath("/tmp/a.txt", "/private/tmp/a.txt", "linux"), false);
 
@@ -19861,15 +19878,15 @@ test("Pass 64: OCULUS_multiview MSAA error/resize/samples=1 bypasses, CappedImag
       // Trailing `/` and `/.` on a symlinked directory must be refused without chmodding target.
       assert.throws(() => ensurePrivateDirNoFollow(`${linkAnc}/`), /Refusing symlink/i);
       assert.throws(() => ensurePrivateDirNoFollow(`${linkAnc}/.`), /Refusing symlink/i);
-      assert.equal(statSync(realTarget).mode & 0o777, 0o755);
+      assertMode(realTarget, 0o755);
 
       // writePrivateFileAtomicNoFollow refuses symlink ancestors and writes 0600 files in 0700 dirs.
       assert.throws(() => writePrivateFileAtomicNoFollow(join(linkAnc, "bridge.json"), "{}"), /Refusing symlink/i);
       const validFile = join(base, "safe-dir", "secrets.json");
       writePrivateFileAtomicNoFollow(validFile, '{"ok":true}');
       assert.equal(readFileSync(validFile, "utf8"), '{"ok":true}');
-      assert.equal(statSync(join(base, "safe-dir")).mode & 0o777, 0o700);
-      assert.equal(statSync(validFile).mode & 0o777, 0o600);
+      assertMode(join(base, "safe-dir"), 0o700);
+      assertMode(validFile, 0o600);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
@@ -21851,10 +21868,11 @@ test("Pass 78: Ditto Files / Artifacts IPC enforces packaged QA blocks, input va
   assert.equal(openedUrls.length, 0);
 
   // begin succeeds with valid URL, and failed connect still clears OAuth callback from clipboard
-  nextBeginUrl = "https://api.heyditto.ai/authorize?state=s1";
+  const expectedState = "a".repeat(43);
+  nextBeginUrl = `https://api.heyditto.ai/authorize?state=${expectedState}`;
   await controller({ action: "begin" });
   assert.equal(openedUrls.length, 1);
-  clipText = "https://share.omnisynth.music/desktop?code=secret-code&state=s1";
+  clipText = `https://share.omnisynth.music/desktop?code=secret-code&state=${expectedState}`;
   finishShouldFail = true;
   await assert.rejects(() => controller({ action: "connect" }), /Sign-in expired/);
   assert.equal(clipText, "", "failed connect must still clear OAuth callback URL from clipboard");
@@ -21870,7 +21888,7 @@ test("Pass 78: Ditto Files / Artifacts IPC enforces packaged QA blocks, input va
   // Sign in to Account A
   finishShouldFail = false;
   await controller({ action: "begin" });
-  clipText = "https://share.omnisynth.music/desktop?code=good-a&state=s1";
+  clipText = `https://share.omnisynth.music/desktop?code=good-a&state=${expectedState}`;
   await controller({ action: "connect" });
   assert.equal(await controller({ action: "status" }), true);
 
@@ -21903,7 +21921,7 @@ test("Pass 78: Ditto Files / Artifacts IPC enforces packaged QA blocks, input va
   await controller({ action: "logout" });
   activeAccount = "acct-B";
   await controller({ action: "begin" });
-  clipText = "https://share.omnisynth.music/desktop?code=good-b&state=s1";
+  clipText = `https://share.omnisynth.music/desktop?code=good-b&state=${expectedState}`;
   await controller({ action: "connect" });
 
   // Approving the stale dialog must reject and NEVER save Account A's project into Account B
@@ -22352,8 +22370,8 @@ test("Pass 85: bundled launcher scrubs OMNISYNTH_QA_USER_DATA_DIR/proxy vars & f
   const projectWaveSrc = readFileSync(resolve("electron/project-wave.ts"), "utf8");
   assert.match(
     projectWaveSrc,
-    /readRegularFileBounded\(output,\s*256 \* 1024 \* 1024,\s*\{\s*noFollow:\s*true\s*\}\)/,
-    "electron/project-wave.ts must read rendered WAV via readRegularFileBounded(..., { noFollow: true })",
+    /readRegularFileBounded\(output,\s*256 \* 1024 \* 1024,\s*\{\s*noFollow:\s*true,\s*noFollowAncestors:\s*true\s*\}\)/,
+    "electron/project-wave.ts must read rendered WAV via readRegularFileBounded(..., { noFollow: true, noFollowAncestors: true })",
   );
   assert.doesNotMatch(projectWaveSrc, /\bawait readFile\(output\)/);
 
@@ -23479,7 +23497,7 @@ test("Pass 172: formatGenerateConsent discloses local agent execution, SCRUBBED_
 
   const agentsSrc = readFileSync(join(process.cwd(), "electron", "agents.ts"), "utf8");
   assert.match(agentsSrc, /mkdtempSync\(join\(privateAgentWorkDirBase\(\),\s*"omnisynth-agent-check-"\)\)/);
-  assert.match(agentsSrc, /execFile\(binary,\s*command\.args,\s*\{\s*cwd:\s*dir,\s*env:\s*agentEnvironment\(env,\s*instance\)/);
+  assert.match(agentsSrc, /execFile\(program\.file,\s*program\.args,\s*\{\s*cwd:\s*dir,\s*env:\s*withPrivateTemp\(agentEnvironment\(env,\s*instance\),\s*dir\)/);
   const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
   assert.match(mainSrc, /if \(app\.isPackaged && !cliMode && !qaConsentAllowed && process\.platform !== "win32"\)\s*\{\s*process\.env\.PATH = "\/usr\/bin:\/bin:\/usr\/sbin:\/sbin";\s*\}/);
 
@@ -23739,6 +23757,443 @@ test("Pass 178: CSS blob:#fragment guards block space-before-# bypasses and SCRU
     assert.ok(SCRUBBED_PACKAGED_ENV_VARS.includes(key), `SCRUBBED_PACKAGED_ENV_VARS must include ${key}`);
   }
 });
+
+test("Pass 91: assertSafeCssDataImages rejects CSS-escaped delimiter blob: #fragment URLs", () => {
+  for (const payload of [
+    'body { background-image: url("blob:https://example.invalid/id?\\"#svgView(viewBox(0,0,1,1))"); }',
+    'body { background-image: url("blob:https://example.invalid/id?\\22 #svgView(viewBox(0,0,1,1))"); }',
+    "body { background-image: url('blob:https://example.invalid/id?\\'#frag'); }",
+    "body { background-image: url('blob:https://example.invalid/id?\\27 #frag'); }",
+    "body { background-image: url(blob:https://example.invalid/id?\\)#frag); }",
+    "body { background-image: url(blob:https://example.invalid/id?\\29 #frag); }",
+    'body { background-image: url("bl\\6f b:https://example.invalid/id?\\22 \\23 frag"); }',
+  ]) {
+    assert.throws(
+      () => assertSafeCssDataImages(payload, "CSS"),
+      /fragment|blob/i,
+      `assertSafeCssDataImages must reject escaped-delimiter blob fragment payload: ${payload}`,
+    );
+  }
+  assert.doesNotThrow(() =>
+    assertSafeCssDataImages('body { background: url("blob:https://example.invalid/id") #112233; }', "CSS"),
+  );
+  assert.doesNotThrow(() =>
+    assertSafeCssDataImages("body { background: url(blob:https://example.invalid/id) #112233; }", "CSS"),
+  );
+});
+
+test("Pass 92: packaged desktop Ditto/bridge env scrubbing, bridge generate budget TTL, artifacts clipboard callback validation, Ditto config symlink/HOME hardening, project-wave private staging, parseSafeBase64Attachment, and closed worklet port transfer drop", async () => {
+  const {
+    createBridgeGenerateBudget,
+    MAX_QUEUED_BRIDGE_GENERATE_TTL_MS,
+    parseSafeBase64Attachment,
+    SCRUBBED_PACKAGED_DESKTOP_ENV_VARS,
+  } = await import("../../electron/ipc-guard.ts");
+  const { createArtifactController } = await import("../../electron/artifacts-controller.ts");
+  const { heydittoConfigDir, readHeydittoCliConfig } = await import("../../shared/ditto-cli-login.ts");
+  const { userInfo } = await import("node:os");
+
+  // 1. Packaged desktop scrubs Ditto/bridge overrides and OTEL_* while preserving bundled CLI Ditto overrides.
+  for (const key of [
+    "DITTO_API_BASE",
+    "DITTO_ROUTER_BASE",
+    "DITTO_CONFIG_DIR",
+    "DITTO_DESKTOP_HOME",
+    "DITTO_HOME",
+    "T3CODE_HOME",
+    "DITTO_API_KEY",
+    "OMNISYNTH_BRIDGE_PORT",
+  ]) {
+    assert.ok(SCRUBBED_PACKAGED_DESKTOP_ENV_VARS.includes(key), `SCRUBBED_PACKAGED_DESKTOP_ENV_VARS must include ${key}`);
+  }
+  const mainSrc = readFileSync(resolve("electron/main.ts"), "utf8");
+  assert.match(mainSrc, /if \(app\.isPackaged && !cliMode\)\s*\{\s*for \(const key of SCRUBBED_PACKAGED_DESKTOP_ENV_VARS\)/);
+  assert.match(mainSrc, /\/\^OTEL_\/i\.test\(key\)/);
+  assert.match(mainSrc, /parseSafeBase64Attachment\(entry\.data\)/);
+
+  // 2. createBridgeGenerateBudget expires stale reservations after TTL so wait:false cannot permanently wedge slots.
+  assert.equal(MAX_QUEUED_BRIDGE_GENERATE_TTL_MS, 15 * 60_000);
+  let nowMs = 1_000_000;
+  const budget = createBridgeGenerateBudget(2, 1024, { ttlMs: 5_000, now: () => nowMs });
+  assert.deepEqual(budget.tryReserve("j1", 600), { ok: true });
+  assert.deepEqual(budget.tryReserve("j2", 400), { ok: true });
+  assert.deepEqual(budget.tryReserve("j3", 100), { ok: false, reason: "queue_full" });
+  nowMs += 5_000;
+  assert.equal(budget.activeCount(), 0);
+  assert.equal(budget.queuedBytes(), 0);
+  assert.deepEqual(budget.tryReserve("j3", 800), { ok: true });
+  assert.equal(budget.activeCount(), 1);
+  assert.equal(budget.queuedBytes(), 800);
+
+  // 3. parseSafeBase64Attachment rejects malformed base64 and computes exact decoded byte length.
+  assert.equal(parseSafeBase64Attachment(""), null);
+  assert.equal(parseSafeBase64Attachment("not!valid@base64"), null);
+  assert.equal(parseSafeBase64Attachment("abc"), null);
+  assert.deepEqual(parseSafeBase64Attachment("SGVsbG8="), { data: "SGVsbG8=", bytes: 5 });
+  assert.deepEqual(parseSafeBase64Attachment("SGVs\nbG8="), { data: "SGVsbG8=", bytes: 5 });
+  assert.deepEqual(parseSafeBase64Attachment("TQ=="), { data: "TQ==", bytes: 1 });
+
+  // 4. Artifacts clipboard connect validates state/code/error/iss/# BEFORE consuming pending.
+  let clip = "";
+  let signedIn = false;
+  let finishCalls = 0;
+  const state = "b".repeat(43);
+  const ctrl = createArtifactController({
+    files: {
+      get signedIn() { return signedIn; },
+      async beginSignIn() {
+        return {
+          state,
+          verifier: "v",
+          createdAt: Date.now(),
+          url: `https://api.heyditto.ai/authorize?state=${state}`,
+        };
+      },
+      async finishSignIn() {
+        finishCalls++;
+        signedIn = true;
+      },
+      signOut() { signedIn = false; },
+      async list() { return []; },
+      async open() { return {}; },
+      async save() { return {}; },
+      async share() { return {}; },
+      async revoke() {},
+    },
+    clipboard: {
+      readText: () => clip,
+      clear: () => { clip = ""; },
+    },
+    openExternal: async () => {},
+    showMessageBox: async () => ({ response: 0 }),
+  });
+  await ctrl({ action: "begin" });
+  for (const badClip of [
+    `https://share.omnisynth.music/desktop?code=ok&state=${"c".repeat(43)}`,
+    `https://share.omnisynth.music/desktop?state=${state}`,
+    `https://share.omnisynth.music/desktop?code=a&code=b&state=${state}`,
+    `https://share.omnisynth.music/desktop?code=ok&state=${state}&error=access_denied`,
+    `https://share.omnisynth.music/desktop?code=ok&state=${state}&iss=https://evil.example`,
+    `https://share.omnisynth.music/desktop?code=ok&state=${state}#frag`,
+  ]) {
+    clip = badClip;
+    await assert.rejects(() => ctrl({ action: "connect" }), /Copy the response/);
+    assert.equal(await ctrl({ action: "progress" }), "waiting", `invalid clipboard callback must not consume pending: ${badClip}`);
+    assert.equal(finishCalls, 0);
+  }
+  clip = `https://share.omnisynth.music/desktop?code=valid-code&state=${state}&iss=https://api.heyditto.ai`;
+  await ctrl({ action: "connect" });
+  assert.equal(finishCalls, 1);
+  assert.equal(clip, "", "valid clipboard callback must be cleared after sign-in");
+  assert.equal(await ctrl({ action: "status" }), true);
+
+  // 5. shared/ditto-cli-login.ts uses OS homedir over spoofed HOME and rejects symlinked ancestors.
+  const prevHome = process.env.HOME;
+  const prevDittoDir = process.env.DITTO_CONFIG_DIR;
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  const tmpRoot = mkdtempSync(join(tmpdir(), "omnisynth-ditto-login-"));
+  try {
+    delete process.env.DITTO_CONFIG_DIR;
+    delete process.env.XDG_CONFIG_HOME;
+    process.env.HOME = join(tmpRoot, "spoofed-home");
+    assert.equal(heydittoConfigDir(), join(userInfo().homedir, ".config", "heyditto", "cli"));
+
+    const realDir = join(tmpRoot, "real");
+    mkdirSync(realDir, { recursive: true });
+    writeFileSync(join(realDir, "config.json"), JSON.stringify({ apiKey: "fake-" + "cli-key-1" }));
+    process.env.DITTO_CONFIG_DIR = realDir;
+    assert.equal(readHeydittoCliConfig()?.apiKey, "fake-" + "cli-key-1");
+
+    const linkDir = join(tmpRoot, "link-dir");
+    symlinkSync(realDir, linkDir);
+    process.env.DITTO_CONFIG_DIR = linkDir;
+    assert.equal(readHeydittoCliConfig(), undefined, "readHeydittoCliConfig must reject symlinked ancestor directory");
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    if (prevDittoDir === undefined) delete process.env.DITTO_CONFIG_DIR; else process.env.DITTO_CONFIG_DIR = prevDittoDir;
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg;
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 6. electron/ditto-desktop.ts and electron/project-wave.ts enforce noFollowAncestors & private wave-exports staging.
+  const dittoDesktopSrc = readFileSync(resolve("electron/ditto-desktop.ts"), "utf8");
+  assert.match(dittoDesktopSrc, /readRegularFileBounded\(secret,\s*MAX_DITTO_ACCOUNT_BYTES,\s*\{\s*noFollow:\s*true,\s*noFollowAncestors:\s*true\s*\}\)/);
+  const projectWaveSrc = readFileSync(resolve("electron/project-wave.ts"), "utf8");
+  assert.match(projectWaveSrc, /ensurePrivateDirNoFollow\(base\)/);
+  assert.match(projectWaveSrc, /TMPDIR:\s*dir/);
+  assert.match(projectWaveSrc, /readRegularFileBounded\(output,\s*1024 \* 1024 \* 1024,\s*\{\s*noFollow:\s*true,\s*noFollowAncestors:\s*true\s*\}\)/);
+  assert.match(projectWaveSrc, /readRegularFileBounded\(output,\s*256 \* 1024 \* 1024,\s*\{\s*noFollow:\s*true,\s*noFollowAncestors:\s*true\s*\}\)/);
+
+  // 7. Closed/inactive worklet port posts with MessagePort transfers drop silently while active worklet posts throw.
+  const portProbe = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--experimental-strip-types",
+      "-e",
+      `
+      let epochActive = true;
+      const posted = [];
+      class FakePort {
+        postMessage(msg, transfer) { posted.push({ msg, transfer }); }
+        close() {}
+      }
+      globalThis.MessagePort = FakePort;
+      const { installGraphicsAllocationGuards, registerProtectedWorkletPort, registerWorkletPortBridge, unregisterWorkletPortBridge } = await import("./shared/graphics-budget.ts");
+      installGraphicsAllocationGuards({ asyncEpoch: { isActive: () => epochActive } });
+      const activeWorkletPort = new FakePort();
+      const closedWorkletPort = new FakePort();
+      const nativeBacking = new FakePort();
+      const ordinaryPort = new FakePort();
+      const transferredPort = new FakePort();
+      registerProtectedWorkletPort(activeWorkletPort);
+      registerWorkletPortBridge(closedWorkletPort, nativeBacking);
+      unregisterWorkletPortBridge(closedWorkletPort);
+
+      let activeThrew = false;
+      try { activeWorkletPort.postMessage("hi", [transferredPort]); } catch (e) { activeThrew = /Transferring a MessagePort/.test(String(e)); }
+      let ordinaryThrew = false;
+      try { ordinaryPort.postMessage("hi", [activeWorkletPort]); } catch (e) { ordinaryThrew = /cannot transfer|disabled/i.test(String(e)); }
+      let closedThrew = false;
+      try { closedWorkletPort.postMessage("hi", [transferredPort]); } catch { closedThrew = true; }
+      epochActive = false;
+      let inactiveThrew = false;
+      try { activeWorkletPort.postMessage("hi", [transferredPort]); } catch { inactiveThrew = true; }
+      process.stdout.write(JSON.stringify({ activeThrew, ordinaryThrew, closedThrew, inactiveThrew, postedCount: posted.length }));
+      `,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.deepEqual(JSON.parse(portProbe), {
+    activeThrew: true,
+    ordinaryThrew: true,
+    closedThrew: false,
+    inactiveThrew: false,
+    postedCount: 0,
+  });
+});
+
+test("Pass 93: sandbox blocks nonce/ARIAMixin-element/xmlStandalone persistence, restores shadowed window.status, and artifacts-controller enforces connect TTL + allowlisted callback params", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const { resolve } = await import("node:path");
+  const frameUrl = pathToFileURL(resolve(process.cwd(), "shared/frame-sandbox.ts")).href;
+
+  // 1. Subprocess test of installUntrustedFrameSandbox + installScopedEventListeners for nonce,
+  // ARIAMixin element reflection, xmlStandalone/xmlVersion, and shadowed window.status.
+  const sandboxRun = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+      // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+      // installUntrustedFrameSandbox() removes WebAssembly.
+      if (typeof fetch === "function") {
+        try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      const { installUntrustedFrameSandbox, installScopedEventListeners } = await import(${JSON.stringify(frameUrl)});
+      const nonceStore = new WeakMap();
+      const ariaStore = new WeakMap();
+      let xmlStandaloneVal = false;
+      let xmlVersionVal = null;
+      class FakeDocument {
+        get xmlStandalone() { return xmlStandaloneVal; }
+        set xmlStandalone(v) { xmlStandaloneVal = Boolean(v); }
+        get xmlVersion() { return xmlVersionVal; }
+        set xmlVersion(v) { xmlVersionVal = v; }
+      }
+      class FakeElement {
+        get ariaActionsElements() { return ariaStore.get(this) ?? null; }
+        set ariaActionsElements(v) { ariaStore.set(this, v); }
+        get ariaControlsElements() { return ariaStore.get(this) ?? null; }
+        set ariaControlsElements(v) { ariaStore.set(this, v); }
+      }
+      class FakeHTMLElement extends FakeElement {
+        get nonce() { return nonceStore.get(this) ?? ""; }
+        set nonce(v) { nonceStore.set(this, String(v)); }
+      }
+      class FakeSVGElement extends FakeElement {
+        get nonce() { return nonceStore.get(this) ?? ""; }
+        set nonce(v) { nonceStore.set(this, String(v)); }
+      }
+      class FakeMathMLElement extends FakeElement {
+        get nonce() { return nonceStore.get(this) ?? ""; }
+        set nonce(v) { nonceStore.set(this, String(v)); }
+      }
+      class FakeElementInternals {
+        get ariaControlsElements() { return ariaStore.get(this) ?? null; }
+        set ariaControlsElements(v) { ariaStore.set(this, v); }
+      }
+      globalThis.Document = FakeDocument;
+      globalThis.Element = FakeElement;
+      globalThis.HTMLElement = FakeHTMLElement;
+      globalThis.SVGElement = FakeSVGElement;
+      globalThis.MathMLElement = FakeMathMLElement;
+      globalThis.ElementInternals = FakeElementInternals;
+
+      // Test defense-in-depth resetEpoch BEFORE installUntrustedFrameSandbox locks prototypes.
+      let statusBacking = "";
+      const fakeDoc = new FakeDocument();
+      const fakeBody = new FakeHTMLElement();
+      fakeBody.attributes = { length: 0, item: () => null };
+      fakeDoc.documentElement = fakeBody;
+      const fakeWin = {
+        Document: FakeDocument,
+        Element: FakeElement,
+        HTMLElement: FakeHTMLElement,
+        SVGElement: FakeSVGElement,
+        MathMLElement: FakeMathMLElement,
+        NamedNodeMap: class {},
+        Attr: class {},
+        document: fakeDoc,
+        addEventListener() {},
+        removeEventListener() {},
+      };
+      Object.defineProperty(fakeWin, "status", {
+        configurable: true,
+        enumerable: true,
+        get() { return statusBacking; },
+        set(v) { statusBacking = String(v); },
+      });
+      const scoped = installScopedEventListeners({ label: "p93-reset", target: fakeWin });
+      scoped.activate();
+      fakeBody.nonce = "SECRET_NONCE";
+      fakeBody.ariaActionsElements = [fakeBody];
+      fakeDoc.xmlStandalone = true;
+      fakeWin.status = "SECRET_STATUS";
+      Object.defineProperty(fakeWin, "status", { value: "SHADOWED_STATUS", configurable: true, writable: true });
+      scoped.resetEpoch();
+      const afterReset = {
+        nonce: fakeBody.nonce,
+        ariaActions: fakeBody.ariaActionsElements,
+        xmlStandalone: fakeDoc.xmlStandalone,
+        status: fakeWin.status,
+        statusBacking,
+      };
+
+      // Now install sandbox locks and verify setters throw & getters stay inert.
+      installUntrustedFrameSandbox({ label: "p93-lock" });
+      const checkBlocked = (fn) => { try { fn(); return false; } catch { return true; } };
+      const locked = {
+        htmlNonce: checkBlocked(() => { new FakeHTMLElement().nonce = "x"; }),
+        svgNonce: checkBlocked(() => { new FakeSVGElement().nonce = "x"; }),
+        mathNonce: checkBlocked(() => { new FakeMathMLElement().nonce = "x"; }),
+        ariaActions: checkBlocked(() => { new FakeElement().ariaActionsElements = []; }),
+        ariaControls: checkBlocked(() => { new FakeElement().ariaControlsElements = []; }),
+        internalsAria: checkBlocked(() => { new FakeElementInternals().ariaControlsElements = []; }),
+        xmlStandalone: checkBlocked(() => { new FakeDocument().xmlStandalone = true; }),
+        xmlVersion: checkBlocked(() => { new FakeDocument().xmlVersion = "1.0"; }),
+        htmlNonceRead: new FakeHTMLElement().nonce,
+        ariaRead: new FakeElement().ariaActionsElements,
+        xmlStandaloneRead: new FakeDocument().xmlStandalone,
+      };
+      process.stdout.write(JSON.stringify({ afterReset, locked }));
+      `,
+    ],
+    { encoding: "utf8", timeout: 15000 },
+  );
+  assert.equal(sandboxRun.status, 0, `Pass 93 sandbox subprocess failed:\n${sandboxRun.stderr}`);
+  assert.deepEqual(JSON.parse(sandboxRun.stdout), {
+    afterReset: {
+      nonce: "",
+      ariaActions: null,
+      xmlStandalone: false,
+      status: "",
+      statusBacking: "",
+    },
+    locked: {
+      htmlNonce: true,
+      svgNonce: true,
+      mathNonce: true,
+      ariaActions: true,
+      ariaControls: true,
+      internalsAria: true,
+      xmlStandalone: true,
+      xmlVersion: true,
+      htmlNonceRead: "",
+      ariaRead: null,
+      xmlStandaloneRead: false,
+    },
+  });
+
+  // 2. cli/browser.ts initScript mirrors nonce, ARIAMixin element reflection, and xmlStandalone/xmlVersion locks.
+  const { initScript } = await import("../browser.ts");
+  const script = initScript(1);
+  assert.match(script, /xmlStandalone/);
+  assert.match(script, /ariaActionsElements/);
+  assert.match(script, /prototype\.nonce is disabled/);
+
+  // 3. electron/artifacts-controller.ts rejects expired pending sign-ins in connect (both deep-link & clipboard)
+  // without clearing clipboard, and strips unwhitelisted query parameters before calling finishSignIn.
+  const { createArtifactController } = await import("../../electron/artifacts-controller.ts");
+  let clip = "";
+  let signedIn = false;
+  let lastCallbackUrl = "";
+  const state = "d".repeat(43);
+  let pendingCreatedAt = Date.now() - 600_001;
+  const ctrl = createArtifactController({
+    files: {
+      get signedIn() { return signedIn; },
+      async beginSignIn() {
+        return {
+          state,
+          verifier: "v",
+          createdAt: pendingCreatedAt,
+          url: `https://api.heyditto.ai/authorize?state=${state}`,
+        };
+      },
+      async finishSignIn(_pending, callbackURL) {
+        lastCallbackUrl = callbackURL;
+        signedIn = true;
+      },
+      signOut() { signedIn = false; },
+      async list() { return []; },
+      async open() { return {}; },
+      async save() { return {}; },
+      async share() { return {}; },
+      async revoke() {},
+    },
+    clipboard: {
+      readText: () => clip,
+      clear: () => { clip = ""; },
+    },
+    openExternal: async () => {},
+    showMessageBox: async () => ({ response: 0 }),
+  });
+
+  // Expired pending must be rejected by connect (even when progress was never polled) without clearing clipboard.
+  await ctrl({ action: "begin" });
+  clip = `https://share.omnisynth.music/desktop?code=valid&state=${state}`;
+  await assert.rejects(() => ctrl({ action: "connect" }), /Copy the response/);
+  assert.equal(clip, `https://share.omnisynth.music/desktop?code=valid&state=${state}`, "expired connect must not clear clipboard");
+  assert.equal(signedIn, false);
+
+  await ctrl({ action: "begin" });
+  await assert.rejects(
+    () => ctrl({ action: "connect" }, { desktopReturn: `omnisynth://files/return?code=valid&state=${state}` }),
+    /Copy the response/,
+  );
+  assert.equal(signedIn, false);
+
+  // Fresh pending strips unwhitelisted extra query parameters before calling finishSignIn.
+  pendingCreatedAt = Date.now();
+  await ctrl({ action: "begin" });
+  const ok = await ctrl(
+    { action: "connect" },
+    { desktopReturn: `omnisynth://files/return?code=abc123&state=${state}&iss=https%3A%2F%2Fapi.heyditto.ai&redirect_uri=https%3A%2F%2Fevil.example&extra=1` },
+  );
+  assert.equal(ok, true);
+  assert.equal(signedIn, true);
+  const parsedCb = new URL(lastCallbackUrl);
+  assert.equal(parsedCb.origin, "https://share.omnisynth.music");
+  assert.equal(parsedCb.pathname, "/desktop");
+  assert.deepEqual([...parsedCb.searchParams.keys()].sort(), ["code", "iss", "state"]);
+  assert.equal(parsedCb.searchParams.get("code"), "abc123");
+  assert.equal(parsedCb.searchParams.get("state"), state);
+  assert.equal(parsedCb.searchParams.get("iss"), "https://api.heyditto.ai");
+});
+
 
 
 

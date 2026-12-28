@@ -1,14 +1,14 @@
-import { editionLink, fromLink, projectLink, type Project } from "../../shared/project";
+import { editionLink, fromLink, projectLink, sanitizeToneShareProject, type Project } from "../../shared/project";
 import { importProject, exportProject } from "./songs";
 import { DEFAULT_VISUALS, store } from "../stores/app";
 
 export const snapshot = () => exportProject(store.songName());
 /** Recordings stay on this computer, so a link must not point at sound nobody else has. */
-function shareable() {
+function shareable(opts?: { toneOnly?: boolean }) {
   const { audioTracks: _recorded, ...project } = snapshot();
-  return project;
+  return opts?.toneOnly ? sanitizeToneShareProject(project, DEFAULT_VISUALS) : project;
 }
-export const share = () => projectLink(shareable());
+export const share = (opts?: { toneOnly?: boolean }) => projectLink(shareable(opts));
 export async function publish() {
   if (!window.omnisynth) throw Error("Publish from desktop OmniSynth with Ditto Files connected.");
   const data = shareable();

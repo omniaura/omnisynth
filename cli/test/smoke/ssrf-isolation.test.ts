@@ -7289,6 +7289,65 @@ test("Pass 83 (Chromium): blocks worklet Error.message ToString smuggling, seals
           if (!resultDesc || resultDesc.configurable !== false) fail('CSS_FN_RESULT_NOT_LOCKED');
         }
 
+        // Pass 91: AudioWorklet.prototype.port and AudioWorkletGlobalScope.port must be closed/disabled
+        // and non-processor MessagePort.postMessage inside AudioWorkletGlobalScope must enforce caps.
+        if (oac88.audioWorklet.port !== undefined) fail('AW_PORT_ALIVE');
+        const awPortDesc91 = Object.getOwnPropertyDescriptor(AudioWorklet.prototype, 'port');
+        if (awPortDesc91 && awPortDesc91.configurable !== false) fail('AW_PORT_CONFIGURABLE');
+        if (Object.isExtensible(AudioWorklet.prototype)) fail('AW_PROTO_EXTENSIBLE');
+        const oac91 = new OfflineAudioContext(1, 128, 44100);
+        const procSrc91 = [
+          'const topPort = globalThis.port;',
+          'const topPortDesc = Object.getOwnPropertyDescriptor(globalThis, ' + sq + 'port' + sq + ');',
+          'const awgsProto91 = Object.getPrototypeOf(globalThis);',
+          'const protoPortDesc = awgsProto91 ? Object.getOwnPropertyDescriptor(awgsProto91, ' + sq + 'port' + sq + ') : null;',
+          'registerProcessor(' + sq + 'p91-probe' + sq + ', class extends AudioWorkletProcessor {',
+          '  constructor() {',
+          '    super();',
+          '    let bigBlocked = false;',
+          '    try { this.port.postMessage(' + sq + 'a' + sq + '.repeat(40000)); } catch { bigBlocked = true; }',
+          '    this.port.postMessage({',
+          '      topPortUndefined: topPort === undefined,',
+          '      topPortLocked: !!topPortDesc && topPortDesc.configurable === false,',
+          '      protoPortLocked: !protoPortDesc || protoPortDesc.configurable === false,',
+          '      bigBlocked,',
+          '    });',
+          '  }',
+          '  process() { return false; }',
+          '});',
+        ].join('\\n');
+        const modUrl91 = URL.createObjectURL(new Blob([procSrc91], { type: 'text/javascript' }));
+        await oac91.audioWorklet.addModule(modUrl91);
+        const node91 = new AudioWorkletNode(oac91, 'p91-probe');
+        const workletMsg91 = await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('P91_WORKLET_TIMEOUT')), 4000);
+          node91.port.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
+          oac91.startRendering().catch(() => {});
+        });
+        URL.revokeObjectURL(modUrl91);
+        if (!workletMsg91.topPortUndefined) fail('WORKLET_GLOBAL_PORT_ALIVE');
+        if (!workletMsg91.topPortLocked) fail('WORKLET_GLOBAL_PORT_UNLOCKED');
+        if (!workletMsg91.protoPortLocked) fail('WORKLET_PROTO_PORT_UNLOCKED');
+        if (!workletMsg91.bigBlocked) fail('WORKLET_PORT_SIZE_UNBOUNDED');
+
+        // Pass 93: HTMLElement.nonce, ARIAMixin element reflection (ariaActionsElements /
+        // ariaControlsElements), and document.xmlStandalone/xmlVersion must be locked/inert.
+        {
+          let nonceBlocked = false;
+          try { document.body.nonce = 'LEAK'; } catch { nonceBlocked = true; }
+          if (!nonceBlocked || document.body.nonce !== '') fail('NONCE_NOT_BLOCKED');
+          let xmlBlocked = false;
+          try { document.xmlStandalone = true; } catch { xmlBlocked = true; }
+          if (!xmlBlocked || document.xmlStandalone !== false) fail('XML_STANDALONE_NOT_BLOCKED');
+          for (const ariaProp of ['ariaActionsElements', 'ariaControlsElements']) {
+            if (ariaProp in Element.prototype) {
+              let ariaBlocked = false;
+              try { document.body[ariaProp] = [document.body]; } catch { ariaBlocked = true; }
+              if (!ariaBlocked || document.body[ariaProp] !== null) fail('ARIA_EL_' + ariaProp);
+            }
+          }
+        }
+
         s('sine')
       `,
       cycles: 0.25,

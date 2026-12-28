@@ -1,5 +1,5 @@
 import { createRunHandle, orchestrate, DEFAULT_ORCHESTRATE_MODEL, type RunEvent, type RunHandle } from "../agent/orchestrate";
-import { perceive, DEFAULT_PERCEIVE_MODEL } from "../agent/perceive";
+import { attachmentsForProducer, audioIsSendable, hearsAudio, isAudioRejected, perceive, DEFAULT_PERCEIVE_MODEL } from "../agent/perceive";
 import { produceWithAgent } from "../agent/agent-run";
 import { isAgentProviderId } from "../../shared/agents";
 import { bridge, detectProviders } from "../agent/client";
@@ -10,6 +10,7 @@ import { chooseStarter } from "../library/starters";
 import { playStarter } from "../agent/tools";
 import { toolContext } from "./songs";
 import { projectHistory } from "./history";
+import { autoTitle, TITLE_NOTE } from "./song-title";
 import { chats } from "./chats";
 import { conversation } from "./conversation";
 import { errorMessage } from "../../shared/errors";
@@ -115,6 +116,9 @@ export function titleFrom(prompt: string): string {
 
 const STARTER_NOTE = `A placeholder groove began playing the moment the artist pressed Send, only so they had something to hear at once. Its tracks are in the song state. Turn it into what they asked for: change the tempo and key, and replace, rework or remove its parts one at a time so the music never stops. Nothing generic from the placeholder should be left by the end.`;
 
+/** Tools that put music into an empty song. A question never uses them. */
+const MUSIC_TOOLS = new Set(["add_track", "set_section_pattern", "evaluate_strudel", "play_studio", "studio_brief", "play_starter"]);
+
 export function cancelRun(): void {
   activeHandle?.cancel();
 }
@@ -169,7 +173,7 @@ export async function runGenerate(input?: {
       const started = await playStarter(prompt, toolContext.setVisuals, !isConnected());
       if (!started.startsWith("Error")) note = STARTER_NOTE;
       else starterError = started.replace(/^Error:\s*(.)/, (_, first: string) => first.toUpperCase());
-      if (store.songName() === "Untitled") store.setSongName(titleFrom(prompt));
+      if (store.needsTitle()) store.setSongName(titleFrom(prompt), true, true);
       if (handle.cancelled) throw new Error("cancelled");
     }
     await found;
@@ -201,24 +205,38 @@ export async function runGenerate(input?: {
     // An installed agent looks at attachments itself.
     const agent = isAgentProviderId(store.settings.orchestrateProvider);
     const wantsPerceive = !agent && !store.settings.skipPerceive && attachments.length > 0;
-    if (wantsPerceive) {
+    assertApprovedProvider();
+    const { provider, model, maxTurns } = resolveModel("orchestrate", tier);
+    // A producer that can hear gets the recording itself: a brief in between only loses detail.
+    const direct = !agent && audioIsSendable(attachments) && await hearsAudio(provider as ProviderId, model);
+    if (handle.cancelled) throw new Error("cancelled");
+    const audioRefused = () => new Error(`${model || provider} can't use this audio directly. Turn perception back on in Settings, or pick a producer model that accepts audio and attach WAV or MP3.`);
+    if (!agent && !direct && !wantsPerceive && attachments.some((a) => a.kind === "audio")) throw audioRefused();
+    const describeAttachments = async () => {
       store.setRunning("perceiving");
       const { provider, model } = resolveModel("perceive", perceiveTier, attachments);
       if (!model) throw new Error(`No model selected for ${provider}; pick a perception model in Settings.`);
       store.pushLog({ type: "status", text: `Perceiving with ${model || provider}…` });
       brief = await perceive({ provider: provider as never, model, prompt, attachments, signal: handle });
       if (!input) store.setBrief(brief);
+      autoTitle(brief.title);
       store.pushLog({ type: "assistant", text: `Brief: ${brief.title} — ${brief.bpm} BPM, ${brief.key} ${brief.scale}; ${brief.mood.slice(0, 3).join(", ")}` });
       if (handle.cancelled) throw new Error("cancelled");
-    }
+      store.setRunning("orchestrating");
+    };
+    // An earlier brief describes something else.
+    if (direct) brief = null;
+    else if (wantsPerceive) await describeAttachments();
 
-    store.setRunning("orchestrating");
     assertApprovedProvider();
-    const { provider, model, maxTurns } = resolveModel("orchestrate", tier);
     if (!model && !agent) throw new Error(`No model selected for ${provider}; pick a producer model in Settings.`);
     if (!agent) store.pushLog({ type: "status", text: `Producing with ${model || provider} (${tier})…` });
     const history = input ? [] : await conversation.context();
+    let acted = false;
+    let madeMusic = false;
     const onEvent = (event: RunEvent) => {
+      if (event.type === "tool_call") acted = true;
+      if (event.type === "tool_result" && event.ok && MUSIC_TOOLS.has(event.tool ?? "")) madeMusic = true;
       if (thread === chats.selected()) return store.pushLog(event);
       // A confirmed project tool just changed the active project. Keep its
       // result on the original turn and stop before executing another call.
@@ -226,8 +244,29 @@ export async function runGenerate(input?: {
       handle.cancel();
       throw Error("cancelled");
     };
-    const shared = { provider: provider as ProviderId, model, prompt, brief, ctx: toolContext, onEvent, handle, history, allowHistory: !input, note, onMessages: conversation.messages };
-    summary = agent ? await produceWithAgent({ ...shared, attachments }) : await orchestrate({ ...shared, maxTurns });
+    // Read at each attempt: a brief written in between may have titled the song.
+    const turnNote = () => [note, store.needsTitle() ? TITLE_NOTE : ""].filter(Boolean).join("\n\n");
+    const shared = { provider: provider as ProviderId, model, prompt, ctx: toolContext, onEvent, handle, history, allowHistory: !input, onMessages: conversation.messages };
+    if (agent) summary = await produceWithAgent({ ...shared, note: turnNote(), brief, attachments });
+    else {
+      const attached = direct ? await attachmentsForProducer(attachments) : undefined;
+      if (attached) store.pushLog({ type: "status", text: `${model} is listening to your audio directly…` });
+      try {
+        summary = await orchestrate({ ...shared, note: turnNote(), brief, attached, maxTurns });
+        // Dropped only now, so a failed run leaves the artist's brief alone.
+        if (direct && !input) store.setBrief(null);
+      } catch (error) {
+        // Some accounts and endpoints refuse audio even though the model supports it.
+        if (!attached || acted || handle.cancelled || !isAudioRejected(errorMessage(error))) throw error;
+        if (!wantsPerceive) throw audioRefused();
+        store.pushLog({ type: "status", text: `${model} could not take the audio here. Describing it first instead…` });
+        await describeAttachments();
+        assertApprovedProvider();
+        summary = await orchestrate({ ...shared, note: turnNote(), brief, maxTurns });
+      }
+    }
+    // Last resort when the producer made music without titling it. Still a placeholder, so the next prompt asks again.
+    if (madeMusic && thread === chats.selected()) autoTitle(titleFrom(prompt), true);
     if (!store.log().some((event) => (event.type === "done" || event.type === "assistant") && event.text === summary)) store.pushLog({ type: "assistant", text: summary });
     void bridge()?.ditto.credits().then((c) => store.setCredits(c)).catch(() => undefined);
     store.setStatus("");

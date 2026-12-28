@@ -34,3 +34,8 @@ The drum, percussion and piano recordings in `src/engine/recordings` come from
 [Virtuosity Drums](https://github.com/sfzinstruments/virtuosity_drums) and
 [VCSL](https://github.com/sgossner/VCSL), both released under CC0 1.0. Music made
 with them needs no credit or permission. [Which file came from where](../src/engine/recordings/SOURCES.md).
+
+## Fonts
+
+Space Grotesk and JetBrains Mono ship in `src/fonts` under the SIL Open Font License 1.1,
+with their license texts beside them.

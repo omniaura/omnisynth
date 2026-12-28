@@ -256,9 +256,9 @@ const MAX_TOTAL_EXPORT_MS = 20 * 60_000;
  */
 export function masterLatency(song: { masterFx?: unknown }): number {
   const chain = Array.isArray(song.masterFx)
-    ? (song.masterFx as Array<{ type?: unknown } | null>).slice(0, MAX_MASTER_FX_ITEMS)
+    ? (song.masterFx as Array<{ type?: unknown; bypass?: unknown } | null>).slice(0, MAX_MASTER_FX_ITEMS)
     : [];
-  return 0.006 * (1 + chain.filter((fx) => fx?.type === "compressor" || fx?.type === "limiter").length);
+  return 0.006 * (1 + chain.filter((fx) => fx?.bypass !== true && (fx?.type === "compressor" || fx?.type === "limiter")).length);
 }
 
 export function assertExportBudget(deadline: number, now = Date.now()): number {

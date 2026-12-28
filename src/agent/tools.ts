@@ -4,6 +4,7 @@ import { parts, sections, styles, studioCode, readStudio, fromBrief } from "../.
 import { editTone } from "../lib/tone-history";
 import type { ChatToolDefinition } from "../../shared/ipc";
 import { AudioEngine, engine, type SongState } from "../engine/engine";
+import { FX_ACTIONS, FX_TYPES, describeChain, type FxEdit } from "../engine/fx";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS, OSCILLATOR_TYPES, SCALE_NAMES, SYNTH_TYPES, type EffectConfig, type Patch, type SynthType } from "../engine/presets";
 import { MAX_STEPS, Mutators, STEPS_PER_BAR, describeSteps, normalizeNote, parseSteps, type Subdivision } from "../engine/patterns";
 import { EVOLVE_OP_DOC, cellular as caStep, lsystem as lsys, parseRules } from "../engine/evolution";
@@ -123,6 +124,22 @@ const NOTES_DOC =
   'JSON array of steps. Melodic: [{"note":"C4","duration":"8n","velocity":0.8},{"rest":true},{"note":["C4","Eb4","G4"],"duration":"4n"}]. Drums: [{"hit":true,"velocity":0.9},{"rest":true}]. Shorthand: "C4" note, null or "-" rest, 1/0 drum hit/rest. Optional per step: prob 0-1 (chance to fire), ratchet 2-4 (retriggers), nudge ms (-50..50 swing/laid-back), cond "1:4" (only pass 1 of 4) or "!1:2", slide seconds (mono glide), lock true (evolution never touches it).';
 
 const FX_DOC = `JSON array applied in order. Types: ${AudioEngine.EFFECT_TYPES.join(", ")}. Examples: {"type":"filter","frequency":900,"Q":2,"filterType":"lowpass"} {"type":"distortion","distortion":0.3,"wet":0.5} {"type":"saturation","order":3,"wet":0.3} {"type":"delay","delayTime":"8n.","feedback":0.35,"wet":0.25} {"type":"pingpong","delayTime":"16n","feedback":0.4,"wet":0.2} {"type":"reverb","decay":4,"wet":0.3} {"type":"chorus","frequency":1.2,"depth":0.6,"wet":0.4} {"type":"phaser","frequency":0.4,"octaves":3,"baseFrequency":300,"wet":0.5} {"type":"bitcrusher","bits":6,"wet":0.4} {"type":"autofilter","frequency":"2n","baseFrequency":150,"octaves":4,"wet":0.8} {"type":"autopanner","frequency":"1m","depth":0.6} {"type":"eq","low":-3,"mid":0,"high":2} {"type":"compressor","threshold":-18,"ratio":4,"attack":0.005,"release":0.15} {"type":"stereowidener","width":0.8} {"type":"pitchshift","pitch":12,"wet":0.3} {"type":"limiter","threshold":-1}`;
+
+/** Settings and ranges, from the same table that validates them. */
+const FX_SETTINGS_DOC = Object.entries(FX_TYPES).map(([type, { settings, choices }]) => `${type}(${[
+  ...Object.entries(settings).map(([name, { min, max }]) => `${name} ${min}..${max}`),
+  ...Object.entries(choices ?? {}).map(([name, options]) => `${name} ${options.join("|")}`),
+].join(", ")})`).join("; ");
+
+function jsonArg(value: unknown, name: string): unknown {
+  if (typeof value !== "string") return value;
+  try { return JSON.parse(value) as unknown; } catch { throw new Error(`${name} is not valid JSON`); }
+}
+
+function fxEdit(args: Record<string, unknown>): FxEdit {
+  const index = argNum(args, "index");
+  return { action: args.action, index, to: argNum(args, "to"), bypass: args.bypass, effect: jsonArg(args.effect, "effect"), settings: jsonArg(args.settings, "settings") } as FxEdit;
+}
 
 export function instrumentEnum(): string[] {
   return Object.keys(INSTRUMENT_PRESETS);
@@ -245,6 +262,22 @@ export function toolDefinitions(): ChatToolDefinition[] {
       ["id", "fx"],
     ),
     def("set_master_fx", "Set the master bus chain (glue compressor, eq, saturation, reverb, limiter). Params addressable as master.fx.<index>.<param>.", { fx: { type: "string", description: FX_DOC } }, ["fx"]),
+
+    def("get_fx", "Read an effects chain: every effect in order with its index, settings, ranges, whether it is bypassed, whether it came with the instrument, and which modulations move it.", { target: { type: "string", description: "track id or master" } }, ["target"]),
+    def(
+      "edit_fx",
+      `Change one thing in a track's or the master's effects chain while it plays. Prefer this to set_track_fx/set_master_fx: nothing restarts, and modulations and automations follow their effect when it moves. Works on every effect, including the ones that came with the instrument (changed for this track only). A bypassed effect uses no CPU and keeps its settings. Actions: add (effect, optional index), remove (index), move (index, to), bypass (index, bypass true/false), set (index, settings), replace (index, effect), clear, reset (back to the instrument's own effects). Returns the new chain; indexes shift after add, remove and move. Settings: ${FX_SETTINGS_DOC}. delayTime and the autofilter/autopanner frequency also take note lengths like "8n.".`,
+      {
+        target: { type: "string", description: "track id or master" },
+        action: { type: "string", enum: [...FX_ACTIONS] },
+        index: { type: "integer", minimum: 0 },
+        to: { type: "integer", minimum: 0, description: "move: the effect's new index" },
+        bypass: { type: "boolean", description: "bypass: true turns it off, false turns it on; omit to toggle" },
+        effect: { type: "string", description: 'add/replace: JSON object, e.g. {"type":"delay","delayTime":"8n.","wet":0.25}' },
+        settings: { type: "string", description: 'set: JSON object, e.g. {"wet":0.4,"feedback":0.5}' },
+      },
+      ["target", "action"],
+    ),
 
     // --- Parameter graph ---
     def(
@@ -648,7 +681,7 @@ export async function playStarter(prompt: string, setVisuals: (code: string) => 
 
 const TONE_EDITS = new Set([
   "set_bpm", "set_key", "set_time_signature", "add_track", "update_track", "remove_track",
-  "mute_track", "create_patch", "set_track_fx", "set_master_fx", "set_param",
+  "mute_track", "create_patch", "set_track_fx", "set_master_fx", "edit_fx", "set_param",
   "automate_param", "add_modulation", "remove_modulation", "set_macro", "create_section",
   "update_section", "set_section_pattern", "set_arrangement", "mutate_pattern", "set_evolution",
   "evolve_now", "clear_evolution", "use_patch", "apply_template",
@@ -744,6 +777,14 @@ function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext
       const chain = parseFx(args.fx);
       engine.setMasterFx(chain);
       return `Master chain: ${chain.map((f, i) => `${i}:${f.type}`).join(" > ") || "none"}.`;
+    }
+
+    case "get_fx":
+      return JSON.stringify(engine.getFx(String(args.target)));
+    case "edit_fx": {
+      const target = String(args.target);
+      const dropped = engine.editFx(target, fxEdit(args));
+      return `FX on "${target}": ${describeChain(engine.getFx(target).map(({ type, bypassed }) => ({ type, bypass: bypassed })))}.${dropped.length ? ` Removed ${dropped.join(", ")}, which moved an effect that is gone.` : ""}`;
     }
 
     case "list_params": {
@@ -1020,7 +1061,7 @@ export function compactState(state: SongState): Record<string, unknown> {
       solo: t.solo || undefined,
       grid: t.pattern.subdivision,
       steps: describeSteps(t.pattern.notes, 64),
-      fx: t.fx.length ? t.fx.map((f, i) => `${i}:${f.type}`).join(">") : undefined,
+      fx: t.fx.length ? describeChain(t.fx) : undefined,
       evolution: t.rules.length ? t.rules.map((r) => `${r.id}@${r.every}b[${r.ops.map((o) => o.type).join(",")}]`) : undefined,
     })),
     recordedTracks: state.audioTracks.length ? state.audioTracks.map((t) => ({ id: t.id, name: t.name, volume: t.volume, muted: t.muted || undefined, solo: t.solo || undefined, takes: t.clips.map((c) => `beat ${c.start.toFixed(1)}, ${c.duration.toFixed(1)}s`) })) : undefined,
@@ -1028,7 +1069,7 @@ export function compactState(state: SongState): Record<string, unknown> {
     sections: state.sections.map((s) => `${s.id}(${s.bars}${s.timeSignature ? ` ${s.timeSignature.join("/")}` : ""}${s.bpm ? ` ${s.bpm}bpm` : ""})`),
     arrangement: state.arrangement,
     currentSection: state.currentSection,
-    masterFx: state.masterFx.map((f, i) => `${i}:${f.type}`),
+    masterFx: state.masterFx.map((f, i) => `${i}:${f.type}${f.bypass ? " (bypassed)" : ""}`),
     modulations: state.modulations.map((m) => `${m.id}: ${m.source.type} → ${m.target}`),
     automations: state.automations.map((a) => `${a.id}: ${a.target} ${a.from}→${a.to} /${a.bars}b`),
     macros: state.macros,

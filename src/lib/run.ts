@@ -1,5 +1,5 @@
 import { createRunHandle, orchestrate, DEFAULT_ORCHESTRATE_MODEL, type RunEvent, type RunHandle } from "../agent/orchestrate";
-import { perceive, DEFAULT_PERCEIVE_MODEL } from "../agent/perceive";
+import { attachmentsForProducer, audioIsSendable, hearsAudio, isAudioRejected, perceive, DEFAULT_PERCEIVE_MODEL } from "../agent/perceive";
 import { produceWithAgent } from "../agent/agent-run";
 import { isAgentProviderId } from "../../shared/agents";
 import { bridge, detectProviders } from "../agent/client";
@@ -201,7 +201,15 @@ export async function runGenerate(input?: {
     // An installed agent looks at attachments itself.
     const agent = isAgentProviderId(store.settings.orchestrateProvider);
     const wantsPerceive = !agent && !store.settings.skipPerceive && attachments.length > 0;
-    if (wantsPerceive) {
+    assertApprovedProvider();
+    const { provider, model, maxTurns } = resolveModel("orchestrate", tier);
+    // A producer that can hear gets the recording itself: a brief in between only loses detail.
+    const direct = !agent && audioIsSendable(attachments) && await hearsAudio(provider as ProviderId, model);
+    if (handle.cancelled) throw new Error("cancelled");
+    if (!agent && !direct && !wantsPerceive && attachments.some((a) => a.kind === "audio")) {
+      throw new Error(`${model || provider} can't use this audio directly. Turn perception back on in Settings, or pick a producer model that accepts audio and attach WAV or MP3.`);
+    }
+    const describeAttachments = async () => {
       store.setRunning("perceiving");
       const { provider, model } = resolveModel("perceive", perceiveTier, attachments);
       if (!model) throw new Error(`No model selected for ${provider}; pick a perception model in Settings.`);
@@ -210,15 +218,21 @@ export async function runGenerate(input?: {
       if (!input) store.setBrief(brief);
       store.pushLog({ type: "assistant", text: `Brief: ${brief.title} — ${brief.bpm} BPM, ${brief.key} ${brief.scale}; ${brief.mood.slice(0, 3).join(", ")}` });
       if (handle.cancelled) throw new Error("cancelled");
-    }
+      store.setRunning("orchestrating");
+    };
+    if (direct) {
+      // An earlier brief describes something else.
+      brief = null;
+      if (!input) store.setBrief(null);
+    } else if (wantsPerceive) await describeAttachments();
 
-    store.setRunning("orchestrating");
     assertApprovedProvider();
-    const { provider, model, maxTurns } = resolveModel("orchestrate", tier);
     if (!model && !agent) throw new Error(`No model selected for ${provider}; pick a producer model in Settings.`);
     if (!agent) store.pushLog({ type: "status", text: `Producing with ${model || provider} (${tier})…` });
     const history = input ? [] : await conversation.context();
+    let acted = false;
     const onEvent = (event: RunEvent) => {
+      if (event.type === "tool_call") acted = true;
       if (thread === chats.selected()) return store.pushLog(event);
       // A confirmed project tool just changed the active project. Keep its
       // result on the original turn and stop before executing another call.
@@ -226,8 +240,22 @@ export async function runGenerate(input?: {
       handle.cancel();
       throw Error("cancelled");
     };
-    const shared = { provider: provider as ProviderId, model, prompt, brief, ctx: toolContext, onEvent, handle, history, allowHistory: !input, note, onMessages: conversation.messages };
-    summary = agent ? await produceWithAgent({ ...shared, attachments }) : await orchestrate({ ...shared, maxTurns });
+    const shared = { provider: provider as ProviderId, model, prompt, ctx: toolContext, onEvent, handle, history, allowHistory: !input, note, onMessages: conversation.messages };
+    if (agent) summary = await produceWithAgent({ ...shared, brief, attachments });
+    else {
+      const attached = direct ? await attachmentsForProducer(attachments) : undefined;
+      if (attached) store.pushLog({ type: "status", text: `${model} is listening to your audio directly…` });
+      try {
+        summary = await orchestrate({ ...shared, brief, attached, maxTurns });
+      } catch (error) {
+        // Some accounts and endpoints refuse audio even though the model supports it.
+        if (!attached || acted || !wantsPerceive || handle.cancelled || !isAudioRejected(errorMessage(error))) throw error;
+        store.pushLog({ type: "status", text: `${model} could not take the audio here. Describing it first instead…` });
+        await describeAttachments();
+        assertApprovedProvider();
+        summary = await orchestrate({ ...shared, brief, maxTurns });
+      }
+    }
     if (!store.log().some((event) => (event.type === "done" || event.type === "assistant") && event.text === summary)) store.pushLog({ type: "assistant", text: summary });
     void bridge()?.ditto.credits().then((c) => store.setCredits(c)).catch(() => undefined);
     store.setStatus("");

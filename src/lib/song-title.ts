@@ -6,21 +6,27 @@ const MAX_TITLE_CHARS = 80;
 /** Added to a turn while the song has no title. Text-only prompts have no brief to take one from. */
 export const TITLE_NOTE = "This song has no title yet. If the artist is asking for music, call set_song_title once, early, with an evocative original title of two to four words that suits it. If they gave a title, use theirs. Do not title a song just to answer a question.";
 
+const WRAPPED = /^(?:"([^"]*)"|'([^']*)'|“([^“”]*)”|‘([^‘’]*)’|\*\*(.+)\*\*|__(.+)__|\*([^*]+)\*|_([^_]+)_)$/;
+
 /** Remove quotes and Markdown emphasis that wrap the whole title, in any order: **"Title"**. */
 function unwrap(text: string): string {
-  const inner = /^(?:"([^"]*)"|'([^']*)'|“([^“”]*)”|‘([^‘’]*)’|\*\*(.+)\*\*|__(.+)__|\*([^*]+)\*|_([^_]+)_)$/.exec(text)?.slice(1).find((part) => part !== undefined);
-  return inner === undefined ? text : unwrap(inner.trim());
+  for (let layer = 0; layer < 4; layer++) {
+    const inner = WRAPPED.exec(text)?.slice(1).find((part) => part !== undefined);
+    if (inner === undefined) break;
+    text = inner.trim();
+  }
+  return text;
 }
 
 /** A model's title as one plain line: no control or direction characters, no wrapping quotes. */
 export function cleanTitle(value: unknown): string {
   if (typeof value !== "string") return "";
-  let line = value
+  let line = value.slice(0, 1000)
     .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")
     .replace(/[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, "")
     .replace(/\s+/g, " ")
     .trim();
-  line = unwrap(line).replace(/^["“](?=[^"”]*$)/, "").trim();
+  line = unwrap(line).replace(/^["“]+(?=[^"”]*$)/, "").trim();
   const title = Array.from(line).slice(0, MAX_TITLE_CHARS).join("").trim();
   return /^untitled$/i.test(title) ? "" : title;
 }

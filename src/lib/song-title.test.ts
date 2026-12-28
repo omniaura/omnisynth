@@ -173,5 +173,7 @@ test("model titles become one plain line", () => {
   for (const kept of ["“A” and “B”", '"A" and "B"', "‘Til Dawn", "Rain_"]) assert.equal(cleanTitle(kept), kept);
   assert.equal(cleanTitle("abc\u202edef"), "abcdef");
   assert.equal(cleanTitle("x".repeat(200)).length, 80);
+  assert.ok(cleanTitle("**".repeat(50_000) + "x" + "**".repeat(50_000)).length <= 80);
+  assert.equal(cleanTitle('""Laminate'), "Laminate");
   for (const empty of ["Untitled", " untitled ", "", null, 4]) assert.equal(cleanTitle(empty), "");
 });

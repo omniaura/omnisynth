@@ -1,3 +1,4 @@
+import FxChain from "./FxChain";
 import { editTone } from "../lib/tone-history";
 import { projectHistory } from "../lib/history";
 import { For, Show, createEffect, createSignal, onCleanup, onMount } from "solid-js";
@@ -139,6 +140,7 @@ function StepStrip(props: { track: TrackState; onToggle: (i: number) => void }) 
 
 function TrackRow(props: { track: TrackState }) {
   const [editing, setEditing] = createSignal(false);
+  const [showFx, setShowFx] = createSignal(false);
   const [notesText, setNotesText] = createSignal("");
   const current = () => store.currentStep[props.track.id] ?? -1;
   const isDrum = () => props.track.isDrum;
@@ -215,9 +217,9 @@ function TrackRow(props: { track: TrackState }) {
           </select>
         </div>
         <div class="track-controls">
-          <Show when={props.track.fx.length}>
-            <span class="badge tiny" title={props.track.fx.map((f) => f.type).join(" › ")}>fx {props.track.fx.length}</span>
-          </Show>
+          <button class="badge tiny" aria-expanded={showFx()} onClick={() => setShowFx(!showFx())} title={props.track.fx.map((f) => f.type).join(" › ") || "Add effects"} data-testid={`fx-toggle-${props.track.id}`}>
+            fx {props.track.fx.length || "+"}
+          </button>
           <Show when={props.track.modCount}>
             <span class="badge tiny mod" title="modulations">mod {props.track.modCount}</span>
           </Show>
@@ -273,6 +275,9 @@ function TrackRow(props: { track: TrackState }) {
           </For>
         </div>
       </Show>
+      <Show when={showFx()}>
+        <FxChain target={props.track.id} />
+      </Show>
       <Show when={editing()}>
         <div class="pattern-editor">
           <textarea value={notesText()} onInput={(e) => setNotesText(e.currentTarget.value)} rows="3" spellcheck={false} />
@@ -292,6 +297,12 @@ function TrackRow(props: { track: TrackState }) {
 
 export default function TrackList() {
   const song = store.song;
+  const [showMaster, setShowMaster] = createSignal(false);
+
+  async function openMaster(): Promise<void> {
+    await engine.init(false);
+    setShowMaster(!showMaster());
+  }
 
   async function addEmptyTrack(): Promise<void> {
     await engine.init();
@@ -307,10 +318,16 @@ export default function TrackList() {
         <h2>Tracks</h2>
         <span class="muted">{song.tracks.length}</span>
         <div class="spacer" />
+        <button class="btn-ghost small" aria-expanded={showMaster()} onClick={() => void openMaster()} data-testid="fx-toggle-master">
+          Master fx{song.masterFx.length ? ` ${song.masterFx.length}` : ""}
+        </button>
         <button disabled={projectHistory.busy()} class="btn-ghost small" onClick={() => void addEmptyTrack().catch((error) => store.showToast(error instanceof Error ? error.message : String(error)))} data-testid="add-track">
           + Track
         </button>
       </div>
+      <Show when={showMaster()}>
+        <FxChain target="master" />
+      </Show>
       <Show
         when={song.tracks.length > 0}
         fallback={

@@ -114,6 +114,11 @@ function restFilter(filter: FilterInside, knobs: (keyof Knobs)[] = ["frequency",
   for (const knob of knobs) rest(filter[knob], stages([filter], knob));
 }
 
+/** A pan knob: its signal bends through a curve into the level of each side. */
+export function restPan(pan: AnySignal, ...sides: [curve: Tone.ToneAudioNode, side: Tone.Gain, at: Edge["at"]][]): void {
+  rest(pan, sides.map(([curve, side, at]) => edge(curve.output as Tone.OutputNode, side.gain, at)));
+}
+
 /** Equal-power wet/dry: the same curve Tone reads off a stereo panner. */
 function restFade(fade: FadeInside): void {
   rest(fade.fade, [

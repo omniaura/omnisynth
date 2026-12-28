@@ -1,4 +1,5 @@
 import type { Patch } from "../engine/presets";
+import { STUDIO_PATCHES } from "./studio-patches.ts";
 
 /**
  * Production patch library. Each entry is a studio-grade starting point modelled
@@ -28,6 +29,7 @@ export interface LibraryPatch extends Patch {
 const env = (attack: number, decay: number, sustain: number, release: number) => ({ attack, decay, sustain, release });
 
 export const PATCH_LIBRARY: LibraryPatch[] = [
+  ...STUDIO_PATCHES,
   // ───────────────────────── DRUMS ─────────────────────────
   {
     id: "kick-909",

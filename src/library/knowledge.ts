@@ -59,12 +59,14 @@ Prefer library material + small edits over hand-writing 64-step arrays.
 - Low end: one element below 100 Hz; kick 50–60 Hz, bass an octave above or ducked (follower on kick, invert, depth 8–12 dB). High-pass pads/chords at ~120 Hz (filter highpass). Keep bass/kick mono (pan 0); pads/arps wide.
 - Movement beats loudness: a static loop at −6 is worse than an evolving one at −9.
 
-## Sound design shortcuts (use_patch ids)
-Real recordings: real-kick, real-snare, real-rim, real-hat, real-open-hat, real-claps, real-shaker, real-tambourine, real-crash, real-piano. Prefer these for warm, acoustic, lo-fi, pop and emotional music; keep the synthesized drums for techno, trap and other electronic styles. Velocity changes which take is played, so vary it: ghost notes near 0.25, accents near 0.85. texture-rain is steady rain.
-Drums: kick-909, kick-808, kick-rumble, kick-dnb, snare-909, snare-dnb, clap-909, hat-closed-909, hat-open-909, hat-trap, ride-909, rim-808, tom-808, perc-glitch.
-Bass: sub-sine, bass-prism (EDM mid, double sub-sine an octave up), bass-303, bass-303-square, bass-moog, bass-juno-house, bass-reese, bass-wobble, bass-growl-fm, bass-fm-dx, bass-pluck-garage.
-Keys/chords: keys-m1-piano, keys-m1-organ, keys-rhodes, chords-juno-stab, chords-trance-supersaw, chords-dark-stab.
-Pads: pad-juno-strings, pad-dark-drone, pad-airy, pad-choir-glass. Leads/plucks/bells: lead-hoover, lead-supersaw, lead-acid-sq, lead-pwm-synthwave, pluck-trance, pluck-garage-organ, pluck-karplus, bell-fm-silver, bell-dx-ep. FX: fx-riser-noise, fx-impact-sub.
+## Sound design shortcuts (instrument ids, ready for add_track)
+studio-* are layered, stereo and finished; real-* are recordings of real instruments. Start with these and leave them alone: they need no extra reverb, widener, saturation or compression to sound done. Do not rebuild one with create_patch, and do not use older names (kick-909, keys-rhodes, organ…) in new parts.
+Drums: studio-kick-punch (pop, house), studio-kick-deep (soft, deep), studio-kick-hard (techno), studio-kick-tight (hip-hop, garage, DnB), studio-808 (play it as the bassline), studio-snare-crack, studio-snare-fat, studio-snare-trap, studio-clap, studio-snap, studio-hat, studio-open-hat, studio-ride, studio-crash, studio-shaker, studio-hand-drum, kick-rumble, tom-808. Acoustic kit: real-kick, real-snare, real-rim, real-hat, real-open-hat, real-claps, real-shaker, real-tambourine.
+Bass: studio-bass-sub, studio-bass-round (warm), studio-bass-pluck (bouncy), studio-bass-reese, studio-bass-growl, real-electric-bass, real-upright-bass; bass-303 and bass-303-square for acid.
+Keys and chords: real-grand, studio-keys-tines (electric piano), studio-keys-velvet (soft saw chords), studio-keys-organ, studio-chord-stab, studio-supersaw, studio-brass, real-brass-section; real-piano is a deliberately dark, muffled upright for lo-fi.
+Pads: studio-pad-warm, studio-pad-choir, studio-pad-glass, real-strings.
+Leads, plucks and bells: studio-lead-ember, studio-lead-reed, studio-pluck-prism, studio-pluck-saw, studio-bell-glass, real-nylon-guitar, real-electric-guitar, real-vibraphone, real-flute, real-saxophone; lead-hoover and lead-acid-sq for rave and acid. FX: studio-impact, fx-riser-noise, texture-rain.
+Match the world: acoustic, soul, jazz, lo-fi and ballads lean on real-*; electronic styles on studio-*; one or two real instruments make an electronic track feel expensive. Velocity changes the tone, not only the level, so vary it: ghost notes near 0.25, accents near 0.9.
 Fork a library patch with create_patch when you need a variant; keep its mix guidance.`;
 
 export const KNOWLEDGE_TOKENS_ESTIMATE = Math.round(KNOWLEDGE.length / 4);

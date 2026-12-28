@@ -1745,4 +1745,52 @@ describe("importSong validation", () => {
       Tone.setContext(prevContext);
     }
   });
+
+  test("createPatch preflight accounts for per-track patchFx overrides when patch effects are unchanged", () => {
+    const eng = new AudioEngine();
+    (eng as unknown as { started: boolean }).started = true;
+    const pid = "test-patchfx-preflight-budget";
+    try {
+      eng.createPatch(pid, { type: "Synth", options: {}, effects: [] });
+      const heavyPatchFx = Array.from({ length: 4 }, () => ({ type: "freeverb" }));
+      const makeTrack = (id: string) => ({
+        config: {
+          id,
+          name: id,
+          instrument: pid,
+          volume: 0,
+          pan: 0,
+          pattern: { subdivision: "16n" as const, notes: [{ hit: true }] },
+          fx: [],
+          patchFx: heavyPatchFx,
+        },
+        current: { subdivision: "16n", notes: [{ hit: true }] },
+        seed: [{ hit: true }],
+        muted: false,
+        solo: false,
+        rules: [],
+        fxSlots: [],
+        effects: [],
+        fxBudget: fxResourceUsage(heavyPatchFx, "Synth"),
+        loop: { start() {}, stop() {}, dispose() {} },
+      });
+      // Two tracks each carry 4 freeverbs via patchFx (32 + 32 = 64 worklets, at MAX_TOTAL_WORKLETS).
+      (eng.tracks as unknown as Map<string, unknown>).set("s1", makeTrack("s1"));
+      (eng.tracks as unknown as Map<string, unknown>).set("s2", makeTrack("s2"));
+      let rebuildCalls = 0;
+      (eng as unknown as { addTrack: (cfg: import("./engine").TrackConfig) => void }).addTrack = () => {
+        rebuildCalls++;
+      };
+      // Changing type from Synth -> PluckSynth without redesigning effects preserves per-track patchFx,
+      // which would total 66 worklets > 64. Preflight must reject before mutating preset or rebuilding any track.
+      assert.throws(
+        () => eng.createPatch(pid, { type: "PluckSynth", options: {}, effects: [] }),
+        /AudioWorklet limit reached/,
+      );
+      assert.equal(rebuildCalls, 0, "over-budget createPatch must reject in preflight without rebuilding tracks");
+      assert.equal(INSTRUMENT_PRESETS[pid].type, "Synth", "over-budget createPatch must not mutate INSTRUMENT_PRESETS");
+    } finally {
+      delete INSTRUMENT_PRESETS[pid];
+    }
+  });
 });

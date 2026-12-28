@@ -15,6 +15,7 @@ export function cleanTitle(value: unknown): string {
     .replace(/\s+/g, " ")
     .trim()
     .replace(/^(["'“‘*_]+)(.*?)["'”’*_]+$/, "$2")
+    .replace(/^["“‘]+/, "")
     .trim();
   const title = Array.from(line).slice(0, MAX_TITLE_CHARS).join("").trim();
   return /^untitled$/i.test(title) ? "" : title;
@@ -35,11 +36,11 @@ export function autoTitle(value: unknown, placeholder = false): boolean {
 export function titleSong(args: Record<string, unknown>): string {
   const title = cleanTitle(args.title);
   if (!title) return "Error: title must be a short name for the song.";
+  if (projectHistory.busy()) return "Error: Wait for the current project change to finish.";
+  if (editingTitle()) return "Error: the artist is naming the song now. Leave the title to them.";
   if (args.replace === true) store.setSongName(title);
   else if (!autoTitle(title)) {
-    return store.needsTitle()
-      ? "Error: the artist is naming the song now. Leave the title to them."
-      : `Error: the song is already titled "${store.songName()}". Pass replace=true only if the artist asked to rename it.`;
+    return `Error: the song is already titled "${store.songName()}". Pass replace=true only if the artist asked to rename it.`;
   }
   return `Song titled "${title}".`;
 }

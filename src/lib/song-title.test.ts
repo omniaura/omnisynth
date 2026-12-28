@@ -9,7 +9,7 @@ import { conversation } from "./conversation";
 import { projectHistory } from "./history";
 import { runGenerate } from "./run";
 import { exportProject, toolContext } from "./songs";
-import { autoTitle, cleanTitle, TITLE_NOTE } from "./song-title";
+import { autoTitle, cleanTitle, TITLE_NOTE, titleSong } from "./song-title";
 
 const g = globalThis as unknown as { window?: unknown; document?: unknown };
 const saved = { window: g.window, document: g.document, init: engine.init, settings: { ...store.settings }, mode: store.mode(), conversation: { ...conversation } };
@@ -125,10 +125,15 @@ test("a question leaves the song untitled", async () => {
   assert.equal(store.songName(), "Untitled");
 });
 
-test("a placeholder made from the prompt gives way to a title, but not once the artist keeps it", () => {
+test("a placeholder made from the prompt gives way to a title, but not once the artist keeps it", async () => {
   store.setSongName("A chill beat", true, true);
   assert.equal(autoTitle("Rain Ledger"), true);
   assert.equal(autoTitle("Second Title"), false);
+  await projectHistory.undo();
+  assert.equal(store.songName(), "A chill beat");
+  assert.equal(store.needsTitle(), true, "undo restores a placeholder, not a chosen title");
+  await projectHistory.redo();
+  assert.equal(store.needsTitle(), false);
   store.setSongName("A chill beat", true, true);
   store.setSongName("A chill beat");
   assert.equal(autoTitle("Rain Ledger"), false);
@@ -137,6 +142,7 @@ test("a placeholder made from the prompt gives way to a title, but not once the 
 test("a title does not land in the field while the artist is typing there", () => {
   g.document = { activeElement: { classList: { contains: (name: string) => name === "song-name" } } };
   assert.equal(autoTitle("Rain Ledger"), false);
+  assert.match(titleSong({ title: "Rain Ledger", replace: true }), /artist is naming the song/);
   assert.equal(store.songName(), "Untitled");
 });
 
@@ -153,6 +159,7 @@ test("set_song_title is the same action for the producer and the CLI, and round-
 
 test("model titles become one plain line", () => {
   assert.equal(cleanTitle(' "Laminate\n Cathedral" '), "Laminate Cathedral");
+  assert.equal(cleanTitle('"Laminate Cathedral'), "Laminate Cathedral");
   assert.equal(cleanTitle("**Glass Harbor**"), "Glass Harbor");
   assert.equal(cleanTitle("abc\u202edef"), "abcdef");
   assert.equal(cleanTitle("x".repeat(200)).length, 80);

@@ -165,9 +165,10 @@ export const store = createRoot(() => {
   function setSongName(name: string, record = true, placeholder = false): void {
     if (record) projectHistory.check();
     const before = songName();
+    const wasPlaceholder = placeholderName() === before;
     writeSongName(name);
     setPlaceholderName(placeholder ? name : null);
-    if (record) projectHistory.record(before, name, (value) => setSongName(value, false));
+    if (record) projectHistory.record(before, name, (value) => setSongName(value, false, value === before ? wasPlaceholder : placeholder));
   }
 
   function setVisuals(code: string, record = true): void {

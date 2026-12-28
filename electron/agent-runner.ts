@@ -10,7 +10,8 @@ import { accessSync, chmodSync, constants, mkdtempSync, realpathSync, rmSync, st
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { sanitizedChildEnv } from "../cli/env.ts";
-import { DRIVER_INFO, isValidAgentModel, type AgentInstance, type AgentRunRequest } from "../shared/agents.ts";
+import { AGENT_ENV_BLOCKED, DRIVER_INFO, isValidAgentModel, type AgentInstance, type AgentRunRequest } from "../shared/agents.ts";
+import { redactSecrets } from "../shared/redact.ts";
 import { sanitizeCliBlock, sanitizeCliText } from "../shared/sanitize.ts";
 
 export const MCP_SERVER = "omnisynth";
@@ -42,14 +43,34 @@ export interface AgentLaunch {
   onStatus?: (text: string) => void;
   /** Asked only when an agent wants something other than a studio tool and we cannot refuse it outright. */
   askPermission?: (description: string) => Promise<boolean>;
+  /** Private parent directory for the ephemeral run working directory (defaults to os.tmpdir() in tests). */
+  workDirBase?: string;
 }
 
 type Json = Record<string, unknown>;
 const record = (value: unknown): Json => value && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
 const string = (value: unknown): string => typeof value === "string" ? value : "";
 
-/** Markers of a parent agent session, unrelated OmniSynth/Ditto/OpenRouter credentials, and loader/TLS hijack hooks. */
-const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION)|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|XDG_(?:CONFIG_HOME|DATA_HOME))$/i;
+/** Markers of a parent agent session, unrelated OmniSynth/Ditto/OpenRouter credentials, and loader/TLS/agent-config hijack hooks. */
+const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION|SHELL|SHELL_PREFIX)|CLAUDE_SETTINGS_PATH|OPENCODE_PERMISSION|OPENCODE_CONFIG(?:_CONTENT|_DIR)?|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|BASHOPTS|BASH_FUNC_.*|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|XDG_(?:CONFIG_HOME|DATA_HOME|CONFIG_DIRS|DATA_DIRS|STATE_HOME|CACHE_HOME))$/i;
+
+const PROXY_ENV_KEY_RE = /^(?:HTTP|HTTPS|ALL)_PROXY$/i;
+const LOOPBACK_NO_PROXY_ENTRIES = ["127.0.0.1", "localhost", "::1"] as const;
+
+function appendLoopbackNoProxy(existing: string | undefined): string {
+  const parts = (existing ?? "")
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const seen = new Set(parts.map((item) => item.toLowerCase()));
+  for (const host of LOOPBACK_NO_PROXY_ENTRIES) {
+    if (!seen.has(host)) {
+      parts.push(host);
+      seen.add(host);
+    }
+  }
+  return parts.join(",");
+}
 
 /** Each built-in agent only inherits its own provider namespace from the parent shell; unrelated secrets are stripped. */
 const DRIVER_ENV_ALLOW: Partial<Record<AgentInstance["driver"], RegExp>> = {
@@ -64,9 +85,17 @@ export function agentEnvironment(base: NodeJS.ProcessEnv, instance: AgentInstanc
   const scrubbed = sanitizedChildEnv(base, { allowNames: DRIVER_ENV_ALLOW[instance.driver] });
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(scrubbed)) if (!INHERITED.test(name)) env[name] = value;
+  for (const { name, value } of instance.environment) {
+    if (AGENT_ENV_BLOCKED.test(name)) continue;
+    env[name] = value;
+  }
   const home = DRIVER_INFO[instance.driver].homeEnv;
   if (home && instance.config.homePath) env[home] = instance.config.homePath;
-  for (const { name, value } of instance.environment) env[name] = value;
+  if (Object.keys(env).some((name) => PROXY_ENV_KEY_RE.test(name) && Boolean(env[name]?.trim()))) {
+    const merged = appendLoopbackNoProxy(env.NO_PROXY || env.no_proxy);
+    env.NO_PROXY = merged;
+    env.no_proxy = merged;
+  }
   if (token) env[TOKEN_ENV] = token;
   return env;
 }
@@ -301,10 +330,24 @@ export function formatAcpPermissionDescription(opts: {
   return lines.join("\n");
 }
 
-/** Turn a raw agent failure into something a person can act on. */
-export function explainFailure(instance: AgentInstance, detail: string): string {
+/** Turn a raw agent failure into something a person can act on, without leaking secrets across IPC. */
+export function explainFailure(
+  instance: AgentInstance,
+  detail: string,
+  extraSecrets: readonly (string | undefined)[] = [],
+): string {
   const info = DRIVER_INFO[instance.driver];
-  const clean = detail.replace(/\u001b\[[0-9;]*m/g, "").replace(/\s+/g, " ").trim();
+  const secretsToRedact = [
+    ...instance.environment.filter((item) => item.sensitive && item.value).map((item) => item.value),
+    ...extraSecrets,
+  ]
+    .filter((s): s is string => typeof s === "string" && s.length > 0)
+    .sort((a, b) => b.length - a.length);
+  const stripped = detail
+    .replace(/\u001b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const clean = redactSecrets(stripped, ...secretsToRedact);
   if (/\b401\b|unauthori[sz]ed|not (?:logged|signed) in|log ?in again|sign(?:ed)? in again|refresh token|authentication required|invalid api key|please run \/login/i.test(clean)) {
     return `${instance.displayName} needs you to sign in again.${info.signIn ? ` Open Terminal, run “${info.signIn}”, then send your message again.` : ""}`;
   }
@@ -314,22 +357,55 @@ export function explainFailure(instance: AgentInstance, detail: string): string 
   return `${instance.displayName} stopped: ${clean.slice(0, 400) || "it closed without an answer."}`;
 }
 
-function lines(child: ChildProcessWithoutNullStreams, onLine: (value: unknown) => void): void {
+export function attachJsonLineReader(
+  child: ChildProcessWithoutNullStreams,
+  onLine: (value: unknown) => void,
+  onOverflow?: () => void,
+  maxLineChars = MAX_LINE_CHARS,
+): void {
   let buffer = "";
+  let overflowed = false;
+  const tripOverflow = () => {
+    overflowed = true;
+    buffer = "";
+    try { child.stdout.destroy(); } catch { /* ignore */ }
+    stop(child);
+    onOverflow?.();
+  };
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
-    buffer += chunk;
-    let end: number;
-    while ((end = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, end).trim();
-      buffer = buffer.slice(end + 1);
+    if (overflowed) return;
+    let offset = 0;
+    while (offset < chunk.length) {
+      const nl = chunk.indexOf("\n", offset);
+      if (nl < 0) {
+        const rem = chunk.length - offset;
+        if (buffer.length + rem > maxLineChars) {
+          tripOverflow();
+          return;
+        }
+        buffer += offset === 0 ? chunk : chunk.slice(offset);
+        return;
+      }
+      const partLen = nl - offset;
+      if (buffer.length + partLen > maxLineChars) {
+        tripOverflow();
+        return;
+      }
+      const line = (buffer + chunk.slice(offset, nl)).trim();
+      buffer = "";
+      offset = nl + 1;
       if (!line) continue;
       let value: unknown;
       try { value = JSON.parse(line); } catch { continue; } // Progress text some agents print.
       onLine(value);
+      if (overflowed) return;
     }
-    if (buffer.length > MAX_LINE_CHARS) stop(child);
   });
+}
+
+function lines(child: ChildProcessWithoutNullStreams, onLine: (value: unknown) => void, onOverflow?: () => void): void {
+  attachJsonLineReader(child, onLine, onOverflow, MAX_LINE_CHARS);
 }
 
 function stop(child: ChildProcessWithoutNullStreams): void {
@@ -347,7 +423,7 @@ function stop(child: ChildProcessWithoutNullStreams): void {
 export async function runAgent(launch: AgentLaunch): Promise<string> {
   if (launch.signal.aborted) throw new Error("cancelled");
   validatedModel(launch.request.model);
-  const dir = mkdtempSync(join(tmpdir(), "omnisynth-agent-"));
+  const dir = mkdtempSync(join(launch.workDirBase || tmpdir(), "omnisynth-agent-"));
   if (process.platform !== "win32") chmodSync(dir, 0o700);
   let child: ChildProcessWithoutNullStreams | undefined;
   const timeout = AbortSignal.timeout(RUN_TIMEOUT_MS);
@@ -389,7 +465,7 @@ function streamTurn(
   return new Promise((resolve, reject) => {
     let last = "";
     let errors = "";
-    const fail = (detail: string) => reject(new Error(explainFailure(launch.instance, detail)));
+    const fail = (detail: string) => reject(new Error(explainFailure(launch.instance, detail, [launch.token])));
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => { errors = (errors + chunk).slice(-4000); });
     child.on("error", (error) => fail(error.message));
@@ -404,7 +480,7 @@ function streamTurn(
       }
       if (event.error !== undefined) fail(event.error);
       if (event.final !== undefined) resolve((event.final || last).slice(0, MAX_REPLY_CHARS));
-    });
+    }, () => fail("Output line exceeded maximum size."));
     child.stdin.end(input);
   });
 }
@@ -468,7 +544,7 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
     if (child.stdin.destroyed || child.stdin.writableEnded) return;
     child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`);
   };
-  const failAll = (detail: string) => { for (const { reject } of waiting.values()) reject(new Error(explainFailure(instance, detail))); waiting.clear(); };
+  const failAll = (detail: string) => { for (const { reject } of waiting.values()) reject(new Error(explainFailure(instance, detail, [launch.token]))); waiting.clear(); };
   const call = (method: string, params: Json, timeoutMs?: number) => new Promise<Json>((resolve, reject) => {
     const id = ++nextId;
     waiting.set(id, { resolve, reject });
@@ -526,7 +602,7 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
     if (typeof rpc.id === "number" && rpc.method === undefined) {
       const pending = waiting.get(rpc.id);
       waiting.delete(rpc.id);
-      if (rpc.error) pending?.reject(new Error(explainFailure(instance, string(record(rpc.error).message) || JSON.stringify(rpc.error))));
+      if (rpc.error) pending?.reject(new Error(explainFailure(instance, string(record(rpc.error).message) || JSON.stringify(rpc.error), [launch.token])));
       else pending?.resolve(record(rpc.result));
       return;
     }
@@ -575,7 +651,7 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
     }
     // We advertise no file or terminal access, so any other request is refused.
     if (rpc.id !== undefined) send({ id: rpc.id, error: { code: -32601, message: "Not available in OmniSynth" } });
-  });
+  }, () => failAll("Output line exceeded maximum size."));
 
   const ready = await call("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "omnisynth", version: "1" } }, HANDSHAKE_TIMEOUT_MS);
   const capabilities = record(ready.agentCapabilities);

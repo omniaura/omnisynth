@@ -3428,7 +3428,7 @@ test("Pass 190: validateSong blocks non-array patchFx budget bypass & prototype 
     formatBoundedHostLog("log: ", dirty),
     formatFx([
       {
-        index: 0,
+        index: `0${dirty}` as unknown as number,
         type: `reverb${dirty}`,
         from: `track${dirty}`,
         bypassed: false,

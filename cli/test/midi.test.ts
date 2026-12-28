@@ -101,6 +101,17 @@ test("the midi command reads projects with custom sounds, and older ones that li
     const run = spawnSync(process.execPath, ["cli/omnisynth.mjs", "midi", input, "--out", output], { encoding: "utf8" });
     assert.equal(run.status, 0, run.stderr);
     assert.equal(read(readFileSync(output)).length, 4);
+    // Built-in preset FX budgets (e.g. >16 reverb-bearing presets) must not reject structurally valid MIDI export.
+    const manyReverbTracks = Array.from({ length: 18 }, (_, i) => ({
+      id: `piano-${i}`,
+      name: `Piano ${i}`,
+      instrument: "keys-m1-piano",
+      pattern: { subdivision: "4n", notes: [{ note: "C4" }] },
+    }));
+    writeFileSync(input, JSON.stringify({ version: 3, ...rest, tracks: manyReverbTracks }));
+    const reverbRun = spawnSync(process.execPath, ["cli/omnisynth.mjs", "midi", input, "--out", output], { encoding: "utf8" });
+    assert.equal(reverbRun.status, 0, reverbRun.stderr);
+    assert.equal(read(readFileSync(output)).length, 19);
     // A song without tracks is refused with a reason, not a crash.
     for (const [bad, reason] of [
       [{}, /no tracks array/],

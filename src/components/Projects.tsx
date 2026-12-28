@@ -2,17 +2,15 @@ import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import { bridge } from "../agent/client";
 import { fresh, openProject, paste, publish, share } from "../lib/projects";
 import { exportSongFile, importSongFile } from "../lib/songs";
-import { fromLink, maxBytes, readProject, site } from "../../shared/project";
+import { maxBytes, readProject, site } from "../../shared/project";
 import { store } from "../stores/app";
 import { producerUrl } from "../../shared/producer";
 import { projectHistory } from "../lib/history";
+import { openLanding } from "../lib/landing";
 import { exportSongAs } from "../lib/export-song";
 import { errorMessage } from "../../shared/errors";
 
 const web = import.meta.env.MODE === "web";
-// Studio controls remount after the full-screen visualizer. The landing URL
-// belongs to this page load and must never replace a subsequent remix.
-let handledLanding = false;
 // Retain an interrupted import in the dialog, never in a share field.
 // Drop the fragment so pasting the same URL fires hashchange again.
 let pendingImport = "";
@@ -103,21 +101,7 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
     };
     window.addEventListener("hashchange", onPortable);
     onCleanup(() => window.removeEventListener("hashchange", onPortable));
-    if (handledLanding) return;
-    handledLanding = true;
-    if (location.hash || /^\/project\/[^/]/.test(location.pathname)) {
-      void run(async () => {
-        let edition: {handle:string; url:string} | undefined;
-        const file = await fromLink(site + location.pathname + location.hash, info => { edition = info; });
-        if ((projectHistory.canUndo() || store.songName() !== "Untitled") && !replace()) return;
-        await openProject(file);
-        if (edition) {
-          store.setEditionProducer(edition.handle);
-          history.replaceState(null, "", new URL(edition.url).pathname);
-        }
-        document.title = store.songName() + " · OmniSynth";
-      });
-    }
+    void run(() => openLanding(() => !(projectHistory.canUndo() || store.songName() !== "Untitled") || replace()));
   });
   return <div class="projects">
     <button onClick={() => action("new")}>New</button>

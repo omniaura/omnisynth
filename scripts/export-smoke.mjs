@@ -43,16 +43,16 @@ try {
   await page.getByTestId("toast").filter({ hasText: "Saved to" }).waitFor({ timeout: 100000 });
   const folder = join(target, readdirSync(target).find((name) => name.endsWith("stems")));
   const files = readdirSync(folder).sort();
-  assert.deepEqual(files, ["Bouncy bass.wav", "Claps.wav", "Cymbal crash.wav", "Dance floor.mid", "Full mix.wav", "Hi-hats.wav", "Kick.wav", "My voice.wav", "Splashy hat.wav"], "muted parts are left out");
+  assert.deepEqual(files, ["Bouncy bass.wav", "Claps.wav", "Cymbal crash.wav", "Dance floor.mid", "Deep drum.wav", "Full mix.wav", "My voice.wav", "Splashy cymbal.wav", "Ticking cymbal.wav"], "muted parts are left out");
   const wav = Object.fromEntries(files.filter((name) => name.endsWith(".wav")).map((name) => [name, decodeWav(readFileSync(join(folder, name)))]));
   const frames = new Set(Object.values(wav).map((file) => file.channels[0].length));
   assert.equal(frames.size, 1, "every file has the same length");
   assert.ok(Math.abs([...frames][0] / 48000 - 80 * beat - 3) < 0.01, "the whole song is there, with room to ring out");
   const tail = (file, from) => { let most = 0; for (let i = Math.round((80 * beat + from) * 48000); i < file.channels[0].length; i++) most = Math.max(most, Math.abs(file.channels[0][i])); return most; };
   assert.equal(tail(wav["My voice.wav"], 0), 0, "the voice does not start again after the ending");
-  assert.ok(tail(wav["Kick.wav"], 1) < 0.001 && tail(wav["Full mix.wav"], 2.99) < 0.01, "nothing starts again after the ending");
+  assert.ok(tail(wav["Deep drum.wav"], 1) < 0.001 && tail(wav["Full mix.wav"], 2.99) < 0.01, "nothing starts again after the ending");
   for (const [name, file] of Object.entries(wav)) assert.ok(file.channels.length === 2 && file.sampleRate === 48000 && peak(file) > 0.01, `${name} has sound`);
-  const voice = onset(wav["My voice.wav"], 4 * beat), kick = onset(wav["Kick.wav"], 4 * beat);
+  const voice = onset(wav["My voice.wav"], 4 * beat), kick = onset(wav["Deep drum.wav"], 4 * beat);
   console.log("beat 4:", JSON.stringify({ voiceMs: voice, kickMs: kick, mixPeakDb: 20 * Math.log10(peak(wav["Full mix.wav"])) }));
   // The kick has its own 6 ms compressor, which is also there when you play along.
   // The clip's 5 ms fade-in moves its first loud sample slightly.

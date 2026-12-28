@@ -1,6 +1,8 @@
 import Projects from "./components/Projects";
 import Studio from "./components/Studio";
 import Play from "./components/Play";
+import Listen from "./components/Listen";
+import { listening } from "./lib/landing";
 import { createEffect, Show, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import "./App.css";
 import HydraCanvas from "./components/HydraCanvas";
@@ -197,6 +199,8 @@ export default function App() {
 
   return (
     <div class={`app view-${store.view()} ${cursorHidden() && store.view() === "visualizer" ? "cursor-hidden" : ""}`} data-testid="app" data-view={store.view()}>
+      {/* The listening page has its own light background, so a phone does not have to draw visuals. */}
+      <Show when={!listening()} fallback={<Listen />}>
       <HydraCanvas onError={setVisualError} />
       <Show when={store.view() === "studio"}>
         <Show when={store.mode() === "studio"} fallback={<Play />}>
@@ -262,6 +266,7 @@ export default function App() {
             </div>
           </Show>
         </div>
+      </Show>
       </Show>
       <Settings />
       <Show when={showFeedback()}><Feedback /></Show>

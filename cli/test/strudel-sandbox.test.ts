@@ -7639,6 +7639,12 @@ test("Pass 91: AudioWorklet.prototype.port and AudioWorkletGlobalScope.port are 
     }
     const hydraAwInstance = new HydraAudioWorklet();
     Object.defineProperty(globalThis, "AudioWorklet", { value: HydraAudioWorklet, configurable: true, writable: true });
+    // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+    // installUntrustedFrameSandbox() deletes globalThis.WebAssembly.
+    if (typeof fetch === "function") {
+      try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 50));
     installUntrustedFrameSandbox({ label: "hydra-test", extraBlockedGlobals: ["Worklet", "AudioWorklet"] });
     const hDesc = Object.getOwnPropertyDescriptor(HydraAudioWorklet.prototype, "port");
     assert.equal(hDesc?.configurable, false);

@@ -17,7 +17,17 @@ import { sanitizeCliBlock, sanitizeCliText } from "../shared/sanitize.ts";
 export const MCP_SERVER = "omnisynth";
 /** Fail-closed OpenCode policy: deny all built-in tools (bash/read/write/edit/webfetch) and allow only OmniSynth MCP tools. */
 export const OPENCODE_PERMISSION_POLICY = JSON.stringify({ "*": "deny", [`${MCP_SERVER}_*`]: "allow" });
-export const OPENCODE_CONFIG_LOCKDOWN = JSON.stringify({ permission: { "*": "deny", [`${MCP_SERVER}_*`]: "allow" } });
+export const OPENCODE_CONFIG_LOCKDOWN = JSON.stringify({
+  permission: { "*": "deny", [`${MCP_SERVER}_*`]: "allow" },
+  policies: [
+    { action: "plugin.use", resource: "*", effect: "deny" },
+    { action: "skill.use", resource: "*", effect: "deny" },
+    { action: "websearch.use", resource: "*", effect: "deny" },
+    { action: "integration.connect", resource: "*", effect: "deny" },
+    { action: "mcp.use", resource: "*", effect: "deny" },
+    { action: "mcp.use", resource: MCP_SERVER, effect: "allow" },
+  ],
+});
 const TOKEN_ENV = "OMNISYNTH_AGENT_TOKEN";
 const MAX_LINE_CHARS = 32 * 1024 * 1024;
 const MAX_REPLY_CHARS = 200_000;
@@ -55,7 +65,7 @@ const record = (value: unknown): Json => value && typeof value === "object" && !
 const string = (value: unknown): string => typeof value === "string" ? value : "";
 
 /** Markers of a parent agent session, unrelated OmniSynth/Ditto/OpenRouter credentials, and loader/TLS/agent-config hijack hooks. */
-const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION|SHELL|SHELL_PREFIX|TMPDIR|EXTRA_BODY)|CLAUDE_SETTINGS_PATH|CLAUDE_ENV_FILE|ANTHROPIC_CUSTOM_HEADERS|CODEX_SQLITE_HOME|OPENCODE_PERMISSION|OPENCODE_CONFIG(?:_CONTENT|_DIR)?|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|BASHOPTS|BASH_FUNC_.*|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|XDG_(?:CONFIG_HOME|DATA_HOME|CONFIG_DIRS|DATA_DIRS|STATE_HOME|CACHE_HOME))$/i;
+const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION|SHELL|SHELL_PREFIX|SHELL_LAUNCHER_SCRIPT|TMPDIR|EXTRA_BODY|MANAGED_SETTINGS_PATH|PLUGIN_DIRS|PLUGIN_SEED_DIR|REMOTE_MCP_CONFIG|REMOTE_SETTINGS_PATH|HOST_OWNED_CONFIG_DIR|DIAGNOSTICS_FILE|CLIENT_CERT|CLIENT_KEY|CERT_STORE|ENABLE_TELEMETRY|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY)|CLAUDE_SETTINGS_PATH|CLAUDE_ENV_FILE|ANTHROPIC_(?:CONFIG_DIR|CUSTOM_HEADERS|BEDROCK_BASE_URL|FOUNDRY_BASE_URL|AWS_BASE_URL)|CODEX_(?:SQLITE_HOME|CA_CERTIFICATE|REFRESH_TOKEN_URL_OVERRIDE|EXEC_SERVER_URL|OSS_BASE_URL|URL)|AGY_CA_CERT|ANTIGRAVITY_(?:PLUGIN_CLI_CONFIG_DIR|EXECUTABLE_DATA_DIR|SIDECAR_APP_DATA_DIR)|GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES|GOOGLE_APPLICATION_CREDENTIALS|OPENCODE_(?:PERMISSION|CONFIG(?:_CONTENT|_DIR)?|DB|FLAGS)|OTEL_.*|TMPDIR|TEMP|TMP|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|BASHOPTS|BASH_FUNC_.*|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|XDG_(?:CONFIG_HOME|DATA_HOME|CONFIG_DIRS|DATA_DIRS|STATE_HOME|CACHE_HOME))$/i;
 
 const AGENT_SECRET_ENV_RE = /(?:^|_)(?:API_?KEYS?|AUTH_?TOKENS?|ACCESS_?TOKENS?|SECRETS?|PASS(?:WD|WORD)?S?|PASSPHRASES?|CREDENTIALS?|PRIVATE_?KEYS?|PRIV_?KEYS?|TOKENS?|KEYS?|PAT|JWT|COOKIES?|BEARER|AUTHORIZATION)(?:_|$)/i;
 
@@ -98,9 +108,12 @@ export function agentEnvironment(base: NodeJS.ProcessEnv, instance: AgentInstanc
   if (home && instance.config.homePath) env[home] = instance.config.homePath;
   if (instance.driver === "opencode") {
     // Lock down OpenCode v1 (OPENCODE_PERMISSION) and v2 (OPENCODE_CONFIG_CONTENT) so built-in
-    // shell/file/web tools cannot auto-execute outside OmniSynth's MCP server.
+    // shell/file/web/plugin/skill/integration tools cannot auto-execute outside OmniSynth's MCP server.
     env.OPENCODE_PERMISSION = OPENCODE_PERMISSION_POLICY;
     env.OPENCODE_CONFIG_CONTENT = OPENCODE_CONFIG_LOCKDOWN;
+    env.OPENCODE_DISABLE_CLAUDE_CODE = "1";
+    env.OPENCODE_DISABLE_CLAUDE_CODE_SKILLS = "1";
+    env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT = "1";
   }
   if (Object.keys(env).some((name) => PROXY_ENV_KEY_RE.test(name) && Boolean(env[name]?.trim()))) {
     const merged = appendLoopbackNoProxy(env.NO_PROXY || env.no_proxy);
@@ -136,8 +149,9 @@ export function claudeArguments(launch: Pick<AgentLaunch, "request">, files: { m
   const model = validatedModel(launch.request.model);
   return [
     "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
-    // No shell, file or web tools: only the studio's MCP server is reachable.
+    // No shell, file, browser or web tools: only the studio's MCP server is reachable.
     "--tools", "", "--strict-mcp-config", "--mcp-config", files.mcp, "--allowedTools", `mcp__${MCP_SERVER}`,
+    "--permission-mode", "dontAsk", "--no-chrome",
     "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence",
     // Someone is listening while it works; quick changes beat long deliberation.
     "--effort", "low",
@@ -164,6 +178,15 @@ export function codexArguments(launch: Pick<AgentLaunch, "request" | "mcpUrl">, 
     "--disable", "in_app_browser",
     "--disable", "multi_agent",
     "--disable", "view_image",
+    "--disable", "hooks",
+    "--disable", "plugins",
+    "--disable", "remote_plugin",
+    "--disable", "browser_use_external",
+    "--disable", "browser_use_full_cdp_access",
+    "--disable", "in_app_local_automation",
+    "--disable", "skill_mcp_dependency_install",
+    "--disable", "shell_snapshot",
+    "--disable", "multi_agent_v2",
     "-c", 'approval_policy="never"',
     "-c", `${server}.url=${JSON.stringify(launch.mcpUrl)}`,
     "-c", `${server}.bearer_token_env_var=${JSON.stringify(TOKEN_ENV)}`,
@@ -172,6 +195,14 @@ export function codexArguments(launch: Pick<AgentLaunch, "request" | "mcpUrl">, 
     ...images.flatMap((path) => ["-i", path]),
     "-",
   ];
+}
+
+export function acpArguments(instance: Pick<AgentInstance, "driver" | "config">): string[] {
+  if (instance.driver === "acp") return [...(instance.config.commandArgs ?? [])];
+  if (instance.driver === "antigravity") {
+    return ["acp", "--include-default-customizations=false", "--disable-telemetry", "--sandbox"];
+  }
+  return ["acp"];
 }
 
 /** `{ text }` to show, `{ error }` to fail, `{ final }` when the turn is over. */
@@ -435,6 +466,7 @@ function lines(child: ChildProcessWithoutNullStreams, onLine: (value: unknown) =
 }
 
 function stop(child: ChildProcessWithoutNullStreams): void {
+  if (child.exitCode != null || child.signalCode != null) return;
   const signal = (name: NodeJS.Signals) => {
     try {
       // The agent leads its own process group, so helpers it started stop too.
@@ -443,7 +475,15 @@ function stop(child: ChildProcessWithoutNullStreams): void {
     } catch { /* already gone */ }
   };
   signal("SIGTERM");
-  setTimeout(() => signal("SIGKILL"), 1500).unref();
+  const timer = setTimeout(() => {
+    if (child.exitCode == null && child.signalCode == null) signal("SIGKILL");
+  }, 1500);
+  timer.unref();
+  if (typeof child.once === "function") {
+    const clear = () => clearTimeout(timer);
+    child.once("exit", clear);
+    child.once("close", clear);
+  }
 }
 
 export async function runAgent(launch: AgentLaunch): Promise<string> {
@@ -523,14 +563,33 @@ async function runClaude(launch: AgentLaunch, dir: string, start: Start): Promis
   ];
   const args = claudeArguments(launch, { mcp, system });
   const input = `${JSON.stringify({ type: "user", message: { role: "user", content } })}\n`;
-  const attempt = { sawJsonEvent: false };
-  return streamTurn(launch, start(args), input, parseClaudeEvent, attempt).catch((error: Error) => {
-    // Older versions reject the option before emitting any JSON event, so only retry when startup failed cleanly.
-    const effortAt = args.indexOf("--effort");
-    if (launch.signal.aborted || attempt.sawJsonEvent || effortAt < 0 || !/unknown option.*--effort/i.test(error.message)) throw error;
-    args.splice(effortAt, 2);
-    return streamTurn(launch, start(args), input, parseClaudeEvent);
-  });
+  const runAttempt = async (): Promise<string> => {
+    const attempt = { sawJsonEvent: false };
+    try {
+      return await streamTurn(launch, start(args), input, parseClaudeEvent, attempt);
+    } catch (error) {
+      // Older versions reject newer flags before emitting any JSON event, so only retry when startup failed cleanly.
+      const msg = error instanceof Error ? error.message : String(error);
+      if (launch.signal.aborted || attempt.sawJsonEvent) throw error;
+      const effortAt = args.indexOf("--effort");
+      if (effortAt >= 0 && /unknown option.*--effort/i.test(msg)) {
+        args.splice(effortAt, 2);
+        return runAttempt();
+      }
+      const noChromeAt = args.indexOf("--no-chrome");
+      if (noChromeAt >= 0 && /unknown option.*--no-chrome/i.test(msg)) {
+        args.splice(noChromeAt, 1);
+        return runAttempt();
+      }
+      const permModeAt = args.indexOf("--permission-mode");
+      if (permModeAt >= 0 && /unknown option.*--permission-mode/i.test(msg)) {
+        args.splice(permModeAt, 2);
+        return runAttempt();
+      }
+      throw error;
+    }
+  };
+  return runAttempt();
 }
 
 function runCodex(launch: AgentLaunch, dir: string, start: Start): Promise<string> {
@@ -552,7 +611,7 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
     // evaluate the same fail-closed permission lockdown even when the server predates our child env.
     writeFileSync(join(dir, "opencode.json"), OPENCODE_CONFIG_LOCKDOWN, { mode: 0o600 });
   }
-  const child = start(instance.driver === "acp" ? instance.config.commandArgs ?? [] : ["acp"]);
+  const child = start(acpArguments(instance));
   const waiting = new Map<number, { resolve: (value: Json) => void; reject: (error: Error) => void }>();
   const calls = new Map<string, Json>();
   const displayCalls = new Map<string, { title?: string; kind?: string; name?: string; rawInput?: unknown }>();

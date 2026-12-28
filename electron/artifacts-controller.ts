@@ -69,6 +69,29 @@ export function validateArtifactTitle(raw: unknown): string {
   return cleaned;
 }
 
+function parseAuthorizedArtifactCallback(
+  raw: string,
+  expectedPrefix: string,
+  expectedState: string,
+): string | null {
+  if (raw.length > MAX_CALLBACK_CHARS || !raw.startsWith(expectedPrefix) || raw.includes("#")) return null;
+  const parsed = URL.parse(raw);
+  if (!parsed) return null;
+  const params = parsed.searchParams;
+  if (
+    params.getAll("state").length !== 1 ||
+    params.get("state") !== expectedState ||
+    params.getAll("code").length !== 1 ||
+    !params.get("code") ||
+    params.has("error") ||
+    params.getAll("iss").length > 1 ||
+    (params.has("iss") && params.get("iss") !== AUTH_ORIGIN)
+  ) {
+    return null;
+  }
+  return `${DITTO_FILES_ORIGIN}/desktop?${params.toString()}`;
+}
+
 // Only the main process holds the verifier and tokens. Public-client PKCE
 // uses the system browser and a single-use response from the verified domain.
 export function createArtifactController<W = unknown>(deps: ArtifactControllerDeps<W>) {
@@ -126,20 +149,20 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
         if (!pending) throw Error("Copy the response from the Ditto sign-in page first.");
         const raw = opts.desktopReturn;
         let response: string;
+        let rawClipboard: string | undefined;
         if (raw !== undefined) {
           // Only the OS protocol handler can supply this option. Never accept a
           // callback from renderer IPC or consume the pending login on a mismatch.
-          if (raw.length > MAX_CALLBACK_CHARS || !raw.startsWith("omnisynth://files/return?") || raw.includes("#")) return false;
-          const params = new URL(raw).searchParams;
-          if (params.getAll("state").length !== 1 || params.get("state") !== pending.state ||
-              params.getAll("code").length !== 1 || !params.get("code") || params.has("error") ||
-              params.getAll("iss").length > 1 || (params.has("iss") && params.get("iss") !== AUTH_ORIGIN)) return false;
-          response = DITTO_FILES_ORIGIN + "/desktop?" + params.toString();
+          const validated = parseAuthorizedArtifactCallback(raw, "omnisynth://files/return?", pending.state);
+          if (!validated) return false;
+          response = validated;
         } else {
-          response = deps.clipboard.readText().trim();
-        }
-        if (!response.startsWith(DITTO_FILES_ORIGIN + "/desktop?") || response.length > MAX_CALLBACK_CHARS) {
-          throw Error("Copy the response from the Ditto sign-in page first.");
+          rawClipboard = deps.clipboard.readText().trim();
+          const validated = parseAuthorizedArtifactCallback(rawClipboard, `${DITTO_FILES_ORIGIN}/desktop?`, pending.state);
+          if (!validated) {
+            throw Error("Copy the response from the Ditto sign-in page first.");
+          }
+          response = validated;
         }
         const request = pending;
         pending = undefined;
@@ -162,7 +185,9 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
           throw Error("Sign-in expired or was declined. Please start again.");
         } finally {
           exchanging = false;
-          if (raw === undefined && deps.clipboard.readText().trim() === response) deps.clipboard.clear();
+          if (raw === undefined && rawClipboard !== undefined && deps.clipboard.readText().trim() === rawClipboard) {
+            deps.clipboard.clear();
+          }
         }
         if (raw !== undefined) return !cancelled;
         if (cancelled) {

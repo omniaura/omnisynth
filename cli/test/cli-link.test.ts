@@ -104,3 +104,48 @@ test("skips a candidate bin path that is a regular file rather than a directory"
     s.done();
   }
 });
+
+test("skips and refuses symlinked, symlink-ancestor, or world-writable candidate bin directories", { skip: process.platform === "win32" }, () => {
+  const s = scratch();
+  try {
+    const decoy = join(s.root, "decoy");
+    mkdirSync(decoy);
+    const symlinkBin = join(s.root, "symlink-bin");
+    symlinkSync(decoy, symlinkBin);
+
+    const worldWritableBin = join(s.root, "world-writable-bin");
+    mkdirSync(worldWritableBin);
+    chmodSync(worldWritableBin, 0o777);
+
+    const symlinkHomeLocal = join(s.home, ".local");
+    symlinkSync(decoy, symlinkHomeLocal);
+    const symlinkAncestorBin = join(symlinkHomeLocal, "bin");
+
+    const safeFallback = join(s.root, "safe-fallback");
+    mkdirSync(safeFallback, { mode: 0o755 });
+
+    const plan = planCliLink(s.launcher, {
+      home: s.home,
+      path: `${symlinkBin}:${worldWritableBin}:${symlinkAncestorBin}:${safeFallback}`,
+      dirs: [symlinkBin, worldWritableBin, symlinkAncestorBin, safeFallback],
+    })!;
+    assert.equal(plan.dir, safeFallback);
+    assert.match(plan.skipped[0], /symlink directory/);
+    assert.match(plan.skipped[1], /world-writable/);
+    assert.match(plan.skipped[2], /symlinked ancestor/);
+
+    // applyCliLink also fails closed if a planned directory is tampered into a symlink or world-writable dir before apply.
+    chmodSync(safeFallback, 0o777);
+    assert.throws(() => applyCliLink(plan, s.launcher), /world-writable/);
+    chmodSync(safeFallback, 0o755);
+
+    const swapped = join(s.root, "swapped-bin");
+    mkdirSync(swapped, { mode: 0o755 });
+    const swapPlan = planCliLink(s.launcher, { home: s.home, path: swapped, dirs: [swapped] })!;
+    rmSync(swapped, { recursive: true, force: true });
+    symlinkSync(decoy, swapped);
+    assert.throws(() => applyCliLink(swapPlan, s.launcher), /symlink directory/);
+  } finally {
+    s.done();
+  }
+});

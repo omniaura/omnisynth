@@ -59,6 +59,7 @@ export const MAX_BRIDGE_INLINE_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const MAX_BRIDGE_TOTAL_INLINE_BYTES = 60 * 1024 * 1024;
 /** Maximum queued/active bridge `POST /generate` and MCP `omnisynth_generate` jobs across renderer consent/generation. */
 export const MAX_QUEUED_BRIDGE_GENERATES = 2;
+export const MAX_QUEUED_BRIDGE_GENERATE_TTL_MS = 15 * 60_000;
 /** Maximum aggregate retained inline-attachment bytes across queued/active bridge generate jobs. */
 export const MAX_QUEUED_BRIDGE_INLINE_BYTES = 96 * 1024 * 1024;
 // 50 MiB of binary attachments expands to ~67 MiB of base64, fitting inside MAX_CHAT_REQUEST_BYTES (80 MiB) with framing.
@@ -153,34 +154,64 @@ export interface BridgeGenerateBudget {
 export function createBridgeGenerateBudget(
   maxQueued = MAX_QUEUED_BRIDGE_GENERATES,
   maxQueuedInlineBytes = MAX_QUEUED_BRIDGE_INLINE_BYTES,
+  opts: { ttlMs?: number; now?: () => number } = {},
 ): BridgeGenerateBudget {
-  const active = new Map<string, number>();
+  const ttlMs =
+    typeof opts.ttlMs === "number" && Number.isFinite(opts.ttlMs) && opts.ttlMs > 0
+      ? opts.ttlMs
+      : MAX_QUEUED_BRIDGE_GENERATE_TTL_MS;
+  const now = opts.now ?? Date.now;
+  const active = new Map<string, { bytes: number; expiresAt: number }>();
   let queuedBytes = 0;
+  const pruneExpired = () => {
+    const current = now();
+    for (const [id, entry] of active) {
+      if (entry.expiresAt <= current) {
+        active.delete(id);
+        queuedBytes = Math.max(0, queuedBytes - entry.bytes);
+      }
+    }
+  };
   return {
     maxQueued,
     maxQueuedInlineBytes,
-    activeCount: () => active.size,
-    queuedBytes: () => queuedBytes,
+    activeCount: () => {
+      pruneExpired();
+      return active.size;
+    },
+    queuedBytes: () => {
+      pruneExpired();
+      return queuedBytes;
+    },
     tryReserve(id, inlineBytes) {
+      pruneExpired();
       if (active.has(id)) return { ok: true };
       const bytes = Number.isFinite(inlineBytes) && inlineBytes > 0 ? Math.ceil(inlineBytes) : 0;
       if (active.size >= maxQueued) return { ok: false, reason: "queue_full" };
       if (queuedBytes + bytes > maxQueuedInlineBytes) return { ok: false, reason: "memory_budget" };
-      active.set(id, bytes);
+      active.set(id, { bytes, expiresAt: now() + ttlMs });
       queuedBytes += bytes;
       return { ok: true };
     },
     release(id) {
-      const bytes = active.get(id);
-      if (bytes === undefined) return;
+      const entry = active.get(id);
+      if (entry === undefined) return;
       active.delete(id);
-      queuedBytes = Math.max(0, queuedBytes - bytes);
+      queuedBytes = Math.max(0, queuedBytes - entry.bytes);
     },
     clear() {
       active.clear();
       queuedBytes = 0;
     },
   };
+}
+
+/** Validate and normalize an inline base64 agent attachment payload, returning exact decoded byte length. */
+export function parseSafeBase64Attachment(raw: string): { data: string; bytes: number } | null {
+  const cleaned = raw.replace(/\s+/g, "");
+  if (!cleaned || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) return null;
+  const padding = cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0;
+  return { data: cleaned, bytes: (cleaned.length / 4) * 3 - padding };
 }
 
 function readBoundedBridgeJson(
@@ -660,6 +691,11 @@ function assertNoSymlinkAncestors(filePath: string): void {
     const seg = parts[i];
     if (!seg) continue;
     cur = cur === sep ? `${sep}${seg}` : `${cur}${sep}${seg}`;
+    // Permit macOS top-level OS links (/tmp -> /private/tmp, /var -> /private/var, /etc -> /private/etc)
+    // so standard macOS temp/userData paths work while still rejecting any user-controllable symlink ancestor.
+    if (process.platform === "darwin" && (cur === "/tmp" || cur === "/var" || cur === "/etc")) {
+      continue;
+    }
     const st = lstatSync(cur);
     if (st.isSymbolicLink()) {
       throw new Error(`${basename(filePath)}: symlinked ancestor directory is not allowed`);
@@ -1005,8 +1041,16 @@ export function buildSafeLoginShellEnv(
 }
 
 const PAIRED_PROVIDER_ENV_GROUPS: readonly (readonly string[])[] = [
-  ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"],
-  ["OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY", "CODEX_API_KEY"],
+  [
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_AWS_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_MODEL",
+  ],
+  ["OPENAI_BASE_URL", "OPENAI_API_BASE", "CODEX_OSS_BASE_URL", "CODEX_URL", "OPENAI_API_KEY", "CODEX_API_KEY"],
   ["GOOGLE_GEMINI_BASE_URL", "GEMINI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
 ];
 
@@ -2941,17 +2985,49 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "CLAUDE_CONFIG_DIR",
   "CLAUDE_CODE_SHELL",
   "CLAUDE_CODE_SHELL_PREFIX",
+  "CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT",
   "CLAUDE_CODE_TMPDIR",
   "CLAUDE_CODE_EXTRA_BODY",
+  "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+  "CLAUDE_CODE_PLUGIN_DIRS",
+  "CLAUDE_CODE_PLUGIN_SEED_DIR",
+  "CLAUDE_CODE_REMOTE_MCP_CONFIG",
+  "CLAUDE_CODE_REMOTE_SETTINGS_PATH",
+  "CLAUDE_CODE_HOST_OWNED_CONFIG_DIR",
+  "CLAUDE_CODE_DIAGNOSTICS_FILE",
+  "CLAUDE_CODE_CLIENT_CERT",
+  "CLAUDE_CODE_CLIENT_KEY",
+  "CLAUDE_CODE_CERT_STORE",
+  "CLAUDE_CODE_ENABLE_TELEMETRY",
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
   "CLAUDE_SETTINGS_PATH",
   "CLAUDE_ENV_FILE",
+  "ANTHROPIC_CONFIG_DIR",
   "ANTHROPIC_CUSTOM_HEADERS",
+  "ANTHROPIC_BEDROCK_BASE_URL",
+  "ANTHROPIC_FOUNDRY_BASE_URL",
+  "ANTHROPIC_AWS_BASE_URL",
   "CODEX_HOME",
   "CODEX_SQLITE_HOME",
+  "CODEX_CA_CERTIFICATE",
+  "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+  "CODEX_EXEC_SERVER_URL",
+  "CODEX_OSS_BASE_URL",
+  "CODEX_URL",
+  "AGY_CA_CERT",
+  "ANTIGRAVITY_PLUGIN_CLI_CONFIG_DIR",
+  "ANTIGRAVITY_EXECUTABLE_DATA_DIR",
+  "ANTIGRAVITY_SIDECAR_APP_DATA_DIR",
+  "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES",
+  "GOOGLE_APPLICATION_CREDENTIALS",
   "OPENCODE_CONFIG",
   "OPENCODE_CONFIG_CONTENT",
   "OPENCODE_CONFIG_DIR",
   "OPENCODE_PERMISSION",
+  "OPENCODE_DB",
+  "OPENCODE_FLAGS",
   "ANTHROPIC_BASE_URL",
   "OPENAI_BASE_URL",
   "OPENAI_API_BASE",
@@ -3012,6 +3088,22 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "BASH_ENV",
   "ENV",
   "ZDOTDIR",
+];
+
+/**
+ * Ditto service/credential and local bridge port environment overrides scrubbed on packaged
+ * desktop launches (`app.isPackaged && !cliMode`). Bundled CLI mode keeps `DITTO_*` functional
+ * for legitimate CLI workflows.
+ */
+export const SCRUBBED_PACKAGED_DESKTOP_ENV_VARS: readonly string[] = [
+  "DITTO_API_BASE",
+  "DITTO_ROUTER_BASE",
+  "DITTO_CONFIG_DIR",
+  "DITTO_DESKTOP_HOME",
+  "DITTO_HOME",
+  "T3CODE_HOME",
+  "DITTO_API_KEY",
+  "OMNISYNTH_BRIDGE_PORT",
 ];
 
 /**

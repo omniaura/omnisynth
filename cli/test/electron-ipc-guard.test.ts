@@ -12174,7 +12174,7 @@ test("Pass 46: MP4 container-box recursion, SVG CDATA/viewBox/filter/CSS, frame 
   assert.match(mainSrc, /blockFilePathAttachments:\s*isPackagedQaFileReadBlocked\(/);
   assert.match(mainSrc, /if \(isPackagedQaFileReadBlocked\(\{ isPackaged: app\.isPackaged, qaPort, qaConsentAllowed \}\)\) return \[\];/);
   assert.match(mainSrc, /packagedQaBlocked:\s*isPackagedQaCapabilityBlocked\(/);
-  assert.match(mainSrc, /!isPackagedQaCapabilityBlocked\(\{ isPackaged: app\.isPackaged, qaPort, qaConsentAllowed \}\) &&\s*v\.protocol === "https:"/);
+  assert.match(mainSrc, /const safeUrl = validateDeviceVerificationUrl\(code\.verification_url, dittoApiBase\(\)\);[\s\S]*?!isPackagedQaCapabilityBlocked\(\{ isPackaged: app\.isPackaged, qaPort, qaConsentAllowed \}\)/);
 
   const bridgeSrc = readFileSync(resolve(process.cwd(), "electron", "bridge.ts"), "utf8");
   assert.match(bridgeSrc, /if \(this\.blockFilePathAttachments\)/);
@@ -21851,10 +21851,11 @@ test("Pass 78: Ditto Files / Artifacts IPC enforces packaged QA blocks, input va
   assert.equal(openedUrls.length, 0);
 
   // begin succeeds with valid URL, and failed connect still clears OAuth callback from clipboard
-  nextBeginUrl = "https://api.heyditto.ai/authorize?state=s1";
+  const expectedState = "a".repeat(43);
+  nextBeginUrl = `https://api.heyditto.ai/authorize?state=${expectedState}`;
   await controller({ action: "begin" });
   assert.equal(openedUrls.length, 1);
-  clipText = "https://share.omnisynth.music/desktop?code=secret-code&state=s1";
+  clipText = `https://share.omnisynth.music/desktop?code=secret-code&state=${expectedState}`;
   finishShouldFail = true;
   await assert.rejects(() => controller({ action: "connect" }), /Sign-in expired/);
   assert.equal(clipText, "", "failed connect must still clear OAuth callback URL from clipboard");
@@ -21870,7 +21871,7 @@ test("Pass 78: Ditto Files / Artifacts IPC enforces packaged QA blocks, input va
   // Sign in to Account A
   finishShouldFail = false;
   await controller({ action: "begin" });
-  clipText = "https://share.omnisynth.music/desktop?code=good-a&state=s1";
+  clipText = `https://share.omnisynth.music/desktop?code=good-a&state=${expectedState}`;
   await controller({ action: "connect" });
   assert.equal(await controller({ action: "status" }), true);
 
@@ -21903,7 +21904,7 @@ test("Pass 78: Ditto Files / Artifacts IPC enforces packaged QA blocks, input va
   await controller({ action: "logout" });
   activeAccount = "acct-B";
   await controller({ action: "begin" });
-  clipText = "https://share.omnisynth.music/desktop?code=good-b&state=s1";
+  clipText = `https://share.omnisynth.music/desktop?code=good-b&state=${expectedState}`;
   await controller({ action: "connect" });
 
   // Approving the stale dialog must reject and NEVER save Account A's project into Account B
@@ -22352,8 +22353,8 @@ test("Pass 85: bundled launcher scrubs OMNISYNTH_QA_USER_DATA_DIR/proxy vars & f
   const projectWaveSrc = readFileSync(resolve("electron/project-wave.ts"), "utf8");
   assert.match(
     projectWaveSrc,
-    /readRegularFileBounded\(output,\s*256 \* 1024 \* 1024,\s*\{\s*noFollow:\s*true\s*\}\)/,
-    "electron/project-wave.ts must read rendered WAV via readRegularFileBounded(..., { noFollow: true })",
+    /readRegularFileBounded\(output,\s*256 \* 1024 \* 1024,\s*\{\s*noFollow:\s*true,\s*noFollowAncestors:\s*true\s*\}\)/,
+    "electron/project-wave.ts must read rendered WAV via readRegularFileBounded(..., { noFollow: true, noFollowAncestors: true })",
   );
   assert.doesNotMatch(projectWaveSrc, /\bawait readFile\(output\)/);
 
@@ -23762,6 +23763,197 @@ test("Pass 91: assertSafeCssDataImages rejects CSS-escaped delimiter blob: #frag
   assert.doesNotThrow(() =>
     assertSafeCssDataImages("body { background: url(blob:https://example.invalid/id) #112233; }", "CSS"),
   );
+});
+
+test("Pass 92: packaged desktop Ditto/bridge env scrubbing, bridge generate budget TTL, artifacts clipboard callback validation, Ditto config symlink/HOME hardening, project-wave private staging, parseSafeBase64Attachment, and closed worklet port transfer drop", async () => {
+  const {
+    createBridgeGenerateBudget,
+    MAX_QUEUED_BRIDGE_GENERATE_TTL_MS,
+    parseSafeBase64Attachment,
+    SCRUBBED_PACKAGED_DESKTOP_ENV_VARS,
+  } = await import("../../electron/ipc-guard.ts");
+  const { createArtifactController } = await import("../../electron/artifacts-controller.ts");
+  const { heydittoConfigDir, readHeydittoCliConfig } = await import("../../shared/ditto-cli-login.ts");
+  const { userInfo } = await import("node:os");
+
+  // 1. Packaged desktop scrubs Ditto/bridge overrides and OTEL_* while preserving bundled CLI Ditto overrides.
+  for (const key of [
+    "DITTO_API_BASE",
+    "DITTO_ROUTER_BASE",
+    "DITTO_CONFIG_DIR",
+    "DITTO_DESKTOP_HOME",
+    "DITTO_HOME",
+    "T3CODE_HOME",
+    "DITTO_API_KEY",
+    "OMNISYNTH_BRIDGE_PORT",
+  ]) {
+    assert.ok(SCRUBBED_PACKAGED_DESKTOP_ENV_VARS.includes(key), `SCRUBBED_PACKAGED_DESKTOP_ENV_VARS must include ${key}`);
+  }
+  const mainSrc = readFileSync(resolve("electron/main.ts"), "utf8");
+  assert.match(mainSrc, /if \(app\.isPackaged && !cliMode\)\s*\{\s*for \(const key of SCRUBBED_PACKAGED_DESKTOP_ENV_VARS\)/);
+  assert.match(mainSrc, /\/\^OTEL_\/i\.test\(key\)/);
+  assert.match(mainSrc, /parseSafeBase64Attachment\(entry\.data\)/);
+
+  // 2. createBridgeGenerateBudget expires stale reservations after TTL so wait:false cannot permanently wedge slots.
+  assert.equal(MAX_QUEUED_BRIDGE_GENERATE_TTL_MS, 15 * 60_000);
+  let nowMs = 1_000_000;
+  const budget = createBridgeGenerateBudget(2, 1024, { ttlMs: 5_000, now: () => nowMs });
+  assert.deepEqual(budget.tryReserve("j1", 600), { ok: true });
+  assert.deepEqual(budget.tryReserve("j2", 400), { ok: true });
+  assert.deepEqual(budget.tryReserve("j3", 100), { ok: false, reason: "queue_full" });
+  nowMs += 5_000;
+  assert.equal(budget.activeCount(), 0);
+  assert.equal(budget.queuedBytes(), 0);
+  assert.deepEqual(budget.tryReserve("j3", 800), { ok: true });
+  assert.equal(budget.activeCount(), 1);
+  assert.equal(budget.queuedBytes(), 800);
+
+  // 3. parseSafeBase64Attachment rejects malformed base64 and computes exact decoded byte length.
+  assert.equal(parseSafeBase64Attachment(""), null);
+  assert.equal(parseSafeBase64Attachment("not!valid@base64"), null);
+  assert.equal(parseSafeBase64Attachment("abc"), null);
+  assert.deepEqual(parseSafeBase64Attachment("SGVsbG8="), { data: "SGVsbG8=", bytes: 5 });
+  assert.deepEqual(parseSafeBase64Attachment("SGVs\nbG8="), { data: "SGVsbG8=", bytes: 5 });
+  assert.deepEqual(parseSafeBase64Attachment("TQ=="), { data: "TQ==", bytes: 1 });
+
+  // 4. Artifacts clipboard connect validates state/code/error/iss/# BEFORE consuming pending.
+  let clip = "";
+  let signedIn = false;
+  let finishCalls = 0;
+  const state = "b".repeat(43);
+  const ctrl = createArtifactController({
+    files: {
+      get signedIn() { return signedIn; },
+      async beginSignIn() {
+        return {
+          state,
+          verifier: "v",
+          createdAt: Date.now(),
+          url: `https://api.heyditto.ai/authorize?state=${state}`,
+        };
+      },
+      async finishSignIn() {
+        finishCalls++;
+        signedIn = true;
+      },
+      signOut() { signedIn = false; },
+      async list() { return []; },
+      async open() { return {}; },
+      async save() { return {}; },
+      async share() { return {}; },
+      async revoke() {},
+    },
+    clipboard: {
+      readText: () => clip,
+      clear: () => { clip = ""; },
+    },
+    openExternal: async () => {},
+    showMessageBox: async () => ({ response: 0 }),
+  });
+  await ctrl({ action: "begin" });
+  for (const badClip of [
+    `https://share.omnisynth.music/desktop?code=ok&state=${"c".repeat(43)}`,
+    `https://share.omnisynth.music/desktop?state=${state}`,
+    `https://share.omnisynth.music/desktop?code=a&code=b&state=${state}`,
+    `https://share.omnisynth.music/desktop?code=ok&state=${state}&error=access_denied`,
+    `https://share.omnisynth.music/desktop?code=ok&state=${state}&iss=https://evil.example`,
+    `https://share.omnisynth.music/desktop?code=ok&state=${state}#frag`,
+  ]) {
+    clip = badClip;
+    await assert.rejects(() => ctrl({ action: "connect" }), /Copy the response/);
+    assert.equal(await ctrl({ action: "progress" }), "waiting", `invalid clipboard callback must not consume pending: ${badClip}`);
+    assert.equal(finishCalls, 0);
+  }
+  clip = `https://share.omnisynth.music/desktop?code=valid-code&state=${state}&iss=https://api.heyditto.ai`;
+  await ctrl({ action: "connect" });
+  assert.equal(finishCalls, 1);
+  assert.equal(clip, "", "valid clipboard callback must be cleared after sign-in");
+  assert.equal(await ctrl({ action: "status" }), true);
+
+  // 5. shared/ditto-cli-login.ts uses OS homedir over spoofed HOME and rejects symlinked ancestors.
+  const prevHome = process.env.HOME;
+  const prevDittoDir = process.env.DITTO_CONFIG_DIR;
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  const tmpRoot = mkdtempSync(join(tmpdir(), "omnisynth-ditto-login-"));
+  try {
+    delete process.env.DITTO_CONFIG_DIR;
+    delete process.env.XDG_CONFIG_HOME;
+    process.env.HOME = join(tmpRoot, "spoofed-home");
+    assert.equal(heydittoConfigDir(), join(userInfo().homedir, ".config", "heyditto", "cli"));
+
+    const realDir = join(tmpRoot, "real");
+    mkdirSync(realDir, { recursive: true });
+    writeFileSync(join(realDir, "config.json"), JSON.stringify({ apiKey: "fake-" + "cli-key-1" }));
+    process.env.DITTO_CONFIG_DIR = realDir;
+    assert.equal(readHeydittoCliConfig()?.apiKey, "fake-" + "cli-key-1");
+
+    const linkDir = join(tmpRoot, "link-dir");
+    symlinkSync(realDir, linkDir);
+    process.env.DITTO_CONFIG_DIR = linkDir;
+    assert.equal(readHeydittoCliConfig(), undefined, "readHeydittoCliConfig must reject symlinked ancestor directory");
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    if (prevDittoDir === undefined) delete process.env.DITTO_CONFIG_DIR; else process.env.DITTO_CONFIG_DIR = prevDittoDir;
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg;
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // 6. electron/ditto-desktop.ts and electron/project-wave.ts enforce noFollowAncestors & private wave-exports staging.
+  const dittoDesktopSrc = readFileSync(resolve("electron/ditto-desktop.ts"), "utf8");
+  assert.match(dittoDesktopSrc, /readRegularFileBounded\(secret,\s*MAX_DITTO_ACCOUNT_BYTES,\s*\{\s*noFollow:\s*true,\s*noFollowAncestors:\s*true\s*\}\)/);
+  const projectWaveSrc = readFileSync(resolve("electron/project-wave.ts"), "utf8");
+  assert.match(projectWaveSrc, /ensurePrivateDirNoFollow\(base\)/);
+  assert.match(projectWaveSrc, /TMPDIR:\s*dir/);
+  assert.match(projectWaveSrc, /readRegularFileBounded\(output,\s*1024 \* 1024 \* 1024,\s*\{\s*noFollow:\s*true,\s*noFollowAncestors:\s*true\s*\}\)/);
+  assert.match(projectWaveSrc, /readRegularFileBounded\(output,\s*256 \* 1024 \* 1024,\s*\{\s*noFollow:\s*true,\s*noFollowAncestors:\s*true\s*\}\)/);
+
+  // 7. Closed/inactive worklet port posts with MessagePort transfers drop silently while active worklet posts throw.
+  const portProbe = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--experimental-strip-types",
+      "-e",
+      `
+      let epochActive = true;
+      const posted = [];
+      class FakePort {
+        postMessage(msg, transfer) { posted.push({ msg, transfer }); }
+        close() {}
+      }
+      globalThis.MessagePort = FakePort;
+      const { installGraphicsAllocationGuards, registerProtectedWorkletPort, registerWorkletPortBridge, unregisterWorkletPortBridge } = await import("./shared/graphics-budget.ts");
+      installGraphicsAllocationGuards({ asyncEpoch: { isActive: () => epochActive } });
+      const activeWorkletPort = new FakePort();
+      const closedWorkletPort = new FakePort();
+      const nativeBacking = new FakePort();
+      const ordinaryPort = new FakePort();
+      const transferredPort = new FakePort();
+      registerProtectedWorkletPort(activeWorkletPort);
+      registerWorkletPortBridge(closedWorkletPort, nativeBacking);
+      unregisterWorkletPortBridge(closedWorkletPort);
+
+      let activeThrew = false;
+      try { activeWorkletPort.postMessage("hi", [transferredPort]); } catch (e) { activeThrew = /Transferring a MessagePort/.test(String(e)); }
+      let ordinaryThrew = false;
+      try { ordinaryPort.postMessage("hi", [activeWorkletPort]); } catch (e) { ordinaryThrew = /cannot transfer|disabled/i.test(String(e)); }
+      let closedThrew = false;
+      try { closedWorkletPort.postMessage("hi", [transferredPort]); } catch { closedThrew = true; }
+      epochActive = false;
+      let inactiveThrew = false;
+      try { activeWorkletPort.postMessage("hi", [transferredPort]); } catch { inactiveThrew = true; }
+      process.stdout.write(JSON.stringify({ activeThrew, ordinaryThrew, closedThrew, inactiveThrew, postedCount: posted.length }));
+      `,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.deepEqual(JSON.parse(portProbe), {
+    activeThrew: true,
+    ordinaryThrew: true,
+    closedThrew: false,
+    inactiveThrew: false,
+    postedCount: 0,
+  });
 });
 
 

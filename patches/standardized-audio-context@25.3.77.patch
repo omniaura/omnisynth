@@ -1,0 +1,31 @@
+diff --git a/build/es2019/factories/add-silent-connection.js b/build/es2019/factories/add-silent-connection.js
+index 29876921f25bde08182f0a8324d4b674acc8fdc2..75664093d2b0ce5b999f8c82f5210e071e572f22 100644
+--- a/build/es2019/factories/add-silent-connection.js
++++ b/build/es2019/factories/add-silent-connection.js
+@@ -1,5 +1,10 @@
+ export const createAddSilentConnection = (createNativeGainNode) => {
+     return (nativeContext, nativeAudioScheduledSourceNode) => {
++        // OmniSynth: only Safari needs this (bug #175). Elsewhere it kept every idle signal and
++        // silent voice rendering forever, which overloaded the audio thread in larger songs.
++        if (typeof navigator !== 'undefined' && /Chrom(e|ium)\//.test(navigator.userAgent)) {
++            return;
++        }
+         const nativeGainNode = createNativeGainNode(nativeContext, {
+             channelCount: 1,
+             channelCountMode: 'explicit',
+diff --git a/build/es5/bundle.js b/build/es5/bundle.js
+index 7423fde3ca4e7377b4b7596075a11e23b8c8d6de..36c21c2fe3e27f14c625225bcb71c972b2e67f1d 100644
+--- a/build/es5/bundle.js
++++ b/build/es5/bundle.js
+@@ -469,6 +469,11 @@
+ 
+     var createAddSilentConnection = function createAddSilentConnection(createNativeGainNode) {
+       return function (nativeContext, nativeAudioScheduledSourceNode) {
++        // OmniSynth: only Safari needs this (bug #175). Elsewhere it kept every idle signal and
++        // silent voice rendering forever, which overloaded the audio thread in larger songs.
++        if (typeof navigator !== 'undefined' && /Chrom(e|ium)\//.test(navigator.userAgent)) {
++            return;
++        }
+         var nativeGainNode = createNativeGainNode(nativeContext, {
+           channelCount: 1,
+           channelCountMode: 'explicit',

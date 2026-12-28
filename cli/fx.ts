@@ -73,12 +73,15 @@ interface View { index: number; type: string; from: string; bypassed: boolean; s
 
 export function formatFx(chain: View[]): string {
   if (!Array.isArray(chain) || !chain.length) return "no effects";
-  return chain
+  const rows = chain.filter((fx): fx is View => Boolean(fx) && typeof fx === "object");
+  if (!rows.length) return "no effects";
+  return rows
     .map((fx) => {
-      const safeIndex = sanitizeCliText(String(fx?.index ?? ""), 24);
-      const safeType = sanitizeCliText(String(fx?.type ?? ""), 64);
-      const safeFrom = sanitizeCliText(String(fx?.from ?? ""), 32);
-      const safeSettings = (Array.isArray(fx?.settings) ? fx.settings : [])
+      const safeIndex = sanitizeCliText(String(fx.index ?? ""), 24);
+      const safeType = sanitizeCliText(String(fx.type ?? ""), 64);
+      const safeFrom = sanitizeCliText(String(fx.from ?? ""), 32);
+      const safeSettings = (Array.isArray(fx.settings) ? fx.settings : [])
+        .filter((item): item is { name: string; value: unknown } => Boolean(item) && typeof item === "object")
         .map(({ name, value }) => {
           const safeName = sanitizeCliText(String(name ?? ""), 64);
           const safeVal =
@@ -86,10 +89,10 @@ export function formatFx(chain: View[]): string {
           return `${safeName}=${safeVal}`;
         })
         .join(" ");
-      const safeMovedBy = (Array.isArray(fx?.movedBy) ? fx.movedBy : [])
+      const safeMovedBy = (Array.isArray(fx.movedBy) ? fx.movedBy : [])
         .map((m) => sanitizeCliText(String(m ?? ""), 128))
         .filter(Boolean);
-      return `${safeIndex}  ${safeType.padEnd(14)}${fx?.bypassed ? "off  " : "on   "}${safeFrom.padEnd(11)}${safeSettings}${safeMovedBy.length ? `  moved by ${safeMovedBy.join(", ")}` : ""}`;
+      return `${safeIndex}  ${safeType.padEnd(14)}${fx.bypassed ? "off  " : "on   "}${safeFrom.padEnd(11)}${safeSettings}${safeMovedBy.length ? `  moved by ${safeMovedBy.join(", ")}` : ""}`;
     })
     .join("\n");
 }

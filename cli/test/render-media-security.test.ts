@@ -3427,12 +3427,13 @@ test("Pass 190: validateSong blocks non-array patchFx budget bypass & prototype 
     sanitizeListenInline(dirty),
     formatBoundedHostLog("log: ", dirty),
     formatFx([
+      null as unknown as Parameters<typeof formatFx>[0][number],
       {
         index: `0${dirty}` as unknown as number,
         type: `reverb${dirty}`,
         from: `track${dirty}`,
         bypassed: false,
-        settings: [{ name: `wet${dirty}`, value: `0.5${dirty}` }],
+        settings: [null as unknown as { name: string; value: unknown }, { name: `wet${dirty}`, value: `0.5${dirty}` }],
         movedBy: [`lfo${dirty}`],
       },
     ]),

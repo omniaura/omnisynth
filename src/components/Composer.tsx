@@ -1,10 +1,10 @@
-import { For, Show, createSignal } from "solid-js";
-import type { Attachment } from "../../shared/ipc";
+import { For, Show, createResource, createSignal } from "solid-js";
+import type { Attachment, ProviderId } from "../../shared/ipc";
 import { isSafeCssColor, sanitizeAttachmentMime, sanitizeImageMime } from "../../shared/sanitize";
 import { store } from "../stores/app";
 import { bridge } from "../agent/client";
-import { cancelRun, runGenerate, resolveModel } from "../lib/run";
-import type { Brief } from "../agent/perceive";
+import { cancelRun, effectiveTier, runGenerate, resolveModel } from "../lib/run";
+import { audioIsSendable, hearsAudio, type Brief } from "../agent/perceive";
 import Microphone from "./Microphone";
 import { setShowFeedback } from "../lib/feedback";
 import { chats } from "../lib/chats";
@@ -192,7 +192,22 @@ export default function Composer() {
   }
 
   const agent = () => isAgentProviderId(store.settings.orchestrateProvider);
-  const blocked = () => recording() || reading() > 0 || (!agent() && store.settings.skipPerceive && store.attachments().some(a => a.kind === "audio"));
+  // Set while audio is attached and the producer model can hear it without a perception step.
+  const [listener] = createResource(
+    () => {
+      if (agent() || !audioIsSendable(store.attachments())) return false;
+      // The same balance limit the run applies, or this could describe a model that is never used.
+      const tier = effectiveTier(store.settings.orchestrateProvider === "ditto" ? store.credits()?.balance : null);
+      const { provider, model } = resolveModel("orchestrate", tier);
+      return `${provider}\n${model}`;
+    },
+    async (key) => {
+      const [provider, model] = key.split("\n");
+      return await hearsAudio(provider as ProviderId, model) ? model : "";
+    },
+  );
+  const direct = () => !agent() && !listener.loading && audioIsSendable(store.attachments()) ? listener() || "" : "";
+  const blocked = () => recording() || reading() > 0 || (!agent() && store.settings.skipPerceive && !direct() && store.attachments().some(a => a.kind === "audio"));
   function send() {
     if (busy() || blocked() || (!store.prompt().trim() && !store.attachments().length)) return;
     prompt?.focus();
@@ -278,10 +293,10 @@ export default function Composer() {
       </div>
 
       <Show when={store.attachments().some(a => a.kind === "audio")}>
-        <Show when={agent() || !store.settings.skipPerceive} fallback={
+        <Show when={agent() || direct() || !store.settings.skipPerceive} fallback={
           <button class="btn-ghost small" onClick={() => store.updateSettings({ skipPerceive: false })}>Enable perception to send audio</button>
         }>
-          <span class="muted tiny audio-note">Send shares audio or its analysis with {agent() ? producerLabel() : perceiver().model || perceiver().provider}.</span>
+          <span class="muted tiny audio-note">{direct() ? `Send shares audio directly with ${direct()}.` : `Send shares audio or its analysis with ${agent() ? producerLabel() : perceiver().model || perceiver().provider}.`}</span>
         </Show>
       </Show>
       <div class="run-row">

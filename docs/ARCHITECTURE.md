@@ -175,6 +175,14 @@ auto-hides). The agent can switch with `set_view`.
 
 Jev Router selects a chat model through the existing passthrough endpoint.
 The raw Jev decisions API cannot produce a tool-calling assistant reply.
+
+Audio skips Perceive when the producer model can hear it (`hearsAudio` in
+`src/agent/perceive.ts`): any Gemini model, or one whose provider model list
+declares audio input. The producer then gets every attachment plus the local
+analysis, on every turn of that run, and no brief is written. WAV and MP3 only;
+other formats, and endpoints that refuse audio, use Perceive. The bridge's
+`omnisynth_generate` and the CLI follow the same path.
+
 Frugal keeps GLM and Lavish keeps Opus. Explicit model choices take precedence.
 
 ## QA

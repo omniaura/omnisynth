@@ -13,7 +13,7 @@ import Agents from "./Agents";
  */
 
 const STAGE_HELP: Record<"perceive" | "orchestrate", string> = {
-  perceive: "Cheap multimodal model that reads your images/audio/text into a brief. Gemini Flash-Lite class works well.",
+  perceive: "Cheap multimodal model that reads your images/audio/text into a brief. Gemini Flash-Lite class works well. Audio skips this step when your producer model can hear it.",
   orchestrate: "The producer agent that calls DAW tools. Jev (typesafe/jev-router) works through Ditto Router or OpenRouter; any tool-calling model works.",
 };
 

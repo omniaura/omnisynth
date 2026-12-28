@@ -219,21 +219,24 @@ Plain prose and lists, no preamble. End with exactly one fenced JSON block:
 }
 
 const UNSAFE_SCORE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const BIDI_CONTROL_RE = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
-/** Strip C0/C1 terminal control sequences from single-line fields in `omnisynth listen` output. */
+/** Strip C0/C1/BiDi terminal control sequences from single-line fields in `omnisynth listen` output. */
 export function sanitizeListenInline(raw: string): string {
   return raw
     .replace(/[\r\n\u2028\u2029]+/g, " ")
     .replace(/[\x00-\x1f\x7f-\x9f]/g, "")
+    .replace(BIDI_CONTROL_RE, "")
     .trim();
 }
 
-/** Strip C0/C1 terminal control sequences from multi-line critique text (preserving `\n` and `\t`). */
+/** Strip C0/C1/BiDi terminal control sequences from multi-line critique text (preserving `\n` and `\t`). */
 export function sanitizeListenBlock(raw: string): string {
   return raw
     .replace(/\r\n?/g, "\n")
     .replace(/[\u2028\u2029]/g, "\n")
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "")
+    .replace(BIDI_CONTROL_RE, "")
     .trim();
 }
 

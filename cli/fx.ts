@@ -1,4 +1,5 @@
 import { ArgError } from "./args.ts";
+import { sanitizeCliText } from "../shared/sanitize.ts";
 import { FX_TYPES } from "../src/engine/fx.ts";
 
 /** Turns `omnisynth fx …` into the same edit_fx call the producer makes. */
@@ -72,5 +73,22 @@ interface View { index: number; type: string; from: string; bypassed: boolean; s
 
 export function formatFx(chain: View[]): string {
   if (!chain.length) return "no effects";
-  return chain.map((fx) => `${fx.index}  ${fx.type.padEnd(14)}${fx.bypassed ? "off  " : "on   "}${fx.from.padEnd(11)}${fx.settings.map(({ name, value }) => `${name}=${typeof value === "number" ? Math.round(value * 1000) / 1000 : value}`).join(" ")}${fx.movedBy.length ? `  moved by ${fx.movedBy.join(", ")}` : ""}`).join("\n");
+  return chain
+    .map((fx) => {
+      const safeType = sanitizeCliText(String(fx.type ?? ""), 64);
+      const safeFrom = sanitizeCliText(String(fx.from ?? ""), 32);
+      const safeSettings = (Array.isArray(fx.settings) ? fx.settings : [])
+        .map(({ name, value }) => {
+          const safeName = sanitizeCliText(String(name ?? ""), 64);
+          const safeVal =
+            typeof value === "number" ? String(Math.round(value * 1000) / 1000) : sanitizeCliText(String(value ?? ""), 128);
+          return `${safeName}=${safeVal}`;
+        })
+        .join(" ");
+      const safeMovedBy = (Array.isArray(fx.movedBy) ? fx.movedBy : [])
+        .map((m) => sanitizeCliText(String(m ?? ""), 128))
+        .filter(Boolean);
+      return `${fx.index}  ${safeType.padEnd(14)}${fx.bypassed ? "off  " : "on   "}${safeFrom.padEnd(11)}${safeSettings}${safeMovedBy.length ? `  moved by ${safeMovedBy.join(", ")}` : ""}`;
+    })
+    .join("\n");
 }

@@ -3333,3 +3333,115 @@ test("Pass 92: SVG inspector blocks CSS `all` shorthand declarations in style at
   }
 });
 
+test("Pass 190: validateSong blocks non-array patchFx budget bypass & prototype keys, renderInput pre-validates Tone songs, and CLI sanitizers strip BiDi/forged lines", async () => {
+  // 1. Non-array patchFx (false / {} / 0) must not bypass custom/builtin preset effect & worklet budgets in validateSong().
+  for (const badPatchFx of [false, {}, 0, "[]"]) {
+    const bypassSong = {
+      version: 3,
+      timestamp: 0,
+      bpm: 120,
+      timeSignature: [4, 4] as [number, number],
+      key: "C",
+      scale: "minor",
+      customPatches: [
+        { id: "heavy", type: "Synth" as const, options: {}, effects: Array.from({ length: 9 }, () => ({ type: "freeverb" })) },
+      ],
+      tracks: [
+        {
+          id: "t1",
+          name: "T1",
+          instrument: "heavy",
+          volume: 0,
+          patchFx: badPatchFx,
+          pattern: { notes: [{ note: "C4" }], subdivision: "16n" as const },
+        },
+      ],
+      sections: [],
+      arrangement: [],
+    };
+    const res = validateSong(bypassSong as unknown as SongFile, []);
+    assert.equal(res.ok, false, `validateSong must reject non-array patchFx (${JSON.stringify(badPatchFx)})`);
+    assert.ok(res.errors.some((e) => /patchFx must be an array/.test(e)), `expected patchFx type error, got ${res.errors.join("; ")}`);
+    assert.ok(res.errors.some((e) => /AudioWorklet/.test(e)), `expected worklet budget error despite non-array patchFx, got ${res.errors.join("; ")}`);
+  }
+
+  // 2. Object.prototype keys, reserved track ids, and untrimmed customPatch ids are rejected consistently with AudioEngine.
+  const protoSong = {
+    version: 3,
+    timestamp: 0,
+    bpm: 120,
+    timeSignature: [4, 4] as [number, number],
+    key: "C",
+    scale: "minor",
+    customPatches: [
+      { id: "toString", type: "Synth" as const, options: {}, effects: [] },
+      { id: " padded ", type: "Synth" as const, options: {}, effects: [] },
+    ],
+    tracks: [
+      { id: "toString", name: "T", instrument: "kick", volume: 0, pattern: { notes: [{ note: "C4" }], subdivision: "16n" as const } },
+      { id: "master", name: "M", instrument: "kick", volume: 0, pattern: { notes: [{ note: "C4" }], subdivision: "16n" as const } },
+    ],
+    sections: [{ id: "hasOwnProperty", name: "S", bars: 1, trackPatterns: {} }],
+    arrangement: [],
+  };
+  const protoRes = validateSong(protoSong as unknown as SongFile, []);
+  assert.equal(protoRes.ok, false);
+  assert.ok(protoRes.errors.some((e) => /customPatches\[0\]: invalid patch id/.test(e)));
+  assert.ok(protoRes.errors.some((e) => /customPatches\[1\]: invalid patch id/.test(e)));
+  assert.ok(protoRes.errors.some((e) => /tracks\[0\].*: id is required/.test(e)));
+  assert.ok(protoRes.errors.some((e) => /tracks\[1\].*: id is required/.test(e)));
+  assert.ok(protoRes.errors.some((e) => /sections\[0\].*: id is required/.test(e)));
+
+  // 3. renderInput() pre-validates Tone songs before launching or invoking the render host.
+  let renderToneCalled = false;
+  const fakeHost = makeFakeHost({
+    renderTone: () => {
+      renderToneCalled = true;
+      return { ok: true, frames: 4800, sampleRate: 48000, logs: [] };
+    },
+  });
+  const overBudgetSong = {
+    version: 3,
+    timestamp: 0,
+    bpm: 120,
+    timeSignature: [4, 4] as [number, number],
+    key: "C",
+    scale: "minor",
+    customPatches: [{ id: "heavy", type: "Synth" as const, options: {}, effects: Array.from({ length: 9 }, () => ({ type: "freeverb" })) }],
+    tracks: [{ id: "t1", name: "T1", instrument: "heavy", volume: 0, pattern: { notes: [{ note: "C4" }], subdivision: "16n" as const } }],
+    sections: [],
+    arrangement: [],
+  };
+  await assert.rejects(
+    () => renderInput({ kind: "tone", song: overBudgetSong as unknown as SongFile, source: "evil.json" }, { out: join(tmpdir(), "never.wav"), host: fakeHost }),
+    /invalid Tone song:.*AudioWorklet/,
+  );
+  assert.equal(renderToneCalled, false, "renderInput must reject over-budget Tone songs before invoking renderTone");
+
+  // 4. CLI sanitizers strip Unicode BiDi overrides, LS/PS line breaks, and ANSI sequences across listen, browser logs, and fx output.
+  const { sanitizeListenBlock, sanitizeListenInline } = await import("../listen.ts");
+  const { formatBoundedHostLog } = await import("../browser.ts");
+  const { formatFx } = await import("../fx.ts");
+  const dirty = "safe\u202e\u2066evil\u2028\u2029\x1b]52;c;ZGF0YQ==\x07\nforged";
+  for (const cleaned of [
+    sanitizeListenInline(dirty),
+    formatBoundedHostLog("log: ", dirty),
+    formatFx([
+      {
+        index: 0,
+        type: `reverb${dirty}`,
+        from: `track${dirty}`,
+        bypassed: false,
+        settings: [{ name: `wet${dirty}`, value: `0.5${dirty}` }],
+        movedBy: [`lfo${dirty}`],
+      },
+    ]),
+  ]) {
+    assert.doesNotMatch(cleaned, /[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/, `expected clean single-line output, got: ${JSON.stringify(cleaned)}`);
+    assert.equal(cleaned.includes("\n"), false, `single-line formatter must not emit raw newlines: ${JSON.stringify(cleaned)}`);
+  }
+  const cleanBlock = sanitizeListenBlock(dirty);
+  assert.doesNotMatch(cleanBlock, /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/);
+});
+
+

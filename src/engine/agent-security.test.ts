@@ -1419,6 +1419,13 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       const r3 = await executeTool("record_audio", {}, { ...dummyCtx, confirmProjectTool: undefined });
       assert.match(r3, /did not allow the microphone/i);
 
+      // Failing closed even when projectToolActor is omitted (no fail-open bypass).
+      const r4 = await executeTool("record_audio", {}, { ...dummyCtx, projectToolActor: undefined });
+      assert.match(r4, /did not allow the microphone/i);
+      assert.equal(confirmCalls, 3, "record_audio must ask confirmation even when projectToolActor is omitted");
+      const r5 = await executeTool("record_audio", {}, { ...dummyCtx, projectToolActor: undefined, confirmProjectTool: undefined });
+      assert.match(r5, /did not allow the microphone/i);
+
       // 2. hasMusic() and playStarter() protect recording-only projects.
       const prevDeckTracks = engine.deck.tracks;
       try {

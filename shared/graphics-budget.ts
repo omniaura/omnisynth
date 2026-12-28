@@ -6777,19 +6777,152 @@ function hasBlockedCssBlobImport(cssText: string): boolean {
  */
 function hasBlockedCssBlobFragmentUrl(cssText: string): boolean {
   const decommented = stripCssComments(cssText);
+  const stripC0Controls = (raw: string): string => {
+    let out = "";
+    let segStart = 0;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = _ReflectApply(_StringCharCodeAt, raw, [i]) as number;
+      if (ch <= 0x1f) {
+        if (i > segStart) out += _ReflectApply(_StringSlice, raw, [segStart, i]) as string;
+        segStart = i + 1;
+      }
+    }
+    if (raw.length > segStart) out += _ReflectApply(_StringSlice, raw, [segStart, raw.length]) as string;
+    return out;
+  };
+  const tokenHasBlobFragment = (rawToken: string): boolean => {
+    const norm = stripC0Controls(
+      _ReflectApply(_StringToLowerCase, unescapeCssText(rawToken), []) as string,
+    );
+    const bp = _ReflectApply(_StringIndexOf, norm, ["blob:"]) as number;
+    return bp >= 0 && (_ReflectApply(_StringIndexOf, norm, ["#", bp + 5]) as number) >= 0;
+  };
+  // Pass 1: escape-aware extraction of quoted strings and unquoted url(...) tokens BEFORE
+  // unescaping CSS escapes, so escaped delimiters like `\"`, `\22 `, or `\)` inside a blob:
+  // URL cannot prematurely terminate the fragment scan.
+  {
+    const len = decommented.length;
+    const isHex = (c: number): boolean =>
+      (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66);
+    const isCssWs = (c: number): boolean => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
+    const isIdentChar = (c: number): boolean =>
+      (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) || c === 0x5f || c === 0x2d || c === 0x00 || c >= 0x80;
+    const readCssEsc = (idx: number): { next: number; ch: string } => {
+      let p = idx + 1;
+      if (p >= len) return { next: p, ch: "\ufffd" };
+      const c1 = _ReflectApply(_StringCharCodeAt, decommented, [p]) as number;
+      if (c1 === 0x0a || c1 === 0x0c || c1 === 0x0d) return { next: idx + 1, ch: "\\" };
+      if (c1 === 0x00) return { next: p + 1, ch: "\ufffd" };
+      if (isHex(c1)) {
+        const hexStart = p;
+        let cnt = 0;
+        while (p < len && cnt < 6 && isHex(_ReflectApply(_StringCharCodeAt, decommented, [p]) as number)) {
+          p++;
+          cnt++;
+        }
+        const cp = _parseInt(_ReflectApply(_StringSlice, decommented, [hexStart, p]) as string, 16);
+        if (p < len) {
+          const ws = _ReflectApply(_StringCharCodeAt, decommented, [p]) as number;
+          if (ws === 0x0d) {
+            p++;
+            if (p < len && (_ReflectApply(_StringCharCodeAt, decommented, [p]) as number) === 0x0a) p++;
+          } else if (isCssWs(ws)) {
+            p++;
+          }
+        }
+        const ch = !_isNaN(cp) && cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) ? _StringFromCodePoint(cp) : "\ufffd";
+        return { next: p, ch };
+      }
+      return { next: p + 1, ch: _StringFromCharCode(c1) };
+    };
+    let i = 0;
+    while (i < len) {
+      const ch = _ReflectApply(_StringCharCodeAt, decommented, [i]) as number;
+      if (ch === 0x22 || ch === 0x27) {
+        const quote = ch;
+        const start = i + 1;
+        i++;
+        while (i < len) {
+          const sc = _ReflectApply(_StringCharCodeAt, decommented, [i]) as number;
+          if (sc === 0x5c) {
+            if (i + 1 >= len) { i++; break; }
+            const nextCh = _ReflectApply(_StringCharCodeAt, decommented, [i + 1]) as number;
+            if (nextCh === 0x0d) {
+              i += 2;
+              if (i < len && (_ReflectApply(_StringCharCodeAt, decommented, [i]) as number) === 0x0a) i++;
+            } else if (nextCh === 0x0a || nextCh === 0x0c) {
+              i += 2;
+            } else {
+              i = readCssEsc(i).next;
+            }
+            continue;
+          }
+          if (sc === quote || sc === 0x0a || sc === 0x0c || sc === 0x0d) break;
+          i++;
+        }
+        if (tokenHasBlobFragment(_ReflectApply(_StringSlice, decommented, [start, i]) as string)) return true;
+        if (i < len) i++;
+        continue;
+      }
+      if (isIdentChar(ch) || ch === 0x5c) {
+        let ident = "";
+        let p = i;
+        while (p < len) {
+          const ic = _ReflectApply(_StringCharCodeAt, decommented, [p]) as number;
+          if (isIdentChar(ic)) {
+            if (ident.length < 4) ident += _StringFromCharCode(ic);
+            p++;
+          } else if (ic === 0x5c) {
+            const esc = readCssEsc(p);
+            if (esc.next === p + 1 && esc.ch === "\\") break;
+            if (ident.length < 4) ident += esc.ch;
+            p = esc.next;
+          } else {
+            break;
+          }
+        }
+        if (p === i) { i++; continue; }
+        if (
+          p < len &&
+          (_ReflectApply(_StringCharCodeAt, decommented, [p]) as number) === 0x28 &&
+          (_ReflectApply(_StringToLowerCase, ident, []) as string) === "url"
+        ) {
+          let j = p + 1;
+          while (j < len && isCssWs(_ReflectApply(_StringCharCodeAt, decommented, [j]) as number)) j++;
+          if (j < len) {
+            const nextCh = _ReflectApply(_StringCharCodeAt, decommented, [j]) as number;
+            if (nextCh !== 0x22 && nextCh !== 0x27) {
+              const start = j;
+              while (j < len) {
+                const uc = _ReflectApply(_StringCharCodeAt, decommented, [j]) as number;
+                if (uc === 0x5c) {
+                  if (j + 1 >= len) { j++; break; }
+                  const nc = _ReflectApply(_StringCharCodeAt, decommented, [j + 1]) as number;
+                  if (nc === 0x0a || nc === 0x0c || nc === 0x0d) j++;
+                  else j = readCssEsc(j).next;
+                  continue;
+                }
+                if (uc === 0x29) break;
+                j++;
+              }
+              if (tokenHasBlobFragment(_ReflectApply(_StringSlice, decommented, [start, j]) as string)) return true;
+              i = j < len && (_ReflectApply(_StringCharCodeAt, decommented, [j]) as number) === 0x29 ? j + 1 : j;
+              continue;
+            }
+          }
+          i = p + 1;
+          continue;
+        }
+        i = p;
+        continue;
+      }
+      i++;
+    }
+  }
   const unescaped = unescapeCssText(decommented);
   const lower = _ReflectApply(_StringToLowerCase, unescaped, []) as string;
   // Strip C0 control characters (including \t/\n/\r) which WHATWG URL parsing ignores inside URLs.
-  let compact = "";
-  let segStart = 0;
-  for (let i = 0; i < lower.length; i++) {
-    const ch = _ReflectApply(_StringCharCodeAt, lower, [i]) as number;
-    if (ch <= 0x1f) {
-      if (i > segStart) compact += _ReflectApply(_StringSlice, lower, [segStart, i]) as string;
-      segStart = i + 1;
-    }
-  }
-  if (lower.length > segStart) compact += _ReflectApply(_StringSlice, lower, [segStart, lower.length]) as string;
+  const compact = stripC0Controls(lower);
   let pos = _ReflectApply(_StringIndexOf, compact, ["blob:"]) as number;
   while (pos >= 0) {
     let prev = pos - 1;
@@ -9541,19 +9674,27 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             const safeTransfer = extractSafeTransferList(rawTransfer, "MessagePort.postMessage");
             const bridgedTarget = resolveWorkletPostTarget(this);
             const isWorkletPort = Boolean(bridgedTarget) || isProtectedWorkletPort(this);
+            if (safeTransfer) {
+              for (let i = 0; i < safeTransfer.length; i++) {
+                const item = safeTransfer[i];
+                if (
+                  isWorkletPort
+                    ? isNativeMessagePort(item)
+                    : (typeof item === "object" &&
+                        item !== null &&
+                        (Boolean(resolveWorkletPostTarget(item as MessagePort)) ||
+                          isProtectedWorkletPort(item as MessagePort)))
+                ) {
+                  throw new _TypeError("Transferring a MessagePort into an AudioWorklet is disabled.");
+                }
+              }
+            }
             let workletCountKey: object | null = null;
             let workletSlotReserved = false;
             let workletSent = false;
             if (isWorkletPort) {
               if (_ReflectApply(_WeakSetHas, closedWorkletPorts, [this])) return;
               if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) return;
-              if (safeTransfer) {
-                for (let i = 0; i < safeTransfer.length; i++) {
-                  if (isNativeMessagePort(safeTransfer[i])) {
-                    throw new _TypeError("Transferring a MessagePort into an AudioWorklet is disabled.");
-                  }
-                }
-              }
               workletCountKey = bridgedTarget ?? this;
               const prevCount = (_ReflectApply(_WeakMapGet, workletPortPostCounts, [workletCountKey]) as number | undefined) ?? 0;
               if (prevCount >= MAX_WORKLET_PORT_MESSAGES) {

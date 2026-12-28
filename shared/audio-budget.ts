@@ -214,6 +214,10 @@ const _NativeAudioWorkletNodePortGet =
   typeof AudioWorkletNode !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(AudioWorkletNode.prototype, "port")?.get
     : undefined;
+const _NativeAudioWorkletPortGet =
+  typeof AudioWorklet !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(AudioWorklet.prototype, "port")?.get
+    : undefined;
 const _WorkletWeakMap = WeakMap;
 const _WorkletWeakMapGet = WeakMap.prototype.get;
 const _WorkletWeakMapSet = WeakMap.prototype.set;
@@ -4459,6 +4463,14 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
           const w = _ReflectApply(_BaseAudioContextWorkletGet, ctx, []) as object | undefined;
           if (w && typeof w === "object") {
             _ReflectApply(_WeakMapSet, oacWorkletToRecord, [w, rec]);
+            if (_NativeAudioWorkletPortGet && _MessagePortClose) {
+              try {
+                const awPort = _ReflectApply(_NativeAudioWorkletPortGet, w, []) as MessagePort | undefined;
+                if (awPort && typeof awPort === "object") _ReflectApply(_MessagePortClose, awPort, []);
+              } catch {
+                /* ignore mock AudioWorklet without native port */
+              }
+            }
           }
         } catch {
           /* ignore mock OfflineAudioContext without native audioWorklet getter */
@@ -6438,6 +6450,23 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     }
   }
 
+  // --- AudioWorklet.prototype.port (disable unguarded context-wide AudioWorkletGlobalScope MessagePort) ---
+
+  if (typeof AudioWorklet !== "undefined") {
+    const awPortDesc = _ObjectGetOwnPropertyDescriptor(AudioWorklet.prototype, "port");
+    if (awPortDesc && awPortDesc.configurable !== false) {
+      const origPortGet = awPortDesc.get;
+      _ObjectDefineProperty(AudioWorklet.prototype, "port", {
+        configurable: false,
+        enumerable: awPortDesc.enumerable ?? true,
+        get() {
+          if (typeof origPortGet === "function") _ReflectApply(origPortGet, this, []);
+          return undefined;
+        },
+      });
+    }
+  }
+
   // --- AudioWorkletNode constructor (cap multi-bus channel allocation under cumulative budget) ---
 
   const NativeAudioWorkletNode = typeof AudioWorkletNode !== "undefined" ? AudioWorkletNode : undefined;
@@ -7093,6 +7122,17 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         try {
           const ctx = _ReflectConstruct(target, fwd, nt) as AudioContext;
           sealAudioPlaybackStatsProto(ctx);
+          if (_BaseAudioContextWorkletGet && _NativeAudioWorkletPortGet && _MessagePortClose) {
+            try {
+              const w = _ReflectApply(_BaseAudioContextWorkletGet, ctx, []) as object | undefined;
+              if (w && typeof w === "object") {
+                const awPort = _ReflectApply(_NativeAudioWorkletPortGet, w, []) as MessagePort | undefined;
+                if (awPort && typeof awPort === "object") _ReflectApply(_MessagePortClose, awPort, []);
+              }
+            } catch {
+              /* ignore mock AudioContext without native audioWorklet.port */
+            }
+          }
           _ReflectApply(_WeakSetAdd, trackedAudioContexts, [ctx]);
           const token = _ObjectCreate(null) as object;
           if (ctxRegistry && _frRegister) {

@@ -1227,6 +1227,20 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     };
     lockDisabledAddModule(workletProtoBeforeDisable);
     lockDisabledAddModule(audioWorkletProtoBeforeDisable);
+    if (audioWorkletProtoBeforeDisable) {
+      const portDesc = _ObjectGetOwnPropertyDescriptor(audioWorkletProtoBeforeDisable, "port");
+      if (portDesc && portDesc.configurable !== false) {
+        const origPortGet = portDesc.get;
+        _ObjectDefineProperty(audioWorkletProtoBeforeDisable, "port", {
+          configurable: false,
+          enumerable: portDesc.enumerable ?? true,
+          get() {
+            if (typeof origPortGet === "function") _ReflectApply(origPortGet, this, []);
+            return undefined;
+          },
+        });
+      }
+    }
   } else {
     // Harden Worklet.prototype.addModule (inherited by AudioWorklet.prototype) using the shared
     // single-fetch transitive graph guard (`shared/worklet-guard.ts`) BEFORE disabling globals.

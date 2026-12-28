@@ -23740,6 +23740,30 @@ test("Pass 178: CSS blob:#fragment guards block space-before-# bypasses and SCRU
   }
 });
 
+test("Pass 91: assertSafeCssDataImages rejects CSS-escaped delimiter blob: #fragment URLs", () => {
+  for (const payload of [
+    'body { background-image: url("blob:https://example.invalid/id?\\"#svgView(viewBox(0,0,1,1))"); }',
+    'body { background-image: url("blob:https://example.invalid/id?\\22 #svgView(viewBox(0,0,1,1))"); }',
+    "body { background-image: url('blob:https://example.invalid/id?\\'#frag'); }",
+    "body { background-image: url('blob:https://example.invalid/id?\\27 #frag'); }",
+    "body { background-image: url(blob:https://example.invalid/id?\\)#frag); }",
+    "body { background-image: url(blob:https://example.invalid/id?\\29 #frag); }",
+    'body { background-image: url("bl\\6f b:https://example.invalid/id?\\22 \\23 frag"); }',
+  ]) {
+    assert.throws(
+      () => assertSafeCssDataImages(payload, "CSS"),
+      /fragment|blob/i,
+      `assertSafeCssDataImages must reject escaped-delimiter blob fragment payload: ${payload}`,
+    );
+  }
+  assert.doesNotThrow(() =>
+    assertSafeCssDataImages('body { background: url("blob:https://example.invalid/id") #112233; }', "CSS"),
+  );
+  assert.doesNotThrow(() =>
+    assertSafeCssDataImages("body { background: url(blob:https://example.invalid/id) #112233; }", "CSS"),
+  );
+});
+
 
 
 

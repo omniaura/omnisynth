@@ -30,13 +30,13 @@ export default function Arrangement() {
     <section class="panel arrangement" data-testid="arrangement">
       <div class="panel-head">
         <h2>Arrangement</h2>
-        <span class="muted">{song.arrangement.length ? `${song.arrangement.length} sections` : "looping patterns"}</span>
+        <span class="muted">{song.arrangement.length ? `${song.arrangement.length} sections` : "The whole song loops. Add a section, or ask for an intro, build or drop."}</span>
         <div class="spacer" />
         <button disabled={projectHistory.busy()} class="btn-ghost small" onClick={addSection}>
           + Section
         </button>
       </div>
-      <Show when={song.arrangement.length > 0} fallback={<div class="empty small">No sections — the whole song loops the track patterns. Ask for an intro/build/drop or add a section.</div>}>
+      <Show when={song.arrangement.length > 0}>
         <div class="section-strip">
           <For each={song.arrangement}>
             {(id, i) => {

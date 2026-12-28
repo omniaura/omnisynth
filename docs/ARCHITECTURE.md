@@ -135,8 +135,10 @@ patterns swap.
 ## Views
 
 `studio` (transport, arrangement, tracks, modulation panel, composer) and
-`visualizer` (Hydra full-window; `F`/⛶ toggles, Esc returns, cursor
-auto-hides). The agent can switch with `set_view`.
+`visualizer` (Hydra full-window; `F` toggles, Esc returns, cursor
+auto-hides). The agent can switch with `set_view`. The studio bar keeps play,
+tempo, undo and Share in reach. Everything else sits in a `Menu.tsx` popover:
+project, key/time/engine, view and settings, and one per track.
 
 
 ## Models

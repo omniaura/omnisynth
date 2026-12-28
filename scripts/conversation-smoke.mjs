@@ -7,7 +7,7 @@ import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { deflateSync } from "node:zlib";
 import { launchOverCdp, WINDOWS_ENV } from "./qa-launch.mjs";
-import { openStudio } from "./open-studio.mjs";
+import { chooseEngine, openMenu, openStudio } from "./open-studio.mjs";
 
 const out = resolve(process.argv[2] || ".tmp/conversation-qa");
 const executablePath = process.argv[3] ? resolve(process.argv[3]) : undefined;
@@ -213,7 +213,7 @@ try {
       skipPerceive: true,
     });
   }, mockBaseUrl);
-  await page.getByTestId("music-engine").selectOption("strudel");
+  await chooseEngine(page, "strudel");
   const draft = page.getByTestId("prompt");
   const mod = process.platform === "darwin" ? "Meta" : "Control";
   await draft.focus();
@@ -418,6 +418,7 @@ try {
   ]);
   assert.ok(await page.getByRole("button", {name:"New chat", exact:true}).isDisabled());
   // The busy-switch check throws before confirm(), so this click opens no dialog.
+  await openMenu(page, "project-menu");
   await page.getByRole("button", {name:"New", exact:true}).click();
   await page.getByText(/Stop Producer or wait/).waitFor();
   await page.getByTestId("cancel").click();
@@ -527,6 +528,7 @@ try {
   await form.getByText(/Copied\./).waitFor({ timeout: 4000 });
   assert.equal(readClipboardText(), "OmniSynth feedback\n\nPreserve my swing");
   await form.getByText("Discard").click();
+  await openMenu(page, "more-menu");
   await page.getByRole("button", { name: "Feedback", exact: true }).click();
   assert.equal(await message.inputValue(), "");
   await message.press("Escape");
@@ -541,12 +543,14 @@ try {
   await removeImage.waitFor();
   const handleDialog = dialog => dialog.message().includes("unsent attachments") ? dialog.dismiss() : dialog.accept();
   page.on("dialog", handleDialog);
+  await openMenu(page, "project-menu");
   await page.getByRole("button", {name:"New", exact:true}).click();
   await page.getByText(/Your attachments are still/).waitFor();
   page.off("dialog", handleDialog);
   assert.equal(await picker.inputValue(), firstChat);
   await removeImage.click();
   page.once("dialog", dialog => dialog.accept());
+  await openMenu(page, "project-menu");
   await page.getByRole("button", { name:"New", exact:true }).click();
   await page.waitForFunction(id => document.querySelector('[aria-label="Project chats"]')?.value !== id, firstChat);
   assert.equal(await picker.locator("option").count(), 1);

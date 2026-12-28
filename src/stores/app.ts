@@ -121,6 +121,7 @@ export const store = createRoot(() => {
   const [settings, setSettingsStore] = createStore<Settings>(loadSettings());
   const [settingsOpen, setSettingsOpen] = createSignal(false);
   const [visualsOpen, setVisualsOpen] = createSignal(false);
+  const [sketchesOpen, setSketchesOpen] = createSignal(false);
   const [composerOpen, setComposerOpen] = createSignal(true);
   const [songName, writeSongName] = createSignal("Untitled");
   const [editionProducer, setEditionProducer] = createSignal("");
@@ -263,6 +264,8 @@ export const store = createRoot(() => {
     setSettingsOpen,
     visualsOpen,
     setVisualsOpen,
+    sketchesOpen,
+    setSketchesOpen,
     composerOpen,
     setComposerOpen,
     songName,

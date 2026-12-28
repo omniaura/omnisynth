@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { chooseEngine } from "./open-studio.mjs";
 
 export async function checkTempoHistory(page, tool) {
   const bpm = page.getByTestId("bpm");
@@ -100,7 +101,7 @@ export async function checkTempoHistory(page, tool) {
   assert.notEqual(await editor.textContent(), draft);
   await undo.click();
 
-  await page.getByTestId("music-engine").selectOption("tone");
+  await chooseEngine(page, "tone");
   await waitBpm(104);
   await call("add_track", { id: "history-qa", name: "History QA", instrument: "synth", notes: '["C3"]' });
   const track = page.getByTestId("track-history-qa");

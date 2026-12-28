@@ -169,7 +169,7 @@ agent tool surface here are ported from
 
 ### Editable projects on desktop and web
 
-File → New Project (⌘N) starts an empty set. Save Project (⌘S) writes a version 3 JSON document with the extension `.omnisynth` under Music/OmniSynth/Projects by default. Open Project (⌘O) also accepts existing JSON exports. The OS handles the file chooser. Library save is separate local browser storage.
+File → New Project (⌘N) starts an empty set. Save Project (⌘S) writes a version 3 JSON document with the extension `.omnisynth` under Music/OmniSynth/Projects by default. Open Project (⌘O) also accepts existing JSON exports. The OS handles the file chooser. Save to library is separate local browser storage.
 
 Use Share to copy a compressed snapshot. Open it on the web or paste it into File → Import Share Link (⇧⌘O). Play starts the selected engine. Check the source before running a stranger’s project. Open Visuals and press Run to start imported Hydra. Edits stay local until you save or share again. Links include inactive code, comments and muted material. They cannot be revoked. Large projects need a file. Some messengers truncate long links. External samples are unavailable on the web.
 

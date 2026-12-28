@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { launchOverCdp, WINDOWS_ENV } from "./qa-launch.mjs";
 import { checkTempoHistory } from "./tempo-history-qa.mjs";
 import { withCleanup } from "./with-cleanup.mjs";
-import { openStudio } from "./open-studio.mjs";
+import { chooseEngine, openMenu, openStudio } from "./open-studio.mjs";
 
 const executablePath = process.argv[2];
 if (!executablePath) throw new Error("Usage: node scripts/package-smoke.mjs /path/to/OmniSynth.app/Contents/MacOS/OmniSynth");
@@ -37,6 +37,7 @@ try {
   const appTitle = await page.title();
   assert.equal(appVersion, pkg.version);
   assert.match(appTitle, /OmniSynth/);
+  await openMenu(page, "more-menu");
   await page.getByTestId("settings").click();
   await page.getByTestId("settings-modal").waitFor();
   await page.getByTestId("settings-close").click();
@@ -66,7 +67,7 @@ try {
     const response = await fetch(`${base}/tools/${name}`, { method: "POST", headers: { Authorization: `Bearer ${discovery.token}`, "Content-Type": "application/json" }, body: JSON.stringify(args) });
     return response.json();
   };
-  await page.getByTestId("music-engine").selectOption("strudel");
+  await chooseEngine(page, "strudel");
   assert.equal((await tool("evaluate_strudel", { code: "stack(" })).ok, false);
   const evaluated = await tool("evaluate_strudel", { code: 'setcpm(30); note("c3 eb3 g3 bb3").s("sine").gain(0.2)' });
   assert.equal(evaluated.ok, true, evaluated.error);
@@ -91,6 +92,7 @@ try {
     await page.locator(".projects").getByText("Working…").waitFor({ state: "hidden" });
   };
   // The first thing a new person does, with no AI connected: ask for music and touch it.
+  await openMenu(page, "more-menu");
   await page.getByTestId("mode-simple").click();
   page.once("dialog", (dialog) => void dialog.accept());
   await newProject();

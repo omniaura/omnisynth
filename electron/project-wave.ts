@@ -490,15 +490,17 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
       const output = join(dir, "song.wav");
       await writeFile(input, json, { mode: 0o600 });
       const args = ["render", input, "--engine", useCode ? "strudel" : "tone", "--out", output,
-        "--embed-project", "--offline", "--normalize", "-16", "--seed", "11"];
+        "--embed-project", "--offline", "--normalize", "-16", "--seed", "11", "--json", "--quiet"];
       if (useCode) args.push("--cycles", String(cycles));
+      let report: LossyReport;
       try {
-        await runRenderer(args, dir, () => aborted || parent.isDestroyed());
+        report = JSON.parse(await runRenderer(args, dir, () => aborted || parent.isDestroyed())) as LossyReport;
       } catch {
         if (aborted || parent.isDestroyed()) return false;
         throw Error("Offline render failed. Check the selected engine and local sounds, or try fewer cycles.");
       }
       if (aborted || parent.isDestroyed()) return false;
+      if (!useCode) assertNothingLost(report, JSON.parse(json));
       const wavBytes = readRegularFileBounded(output, 256 * 1024 * 1024, { noFollow: true, noFollowAncestors: true });
       writeOutputFileAtomic(dest.filePath, wavBytes, { mode: 0o600 });
       return true;

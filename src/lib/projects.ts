@@ -10,23 +10,15 @@ function shareable(opts?: { toneOnly?: boolean }) {
   return opts?.toneOnly ? sanitizeToneShareProject(project, DEFAULT_VISUALS) : project;
 }
 export const share = (opts?: { toneOnly?: boolean }) => projectLink(shareable(opts));
-/** The last link made for each project on this computer. */
-const PUBLISHED = "omnisynth.published";
-const MAX_PUBLISHED = 200;
-type Published = { url: string; at: number; content: string };
-function publishedLinks(): Record<string, Published> {
-  try { return JSON.parse(localStorage.getItem(PUBLISHED) ?? "{}") as Record<string, Published>; } catch { return {}; }
-}
 async function fingerprint(): Promise<string> {
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(contentOf(shareable())));
   return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 /** Where this project was last published, and whether it has changed since. */
 export async function published(): Promise<{ url: string; at: number; changed: boolean } | null> {
-  const links = publishedLinks(), id = autosave.id();
-  if (!Object.hasOwn(links, id)) return null;
-  const { url, at, content } = links[id];
-  return { url, at, changed: content !== await fingerprint() };
+  const page = await window.omnisynth?.projects?.page(autosave.id());
+  if (!page) return null;
+  return { url: editionLink(page.handle, page.title, page.shareId), at: page.at, changed: page.content !== await fingerprint() };
 }
 
 export async function publish() {
@@ -37,10 +29,8 @@ export async function publish() {
   if (!item) throw Error("Publication cancelled.");
   if (!item.handle || !item.shareId) throw Error("Check Ditto Files for the published edition.");
   const url = editionLink(item.handle,item.title,item.shareId);
-  try {
-    const { [id]: _old, ...others } = publishedLinks();
-    localStorage.setItem(PUBLISHED, JSON.stringify(Object.fromEntries([...Object.entries(others).slice(1 - MAX_PUBLISHED), [id, { url, at: Date.now(), content } satisfies Published]])));
-  } catch { /* The link still works and stays listed in Ditto Files. */ }
+  await window.omnisynth.projects?.setPage(id, { shareId: item.shareId, handle: item.handle, title: item.title, at: Date.now(), content })
+    .catch(() => { /* The link still works and stays listed in Ditto Files. */ });
   return url;
 }
 export function fresh(fromProducer = false) {

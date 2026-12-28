@@ -17,7 +17,8 @@ const server = await createServer({
     import {LOOP, PROJECT} from "/shared/loops.ts";
     let state = "idle";
     let failOnce = true;
-    window.omnisynth = {artifacts:async ({action})=>{
+    const pages = new Map();
+    window.omnisynth = {projects:{page:async id=>pages.get(id)??null,setPage:async(id,page)=>{pages.set(id,page);}},artifacts:async ({action})=>{
       if(action==="begin") state="waiting";
       if(action==="logout") state="idle";
       if(action==="status") return state==="connected";

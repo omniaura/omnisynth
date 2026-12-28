@@ -150,6 +150,36 @@ test("a projects folder that is gone gets a plain explanation, and the work is k
   assert.deepEqual(store.list(), []);
 });
 
+test("a published page stays with its project, through a rename, a new file and a restart, but not with a copy", async () => {
+  const { store, make, folder } = setup();
+  const page = { shareId: "abc", handle: "ghost", title: "Song", at: 5, content: "f" };
+  store.setPage(A, page);
+  await store.save(save("Song", ["a"]));
+  await store.save(save("New name", ["a"]));
+  writeFileSync(join(folder, "New name.omnisynth"), song("Someone else", ["z"]));
+  assert.ok((await store.save(save("New name", ["a", "b"])))?.forked);
+  assert.deepEqual(make().page(A), page);
+
+  // A copy is a separate song.
+  const copy = join(folder, "Copy.omnisynth");
+  writeFileSync(copy, song("New name", ["a", "b"]));
+  store.noteCopy(copy, CHAT);
+  assert.equal(store.page(store.openPath(copy).id), null);
+
+  // A copy written over another published song's file does not take its page.
+  const other = "44444444-4444-4444-8444-444444444444";
+  await store.save({ ...save("Other", ["x"], B), chat: other });
+  store.setPage(B, { ...page, shareId: "other" });
+  writeFileSync(join(folder, "Other.omnisynth"), song("New name", ["a", "b"]));
+  store.noteCopy(join(folder, "Other.omnisynth"), CHAT);
+  assert.equal(store.page(B), null);
+
+  store.forgetPage("abc");
+  assert.equal(make().page(A), null);
+  assert.throws(() => store.setPage(A, { ...page, shareId: "../x" }), /Unknown published page/);
+  assert.throws(() => store.setPage("x", page), /Unknown project/);
+});
+
 test("titles become names every system accepts", () => {
   assert.equal(projectFileBase("AC/DC: live?"), "AC-DC- live-");
   assert.equal(projectFileBase("../../etc"), "-..-etc");

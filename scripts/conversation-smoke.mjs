@@ -68,7 +68,8 @@ function writeClipboardText(text) {
 }
 
 function readClipboardText() {
-  if (process.platform === "win32") return windowsClipboard("Get-Clipboard -Raw").replace(/\r?\n$/, "");
+  // The Windows clipboard stores line breaks as CRLF.
+  if (process.platform === "win32") return windowsClipboard("Get-Clipboard -Raw").replace(/\r\n/g, "\n").replace(/\n$/, "");
   if (process.platform === "darwin") {
     return execFileSync("/usr/bin/pbpaste", [], { encoding: "utf8" });
   }

@@ -130,7 +130,13 @@ export function loginEnv(): NodeJS.ProcessEnv {
   if (isQaCredentialsIsolated()) return Object.create(null) as NodeJS.ProcessEnv;
   if (cachedLoginEnv) return cachedLoginEnv;
   const env = Object.assign(Object.create(null), process.env) as NodeJS.ProcessEnv;
-  if (process.platform !== "darwin" && process.platform !== "linux") return (cachedLoginEnv = env);
+  if (process.platform !== "darwin" && process.platform !== "linux") {
+    // Windows names it "Path". A copy of process.env loses its case-insensitive lookup.
+    const path = process.env.PATH;
+    for (const key of Object.keys(env)) if (key.toUpperCase() === "PATH") delete env[key];
+    if (path !== undefined) env.PATH = path;
+    return (cachedLoginEnv = env);
+  }
   // Never spawn the login shell synchronously from provider/IPC paths: start the
   // asynchronous read (cached once it succeeds) and answer with the inherited env.
   void warmLoginEnv();

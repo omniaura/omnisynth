@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyCliLink, planCliLink } from "../../electron/cli-link.ts";
 
+// Windows has no command links: the app adds its folder to the user PATH instead (see windows.test.ts).
+const POSIX_LINKS = { skip: process.platform === "win32" };
+
 function scratch(): { root: string; sys: string; home: string; launcher: string; done: () => void } {
   const root = mkdtempSync(join(tmpdir(), "omnisynth-link-"));
   const sys = join(root, "usr-local-bin");
@@ -15,7 +18,7 @@ function scratch(): { root: string; sys: string; home: string; launcher: string;
   return { root, sys, home, launcher, done: () => rmSync(root, { recursive: true, force: true }) };
 }
 
-test("links into the first writable directory and reports PATH membership", () => {
+test("links into the first writable directory and reports PATH membership", POSIX_LINKS, () => {
   const s = scratch();
   try {
     const plan = planCliLink(s.launcher, { home: s.home, path: `/usr/bin:${s.sys}`, dirs: [s.sys, join(s.home, ".local", "bin")] })!;
@@ -31,7 +34,7 @@ test("links into the first writable directory and reports PATH membership", () =
   }
 });
 
-test("falls back to ~/.local/bin (created) when the system directory is not writable", { skip: process.getuid?.() === 0 }, () => {
+test("falls back to ~/.local/bin (created) when the system directory is not writable", { skip: process.platform === "win32" || process.getuid?.() === 0 }, () => {
   const s = scratch();
   try {
     chmodSync(s.sys, 0o555);
@@ -48,7 +51,7 @@ test("falls back to ~/.local/bin (created) when the system directory is not writ
   }
 });
 
-test("replaces an older app link but never a regular file or a Homebrew link", () => {
+test("replaces an older app link but never a regular file or a Homebrew link", POSIX_LINKS, () => {
   const s = scratch();
   try {
     symlinkSync("/Applications/Old/OmniSynth.app/Contents/Resources/bin/omnisynth", join(s.sys, "omnisynth"));
@@ -67,7 +70,7 @@ test("replaces an older app link but never a regular file or a Homebrew link", (
   }
 });
 
-test("a replace plan refuses a target that changed since it was planned", () => {
+test("a replace plan refuses a target that changed since it was planned", POSIX_LINKS, () => {
   const s = scratch();
   try {
     const target = join(s.sys, "omnisynth");

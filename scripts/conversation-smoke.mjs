@@ -6,14 +6,14 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { deflateSync } from "node:zlib";
-import { launchOverCdp } from "./qa-launch.mjs";
+import { launchOverCdp, WINDOWS_ENV } from "./qa-launch.mjs";
 import { openStudio } from "./open-studio.mjs";
 
 const out = resolve(process.argv[2] || ".tmp/conversation-qa");
 const executablePath = process.argv[3] ? resolve(process.argv[3]) : undefined;
 mkdirSync(out, { recursive: true });
 const profile = join(out, "profile");
-const env = Object.fromEntries(["PATH", "DISPLAY", "XAUTHORITY", "TMPDIR", "PULSE_SERVER", "ALSA_CONFIG_PATH", "LP_NUM_THREADS"].filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
+const env = Object.fromEntries([...WINDOWS_ENV, "PATH", "DISPLAY", "XAUTHORITY", "TMPDIR", "PULSE_SERVER", "ALSA_CONFIG_PATH", "LP_NUM_THREADS"].filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
 Object.assign(env, { HOME: join(out, "home"), XDG_CONFIG_HOME: join(out, "home/.config"), SHELL: "/bin/sh", OMNISYNTH_QA_USER_DATA_DIR: profile });
 
 function buildOnePixelPng() {
@@ -50,7 +50,16 @@ function buildOnePixelPng() {
   ]);
 }
 
+/** Windows PowerShell's clipboard needs a single-threaded apartment; values travel in the environment, not the command. */
+function windowsClipboard(command, env = {}) {
+  return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", command], { encoding: "utf8", env: { ...process.env, ...env } });
+}
+
 function writeClipboardText(text) {
+  if (process.platform === "win32") {
+    windowsClipboard("Set-Clipboard -Value $env:QA_TEXT", { QA_TEXT: text });
+    return;
+  }
   if (process.platform === "darwin") {
     execFileSync("/usr/bin/pbcopy", [], { input: text });
     return;
@@ -59,6 +68,8 @@ function writeClipboardText(text) {
 }
 
 function readClipboardText() {
+  // The Windows clipboard stores line breaks as CRLF.
+  if (process.platform === "win32") return windowsClipboard("Get-Clipboard -Raw").replace(/\r\n/g, "\n").replace(/\n$/, "");
   if (process.platform === "darwin") {
     return execFileSync("/usr/bin/pbpaste", [], { encoding: "utf8" });
   }
@@ -66,6 +77,10 @@ function readClipboardText() {
 }
 
 function writeClipboardPng(pngPath) {
+  if (process.platform === "win32") {
+    windowsClipboard("Add-Type -AssemblyName System.Windows.Forms, System.Drawing; [Windows.Forms.Clipboard]::SetImage([Drawing.Image]::FromFile($env:QA_PNG))", { QA_PNG: pngPath });
+    return;
+  }
   if (process.platform === "darwin") {
     execFileSync("/usr/bin/osascript", [
       "-e", "on run argv",

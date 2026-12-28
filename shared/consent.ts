@@ -17,7 +17,7 @@ export function formatGenerateConsent(
     typeof args.source === "string" && args.source.trim()
       ? `${clean(args.source.trim().slice(0, 60))} (${via})`
       : via === "bridge"
-        ? "Another app on this Mac (bridge)"
+        ? "Another app on this computer (bridge)"
         : "A link (omnisynth://)";
   const agentName = typeof args.agentName === "string" && args.agentName.trim() ? clean(args.agentName.trim().slice(0, 80)) : "";
   const fullPrompt = clean(args.prompt.trim());

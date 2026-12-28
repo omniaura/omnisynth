@@ -1,5 +1,6 @@
-import { accessSync, constants, realpathSync, statSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, sep } from "node:path";
+import { accessSync, closeSync, constants, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
+import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 /**
  * Strip API keys, tokens, secrets, passwords, credentialed connection URLs,
@@ -80,6 +81,28 @@ const PACKAGED_CLI_SYMBOL = Symbol.for("omnisynth.packagedCli");
 const TRUSTED_PACKAGED_BIN_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] as const;
 const TRUSTED_PACKAGED_REAL_PREFIXES = ["/opt/homebrew/", "/usr/local/", "/usr/bin/", "/bin/"] as const;
 
+/** The account's real home folder: USERPROFILE can be set by the caller. */
+function accountHome(): string {
+  try {
+    return userInfo().homedir || homedir();
+  } catch {
+    return homedir();
+  }
+}
+
+/** Where winget, Chocolatey, Scoop, npm and manual installs put ffmpeg and heyditto on Windows. */
+export function windowsTrustedBinaryDirs(home = accountHome()): { dirs: string[]; realPrefixes: string[] } {
+  const local = join(home, "AppData", "Local");
+  const scoop = join(home, "scoop");
+  const npm = join(home, "AppData", "Roaming", "npm");
+  const chocolatey = "C:\\ProgramData\\chocolatey";
+  const ffmpeg = "C:\\Program Files\\ffmpeg";
+  return {
+    dirs: [join(local, "Microsoft", "WinGet", "Links"), join(chocolatey, "bin"), join(scoop, "shims"), join(ffmpeg, "bin"), npm],
+    realPrefixes: [join(local, "Microsoft", "WinGet"), chocolatey, scoop, ffmpeg, npm],
+  };
+}
+
 export function isPackagedBundledCli(): boolean {
   return (globalThis as Record<PropertyKey, unknown>)[PACKAGED_CLI_SYMBOL] === true;
 }
@@ -89,6 +112,8 @@ function isExecutableRegularFile(filePath: string, opts: { rejectGroupWritable?:
     accessSync(filePath, constants.X_OK);
     const st = statSync(filePath);
     if (!st.isFile()) return false;
+    // Windows permissions are ACLs; Node reports every file there as mode 0666.
+    if (process.platform === "win32") return true;
     const forbiddenBits = opts.rejectGroupWritable ? 0o022 : 0o002;
     return (st.mode & forbiddenBits) === 0;
   } catch {
@@ -100,6 +125,7 @@ function isTrustedBinaryDirectory(dirPath: string): boolean {
   try {
     const st = statSync(dirPath);
     if (!st.isDirectory()) return false;
+    if (process.platform === "win32") return true;
     // Always reject world-writable directories.
     if ((st.mode & 0o002) !== 0) return false;
     // Reject group-writable directories except macOS `wheel` (gid 0) / `admin` (gid 80)
@@ -127,7 +153,8 @@ export function findExecutableOnPath(
 ): string | null {
   if (!name || /[\/\\\u0000]/.test(name)) return null;
   const dirs = (pathEnv || "").split(delimiter).filter(Boolean);
-  const exts = platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean) : [""];
+  // Only what directCommand can start: an unrelated .bat must not hide a later .exe.
+  const exts = platform === "win32" ? [".exe", ".cmd"] : [""];
   for (const dir of dirs) {
     if (!isAbsolute(dir)) continue;
     for (const ext of exts) {
@@ -159,8 +186,10 @@ export function resolveTrustedCliBinary(
   const env = opts.env ?? process.env;
   const packaged = opts.packagedCli ?? isPackagedBundledCli();
   if (packaged) {
-    const dirs = opts.trustedDirs ?? TRUSTED_PACKAGED_BIN_DIRS;
-    const rawRealPrefixes = opts.trustedRealPrefixes ?? TRUSTED_PACKAGED_REAL_PREFIXES;
+    const windows = process.platform === "win32" ? windowsTrustedBinaryDirs() : null;
+    const dirs = opts.trustedDirs ?? windows?.dirs ?? TRUSTED_PACKAGED_BIN_DIRS;
+    const rawRealPrefixes = opts.trustedRealPrefixes ?? windows?.realPrefixes ?? TRUSTED_PACKAGED_REAL_PREFIXES;
+    const names = windows ? [`${binaryName}.exe`, `${binaryName}.cmd`] : [binaryName];
     const realPrefixes = rawRealPrefixes.map((prefix) => {
       let resolved = prefix;
       try {
@@ -170,9 +199,8 @@ export function resolveTrustedCliBinary(
       }
       return resolved.endsWith(sep) ? resolved : `${resolved}${sep}`;
     });
-    for (const dir of dirs) {
-      if (!isTrustedBinaryDirectory(dir)) continue;
-      const candidate = join(dir, binaryName);
+    for (const candidate of dirs.flatMap((dir) => names.map((name) => join(dir, name)))) {
+      if (!isTrustedBinaryDirectory(dirname(candidate))) continue;
       if (!isExecutableRegularFile(candidate, { rejectGroupWritable: true })) continue;
       let canonical: string;
       try {
@@ -188,6 +216,38 @@ export function resolveTrustedCliBinary(
   }
   const override = envOverrideKey ? env[envOverrideKey] : undefined;
   if (override && override.trim()) return override.trim();
+  // Windows only starts .exe files by bare name, so find npm's .cmd launchers first.
+  if (process.platform === "win32") return findExecutableOnPath(binaryName, env.PATH) ?? (opts.requireAbsolute ? null : binaryName);
   if (opts.requireAbsolute) return findExecutableOnPath(binaryName, env.PATH);
   return binaryName;
+}
+
+/**
+ * The program and arguments to start for `file`. Node refuses to run .cmd files
+ * without a shell, and a shell would reinterpret prompts and paths, so npm, pnpm
+ * and Yarn launchers are read for the script or .exe they start.
+ */
+export function directCommand(
+  file: string,
+  args: readonly string[],
+  pathEnv: string | undefined = process.env.PATH,
+): { file: string; args: string[] } {
+  if (!/\.(?:cmd|bat)$/i.test(file)) return { file, args: [...args] };
+  const head = Buffer.alloc(16 * 1024);
+  const fd = openSync(file, "r");
+  let text: string;
+  try {
+    text = head.toString("utf8", 0, readSync(fd, head, 0, head.length, 0));
+  } finally {
+    closeSync(fd);
+  }
+  const target = /"%(?:~dp0|dp0%)[\\/]*([^"%\r\n]+\.(?:exe|[cm]?js))"\s+%\*/i.exec(text)?.[1];
+  if (!target) throw new Error(`${file} is not a launcher OmniSynth can read. Choose the program's .exe instead.`);
+  const dir = dirname(file);
+  const program = resolve(dir, target.replace(/\\/g, "/"));
+  if (/\.exe$/i.test(program)) return { file: program, args: [...args] };
+  const beside = join(dir, "node.exe");
+  const node = isExecutableRegularFile(beside) ? beside : findExecutableOnPath("node.exe", pathEnv);
+  if (!node) throw new Error(`${file} needs Node.js, which was not found on PATH.`);
+  return { file: node, args: [program, ...args] };
 }

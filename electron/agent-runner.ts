@@ -5,11 +5,12 @@
  *
  * No Electron imports: the protocol handling is tested directly under Node.
  */
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { accessSync, chmodSync, constants, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { sanitizedChildEnv } from "../cli/env.ts";
+import { directCommand, sanitizedChildEnv } from "../cli/env.ts";
 import { AGENT_ENV_BLOCKED, DRIVER_INFO, isValidAgentModel, type AgentInstance, type AgentRunRequest } from "../shared/agents.ts";
 import { redactSecrets } from "../shared/redact.ts";
 import { sanitizeCliBlock, sanitizeCliText } from "../shared/sanitize.ts";
@@ -304,11 +305,15 @@ export function findSafeAgentBinary(
   resolveHome: () => string,
 ): string | null {
   if (instance.config.binaryPath) return resolveSafeExecutable(instance.config.binaryPath);
-  const names = process.platform === "win32" ? [`${DRIVER_INFO[instance.driver].binary}.exe`] : [DRIVER_INFO[instance.driver].binary];
+  const windows = process.platform === "win32";
+  const name = DRIVER_INFO[instance.driver].binary;
+  const names = windows ? [`${name}.exe`, `${name}.cmd`] : [name];
   // A Finder launch can miss these when the login shell could not be read in time.
   // Use the OS account's real home directory rather than a caller-spoofable env.HOME.
-  const home = env.HOME ? resolveHome() : "";
-  const usual = home ? [join(home, ".local/bin"), join(home, ".bun/bin"), "/opt/homebrew/bin", "/usr/local/bin"] : [];
+  const home = (windows ? env.USERPROFILE : env.HOME) ? resolveHome() : "";
+  const usual = !home ? []
+    : windows ? [join(home, ".local", "bin"), join(home, ".bun", "bin"), join(home, "AppData", "Roaming", "npm")]
+    : [join(home, ".local/bin"), join(home, ".bun/bin"), "/opt/homebrew/bin", "/usr/local/bin"];
   for (const dir of [...(env.PATH ?? "").split(delimiter).filter((entry) => entry.startsWith("/") || /^[a-zA-Z]:/.test(entry)), ...usual]) {
     if (!safePathDir(dir)) continue;
     for (const name of names) {
@@ -467,10 +472,19 @@ function lines(child: ChildProcessWithoutNullStreams, onLine: (value: unknown) =
 
 function stop(child: ChildProcessWithoutNullStreams): void {
   if (child.exitCode != null || child.signalCode != null) return;
+  if (process.platform === "win32") {
+    if (!child.pid) { child.kill(); return; }
+    // Windows has no process groups to signal; taskkill also ends the helpers the agent started.
+    const taskkill = join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
+    execFile(taskkill, ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (error) => {
+      if (error && child.exitCode == null && child.signalCode == null) child.kill();
+    });
+    return;
+  }
   const signal = (name: NodeJS.Signals) => {
     try {
       // The agent leads its own process group, so helpers it started stop too.
-      if (child.pid && process.platform !== "win32") process.kill(-child.pid, name);
+      if (child.pid) process.kill(-child.pid, name);
       else child.kill(name);
     } catch { /* already gone */ }
   };
@@ -486,6 +500,27 @@ function stop(child: ChildProcessWithoutNullStreams): void {
   }
 }
 
+/** Agents lose the caller's TEMP; on Windows they would then write to the Windows folder, so give them their private folder. */
+export function withPrivateTemp(env: NodeJS.ProcessEnv, dir: string): NodeJS.ProcessEnv {
+  return process.platform === "win32" ? { ...env, TEMP: dir, TMP: dir } : env;
+}
+
+/** Delete an agent's private folder. Windows refuses while a stopped process still holds it, so wait for the exit. */
+export async function removeWorkDir(dir: string, child?: ChildProcessWithoutNullStreams): Promise<void> {
+  if (process.platform !== "win32") {
+    rmSync(dir, { recursive: true, force: true });
+    return;
+  }
+  if (child && child.exitCode == null && child.signalCode == null) {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 3000);
+      child.once("exit", () => { clearTimeout(timer); resolve(); });
+    });
+  }
+  // A leftover private folder must not turn a finished reply into an error.
+  await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+}
+
 export async function runAgent(launch: AgentLaunch): Promise<string> {
   if (launch.signal.aborted) throw new Error("cancelled");
   validatedModel(launch.request.model);
@@ -497,8 +532,9 @@ export async function runAgent(launch: AgentLaunch): Promise<string> {
     const { driver } = launch.instance;
     const start = (args: string[]) => {
       if (child) stop(child);
-      child = spawn(launch.binary, args, {
-        cwd: dir, env: agentEnvironment(launch.env, launch.instance, launch.token),
+      const command = directCommand(launch.binary, args, launch.env.PATH);
+      child = spawn(command.file, command.args, {
+        cwd: dir, env: withPrivateTemp(agentEnvironment(launch.env, launch.instance, launch.token), dir), windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32",
       });
       child.stdin.on("error", () => { /* reported by the exit handler */ });
@@ -514,7 +550,7 @@ export async function runAgent(launch: AgentLaunch): Promise<string> {
     return reply.slice(0, MAX_REPLY_CHARS);
   } finally {
     if (child) stop(child);
-    rmSync(dir, { recursive: true, force: true });
+    await removeWorkDir(dir, child);
   }
 }
 
@@ -638,7 +674,7 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
   const call = (method: string, params: Json, timeoutMs?: number) => new Promise<Json>((resolve, reject) => {
     const id = ++nextId;
     waiting.set(id, { resolve, reject });
-    if (timeoutMs) setTimeout(() => { if (waiting.delete(id)) reject(new Error(`${instance.displayName} did not respond. Check that it opens in Terminal, then try again.`)); }, timeoutMs).unref();
+    if (timeoutMs) setTimeout(() => { if (waiting.delete(id)) reject(new Error(`${instance.displayName} did not respond. Check that it opens in a terminal, then try again.`)); }, timeoutMs).unref();
     send({ id, method, params });
   });
   child.stderr.setEncoding("utf8");

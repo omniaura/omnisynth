@@ -1,37 +1,21 @@
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { resolve, join, dirname } from "node:path";
 import { execFileSync } from "node:child_process";
 import { parsePackageArgs, releaseConfig, packagingEnv, validateStagedSnapshot } from "./release-config.mjs";
 import { withCleanup } from "./with-cleanup.mjs";
-import { prepareSource } from "./prepare-source.mjs";
-import { buildCli } from "./build-cli.mjs";
+import { stageSnapshot } from "./stage-snapshot.mjs";
 
 if (process.platform !== "darwin") throw new Error("macOS packaging must run on a Mac.");
 const { unsigned, directoryOnly, stageDir, stagedDir } = parsePackageArgs(process.argv.slice(2));
 const sourceSha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" });
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
 
-async function stageSnapshot(snapshot) {
-  mkdirSync(snapshot, { recursive: true });
-  const resources = join(snapshot, "license-resources");
-  prepareSource(resources);
-  writeFileSync(join(resources, "BUILD_SHA"), sourceSha);
-  // The `omnisynth` CLI ships inside app.asar (covered by ElectronAsarIntegrity):
-  // precompiled JS plus the render page, run by the app's own Electron through
-  // Resources/bin/omnisynth.
-  const cli = join(snapshot, "omnisynth-cli");
-  await buildCli({ out: cli });
-  for (const dir of ["dist", "dist-electron"]) cpSync(dir, join(snapshot, dir), { recursive: true });
-  const metadata = Object.fromEntries(["name", "productName", "version", "description", "type", "main", "license"].map((key) => [key, pkg[key]]));
-  writeFileSync(join(snapshot, "package.json"), JSON.stringify({ ...metadata, updatesEnabled: !unsigned, private: true, dependencies: {} }, null, 2));
-}
-
 if (stageDir) {
   // Stage build and licensing inputs in a secret-free step before signing credentials enter the environment.
   // Never recursively delete a caller-supplied path; refuse to overwrite any existing file or directory.
   mkdirSync(dirname(stageDir), { recursive: true });
   mkdirSync(stageDir);
-  await stageSnapshot(stageDir);
+  await stageSnapshot(stageDir, { updatesEnabled: !unsigned });
   console.log(`OmniSynth package snapshot staged at ${stageDir} (unsigned=${unsigned}).`);
   process.exit(0);
 }
@@ -56,7 +40,7 @@ if (stagedDir) {
   ownsSnapshot = true;
 }
 await withCleanup(async () => {
-  if (!stagedDir) await stageSnapshot(snapshot);
+  if (!stagedDir) await stageSnapshot(snapshot, { updatesEnabled: !unsigned });
   const resources = join(snapshot, "license-resources");
   config.directories = { app: snapshot, output: resolve(directoryOnly ? "release/dir" : "release"), buildResources: resolve("build") };
   config.mac.icon = resolve(config.mac.icon);

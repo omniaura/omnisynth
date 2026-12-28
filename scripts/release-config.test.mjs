@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { parsePackageArgs, releaseConfig, packagingEnv, validateStagedSnapshot } from "./release-config.mjs";
+import { parsePackageArgs, releaseConfig, packagingEnv, validateStagedSnapshot, windowsConfig } from "./release-config.mjs";
 
 test("signed release fails closed for every absent credential", () => {
   const dir = mkdtempSync(join(tmpdir(), "omnisynth-config-"));
@@ -142,4 +142,20 @@ test("publish the verified Apple silicon DMG under the permanent website downloa
   assert.ok(publish.includes(`ln "OmniSynth-$VERSION-mac-arm64.dmg" ${alias}`));
   assert.ok(publish.split("\n").some(line => line.includes("shasum -a 256 ") && line.includes(alias) && line.includes(">> SHA256SUMS.txt")));
   assert.ok(publish.slice(publish.indexOf("gh release create")).includes(alias));
+});
+
+test("the Windows installer is per-user, hardened like the Mac app and published only with the full release", () => {
+  const config = windowsConfig();
+  assert.deepEqual(config.win.target, [{ target: "nsis", arch: ["x64"] }]);
+  assert.equal(config.nsis.perMachine, false);
+  assert.equal(config.nsis.deleteAppDataOnUninstall, false);
+  assert.equal(config.electronFuses.onlyLoadAppFromAsar, true);
+  assert.ok(existsSync(config.win.icon) && existsSync(config.nsis.include));
+  const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+  const job = (name) => workflow.slice(workflow.indexOf(`\n  ${name}:\n`)).split(/\n  (?=[a-z-]+:\n)/)[1];
+  assert.doesNotMatch(job("package-windows"), /secrets\.|environment:/, "the Windows job must not see signing credentials");
+  assert.doesNotMatch(job("package"), /--draft=false/);
+  assert.match(job("publish"), /needs: \[plan, package, package-windows\]/);
+  assert.match(job("publish"), /sha256sum -c SHA256SUMS\.txt[\s\S]*sha256sum -c SHA256SUMS-windows\.txt[\s\S]*--draft=false/);
+  assert.match(job("notify-homebrew"), /needs: publish/);
 });

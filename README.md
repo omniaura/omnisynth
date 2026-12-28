@@ -11,7 +11,7 @@ visuals. Made for the Aphex Twin / Autechre / Four Tet lineage and anyone making
 EDM.
 
 **Use the AI you already pay for.** If Claude Code, Codex, Antigravity or Cursor is
-installed and signed in on your Mac, OmniSynth finds it and makes music with that
+installed and signed in on your computer, OmniSynth finds it and makes music with that
 plan. There is no OmniSynth account. [Ditto](https://heyditto.ai), OpenRouter and
 local models through Ollama work too. See [providers](docs/PROVIDERS.md).
 
@@ -41,6 +41,13 @@ get a complete groove to play with.
 - **Export** saves a finished WAV, or stems and MIDI for Logic, Ableton and other
   apps. See [exporting](docs/EXPORT.md).
 - **Studio** opens every track, sound and setting. **Simple** brings you back.
+
+## Install
+
+- **Mac (Apple silicon):** [download the DMG](https://github.com/omniaura/omnisynth/releases/latest/download/OmniSynth-mac-arm64.dmg).
+- **Windows 10 or 11 (64-bit):** [download the installer](https://github.com/omniaura/omnisynth/releases/latest/download/OmniSynth-windows-x64.exe).
+  It is not code-signed yet, so SmartScreen asks first: choose **More info**, then
+  **Run anyway**. It installs for your account only and needs no administrator.
 
 ## How it works
 
@@ -94,6 +101,7 @@ bun run dev          # Vite + Electron
 bun run typecheck
 bun run dist:unsigned # internal Apple silicon DMG + ZIP, no signing credentials
 bun run dist          # requires Developer ID signing + notarization credentials
+bun run dist:win      # unsigned Windows x64 installer
 ```
 
 QA against a running app: `OMNISYNTH_QA_PORT=9333 bun run dev` then
@@ -104,7 +112,8 @@ with Ditto are documented in [docs/MACOS_RELEASE.md](docs/MACOS_RELEASE.md).
 Contributors should follow [AGENTS.md](AGENTS.md) for semantic squash titles.
 Every push to `main` queues a semantic release with signing, notarization and
 package verification. Install the latest Mac build once to receive future
-updates automatically. Use **OmniSynth → Check for Updates** to check now.
+updates automatically. Use **OmniSynth → Check for Updates** to check now. On
+Windows the app tells you about a new version and opens the download.
 
 ## Tracking
 
@@ -120,7 +129,7 @@ Choose **New chat** to try a different direction without changing the music.
 The picker lists this project’s chats by first message. Each remembers its
 own text draft. **New** starts a project with an empty conversation.
 
-On this Mac, reopening a library song or an unchanged desktop file at its
+On this computer, reopening a library song or an unchanged desktop file at its
 saved location restores the selected chat. A moved or externally edited file
 and a shared link start fresh. Save a project before switching away if you
 want to return to its chats later.
@@ -158,7 +167,7 @@ hardware controllers ([omnisynth-dev](https://github.com/omniaura/omnisynth-dev)
 agent tool surface here are ported from
 [MIDI Gen](https://github.com/omarzanji/midi-gen).
 
-### Editable projects on Mac and web
+### Editable projects on desktop and web
 
 File → New Project (⌘N) starts an empty set. Save Project (⌘S) writes a version 3 JSON document with the extension `.omnisynth` under Music/OmniSynth/Projects by default. Open Project (⌘O) also accepts existing JSON exports. The OS handles the file chooser. Library save is separate local browser storage.
 

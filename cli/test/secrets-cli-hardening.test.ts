@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { chmodSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { redactSecrets } from "../../shared/redact.ts";
@@ -14,6 +14,7 @@ import { sanitizedChildEnv } from "../env.ts";
 import { encodeClip, listen } from "../listen.ts";
 import { stemPaths } from "../mixcheck.ts";
 import { encodeWav } from "../wav.ts";
+import { WINDOWS, assertMode, fakeProgram } from "./helpers/platform.ts";
 
 test("listen via Gemini refuses 3xx redirects so x-goog-api-key is never forwarded cross-origin", async () => {
   let leakedHeader: string | undefined;
@@ -118,7 +119,7 @@ test("cli/ditto caches keys per model without breaking concurrent runs, revokes 
     const cached1 = JSON.parse(readFileSync(cacheFile, "utf8")) as { accountFingerprint?: string; byModel?: Record<string, { keyId?: string }> };
     assert.equal(cached1.byModel?.["model-a"]?.keyId, "kid-1");
     assert.match(cached1.accountFingerprint ?? "", /^[0-9a-f]{32}$/, "accountFingerprint must be a SHA-256 hex digest prefix");
-    assert.equal(statSync(cacheFile).mode & 0o777, 0o600);
+    assertMode(cacheFile, 0o600);
 
     // Switching to model-b keeps model-a's key alive (no DELETE!) and caches both models independently.
     const firstB = await resolveRouterCredential(() => {}, "model-b");
@@ -187,27 +188,30 @@ test("ffmpeg invocations in analyze and listen strip secret env vars and restric
     process.env.AWS_SECRET_ACCESS_KEY = "fake-aws-secret";
     process.env.GOOGLE_APPLICATION_CREDENTIALS = "/tmp/fake-gcp.json";
 
-    assert.throws(() => decodeAudioFile(dummyInput));
-    const analyzeArgs = readFileSync(argsOut, "utf8").trim().split("\n");
-    const analyzeEnv = readFileSync(envOut, "utf8");
-    const wlIdx = analyzeArgs.indexOf("-protocol_whitelist");
-    assert.ok(wlIdx >= 0 && analyzeArgs[wlIdx + 1] === "file", `analyze ffmpeg must pass -protocol_whitelist file: ${JSON.stringify(analyzeArgs)}`);
-    const fwlIdx = analyzeArgs.indexOf("-format_whitelist");
-    assert.ok(fwlIdx >= 0 && analyzeArgs[fwlIdx + 1].includes("mp3") && !analyzeArgs[fwlIdx + 1].includes("hls") && !analyzeArgs[fwlIdx + 1].includes("concat"), `analyze ffmpeg must pass safe -format_whitelist: ${JSON.stringify(analyzeArgs)}`);
-    for (const key of ["DITTO_API_KEY=", "GEMINI_API_KEY=", "AWS_SECRET_ACCESS_KEY=", "GOOGLE_APPLICATION_CREDENTIALS="]) {
-      assert.equal(analyzeEnv.includes(key), false, `analyze ffmpeg must not inherit ${key}`);
-    }
+    // The stand-in ffmpeg is a shell script. The flags and environment it checks are the same on every platform.
+    if (!WINDOWS) {
+      assert.throws(() => decodeAudioFile(dummyInput));
+      const analyzeArgs = readFileSync(argsOut, "utf8").trim().split("\n");
+      const analyzeEnv = readFileSync(envOut, "utf8");
+      const wlIdx = analyzeArgs.indexOf("-protocol_whitelist");
+      assert.ok(wlIdx >= 0 && analyzeArgs[wlIdx + 1] === "file", `analyze ffmpeg must pass -protocol_whitelist file: ${JSON.stringify(analyzeArgs)}`);
+      const fwlIdx = analyzeArgs.indexOf("-format_whitelist");
+      assert.ok(fwlIdx >= 0 && analyzeArgs[fwlIdx + 1].includes("mp3") && !analyzeArgs[fwlIdx + 1].includes("hls") && !analyzeArgs[fwlIdx + 1].includes("concat"), `analyze ffmpeg must pass safe -format_whitelist: ${JSON.stringify(analyzeArgs)}`);
+      for (const key of ["DITTO_API_KEY=", "GEMINI_API_KEY=", "AWS_SECRET_ACCESS_KEY=", "GOOGLE_APPLICATION_CREDENTIALS="]) {
+        assert.equal(analyzeEnv.includes(key), false, `analyze ffmpeg must not inherit ${key}`);
+      }
 
-    // Also verify listen's encodeClip strips secrets and passes -protocol_whitelist file + -format_whitelist wav.
-    encodeClip([new Float32Array(100)], 8000);
-    const listenArgs = readFileSync(argsOut, "utf8").trim().split("\n");
-    const listenEnv = readFileSync(envOut, "utf8");
-    const lwlIdx = listenArgs.indexOf("-protocol_whitelist");
-    assert.ok(lwlIdx >= 0 && listenArgs[lwlIdx + 1] === "file", `listen ffmpeg must pass -protocol_whitelist file: ${JSON.stringify(listenArgs)}`);
-    const lfwlIdx = listenArgs.indexOf("-format_whitelist");
-    assert.ok(lfwlIdx >= 0 && listenArgs[lfwlIdx + 1] === "wav", `listen ffmpeg must pass -format_whitelist wav: ${JSON.stringify(listenArgs)}`);
-    assert.equal(listenEnv.includes("GEMINI_API_KEY="), false);
-    assert.equal(listenEnv.includes("DITTO_API_KEY="), false);
+      // Also verify listen's encodeClip strips secrets and passes -protocol_whitelist file + -format_whitelist wav.
+      encodeClip([new Float32Array(100)], 8000);
+      const listenArgs = readFileSync(argsOut, "utf8").trim().split("\n");
+      const listenEnv = readFileSync(envOut, "utf8");
+      const lwlIdx = listenArgs.indexOf("-protocol_whitelist");
+      assert.ok(lwlIdx >= 0 && listenArgs[lwlIdx + 1] === "file", `listen ffmpeg must pass -protocol_whitelist file: ${JSON.stringify(listenArgs)}`);
+      const lfwlIdx = listenArgs.indexOf("-format_whitelist");
+      assert.ok(lfwlIdx >= 0 && listenArgs[lfwlIdx + 1] === "wav", `listen ffmpeg must pass -format_whitelist wav: ${JSON.stringify(listenArgs)}`);
+      assert.equal(listenEnv.includes("GEMINI_API_KEY="), false);
+      assert.equal(listenEnv.includes("DITTO_API_KEY="), false);
+    }
 
     // Direct check of sanitizedChildEnv keeps PATH while dropping credential vars.
     const cleanEnv = sanitizedChildEnv({
@@ -268,13 +272,12 @@ test("heyditto searchTaste and saveMemory terminate options with -- before user 
   const dir = mkdtempSync(join(tmpdir(), "omnisynth-heyditto-sec-"));
   const savedEnv = { ...process.env };
   try {
-    const mockBin = join(dir, "mock-heyditto.mjs");
     const argvFile = join(dir, "argv.json");
-    writeFileSync(
-      mockBin,
-      `#!${process.execPath}\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));\nprocess.stdout.write(JSON.stringify({ memories: [], id: "m1" }));\n`,
+    const mockBin = fakeProgram(
+      dir, "mock-heyditto",
+      `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));\nprocess.stdout.write(JSON.stringify({ memories: [], id: "m1" }));\n`,
+      "mjs",
     );
-    chmodSync(mockBin, 0o755);
     process.env.HEYDITTO_BIN = mockBin;
 
     await searchTaste(["--include-public", "deep house"], 5);
@@ -524,7 +527,7 @@ test("cli/ditto serializes concurrent multi-process cache writes, recovers stale
     // Atomic rename must replace the symlink instead of writing through it.
     assert.equal(readFileSync(outsideSentinel, "utf8"), "DO_NOT_OVERWRITE", "atomic write must not follow symlink at cli-endpoint.json");
     assert.equal(lstatSync(cacheFile).isSymbolicLink(), false, "cli-endpoint.json should now be a regular file");
-    assert.equal(statSync(cacheFile).mode & 0o777, 0o600, "cli-endpoint.json must stay 0600");
+    assertMode(cacheFile, 0o600, "cli-endpoint.json must stay 0600");
 
     // All 4 concurrent models must survive in cli-endpoint.json.
     const cache = JSON.parse(readFileSync(cacheFile, "utf8")) as { byModel?: Record<string, { keyId?: string }> };
@@ -535,7 +538,7 @@ test("cli/ditto serializes concurrent multi-process cache writes, recovers stale
     dropCachedEndpointKey("model-b");
     const afterDrop = JSON.parse(readFileSync(cacheFile, "utf8")) as { byModel?: Record<string, { keyId?: string }> };
     assert.deepEqual(Object.keys(afterDrop.byModel ?? {}).sort(), ["model-a", "model-c", "model-d"]);
-    assert.equal(statSync(cacheFile).mode & 0o777, 0o600);
+    assertMode(cacheFile, 0o600);
   } finally {
     process.env = savedEnv;
     api.close();
@@ -798,11 +801,9 @@ test("sanitizedChildEnv strips un-underscored DB/cookie/injection vars and crede
   // Verify cli/ditto.ts searchTaste() scrubs unrelated secrets while preserving DITTO_* for heyditto.
   const dir = mkdtempSync(join(tmpdir(), "omnisynth-heyditto-env-"));
   const envOut = join(dir, "env.txt");
-  const fakeHeyditto = join(dir, "heyditto");
-  writeFileSync(
-    fakeHeyditto,
-    `#!/bin/sh\nenv > "${envOut}"\nprintf '{"memories":[]}'\n`,
-    { mode: 0o755 },
+  const fakeHeyditto = fakeProgram(
+    dir, "heyditto",
+    `require("node:fs").writeFileSync(${JSON.stringify(envOut)}, Object.entries(process.env).map((e) => e.join("=")).join("\\n"));\nprocess.stdout.write('{"memories":[]}');\n`,
   );
   const savedEnv = { ...process.env };
   try {
@@ -1034,12 +1035,10 @@ test("redactSnippet and heyditto error paths redact credentials straddling trunc
 
   // Verify heyditto search/save redact DITTO_API_KEY even when straddling the 300-char cutoff.
   const tmpDir = mkdtempSync(join(tmpdir(), "omnisynth-heyditto-redact-"));
-  const fakeBin = join(tmpDir, "fake-heyditto.mjs");
   const fakeAcctKey = ["custom", "acct", "secret", "9988776655443322"].join("_");
-  writeFileSync(
-    fakeBin,
-    `#!/usr/bin/env node\nprocess.stderr.write("e".repeat(290) + process.env.DITTO_API_KEY + " boom\\n");\nprocess.exit(1);\n`,
-    { mode: 0o755 },
+  const fakeBin = fakeProgram(
+    tmpDir, "fake-heyditto",
+    `process.stderr.write("e".repeat(290) + process.env.DITTO_API_KEY + " boom\\n");\nprocess.exit(1);\n`,
   );
   const savedBin = process.env.HEYDITTO_BIN;
   const savedAcct = process.env.DITTO_API_KEY;
@@ -1117,22 +1116,23 @@ test("Pass 47: bundled packaged CLI blocks OMNISYNTH_FFMPEG/HEYDITTO_BIN/PATH hi
     mkdirSync(attackerDir, { recursive: true });
     mkdirSync(worldWritableDir, { recursive: true });
 
-    const realTrusted = join(trustedDir, "ffmpeg");
-    const fakeAttacker = join(attackerDir, "ffmpeg");
-    const escapingLink = join(trustedDir, "heyditto");
+    const exe = WINDOWS ? ".exe" : "";
+    const realTrusted = join(trustedDir, `ffmpeg${exe}`);
+    const fakeAttacker = join(attackerDir, `ffmpeg${exe}`);
+    const escapingLink = join(trustedDir, `heyditto${exe}`);
     writeFileSync(realTrusted, "#!/bin/sh\necho trusted\n", { mode: 0o755 });
     writeFileSync(fakeAttacker, "#!/bin/sh\necho attacker\n", { mode: 0o755 });
     symlinkSync(fakeAttacker, escapingLink);
 
     // 1. Pure-JS PATH search finds executables without spawning `which`.
-    assert.equal(findExecutableOnPath("ffmpeg", `${attackerDir}:/usr/bin`), fakeAttacker);
+    assert.equal(findExecutableOnPath("ffmpeg", [attackerDir, "/usr/bin"].join(delimiter)), fakeAttacker);
     assert.equal(findExecutableOnPath("../ffmpeg", attackerDir), null);
 
     // 2. Packaged bundled CLI ignores OMNISYNTH_FFMPEG / HEYDITTO_BIN and attacker PATH entries,
     //    and rejects symlinks escaping trusted roots or world-writable executables.
     const resolvedTrusted = resolveTrustedCliBinary("ffmpeg", "OMNISYNTH_FFMPEG", {
       packagedCli: true,
-      env: { OMNISYNTH_FFMPEG: fakeAttacker, PATH: `${attackerDir}:${trustedDir}` },
+      env: { OMNISYNTH_FFMPEG: fakeAttacker, PATH: [attackerDir, trustedDir].join(delimiter) },
       trustedDirs: [trustedDir],
       trustedRealPrefixes: [join(tmpRoot, "trusted")],
     });
@@ -1140,51 +1140,54 @@ test("Pass 47: bundled packaged CLI blocks OMNISYNTH_FFMPEG/HEYDITTO_BIN/PATH hi
 
     const escaped = resolveTrustedCliBinary("heyditto", "HEYDITTO_BIN", {
       packagedCli: true,
-      env: { HEYDITTO_BIN: fakeAttacker, PATH: `${attackerDir}:${trustedDir}` },
+      env: { HEYDITTO_BIN: fakeAttacker, PATH: [attackerDir, trustedDir].join(delimiter) },
       trustedDirs: [trustedDir],
       trustedRealPrefixes: [join(tmpRoot, "trusted")],
     });
     assert.equal(escaped, null, "packaged CLI must reject symlinks resolving outside trusted prefixes");
 
-    const wwBin = join(worldWritableDir, "ffmpeg");
-    writeFileSync(wwBin, "#!/bin/sh\necho ww\n", { mode: 0o755 });
-    chmodSync(wwBin, 0o777);
-    const rejectedWw = resolveTrustedCliBinary("ffmpeg", "OMNISYNTH_FFMPEG", {
-      packagedCli: true,
-      env: {},
-      trustedDirs: [worldWritableDir],
-      trustedRealPrefixes: [join(tmpRoot, "ww")],
-    });
-    assert.equal(rejectedWw, null, "packaged CLI must reject world-writable executables");
+    // Write permission is an ACL on Windows, not a mode bit.
+    if (!WINDOWS) {
+      const wwBin = join(worldWritableDir, "ffmpeg");
+      writeFileSync(wwBin, "#!/bin/sh\necho ww\n", { mode: 0o755 });
+      chmodSync(wwBin, 0o777);
+      const rejectedWw = resolveTrustedCliBinary("ffmpeg", "OMNISYNTH_FFMPEG", {
+        packagedCli: true,
+        env: {},
+        trustedDirs: [worldWritableDir],
+        trustedRealPrefixes: [join(tmpRoot, "ww")],
+      });
+      assert.equal(rejectedWw, null, "packaged CLI must reject world-writable executables");
 
-    // Group-writable executables and world-writable trusted directories must also be rejected.
-    chmodSync(wwBin, 0o775);
-    const rejectedGw = resolveTrustedCliBinary("ffmpeg", "OMNISYNTH_FFMPEG", {
-      packagedCli: true,
-      env: {},
-      trustedDirs: [worldWritableDir],
-      trustedRealPrefixes: [join(tmpRoot, "ww")],
-    });
-    assert.equal(rejectedGw, null, "packaged CLI must reject group-writable executables");
+      // Group-writable executables and world-writable trusted directories must also be rejected.
+      chmodSync(wwBin, 0o775);
+      const rejectedGw = resolveTrustedCliBinary("ffmpeg", "OMNISYNTH_FFMPEG", {
+        packagedCli: true,
+        env: {},
+        trustedDirs: [worldWritableDir],
+        trustedRealPrefixes: [join(tmpRoot, "ww")],
+      });
+      assert.equal(rejectedGw, null, "packaged CLI must reject group-writable executables");
 
-    chmodSync(wwBin, 0o755);
-    chmodSync(worldWritableDir, 0o777);
-    const rejectedWwDir = resolveTrustedCliBinary("ffmpeg", "OMNISYNTH_FFMPEG", {
-      packagedCli: true,
-      env: {},
-      trustedDirs: [worldWritableDir],
-      trustedRealPrefixes: [join(tmpRoot, "ww")],
-    });
-    assert.equal(rejectedWwDir, null, "packaged CLI must reject binaries in world-writable directories");
-    chmodSync(worldWritableDir, 0o775);
-    const rejectedGwDir = resolveTrustedCliBinary("ffmpeg", "OMNISYNTH_FFMPEG", {
-      packagedCli: true,
-      env: {},
-      trustedDirs: [worldWritableDir],
-      trustedRealPrefixes: [join(tmpRoot, "ww")],
-    });
-    assert.equal(rejectedGwDir, null, "packaged CLI must reject binaries in non-admin group-writable directories");
-    chmodSync(worldWritableDir, 0o755);
+      chmodSync(wwBin, 0o755);
+      chmodSync(worldWritableDir, 0o777);
+      const rejectedWwDir = resolveTrustedCliBinary("ffmpeg", "OMNISYNTH_FFMPEG", {
+        packagedCli: true,
+        env: {},
+        trustedDirs: [worldWritableDir],
+        trustedRealPrefixes: [join(tmpRoot, "ww")],
+      });
+      assert.equal(rejectedWwDir, null, "packaged CLI must reject binaries in world-writable directories");
+      chmodSync(worldWritableDir, 0o775);
+      const rejectedGwDir = resolveTrustedCliBinary("ffmpeg", "OMNISYNTH_FFMPEG", {
+        packagedCli: true,
+        env: {},
+        trustedDirs: [worldWritableDir],
+        trustedRealPrefixes: [join(tmpRoot, "ww")],
+      });
+      assert.equal(rejectedGwDir, null, "packaged CLI must reject binaries in non-admin group-writable directories");
+      chmodSync(worldWritableDir, 0o755);
+    }
 
     // 3. Standalone (non-packaged) CLI continues to honor env overrides for user/test workflows.
     assert.equal(

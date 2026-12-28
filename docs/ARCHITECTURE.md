@@ -166,6 +166,7 @@ engine and store for inspection.
 bun install
 bun run dev        # Vite + Electron with HMR
 bun run dist:unsigned  # release/OmniSynth-<version>-mac-arm64.dmg
+bun run dist:win       # release/OmniSynth-<version>-windows-x64.exe
 ```
 
 

@@ -270,7 +270,7 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
             message: publish ? `Share "${title}" under your Ditto handle?` : `Save "${title}" in Ditto Files?`,
             detail: publish
               ? "Anyone with the link can play and copy the whole project, including both engines, inactive tracks, samples, Strudel and visuals code. Your Ditto username will be visible. Revoke in Ditto Files to stop future reads. Copies remain."
-              : "Includes your tracks, settings, Strudel and visuals code. Producer chats and API keys stay on this Mac.",
+              : "Includes your tracks, settings, Strudel and visuals code. Producer chats and API keys stay on this computer.",
           },
           opts.parentWindow,
         );

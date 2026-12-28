@@ -145,7 +145,7 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
       <p>{sharing() ? "Anyone with the link can play it in a browser, take it apart and make their own version. The link is a permanent copy and cannot be taken back." :
         "Paste a share.omnisynth.music project link. Only press Play or Run if you trust the code."}</p>
       <textarea aria-label="Project link" ref={field} readOnly={sharing()} placeholder="https://share.omnisynth.music/project/…" />
-      <Show when={sharing() && store.song.audioTracks.some((track) => track.clips.length)}><p>Your recorded voice stays on this Mac. The link has the beat without it.</p></Show>
+      <Show when={sharing() && store.song.audioTracks.some((track) => track.clips.length)}><p>Your recorded voice stays on this computer. The link has the beat without it.</p></Show>
       <p role="status">{message()}</p>
       <Show when={sharing() && !web}>
         <button disabled={busy()} onClick={() => void run(async () => {

@@ -50,6 +50,8 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: write
+    outputs:
+      version: ${{ steps.prerequisites.outputs.version }}
     env:
       PLANNED: ${{ needs.plan.outputs.version }}
       BASELINE: ${{ needs.plan.outputs.baseline }}
@@ -64,6 +66,7 @@ jobs:
         with:
           node-version: 22.23.4
       - name: Check release prerequisites
+        id: prerequisites
         env:
           GH_TOKEN: ${{ github.token }}
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
@@ -89,6 +92,7 @@ jobs:
             echo "::warning::Reserved version v$PLANNED. Using v$version without changing existing drafts or tags."
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Stamp the app, bundled source and CLI with the planned version
         run: npm pkg set "version=$VERSION"
       - run: bun install --frozen-lockfile
@@ -132,7 +136,7 @@ jobs:
         run: |
           node scripts/build-cli.mjs --tarball
           node scripts/homebrew-local-test.mjs
-      - name: Publish the verified artifacts
+      - name: Draft the release with the verified Mac artifacts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -153,12 +157,82 @@ jobs:
             echo
             echo "Download the signed and notarized DMG or ZIP for Apple silicon Macs."
             echo
-            echo "The standalone CLI runs on Node 22.18 or later. Unpack the tarball and run \`node cli/omnisynth.mjs --help\`. The desktop app bundles the CLI and has an Install Command in PATH menu item."
+            echo "On 64-bit Windows 10 or 11, run OmniSynth-windows-x64.exe. The Windows installer is not code-signed yet, so SmartScreen asks first: choose More info, then Run anyway. Check the file against SHA256SUMS-windows.txt."
+            echo
+            echo "The standalone CLI runs on Node 22.18 or later. Unpack the tarball and run \`node cli/omnisynth.mjs --help\`. The desktop app bundles the CLI and has a menu item that adds it to PATH."
           } > "$notes"
           gh release create "v$VERSION" --draft --target "$GITHUB_SHA" \
             --title "OmniSynth $VERSION" --notes-file "$notes" \
             "OmniSynth-$VERSION-mac-arm64.dmg" OmniSynth-mac-arm64.dmg "$archive" \
             "$tarball" mac-arm64.json SHA256SUMS.txt provenance.json
+
+  # Runs after the Mac job reserves the version, so both platforms ship one number.
+  # No signing credentials here: only the draft upload can write.
+  package-windows:
+    needs: package
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.3.14
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.23.4
+      - name: Stamp the app, bundled source and CLI with the reserved version
+        run: npm pkg set "version=$VERSION"
+      - run: bun install --frozen-lockfile
+      - run: bun run test:engine
+      - run: bun run test:cli
+      - run: bun run test:release
+      - name: Build the installer with update checks on
+        run: bun run dist:win --release
+      - name: Install, exercise and uninstall OmniSynth
+        run: node scripts/verify-windows.mjs
+      - name: Add the verified Windows artifacts to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view "v$VERSION" --json isDraft --jq .isDraft)" = true
+          cd release
+          # --clobber lets a re-run replace its own upload; published releases are refused above.
+          gh release upload "v$VERSION" --clobber "OmniSynth-$VERSION-windows-x64.exe" OmniSynth-windows-x64.exe \
+            windows-x64.json provenance-windows.json SHA256SUMS-windows.txt
+
+  publish:
+    needs: [plan, package, package-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      BASELINE: ${{ needs.plan.outputs.baseline }}
+      VERSION: ${{ needs.package.outputs.version }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Publish the complete draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view --json tagName --jq .tagName)" = "$BASELINE"
+          gh release download "v$VERSION" --dir release
+          cd release
+          sha256sum -c SHA256SUMS.txt
+          sha256sum -c SHA256SUMS-windows.txt
+          test "$(jq -r .sourceSha provenance.json)" = "$GITHUB_SHA"
+          test "$(jq -r .sourceSha provenance-windows.json)" = "$GITHUB_SHA"
           # Bind the tag to the build before publishing the uploaded draft.
           tag_ref="refs/tags/v$VERSION"
           refs="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$VERSION")"
@@ -170,8 +244,8 @@ jobs:
           gh release edit "v$VERSION" --draft=false --verify-tag
 
   notify-homebrew:
-    needs: package
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.package.result == 'success' || inputs.homebrew_only) }}
+    needs: publish
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.publish.result == 'success' || inputs.homebrew_only) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}

@@ -190,7 +190,7 @@ export default function Timeline(props: { simple?: boolean }) {
       <Show when={!props.simple || song.audioTracks.length}>
         <label class="mic"><span>Microphone</span>
           <select value={device()} disabled={recording()} onChange={(event) => choose(event.currentTarget.value)}>
-            <option value="">Mac default</option>
+            <option value="">System default</option>
             <For each={inputs()}>{(input) => <option value={input.id} selected={input.id === device()}>{input.label}</option>}</For>
           </select>
         </label>

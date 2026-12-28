@@ -7,7 +7,8 @@ import {
   type AgentHealth, type AgentInstance, type AgentRunRequest, type AgentStatus,
 } from "../shared/agents.ts";
 import type { ProviderInfo } from "../shared/ipc";
-import { agentEnvironment, findSafeAgentBinary, runAgent } from "./agent-runner.ts";
+import { directCommand } from "../cli/env.ts";
+import { agentEnvironment, findSafeAgentBinary, removeWorkDir, runAgent, withPrivateTemp } from "./agent-runner.ts";
 import { ensurePrivateDirNoFollow, isQaCredentialsIsolated, resolveTrustedUserHome } from "./ipc-guard";
 import { loginEnv, warmLoginEnv } from "./providers";
 import { getSecret, setSecret } from "./secrets";
@@ -74,8 +75,16 @@ function signedIn(instance: AgentInstance, binary: string, env: NodeJS.ProcessEn
       resolve("installed");
       return;
     }
-    execFile(binary, command.args, { cwd: dir, env: agentEnvironment(env, instance), timeout: 6000, maxBuffer: 256 * 1024 }, (error, stdout, stderr) => {
+    let program: { file: string; args: string[] };
+    try {
+      program = directCommand(binary, command.args, env.PATH);
+    } catch {
       try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore cleanup errors */ }
+      resolve("installed");
+      return;
+    }
+    execFile(program.file, program.args, { cwd: dir, env: withPrivateTemp(agentEnvironment(env, instance), dir), windowsHide: true, timeout: 6000, maxBuffer: 256 * 1024 }, (error, stdout, stderr) => {
+      void removeWorkDir(dir);
       if (command.signedOut.test(`${stdout}\n${stderr}`)) resolve("signin");
       else resolve(error ? "installed" : "ready");
     });
@@ -93,7 +102,7 @@ async function status(instance: AgentInstance, env: NodeJS.ProcessEnv): Promise<
   const health = await signedIn(instance, binary, env);
   return {
     ...view, health,
-    note: health === "signin" ? `Sign in by running “${info.signIn}” in Terminal` : health === "ready" ? `Signed in · uses ${info.plan}` : `Installed · uses ${info.plan}`,
+    note: health === "signin" ? `Sign in by running “${info.signIn}” in ${process.platform === "win32" ? "a terminal" : "Terminal"}` : health === "ready" ? `Signed in · uses ${info.plan}` : `Installed · uses ${info.plan}`,
   };
 }
 

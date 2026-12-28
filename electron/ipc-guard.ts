@@ -1770,6 +1770,11 @@ const SENSITIVE_HOME_REL_DIRS = [
   "Library/Application Support",
 ];
 
+/** Windows keeps app data, browser profiles and tokens here. Local\\Temp stays usable, as on macOS. */
+const SENSITIVE_WINDOWS_HOME_REL_DIRS = ["AppData/Roaming", "AppData/LocalLow", "AppData/Local"];
+const ALLOWED_WINDOWS_HOME_REL_DIR = "AppData/Local/Temp";
+const SENSITIVE_WINDOWS_SYSTEM_DIRS = ["C:\\Windows", "C:\\ProgramData"];
+
 const SENSITIVE_XDG_CONFIG_SUBDIRS = ["heyditto", "omnisynth", "gh", "gcloud", "opencode", "1Password"];
 const SENSITIVE_SYSTEM_DIRS = ["/etc", "/private/etc", "/var/db", "/private/var/db", "/dev", "/private/var/run", "/var/run", "/run", "/proc", "/sys", "/System/Volumes"];
 
@@ -1838,8 +1843,22 @@ export const SUPPORTED_BRIDGE_ATTACHMENT_EXTS: ReadonlySet<string> = new Set([
   ".lrc",
 ]);
 
+/** Canonical path. Windows also needs the native call: it expands short names such as `APPDAT~1`. */
+function realPath(p: string): string {
+  return process.platform === "win32" ? realpathSync.native(p) : realpathSync(p);
+}
+
+/**
+ * Windows paths that must never be opened: a network share would send the person's
+ * sign-in hash to its host, and device, stream and `\\\\?\\` paths sidestep the folder rules.
+ */
+function isUnsafeWindowsPath(p: string): boolean {
+  return /^[\\/]{2}/.test(p) || p.indexOf(":", 2) >= 0;
+}
+
 function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): (candidate: string) => string | null {
-  const resolveReal = opts.resolveReal ?? ((p: string) => realpathSync(p));
+  const windows = process.platform === "win32";
+  const resolveReal = opts.resolveReal ?? realPath;
   const canonicalDir = (d: string | undefined): string | null => {
     if (!d) return null;
     try {
@@ -1873,7 +1892,10 @@ function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): 
     }
   }
   const blockedSysDirs: Array<{ sysDir: string; blocked: string }> = [];
-  for (const sysDir of SENSITIVE_SYSTEM_DIRS) {
+  const systemDirs = windows
+    ? [...new Set([...SENSITIVE_WINDOWS_SYSTEM_DIRS, process.env.SystemRoot, process.env.ProgramData].filter((d): d is string => Boolean(d)))]
+    : SENSITIVE_SYSTEM_DIRS;
+  for (const sysDir of systemDirs) {
     const canon = canonicalDir(sysDir) ?? sysDir;
     blockedSysDirs.push({ sysDir, blocked: canon });
     const lexical = resolve(sysDir);
@@ -1890,8 +1912,11 @@ function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): 
     for (const h of opts.additionalHomes) addHome(h);
   }
   const blockedHomeRelDirs: Array<{ rel: string; blocked: string }> = [];
+  const allowedHomeDirs: string[] = [];
+  const homeRelDirs = windows ? [...SENSITIVE_HOME_REL_DIRS, ...SENSITIVE_WINDOWS_HOME_REL_DIRS] : SENSITIVE_HOME_REL_DIRS;
   for (const home of homes) {
-    for (const rel of SENSITIVE_HOME_REL_DIRS) {
+    if (windows) addCanonicalAndLexical(allowedHomeDirs, resolve(home, ALLOWED_WINDOWS_HOME_REL_DIR));
+    for (const rel of homeRelDirs) {
       blockedHomeRelDirs.push({ rel, blocked: canonicalDir(resolve(home, rel)) ?? resolve(home, rel) });
       const lexicalBlocked = resolve(home, rel);
       if (lexicalBlocked !== blockedHomeRelDirs[blockedHomeRelDirs.length - 1].blocked) {
@@ -1916,6 +1941,7 @@ function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): 
   }
 
   return (candidate: string): string | null => {
+    if (windows && isUnsafeWindowsPath(candidate)) return "network and device paths are blocked";
     for (const dir of blockedAppDirs) {
       if (isInsideDir(candidate, dir)) return "access to OmniSynth application data is blocked";
     }
@@ -1929,6 +1955,7 @@ function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): 
       if (isInsideDir(candidate, blocked)) return `access to system directory (${sysDir}) is blocked`;
     }
     for (const { rel, blocked } of blockedHomeRelDirs) {
+      if (rel === "AppData/Local" && allowedHomeDirs.some((dir) => isInsideDir(candidate, dir))) continue;
       if (isInsideDir(candidate, blocked)) return `access to sensitive directory (~/${rel}) is blocked`;
     }
     for (const { sub, blocked } of blockedXdgDirs) {
@@ -1996,6 +2023,8 @@ export function isSameConsentedAttachmentPath(
   const normLex = stripMacosDataVolumePrefix(resolve(lexicalPath));
   const normReal = stripMacosDataVolumePrefix(resolve(realPath));
   if (normLex === normReal) return true;
+  // The canonical Windows path has the case stored on disk, which can differ from what was typed.
+  if (platform === "win32") return normLex.toLowerCase() === normReal.toLowerCase();
   if (platform === "darwin") {
     for (const prefix of ["/tmp/", "/var/"] as const) {
       if (normLex.startsWith(prefix) && `/private${normLex}` === normReal) {
@@ -2021,7 +2050,7 @@ export function resolveAllowedBridgeAttachmentPath(
   if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) {
     return { ok: false, reason: "attachment path must be a non-empty string" };
   }
-  const resolveReal = opts.resolveReal ?? ((p: string) => realpathSync(p));
+  const resolveReal = opts.resolveReal ?? realPath;
   const checkPathPolicy = buildBridgeAttachmentPolicyCheck(opts);
 
   // Run lexical policy checks BEFORE touching the filesystem (`realpathSync` / `openSync`) so
@@ -2065,7 +2094,7 @@ export function resolveAllowedBridgeAttachmentPath(
     const st = fstatSync(fd);
     if (!st.isFile()) return { ok: false, reason: `attachment must be a regular file (${base})` };
     assertNoSymlinkAncestors(real);
-    if (realpathSync(real) !== real) {
+    if (realPath(real) !== real) {
       return { ok: false, reason: `attachment path changed during validation (${base})` };
     }
     const post = lstatSync(real);
@@ -2169,9 +2198,11 @@ export function extractBundledCliArgs(
     return out;
   }
   const idx = argv.indexOf(cliFlag);
-  const argCount = idx >= 0 ? argv.length - idx - 1 : 0;
+  // The Windows launchers put `--` after the flag, so Chromium stops reading switches there.
+  const start = argv[idx + 1] === "--" ? idx + 2 : idx + 1;
+  const argCount = idx >= 0 ? argv.length - start : 0;
   if (argCount > MAX_CLI_ARGS) throw new RangeError(`CLI argument count exceeds ${MAX_CLI_ARGS}`);
-  return idx >= 0 ? argv.slice(idx + 1) : [];
+  return idx >= 0 ? argv.slice(start) : [];
 }
 
 /**

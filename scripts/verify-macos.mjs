@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync, rmSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { findFreePort } from "./qa-launch.mjs";
+import { readAsarArchive } from "./asar.mjs";
 import { withCleanup } from "./with-cleanup.mjs";
 
 if (process.platform !== "darwin") throw new Error("macOS artifact verification requires a Mac.");
@@ -12,29 +13,6 @@ const signed = !process.argv.includes("--unsigned");
 const run = (command, args) => execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 const digest = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 
-/** Read an ASAR archive's header JSON and extract an integrity-covered entry by path. */
-function readAsarArchive(asarPath) {
-  const buf = readFileSync(asarPath);
-  const headerSize = buf.readUInt32LE(4);
-  const jsonLen = buf.readUInt32LE(12);
-  const header = JSON.parse(buf.subarray(16, 16 + jsonLen).toString("utf8"));
-  const dataOffset = 8 + headerSize;
-  const lookup = (relPath) => {
-    let node = header;
-    for (const part of relPath.split("/")) {
-      if (!node?.files || !Object.hasOwn(node.files, part)) return null;
-      node = node.files[part];
-    }
-    return node;
-  };
-  const readEntry = (relPath) => {
-    const entry = lookup(relPath);
-    if (!entry || entry.unpacked || entry.offset === undefined || entry.size === undefined) return null;
-    const start = dataOffset + Number(entry.offset);
-    return buf.subarray(start, start + entry.size);
-  };
-  return { lookup, readEntry };
-}
 const selectedIconSha256 = "9d94363ab870b79a8f972fcab737a2d4fa846769df058666e96109fc97ff77fc";
 assert.equal(digest("build/icon.icns"), selectedIconSha256, "Source icon differs from the owner-selected Light loom icon");
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));

@@ -98,7 +98,7 @@ export function formatProjectToolConfirm(
     const rawMic = typeof args.microphone === "string" ? args.microphone.trim().slice(0, 120).replace(CONFIRM_CONTROL_AND_BIDI_RE, "") : "";
     const target = rawTrack ? `track "${rawTrack}"` : "a recorded track";
     const mic = rawMic ? ` using "${rawMic}"` : "";
-    return `${actor} wants to turn on your microphone and record onto ${target}${mic}. The recording stays on this Mac. Allow it?`;
+    return `${actor} wants to turn on your microphone and record onto ${target}${mic}. The recording stays on this computer. Allow it?`;
   }
   if (name === "list_microphones") {
     return `${actor} wants to see which microphones you have connected. Allow it?`;

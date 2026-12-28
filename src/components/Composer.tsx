@@ -231,7 +231,7 @@ export default function Composer() {
       </div>
 
       <div class="chat-picker">
-        <select aria-label="Project chats" title="Chats for this project on this Mac"
+        <select aria-label="Project chats" title="Chats for this project on this computer"
           disabled={switchingDisabled()} value={chats.selected()}
           onChange={event => { switchChat(event.currentTarget.value); event.currentTarget.value = chats.selected(); }}>
           <For each={chats.book().chats}>{chat =>

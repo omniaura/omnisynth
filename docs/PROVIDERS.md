@@ -16,8 +16,8 @@ until you choose otherwise.
 **Add another account or agent** creates a second entry: a name, model, program
 path, settings folder (`CLAUDE_CONFIG_DIR` or `CODEX_HOME`) and environment
 variables such as a gateway URL and key. The format matches T3 Code's provider
-instances. Settings are encrypted with the macOS keychain. The window never
-receives a saved secret. macOS asks you to confirm before a new program,
+instances. Settings are encrypted with the macOS keychain, or your Windows account. The window never
+receives a saved secret. OmniSynth asks you to confirm before a new program,
 argument, folder or variable is used.
 
 ## What an agent can do
@@ -34,7 +34,7 @@ another generation.
   they ask OmniSynth for anything, you decide.
 
 Your message, recent chat, the song and any attachments go to the agent you
-chose. Images are sent as images. Audio is measured on your Mac (tempo, key,
+chose. Images are sent as images. Audio is measured on your computer (tempo, key,
 energy) and sent as that description, plus the recording itself when the agent
 accepts audio. Files are written only to a temporary folder that is removed
 after each run.

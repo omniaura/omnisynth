@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import type { RequestOptions as HttpsRequestOptions } from "node:https";
 import { tmpdir } from "node:os";
@@ -10,6 +10,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from "node:zlib";
+import { WINDOWS, assertMode } from "./helpers/platform.ts";
 import {
   assertSafePathSegment,
   BridgeBodyBudgetError,
@@ -366,7 +367,7 @@ test("parseEnvNullSeparated and buildLoginEnvCommand capture shell env portably,
   }
 });
 
-test("resolveSafeLoginShell requires an allowlisted executable shell and rejects arbitrary binaries", () => {
+test("resolveSafeLoginShell requires an allowlisted executable shell and rejects arbitrary binaries", { skip: WINDOWS && "Windows has no login shell; the app never resolves one there" }, () => {
   const root = mkdtempSync(join(tmpdir(), "omnisynth-shell-"));
   try {
     const execShell = join(root, "fake-sh");
@@ -487,12 +488,12 @@ test("resolveAllowedBridgeAttachmentPath blocks sensitive directories, dotfiles,
 
     const okDirect = resolveAllowedBridgeAttachmentPath(safeFile, opts);
     assert.equal(okDirect.ok, true);
-    if (okDirect.ok) assert.equal(okDirect.realPath, realpathSync(safeFile));
+    if (okDirect.ok) assert.equal(okDirect.realPath, realpathSync.native(safeFile));
 
     // Symlink to a permitted file resolves to its canonical realPath so consent displays the true target.
     const okLink = resolveAllowedBridgeAttachmentPath(symlinkToSafe, opts);
     assert.equal(okLink.ok, true);
-    if (okLink.ok) assert.equal(okLink.realPath, realpathSync(safeFile));
+    if (okLink.ok) assert.equal(okLink.realPath, realpathSync.native(safeFile));
 
     // Sensitive files and symlinks pointing to them are blocked.
     for (const blockedPath of [dotFile, secretsNamed, bridgeJson, sshKey, awsCreds, dittoCli, xdgDitto, symlinkToBridge, join(safeDir, "missing.txt"), ""]) {
@@ -859,8 +860,7 @@ test("Pass 10: Ditto endpoint privacy, device-login URL/timing bounds, noFollow 
   // 4. resolveAllowedBridgeAttachmentPath blocks /proc, /sys, password managers, browser profiles, and Group Containers.
   const mockOpts = { home: "/Users/alice", resolveReal: (p: string) => p, isRegularFile: () => true };
   for (const blocked of [
-    "/proc/self/environ",
-    "/sys/class/net/eth0/address",
+    ...(WINDOWS ? ["C:\\Windows\\System32\\config\\notes.txt", "\\\\server\\share\\notes.txt"] : ["/proc/self/environ", "/sys/class/net/eth0/address"]),
     "/Users/alice/Library/Group Containers/2BUA8C4S2C.com.1password/vault.txt",
     "/Users/alice/.config/1Password/vault.txt",
     "/Users/alice/.password-store/work.gpg",
@@ -4267,6 +4267,7 @@ test("bundled CLI launcher passes user args via env transport (preventing Electr
   // Direct appBinary invocation without env transport preserves trailing argv fallback (used by verify-macos.mjs).
   const directEnv: NodeJS.ProcessEnv = { OMNISYNTH_CLI_ARG_0: "stale" };
   assert.deepEqual(extractBundledCliArgs(["OmniSynth", "--omnisynth-cli", "--version"], directEnv), ["--version"]);
+  assert.deepEqual(extractBundledCliArgs(["OmniSynth", "--omnisynth-cli", "--", "render", "--", "-x"], {}), ["render", "--", "-x"]);
   assert.equal(Object.hasOwn(directEnv, "OMNISYNTH_CLI_ARG_0"), false);
 
   // Enforces MAX_CLI_ARGS (4096) cap on both env transport and trailing argv fallback while scrubbing all transport keys.
@@ -13386,7 +13387,7 @@ test("Pass 49: MP4 stsd framing/hdlr/elst & Ogg Opus continuation parsers, UTF-8
     installAudioAllocationGuards();
     const scoped = installScopedEventListeners({ label: "Pass49Frame" });
 
-    // 4a. Blob/File with endings: "native" cannot use CRLF->LF differential to mark a 65535x65535 JPEG as blobRasterSafe.
+    // 4a. Blob/File with endings: "native" cannot use the host's line-ending differential to mark a 65535x65535 JPEG as blobRasterSafe.
     const decoySofAndSos = new Uint8Array([
       0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
       0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
@@ -13397,9 +13398,16 @@ test("Pass 49: MP4 stsd framing/hdlr/elst & Ogg Opus continuation parsers, UTF-8
     ]);
     const N = decoySofAndSos.length; // 23
     const soiAndCom = new Uint8Array([0xff, 0xd8, 0xff, 0xfe, 0x00, 2 + 2 * N]);
-    const evilBlob = new Blob([soiAndCom, "\\r\\n".repeat(N), decoySofAndSos, real65535Sof], { type: "image/jpeg", endings: "native" });
+    // The parts as written show the decoy. After conversion (CRLF->LF, or LF->CRLF on Windows) a decoder reaches the real SOF.
+    const paddedReal = new Uint8Array(N);
+    paddedReal.set(real65535Sof.subarray(0, 13));
+    paddedReal.set(decoySofAndSos.subarray(13), 13);
+    const parts = process.platform === "win32"
+      ? [soiAndCom, "\\n".repeat(N), paddedReal, decoySofAndSos]
+      : [soiAndCom, "\\r\\n".repeat(N), decoySofAndSos, real65535Sof];
+    const evilBlob = new Blob(parts, { type: "image/jpeg", endings: "native" });
     assert.throws(() => URL.createObjectURL(evilBlob), /rejected oversized or invalid raster image Blob/, "Blob with endings:'native' must reject 65535x65535 JPEG");
-    const evilFile = new File([soiAndCom, "\\r\\n".repeat(N), decoySofAndSos, real65535Sof], "a.jpg", { type: "image/jpeg", endings: "native" });
+    const evilFile = new File(parts, "a.jpg", { type: "image/jpeg", endings: "native" });
     assert.throws(() => URL.createObjectURL(evilFile), /rejected oversized or invalid raster image Blob/, "File with endings:'native' must reject 65535x65535 JPEG");
 
     // 4b. AudioWorkletNode processorOptions rejects ImageData structured-clone smuggling.
@@ -13495,14 +13503,17 @@ test("Pass 49: MP4 stsd framing/hdlr/elst & Ogg Opus continuation parsers, UTF-8
     writeFileSync(realLauncher, launcherSrc);
     chmodSync(realLauncher, 0o755);
 
-    const res = spawnSync("/bin/sh", ["Contents/Resources/bin/omnisynth", "--version"], {
-      cwd: join(tmpDir, "real"),
-      env: { PATH: "/usr/bin:/bin", CDPATH: join(tmpDir, "decoy") },
-      encoding: "utf8",
-      timeout: 5000,
-    });
-    assert.equal(res.status, 0, `Launcher failed under CDPATH: ${res.stderr}`);
-    assert.equal(res.stdout.trim(), "REAL_OK", "CDPATH must not divert bundled CLI launcher to decoy binary");
+    // This launcher ships only in the Mac app; scripts/verify-windows.mjs runs the Windows ones.
+    if (!WINDOWS) {
+      const res = spawnSync("/bin/sh", ["Contents/Resources/bin/omnisynth", "--version"], {
+        cwd: join(tmpDir, "real"),
+        env: { PATH: "/usr/bin:/bin", CDPATH: join(tmpDir, "decoy") },
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      assert.equal(res.status, 0, `Launcher failed under CDPATH: ${res.stderr}`);
+      assert.equal(res.stdout.trim(), "REAL_OK", "CDPATH must not divert bundled CLI launcher to decoy binary");
+    }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -13763,13 +13774,13 @@ test("Pass 50: MP4 wfex/out-of-stsd codec boxes & srat resampling, SecureContext
     trustedHome: "/home/alice",
     appDataPath: "/tmp/spoofed-xdg",
   });
-  assert.equal(linuxTrusted, "/home/alice/.config/OmniSynth");
+  assert.equal(linuxTrusted, join("/home/alice", ".config", "OmniSynth"));
   const macTrusted = resolveTrustedDefaultUserDataDir({
     platform: "darwin",
     trustedHome: "/Users/alice",
     appDataPath: "/tmp/spoofed-appdata",
   });
-  assert.equal(macTrusted, "/Users/alice/Library/Application Support/OmniSynth");
+  assert.equal(macTrusted, join("/Users/alice", "Library", "Application Support", "OmniSynth"));
   assert.equal(
     isDisposableQaProfileDir("/home/alice/.config/OmniSynth", [linuxTrusted, "/tmp/spoofed-xdg/OmniSynth"], {
       resolveReal: (p) => p,
@@ -13993,7 +14004,8 @@ test("Pass 51: MP4 multi-frame/ADTS-in-mp4a & ADTS subframe amplification, SVG t
     resolveReal: (p: string) => p,
     isRegularFile: () => true,
   };
-  for (const blockedPath of [
+  // These volume paths exist only on macOS; Windows resolves them against the current drive.
+  for (const blockedPath of WINDOWS ? [] : [
     "/System/Volumes/Data/private/etc/hosts",
     "/System/Volumes/Data/Users/alice/.config/heyditto/cli/config.json",
     "/System/Volumes/Data/Users/alice/.docker/config.json",
@@ -14007,7 +14019,7 @@ test("Pass 51: MP4 multi-frame/ADTS-in-mp4a & ADTS subframe amplification, SVG t
     );
   }
   const macDefaultUserData = "/Users/alice/Library/Application Support/OmniSynth";
-  for (const badQaDir of [
+  for (const badQaDir of WINDOWS ? [] : [
     `/System/Volumes/Data${macDefaultUserData}`,
     `/System/Volumes/Data${macDefaultUserData}/Default`,
     "/System/Volumes/Data/Users/alice/Library/Application Support",
@@ -19073,13 +19085,12 @@ test("Pass 62: createImageBitmap/createPattern TOCTOU, multi-frame aspectUncerta
       const permLink = join(tmpDir, "perm-link");
       symlinkSync(permTarget, permLink);
       assert.throws(() => ensurePrivateDirNoFollow(permLink), /Refusing symlink/i);
-      const { statSync } = await import("node:fs");
-      assert.equal(statSync(permTarget).mode & 0o777, 0o755, "symlink target permissions must remain untouched");
+      assertMode(permTarget, 0o755, "symlink target permissions must remain untouched");
 
       // Normal directory succeeds and gets mode 0o700.
       const cleanPriv = join(tmpDir, "clean-private-dir");
       ensurePrivateDirNoFollow(cleanPriv);
-      assert.equal(statSync(cleanPriv).mode & 0o777, 0o700);
+      assertMode(cleanPriv, 0o700);
 
       // Verify electron/main.ts uses resolveDisposableQaProfileDir and re-verifies in app.whenReady().
       const mainSrc = readFileSync(resolve(process.cwd(), "electron/main.ts"), "utf8");
@@ -19574,8 +19585,10 @@ test("Pass 63: WebGL2/ImageData RAB TOCTOU, OCULUS_multiview MSAA billing, Audio
     assert.equal(touchedUserPath, false);
 
     // isSameConsentedAttachmentPath permits macOS /tmp & /var root symlinks and rejects user symlink redirection.
-    assert.equal(isSameConsentedAttachmentPath("/tmp/a.txt", "/private/tmp/a.txt", "darwin"), true);
-    assert.equal(isSameConsentedAttachmentPath("/var/folders/x/a.wav", "/private/var/folders/x/a.wav", "darwin"), true);
+    if (!WINDOWS) {
+      assert.equal(isSameConsentedAttachmentPath("/tmp/a.txt", "/private/tmp/a.txt", "darwin"), true);
+      assert.equal(isSameConsentedAttachmentPath("/var/folders/x/a.wav", "/private/var/folders/x/a.wav", "darwin"), true);
+    }
     assert.equal(isSameConsentedAttachmentPath("/Users/alice/link.txt", "/Users/alice/secret.txt", "darwin"), false);
     assert.equal(isSameConsentedAttachmentPath("/tmp/a.txt", "/private/tmp/a.txt", "linux"), false);
 
@@ -19861,15 +19874,15 @@ test("Pass 64: OCULUS_multiview MSAA error/resize/samples=1 bypasses, CappedImag
       // Trailing `/` and `/.` on a symlinked directory must be refused without chmodding target.
       assert.throws(() => ensurePrivateDirNoFollow(`${linkAnc}/`), /Refusing symlink/i);
       assert.throws(() => ensurePrivateDirNoFollow(`${linkAnc}/.`), /Refusing symlink/i);
-      assert.equal(statSync(realTarget).mode & 0o777, 0o755);
+      assertMode(realTarget, 0o755);
 
       // writePrivateFileAtomicNoFollow refuses symlink ancestors and writes 0600 files in 0700 dirs.
       assert.throws(() => writePrivateFileAtomicNoFollow(join(linkAnc, "bridge.json"), "{}"), /Refusing symlink/i);
       const validFile = join(base, "safe-dir", "secrets.json");
       writePrivateFileAtomicNoFollow(validFile, '{"ok":true}');
       assert.equal(readFileSync(validFile, "utf8"), '{"ok":true}');
-      assert.equal(statSync(join(base, "safe-dir")).mode & 0o777, 0o700);
-      assert.equal(statSync(validFile).mode & 0o777, 0o600);
+      assertMode(join(base, "safe-dir"), 0o700);
+      assertMode(validFile, 0o600);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
@@ -23480,7 +23493,7 @@ test("Pass 172: formatGenerateConsent discloses local agent execution, SCRUBBED_
 
   const agentsSrc = readFileSync(join(process.cwd(), "electron", "agents.ts"), "utf8");
   assert.match(agentsSrc, /mkdtempSync\(join\(privateAgentWorkDirBase\(\),\s*"omnisynth-agent-check-"\)\)/);
-  assert.match(agentsSrc, /execFile\(binary,\s*command\.args,\s*\{\s*cwd:\s*dir,\s*env:\s*agentEnvironment\(env,\s*instance\)/);
+  assert.match(agentsSrc, /execFile\(program\.file,\s*program\.args,\s*\{\s*cwd:\s*dir,\s*env:\s*withPrivateTemp\(agentEnvironment\(env,\s*instance\),\s*dir\)/);
   const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
   assert.match(mainSrc, /if \(app\.isPackaged && !cliMode && !qaConsentAllowed && process\.platform !== "win32"\)\s*\{\s*process\.env\.PATH = "\/usr\/bin:\/bin:\/usr\/sbin:\/sbin";\s*\}/);
 

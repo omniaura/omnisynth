@@ -117,7 +117,7 @@ export function titleFrom(prompt: string): string {
 const STARTER_NOTE = `A placeholder groove began playing the moment the artist pressed Send, only so they had something to hear at once. Its tracks are in the song state. Turn it into what they asked for: change the tempo and key, and replace, rework or remove its parts one at a time so the music never stops. Nothing generic from the placeholder should be left by the end.`;
 
 /** Tools that put music into an empty song. A question never uses them. */
-const MUSIC_TOOLS = new Set(["add_track", "evaluate_strudel", "play_studio", "studio_brief", "play_starter"]);
+const MUSIC_TOOLS = new Set(["add_track", "set_section_pattern", "evaluate_strudel", "play_studio", "studio_brief", "play_starter"]);
 
 export function cancelRun(): void {
   activeHandle?.cancel();

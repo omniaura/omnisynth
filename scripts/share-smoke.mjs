@@ -18,7 +18,8 @@ const song = {
     ["bass", "Warm bass", "sub-sine", steps("x.....x...x.....", { note: "D2", duration: "8n", velocity: 0.7 })],
     ["bells", "Little bells", "bell-dx-ep", steps("....x..x....x...", { note: "A4", duration: "4n", velocity: 0.6 })],
   ].map(([id, name, instrument, notes]) => ({ id, name, instrument, volume: -8, pan: 0, muted: false, solo: false, rules: [], seed: notes, pattern: { subdivision: "16n", notes } })),
-  sections: [{ id: "a", name: "Groove", bars: 4, trackPatterns: {} }, { id: "b", name: "Return", bars: 4, trackPatterns: {} }], arrangement: ["a", "b"],
+  // The song opens on a quiet section where the drums rest and the tune has not arrived yet.
+  sections: [{ id: "a", name: "Groove", bars: 4, trackPatterns: { kick: [{ rest: true }], snare: [{ rest: true }], shaker: [{ rest: true }], bells: [{ rest: true }] } }, { id: "b", name: "Return", bars: 4, trackPatterns: {} }], arrangement: ["a", "b"],
 };
 const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png" };
 const server = createServer((request, response) => {
@@ -88,6 +89,10 @@ try {
   const shape = (project, parts) => parts.map((i) => project.tracks[i].pattern.notes.map((step) => [Boolean(step.rest), step.note]));
   assert.notDeepEqual(shape(copy, [0, 1]), shape(song, [0, 1]), "the new beat is in the link");
   assert.notDeepEqual(shape(copy, [5]), shape(song, [5]), "the new tune is in the link");
+  const [opening, back] = copy.sections;
+  assert.ok(opening.trackPatterns.bells.some((step) => step.note), "the new tune is heard from the opening section");
+  assert.ok(["kick", "snare"].every((part) => opening.trackPatterns[part].every((step) => step.rest)), "and the quiet section keeps its drums out");
+  assert.ok((back.trackPatterns.kick ?? copy.tracks[0].pattern.notes).some((step) => step.hit), "the new beat waits for its section");
 
   // The friend's friend opens that one.
   const next = await context.newPage();

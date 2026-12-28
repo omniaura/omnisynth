@@ -589,10 +589,8 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     return ctx.loadSong(args.key, ctx.projectToolActor === "Producer");
   }
   if (name === "record_audio") {
-    if (ctx.projectToolActor) {
-      if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
-        return "Error: the artist did not allow the microphone.";
-      }
+    if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
+      return "Error: the artist did not allow the microphone.";
     }
     return recordAudio(args);
   }

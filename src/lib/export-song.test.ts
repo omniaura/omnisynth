@@ -94,3 +94,21 @@ test("renderer export pre-validates duration/voice limits, avoids 64x mix JSON d
   const exportSrc = readFileSync(join(process.cwd(), "src", "lib", "export-song.ts"), "utf8");
   assert.equal(exportSrc.includes("Promise.all(voices.map"), false, "exportSongAs must not concurrently render all voices with Promise.all");
 });
+
+test("withEnding bounds malformed timeSignature, extreme BPM, and prototype subdivision keys", () => {
+  const crafted = song({
+    bpm: 1e-308,
+    timeSignature: [4, 1e-308] as [number, number],
+    sections: [{ id: "a", name: "A", bars: 1, bpm: 1e-308, timeSignature: [32, 1e-308] as [number, number], trackPatterns: {} }],
+    arrangement: ["a"],
+    tracks: [
+      { id: "keys", name: "Keys", instrument: "synth", pattern: { subdivision: "toString", notes: [{ note: "C4" }] } },
+    ],
+  });
+  const res = withEnding(crafted, 8);
+  const ending = res.sections.at(-1)!;
+  assert.ok(Number.isFinite(ending.bpm!) && ending.bpm! >= 20 && ending.bpm! <= 300);
+  assert.ok(ending.bars >= 1 && ending.bars <= 32);
+  assert.deepEqual(ending.timeSignature, [32, 1]);
+  assert.ok(ending.trackPatterns.keys.length >= 1 && ending.trackPatterns.keys.length <= 4096);
+});

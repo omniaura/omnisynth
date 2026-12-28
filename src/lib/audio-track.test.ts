@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { alignTake, lapBeats, layout, parseAudioTracks, placeClip, tempoOf, type AudioClip, type AudioTrack } from "../../shared/audio-track";
+import { alignTake, beatsPerBar, lapBeats, layout, parseAudioTracks, placeClip, tempoOf, type AudioClip, type AudioTrack } from "../../shared/audio-track";
 import { peaks } from "../engine/takes";
 import { engine } from "../engine/engine";
 import { hasExistingSongState } from "./bridge";
@@ -132,6 +132,13 @@ test("layout, tempoOf, and lapBeats handle zero, negative, and non-finite inputs
   });
   assert.equal(fracLayout.sections.length, 0);
   assert.equal(fracLayout.length, 16);
+
+  // Tiny fractional denominators in timeSignature[1] must clamp to valid meter units (>= 1, power of 2).
+  assert.equal(beatsPerBar([4, 1e-308]), 16);
+  assert.equal(beatsPerBar([4, 0.001]), 16);
+  assert.equal(beatsPerBar([999, 1e-308]), 128);
+  assert.equal(beatsPerBar([0.001, 4]), 1);
+  assert.equal(beatsPerBar([7, 8]), 3.5);
 });
 
 test("assemble bounds sample allocation and ignores empty or negative-offset blocks", () => {

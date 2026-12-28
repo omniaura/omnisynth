@@ -50,8 +50,13 @@ export function withEnding(song: SongFile, beats: number): SongFile {
   const usedIds = new Set(song.sections.map((section) => section.id));
   let id = "omnisynth-ending";
   for (let n = 2; usedIds.has(id); n++) id = `omnisynth-ending-${n}`;
-  const meter = last.timeSignature ?? song.timeSignature, bpm = last.bpm ?? song.bpm;
-  const bars = Math.ceil((RING_SECONDS + 1) / ((60 / bpm) * meter[0] * (4 / meter[1])));
+  const rawMeter = last.timeSignature ?? song.timeSignature;
+  const meterBeats = Array.isArray(rawMeter) && Number.isFinite(rawMeter[0]) && rawMeter[0] > 0 ? Math.max(1, Math.min(32, Math.round(rawMeter[0]))) : 4;
+  const rawUnit = Array.isArray(rawMeter) && Number.isFinite(rawMeter[1]) && rawMeter[1] > 0 ? Math.max(1, Math.min(32, Math.round(rawMeter[1]))) : 4;
+  const meter: [number, number] = [meterBeats, 2 ** Math.max(0, Math.min(5, Math.round(Math.log2(rawUnit))))];
+  const rawBpm = last.bpm ?? song.bpm;
+  const bpm = typeof rawBpm === "number" && Number.isFinite(rawBpm) ? Math.max(20, Math.min(300, rawBpm)) : 120;
+  const bars = Math.max(1, Math.min(32, Math.ceil((RING_SECONDS + 1) / ((60 / bpm) * meter[0] * (4 / meter[1])))));
   const first = song.sections.find((section) => section.id === song.arrangement[0]);
   const steps = { "4n": 1, "8n": 2, "16n": 4, "32n": 8 };
   const landing = (track: SongFile["tracks"][number]) => {
@@ -59,7 +64,8 @@ export function withEnding(song: SongFile, beats: number): SongFile {
     const step = (firstPattern ?? track.pattern.notes)[0] ?? { rest: true };
     // It always sounds, whatever chance, repeat or roll that step has.
     const { prob: _prob, cond: _cond, ratchet: _ratchet, ...plain } = step;
-    const count = Math.max(1, Math.round(bars * meter[0] * (4 / meter[1]) * (steps[track.pattern.subdivision ?? "16n"] ?? 4)));
+    const perBeat = Object.hasOwn(steps, track.pattern.subdivision ?? "16n") ? steps[track.pattern.subdivision ?? "16n"] : 4;
+    const count = Math.max(1, Math.min(4096, Math.round(bars * meter[0] * (4 / meter[1]) * perBeat)));
     return Array.from({ length: count }, (_, i) => i ? { rest: true } : plain.note === undefined ? plain : { ...plain, duration: "1m" });
   };
   const maxRepeats = Math.max(1, Math.floor((MAX_ENDING_ARRANGEMENT - 1) / song.arrangement.length));

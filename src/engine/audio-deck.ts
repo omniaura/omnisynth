@@ -85,7 +85,9 @@ export class AudioDeck {
   private readonly openInputFn: (device: string | undefined, onEnded: () => void) => Promise<Input>;
   /** Changes when another project is loaded, so a late take never lands in the wrong song. */
   private generation = 0;
-  private pass: { track: string; start: number; musicStart: number } | null = null;
+  private startingTrack: string | null = null;
+  private recordSeq = 0;
+  private pass: { track: string; start: number; musicStart: number; generation: number } | null = null;
 
   constructor(host: DeckHost, options?: { openInput?: (device: string | undefined, onEnded: () => void) => Promise<Input> }) {
     this.host = host;
@@ -119,7 +121,7 @@ export class AudioDeck {
   }
 
   remove(id: string): void {
-    if (this.pass?.track === id) throw new Error("Stop recording first");
+    if (this.pass?.track === id || this.startingTrack === id) throw new Error("Stop recording first");
     this.tracks = this.tracks.filter((track) => track.id !== id);
     this.reschedule();
     this.refresh();
@@ -130,10 +132,12 @@ export class AudioDeck {
     this.silence();
     this.monitorSeq++;
     this.monitoring = false;
+    this.recordSeq++;
+    this.startingTrack = null;
+    this.generation++;
     this.input?.handle.monitor(false);
     if (this.pass) void this.finish();
     else this.closeMicrophone();
-    this.generation++;
     this.tracks = parseAudioTracks(raw);
     const activeTakes = new Set(this.tracks.flatMap((track) => track.clips.map((clip) => clip.take)));
     this.missing.clear();
@@ -376,8 +380,8 @@ export class AudioDeck {
   /** Opens run one at a time, so two requests can never leave a microphone on with nothing holding it. */
   openMicrophone(device = ""): Promise<Input> {
     const next = this.opening.then(async () => {
-      if (this.input?.device === device) return this.input.handle;
       if (this.pass) throw new Error("Stop recording before changing the microphone");
+      if (this.input?.device === device) return this.input.handle;
       this.closeMicrophone();
       const handle: Input = await this.openInputFn(device || undefined, () => this.lost(handle));
       this.input = { device, handle };
@@ -391,6 +395,8 @@ export class AudioDeck {
     if (this.input?.handle !== handle) return;
     this.monitorSeq++;
     this.monitoring = false;
+    this.recordSeq++;
+    this.startingTrack = null;
     if (this.pass) {
       // Stopping finishes the take first: what was captured before the dropout is kept.
       this.host.stop();
@@ -443,16 +449,53 @@ export class AudioDeck {
 
   /** Count in, play the song and record onto a track until the song is stopped. */
   async record(id: string, options: { device?: string; countIn?: number } = {}): Promise<void> {
-    if (this.pass) throw new Error("Already recording");
+    if (this.pass || this.startingTrack !== null) throw new Error("Already recording");
     const track = this.tracks.find((item) => item.id === id);
     if (!track) throw new Error(`no recorded track "${id}"`);
     // A take can add two clips by splitting an old one. Refuse up front rather than drop an earlier take later.
     if (track.clips.length > MAX_CLIPS - 2) throw new Error("This track is full. Add another voice track and record there.");
-    const input = await this.openMicrophone(options.device);
+    const generation = this.generation;
+    const seq = ++this.recordSeq;
+    this.startingTrack = id;
+    let input: Input;
+    try {
+      input = await this.openMicrophone(options.device);
+    } catch (error) {
+      if (this.recordSeq === seq && this.startingTrack === id) this.startingTrack = null;
+      throw error;
+    }
+    const cancelled =
+      this.recordSeq !== seq ||
+      this.generation !== generation ||
+      this.startingTrack !== id ||
+      this.pass !== null;
+    if (this.recordSeq === seq && this.startingTrack === id) this.startingTrack = null;
+    if (cancelled) {
+      if (!this.monitoring) {
+        input.monitor(false);
+        if (this.input?.handle === input) this.closeMicrophone();
+      }
+      return;
+    }
+    const currentTrack = this.tracks.find((item) => item.id === id);
+    if (!currentTrack) {
+      if (!this.monitoring) {
+        input.monitor(false);
+        if (this.input?.handle === input) this.closeMicrophone();
+      }
+      throw new Error(`no recorded track "${id}"`);
+    }
+    if (currentTrack.clips.length > MAX_CLIPS - 2) {
+      if (!this.monitoring) {
+        input.monitor(false);
+        if (this.input?.handle === input) this.closeMicrophone();
+      }
+      throw new Error("This track is full. Add another voice track and record there.");
+    }
     input.monitor(this.monitoring);
     if (this.host.playing()) this.host.stop();
     input.record();
-    const pass = { track: id, start: this.sectionStart(), musicStart: Infinity };
+    const pass = { track: id, start: this.sectionStart(), musicStart: Infinity, generation };
     this.pass = pass;
     try {
       const musicStart = await this.host.play(options.countIn ?? 1);
@@ -476,7 +519,7 @@ export class AudioDeck {
   private async finish(): Promise<void> {
     const pass = this.pass;
     this.pass = null;
-    const generation = this.generation;
+    const generation = pass?.generation ?? this.generation;
     const capture = this.input?.handle.finish();
     // The microphone is only on while it is being used.
     if (!this.monitoring) this.closeMicrophone();
@@ -508,6 +551,8 @@ export class AudioDeck {
     if (generation !== this.generation) { this.onProblem("The song changed while recording, so the take was not added to it."); return; }
     const clip = { id: newId("clip"), take: take.id, ...placed };
     this.onRecorded(pass.track, () => {
+      // Re-check generation in case onRecorded deferred execution past a project switch/undo.
+      if (generation !== this.generation) return;
       // Read the track again: it may have been edited while the take was being saved.
       const track = this.tracks.find((item) => item.id === pass.track);
       if (track) this.update(track.id, { clips: placeClip(track.clips, clip, this.tempo()) });

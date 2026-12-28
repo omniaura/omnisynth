@@ -23481,6 +23481,16 @@ test("Pass 172: formatGenerateConsent discloses local agent execution, SCRUBBED_
   assert.match(agentsSrc, /execFile\(binary,\s*command\.args,\s*\{\s*cwd:\s*tmpdir\(\),\s*env:\s*agentEnvironment\(env,\s*instance\)/);
   const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
   assert.match(mainSrc, /if \(app\.isPackaged && !cliMode && !qaConsentAllowed && process\.platform !== "win32"\)\s*\{\s*process\.env\.PATH = "\/usr\/bin:\/bin:\/usr\/sbin:\/sbin";\s*\}/);
+
+  // Bridge external generation refreshes providers before showing consent and pins the approved provider through runGenerate.
+  const bridgeSrc = readFileSync(join(process.cwd(), "src", "lib", "bridge.ts"), "utf8");
+  const refreshIdx = bridgeSrc.indexOf("await refreshProviders()");
+  const consentIdx = bridgeSrc.indexOf("consent(args, via, approvedProvider)");
+  assert.ok(refreshIdx !== -1 && consentIdx !== -1 && refreshIdx < consentIdx, "bridge.ts must refresh providers before prompting consent");
+  assert.match(bridgeSrc, /runGenerate\(\{[\s\S]*?approvedProvider[\s\S]*?\}\)/);
+  const runSrc = readFileSync(join(process.cwd(), "src", "lib", "run.ts"), "utf8");
+  assert.match(runSrc, /refreshProviders\(approvedProvider !== undefined \? \{ preserveSelection: true \} : undefined\)/);
+  assert.match(runSrc, /if \(approvedProvider !== undefined && store\.settings\.orchestrateProvider !== approvedProvider\)/);
 });
 
 

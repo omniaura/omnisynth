@@ -19,7 +19,7 @@ bun.plugin({
     })),
 });
 
-const { masterLatency, parseSongExport } = await import("../../electron/project-wave");
+const { assertExportBudget, fitAudioFrames, masterLatency, parseSongExport } = await import("../../electron/project-wave");
 
 const VALID_SONG = JSON.stringify({ version: 3, tracks: [] });
 const VALID_MIDI = new Uint8Array([0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 1, 0, 1, 1, 0xe0]);
@@ -95,11 +95,28 @@ test("parseSongExport enforces aggregate JSON and voice sample budgets across pa
   );
 });
 
-test("masterLatency clamps unbounded masterFx chains and exportSong enforces private modes and baseDir", () => {
+test("masterLatency clamps unbounded masterFx chains and exportSong enforces private modes, baseDir, and post-render deadlines", () => {
   const hugeFx = Array.from({ length: 10_000 }, () => ({ type: "limiter" }));
   assert.ok(Math.abs(masterLatency({ masterFx: hugeFx }) - 0.006 * 33) < 1e-9);
+
+  // Post-render deadline enforcement: assertExportBudget rejects expired deadlines and
+  // fitAudioFrames aborts mid-buffer when the clock crosses the deadline.
+  assert.equal(assertExportBudget(1_500, 1_000), 500);
+  assert.throws(() => assertExportBudget(1_000, 1_000), /Export timed out/);
+  assert.throws(() => assertExportBudget(1_000, 1_001), /Export timed out/);
+
+  let ticks = 0;
+  const fakeClock = () => (++ticks <= 2 ? 900 : 1_005);
+  const longVoice = new Int16Array(300_000);
+  assert.throws(
+    () => fitAudioFrames([longVoice, longVoice], longVoice.length, 0.05, 1_000, fakeClock),
+    /Export timed out/,
+  );
+
   const src = readFileSync(join(process.cwd(), "electron", "project-wave.ts"), "utf8");
   assert.equal(src.includes("0o644"), false, "exportSong must not write world-readable 0644 files");
   assert.match(src, /mkdir\(folder,\s*\{\s*mode:\s*0o700\s*\}\)/);
   assert.match(src, /writeOutputFileAtomic\(join\(folder,\s*`\$\{file\}\.\$\{extension\}`\),\s*bytes,\s*\{\s*mode:\s*0o600,\s*baseDir:\s*folder\s*\}\)/);
+  assert.match(src, /normalizeLoudness\(mix,\s*EXPORT_RATE,\s*-14,\s*-1\);\s*assertExportBudget\(deadline\);/);
+  assert.match(src, /writeOutputFileAtomic\(join\(folder,\s*`\$\{file\}\.\$\{extension\}`\),\s*bytes,\s*\{\s*mode:\s*0o600,\s*baseDir:\s*folder\s*\}\);\s*assertExportBudget\(deadline\);/);
 });

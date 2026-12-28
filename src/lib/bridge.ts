@@ -9,7 +9,7 @@ import { engine } from "../engine/engine";
 import { DEFAULT_STRUDEL, strudel } from "../engine/strudel";
 import { DEFAULT_VISUALS, store } from "../stores/app";
 import { fresh } from "./projects";
-import { runGenerate } from "./run";
+import { refreshProviders, runGenerate } from "./run";
 import { findSavedSongKeyByName, toolContext } from "./songs";
 
 const privateHistoryTool = (name: string) => name === "search_conversation_history" || name === "read_conversation_turn";
@@ -88,10 +88,9 @@ export function hasExistingSongState(): boolean {
   );
 }
 
-function consent(args: BridgeGenerateArgs, via: "bridge" | "deep link"): boolean {
+function consent(args: BridgeGenerateArgs, via: "bridge" | "deep link", providerId = store.settings.orchestrateProvider): boolean {
   // Disposable QA runs may auto-approve authenticated local bridge calls, never external deep links.
   if (via === "bridge" && desktopBridge()?.qaAutoConsent) return true;
-  const providerId = store.settings.orchestrateProvider;
   const agentName = isAgentProviderId(providerId)
     ? store.providers().find((p) => p.id === providerId)?.label || agentInstanceId(providerId)
     : undefined;
@@ -130,7 +129,12 @@ async function generate(args: BridgeGenerateArgs, via: "bridge" | "deep link"): 
     if (!args.prompt.trim() && !(args.attachments?.length) && !(args.attachmentPaths?.length)) {
       throw new Error("A prompt or attachment is required.");
     }
-    if (!consent(args, via)) throw new Error("Declined in OmniSynth: the user did not approve this generation.");
+    // Refresh detected providers before showing consent so the dialog names the
+    // exact provider/agent that will run, then pin that choice through execution.
+    await refreshProviders().catch(() => undefined);
+    if (store.running() !== "idle") throw new Error("OmniSynth is already generating; try again when the current run finishes.");
+    const approvedProvider = store.settings.orchestrateProvider;
+    if (!consent(args, via, approvedProvider)) throw new Error("Declined in OmniSynth: the user did not approve this generation.");
     const expectedAttachmentCount = args.attachmentPaths?.length ?? 0;
     let grantedAttachments: Attachment[] = [];
     if (expectedAttachmentCount > 0) {
@@ -146,12 +150,20 @@ async function generate(args: BridgeGenerateArgs, via: "bridge" | "deep link"): 
     }
     // Re-check after consent/attachment awaits so an in-progress UI run is never cleared.
     if (store.running() !== "idle") throw new Error("OmniSynth is already generating; try again when the current run finishes.");
+    if (store.settings.orchestrateProvider !== approvedProvider) {
+      throw new Error("Selected provider changed after approval; nothing was generated.");
+    }
     const attachments = [...grantedAttachments, ...(args.attachments ?? [])];
     if (args.mode === "new") {
       await fresh();
       store.setBrief(null);
     }
-    const result = await runGenerate({ prompt: args.prompt, attachments, source: typeof args.source === "string" ? args.source : undefined });
+    const result = await runGenerate({
+      prompt: args.prompt,
+      attachments,
+      source: typeof args.source === "string" ? args.source : undefined,
+      approvedProvider,
+    });
     if (result.status === "error") throw new Error(result.summary);
     return { summary: result.summary, state: compactState(engine.getState()) };
   } finally {

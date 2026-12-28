@@ -130,29 +130,37 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
       const frames = Math.round(request.seconds * EXPORT_RATE);
       const deadline = Date.now() + MAX_TOTAL_EXPORT_MS;
       const render = async (song: { masterFx?: unknown }, id: number): Promise<Float32Array[]> => {
-        const remainingMs = deadline - Date.now();
-        if (remainingMs <= 0) throw Error("Export timed out.");
+        const remainingMs = assertExportBudget(deadline);
         const input = join(dir, `part-${id}.omnisynth.json`), output = join(dir, `part-${id}.wav`);
         await writeFile(input, JSON.stringify(song), { mode: 0o600 });
         await runRenderer(["render", input, "--engine", "tone", "--out", output, "--offline", "--seed", "11", "--bit-depth", "32",
           "--sample-rate", String(EXPORT_RATE), "--start", (PLAY_DELAY_SECONDS + masterLatency(song)).toFixed(6), "--seconds", request.seconds.toFixed(4)], dir, stopped, remainingMs);
+        assertExportBudget(deadline);
         const { channels } = decodeWav(readRegularFileBounded(output, 1024 * 1024 * 1024, { noFollow: true }));
         await rm(output, { force: true });
-        return fit(channels, frames, request.fade);
+        return fitAudioFrames(channels, frames, request.fade, deadline);
       };
-      const beat = request.parts.length ? await render(request.song, 0) : fit([], frames, request.fade);
+      const beat = request.parts.length ? await render(request.song, 0) : fitAudioFrames([], frames, request.fade, deadline);
+      assertExportBudget(deadline);
       const mix = beat.map((channel) => channel.slice());
       // Fold recorded voices into the mix one at a time so multi-voice exports do not materialize all Float32 buffers at once.
       for (const voice of request.voices) {
-        const channels = fit([voice.left, voice.right], frames, request.fade);
+        const channels = fitAudioFrames([voice.left, voice.right], frames, request.fade, deadline);
         for (let side = 0; side < 2; side++) {
-          for (let i = 0; i < frames; i++) mix[side][i] += channels[side][i];
+          for (let i = 0; i < frames; i++) {
+            if ((i & 0x3ffff) === 0) assertExportBudget(deadline);
+            mix[side][i] += channels[side][i];
+          }
         }
       }
+      assertExportBudget(deadline);
       normalizeLoudness(mix, EXPORT_RATE, -14, -1);
+      assertExportBudget(deadline);
       if (request.kind === "mix") {
         if (stopped()) return null;
-        writeOutputFileAtomic(chosen, encodeWav(mix, EXPORT_RATE, 24), { mode: 0o600 });
+        const wav = encodeWav(mix, EXPORT_RATE, 24);
+        assertExportBudget(deadline);
+        writeOutputFileAtomic(chosen, wav, { mode: 0o600 });
         return chosen;
       }
       let folder = join(chosen, `${name} stems`);
@@ -163,16 +171,28 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
       made = folder;
       const used = new Set<string>();
       const place = (label: string, bytes: Uint8Array, extension: string) => {
+        assertExportBudget(deadline);
         const base = sanitizeSuggestedFilename(label, "Part").slice(0, 60);
         let file = base;
         for (let n = 2; used.has(`${file}.${extension}`.toLowerCase()); n++) file = `${base} ${n}`;
         used.add(`${file}.${extension}`.toLowerCase());
         writeOutputFileAtomic(join(folder, `${file}.${extension}`), bytes, { mode: 0o600, baseDir: folder });
+        assertExportBudget(deadline);
       };
       place("Full mix", encodeWav(mix, EXPORT_RATE, 24), "wav");
       place(name, request.midi, "mid");
-      for (const voice of request.voices) place(voice.name, encodeWav(fit([voice.left, voice.right], frames, request.fade), EXPORT_RATE, 24), "wav");
-      for (const [index, part] of request.parts.entries()) { const channels = await render(part.song, index + 1); if (stopped()) return null; place(part.name, encodeWav(channels, EXPORT_RATE, 24), "wav"); }
+      for (const voice of request.voices) {
+        assertExportBudget(deadline);
+        const fitted = fitAudioFrames([voice.left, voice.right], frames, request.fade, deadline);
+        assertExportBudget(deadline);
+        place(voice.name, encodeWav(fitted, EXPORT_RATE, 24), "wav");
+      }
+      for (const [index, part] of request.parts.entries()) {
+        const channels = await render(part.song, index + 1);
+        if (stopped()) return null;
+        assertExportBudget(deadline);
+        place(part.name, encodeWav(channels, EXPORT_RATE, 24), "wav");
+      }
       made = null;
       return folder;
     } catch (error) {
@@ -213,14 +233,37 @@ export function masterLatency(song: { masterFx?: unknown }): number {
   return 0.006 * (1 + chain.filter((fx) => fx?.type === "compressor" || fx?.type === "limiter").length);
 }
 
+export function assertExportBudget(deadline: number, now = Date.now()): number {
+  const remainingMs = deadline - now;
+  if (!(remainingMs > 0)) throw Error("Export timed out.");
+  return remainingMs;
+}
+
 /** Exactly two channels of exactly `frames` samples, so every file starts and ends together, and without a click. */
-function fit(channels: ArrayLike<number>[], frames: number, seconds = 0.05): Float32Array[] {
+export function fitAudioFrames(
+  channels: ArrayLike<number>[],
+  frames: number,
+  seconds = 0.05,
+  deadline?: number,
+  now: () => number = Date.now,
+): Float32Array[] {
   return [0, 1].map((side) => {
+    if (deadline !== undefined) assertExportBudget(deadline, now());
     const out = new Float32Array(frames);
     const from = channels[side] ?? channels[0];
-    if (from) { const scale = from instanceof Int16Array ? 1 / 32768 : 1; for (let i = 0; i < Math.min(frames, from.length); i++) out[i] = from[i] * scale; }
+    if (from) {
+      const scale = from instanceof Int16Array ? 1 / 32768 : 1;
+      const limit = Math.min(frames, from.length);
+      for (let i = 0; i < limit; i++) {
+        if (deadline !== undefined && (i & 0x3ffff) === 0) assertExportBudget(deadline, now());
+        out[i] = from[i] * scale;
+      }
+    }
     const fade = Math.min(Math.round(seconds * EXPORT_RATE), frames);
-    for (let i = 1; i <= fade; i++) out[frames - i] *= (i - 1) / fade;
+    for (let i = 1; i <= fade; i++) {
+      if (deadline !== undefined && (i & 0x3ffff) === 0) assertExportBudget(deadline, now());
+      out[frames - i] *= (i - 1) / fade;
+    }
     return out;
   });
 }

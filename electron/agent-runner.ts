@@ -581,6 +581,11 @@ async function runClaude(launch: AgentLaunch, dir: string, start: Start): Promis
         args.splice(noChromeAt, 1);
         return runAttempt();
       }
+      const permModeAt = args.indexOf("--permission-mode");
+      if (permModeAt >= 0 && /unknown option.*--permission-mode/i.test(msg)) {
+        args.splice(permModeAt, 2);
+        return runAttempt();
+      }
       throw error;
     }
   };

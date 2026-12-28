@@ -67,7 +67,9 @@ function checkLinkDirSafety(dir: string): { exists: boolean; unsafeReason?: stri
   if (process.platform !== "win32") {
     if ((st.mode & 0o002) !== 0) return { exists: true, unsafeReason: "directory is world-writable" };
     const isDarwinPrivilegedAdminGroup = process.platform === "darwin" && (st.gid === 0 || st.gid === 80);
-    if ((st.mode & 0o020) !== 0 && !isDarwinPrivilegedAdminGroup) {
+    const isOwnPrimaryGroup =
+      process.platform !== "darwin" && typeof process.getgid === "function" && st.gid === process.getgid();
+    if ((st.mode & 0o020) !== 0 && !isDarwinPrivilegedAdminGroup && !isOwnPrimaryGroup) {
       return { exists: true, unsafeReason: "directory is group-writable" };
     }
     if (typeof process.getuid === "function") {

@@ -1243,7 +1243,7 @@ export function validateSong(
       !customPatch && typeof t?.instrument === "string" && Object.hasOwn(INSTRUMENT_PRESETS, t.instrument)
         ? INSTRUMENT_PRESETS[t.instrument]
         : undefined;
-    const pUsage = countSongFxUsage(customPatch?.effects ?? builtinPreset?.effects, customPatch?.type ?? builtinPreset?.type);
+    const pUsage = countSongFxUsage((t as { patchFx?: unknown })?.patchFx ?? customPatch?.effects ?? builtinPreset?.effects, customPatch?.type ?? builtinPreset?.type);
     const tUsage = countSongFxUsage(t?.fx);
     fxUsage.effects += pUsage.effects + tUsage.effects;
     fxUsage.reverbs += pUsage.reverbs + tUsage.reverbs;

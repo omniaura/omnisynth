@@ -370,6 +370,8 @@ export function describeCall(name: string, args: Record<string, unknown>): strin
         return `set_evolution ${args.track_id}`;
       case "set_track_fx":
         return `set_track_fx ${args.id}`;
+      case "edit_fx":
+        return `edit_fx ${args.target} · ${args.action}${args.index === undefined ? "" : ` ${args.index}`}`;
       case "set_master_fx":
         return "set_master_fx";
       default:

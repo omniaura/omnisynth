@@ -84,6 +84,7 @@ render page (`dist-cli/pkg`, what the app bundles); `--tarball` also writes
 | `status` | Is the desktop app running? Bridge port, version, current song |
 | `tools` | The running app's DAW tool catalog |
 | `call <tool> --args '{…}'` | Run one DAW tool in the running app |
+| `fx` | Show or change a track's or the master's effects chain in the running app |
 | `state` | The running app's compact song state |
 | `generate "<prompt>"` | Run the in-app Producer on a prompt |
 
@@ -284,6 +285,30 @@ omnisynth call update_audio_track --args '{"id": "voice", "volume": -3}'
 omnisynth call evaluate_strudel --args "$(jq -Rs '{code: .}' groove.strudel)"
 omnisynth generate "make the hats evolve every 2 bars" --mode iterate
 ```
+
+#### Effects chains
+
+`omnisynth fx` changes the running app's chains without stopping the music. It
+makes the same edits as the producer's `edit_fx` tool and the fx button on each
+track. A chain is numbered from 0, starting with the instrument's own effects.
+
+```bash
+omnisynth fx types                      # every effect, its settings and ranges (offline)
+omnisynth fx bass                       # the chain, its settings and what moves them
+omnisynth fx bass add delay --set delayTime=8n. --set wet=0.25
+omnisynth fx bass add filter --at 0 --set frequency=900
+omnisynth fx bass set 1 --set wet=0.4
+omnisynth fx bass move 2 0
+omnisynth fx bass bypass 1              # keeps the settings, uses no CPU; `enable 1` brings it back
+omnisynth fx bass replace reverb --at 1 --set decay=4
+omnisynth fx bass remove 1
+omnisynth fx bass reset                 # back to the instrument's own effects; `clear` empties the chain
+omnisynth fx master add compressor --set threshold=-18
+```
+
+Indexes shift after `add`, `remove` and `move`, so read the chain it prints.
+To move a setting over time, use `call add_modulation` or `call automate_param`
+with the path `bass.fx.1.wet`. Modulations follow their effect when it moves.
 
 ## Tempo, cycles and meters
 

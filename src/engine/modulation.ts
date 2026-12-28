@@ -40,6 +40,8 @@ export interface ParamHandle {
   set(value: number, rampSeconds?: number): void;
   /** Underlying Tone Signal/Param when the target is audio-rate. */
   signal?: Tone.Signal<"number"> | Tone.Param<"number"> | Tone.Signal<"frequency"> | Tone.Param<"frequency"> | Tone.Signal<"decibels"> | Tone.Param<"decibels">;
+  /** Call before connecting anything to `signal`: an idle knob's signal is unplugged (see resting.ts). */
+  wake?(): void;
   min: number;
   max: number;
   unit?: string;
@@ -234,6 +236,26 @@ export class ModMatrix {
     for (const [id, a] of [...this.automations]) if (a.target.startsWith(`${trackId}.`)) this.automations.delete(id);
   }
 
+  /** Point everything at new paths after effects moved; null drops it. Returns the dropped ids. */
+  retarget(follow: (path: string) => string | null): string[] {
+    const dropped: string[] = [];
+    for (const [id, live] of [...this.mods]) {
+      const target = follow(live.mod.target);
+      if (target === null) {
+        this.remove(id);
+        dropped.push(id);
+      } else if (target !== live.mod.target) live.mod = { ...live.mod, target };
+    }
+    for (const [id, automation] of [...this.automations]) {
+      const target = follow(automation.target);
+      if (target === null) {
+        this.automations.delete(id);
+        dropped.push(id);
+      } else if (target !== automation.target) this.automations.set(id, { ...automation, target });
+    }
+    return dropped;
+  }
+
   clear(): void {
     for (const id of [...this.mods.keys()]) this.remove(id);
     this.automations.clear();
@@ -369,7 +391,9 @@ export class ModMatrix {
       const handle = live.handle;
       if (!handle) continue;
       const clamped = Math.max(handle.min, Math.min(handle.max, value));
-      if (live.sampledHandle !== handle) {
+      // The same knob under a new handle (another effect moved) still has its original value saved.
+      if (live.sampledHandle?.signal && live.sampledHandle.signal === handle.signal) live.sampledHandle = handle;
+      else if (live.sampledHandle !== handle) {
         live.sampledHandle = handle;
         try {
           live.sampledBase = handle.get();
@@ -432,6 +456,7 @@ export class ModMatrix {
     const frequency = Math.max(0.001, Math.min(MAX_LFO_HZ, source.rate as number));
     const lfo = new Tone.LFO({ frequency, min: lo, max: hi, type: (source.shape ?? "sine") as Tone.ToneOscillatorType });
     if (source.phase) lfo.phase = source.phase;
+    handle.wake?.();
     lfo.connect(handle.signal as unknown as Tone.InputNode);
     lfo.start();
     live.lfo = lfo;

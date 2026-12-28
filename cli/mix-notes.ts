@@ -65,7 +65,7 @@ export function mixNotes(channels: Float32Array[], sampleRate: number, parts: Pa
   if (!Number.isFinite(loud.integratedLufs) || loud.integratedLufs < -60) {
     return {
       seconds, lufs: null, truePeakDb: null, punchDb: null, topDb: null, presenceDb: null, widthDb: null,
-      issues: [{ id: "silent", problem: "the render is silent", fix: "check mutes, volumes and that the arrangement has notes" }],
+      issues: [{ id: "silent", problem: "the render is silent", fix: engine === "strudel" ? STRUDEL_FIX.silent : "check mutes, volumes and that the arrangement has notes" }],
     };
   }
   const frames = spectralFrames(channels, sampleRate, {});

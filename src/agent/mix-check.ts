@@ -147,6 +147,7 @@ export class MixCheck {
       if (enough || this.opts.cancelled?.()) return null;
       return `Not finished yet. The song was rendered and checked:\n\n${text}\n\nFix what matters with small edits, all in one turn and together with the next done call, keeping everything the artist asked for (skip a point that would undo a lo-fi, dark, mono or sparse sound they wanted).`;
     } catch (error) {
+      if (this.opts.cancelled?.()) throw error;
       console.warn("mix check skipped:", errorMessage(error));
       return null;
     }

@@ -84,6 +84,9 @@ test("small edits are not held up, and a check that cannot run holds nothing bac
     const blocked = new MixCheck({ song, newSong: true, prompt: "", listener });
     blocked.edited();
     assert.equal(await blocked.beforeDone(), null);
+    const stopped = new MixCheck({ song, newSong: true, prompt: "", cancelled: () => true, onStatus: () => { throw new Error("cancelled"); } });
+    stopped.edited();
+    await assert.rejects(stopped.beforeDone(), /cancelled/, "a stopped run stays stopped");
   });
 });
 
@@ -100,5 +103,7 @@ test("the writing check names crowded, flat and copied arrangements, and leaves 
   const crowd = { ...good, arp: bar(1, "C5"), pluck: bar(1, "E5"), shaker: bar(1), hats2: bar(1), perc: bar(2) };
   const said = writingIssues(build(crowd, { intro: [], drop: [], drop2: [] })).join("\n");
   for (const fault of [/Crowded: 11/, /Too many notes: .*(arp|pluck) \(16 a bar\)/, /Busy drums/, /Little contrast/, /intro opens with everything/, /drop2 repeats intro note for note/]) assert.match(said, fault);
+  const short = Object.fromEntries(Object.entries({ ...good, arp: bar(1, "C5"), pluck: bar(1, "E5") }).map(([id, notes]) => [id, /arp|pluck/.test(id) ? notes.slice(0, 4) : notes]));
+  assert.match(writingIssues(build(short, { a: [], b: [] })).join(), /arp \(16 a bar\)/, "a short pattern counts as often as it plays");
   assert.deepEqual(writingIssues(song({ arrangement: [] })), [], "a loop with no arrangement is not judged");
 });

@@ -23,8 +23,8 @@ function loads(song: SongFile, section: SongFile["sections"][number]): PartLoad[
     const playing = steps.filter((step) => !step.rest && (step.hit || step.note));
     if (!playing.length) return [];
     const perBar = (STEPS_PER_WHOLE[track.pattern.subdivision] ?? 16) * beats / unit;
-    // A roll is one gesture, not many notes, so it counts once.
-    const hits = playing.reduce((sum, step) => sum + (step.prob ?? 1), 0) / Math.max(1, steps.length / perBar);
+    // A pattern shorter than a bar repeats to fill it. A roll is one gesture, not many notes, so it counts once.
+    const hits = playing.reduce((sum, step) => sum + (step.prob ?? 1), 0) * perBar / steps.length;
     return [{ name: track.name || track.id, hits, pitched: playing.some((step) => step.note), steps: track.id + JSON.stringify(steps) }];
   });
 }

@@ -13,6 +13,7 @@ test("everyday requests land on a fitting groove", () => {
     "dark techno": "dark",
     "a hard trap beat": "trap",
     "something to rap over": "trap",
+    "a rapid party groove": "dance",
     "sad movie ending": "movie",
     "80s night drive": "drive",
     "PARTY music": "dance",

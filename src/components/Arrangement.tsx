@@ -30,13 +30,13 @@ export default function Arrangement() {
     <section class="panel arrangement" data-testid="arrangement">
       <div class="panel-head">
         <h2>Arrangement</h2>
-        <span class="muted">{song.arrangement.length ? `${song.arrangement.length} sections` : "looping patterns"}</span>
+        <span class="muted">{song.arrangement.length ? `${song.arrangement.length} sections` : "The whole song loops. Add a section, or ask for an intro, build or drop."}</span>
         <div class="spacer" />
         <button disabled={projectHistory.busy()} class="btn-ghost small" onClick={addSection}>
           + Section
         </button>
       </div>
-      <Show when={song.arrangement.length > 0} fallback={<div class="empty small">No sections — the whole song loops the track patterns. Ask for an intro/build/drop or add a section.</div>}>
+      <Show when={song.arrangement.length > 0}>
         <div class="section-strip">
           <For each={song.arrangement}>
             {(id, i) => {
@@ -44,7 +44,7 @@ export default function Arrangement() {
               return (
                 <div class={`section-chip ${i() === song.currentSectionIndex ? "current" : ""}`} style={{ "--bars": sec()?.bars ?? 8 }}>
                   <button disabled={projectHistory.busy()} class="section-jump" onClick={() => engine.jumpToSection(id)} title="Jump to section">
-                    <span class="section-name">{sec()?.name ?? id}</span>
+                    <span class="section-name" data-testid={i() === song.currentSectionIndex ? "current-section" : undefined}>{sec()?.name ?? id}</span>
                     <span class="section-bars">
                       {sec()?.bars ?? "?"} bars
                       <Show when={sec()?.timeSignature}>{(t) => <span class="section-meta"> · {t()[0]}/{t()[1]}</span>}</Show>

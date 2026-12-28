@@ -5,7 +5,7 @@ import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { _electron as electron } from "playwright-core";
-import { openStudio } from "./open-studio.mjs";
+import { chooseEngine, openStudio } from "./open-studio.mjs";
 
 const home = mkdtempSync(join(tmpdir(), "omnisynth-audio-"));
 const app = await electron.launch({
@@ -103,7 +103,7 @@ try {
   assert.equal(audioParts(refused[2]).length, 0);
   assert.ok(JSON.stringify(refused[2].messages).includes("CREATIVE BRIEF"));
   console.log("PASS audio direct to Gemini 4 Neon, and the brief fallback");
-  await page.getByTestId("music-engine").selectOption("strudel");
+  await chooseEngine(page, "strudel");
   await page.getByTestId("prism").click();
   await page.getByTestId("strudel-evaluate").click();
   await page.getByTestId("strudel-status").filter({ hasText: "Playing" }).waitFor({ timeout: 12000 });

@@ -358,7 +358,7 @@ function createWindow(): void {
     minHeight: 640,
     backgroundColor: "#0a0a0f",
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
-    trafficLightPosition: { x: 14, y: 14 },
+    trafficLightPosition: { x: 16, y: 17 },
     webPreferences: {
       preload: join(__dirname, "preload.cjs"),
       // Only a verified disposable QA profile (distinct from the default userData dir and without

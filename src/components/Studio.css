@@ -1,14 +1,15 @@
-.studio .brief { display:flex; gap:8px; padding:10px 14px 0; }
-.studio .brief input { flex:1; min-width:0; }
+.studio .sketch-prompt { flex:1 1 240px; display:flex; gap:8px; }
+.studio .sketch-prompt input { flex:1; min-width:0; background:none; border-color:transparent; }
+.studio .sketch-prompt input:focus { background:var(--bg-tertiary); }
 .studio .bar-counter { margin-left:auto; color:#69f5c7; font:12px ui-monospace,monospace; }
 .studio .edit-tabs { padding-top:0; }
 .studio .session-scroll { overflow-x:auto; margin:0 14px 12px; }
-.studio .session-scroll strong { font-size:11px; text-transform:capitalize; color:var(--lane,#aaa); position:sticky; left:0; background:#171722; padding:4px; z-index:1; }
+.studio .session-scroll strong { font-size:11px; text-transform:capitalize; color:var(--lane,#aaa); position:sticky; left:0; background:#1d1d21; padding:4px; z-index:1; }
 .studio .clip-grid>div,.studio .beats>div { display:grid; align-items:stretch; gap:3px; margin-bottom:3px; font-size:10px; text-align:center; }
 .studio .clip-grid>div { grid-template-columns:56px repeat(8,minmax(52px,1fr)); min-width:508px; }
 .studio .clip-grid span { padding:4px 0; color:#c4c3d2; white-space:nowrap; }
 .studio .beats>div { grid-template-columns:56px repeat(var(--steps),minmax(29px,1fr)); min-width:580px; }
-.studio .session-scroll button { background:#292938; border:0; padding:0; border-radius:3px; min-height:21px; }
+.studio .session-scroll button { background:#ffffff12; border:0; padding:0; border-radius:3px; min-height:21px; }
 .studio .beats button { min-height:44px; color:#cbcbdc; }
 .studio .beats button:nth-child(4n+2) { border-left:2px solid #ffffff70; }
 .studio .session-scroll button[aria-pressed=true] { background:var(--lane); color:#151520; }

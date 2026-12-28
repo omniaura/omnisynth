@@ -4,31 +4,17 @@ import { engine } from "../engine/engine";
 import { store } from "../stores/app";
 import { strudel } from "../engine/strudel";
 import { NOTE_NAMES, SCALE_NAMES } from "../engine/presets";
-import { saveSong } from "../lib/songs";
-
-import DittoFiles from "./DittoFiles";
+import { keys } from "../lib/keys";
+import { setShowFeedback } from "../lib/feedback";
+import Icon from "./Icon";
+import Menu, { MenuItem } from "./Menu";
+import Projects, { projectAction } from "./Projects";
 import TempoControl from "./TempoControl";
 import { projectHistory } from "../lib/history";
 import { editTone } from "../lib/tone-history";
 
-const Icon = {
-  play: () => (
-    <svg viewBox="0 0 24 24" fill="currentColor" width="18" height="18">
-      <path d="M8 5v14l11-7z" />
-    </svg>
-  ),
-  stop: () => (
-    <svg viewBox="0 0 24 24" fill="currentColor" width="18" height="18">
-      <rect x="6" y="6" width="12" height="12" rx="2" />
-    </svg>
-  ),
-  gear: () => (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18">
-      <circle cx="12" cy="12" r="3" />
-      <path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
-    </svg>
-  ),
-};
+const web = import.meta.env.MODE === "web";
+const METERS = ["4/4", "3/4", "6/8", "7/8", "5/4"];
 
 export default function Transport(props: { onToggleView: () => void }) {
   const [update, setUpdate] = createSignal("");
@@ -37,108 +23,96 @@ export default function Transport(props: { onToggleView: () => void }) {
     if (unsubscribe) onCleanup(unsubscribe);
   });
   const song = store.song;
-  const provider = () => store.providers().find((p) => p.id === store.settings.orchestrateProvider);
 
   async function toggle(): Promise<void> {
     if (song.isPlaying || strudel.status().playing) await strudel.stop();
     else await strudel.play();
   }
 
+  const playing = () => song.isPlaying || strudel.status().playing;
+  const canHideSketches = () => strudel.selected() === "tone" && song.tracks.length + song.audioTracks.length > 0;
+  const meter = () => `${song.timeSignature[0]}/${song.timeSignature[1]}`;
+  const scaleName = (name: string) => name.replaceAll("_", " ");
+
   return (
     <header class="transport" data-testid="transport">
       <div class="transport-left">
-        <div class="brand">
-          <span class="brand-mark" />
-          <span class="brand-name">OmniSynth</span>
-        </div>
+        <Show when={web}><span class="brand-mark" title="OmniSynth" /></Show>
         <input
           class="song-name"
           disabled={projectHistory.busy()}
           value={store.songName()}
           onChange={(e) => store.setSongName(e.currentTarget.value)}
           aria-label="Song name"
+          title={store.songName()}
           data-testid="song-name"
         />
+        <Projects />
       </div>
 
       <div class="transport-center">
-        <select aria-label="Music engine" value={strudel.selected()} disabled={projectHistory.busy()} onChange={(event) => {
-          const select = event.currentTarget;
-          void strudel.select(select.value as "tone" | "strudel").catch((error) => {
-            select.value = strudel.selected();
-            store.showToast(error.message);
-          });
-        }} data-testid="music-engine">
-          <option value="tone">Tone DAW</option><option value="strudel">Strudel</option>
-        </select>
-        <button class={`btn-play ${song.isPlaying || strudel.status().playing ? "playing" : ""}`} onClick={() => void toggle().catch((error) => store.showToast(error.message))} title={song.isPlaying || strudel.status().playing ? "Stop (Space)" : "Play (Space)"} data-testid="play">
-          {song.isPlaying || strudel.status().playing ? <Icon.stop /> : <Icon.play />}
+        <button class={`btn-play ${playing() ? "playing" : ""}`} onClick={() => void toggle().catch((error) => store.showToast(error.message))} aria-label={playing() ? "Stop" : "Play"} title={playing() ? "Stop (Space)" : "Play (Space)"} data-testid="play">
+          <Icon name={playing() ? "stop" : "play"} size={20} />
         </button>
         <TempoControl />
-        <Show when={strudel.selected() === "tone"}>
-        <label class="field">
-          <span>Key</span>
-          <select disabled={strudel.selected() === "strudel" || projectHistory.busy()} value={song.key} onChange={(e) => editTone(() => engine.setKey(e.currentTarget.value, song.scale))} data-testid="key">
-            {NOTE_NAMES.map((n) => (
-              <option value={n}>{n}</option>
-            ))}
-          </select>
-          <select disabled={strudel.selected() === "strudel" || projectHistory.busy()} value={song.scale} onChange={(e) => editTone(() => engine.setKey(song.key, e.currentTarget.value))} data-testid="scale">
-            {SCALE_NAMES.map((s) => (
-              <option value={s}>{s}</option>
-            ))}
-          </select>
-        </label>
-        <label class="field">
-          <span>Sig</span>
-          <select disabled={strudel.selected() === "strudel" || projectHistory.busy()} value={`${song.timeSignature[0]}/${song.timeSignature[1]}`} onChange={(e) => {
-            const [b, u] = e.currentTarget.value.split("/").map(Number);
-            editTone(() => engine.setTimeSignature(b, u));
-          }}>
-            {!['4/4', '3/4', '6/8', '7/8', '5/4'].includes(`${song.timeSignature[0]}/${song.timeSignature[1]}`) && (
-              <option value={`${song.timeSignature[0]}/${song.timeSignature[1]}`}>
-                {`${song.timeSignature[0]}/${song.timeSignature[1]}`}
-              </option>
-            )}
-            {["4/4", "3/4", "6/8", "7/8", "5/4"].map((s) => (
-              <option value={s}>{s}</option>
-            ))}
-          </select>
-        </label>
-        </Show>
-        <Show when={strudel.selected() === "tone" && song.currentSection}>
-          <span class="section-pill" data-testid="current-section">
-            ▸ {song.currentSection}
-          </span>
-        </Show>
+        <Menu label="Key, time and engine" class="btn-ghost song-setup" testid="song-setup" trigger={<>
+          <span>{strudel.selected() === "tone" ? `${song.key} ${scaleName(song.scale)} · ${meter()}` : "Strudel"}</span><Icon name="chevron" size={14} />
+        </>}>
+          <Show when={strudel.selected() === "tone"}>
+            <label class="menu-field"><span>Key</span>
+              <select disabled={projectHistory.busy()} value={song.key} onChange={(e) => editTone(() => engine.setKey(e.currentTarget.value, song.scale))} data-testid="key">
+                {NOTE_NAMES.map((n) => <option value={n}>{n}</option>)}
+              </select>
+            </label>
+            <label class="menu-field"><span>Scale</span>
+              <select disabled={projectHistory.busy()} value={song.scale} onChange={(e) => editTone(() => engine.setKey(song.key, e.currentTarget.value))} data-testid="scale">
+                {SCALE_NAMES.map((s) => <option value={s}>{scaleName(s)}</option>)}
+              </select>
+            </label>
+            <label class="menu-field"><span>Time signature</span>
+              <select disabled={projectHistory.busy()} value={meter()} onChange={(e) => {
+                const [b, u] = e.currentTarget.value.split("/").map(Number);
+                editTone(() => engine.setTimeSignature(b, u));
+              }} data-testid="time-signature">
+                {!METERS.includes(meter()) && <option value={meter()}>{meter()}</option>}
+                {METERS.map((s) => <option value={s}>{s}</option>)}
+              </select>
+            </label>
+            <hr />
+          </Show>
+          <label class="menu-field"><span>Music engine</span>
+            <select aria-label="Music engine" value={strudel.selected()} disabled={projectHistory.busy()} onChange={(event) => {
+              const select = event.currentTarget;
+              void strudel.select(select.value as "tone" | "strudel").catch((error) => {
+                select.value = strudel.selected();
+                store.showToast(error.message);
+              });
+            }} data-testid="music-engine">
+              <option value="tone">Tone DAW</option><option value="strudel">Strudel</option>
+            </select>
+          </label>
+        </Menu>
       </div>
 
       <div class="transport-right">
-        <Show when={window.omnisynth?.artifacts}><DittoFiles /></Show>
-        <button class="btn-ghost" disabled={!projectHistory.canUndo()} onClick={() => void projectHistory.undo().catch((error) => store.showToast(error.message))} aria-label="Undo" title="Undo" data-testid="undo">↶</button>
-        <button class="btn-ghost" disabled={!projectHistory.canRedo()} onClick={() => void projectHistory.redo().catch((error) => store.showToast(error.message))} aria-label="Redo" title="Redo" data-testid="redo">↷</button>
-        <button class="btn-ghost" disabled={projectHistory.busy()} onClick={() => { try { saveSong(store.songName() || "Untitled"); } catch { store.showToast("Could not save song (storage unavailable or full)"); } }} title="Save to library">
-          Library save
-        </button>
-        <button class={`btn-ghost ${store.visualsOpen() ? "active" : ""}`} onClick={() => store.setVisualsOpen(!store.visualsOpen())} title="Visuals code">
-          Visuals
-        </button>
-        <button class="btn-ghost" onClick={props.onToggleView} title="Full-screen visualizer (F)" data-testid="visualizer">
-          ⛶
-        </button>
-        <button class={`btn-ghost ${store.composerOpen() ? "active" : ""}`} onClick={() => store.setComposerOpen(!store.composerOpen())} title="Toggle composer">
-          Composer
-        </button>
         <Show when={update() && update() !== "Check for Updates…"}>
-          <button class="btn-ghost small" onClick={() => bridge()?.updates.check()}>{update()}</button>
+          <button class="btn-ghost small update" onClick={() => bridge()?.updates.check()}>{update()}</button>
         </Show>
-        <button class={`provider-pill ${provider()?.authenticated ? "ok" : "warn"}`} onClick={() => store.setSettingsOpen(true)} title="Which AI makes the music" data-testid="provider-pill">
-          <span class="dot" />
-          <span class="pill-label">{provider()?.authenticated ? provider()!.label : "Choose your AI"}</span>
-        </button>
-        <button class="btn-icon" onClick={() => store.setSettingsOpen(true)} title="Settings" data-testid="settings">
-          <Icon.gear />
-        </button>
+        <button class="btn-icon" disabled={!projectHistory.canUndo()} onClick={() => void projectHistory.undo().catch((error) => store.showToast(error.message))} aria-label="Undo" title="Undo" data-testid="undo"><Icon name="undo" /></button>
+        <button class="btn-icon" disabled={!projectHistory.canRedo()} onClick={() => void projectHistory.redo().catch((error) => store.showToast(error.message))} aria-label="Redo" title="Redo" data-testid="redo"><Icon name="redo" /></button>
+        <button class="btn-share" onClick={() => projectAction("share")}>Share</button>
+        <Menu label="View and settings" testid="more-menu" align="end" trigger={<Icon name="more" />}>
+          <MenuItem checked={store.visualsOpen()} onClick={() => store.setVisualsOpen(!store.visualsOpen())}>Visuals code</MenuItem>
+          <Show when={canHideSketches()}><MenuItem checked={store.sketchesOpen()} onClick={() => store.setSketchesOpen(!store.sketchesOpen())}>Sketches</MenuItem></Show>
+          <MenuItem keys="F" onClick={props.onToggleView} testid="visualizer">Full-screen visuals</MenuItem>
+          <Show when={!web}><MenuItem title="Just the song and your message" onClick={() => store.setMode("simple")} testid="mode-simple">Simple view</MenuItem></Show>
+          <hr />
+          <MenuItem onClick={() => setShowFeedback(true)}>Feedback</MenuItem>
+          <Show when={!web}><MenuItem keys={keys(",")} onClick={() => store.setSettingsOpen(true)} testid="settings">Settings</MenuItem></Show>
+        </Menu>
+        <Show when={!web}>
+          <button class="btn-icon" classList={{ active: store.composerOpen() }} aria-pressed={store.composerOpen()} onClick={() => store.setComposerOpen(!store.composerOpen())} aria-label="Producer panel" title={store.composerOpen() ? "Hide Producer" : "Show Producer"} data-testid="toggle-composer"><Icon name="panel" /></button>
+        </Show>
       </div>
     </header>
   );

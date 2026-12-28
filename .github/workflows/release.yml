@@ -159,7 +159,7 @@ jobs:
             echo
             echo "On 64-bit Windows 10 or 11, run OmniSynth-windows-x64.exe. The Windows installer is not code-signed yet, so SmartScreen asks first: choose More info, then Run anyway. Check the file against SHA256SUMS-windows.txt."
             echo
-            echo "The standalone CLI runs on Node 22.18 or later. Unpack the tarball and run \`node cli/omnisynth.mjs --help\`. The desktop app bundles the CLI and has an menu item that adds it to PATH."
+            echo "The standalone CLI runs on Node 22.18 or later. Unpack the tarball and run \`node cli/omnisynth.mjs --help\`. The desktop app bundles the CLI and has a menu item that adds it to PATH."
           } > "$notes"
           gh release create "v$VERSION" --draft --target "$GITHUB_SHA" \
             --title "OmniSynth $VERSION" --notes-file "$notes" \

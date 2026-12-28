@@ -49,7 +49,7 @@ const record = (value: unknown): Json => value && typeof value === "object" && !
 const string = (value: unknown): string => typeof value === "string" ? value : "";
 
 /** Markers of a parent agent session, unrelated OmniSynth/Ditto/OpenRouter credentials, and loader/TLS hijack hooks. */
-const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION)|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|ENV|ZDOTDIR|PYTHONSTARTUP|PERL5OPT|RUBYOPT)$/i;
+const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION)|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG_PARAMETERS|CONFIG_GLOBAL|EXTERNAL_DIFF|ASKPASS)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|XDG_(?:CONFIG_HOME|DATA_HOME))$/i;
 
 /** Each built-in agent only inherits its own provider namespace from the parent shell; unrelated secrets are stripped. */
 const DRIVER_ENV_ALLOW: Partial<Record<AgentInstance["driver"], RegExp>> = {
@@ -313,6 +313,9 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
   const child = start(instance.driver === "acp" ? instance.config.commandArgs ?? [] : ["acp"]);
   const waiting = new Map<number, { resolve: (value: Json) => void; reject: (error: Error) => void }>();
   const calls = new Map<string, Json>();
+  const displayCalls = new Map<string, { title?: string; rawInput?: unknown }>();
+  const isEmptyPlainObject = (value: unknown): boolean =>
+    value !== null && typeof value === "object" && !Array.isArray(value) && Object.keys(value as object).length === 0;
   let nextId = 0;
   let errors = "";
   let message = "";
@@ -357,7 +360,13 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
     if (!allowed && (instance.driver === "acp" || instance.driver === "opencode")) {
       if (!launch.signal.aborted && pendingPermissions < MAX_PENDING_PERMISSIONS) {
         pendingPermissions++;
-        const description = sanitizeCliBlock(`${string(tool.title) || "use a tool"}\n${JSON.stringify(tool.rawInput ?? {})}`, 600);
+        const priorDisplay = callId ? displayCalls.get(callId) : undefined;
+        const shownTitle = string(tool.title) || priorDisplay?.title || string(seen.name) || "use a tool";
+        const shownInput =
+          tool.rawInput !== undefined && !isEmptyPlainObject(tool.rawInput)
+            ? tool.rawInput
+            : (priorDisplay?.rawInput !== undefined ? priorDisplay.rawInput : (tool.rawInput ?? {}));
+        const description = sanitizeCliBlock(`${shownTitle}\n${JSON.stringify(shownInput) ?? "{}"}`, 600);
         const ask = () => (launch.signal.aborted ? Promise.resolve(false) : (launch.askPermission?.(description) ?? Promise.resolve(false)));
         const ticket = permissionQueue.then(ask, ask);
         permissionQueue = ticket.then(() => undefined, () => undefined);
@@ -405,9 +414,19 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
           }
           if (!calls.has(key) && calls.size >= MAX_ACP_TRACKED_CALLS) {
             const oldest = calls.keys().next().value;
-            if (oldest !== undefined) calls.delete(oldest);
+            if (oldest !== undefined) {
+              calls.delete(oldest);
+              displayCalls.delete(oldest);
+            }
           }
           calls.set(key, merged);
+          const prevDisplay = displayCalls.get(key);
+          const nextTitle = string(update.title) || prevDisplay?.title;
+          const nextInput =
+            update.rawInput !== undefined && !isEmptyPlainObject(update.rawInput)
+              ? update.rawInput
+              : prevDisplay?.rawInput;
+          displayCalls.set(key, { title: nextTitle, rawInput: nextInput });
         }
       }
       return;

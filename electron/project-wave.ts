@@ -79,7 +79,8 @@ export async function cleanupProjectWaveExports(): Promise<void> {
 }
 
 /** Render in a separate process with no access to the network or the person's environment. */
-async function runRenderer(args: string[], dir: string, stopped: () => boolean): Promise<void> {
+async function runRenderer(args: string[], dir: string, stopped: () => boolean, timeoutMs = MAX_RENDER_STEP_MS): Promise<void> {
+  if (!(timeoutMs > 0)) throw Error("Export timed out.");
   const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", HOME: resolveTrustedUserHome(), TMPDIR: app.getPath("temp") };
   args.forEach((arg, i) => { env["OMNISYNTH_CLI_ARG_" + i] = arg; });
   env.OMNISYNTH_CLI_ARGC = String(args.length);
@@ -88,7 +89,7 @@ async function runRenderer(args: string[], dir: string, stopped: () => boolean):
     const child = execFile(
       process.execPath,
       [...(app.isPackaged ? [] : [app.getAppPath()]), "--omnisynth-cli"],
-      { env, cwd: dir, timeout: 900000, maxBuffer: 4 * 1024 * 1024 },
+      { env, cwd: dir, timeout: Math.max(1, Math.min(MAX_RENDER_STEP_MS, Math.floor(timeoutMs))), maxBuffer: 4 * 1024 * 1024 },
       (err) => {
         if (activeChild === child) activeChild = null;
         if (err) reject(err);
@@ -123,27 +124,36 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
     let made: string | null = null;
     try {
       const frames = Math.round(request.seconds * EXPORT_RATE);
+      const deadline = Date.now() + MAX_TOTAL_EXPORT_MS;
       const render = async (song: { masterFx?: unknown }, id: number): Promise<Float32Array[]> => {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) throw Error("Export timed out.");
         const input = join(dir, `part-${id}.omnisynth.json`), output = join(dir, `part-${id}.wav`);
         await writeFile(input, JSON.stringify(song), { mode: 0o600 });
         await runRenderer(["render", input, "--engine", "tone", "--out", output, "--offline", "--seed", "11", "--bit-depth", "32",
-          "--sample-rate", String(EXPORT_RATE), "--start", (PLAY_DELAY_SECONDS + masterLatency(song)).toFixed(6), "--seconds", request.seconds.toFixed(4)], dir, stopped);
+          "--sample-rate", String(EXPORT_RATE), "--start", (PLAY_DELAY_SECONDS + masterLatency(song)).toFixed(6), "--seconds", request.seconds.toFixed(4)], dir, stopped, remainingMs);
         const { channels } = decodeWav(readRegularFileBounded(output, 1024 * 1024 * 1024, { noFollow: true }));
         await rm(output, { force: true });
         return fit(channels, frames);
       };
-      const voices = request.voices.map((voice) => ({ name: voice.name, channels: fit([voice.left, voice.right], frames) }));
       const beat = request.parts.length ? await render(request.song, 0) : fit([], frames);
-      const mix = beat.map((channel, side) => { const sum = channel.slice(); for (const voice of voices) for (let i = 0; i < frames; i++) sum[i] += voice.channels[side][i]; return sum; });
+      const mix = beat.map((channel) => channel.slice());
+      // Fold recorded voices into the mix one at a time so multi-voice exports do not materialize all Float32 buffers at once.
+      for (const voice of request.voices) {
+        const channels = fit([voice.left, voice.right], frames);
+        for (let side = 0; side < 2; side++) {
+          for (let i = 0; i < frames; i++) mix[side][i] += channels[side][i];
+        }
+      }
       normalizeLoudness(mix, EXPORT_RATE, -14, -1);
       if (request.kind === "mix") {
         if (stopped()) return null;
-        writeOutputFileAtomic(chosen, encodeWav(mix, EXPORT_RATE, 24), { mode: 0o644 });
+        writeOutputFileAtomic(chosen, encodeWav(mix, EXPORT_RATE, 24), { mode: 0o600 });
         return chosen;
       }
       let folder = join(chosen, `${name} stems`);
       for (let n = 2; ; n++) {
-        try { await mkdir(folder); break; }
+        try { await mkdir(folder, { mode: 0o700 }); break; }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST" || n > 99) throw error; folder = join(chosen, `${name} stems ${n}`); }
       }
       made = folder;
@@ -153,11 +163,11 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
         let file = base;
         for (let n = 2; used.has(`${file}.${extension}`.toLowerCase()); n++) file = `${base} ${n}`;
         used.add(`${file}.${extension}`.toLowerCase());
-        writeOutputFileAtomic(join(folder, `${file}.${extension}`), bytes, { mode: 0o644 });
+        writeOutputFileAtomic(join(folder, `${file}.${extension}`), bytes, { mode: 0o600, baseDir: folder });
       };
       place("Full mix", encodeWav(mix, EXPORT_RATE, 24), "wav");
       place(name, request.midi, "mid");
-      for (const voice of voices) place(voice.name, encodeWav(voice.channels, EXPORT_RATE, 24), "wav");
+      for (const voice of request.voices) place(voice.name, encodeWav(fit([voice.left, voice.right], frames), EXPORT_RATE, 24), "wav");
       for (const [index, part] of request.parts.entries()) { const channels = await render(part.song, index + 1); if (stopped()) return null; place(part.name, encodeWav(channels, EXPORT_RATE, 24), "wav"); }
       made = null;
       return folder;
@@ -180,6 +190,12 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
 
 const EXPORT_RATE = 48000;
 const MAX_EXPORT_SECONDS = 15 * 60;
+const MAX_SONG_JSON_BYTES = 16 * 1024 * 1024;
+const MAX_TOTAL_SONG_JSON_BYTES = 64 * 1024 * 1024;
+const MAX_TOTAL_VOICE_SAMPLES = 256 * 1024 * 1024;
+const MAX_MASTER_FX_ITEMS = 32;
+const MAX_RENDER_STEP_MS = 15 * 60_000;
+const MAX_TOTAL_EXPORT_MS = 20 * 60_000;
 
 /**
  * How late the renderer's output is. Web Audio compressors look 6 ms ahead, and
@@ -187,7 +203,9 @@ const MAX_EXPORT_SECONDS = 15 * 60;
  * same chain; here they are added afterwards, so the beat has to line up first.
  */
 export function masterLatency(song: { masterFx?: unknown }): number {
-  const chain = Array.isArray(song.masterFx) ? song.masterFx as Array<{ type?: unknown } | null> : [];
+  const chain = Array.isArray(song.masterFx)
+    ? (song.masterFx as Array<{ type?: unknown } | null>).slice(0, MAX_MASTER_FX_ITEMS)
+    : [];
   return 0.006 * (1 + chain.filter((fx) => fx?.type === "compressor" || fx?.type === "limiter").length);
 }
 
@@ -203,10 +221,29 @@ function fit(channels: ArrayLike<number>[], frames: number): Float32Array[] {
   });
 }
 
+function isValidMidiHeader(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 14 &&
+    bytes[0] === 0x4d &&
+    bytes[1] === 0x54 &&
+    bytes[2] === 0x68 &&
+    bytes[3] === 0x64 &&
+    bytes[4] === 0 &&
+    bytes[5] === 0 &&
+    bytes[6] === 0 &&
+    bytes[7] === 6
+  );
+}
+
 export function parseSongExport(raw: unknown): SongExport {
   const value = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  let totalSongJsonBytes = 0;
   const songOf = (song: unknown) => {
-    if (typeof song !== "string" || Buffer.byteLength(song) > 16 * 1024 * 1024) throw Error("Expected a project up to 16 MiB.");
+    if (typeof song !== "string") throw Error("Expected a project up to 16 MiB.");
+    const bytes = Buffer.byteLength(song);
+    if (bytes > MAX_SONG_JSON_BYTES) throw Error("Expected a project up to 16 MiB.");
+    totalSongJsonBytes += bytes;
+    if (totalSongJsonBytes > MAX_TOTAL_SONG_JSON_BYTES) throw Error("Total export project payload is too large.");
     const parsed = JSON.parse(song) as { version?: unknown; tracks?: unknown; masterFx?: unknown };
     if (parsed?.version !== 3 || !Array.isArray(parsed.tracks)) throw Error("Expected a version 3 project.");
     return parsed;
@@ -217,14 +254,26 @@ export function parseSongExport(raw: unknown): SongExport {
   const list = (items: unknown, max: number) => { if (!Array.isArray(items) || items.length > max) throw Error("Too many parts to export."); return items as Array<Record<string, unknown>>; };
   const label = (name: unknown) => typeof name === "string" ? name.slice(0, 120) : "Part";
   const limit = Math.ceil(seconds * EXPORT_RATE) + EXPORT_RATE;
+  let totalVoiceSamples = 0;
+  if (!(value.midi instanceof Uint8Array) || value.midi.length > MAX_SONG_JSON_BYTES) {
+    throw Error("The MIDI file could not be read.");
+  }
+  if (value.kind === "stems" && !isValidMidiHeader(value.midi)) {
+    throw Error("The MIDI file could not be read.");
+  }
+  if (value.kind === "mix" && value.midi.length > 0 && !isValidMidiHeader(value.midi)) {
+    throw Error("The MIDI file could not be read.");
+  }
   return {
     kind: value.kind, seconds, name: label(value.name), song: songOf(value.song),
     parts: list(value.parts, 64).map((part) => ({ name: label(part.name), song: songOf(part.song) })),
     voices: list(value.voices, 16).map((voice) => {
       if (!(voice.left instanceof Int16Array) || !(voice.right instanceof Int16Array) || voice.left.length > limit || voice.right.length > limit) throw Error("A recording could not be read.");
+      totalVoiceSamples += voice.left.length + voice.right.length;
+      if (totalVoiceSamples > MAX_TOTAL_VOICE_SAMPLES) throw Error("Recorded voices exceed the export size limit.");
       return { name: label(voice.name), left: voice.left, right: voice.right };
     }),
-    midi: value.midi instanceof Uint8Array && value.midi.length < 16 * 1024 * 1024 ? value.midi : (() => { throw Error("The MIDI file could not be read."); })(),
+    midi: value.midi,
   };
 }
 

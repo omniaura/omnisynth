@@ -1,3 +1,4 @@
+import { agentInstanceId, isAgentProviderId } from "../../shared/agents";
 import type { Attachment, BridgeCall, BridgeGenerateArgs } from "../../shared/ipc";
 import { formatGenerateConsent } from "../../shared/consent";
 import { parseProjectLink } from "../../shared/project";
@@ -90,6 +91,10 @@ export function hasExistingSongState(): boolean {
 function consent(args: BridgeGenerateArgs, via: "bridge" | "deep link"): boolean {
   // Disposable QA runs may auto-approve authenticated local bridge calls, never external deep links.
   if (via === "bridge" && desktopBridge()?.qaAutoConsent) return true;
+  const providerId = store.settings.orchestrateProvider;
+  const agentName = isAgentProviderId(providerId)
+    ? store.providers().find((p) => p.id === providerId)?.label || agentInstanceId(providerId)
+    : undefined;
   return window.confirm(
     formatGenerateConsent(
       {
@@ -98,6 +103,7 @@ function consent(args: BridgeGenerateArgs, via: "bridge" | "deep link"): boolean
         mode: args.mode,
         attachmentPaths: args.attachmentPaths,
         inlineAttachments: args.attachments,
+        agentName,
       },
       via,
       hasExistingSongState(),

@@ -157,6 +157,11 @@ if (qaConsentAllowed) {
 // Keep isolated QA profiles off the real macOS Keychain (and avoid modal Keychain prompts on unsigned QA builds).
 if (qaConsentAllowed) app.commandLine.appendSwitch("use-mock-keychain");
 if (app.isPackaged) app.commandLine.removeSwitch("user-data-dir");
+// On packaged desktop launches, never let a caller-supplied PATH survive into loginEnv() fallback
+// or startup agent probes; warmLoginEnv() restores the user's real login-shell PATH asynchronously.
+if (app.isPackaged && !cliMode && !qaConsentAllowed && process.platform !== "win32") {
+  process.env.PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
+}
 if (qaUserData) app.setPath("userData", qaUserData);
 else if (app.isPackaged) app.setPath("userData", defaultUserData);
 

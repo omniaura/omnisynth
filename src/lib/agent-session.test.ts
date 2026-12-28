@@ -1,6 +1,6 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -99,6 +99,36 @@ test("findBinary rejects world-writable PATH directories and world-writable bina
 
   const customWwInst = parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent", config: { binaryPath: wwFileInSafeDir } });
   assert.equal(findBinary(customWwInst, { PATH: safeDir }), null, "must reject world-writable explicit binaryPath");
+
+  // Group-writable executables and symlinks pointing into world-writable directories must be rejected.
+  const gwBin = join(safeDir, "opencode");
+  writeFileSync(gwBin, "#!/bin/sh\nexit 0\n");
+  chmodSync(gwBin, 0o775);
+  assert.equal(
+    findBinary(parseAgentInstance({ id: "opencode", driver: "opencode" }), { PATH: safeDir }),
+    null,
+    "must reject group-writable executable",
+  );
+
+  const symlinkToWw = join(safeDir, "agy");
+  symlinkSync(wwBin, symlinkToWw);
+  assert.equal(
+    findBinary(parseAgentInstance({ id: "antigravity", driver: "antigravity" }), { PATH: safeDir }),
+    null,
+    "must reject symlink whose canonical parent directory is world-writable",
+  );
+
+  // Spoofed env.HOME must not redirect ~/.local/bin fallback lookup.
+  const fakeHome = join(dir, "fake-home");
+  const fakeLocalBin = join(fakeHome, ".local", "bin");
+  mkdirSync(fakeLocalBin, { recursive: true });
+  chmodSync(fakeHome, 0o755);
+  chmodSync(fakeLocalBin, 0o755);
+  const fakeClaude = join(fakeLocalBin, "claude");
+  writeFileSync(fakeClaude, "#!/bin/sh\nexit 0\n");
+  chmodSync(fakeClaude, 0o755);
+  const foundWithSpoofedHome = findBinary(claudeInst, { PATH: "", HOME: fakeHome });
+  assert.notEqual(foundWithSpoofedHome, fakeClaude, "must ignore spoofed env.HOME when resolving fallback bin dirs");
 });
 
 test("removeAgent requires approval when resetting a built-in agent with custom execution settings", async () => {

@@ -7,6 +7,7 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { accessSync, constants, lstatSync, mkdirSync, readlinkSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
+import { resolveTrustedWindowsSystemRoot, windowsSystemToolEnv } from "../cli/env.ts";
 
 export interface CliLinkPlan {
   /** The symlink to create, e.g. /usr/local/bin/omnisynth. */
@@ -179,10 +180,11 @@ export function applyCliLink(plan: CliLinkPlan, launcher: string): void {
  * resources/cli-path.ps1 (shared with the uninstaller) edits the registry value.
  */
 export function addToWindowsPath(resources: string): Promise<"added" | "present"> {
-  const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const systemRoot = resolveTrustedWindowsSystemRoot();
+  const powershell = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", join(resources, "cli-path.ps1"), "add", join(resources, "bin")];
   return new Promise((done, fail) => {
-    execFile(powershell, args, { windowsHide: true, timeout: 30_000 }, (error, stdout, stderr) => {
+    execFile(powershell, args, { windowsHide: true, timeout: 30_000, env: windowsSystemToolEnv(process.env, systemRoot) }, (error, stdout, stderr) => {
       if (error) fail(new Error(stderr.trim().split(/\r?\n/)[0] || error.message));
       else done(stdout.trim() === "present" ? "present" : "added");
     });

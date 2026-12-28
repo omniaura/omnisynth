@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { availableVersion, nextVersion, feed } from "./semantic-release.mjs";
-import { createDownloadUpdates, createUpdates, isNewerVersion } from "../electron/updates.ts";
+import { createDownloadUpdates, createUpdates, isNewerVersion, MAX_UPDATE_FEED_BYTES, readWindowsUpdateFeed } from "../electron/updates.ts";
 
 test("highest change since last release wins, including unclassified patches", () => {
   const next = (...messages) => nextVersion("0.2.9", "0.2.3", messages);
@@ -122,4 +122,18 @@ test("Windows offers the download, never installs, and stays quiet in the backgr
   assert.equal(labels.at(-1), "Check for Updates…");
   await check(true);
   assert.match(dialogs.at(-1).message, /Couldn’t check/);
+});
+
+test("readWindowsUpdateFeed enforces HTTPS final URL and response size bounds", async () => {
+  const okRes = new Response(JSON.stringify({ version: "0.23.0" }), { status: 200 });
+  Object.defineProperty(okRes, "url", { value: "https://objects.githubusercontent.com/windows-x64.json" });
+  assert.deepEqual(await readWindowsUpdateFeed(okRes), { version: "0.23.0" });
+
+  const httpRes = new Response(JSON.stringify({ version: "0.23.0" }), { status: 200 });
+  Object.defineProperty(httpRes, "url", { value: "http://downgraded.example/windows-x64.json" });
+  await assert.rejects(() => readWindowsUpdateFeed(httpRes), /non-HTTPS/);
+
+  const hugeRes = new Response(`{"version":"0.23.0","pad":"${"a".repeat(MAX_UPDATE_FEED_BYTES + 128)}"}`, { status: 200 });
+  Object.defineProperty(hugeRes, "url", { value: "https://objects.githubusercontent.com/windows-x64.json" });
+  await assert.rejects(() => readWindowsUpdateFeed(hugeRes), /exceeded maximum size/);
 });

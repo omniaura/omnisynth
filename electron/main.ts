@@ -1,5 +1,5 @@
 import { cleanupProjectWaveExports, exportProjectWave, exportSong, parseSongExport, hasActiveProjectWaveExport } from "./project-wave";
-import { createDownloadUpdates, createUpdates, RELEASE_DOWNLOADS } from "./updates";
+import { createDownloadUpdates, createUpdates, readWindowsUpdateFeed, RELEASE_DOWNLOADS } from "./updates";
 import { app, autoUpdater, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
 import { mkdirSync, readFileSync, existsSync, writeSync } from "node:fs";
 import { basename, extname, join } from "node:path";
@@ -57,6 +57,7 @@ import {
   parseGenerateDeepLink,
   parseSafeBase64Attachment,
   readRegularFileBounded,
+  resolveProtectedDefaultUserDataDirs,
   resolveTrustedDefaultUserDataDir,
   resolveTrustedDevServerUrl,
   resolveTrustedQaPort,
@@ -143,10 +144,8 @@ if (process.platform === "win32") app.setAppUserModelId("com.omniaura.omnisynth"
 // Derive the canonical OS default profile path from `os.userInfo().homedir` (and also protect
 // `app.getPath("appData")`) so caller-supplied `--user-data-dir`, `XDG_CONFIG_HOME`, or `HOME`
 // cannot spoof `defaultUserData` to bypass `isDisposableQaProfileDir` or split `requestSingleInstanceLock()`.
-const appDataDefaultUserData = join(app.getPath("appData"), "OmniSynth");
 const defaultUserData = resolveTrustedDefaultUserDataDir({ appDataPath: app.getPath("appData") });
-const protectedDefaultUserDataDirs =
-  appDataDefaultUserData === defaultUserData ? [defaultUserData] : [defaultUserData, appDataDefaultUserData];
+const protectedDefaultUserDataDirs = resolveProtectedDefaultUserDataDirs({ appDataPath: app.getPath("appData") });
 const launchServicesManaged = isLaunchServicesManagedProcess();
 const rawQaUserData = process.env.OMNISYNTH_QA_USER_DATA_DIR;
 const resolvedQaUserData =
@@ -1072,8 +1071,7 @@ function installMenu(): void {
     : mac ? createUpdates(autoUpdater, app.getVersion(), setLabel, show)
     : createDownloadUpdates(async () => {
         const response = await net.fetch(`${RELEASE_DOWNLOADS}/windows-x64.json`, { bypassCustomProtocolHandlers: true, credentials: "omit", signal: AbortSignal.timeout(30_000) });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        return response.json();
+        return readWindowsUpdateFeed(response);
       }, app.getVersion(), setLabel, show, (url) => shell.openExternal(url));
   const appItems: MenuItemConstructorOptions[] = [
     { label: "Download Latest Release…", visible: !!check, click: () => {

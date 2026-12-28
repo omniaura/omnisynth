@@ -1,7 +1,18 @@
 import type { AutoUpdater, MessageBoxOptions } from "electron";
+import { readBoundedResponseJson } from "../shared/http.ts";
 
 export const RELEASE_DOWNLOADS = "https://github.com/omniaura/omnisynth/releases/latest/download";
 export const WINDOWS_INSTALLER = "OmniSynth-windows-x64.exe";
+export const MAX_UPDATE_FEED_BYTES = 64 * 1024;
+
+/** Parse a Windows update feed response with HTTPS verification and a hard byte cap. */
+export async function readWindowsUpdateFeed(response: Response, maxBytes = MAX_UPDATE_FEED_BYTES): Promise<unknown> {
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  if (response.url && URL.parse(response.url)?.protocol !== "https:") {
+    throw new Error("Update feed redirected to a non-HTTPS URL");
+  }
+  return readBoundedResponseJson(response, maxBytes);
+}
 
 /** True when `next` is a later stable version than `current`. */
 export function isNewerVersion(next: unknown, current: string): next is string {

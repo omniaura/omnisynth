@@ -1,5 +1,6 @@
 import { engine } from "../engine/engine";
 import type { Step } from "../engine/patterns";
+import type { EffectConfig } from "../engine/presets";
 import { useProgression, usePattern } from "./index";
 import type { Voicing } from "./theory";
 
@@ -12,7 +13,7 @@ import type { Voicing } from "./theory";
 /** Drums name a library grid. Tonal parts give a 16-step rhythm that follows the chords. */
 type Part =
   | { id: string; name: string; instrument: string; volume: number; drum: string; soft?: number }
-  | { id: string; name: string; instrument: string; volume: number; tones: "bass" | "chord" | "melody"; rhythm: string; length?: string; octave?: number; voicing?: Voicing; soft?: number }
+  | { id: string; name: string; instrument: string; volume: number; tones: "bass" | "chord" | "melody"; rhythm: string; length?: string; octave?: number; voicing?: Voicing; soft?: number; fx?: EffectConfig[]; /** Saved for after the opening section, so the song goes somewhere. */ later?: boolean }
   /** One hit where the song opens and where it returns, or one held through every bar. */
   | { id: string; name: string; instrument: string; volume: number; once: "section" | "bar"; soft?: number };
 
@@ -53,7 +54,8 @@ export const STARTERS: Starter[] = [
       { id: "bass", name: "Warm bass", instrument: "sub-sine", volume: -17, tones: "bass", octave: 2, rhythm: "x.....x...x....." , length: "8n" },
       { id: "keys", name: "Piano", instrument: "real-piano", volume: -3, tones: "chord", rhythm: "x.........x.....", length: "2n", voicing: "root", soft: 0.55 },
       { id: "melody", name: "Little bells", instrument: "bell-dx-ep", volume: -17, tones: "melody", rhythm: "....x..x....x...", length: "4n" },
-      { id: "rain", name: "Rain", instrument: "texture-rain", volume: -24, once: "bar" },
+      { id: "tune", name: "Piano tune", instrument: "real-piano", volume: -4, tones: "melody", rhythm: "x..x..x.....x...", length: "4n", octave: 5, soft: 0.6, later: true },
+      { id: "rain", name: "Rain", instrument: "texture-rain", volume: -20, once: "bar" },
     ],
     visuals: visuals("0.1, 0.25, 0.45", "0.35, 0.3, 0.55", 0.02, ".rotate(0.6, 0.01)"),
   },
@@ -87,11 +89,11 @@ export const STARTERS: Starter[] = [
   {
     id: "sleep", label: "Falling asleep", mood: "a soft drift to fall asleep to", words: /sleep|dream|lullaby|ambient|meditat|peace|float|space|soft|gentle|baby|spa|yoga/, bpm: 60, key: "C", progression: "I-V-vi-IV",
     parts: [
-      { id: "pad", name: "Warm air", instrument: "pad-airy", volume: -14, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread" },
-      { id: "bass", name: "Low hum", instrument: "sub-sine", volume: -23, tones: "bass", octave: 2, rhythm: "x...............", length: "1m" },
-      { id: "bells", name: "Tiny bells", instrument: "bell-fm-silver", volume: -24, tones: "melody", rhythm: "..x.....x....x..", length: "2n", octave: 5 },
-      { id: "keys", name: "Music box", instrument: "bell-dx-ep", volume: -21, tones: "melody", rhythm: "x...x...x...x...", length: "4n", octave: 4 },
-      { id: "rain", name: "Soft rain", instrument: "texture-rain", volume: -24, once: "bar" },
+      { id: "pad", name: "Warm air", instrument: "pad-airy", volume: -14, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread", fx: [{ type: "filter", frequency: 1100, Q: 0.3, filterType: "lowpass" }] },
+      { id: "bass", name: "Low hum", instrument: "sub-sine", volume: -18, tones: "bass", octave: 2, rhythm: "x...............", length: "1m" },
+      { id: "bells", name: "Tiny bells", instrument: "bell-fm-silver", volume: -30, tones: "melody", rhythm: "..x.....x....x..", length: "2n", octave: 4, fx: [{ type: "filter", frequency: 1800, Q: 0.3, filterType: "lowpass" }] },
+      { id: "keys", name: "Music box", instrument: "bell-dx-ep", volume: -22, tones: "melody", rhythm: "x...x...x...x...", length: "4n", octave: 4, soft: 0.8, fx: [{ type: "filter", frequency: 1600, Q: 0.3, filterType: "lowpass" }] },
+      { id: "rain", name: "Soft rain", instrument: "texture-rain", volume: -28, once: "bar" },
     ],
     visuals: visuals("0.15, 0.2, 0.5", "0.5, 0.35, 0.65", 0.01, ".rotate(0.1, 0.01)"),
   },
@@ -117,6 +119,7 @@ export const STARTERS: Starter[] = [
       { id: "bass", name: "Round bass", instrument: "bass-juno-house", volume: -13, tones: "bass", rhythm: "x..x..x.x..x..x.", length: "16n" },
       { id: "pluck", name: "Plucked strings", instrument: "pluck-karplus", volume: -10, tones: "melody", rhythm: "x.xx.xx.x.xx.x.x", length: "8n" },
       { id: "keys", name: "Piano", instrument: "real-piano", volume: -7, tones: "chord", rhythm: "x.......x..x....", length: "4n", voicing: "root" },
+      { id: "tune", name: "Happy tune", instrument: "bell-dx-ep", volume: -13, tones: "melody", rhythm: "x..x..x.x.x...x.", length: "8n", octave: 5, later: true },
       { id: "tambourine", name: "Tambourine", instrument: "real-tambourine", volume: -15, drum: "house-hat-offbeat-open", soft: 0.8 },
       { id: "crash", name: "Cymbal crash", instrument: "real-crash", volume: -19, once: "section" },
     ],
@@ -126,10 +129,10 @@ export const STARTERS: Starter[] = [
     id: "movie", label: "Movie scene", mood: "a big, emotional movie scene", words: /movie|film|cinema|sad|emotion|orchestr|dramatic|story|heart|cry|wedding|lonely|melanchol/, bpm: 72, key: "D", progression: "i-iv-VII-III",
     parts: [
       { id: "drums", name: "Distant drums", instrument: "tom-808", volume: -10, drum: "euclid-bossa-5-16" },
-      { id: "strings", name: "Strings", instrument: "pad-juno-strings", volume: -13, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread" },
+      { id: "strings", name: "Strings", instrument: "pad-juno-strings", volume: -14, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread", fx: [{ type: "filter", frequency: 1700, Q: 0.3, filterType: "lowpass" }] },
       { id: "choir", name: "Glass choir", instrument: "pad-choir-glass", volume: -22, tones: "chord", rhythm: "x.......x.......", length: "2n", voicing: "stab" },
       { id: "bass", name: "Deep bass", instrument: "sub-sine", volume: -16, tones: "bass", octave: 2, rhythm: "x.......x.......", length: "2n" },
-      { id: "keys", name: "Piano", instrument: "real-piano", volume: -5, tones: "melody", rhythm: "x.x.x.x.x.x.x.x.", length: "4n" },
+      { id: "keys", name: "Piano", instrument: "real-piano", volume: -2, tones: "melody", rhythm: "x.x.x.x.x.x.x.x.", length: "4n" },
     ],
     visuals: visuals("0.6, 0.4, 0.2", "0.15, 0.2, 0.35", 0.015, ".rotate(0.2, 0.015)"),
   },
@@ -217,7 +220,7 @@ export function buildStarter(starter: Starter, bpm: number, arrange: boolean): s
   engine.setTimeSignature(4, 4);
   engine.setKey(starter.key, starter.progression.startsWith("I-") ? "major" : starter.id === "rainy" ? "dorian" : "minor");
   for (const part of starter.parts) {
-    engine.addTrack({ id: part.id, name: part.name, instrument: part.instrument, volume: part.volume, pan: 0, pattern: { subdivision: "16n", notes: starterSteps(starter, part) } });
+    engine.addTrack({ id: part.id, name: part.name, instrument: part.instrument, volume: part.volume, pan: 0, ...("fx" in part ? { fx: part.fx } : {}), pattern: { subdivision: "16n", notes: starterSteps(starter, part) } });
   }
   // Take the edge off the top, hold the parts together and leave headroom.
   engine.setMasterFx([{ type: "eq", low: 1.5, mid: -1.5, high: -3 }, { type: "compressor", threshold: -20, ratio: 2.5, attack: 0.02, release: 0.2 }, { type: "limiter", threshold: -1.5 }]);
@@ -228,6 +231,7 @@ export function buildStarter(starter: Starter, bpm: number, arrange: boolean): s
     engine.createSection("return", "Bring it back", 8);
     for (const part of starter.parts) {
       if ("once" in part && part.once === "section") engine.setSectionPattern("break", part.id, rest());
+      if ("later" in part && part.later) engine.setSectionPattern("groove", part.id, rest());
       if (!isBeat(part)) continue;
       const bar = starterSteps(starter, part).slice(0, 16);
       const backbeat = /snare|clap/.test(part.id);

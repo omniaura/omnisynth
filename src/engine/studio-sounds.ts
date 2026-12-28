@@ -370,7 +370,7 @@ function impact(rate: number, _note: number, _strength: number, random: () => nu
  * Lets a held note repeat without a seam: the loop is a whole number of cycles,
  * and everything that drifts (detuning, slow movement) completes whole turns in it.
  */
-class Seam {
+export class Seam {
   readonly base: number;
   readonly start: number;
   readonly length: number;
@@ -383,10 +383,19 @@ class Seam {
     this.base = (turns * rate) / this.length;
     this.start = Math.round(lead * rate);
   }
-  /** The closest pitch to `ratio` times the note that fits the loop, never landing two voices on one pitch. */
-  pitch(ratio: number): number {
-    const turns = (this.base * ratio * this.length) / this.rate;
-    return (Math.round(turns) * this.rate) / this.length;
+  /** The closest pitch to `ratio` times the note that fits the loop. */
+  pitch(ratio: number): number { return this.pitches([ratio])[0]; }
+  /**
+   * The same for voices from low to high, kept apart so that low notes stay as thick as high ones.
+   * On the deepest notes the next pitch along is too far away to be in tune, so there voices may meet.
+   */
+  pitches(ratios: number[]): number[] {
+    const turns = ratios.map((ratio) => Math.round((this.base * ratio * this.length) / this.rate));
+    if (1200 * Math.log2(1 + 1 / Math.min(...turns)) > 10) return turns.map((turn) => (turn * this.rate) / this.length);
+    const middle = turns.length >> 1;
+    for (let n = middle; n < turns.length; n++) if (n) turns[n] = Math.max(turns[n], turns[n - 1] + (n === middle ? 0 : 1));
+    for (let n = middle - 1; n >= 0; n--) turns[n] = Math.min(turns[n], turns[n + 1] - 1);
+    return turns.map((turn) => (turn * this.rate) / this.length);
   }
   /** A slow movement that turns `count` times in the loop. */
   slow(count: number): number { return (count * this.rate) / this.length; }
@@ -399,12 +408,14 @@ class Seam {
 interface Voice { step: number; phase: number; left: number; right: number }
 /** Detuned copies spread evenly from left to right. `detune` and `width` are the outermost ones. */
 function spread(seam: Seam, rate: number, count: number, detune: number, width: number, random: () => number, ratio = 1): Voice[] {
-  return Array.from({ length: count }, (_, n) => {
-    const place = count === 1 ? 0 : (2 * n) / (count - 1) - 1;
+  const places = Array.from({ length: count }, (_, n) => count === 1 ? 0 : (2 * n) / (count - 1) - 1);
+  const ratios = places.map((place) => ratio * cents(detune * place));
+  const pitches = detune > 0 ? seam.pitches(ratios) : ratios.map((one) => seam.pitch(one));
+  return places.map((place, n) => {
     // Outer voices alternate sides, so neither ear gets all the sharp ones.
     const pan = 0.5 + 0.5 * width * place * (n % 2 ? -1 : 1);
     return {
-      step: seam.pitch(ratio * cents(detune * place)) / rate, phase: random(),
+      step: pitches[n] / rate, phase: random(),
       left: Math.cos((pan * Math.PI) / 2), right: Math.sin((pan * Math.PI) / 2),
     };
   });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { renderStudio, STUDIO_SOUNDS, studioTakes, type StudioName, type StudioSound } from "./studio-sounds";
+import { renderStudio, Seam, STUDIO_SOUNDS, studioTakes, type StudioName, type StudioSound } from "./studio-sounds";
 
 const RATE = 48_000;
 const names = Object.keys(STUDIO_SOUNDS) as StudioName[];
@@ -49,4 +49,20 @@ test("kicks and the low end sit in the middle, and pads are wide", () => {
   };
   for (const name of ["studio-kick-punch", "studio-kick-deep", "studio-808", "studio-bass-sub"] as const) assert.ok(width(name) < -40, name);
   for (const name of ["studio-pad-warm", "studio-supersaw", "studio-keys-tines"] as const) assert.ok(width(name) > -15, name);
+});
+
+test("detuned voices stay apart on low notes, where the loop leaves little room between pitches", () => {
+  for (const note of [50, 62, 86]) for (const [seconds, cents] of [[1.6, 9], [2.4, 19], [2, 5]]) for (const count of [2, 4, 5, 7]) {
+    const seam = new Seam(RATE, note, 0.5, seconds);
+    const ratios = Array.from({ length: count }, (_, n) => 2 ** ((cents * ((2 * n) / (count - 1) - 1)) / 1200));
+    const pitches = seam.pitches(ratios);
+    for (let n = 1; n < count; n++) assert.ok(pitches[n] > pitches[n - 1], `note ${note}, voice ${n}`);
+    const middle = pitches.reduce((sum, pitch) => sum + pitch, 0) / count / seam.pitch(1);
+    assert.ok(Math.abs(1200 * Math.log2(middle)) < 5, `note ${note} is out of tune`);
+  }
+});
+
+test("a deep note stays in tune rather than spreading too far", () => {
+  const seam = new Seam(RATE, 26, 0.9, 1);
+  for (const pitch of seam.pitches([2 ** (-7 / 1200), 2 ** (7 / 1200)])) assert.ok(Math.abs(1200 * Math.log2(pitch / seam.pitch(1))) < 10);
 });

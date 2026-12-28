@@ -68,7 +68,7 @@ def hold(x, note, earliest, longest):
     ends = np.arange(start + int(0.9 * RATE), min(len(m) - 10, int(longest * RATE)))
     if len(ends) < 10: raise SystemExit(f"note {note} is too short to hold")
     windows = np.correlate(m[ends[0] - fade:ends[-1]], head, "valid") if len(ends) < 2000 else np.fft.irfft(
-        np.fft.rfft(m[ends[0] - fade:ends[-1]], 1 << 19) * np.conj(np.fft.rfft(head, 1 << 19)))[:len(ends) - 1]
+        np.fft.rfft(m[ends[0] - fade:ends[-1]], 1 << 19) * np.conj(np.fft.rfft(head, 1 << 19)))[:len(ends)]
     energy = np.cumsum(np.concatenate([[0], m ** 2]))
     scale = np.sqrt((energy[ends[:len(windows)]] - energy[ends[:len(windows)] - fade]) * (head ** 2).sum()) + 1e-9
     match = windows / scale

@@ -89,7 +89,11 @@ function parseAuthorizedArtifactCallback(
   ) {
     return null;
   }
-  return `${DITTO_FILES_ORIGIN}/desktop?${params.toString()}`;
+  const clean = new URLSearchParams();
+  clean.set("code", params.get("code")!);
+  clean.set("state", expectedState);
+  if (params.has("iss")) clean.set("iss", AUTH_ORIGIN);
+  return `${DITTO_FILES_ORIGIN}/desktop?${clean.toString()}`;
 }
 
 // Only the main process holds the verifier and tokens. Public-client PKCE
@@ -99,6 +103,11 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
   let exchanging = false;
   let sessionGeneration = 0;
   let dialogOpen = false;
+  const pruneExpiredPending = () => {
+    if (pending && (!Number.isFinite(pending.createdAt) || Date.now() - pending.createdAt > 600_000)) {
+      pending = undefined;
+    }
+  };
 
   async function confirmWithSessionGuard(
     options: ArtifactDialogOptions,
@@ -128,7 +137,7 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
     const r = req as Partial<ArtifactRequest> & Record<string, unknown>;
     switch (r.action) {
       case "progress":
-        if (pending && Date.now() - pending.createdAt > 600000) pending = undefined;
+        pruneExpiredPending();
         return exchanging ? "waiting" : deps.files.signedIn ? "connected" : pending ? "waiting" : "idle";
       case "begin": {
         if (exchanging) throw Error("Finishing sign-in. Please wait.");
@@ -146,6 +155,7 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
         return;
       }
       case "connect": {
+        pruneExpiredPending();
         if (!pending) throw Error("Copy the response from the Ditto sign-in page first.");
         const raw = opts.desktopReturn;
         let response: string;

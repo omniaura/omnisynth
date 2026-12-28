@@ -84,7 +84,7 @@ export default function Listen() {
 
   async function send() {
     try {
-      const url = await share();
+      const url = await share({ toneOnly: true });
       const message = { title: store.songName(), text: `I made “${store.songName()}”. Tap to play it, then make yours.`, url };
       if (navigator.share) { await navigator.share(message); setSent("Sent!"); }
       else { await navigator.clipboard.writeText(url); setSent("Link copied. Paste it to a friend."); }

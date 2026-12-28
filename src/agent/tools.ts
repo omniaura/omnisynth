@@ -100,6 +100,9 @@ export function formatProjectToolConfirm(
     const mic = rawMic ? ` using "${rawMic}"` : "";
     return `${actor} wants to turn on your microphone and record onto ${target}${mic}. The recording stays on this computer. Allow it?`;
   }
+  if (name === "list_microphones") {
+    return `${actor} wants to see which microphones you have connected. Allow it?`;
+  }
   return null;
 }
 
@@ -595,6 +598,9 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     return recordAudio(args);
   }
   if (name === "list_microphones") {
+    if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
+      return "Error: the artist did not share the microphone list.";
+    }
     const inputs = await listInputs();
     return inputs.length ? inputs.map((input) => input.label).join("\n") : "No microphone found.";
   }

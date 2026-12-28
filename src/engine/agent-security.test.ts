@@ -1504,4 +1504,70 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       engine.init = origInit;
     }
   });
+
+  test("Pass 93: list_microphones fails closed behind confirmProjectTool", async () => {
+    const { executeTool, formatProjectToolConfirm } = await import("../agent/tools");
+    const { engine } = await import("./engine");
+    const origInit = engine.init;
+    engine.init = async () => {};
+    try {
+      const prompt = formatProjectToolConfirm("list_microphones", {}, "Producer");
+      assert.ok(prompt && /microphones/i.test(prompt), "list_microphones must produce a confirmation prompt");
+
+      const dummyCtx = {
+        setVisuals: () => {},
+        getVisuals: () => "",
+        setView: () => {},
+        setSongName: () => {},
+        saveSong: () => "saved",
+        loadSong: async () => "loaded",
+        listSongs: () => [],
+        searchHistory: () => "[]",
+        readTurn: () => "{}",
+        openFeedback: () => "opened",
+      };
+
+      // Missing confirmProjectTool and missing window.confirm must fail closed.
+      const noConfirmRes = await executeTool("list_microphones", {}, dummyCtx);
+      assert.match(noConfirmRes, /did not share the microphone list/i);
+
+      // Explicit denial must fail closed.
+      let prompted = "";
+      const deniedRes = await executeTool("list_microphones", {}, {
+        ...dummyCtx,
+        projectToolActor: "Producer",
+        confirmProjectTool: (msg) => {
+          prompted = msg;
+          return false;
+        },
+      });
+      assert.match(prompted, /Producer wants to see which microphones/i);
+      assert.match(deniedRes, /did not share the microphone list/i);
+
+      // Approval proceeds to device enumeration.
+      const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        writable: true,
+        value: {
+          mediaDevices: {
+            enumerateDevices: async () => [{ kind: "audioinput", deviceId: "mic-1", label: "Studio Mic" }],
+          },
+        },
+      });
+      try {
+        const approvedRes = await executeTool("list_microphones", {}, {
+          ...dummyCtx,
+          projectToolActor: "Producer",
+          confirmProjectTool: () => true,
+        });
+        assert.equal(approvedRes, "Studio Mic");
+      } finally {
+        if (prevNavDesc) Object.defineProperty(globalThis, "navigator", prevNavDesc);
+        else delete (globalThis as Record<string, unknown>).navigator;
+      }
+    } finally {
+      engine.init = origInit;
+    }
+  });
 });

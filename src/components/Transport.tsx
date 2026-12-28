@@ -108,7 +108,7 @@ export default function Transport(props: { onToggleView: () => void }) {
           <Show when={!web}><MenuItem title="Just the song and your message" onClick={() => store.setMode("simple")} testid="mode-simple">Simple view</MenuItem></Show>
           <hr />
           <MenuItem onClick={() => setShowFeedback(true)}>Feedback</MenuItem>
-          <MenuItem keys={web ? undefined : keys(",")} onClick={() => store.setSettingsOpen(true)} testid="settings">Settings</MenuItem>
+          <Show when={!web}><MenuItem keys={keys(",")} onClick={() => store.setSettingsOpen(true)} testid="settings">Settings</MenuItem></Show>
         </Menu>
         <Show when={!web}>
           <button class="btn-icon" classList={{ active: store.composerOpen() }} aria-pressed={store.composerOpen()} onClick={() => store.setComposerOpen(!store.composerOpen())} aria-label="Producer panel" title={store.composerOpen() ? "Hide Producer" : "Show Producer"} data-testid="toggle-composer"><Icon name="panel" /></button>

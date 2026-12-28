@@ -13,6 +13,7 @@ import { buildStarter, chooseStarter, STARTERS } from "../library/starters";
 import { applyTemplate, listLibrary, usePatch, usePattern, useProgression } from "../library";
 import { KNOWLEDGE } from "../library/knowledge";
 import { listInputs } from "../engine/recorder";
+import { MixCheck } from "./mix-check";
 
 import { DEFAULT_STRUDEL, mixStudio, strudel } from "../engine/strudel";
 import { conversation } from "../lib/conversation";
@@ -42,6 +43,8 @@ export interface ToolContext {
   confirmProjectTool?: (message: string) => boolean;
   /** Caller label shown in the confirmation prompt (e.g. "Producer" or "An external bridge client"). */
   projectToolActor?: string;
+  /** The current run's mix check, which also knows what was asked for and who can listen. */
+  mixCheck?: MixCheck;
 }
 
 const CONFIRM_CONTROL_AND_BIDI_RE =
@@ -157,6 +160,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("search_conversation_history", "Search this local conversation for an earlier idea or constraint. Returns matches and nextBefore; if more history remains, pass nextBefore as before to continue. Each call scans at most 200 turns.", { query: { type: "string", maxLength: 200 }, before: { type: "number", minimum: 0 } }, ["query"]),
     def("read_conversation_turn", "Read a previous local conversation turn by id. Long turns return nextOffset; pass it as offset to continue reading.", { id: { type: "string" }, offset: { type: "integer", minimum: 0 } }, ["id"]),
     def("get_audio_status", "Inspect Tone audio-context state and measured per-track output, mute/solo, actual volume and last playback error. Use this to diagnose missing instruments; track presence alone does not prove audible output.", {}),
+    def("check_mix", "Hear your own work: renders the fullest section out of earshot, measures loudness, top end, width, mud and every part, and lists what to fix. Use it after the parts are in, when asked to improve the sound, and again after fixing. Takes about 10 seconds; does not change the song or playback.", {}),
     def("mix_studio", "Change the active studio mix without restarting. Omit fields to retain them. Returns the mix and transport.", {
       levels: { type: "array", description: parts.join(", ") + " percentages 0–150", items: { type: "number" } },
       mute: { type: "array", items: { type: "string", enum: parts } },
@@ -538,6 +542,9 @@ function isSubdivision(value: unknown): value is Subdivision {
   return typeof value === "string" && Object.hasOwn(STEPS_PER_BAR, value);
 }
 
+/** The open song as the mix check renders it. */
+export const checkableSong = () => ({ ...engine.exportSong(store.songName()), strudel: strudel.captureProject() });
+
 export async function executeTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
   if (name === "search_conversation_history") {
     const before = args.before == null ? Infinity : Number(args.before);
@@ -568,6 +575,14 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     if (args.engine !== "tone" && args.engine !== "strudel") return "Error: choose tone or strudel.";
     await strudel.select(args.engine);
     return `Selected ${args.engine}; playback stopped, both projects preserved.`;
+  }
+  if (name === "check_mix") {
+    if (strudel.selected() === "strudel" && strudel.isUntrustedDraft()) return "Error: Imported Strudel code is not run automatically. Ask the artist to review and play it first.";
+    try {
+      return (await (ctx.mixCheck ?? new MixCheck({ song: checkableSong, newSong: false, prompt: "" })).run()).text;
+    } catch (error) {
+      return `Error: ${errorMessage(error)}`;
+    }
   }
   if (name === "get_audio_status") return JSON.stringify({ selectedEngine: strudel.selected(), tone: engine.audioStatus(), strudel: strudel.status() });
   if (name === "set_bpm" && strudel.selected() === "strudel") {

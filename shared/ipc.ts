@@ -182,6 +182,22 @@ export interface BridgeGenerateArgs {
   source?: string;
 }
 
+export interface MixCheckRequest {
+  /** Project JSON: a Tone song cut to the section to hear, or a project with Strudel selected. */
+  song: string;
+  engine: "tone" | "strudel";
+  seconds: number;
+}
+
+export interface MixCheckResult {
+  /** Measurements and what to change, as text for the producer. */
+  notes: string;
+  /** How many measurable problems the notes list. */
+  issues: number;
+  /** The loudest stretch as a base64 mono WAV, for a model that can listen. */
+  clip: string;
+}
+
 export interface SongExportRequest {
   kind: "mix" | "stems";
   name: string;
@@ -252,6 +268,8 @@ export interface OmniSynthBridge {
     exportWave(json: string, cycles: number): Promise<boolean>;
     /** Asks where to save, then writes a finished song or a folder of stems and MIDI. Resolves to the path, or null when cancelled. */
     exportSong(request: SongExportRequest): Promise<string | null>;
+    /** Renders part of the song out of earshot and measures it. Null when this build cannot. */
+    checkMix(request: MixCheckRequest): Promise<MixCheckResult | null>;
     saveJson(suggestedName: string, json: string): Promise<string | null>;
     openJson(): Promise<{path:string; json:string} | null>;
   };
@@ -296,6 +314,7 @@ export const IPC = {
   filesPick: "files:pick",
   filesExportWave: "files:exportWave",
   filesExportSong: "files:exportSong",
+  filesCheckMix: "files:checkMix",
   filesSaveJson: "files:saveJson",
   filesOpenJson: "files:openJson",
   projectAction: "project:action",

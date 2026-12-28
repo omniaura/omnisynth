@@ -8,6 +8,7 @@ import { KNOWLEDGE } from "../library/knowledge";
 import { strudel } from "../engine/strudel";
 import { STRUDEL_SYSTEM, SYSTEM } from "./instructions";
 import { errorMessage } from "../../shared/errors";
+import type { MixCheck } from "./mix-check";
 
 /**
  * Stage 2 — Orchestrate. A tool-calling agent loop that turns the brief into
@@ -142,6 +143,9 @@ export function createRunHandle(): RunHandle {
 const READ_ONLY_TOOL = /^(get|list|read|search)_/;
 /** Transport controls change playback, not the song. */
 const TRANSPORT_TOOL = new Set(["play", "stop"]);
+/** Tools that leave the sound as it is, so a checked mix stays checked. */
+const SILENT_TOOL = new Set(["check_mix", "done", "set_visuals", "set_view", "set_song_title", "save_song"]);
+export const editsMusic = (name: string): boolean => !READ_ONLY_TOOL.test(name) && !TRANSPORT_TOOL.has(name) && !SILENT_TOOL.has(name);
 
 /**
  * Tools withheld from external jobs (`omnisynth://generate` deep links and bridge `/generate`)
@@ -188,6 +192,8 @@ export async function orchestrate(opts: {
   /** Attachments for a producer that hears audio itself, in place of a brief. */
   attached?: ChatMessageContent[];
   onMessages?: (messages: ChatMessage[]) => void;
+  /** Renders and judges the song; a new song is held until it has been checked. */
+  mixCheck?: MixCheck;
   confirmProjectTool?: (message: string) => boolean;
 }): Promise<string> {
   const { onEvent, handle } = opts;
@@ -282,8 +288,15 @@ export async function orchestrate(opts: {
       onEvent({ type: "tool_call", text: describeCall(name, args), tool: name, label: partLabel(args) });
       let result: string;
       let ok = true;
+      let held = false;
       try {
-        if ("__parse_error" in args) {
+        // Leave room to act on the notes; the last turns only finish.
+        const notes = name === "done" && !batchFailed && turn < maxTurns - 3 ? await opts.mixCheck?.beforeDone() : null;
+        if (handle.cancelled) throw new Error("cancelled");
+        if (notes) {
+          result = notes;
+          held = true;
+        } else if ("__parse_error" in args) {
           result = `Error: arguments were not valid JSON: ${String(args.__parse_error).slice(0, 200)}`;
         } else if (name === feedback.definition.function.name) {
           if (feedbackOpenedThisRun) {
@@ -297,6 +310,7 @@ export async function orchestrate(opts: {
             ...opts.ctx,
             confirmProjectTool: opts.confirmProjectTool ?? opts.ctx.confirmProjectTool,
             projectToolActor: "Producer",
+            mixCheck: opts.mixCheck,
           });
         }
         ok = !result.startsWith("Error");
@@ -308,8 +322,9 @@ export async function orchestrate(opts: {
       messages.push({ role: "tool", tool_call_id: call.id, name, content: result.length > 4000 ? `${result.slice(0, 4000)}\n[Truncated; full result retained in local history.]` : result });
       checkpoint();
       if (!ok) batchFailed = true;
-      else if (name !== feedback.definition.function.name && !READ_ONLY_TOOL.test(name) && !TRANSPORT_TOOL.has(name)) changedSong = true;
-      if (name === "done" && !batchFailed) {
+      else if (name !== feedback.definition.function.name && !READ_ONLY_TOOL.test(name) && !TRANSPORT_TOOL.has(name) && name !== "check_mix") changedSong = true;
+      if (ok && editsMusic(name)) opts.mixCheck?.edited();
+      if (name === "done" && !batchFailed && !held) {
         onEvent({ type: "done", text: result });
         return result;
       }

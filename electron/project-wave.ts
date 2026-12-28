@@ -5,6 +5,8 @@ import { app, dialog, type BrowserWindow } from "electron";
 import { resolveTrustedWindowsSystemRoot } from "../cli/env";
 import { writeOutputFileAtomic } from "../cli/fs-safe";
 import { normalizeLoudness } from "../cli/dsp";
+import { formatMixNotes, type MixNotes } from "../cli/mix-notes";
+import type { MixCheckResult } from "../shared/ipc";
 import {
   EXPORT_RATE,
   MAX_EXPORT_PARTS,
@@ -113,29 +115,102 @@ function rendererEnv(dir: string): NodeJS.ProcessEnv {
 }
 
 /** Render in a separate process with no access to the network or the person's environment. */
-async function runRenderer(args: string[], dir: string, stopped: () => boolean, timeoutMs = MAX_RENDER_STEP_MS): Promise<void> {
+async function runRenderer(args: string[], dir: string, stopped: () => boolean, timeoutMs = MAX_RENDER_STEP_MS): Promise<string> {
   if (!(timeoutMs > 0)) throw Error("Export timed out.");
   const env = rendererEnv(dir);
   args.forEach((arg, i) => { env["OMNISYNTH_CLI_ARG_" + i] = arg; });
   env.OMNISYNTH_CLI_ARGC = String(args.length);
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<string>((resolve, reject) => {
     if (stopped()) { reject(Error("Export cancelled.")); return; }
     const child = execFile(
       process.execPath,
       [...(app.isPackaged ? [] : [app.getAppPath()]), "--omnisynth-cli"],
       { env, cwd: dir, timeout: Math.max(1, Math.min(MAX_RENDER_STEP_MS, Math.floor(timeoutMs))), maxBuffer: 4 * 1024 * 1024 },
-      (err, _stdout, stderr) => {
+      (err, stdout, stderr) => {
         if (activeChild === child) activeChild = null;
         // The command line says nothing useful; the renderer's last word does.
         if (err) {
           const reason = String(stderr).split("\n").filter((line) => /^omnisynth: (?!rendering |page error: Render host)/.test(line)).at(-1)?.slice(11, 211).trim();
           reject(Error(reason || (err.killed ? "It took too long." : `The renderer stopped (${err.signal ?? err.code ?? "unknown"}).`)));
         }
-        else resolve();
+        else resolve(String(stdout));
       },
     );
     activeChild = child;
   });
+}
+
+const MAX_CHECK_SECONDS = 60;
+const MAX_CHECK_MS = 60_000;
+const CLIP_SECONDS = 16;
+/** The mix check in progress, so an export the artist asks for waits a moment instead of failing. */
+let checking: Promise<unknown> = Promise.resolve();
+
+/**
+ * Render part of the song where nobody hears it and say how the mix measures.
+ * Nothing is written outside a private folder that is removed again.
+ */
+export async function checkMix(parent: BrowserWindow, raw: unknown): Promise<MixCheckResult> {
+  const { song, engine, seconds } = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  if (typeof song !== "string" || Buffer.byteLength(song) > MAX_SONG_JSON_BYTES) throw Error("Expected a project up to 16 MiB.");
+  if (engine !== "tone" && engine !== "strudel") throw Error("Choose tone or strudel.");
+  if (typeof seconds !== "number" || !(seconds >= 1) || seconds > MAX_CHECK_SECONDS) throw Error(`Check 1–${MAX_CHECK_SECONDS} seconds.`);
+  const parsed = JSON.parse(song) as { version?: unknown; tracks?: unknown };
+  if (parsed?.version !== 3 || !Array.isArray(parsed.tracks)) throw Error("Expected a version 3 project.");
+  if (rendering) throw Error("Another export is running.");
+  rendering = true;
+  const run = (async () => {
+    const dir = await createPrivateWaveWorkDir();
+    activeTempDir = dir;
+    let aborted = false;
+    const stopped = () => aborted || parent.isDestroyed();
+    const onParentClosed = () => { aborted = true; void terminateChildAndWait(activeChild); };
+    parent.once("closed", onParentClosed);
+    activeAbort = () => { aborted = true; };
+    try {
+      const input = join(dir, "check.omnisynth.json"), output = join(dir, "check.wav");
+      await writeFile(input, song, { mode: 0o600 });
+      const report = JSON.parse(await runRenderer(["render", input, "--engine", engine, "--out", output, "--offline", "--seed", "11", "--bit-depth", "32",
+        "--seconds", seconds.toFixed(3), "--mix-notes", "--json", "--quiet"], dir, stopped, MAX_CHECK_MS)) as { mixNotes?: MixNotes; skippedVoices?: number; cache?: { failures?: unknown[] } };
+      if (!report.mixNotes) throw Error("The mix could not be measured.");
+      if (report.skippedVoices || report.cache?.failures?.length) throw Error("Some sounds in this song could not be loaded for the check.");
+      const { channels, sampleRate } = decodeWav(readRegularFileBounded(output, 256 * 1024 * 1024, { noFollow: true, noFollowAncestors: true }));
+      return {
+        notes: formatMixNotes(report.mixNotes),
+        issues: report.mixNotes.issues.length,
+        clip: Buffer.from(encodeWav([loudestStretch(channels, sampleRate, CLIP_SECONDS)], sampleRate, 16)).toString("base64"),
+      };
+    } finally {
+      parent.removeListener("closed", onParentClosed);
+      activeAbort = null;
+      const leftover = activeChild;
+      activeChild = null;
+      await terminateChildAndWait(leftover);
+      if (activeTempDir === dir) activeTempDir = null;
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      rendering = false;
+    }
+  })();
+  checking = run.catch(() => undefined);
+  return run;
+}
+
+/** The loudest `seconds` of the mix in mono, brought up to a level a listening model expects. */
+export function loudestStretch(channels: Float32Array[], sampleRate: number, seconds: number): Float32Array {
+  const left = channels[0], right = channels[1] ?? channels[0];
+  const mono = Float32Array.from(left, (value, i) => (value + right[i]) / 2);
+  const size = Math.min(mono.length, Math.round(seconds * sampleRate));
+  let from = 0, best = -1;
+  for (let start = 0; start + size <= mono.length; start += sampleRate) {
+    let energy = 0;
+    for (let i = start; i < start + size; i += 7) energy += mono[i] ** 2;
+    if (energy > best) { best = energy; from = start; }
+  }
+  const clip = mono.slice(from, from + size);
+  let peak = 0;
+  for (const value of clip) peak = Math.max(peak, Math.abs(value));
+  if (peak > 0) for (let i = 0; i < clip.length; i++) clip[i] *= 0.9 / peak;
+  return clip;
 }
 
 /**
@@ -144,6 +219,7 @@ async function runRenderer(args: string[], dir: string, stopped: () => boolean, 
  * song's timeline and are added to it here.
  */
 export async function exportSong(parent: BrowserWindow, request: SongExport): Promise<string | null> {
+  await checking;
   if (rendering) throw Error("Another export is running.");
   rendering = true;
   try {
@@ -362,6 +438,7 @@ interface SongExport {
 // Use the bundled renderer with fixed arguments. Neither project data nor the
 // chosen destination belongs on a Chromium command line.
 export async function exportProjectWave(parent: BrowserWindow, json: string, cycles: number) {
+  await checking;
   if (rendering) throw Error("Another web export is running.");
   if (typeof json !== "string" || Buffer.byteLength(json) > 16 * 1024 * 1024) throw Error("Expected a project up to 16 MiB.");
   if (!Number.isInteger(cycles) || cycles < 1 || cycles > 256) throw Error("Choose 1–256 cycles.");

@@ -1,4 +1,4 @@
-import { cleanupProjectWaveExports, exportProjectWave, exportSong, parseSongExport, hasActiveProjectWaveExport } from "./project-wave";
+import { checkMix, cleanupProjectWaveExports, exportProjectWave, exportSong, parseSongExport, hasActiveProjectWaveExport } from "./project-wave";
 import { createDownloadUpdates, createUpdates, readWindowsUpdateFeed, RELEASE_DOWNLOADS } from "./updates";
 import { app, autoUpdater, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
 import { mkdirSync, readFileSync, existsSync, writeSync } from "node:fs";
@@ -956,6 +956,11 @@ function registerIpc(): void {
     assertMainFrame(e);
     if (!win || isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return null;
     return exportSong(win, parseSongExport(request));
+  });
+  ipcMain.handle(IPC.filesCheckMix, (e, request: unknown) => {
+    assertMainFrame(e);
+    if (!win || isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return null;
+    return checkMix(win, request);
   });
   ipcMain.handle(IPC.filesSaveJson, async (e, suggestedName: string, json: string) => {
     assertMainFrame(e);

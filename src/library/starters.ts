@@ -81,7 +81,7 @@ export const STARTERS: Starter[] = [
       { id: "bass", name: "Growling bass", instrument: "bass-moog", volume: -11, tones: "bass", rhythm: "x.xxx.xxx.xxx.x.", length: "16n" },
       { id: "chords", name: "Dark brass", instrument: "chords-dark-stab", volume: -14, tones: "chord", rhythm: "x..x..x.........", length: "8n", voicing: "root" },
       { id: "lead", name: "Hero tune", instrument: "bell-dx-ep", volume: -17, tones: "melody", rhythm: "x.....x...x.....", length: "4n", octave: 4 },
-      { id: "strings", name: "Dark strings", instrument: "pad-juno-strings", volume: -19, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread" },
+      { id: "strings", name: "Dark strings", instrument: "pad-juno-strings", volume: -19, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread", fx: [{ type: "filter", frequency: 90, Q: 0.3, filterType: "highpass" }] },
       { id: "crash", name: "Cymbal crash", instrument: "real-crash", volume: -14, once: "section" },
     ],
     visuals: visuals("0.9, 0.1, 0.05", "0.4, 0.05, 0.2", 0.12, ".pixelate(() => 90 + a.fft[0] * 160, 70)"),
@@ -104,7 +104,7 @@ export const STARTERS: Starter[] = [
       { id: "snare", name: "Big snappy drum", instrument: "snare-909", volume: -10, drum: "house-clap-24" },
       { id: "hats", name: "Ticking cymbal", instrument: "hat-closed-909", volume: -22, drum: "techno-hat-16-roll" },
       { id: "bass", name: "Pulsing bass", instrument: "bass-moog", volume: -10, tones: "bass", rhythm: "x.x.x.x.x.x.x.x.", length: "16n" },
-      { id: "pad", name: "Glowing strings", instrument: "pad-juno-strings", volume: -18, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread" },
+      { id: "pad", name: "Glowing strings", instrument: "pad-juno-strings", volume: -18, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread", fx: [{ type: "filter", frequency: 90, Q: 0.3, filterType: "highpass" }] },
       { id: "lead", name: "Neon tune", instrument: "lead-pwm-synthwave", volume: -22, tones: "melody", rhythm: "x.....x...x.x...", length: "8n" },
       { id: "crash", name: "Cymbal crash", instrument: "real-crash", volume: -18, once: "section" },
     ],
@@ -129,7 +129,7 @@ export const STARTERS: Starter[] = [
     id: "movie", label: "Movie scene", mood: "a big, emotional movie scene", words: /movie|film|cinema|sad|emotion|orchestr|dramatic|story|heart|cry|wedding|lonely|melanchol/, bpm: 72, key: "D", progression: "i-iv-VII-III",
     parts: [
       { id: "drums", name: "Distant drums", instrument: "tom-808", volume: -10, drum: "euclid-bossa-5-16" },
-      { id: "strings", name: "Strings", instrument: "pad-juno-strings", volume: -14, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread", fx: [{ type: "filter", frequency: 1700, Q: 0.3, filterType: "lowpass" }] },
+      { id: "strings", name: "Strings", instrument: "pad-juno-strings", volume: -14, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread", fx: [{ type: "filter", frequency: 90, Q: 0.3, filterType: "highpass" }, { type: "filter", frequency: 4500, Q: 0.3, filterType: "lowpass" }] },
       { id: "choir", name: "Glass choir", instrument: "pad-choir-glass", volume: -22, tones: "chord", rhythm: "x.......x.......", length: "2n", voicing: "stab" },
       { id: "bass", name: "Deep bass", instrument: "sub-sine", volume: -16, tones: "bass", octave: 2, rhythm: "x.......x.......", length: "2n" },
       { id: "keys", name: "Piano", instrument: "real-piano", volume: -2, tones: "melody", rhythm: "x.x.x.x.x.x.x.x.", length: "4n" },
@@ -234,6 +234,12 @@ export function drumArrangement(starter: Starter, part: Part): { groove: Step[];
 }
 
 /**
+ * Where a part sits between the speakers. Kick, snare, claps, bass and the tune
+ * hold the centre; everything else leaves it to them.
+ */
+const PLACE: Record<string, number> = { hats: 0.28, openhat: -0.3, ride: 0.3, perc: -0.4, shaker: -0.35, tambourine: 0.4, crash: -0.2, bells: 0.4, pluck: 0.35, chords: -0.35, stab: -0.35, keys: -0.25, melody: 0.35, pad: -0.2, strings: -0.3, choir: 0.35 };
+
+/**
  * Build a starter in the current project. Call inside one undoable edit.
  * `arrange` turns the loop into a short song; a producer about to rework it gets the bare loop.
  */
@@ -242,10 +248,16 @@ export function buildStarter(starter: Starter, bpm: number, arrange: boolean): s
   engine.setTimeSignature(4, 4);
   engine.setKey(starter.key, starter.progression.startsWith("I-") ? "major" : starter.id === "rainy" ? "dorian" : "minor");
   for (const part of starter.parts) {
-    engine.addTrack({ id: part.id, name: part.name, instrument: part.instrument, volume: part.volume, pan: 0, ...("fx" in part ? { fx: part.fx } : {}), pattern: { subdivision: "16n", notes: starterSteps(starter, part) } });
+    engine.addTrack({ id: part.id, name: part.name, instrument: part.instrument, volume: part.volume, pan: PLACE[part.id] ?? 0, ...("fx" in part ? { fx: part.fx } : {}), pattern: { subdivision: "16n", notes: starterSteps(starter, part) } });
   }
-  // Take the edge off the top, hold the parts together and leave headroom.
-  engine.setMasterFx([{ type: "eq", low: 1.5, mid: -1.5, high: -3 }, { type: "compressor", threshold: -20, ratio: 2.5, attack: 0.02, release: 0.2 }, { type: "limiter", threshold: -1.5 }]);
+  // Hold the parts together and bring them up to the level of a finished song. Only the hushed ones are darkened.
+  const hushed = starter.id === "rainy" || starter.id === "sleep";
+  engine.setMasterFx([
+    { type: "eq", low: 1, mid: -1, high: hushed ? -2.5 : 0.5 },
+    { type: "compressor", threshold: -20, ratio: 2.5, attack: 0.02, release: 0.2 },
+    { type: "gain", gain: starter.id === "sleep" ? 1.6 : starter.id === "movie" ? 1.4 : 2 },
+    { type: "limiter", threshold: -1 },
+  ]);
   if (arrange && starter.parts.some(isBeat)) {
     engine.createSection("groove", "Groove", 8);
     engine.createSection("break", "Breather", 4);

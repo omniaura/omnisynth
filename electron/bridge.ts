@@ -108,6 +108,9 @@ const MAX_PENDING_BRIDGE_CALLS = 64;
 const MAX_ATTACHMENT_GRANTS = 64;
 const MAX_INLINE_ATTACHMENTS = 64;
 
+/** Checking a mix renders it and may wait for a listening model, so a running agent gets longer than other apps. */
+const AGENT_TOOL_MS = 150_000;
+
 export class Bridge {
   private server: Server | null = null;
   private info: BridgeInfo | null = null;
@@ -771,7 +774,7 @@ export class Bridge {
             if (prepared.grantId) this.deleteAttachmentGrant(prepared.grantId);
           }
         }
-        const r = await this.callRenderer({ kind: "tool", name, args, agentRun }, 60_000);
+        const r = await this.callRenderer({ kind: "tool", name, args, agentRun }, AGENT_TOOL_MS);
         const text = r.ok ? (typeof r.result === "string" ? r.result : JSON.stringify(r.result) ?? String(r.result)) : `Error: ${r.error}`;
         return reply({ content: [{ type: "text", text }], isError: !r.ok });
       }

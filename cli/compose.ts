@@ -14,6 +14,7 @@ import { bpmToCps } from "./args.ts";
 import { ROOT, invokeRender, openRenderHost, type RenderHost } from "./browser.ts";
 import { DEFAULT_COMPOSE_MODEL, TASTE_QUERIES, chat, credits, resolveRouterCredential, saveMemory, searchTaste, tasteToText, type ChatMessage, type ToolCall, type ToolDefinition } from "./ditto.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
+import { formatMixNotes } from "./mix-notes.ts";
 import { checkStrudel, renderInput, songLength, validateSong, withWatchdog, type CheckReport } from "./render.ts";
 import { BANK_PRESETS, directiveBanks, resolveBanks, stripDirectiveBanks, urlPolicy } from "./samples.ts";
 import { sanitizeCliText } from "../shared/sanitize.ts";
@@ -148,7 +149,7 @@ const tool = (name: string, description: string, properties: Record<string, unkn
 function strudelTools(maxPreview: number): ToolDefinition[] {
   return [
     tool("check_strudel", "Evaluate Strudel code headlessly without rendering audio. Returns evaluation errors, unknown sound names, tempo (cps) and onset counts per cycle. Call this on every draft; fix every error.", { code: { type: "string", maxLength: 32000 } }, ["code"]),
-    tool("render_preview", `Render up to ${maxPreview} s of the code offline and measure it (integrated LUFS, peak, estimated BPM, energy per second). Use it to confirm the track is audible, balanced and moves over time.`, { code: { type: "string", maxLength: 32000 }, seconds: { type: "number", minimum: 2, maximum: maxPreview } }, ["code"]),
+    tool("render_preview", `Render up to ${maxPreview} s of the code offline and measure it (integrated LUFS, peak, estimated BPM, energy per second), with a list of what to fix in the mix. Use it to confirm the track is audible, clear, balanced and moves over time.`, { code: { type: "string", maxLength: 32000 }, seconds: { type: "number", minimum: 2, maximum: maxPreview } }, ["code"]),
     tool("submit", "Submit the final Strudel code. It is checked again; if it has errors you get them back to fix.", { code: { type: "string", maxLength: 32000 }, title: { type: "string", maxLength: 80 }, notes: { type: "string", maxLength: 600, description: "Layers, structure and sound choices in two or three sentences." } }, ["code", "title"]),
   ];
 }
@@ -167,7 +168,7 @@ function toneTools(maxPreview: number): ToolDefinition[] {
   };
   return [
     tool("check_song", "Validate an OmniSynth song file (SongFile v3) and load it into the real engine offline. Returns structural errors, unknown instruments, the section timeline and engine errors.", { song }, ["song"]),
-    tool("render_preview", `Render up to ${maxPreview} s of the song offline with the Tone engine and measure it (LUFS, peak, BPM estimate, energy per second).`, { song, seconds: { type: "number", minimum: 2, maximum: maxPreview } }, ["song"]),
+    tool("render_preview", `Render up to ${maxPreview} s of the song offline with the Tone engine and measure it (LUFS, peak, BPM estimate, energy per second, and what to fix in the mix, part by part).`, { song, seconds: { type: "number", minimum: 2, maximum: maxPreview } }, ["song"]),
     tool("submit", "Submit the final song JSON. It is validated again; errors come back to fix.", { song, title: { type: "string", maxLength: 80 }, notes: { type: "string", maxLength: 600 } }, ["song", "title"]),
   ];
 }
@@ -193,8 +194,9 @@ function tempoLine(opts: ComposeOptions): string {
 const STRUDEL_CLI_ADDENDUM = `
 HEADLESS CLI SESSION. There is no app, no evaluate_strudel/strudel_status, no visuals and nothing plays live. Your tools here:
 - check_strudel(code): the evaluate step. It returns errors and onset counts per cycle. Every draft must pass it.
-- render_preview(code, seconds): offline render + measurements (LUFS, peak, energy curve). Optional but recommended once.
+- render_preview(code, seconds): offline render + measurements (LUFS, peak, energy curve). Use it before submitting, fix what mixNotes lists, then check once more.
 - submit(code, title, notes): the final answer.
+Where the instructions above mention check_mix, use render_preview; play_studio and other app tools do not exist here.
 Samples ARE available in this CLI. Load banks either with a first-line directive comment, e.g. "// @samples tidal-drum-machines,piano,dirt", which the CLI resolves to the official strudel.cc banks (cached), or with explicit samples('github:…') calls. Presets: ${Object.entries(BANK_PRESETS).map(([k, v]) => `${k} (${v.description})`).join("; ")}.
 General MIDI soundfont instruments work without loading: gm_epiano1 (Rhodes), gm_epiano2, gm_acoustic_bass, gm_electric_bass_finger, gm_fretless_bass, gm_piano, gm_string_ensemble_1, gm_pad_warm, gm_vibraphone, gm_drawbar_organ, gm_nylon_guitar, gm_trumpet, gm_alto_sax, gm_flute, gm_choir_aahs … (soundfont names are case-sensitive and use the gm_ prefix).
 Write one complete program ending in a pattern expression (stack(...) or $: lines). Leave headroom when layering sounds. For a stem request, compare the requested count to check_strudel orbits. The check covers the first 16 cycles, so account for parts that enter later. Do not use visual functions. Never ask the user questions; make decisions.`;
@@ -208,7 +210,7 @@ HEADLESS CLI SESSION. There is no running DAW and no DAW tools. Instead, write t
 Step: {"note":"C3","duration":"8n","velocity":0.8} | {"note":["C4","Eb4","G4"],"duration":"4n"} | {"hit":true,"velocity":0.9} | {"rest":true}; optional prob, ratchet, nudge (ms), cond ("1:4").
 A bar of 16n steps has 16*beats/unit steps (7/8 → 14, 5/4 → 20, 11/8 → 22). Patterns loop; a section's trackPatterns override the track pattern while that section plays; omit a track from a section's trackPatterns to keep its main pattern, give it all rests to mute it.
 Effect types: reverb, freeverb, delay, pingpong, chorus, vibrato, distortion, saturation, phaser, tremolo, bitcrusher, autofilter, autopanner, autowah, stereowidener, pitchshift, eq, compressor, limiter, gate, filter, gain.
-Pass the song as a nested object, never a string. Tools: check_song(song) (must pass), render_preview(song, seconds), submit(song, title, notes). Never ask questions.`;
+Pass the song as a nested object, never a string. Tools: check_song(song) (must pass), render_preview(song, seconds) (use it where the instructions above mention check_mix: fix what mixNotes lists, then check once more), submit(song, title, notes). Never ask questions.`;
 
 /** @internal Filter provider tool calls to object entries with a non-empty string id so assistant messages and tool replies always pair. */
 export function filterToolCalls(calls: unknown): ToolCall[] {
@@ -369,11 +371,11 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
               if (!v.ok) return JSON.stringify({ ok: false, errors: v.errors });
               input = { kind: "tone" as const, song, source: "preview" };
             }
-            const r = await renderInput(input, { out: file, seconds, seed: opts.seed, host, samples: banksFor(payload) });
+            const r = await renderInput(input, { out: file, seconds, seed: opts.seed, host, samples: banksFor(payload), mixNotes: true });
             if (!r.ok) return JSON.stringify({ ok: false, error: r.error, logs: r.logs });
             const a = analyzeFile(file, 1);
             opts.log(`preview: ${seconds}s, ${a.lufs} LUFS, peak ${a.peakDb} dBFS, energy ${a.energySparkline}`);
-            return JSON.stringify({ ok: true, seconds, lufs: a.lufs, peakDb: a.peakDb, silent: a.silent, estimatedBpm: a.bpm, brightnessHz: a.brightnessHz, bassShare: a.bassRatio, energyPerSecond: a.energySparkline, logs: (r.logs ?? []).slice(0, 8) });
+            return JSON.stringify({ ok: true, seconds, lufs: a.lufs, peakDb: a.peakDb, silent: a.silent, estimatedBpm: a.bpm, brightnessHz: a.brightnessHz, bassShare: a.bassRatio, energyPerSecond: a.energySparkline, ...(r.mixNotes ? { mixNotes: formatMixNotes(r.mixNotes) } : {}), logs: (r.logs ?? []).slice(0, 8) });
           }
           return `Error: unknown tool ${name}.`;
         };

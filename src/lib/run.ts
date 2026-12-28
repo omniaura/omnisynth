@@ -1,13 +1,14 @@
 import { createRunHandle, orchestrate, DEFAULT_ORCHESTRATE_MODEL, type RunEvent, type RunHandle } from "../agent/orchestrate";
 import { attachmentsForProducer, audioIsSendable, hearsAudio, isAudioRejected, perceive, DEFAULT_PERCEIVE_MODEL } from "../agent/perceive";
 import { produceWithAgent } from "../agent/agent-run";
+import { MixCheck, type Listener } from "../agent/mix-check";
 import { isAgentProviderId } from "../../shared/agents";
 import { bridge, detectProviders } from "../agent/client";
 import { engine } from "../engine/engine";
 import { store } from "../stores/app";
-import { strudel } from "../engine/strudel";
+import { DEFAULT_STRUDEL, strudel } from "../engine/strudel";
 import { chooseStarter } from "../library/starters";
-import { playStarter } from "../agent/tools";
+import { checkableSong, playStarter } from "../agent/tools";
 import { toolContext } from "./songs";
 import { projectHistory } from "./history";
 import { autoTitle, TITLE_NOTE } from "./song-title";
@@ -107,6 +108,28 @@ export function wantsStarter(prompt: string): boolean {
     && !/\?\s*$|^\s*(?:how|what|why|who|when|where|which|is|are|does|do\s+(?:you|i|we|they|he|she|it)\b|explain)\b/i.test(prompt);
 }
 
+/** Nothing of the artist's own is in the project yet, so whatever this run makes is a new song. */
+export function isBlankProject(): boolean {
+  if (engine.deck.tracks.length) return false;
+  return strudel.selected() === "strudel" ? strudel.code().trim() === DEFAULT_STRUDEL.trim() : engine.tracks.size === 0;
+}
+
+/**
+ * Who listens to the finished mix: the producer's own model when it hears audio,
+ * otherwise the model the artist already uses for their attachments. Nobody else gets the song.
+ */
+export async function mixListener(producer: { provider: string; model: string }, tier: Tier, external = false): Promise<Listener | null> {
+  const ready = (id: string) => store.providers().some((p) => p.id === id && p.authenticated);
+  if (!isAgentProviderId(producer.provider) && await hearsAudio(producer.provider as ProviderId, producer.model)) return { provider: producer.provider as ProviderId, model: producer.model };
+  // Another app's job was approved for one provider only.
+  if (external || store.settings.skipPerceive) return null;
+  const provider = store.settings.perceiveProvider;
+  if (isAgentProviderId(provider) || !ready(provider)) return null;
+  const chosen = store.settings.perceiveModel;
+  const model = chosen || (provider === "ditto" || provider === "openrouter" ? (tier === "frugal" ? "google/gemini-3.5-flash-lite" : "google/gemini-4-neon") : "");
+  return model && await hearsAudio(provider as ProviderId, model) ? { provider: provider as ProviderId, model } : null;
+}
+
 /** "make me a chill beat for a rainy day" → "A chill beat for a rainy day" */
 export function titleFrom(prompt: string): string {
   const words = prompt.trim().split("\n")[0].replace(/^(?:hey[, ]+)?(?:can|could|would) you\s+/i, "").replace(/^(?:please\s+)?(?:make|give|create|write|play|build|generate|produce|do)\s+(?:me\s+|us\s+)?/i, "").replace(/[\s.!?]+$/, "");
@@ -156,6 +179,7 @@ export async function runGenerate(input?: {
     // Looking for AI tools can take seconds. Music does not wait for it.
     const found = refreshProviders(approvedProvider !== undefined ? { preserveSelection: true } : undefined).catch(() => undefined);
     const starting = !input && wantsStarter(prompt);
+    const newSong = isBlankProject();
     if (!starting) await found;
     assertApprovedProvider();
     if (thread !== chats.selected()) throw Error("Chat changed. Send again in the intended chat.");
@@ -246,7 +270,14 @@ export async function runGenerate(input?: {
     };
     // Read at each attempt: a brief written in between may have titled the song.
     const turnNote = () => [note, store.needsTitle() ? TITLE_NOTE : ""].filter(Boolean).join("\n\n");
-    const shared = { provider: provider as ProviderId, model, prompt, ctx: toolContext, onEvent, handle, history, allowHistory: !input, onMessages: conversation.messages };
+    const mixCheck = new MixCheck({
+      song: checkableSong, newSong, prompt,
+      listener: await mixListener({ provider, model }, agent ? perceiveTier : tier, Boolean(input)),
+      onStatus: (text) => onEvent({ type: "status", text }),
+      onRequest: (id) => { handle.requestId = id; },
+      cancelled: () => handle.cancelled,
+    });
+    const shared = { mixCheck, provider: provider as ProviderId, model, prompt, ctx: toolContext, onEvent, handle, history, allowHistory: !input, onMessages: conversation.messages };
     if (agent) summary = await produceWithAgent({ ...shared, note: turnNote(), brief, attachments });
     else {
       const attached = direct ? await attachmentsForProducer(attachments) : undefined;

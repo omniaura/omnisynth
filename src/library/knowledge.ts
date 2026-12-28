@@ -55,7 +55,11 @@ Prefer library material + small edits over hand-writing 64-step arrays.
 - Tension tools: filter opening over a build, snare roll (ratchet 2→4), riser cutoff automation, probability erosion, 1 bar of silence before a drop. Release: everything in, sidechain pumping, hook returns.
 
 ## Mix (dB, Tone.js volume)
-- Kick −4 to −6, snare/clap −6 to −9, hats −12 to −14, sub −7, bass −8, chords −11 to −13, pads −14 to −16, leads −10 to −12, FX −16. Master: compressor (−14 thr, 3:1) → saturation (order 3, wet 0.15) → limiter (−1).
+- Kick −4 to −6, snare/clap −6 to −9, hats −12 to −14, sub −7, bass −8, chords −11 to −13, pads −14 to −16, leads −10 to −12, FX −16. Master: compressor (−14 thr, 3:1, attack 0.02) → saturation (order 3, wet 0.15) → gain (1.5–2) → limiter (−1). A limiter alone does not make a mix louder; the gain before it does.
+- Clear is the default. Only darken when the artist asks for lo-fi, dusty, dark or muffled. A low-pass is for making room (bass, pads) or for movement, never a habit: leave hats, cymbals, shakers, claps and snares open (no low-pass under 12 kHz), and leads and keys open to 6 kHz or more. Something must carry 5 kHz and up in every full section.
+- One idea per register. When two parts share a register and rhythm, move one an octave, thin it with a high-pass, or drop it. Eight parts that each have a job beat twelve that blur.
+- Place every part: kick, snare, bass and lead at pan 0; hats 0.25, shaker/perc −0.35, chords −0.3 against a pad, pluck or counter-melody +0.3. A song with every pan at 0 is mono.
+- check_mix aims: about −16 to −13 LUFS in the fullest section, top −12 to −19 dB, width −10 to −18 dB.
 - Low end: one element below 100 Hz; kick 50–60 Hz, bass an octave above or ducked (follower on kick, invert, depth 8–12 dB). High-pass pads/chords at ~120 Hz (filter highpass). Keep bass/kick mono (pan 0); pads/arps wide.
 - Movement beats loudness: a static loop at −6 is worse than an evolving one at −9.
 

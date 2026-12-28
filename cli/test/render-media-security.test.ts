@@ -6,6 +6,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { estimateEncodedAudioSamples } from "../../shared/audio-budget.ts";
 import { inspectSvgPayload } from "../../shared/graphics-budget.ts";
 import type { SongFile } from "../../src/engine/engine.ts";
@@ -49,6 +50,7 @@ import {
   windowGrid,
 } from "../spectrum.ts";
 import { decodeWav, encodeWav } from "../wav.ts";
+import { assertMode } from "./helpers/platform.ts";
 
 function makeTempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -130,8 +132,8 @@ function buildRawWav(opts: { channels: number; sampleRate: number; bitDepth: num
 // ---------------------------------------------------------------- render-page trust boundary
 
 test("stemPath rejects traversal strings, negative, non-integer, and out-of-range orbits", () => {
-  assert.equal(stemPath("/tmp/out/track.wav", 0), "/tmp/out/track.orbit0.wav");
-  assert.equal(stemPath("/tmp/out/track.wav", 255), "/tmp/out/track.orbit255.wav");
+  assert.equal(stemPath("/tmp/out/track.wav", 0), join("/tmp/out", "track.orbit0.wav"));
+  assert.equal(stemPath("/tmp/out/track.wav", 255), join("/tmp/out", "track.orbit255.wav"));
   for (const bad of [-1, 1.5, NaN, Infinity, 256, "/../../../escaped", "../x", "1/../../evil"]) {
     assert.throws(() => stemPath("/tmp/out/track.wav", bad as unknown as number), /invalid stem orbit/);
   }
@@ -2195,7 +2197,6 @@ test("Pass 36: dsp.ts prevents finite float32 overflow to Infinity/NaN in integr
 });
 
 test("Pass 41: Hydra blocks GLSL injection via setFunction/userArgs/step.name/render, clears timers on reset, and resets wedged frames", async () => {
-  const { pathToFileURL } = await import("node:url");
   const { spawnSync } = await import("node:child_process");
   const ROOT = process.cwd();
   const hydraHardeningUrl = pathToFileURL(join(ROOT, "hydra/hardening.ts")).href;
@@ -2294,7 +2295,6 @@ test("Pass 41: Hydra blocks GLSL injection via setFunction/userArgs/step.name/re
 
 test("Pass 42: Hydra blocks GLSL exponential call-DAG & recursive setFunction chains, revokes listeners on reset, and avoids blocklisting innocent sketches after async freeze", async () => {
   const { spawnSync } = await import("node:child_process");
-  const { pathToFileURL } = await import("node:url");
   const ROOT = process.cwd();
   const hardeningUrl = pathToFileURL(join(ROOT, "hydra/hardening.ts")).href;
   const childScript = `
@@ -2381,7 +2381,6 @@ test("Pass 42: Hydra blocks GLSL exponential call-DAG & recursive setFunction ch
 
 test("Pass 43: Hydra rejects GLSL backslash line-continuations/NUL inside comments and locks/seals WebGL contexts and prototypes", async () => {
   const { spawnSync } = await import("node:child_process");
-  const { pathToFileURL } = await import("node:url");
   const ROOT = process.cwd();
   const hardeningUrl = pathToFileURL(join(ROOT, "hydra/hardening.ts")).href;
   const graphicsUrl = pathToFileURL(join(ROOT, "shared/graphics-budget.ts")).href;
@@ -2508,7 +2507,6 @@ test("Pass 43: Hydra rejects GLSL backslash line-continuations/NUL inside commen
 
 test("Pass 44: Hydra blocks s0.init NDArray/mipmap/cyclic-array OOM, GLSL builtin fan-out, o0.draw leaks, mouse.enabled detach, synthetic webglcontextlost, and CLI analyze/listen bounds", async () => {
   const { readFileSync } = await import("node:fs");
-  const { pathToFileURL } = await import("node:url");
   const { spawnSync } = await import("node:child_process");
   const ROOT = process.cwd();
 
@@ -2758,9 +2756,9 @@ test("Pass 71: SVG <feImage href='#nestedSvg'>, AudioWorkletNode parameterData T
   const repoRoot = resolve(import.meta.dirname, "../..");
   const childScript = `
     import assert from "node:assert/strict";
-    import { installAudioAllocationGuards, lockWebAudioPrototypes } from ${JSON.stringify(join(repoRoot, "shared/audio-budget.ts"))};
-    import { installGraphicsAllocationGuards, MAX_WEBGL_SINGLE_ALLOC_BYTES } from ${JSON.stringify(join(repoRoot, "shared/graphics-budget.ts"))};
-    import { installScopedEventListeners } from ${JSON.stringify(join(repoRoot, "shared/frame-sandbox.ts"))};
+    import { installAudioAllocationGuards, lockWebAudioPrototypes } from ${JSON.stringify(pathToFileURL(join(repoRoot, "shared/audio-budget.ts")).href)};
+    import { installGraphicsAllocationGuards, MAX_WEBGL_SINGLE_ALLOC_BYTES } from ${JSON.stringify(pathToFileURL(join(repoRoot, "shared/graphics-budget.ts")).href)};
+    import { installScopedEventListeners } from ${JSON.stringify(pathToFileURL(join(repoRoot, "shared/frame-sandbox.ts")).href)};
 
     // --- A. AudioWorkletNode parameterData single-read TOCTOU, IIRFilterNode, Worklet seal, decodeAudioData epoch gate ---
     let workletOptsReceived = null;
@@ -3061,8 +3059,8 @@ test("Pass 72: CSS comment token-fusion, Canvas2D font/drop-shadow adjacent-toke
   const repoRoot = resolve(import.meta.dirname, "../..");
   const childScript = `
     import assert from "node:assert/strict";
-    import { installGraphicsAllocationGuards } from ${JSON.stringify(join(repoRoot, "shared/graphics-budget.ts"))};
-    import { installSuperdoughAudioNodeLifecycleGuards } from ${JSON.stringify(join(repoRoot, "shared/strudel-sandbox.ts"))};
+    import { installGraphicsAllocationGuards } from ${JSON.stringify(pathToFileURL(join(repoRoot, "shared/graphics-budget.ts")).href)};
+    import { installSuperdoughAudioNodeLifecycleGuards } from ${JSON.stringify(pathToFileURL(join(repoRoot, "shared/strudel-sandbox.ts")).href)};
 
     class FakeCanvasRenderingContext2D {
       constructor() {
@@ -3199,7 +3197,7 @@ test("Pass 85: listen clip/payload size bounds, mixcheck O_NOFOLLOW manifest rea
   const { MAX_LISTEN_CLIP_BYTES, MAX_LISTEN_ROUTER_BODY_BYTES, MAX_LISTEN_SECONDS, MAX_LISTEN_TEMP_WAV_BYTES, listen } = await import("../listen.ts");
   const { stemPaths } = await import("../mixcheck.ts");
   const { writeOutputFileAtomic } = await import("../fs-safe.ts");
-  const { chmodSync, existsSync, mkdtempSync, writeFileSync, symlinkSync, rmSync, statSync } = await import("node:fs");
+  const { chmodSync, existsSync, mkdtempSync, writeFileSync, symlinkSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
 
@@ -3289,7 +3287,7 @@ test("Pass 85: listen clip/payload size bounds, mixcheck O_NOFOLLOW manifest rea
   try {
     const out = join(dir, "secret.txt");
     writeOutputFileAtomic(out, "ok", { mode: 0o600 });
-    assert.equal(statSync(out).mode & 0o777, 0o600);
+    assertMode(out, 0o600);
     // Symlinked manifest pointing outside directory must be refused by stemPaths().
     const outside = join(tmpdir(), `omnisynth-p85-outside-${process.pid}.json`);
     writeFileSync(outside, JSON.stringify({ stems: [] }));

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 import {
   ALLOWED_STRUDEL_MODULATOR_CONTROLS,
@@ -2345,7 +2346,6 @@ test("Pass 40: Strudel freezes singleton Patterns & blocks voicing/RNG mutators,
 test("Pass 41: materializeGuardedStrudelHaps shadows stripped overrideCps and strudel/main blocks queryArc setcps/tempoOverride bypass", async () => {
   const { readFileSync } = await import("node:fs");
   const { resolve } = await import("node:path");
-  const { pathToFileURL } = await import("node:url");
   const { spawnSync } = await import("node:child_process");
 
   // 1. overrideCps must strip and shadow sanitized.cps even without maxCps and even when Object.prototype.cps is polluted.
@@ -4909,7 +4909,7 @@ test("Pass 75: WORKLET_LOCKDOWN_PRELUDE blocks worklet-side MessagePort transfer
   //    node.port (simulating cross-origin top.postMessage(null, "*", [node.port])) cannot stop
   //    postHostWorkletStop(node) from delivering "__omnisynth_stop__" to the native worklet port.
   const { spawnSync } = await import("node:child_process");
-  const audioBudgetPath = JSON.stringify(resolve(process.cwd(), "shared", "audio-budget.ts"));
+  const audioBudgetPath = JSON.stringify(pathToFileURL(resolve(process.cwd(), "shared", "audio-budget.ts")).href);
   const bridgeScript = `
     import assert from "node:assert/strict";
     const nativeStructuredClone = globalThis.structuredClone;
@@ -5103,9 +5103,9 @@ test("Pass 76: WORKLET_LOCKDOWN_PRELUDE closes processor port on stop & blocks s
   // 2. Active/drained AudioWorkletNode gating, unstarted OAC with worklet slot retention,
   //    main->worklet MessagePort transfer blocking & count cap, and postHostWorkletStop closing realPort.
   const { spawnSync } = await import("node:child_process");
-  const audioBudgetPath = JSON.stringify(resolve(process.cwd(), "shared", "audio-budget.ts"));
-  const graphicsBudgetPath = JSON.stringify(resolve(process.cwd(), "shared", "graphics-budget.ts"));
-  const workletGuardPath = JSON.stringify(resolve(process.cwd(), "shared", "worklet-guard.ts"));
+  const audioBudgetPath = JSON.stringify(pathToFileURL(resolve(process.cwd(), "shared", "audio-budget.ts")).href);
+  const graphicsBudgetPath = JSON.stringify(pathToFileURL(resolve(process.cwd(), "shared", "graphics-budget.ts")).href);
+  const workletGuardPath = JSON.stringify(pathToFileURL(resolve(process.cwd(), "shared", "worklet-guard.ts")).href);
   const runtimeScript = `
     import assert from "node:assert/strict";
     const nativePortClose = MessagePort.prototype.close;

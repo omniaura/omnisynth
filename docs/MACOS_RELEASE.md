@@ -1,6 +1,7 @@
 # Independent OmniSynth macOS releases (SYNTH-31)
 
-This is an Apple silicon pipeline for the Electron product, which is on `main`.
+This pipeline releases the Electron product from `main`: a signed Apple silicon
+Mac app and an unsigned [Windows installer](#windows).
 
 ## Release workflow
 
@@ -25,9 +26,11 @@ Development, unsigned builds, isolated QA and CLI runs skip the updater.
 
 The workflow requires all Apple credentials, signs and notarizes
 the Apple silicon app and DMG, verifies both distribution formats, and
-exercises both the bundled and Homebrew-installed CLI. It publishes the GitHub
-Release with the DMG, ZIP, CLI tarball, checksums, and provenance at the
-commit it built. Pull requests run unsigned package QA.
+exercises both the bundled and Homebrew-installed CLI. That job leaves a draft
+with the DMG, ZIP, CLI tarball, checksums, and provenance. **package-windows**
+adds the Windows files to the same draft, and **publish** checks every checksum
+and source commit before it makes the release public. A failure on either
+platform publishes nothing. Pull requests run unsigned package QA on both.
 
 The [direct Mac download](https://github.com/omniaura/omnisynth/releases/latest/download/OmniSynth-mac-arm64.dmg)
 tracks the latest stable release. Publish the verified DMG under both its
@@ -144,6 +147,33 @@ configuration presence. The signed artifact checks confirm the values work.
 The release environment must stay restricted to `main` with administrator
 bypass off. Signing runs automatically without a manual reviewer.
 
+## Windows
+
+`bun run dist:win` builds `release/OmniSynth-<version>-windows-x64.exe`, a
+per-user NSIS installer that needs no administrator. It installs to
+`%LOCALAPPDATA%\Programs\omnisynth` and keeps songs and settings in
+`%APPDATA%\OmniSynth`, including after an uninstall. Windows on Arm runs it
+through emulation; there is no native Arm build.
+
+`node scripts/verify-windows.mjs` installs the result on a clean machine, runs
+the CLI from cmd, PowerShell, Git Bash and a console window, checks the fuses,
+launch guards and `app.asar` integrity, drives the studio, then reinstalls and
+uninstalls. It refuses to run where OmniSynth is already installed. The Windows
+job uses no secrets.
+
+**The installer is not code-signed.** SmartScreen warns people until it is. The
+release therefore never installs a Windows update by itself: the app reads
+`windows-x64.json` from the latest release after 30 seconds and every four hours,
+and offers to open the download. Verify downloads with `SHA256SUMS-windows.txt`
+and `provenance-windows.json`, which records `signed: false`. The Mac
+`SHA256SUMS.txt` is unchanged because the Homebrew tap reads it. To sign, add a
+Windows certificate to the `omnisynth-release` environment, sign in the release
+job only, and check the signature in `verify-windows.mjs`. Automatic updates
+should wait for that.
+
+If only **package-windows** or **publish** failed, use **Re-run failed jobs** on
+that run. The draft keeps the verified Mac files and its reserved version.
+
 ## Coexistence contract
 
 | Surface | OmniSynth | Current Ditto Desktop |
@@ -172,8 +202,7 @@ apps side by side (preserve any existing installs), launch both, verify each
 has its own process/profile and only OmniSynth handles its scheme, restart
 both with independent settings, and check real safeStorage keychain service
 labels. Do not test against somebody else's account or replace an existing
-app without authorization. Intel macOS, Windows and Linux releases are outside
-this Apple silicon candidate.
+app without authorization. Intel macOS and Linux releases are not built.
 
 ## Licensing evidence and public distribution gate
 

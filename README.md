@@ -42,6 +42,13 @@ get a complete groove to play with.
   apps. See [exporting](docs/EXPORT.md).
 - **Studio** opens every track, sound and setting. **Simple** brings you back.
 
+## Install
+
+- **Mac (Apple silicon):** [download the DMG](https://github.com/omniaura/omnisynth/releases/latest/download/OmniSynth-mac-arm64.dmg).
+- **Windows 10 or 11 (64-bit):** [download the installer](https://github.com/omniaura/omnisynth/releases/latest/download/OmniSynth-windows-x64.exe).
+  It is not code-signed yet, so SmartScreen asks first: choose **More info**, then
+  **Run anyway**. It installs for your account only and needs no administrator.
+
 ## How it works
 
 1. **Perceive** — a cheap multimodal model turns the prompt and attachments
@@ -94,6 +101,7 @@ bun run dev          # Vite + Electron
 bun run typecheck
 bun run dist:unsigned # internal Apple silicon DMG + ZIP, no signing credentials
 bun run dist          # requires Developer ID signing + notarization credentials
+bun run dist:win      # unsigned Windows x64 installer
 ```
 
 QA against a running app: `OMNISYNTH_QA_PORT=9333 bun run dev` then
@@ -104,7 +112,8 @@ with Ditto are documented in [docs/MACOS_RELEASE.md](docs/MACOS_RELEASE.md).
 Contributors should follow [AGENTS.md](AGENTS.md) for semantic squash titles.
 Every push to `main` queues a semantic release with signing, notarization and
 package verification. Install the latest Mac build once to receive future
-updates automatically. Use **OmniSynth → Check for Updates** to check now.
+updates automatically. Use **OmniSynth → Check for Updates** to check now. On
+Windows the app tells you about a new version and opens the download.
 
 ## Tracking
 
@@ -158,7 +167,7 @@ hardware controllers ([omnisynth-dev](https://github.com/omniaura/omnisynth-dev)
 agent tool surface here are ported from
 [MIDI Gen](https://github.com/omarzanji/midi-gen).
 
-### Editable projects on Mac and web
+### Editable projects on desktop and web
 
 File → New Project (⌘N) starts an empty set. Save Project (⌘S) writes a version 3 JSON document with the extension `.omnisynth` under Music/OmniSynth/Projects by default. Open Project (⌘O) also accepts existing JSON exports. The OS handles the file chooser. Library save is separate local browser storage.
 

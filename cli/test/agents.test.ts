@@ -7,6 +7,7 @@ import {
   acpArguments, agentEnvironment, attachJsonLineReader, claudeArguments, codexArguments, collectAgentSecrets, explainFailure, findSafeAgentBinary, formatAcpPermissionDescription, formatAgentApprovalDetail, isStudioToolCall, OPENCODE_CONFIG_LOCKDOWN, OPENCODE_PERMISSION_POLICY, parseClaudeEvent, parseCodexEvent, resolveSafeExecutable, runAgent,
 } from "../../electron/agent-runner.ts";
 import { changesExecution, isAgentProviderId, isValidAgentModel, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances, type AgentInstance } from "../../shared/agents.ts";
+import { fakeProgram } from "./helpers/platform.ts";
 
 const instance = (over: Record<string, unknown> = {}): AgentInstance => parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent", ...over });
 const request = { runId: "r1", instanceId: "x", system: "SYSTEM", prompt: "PROMPT", media: [] };
@@ -90,9 +91,7 @@ test("agent events and failures become plain messages", () => {
 /** A stand-in agent process, so the real spawn, protocol and cleanup paths run. */
 async function withFake(body: string, driver: AgentInstance["driver"], use: (launch: Parameters<typeof runAgent>[0], dir: string) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "omnisynth-fake-agent-"));
-  const binary = join(dir, "agent");
-  writeFileSync(binary, `#!/usr/bin/env node\nconst fs=require("fs"),rl=require("readline").createInterface({input:process.stdin});const out=(v)=>process.stdout.write(JSON.stringify(v)+"\\n");const DIR=${JSON.stringify(dir)};\n${body}`);
-  chmodSync(binary, 0o755);
+  const binary = fakeProgram(dir, "agent", `const fs=require("fs"),rl=require("readline").createInterface({input:process.stdin});const out=(v)=>process.stdout.write(JSON.stringify(v)+"\\n");const DIR=${JSON.stringify(dir)};\n${body}`);
   try {
     await use({
       instance: parseAgentInstance({ id: "fake", driver, config: driver === "acp" ? { binaryPath: binary } : {} }), binary, env: { PATH: process.env.PATH },

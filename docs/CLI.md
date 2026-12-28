@@ -28,11 +28,12 @@ failure (render/check errors, silent audio from `analyze`, app not running for
 
 ## Install and run
 
-Three ways to get `omnisynth`, all the same program:
+Four ways to get `omnisynth`, all the same program:
 
 | Install | Runs on | Renders with |
 |---|---|---|
 | **OmniSynth.app** (menu: *Install 'omnisynth' Command in PATH…*) | the app's own Electron; no Node, Bun or download | the app's built-in Chromium, in a hidden window |
+| **OmniSynth for Windows** (Help menu: *Install 'omnisynth' Command in PATH…*) | the app's own Electron; no Node, Bun or download | the app's built-in Chromium, in a hidden window |
 | **Homebrew**: `brew install omniaura/tap/omnisynth` | Homebrew's Node | Playwright's headless Chromium, downloaded on first render (`omnisynth setup`) |
 | **Checkout** (after `bun install`): `bun cli/omnisynth.mjs` or `node cli/omnisynth.mjs` (Node >= 22 strips the TypeScript) | Bun or Node | Playwright's headless Chromium (`omnisynth setup`) |
 
@@ -43,9 +44,16 @@ item symlinks it into `/usr/local/bin` (or `~/.local/bin` when that is not
 writable) and tells you if the directory is not on your PATH. Symlink it
 yourself if you prefer; the launcher follows the link back to the app.
 
+On Windows the launchers are in
+`%LOCALAPPDATA%\Programs\omnisynth\resources\bin`: `omnisynth.cmd` for cmd and
+PowerShell, `omnisynth` for Git Bash. The menu item adds that folder to your
+user PATH, and uninstalling removes it. Open a new terminal afterwards. The app's
+CLI finds ffmpeg when winget, Chocolatey or Scoop installed it, or in
+`C:\Program Files\ffmpeg\bin`.
+
 Without the app, rendering needs a headless Chromium: the first render (or
 `omnisynth setup`) downloads Playwright's build (about 90 MB) into
-`~/Library/Caches/ms-playwright`. `--offline` and
+`~/Library/Caches/ms-playwright` (`%LOCALAPPDATA%\ms-playwright` on Windows). `--offline` and
 `OMNISYNTH_NO_BROWSER_DOWNLOAD=1` never download it; `OMNISYNTH_CHROMIUM`
 points at any Chrome/Chromium binary instead. In a checkout the first command
 builds the headless render page (`cli/render-page/` → `dist-cli/render-page/`)

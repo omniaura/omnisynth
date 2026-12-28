@@ -13502,14 +13502,17 @@ test("Pass 49: MP4 stsd framing/hdlr/elst & Ogg Opus continuation parsers, UTF-8
     writeFileSync(realLauncher, launcherSrc);
     chmodSync(realLauncher, 0o755);
 
-    const res = spawnSync("/bin/sh", ["Contents/Resources/bin/omnisynth", "--version"], {
-      cwd: join(tmpDir, "real"),
-      env: { PATH: "/usr/bin:/bin", CDPATH: join(tmpDir, "decoy") },
-      encoding: "utf8",
-      timeout: 5000,
-    });
-    assert.equal(res.status, 0, `Launcher failed under CDPATH: ${res.stderr}`);
-    assert.equal(res.stdout.trim(), "REAL_OK", "CDPATH must not divert bundled CLI launcher to decoy binary");
+    // This launcher ships only in the Mac app; scripts/verify-windows.mjs runs the Windows ones.
+    if (!WINDOWS) {
+      const res = spawnSync("/bin/sh", ["Contents/Resources/bin/omnisynth", "--version"], {
+        cwd: join(tmpDir, "real"),
+        env: { PATH: "/usr/bin:/bin", CDPATH: join(tmpDir, "decoy") },
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      assert.equal(res.status, 0, `Launcher failed under CDPATH: ${res.stderr}`);
+      assert.equal(res.stdout.trim(), "REAL_OK", "CDPATH must not divert bundled CLI launcher to decoy binary");
+    }
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

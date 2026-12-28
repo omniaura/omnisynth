@@ -473,6 +473,7 @@ function lines(child: ChildProcessWithoutNullStreams, onLine: (value: unknown) =
 function stop(child: ChildProcessWithoutNullStreams): void {
   if (child.exitCode != null || child.signalCode != null) return;
   if (process.platform === "win32") {
+    if (!child.pid) { child.kill(); return; }
     // Windows has no process groups to signal; taskkill also ends the helpers the agent started.
     const taskkill = join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
     execFile(taskkill, ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (error) => {

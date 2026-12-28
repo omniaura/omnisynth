@@ -183,7 +183,14 @@ export default function App() {
         const place = () => {
           if (projectHistory.busy()) { setTimeout(place, 50); return; }
           try { editTone(apply); } catch (error) { reject(error); return; }
-          void autosave.flush().then(() => resolve(autosave.current().state !== "failed"));
+          // Autosave retries a failed save by itself. Until one works, the song on disk may lack the take.
+          const project = autosave.id();
+          const settled = () => {
+            if (autosave.id() !== project) resolve(false);
+            else if (autosave.current().state === "failed") setTimeout(settled, 2000);
+            else resolve(true);
+          };
+          void autosave.flush().then(settled);
         };
         place();
       });

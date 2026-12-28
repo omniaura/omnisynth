@@ -18,6 +18,7 @@ import {
   type SongShape,
   type Tempo,
 } from "../../shared/audio-track";
+import { errorMessage } from "../../shared/errors";
 import { assemble, openInput, type Capture, type CapturedBlock, type Input } from "./recorder";
 import { peaks, readTake, saveTake, type Take } from "./takes";
 import type { UnfinishedPass } from "./unfinished";
@@ -576,6 +577,15 @@ export class AudioDeck {
   /** Turn a recording that was cut short into a take, where it would have been. False when it held nothing. */
   async recover(pass: UnfinishedPass, blocks: CapturedBlock[]): Promise<boolean> {
     this.handled.add(pass.id);
+    try { return await this.bringBack(pass, blocks); }
+    catch (error) {
+      // It is still stored, so the next time its song opens is another chance.
+      this.handled.delete(pass.id);
+      throw error;
+    }
+  }
+
+  private async bringBack(pass: UnfinishedPass, blocks: CapturedBlock[]): Promise<boolean> {
     const first = blocks[0];
     const samples = assemble(blocks, MAX_TAKE_SECONDS * pass.sampleRate);
     const capture = first && { start: first.frame / pass.sampleRate, sampleRate: pass.sampleRate, samples, inputLatency: pass.inputLatency, truncated: false };
@@ -605,7 +615,8 @@ export class AudioDeck {
     if (!pass) return;
     if (!capture) { this.keeper?.forget(pass.id); return; }
     if (capture.truncated) this.onProblem("This take reached the 15-minute limit. The rest was not recorded.");
-    await this.settle(pass, capture, outputLatency());
+    try { await this.settle(pass, capture, outputLatency()); }
+    catch (error) { this.onProblem(`The take could not be added to the song. ${this.keeper ? "OmniSynth tries again the next time the song opens. " : ""}${errorMessage(error)}`); this.handled.delete(pass.id); }
   }
 
   /** Save a take and put it in the song. */

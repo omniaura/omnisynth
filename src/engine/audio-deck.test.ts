@@ -324,3 +324,32 @@ test("a take whose song was replaced waits for that song instead of being droppe
   assert.equal(await done, false);
   assert.deepEqual([log.forgotten, log.interrupted, deck.handles("take-cut")], [[], 1, false]);
 }));
+
+test("a recording that could not be brought back is tried again later", () => withBuffers(async () => {
+  const { keeper, log } = createFakeKeeper();
+  const deck = new AudioDeck(createFakeHost());
+  deck.keeper = keeper;
+  const place = deck.onRecorded;
+  deck.onRecorded = () => Promise.reject(new Error("busy"));
+  await assert.rejects(deck.recover(cutShort, pieces), /busy/);
+  assert.deepEqual([deck.handles("take-cut"), log.forgotten], [false, []]);
+  deck.onRecorded = place;
+  assert.equal(await deck.recover(cutShort, pieces), true);
+  assert.equal(deck.tracks[0].clips.length, 1);
+}));
+
+test("a finished take that cannot be placed says so and stays stored", () => withBuffers(async () => {
+  const mic = createFakeInput();
+  mic.handle.finish = () => ({ sampleRate: 48_000, start: 0, inputLatency: 0, samples: new Int16Array(48_000).fill(8192), truncated: false });
+  const { keeper, log } = createFakeKeeper();
+  const deck = new AudioDeck(createFakeHost(), { openInput: async () => mic.handle });
+  const problems: string[] = [];
+  deck.keeper = keeper;
+  deck.onProblem = (message) => problems.push(message);
+  deck.onRecorded = () => Promise.reject(new Error("no room"));
+  await deck.record(deck.add("Voice").id, { countIn: 0 });
+  deck.onStop();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.match(problems.join(), /could not be added.*next time the song opens.*no room/);
+  assert.deepEqual(log.forgotten, []);
+}));

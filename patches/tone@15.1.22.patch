@@ -1,0 +1,14 @@
+diff --git a/build/esm/signal/Signal.js b/build/esm/signal/Signal.js
+index 076af23490e513291309cbf1ca06d6671431ba98..ca1bb57d274b322dbb61d3b99acad126cad598fb 100644
+--- a/build/esm/signal/Signal.js
++++ b/build/esm/signal/Signal.js
+@@ -44,6 +44,9 @@ export class Signal extends ToneAudioNode {
+             maxValue: options.maxValue,
+         });
+         this._constantSource.start(0);
++        // OmniSynth: a signal never fades, so skip the fade gain. Voices use dozens of signals
++        // and each extra node is processed on every audio block.
++        this.output = this._constantSource._source;
+         this.input = this._param = this._constantSource.offset;
+     }
+     static getDefaults() {

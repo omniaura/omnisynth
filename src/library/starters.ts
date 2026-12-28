@@ -209,7 +209,29 @@ function partSteps(starter: Starter, part: Part): Step[] {
   })).flat());
 }
 
-const isBeat = (part: Part) => "drum" in part && /kick|snare|clap|drums/.test(part.id);
+export const isBeat = (part: Part) => "drum" in part && /kick|snare|clap|drums/.test(part.id);
+
+const rest = (): Step[] => Array.from({ length: 16 }, () => ({ rest: true }));
+
+/** A drum part over the eight-bar groove and the four quiet bars after it. */
+export function drumArrangement(starter: Starter, part: Part): { groove: Step[]; quiet: Step[] } {
+  const bar = starterSteps(starter, part).slice(0, 16);
+  const backbeat = /snare|clap/.test(part.id);
+  // The groove ends on a fill, and the breather builds back up instead of just stopping.
+  const gentle = starter.bpm < 100;
+  const hits = (pattern: string, from: number, to: number): Step[] => [...pattern].map((mark, i) => {
+    if (mark === "." ) return { rest: true };
+    const level = from + (to - from) * (i / pattern.length) - (mark === "o" ? 0.22 : 0);
+    return { hit: true, velocity: Math.round(Math.max(0.1, level + wander(part.id, i + 300) * 0.05) * 100) / 100, nudge: Math.round((i % 2 ? starter.swing ?? 0 : 0) + (/snare|clap/.test(part.id) ? 5 : 0) + wander(part.id, i + 400) * 8) };
+  });
+  const fill = backbeat ? [...bar.slice(0, 10), ...hits(gentle ? "..o.xo" : "o.xoxx", 0.45, gentle ? 0.5 : 0.8)] : /kick/.test(part.id) ? bar.map((step, i) => i > 11 ? { rest: true } : step) : bar;
+  const build = !backbeat ? [...rest(), ...rest()] : gentle ? [...rest(), ...hits("........o..o.xox", 0.3, 0.5)] : hits("x...x...x...x...x.o.x.o.xoxoxxxx", 0.25, 0.95);
+  const whole = starterSteps(starter, part);
+  return {
+    groove: Array.from({ length: 128 }, (_, i) => i < 112 ? whole[i % whole.length] : fill[i - 112]),
+    quiet: [...rest(), ...rest(), ...build],
+  };
+}
 
 /**
  * Build a starter in the current project. Call inside one undoable edit.
@@ -225,7 +247,6 @@ export function buildStarter(starter: Starter, bpm: number, arrange: boolean): s
   // Take the edge off the top, hold the parts together and leave headroom.
   engine.setMasterFx([{ type: "eq", low: 1.5, mid: -1.5, high: -3 }, { type: "compressor", threshold: -20, ratio: 2.5, attack: 0.02, release: 0.2 }, { type: "limiter", threshold: -1.5 }]);
   if (arrange && starter.parts.some(isBeat)) {
-    const rest = (): Step[] => Array.from({ length: 16 }, () => ({ rest: true }));
     engine.createSection("groove", "Groove", 8);
     engine.createSection("break", "Breather", 4);
     engine.createSection("return", "Bring it back", 8);
@@ -233,21 +254,9 @@ export function buildStarter(starter: Starter, bpm: number, arrange: boolean): s
       if ("once" in part && part.once === "section") engine.setSectionPattern("break", part.id, rest());
       if ("later" in part && part.later) engine.setSectionPattern("groove", part.id, rest());
       if (!isBeat(part)) continue;
-      const bar = starterSteps(starter, part).slice(0, 16);
-      const backbeat = /snare|clap/.test(part.id);
-      // The groove ends on a fill, and the breather builds back up instead of just stopping.
-      const gentle = starter.bpm < 100;
-      const hits = (pattern: string, from: number, to: number): Step[] => [...pattern].map((mark, i) => {
-        if (mark === "." ) return { rest: true };
-        const level = from + (to - from) * (i / pattern.length) - (mark === "o" ? 0.22 : 0);
-        return { hit: true, velocity: Math.round(Math.max(0.1, level + wander(part.id, i + 300) * 0.05) * 100) / 100, nudge: Math.round(wander(part.id, i + 400) * 8) };
-      });
-      const fill = backbeat ? [...bar.slice(0, 10), ...hits(gentle ? "..o.xo" : "o.xoxx", 0.45, gentle ? 0.5 : 0.8)] : /kick/.test(part.id) ? bar.map((step, i) => i > 11 ? { rest: true } : step) : bar;
-      const build = !backbeat ? [...rest(), ...rest()] : gentle ? [...rest(), ...hits("........o..o.xox", 0.3, 0.5)] : hits("x...x...x...x...x.o.x.o.xoxoxxxx", 0.25, 0.95);
-      const whole = starterSteps(starter, part);
-      const groove = Array.from({ length: 128 }, (_, i) => i < 112 ? whole[i % whole.length] : fill[i - 112]);
+      const { groove, quiet } = drumArrangement(starter, part);
       engine.setSectionPattern("groove", part.id, groove);
-      engine.setSectionPattern("break", part.id, [...rest(), ...rest(), ...build]);
+      engine.setSectionPattern("break", part.id, quiet);
     }
     engine.setArrangement(["groove", "break", "return"]);
   } else if (arrange) {

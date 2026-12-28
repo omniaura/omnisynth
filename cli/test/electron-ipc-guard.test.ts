@@ -23956,6 +23956,228 @@ test("Pass 92: packaged desktop Ditto/bridge env scrubbing, bridge generate budg
   });
 });
 
+test("Pass 93: sandbox blocks nonce/ARIAMixin-element/xmlStandalone persistence, restores shadowed window.status, and artifacts-controller enforces connect TTL + allowlisted callback params", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const { resolve } = await import("node:path");
+  const frameUrl = pathToFileURL(resolve(process.cwd(), "shared/frame-sandbox.ts")).href;
+
+  // 1. Subprocess test of installUntrustedFrameSandbox + installScopedEventListeners for nonce,
+  // ARIAMixin element reflection, xmlStandalone/xmlVersion, and shadowed window.status.
+  const sandboxRun = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+      // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+      // installUntrustedFrameSandbox() removes WebAssembly.
+      if (typeof fetch === "function") {
+        try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      const { installUntrustedFrameSandbox, installScopedEventListeners } = await import(${JSON.stringify(frameUrl)});
+      const nonceStore = new WeakMap();
+      const ariaStore = new WeakMap();
+      let xmlStandaloneVal = false;
+      let xmlVersionVal = null;
+      class FakeDocument {
+        get xmlStandalone() { return xmlStandaloneVal; }
+        set xmlStandalone(v) { xmlStandaloneVal = Boolean(v); }
+        get xmlVersion() { return xmlVersionVal; }
+        set xmlVersion(v) { xmlVersionVal = v; }
+      }
+      class FakeElement {
+        get ariaActionsElements() { return ariaStore.get(this) ?? null; }
+        set ariaActionsElements(v) { ariaStore.set(this, v); }
+        get ariaControlsElements() { return ariaStore.get(this) ?? null; }
+        set ariaControlsElements(v) { ariaStore.set(this, v); }
+      }
+      class FakeHTMLElement extends FakeElement {
+        get nonce() { return nonceStore.get(this) ?? ""; }
+        set nonce(v) { nonceStore.set(this, String(v)); }
+      }
+      class FakeSVGElement extends FakeElement {
+        get nonce() { return nonceStore.get(this) ?? ""; }
+        set nonce(v) { nonceStore.set(this, String(v)); }
+      }
+      class FakeMathMLElement extends FakeElement {
+        get nonce() { return nonceStore.get(this) ?? ""; }
+        set nonce(v) { nonceStore.set(this, String(v)); }
+      }
+      class FakeElementInternals {
+        get ariaControlsElements() { return ariaStore.get(this) ?? null; }
+        set ariaControlsElements(v) { ariaStore.set(this, v); }
+      }
+      globalThis.Document = FakeDocument;
+      globalThis.Element = FakeElement;
+      globalThis.HTMLElement = FakeHTMLElement;
+      globalThis.SVGElement = FakeSVGElement;
+      globalThis.MathMLElement = FakeMathMLElement;
+      globalThis.ElementInternals = FakeElementInternals;
+
+      // Test defense-in-depth resetEpoch BEFORE installUntrustedFrameSandbox locks prototypes.
+      let statusBacking = "";
+      const fakeDoc = new FakeDocument();
+      const fakeBody = new FakeHTMLElement();
+      fakeBody.attributes = { length: 0, item: () => null };
+      fakeDoc.documentElement = fakeBody;
+      const fakeWin = {
+        Document: FakeDocument,
+        Element: FakeElement,
+        HTMLElement: FakeHTMLElement,
+        SVGElement: FakeSVGElement,
+        MathMLElement: FakeMathMLElement,
+        NamedNodeMap: class {},
+        Attr: class {},
+        document: fakeDoc,
+        addEventListener() {},
+        removeEventListener() {},
+      };
+      Object.defineProperty(fakeWin, "status", {
+        configurable: true,
+        enumerable: true,
+        get() { return statusBacking; },
+        set(v) { statusBacking = String(v); },
+      });
+      const scoped = installScopedEventListeners({ label: "p93-reset", target: fakeWin });
+      scoped.activate();
+      fakeBody.nonce = "SECRET_NONCE";
+      fakeBody.ariaActionsElements = [fakeBody];
+      fakeDoc.xmlStandalone = true;
+      fakeWin.status = "SECRET_STATUS";
+      Object.defineProperty(fakeWin, "status", { value: "SHADOWED_STATUS", configurable: true, writable: true });
+      scoped.resetEpoch();
+      const afterReset = {
+        nonce: fakeBody.nonce,
+        ariaActions: fakeBody.ariaActionsElements,
+        xmlStandalone: fakeDoc.xmlStandalone,
+        status: fakeWin.status,
+        statusBacking,
+      };
+
+      // Now install sandbox locks and verify setters throw & getters stay inert.
+      installUntrustedFrameSandbox({ label: "p93-lock" });
+      const checkBlocked = (fn) => { try { fn(); return false; } catch { return true; } };
+      const locked = {
+        htmlNonce: checkBlocked(() => { new FakeHTMLElement().nonce = "x"; }),
+        svgNonce: checkBlocked(() => { new FakeSVGElement().nonce = "x"; }),
+        mathNonce: checkBlocked(() => { new FakeMathMLElement().nonce = "x"; }),
+        ariaActions: checkBlocked(() => { new FakeElement().ariaActionsElements = []; }),
+        ariaControls: checkBlocked(() => { new FakeElement().ariaControlsElements = []; }),
+        internalsAria: checkBlocked(() => { new FakeElementInternals().ariaControlsElements = []; }),
+        xmlStandalone: checkBlocked(() => { new FakeDocument().xmlStandalone = true; }),
+        xmlVersion: checkBlocked(() => { new FakeDocument().xmlVersion = "1.0"; }),
+        htmlNonceRead: new FakeHTMLElement().nonce,
+        ariaRead: new FakeElement().ariaActionsElements,
+        xmlStandaloneRead: new FakeDocument().xmlStandalone,
+      };
+      process.stdout.write(JSON.stringify({ afterReset, locked }));
+      `,
+    ],
+    { encoding: "utf8", timeout: 15000 },
+  );
+  assert.equal(sandboxRun.status, 0, `Pass 93 sandbox subprocess failed:\n${sandboxRun.stderr}`);
+  assert.deepEqual(JSON.parse(sandboxRun.stdout), {
+    afterReset: {
+      nonce: "",
+      ariaActions: null,
+      xmlStandalone: false,
+      status: "",
+      statusBacking: "",
+    },
+    locked: {
+      htmlNonce: true,
+      svgNonce: true,
+      mathNonce: true,
+      ariaActions: true,
+      ariaControls: true,
+      internalsAria: true,
+      xmlStandalone: true,
+      xmlVersion: true,
+      htmlNonceRead: "",
+      ariaRead: null,
+      xmlStandaloneRead: false,
+    },
+  });
+
+  // 2. cli/browser.ts initScript mirrors nonce, ARIAMixin element reflection, and xmlStandalone/xmlVersion locks.
+  const { initScript } = await import("../browser.ts");
+  const script = initScript(1);
+  assert.match(script, /xmlStandalone/);
+  assert.match(script, /ariaActionsElements/);
+  assert.match(script, /prototype\.nonce is disabled/);
+
+  // 3. electron/artifacts-controller.ts rejects expired pending sign-ins in connect (both deep-link & clipboard)
+  // without clearing clipboard, and strips unwhitelisted query parameters before calling finishSignIn.
+  const { createArtifactController } = await import("../../electron/artifacts-controller.ts");
+  let clip = "";
+  let signedIn = false;
+  let lastCallbackUrl = "";
+  const state = "d".repeat(43);
+  let pendingCreatedAt = Date.now() - 600_001;
+  const ctrl = createArtifactController({
+    files: {
+      get signedIn() { return signedIn; },
+      async beginSignIn() {
+        return {
+          state,
+          verifier: "v",
+          createdAt: pendingCreatedAt,
+          url: `https://api.heyditto.ai/authorize?state=${state}`,
+        };
+      },
+      async finishSignIn(_pending, callbackURL) {
+        lastCallbackUrl = callbackURL;
+        signedIn = true;
+      },
+      signOut() { signedIn = false; },
+      async list() { return []; },
+      async open() { return {}; },
+      async save() { return {}; },
+      async share() { return {}; },
+      async revoke() {},
+    },
+    clipboard: {
+      readText: () => clip,
+      clear: () => { clip = ""; },
+    },
+    openExternal: async () => {},
+    showMessageBox: async () => ({ response: 0 }),
+  });
+
+  // Expired pending must be rejected by connect (even when progress was never polled) without clearing clipboard.
+  await ctrl({ action: "begin" });
+  clip = `https://share.omnisynth.music/desktop?code=valid&state=${state}`;
+  await assert.rejects(() => ctrl({ action: "connect" }), /Copy the response/);
+  assert.equal(clip, `https://share.omnisynth.music/desktop?code=valid&state=${state}`, "expired connect must not clear clipboard");
+  assert.equal(signedIn, false);
+
+  await ctrl({ action: "begin" });
+  await assert.rejects(
+    () => ctrl({ action: "connect" }, { desktopReturn: `omnisynth://files/return?code=valid&state=${state}` }),
+    /Copy the response/,
+  );
+  assert.equal(signedIn, false);
+
+  // Fresh pending strips unwhitelisted extra query parameters before calling finishSignIn.
+  pendingCreatedAt = Date.now();
+  await ctrl({ action: "begin" });
+  const ok = await ctrl(
+    { action: "connect" },
+    { desktopReturn: `omnisynth://files/return?code=abc123&state=${state}&iss=https%3A%2F%2Fapi.heyditto.ai&redirect_uri=https%3A%2F%2Fevil.example&extra=1` },
+  );
+  assert.equal(ok, true);
+  assert.equal(signedIn, true);
+  const parsedCb = new URL(lastCallbackUrl);
+  assert.equal(parsedCb.origin, "https://share.omnisynth.music");
+  assert.equal(parsedCb.pathname, "/desktop");
+  assert.deepEqual([...parsedCb.searchParams.keys()].sort(), ["code", "iss", "state"]);
+  assert.equal(parsedCb.searchParams.get("code"), "abc123");
+  assert.equal(parsedCb.searchParams.get("state"), state);
+  assert.equal(parsedCb.searchParams.get("iss"), "https://api.heyditto.ai");
+});
+
+
 
 
 

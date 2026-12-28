@@ -7330,6 +7330,24 @@ test("Pass 83 (Chromium): blocks worklet Error.message ToString smuggling, seals
         if (!workletMsg91.protoPortLocked) fail('WORKLET_PROTO_PORT_UNLOCKED');
         if (!workletMsg91.bigBlocked) fail('WORKLET_PORT_SIZE_UNBOUNDED');
 
+        // Pass 93: HTMLElement.nonce, ARIAMixin element reflection (ariaActionsElements /
+        // ariaControlsElements), and document.xmlStandalone/xmlVersion must be locked/inert.
+        {
+          let nonceBlocked = false;
+          try { document.body.nonce = 'LEAK'; } catch { nonceBlocked = true; }
+          if (!nonceBlocked || document.body.nonce !== '') fail('NONCE_NOT_BLOCKED');
+          let xmlBlocked = false;
+          try { document.xmlStandalone = true; } catch { xmlBlocked = true; }
+          if (!xmlBlocked || document.xmlStandalone !== false) fail('XML_STANDALONE_NOT_BLOCKED');
+          for (const ariaProp of ['ariaActionsElements', 'ariaControlsElements']) {
+            if (ariaProp in Element.prototype) {
+              let ariaBlocked = false;
+              try { document.body[ariaProp] = [document.body]; } catch { ariaBlocked = true; }
+              if (!ariaBlocked || document.body[ariaProp] !== null) fail('ARIA_EL_' + ariaProp);
+            }
+          }
+        }
+
         s('sine')
       `,
       cycles: 0.25,

@@ -2,6 +2,8 @@ import { AudioDeck, type DeckState } from "./audio-deck";
 import { PLAY_DELAY_SECONDS, type AudioTrack } from "../../shared/audio-track";
 import * as Tone from "tone";
 import { isRecordedSound, loadRecording, RecordingSynth } from "./recordings";
+import { restEffect, setResting, wakeSignal } from "./resting";
+import { FX_TYPES, MAX_FX_PER_CHAIN, fxType, isBypassed, movedFxPath, planFxEdit, type FxEdit, type FxPlan, type FxSetting } from "./fx";
 import { DRUM_INSTRUMENTS, INSTRUMENT_PRESETS, MEMBRANE_INSTRUMENTS, MONO_TYPES, type EffectConfig, type Patch, type SynthType } from "./presets";
 import { MAX_EXPANDED_STEPS, STEPS_PER_BAR, expandToBars, isValidMeter, meterOrThrow, parseSteps, stepFires, stepsPerBar, type Pattern, type Step, type Subdivision } from "./patterns";
 import { ModMatrix, type Automation, type Modulation, type ParamHandle } from "./modulation";
@@ -25,6 +27,8 @@ export interface TrackConfig {
   pattern: Pattern;
   /** Track-level FX chain (after the patch's own effects). */
   fx?: EffectConfig[];
+  /** This track's version of its patch's effects, once one has been changed here. */
+  patchFx?: EffectConfig[];
 }
 
 export interface Section {
@@ -54,6 +58,7 @@ interface Track {
   fxBudget: FxResourceUsage;
   /** Runtime node per entry of the addressable chain (<track>.fx.<i>); null where an unknown effect was skipped. */
   fxSlots: (Tone.ToneAudioNode | null)[];
+  /** How many entries of the addressable chain come from the patch. */
   patchFxCount: number;
   panner: Tone.Panner;
   channel: Tone.Volume;
@@ -90,6 +95,8 @@ export interface TrackState {
   fx: EffectConfig[];
   /** The track's own effects only: what setTrackFx replaces (round-trips; fx would duplicate the patch's). */
   trackFx: EffectConfig[];
+  /** Where the track's own effects start in `fx`. */
+  patchFxCount: number;
   rules: EvolveRule[];
   modCount: number;
 }
@@ -133,6 +140,39 @@ export interface SongFile {
   visuals?: string;
   /** Recorded tracks. The audio itself stays on the computer that recorded it. */
   audioTracks?: AudioTrack[];
+}
+
+/** One effect as a person or the producer sees it. */
+export interface FxView {
+  index: number;
+  type: string;
+  label: string;
+  from: "instrument" | "track" | "master";
+  bypassed: boolean;
+  settings: Array<{ name: string; value: number | string; options?: readonly (string | number)[] } & Partial<Omit<FxSetting, "value">>>;
+  /** Ids of modulations and automations moving one of its settings. */
+  movedBy: string[];
+}
+
+/** What an effects chain hangs between, so tracks and the master share one implementation. */
+interface FxHost {
+  configs: EffectConfig[];
+  nodes: (Tone.ToneAudioNode | null)[];
+  own: number;
+  original: EffectConfig[];
+  head: Tone.ToneAudioNode;
+  tail: Tone.ToneAudioNode;
+  synthType?: SynthType;
+}
+
+/** The effects the sound passes through. A bypassed one is left out entirely, so it costs nothing. */
+function inline(configs: readonly EffectConfig[], nodes: readonly (Tone.ToneAudioNode | null)[]): Tone.ToneAudioNode[] {
+  return nodes.filter((node, i): node is Tone.ToneAudioNode => node !== null && !isBypassed(configs[i]));
+}
+
+/** The effects a track's instrument brings, or the track's own version of them. */
+function patchEffects(config: Pick<TrackConfig, "instrument" | "patchFx">): EffectConfig[] {
+  return config.patchFx ?? (Object.hasOwn(INSTRUMENT_PRESETS, config.instrument) ? INSTRUMENT_PRESETS[config.instrument].effects : undefined) ?? [];
 }
 
 export interface EvolveEvent {
@@ -229,6 +269,8 @@ function isDistortionNode(node: unknown): boolean {
   return Boolean(node && typeof node === "object" && (node instanceof Tone.Distortion || (node as { name?: unknown }).name === "Distortion"));
 }
 
+const SWEEPING = new Set(["Chorus", "Phaser", "Tremolo", "Vibrato", "AutoFilter", "AutoPanner"]);
+
 function rangeFor(name: string, node?: unknown): [number, number] {
   const nodeName = node && typeof node === "object" && typeof (node as { name?: unknown }).name === "string" ? (node as { name: string }).name : "";
   if (name === "resonance" && (nodeName === "PluckSynth" || nodeName === "LowpassCombFilter" || node instanceof Tone.PluckSynth)) {
@@ -254,7 +296,6 @@ const MAX_SECTIONS = 128;
 const OUTPUT_WAIT_MS = 1500;
 const MAX_ARRANGEMENT = 512;
 const MAX_CUSTOM_PATCHES = 128;
-const MAX_FX_PER_CHAIN = 32;
 /** Engine-wide cap on live Tone effect nodes across all tracks and master bus. */
 export const MAX_TOTAL_EFFECTS = 192;
 /**
@@ -889,7 +930,13 @@ export class AudioEngine {
     return poly as unknown as SynthNode;
   }
 
+  /** A ready effect that spends nothing on knobs nobody is turning (see resting.ts). */
   private createEffect(fx: EffectConfig): Tone.ToneAudioNode | null {
+    const node = this.buildEffect(fx);
+    return node && restEffect(node);
+  }
+
+  private buildEffect(fx: EffectConfig): Tone.ToneAudioNode | null {
     const wet = (node: { wet?: Tone.Signal<"normalRange"> }) => {
       if (typeof fx.wet === "number" && Number.isFinite(fx.wet) && node.wet) node.wet.value = Math.max(0, Math.min(1, fx.wet));
     };
@@ -1147,6 +1194,8 @@ export class AudioEngine {
       }
     }
     const safeEffects = sanitizeFxList(patch.effects);
+    // Redesigning a patch's effects replaces what individual tracks had changed about the old ones.
+    const redesigned = JSON.stringify(existing?.effects ?? []) !== JSON.stringify(safeEffects);
     const affectedTracks = [...this.tracks.values()].filter((track) => track.config.instrument === id);
     if (affectedTracks.length > 0) {
       const patchUsage = fxResourceUsage(safeEffects, patch.type);
@@ -1181,7 +1230,7 @@ export class AudioEngine {
       this.budgetExcludeTrackIds = pendingIds;
       try {
         for (const track of affectedTracks) {
-          this.rebuildTrack(track.config);
+          this.rebuildTrack(redesigned ? { ...track.config, patchFx: undefined } : track.config);
           pendingIds.delete(track.config.id);
           rebuiltTracks.push(track.config);
         }
@@ -1234,7 +1283,7 @@ export class AudioEngine {
     }
     this.masterFx.forEach((n) => n.dispose());
     this.master.disconnect();
-    const path: Tone.ToneAudioNode[] = [this.master, ...nodes, this.limiter];
+    const path: Tone.ToneAudioNode[] = [this.master, ...inline(safeChain, slots), this.limiter];
     for (let i = 0; i < path.length - 1; i++) path[i].connect(path[i + 1]);
     this.master.connect(this.analyser!);
     if (this.analyserNode) Tone.connect(this.master, this.analyserNode);
@@ -1250,8 +1299,169 @@ export class AudioEngine {
   setTrackFx(id: string, chain: EffectConfig[]): TrackState {
     const track = this.tracks.get(id);
     if (!track) throw new Error(`no track "${id}"`);
-    this.rebuildTrack({ ...track.config, fx: chain });
+    const { configs, own } = this.fxHost(id);
+    const next = sanitizeFxList(chain);
+    // Effects that did not change keep running, so only what is new is heard to change.
+    const slots = [...configs.slice(0, own), ...next].map((config, i) => ({ config, from: i < configs.length && JSON.stringify(config) === JSON.stringify(configs[i]) ? i : null }));
+    this.applyFxPlan(id, { slots, own }, true);
     return this.trackState(this.tracks.get(id)!);
+  }
+
+  // --- Live chain editing ---
+  private fxHost(target: string): FxHost {
+    if (!this.started) throw new Error("engine not started");
+    if (target === "master") return { configs: this.masterFxConfig, nodes: this.masterFxSlots, own: 0, original: [], head: this.master, tail: this.limiter };
+    const track = this.tracks.get(target);
+    if (!track) throw new Error(this.deck.tracks.some((item) => item.id === target) ? `"${target}" is a recorded track, and those do not have effects yet` : `no track "${target}"`);
+    const preset = Object.hasOwn(INSTRUMENT_PRESETS, track.config.instrument) ? INSTRUMENT_PRESETS[track.config.instrument] : undefined;
+    return {
+      configs: [...patchEffects(track.config), ...(track.config.fx ?? [])],
+      nodes: track.fxSlots, own: track.patchFxCount, original: preset?.effects ?? [], head: track.synth, tail: track.panner, synthType: preset?.type,
+    };
+  }
+
+  private commitFx(target: string, configs: EffectConfig[], own: number): void {
+    if (target === "master") {
+      this.masterFxConfig = configs;
+      return;
+    }
+    const track = this.tracks.get(target)!;
+    const { patchFx: _was, ...config } = track.config;
+    const patch = configs.slice(0, own);
+    // Only a track that differs from its instrument carries its own copy.
+    const same = JSON.stringify(patch) === JSON.stringify(patchEffects(config));
+    track.config = { ...config, fx: configs.slice(own), ...(same ? {} : { patchFx: patch }) };
+    track.patchFxCount = own;
+  }
+
+  /**
+   * Change one thing in a running chain ("master" or a track id). The instrument
+   * and every untouched effect keep playing. Returns the ids of modulations and
+   * automations dropped because the effect they moved is gone.
+   */
+  editFx(target: string, edit: FxEdit): string[] {
+    const host = this.fxHost(target);
+    return this.applyFxPlan(target, planFxEdit(host.configs, host.own, edit, host.original));
+  }
+
+  private applyFxPlan(target: string, plan: FxPlan, keepPaths = false): string[] {
+    const host = this.fxHost(target);
+    const configs = plan.slots.map((slot) => slot.config);
+    const budget = fxResourceUsage(configs, host.synthType);
+    this.assertEffectBudget(budget, target === "master" ? { excludeMaster: true } : { excludeTrackId: target });
+    const made: Tone.ToneAudioNode[] = [];
+    const turns: Array<{ index: number; name: string; value: number }> = [];
+    const changed: string[] = [];
+    const rebuilt = new Set<number>();
+    const nodes: (Tone.ToneAudioNode | null)[] = [];
+    try {
+      plan.slots.forEach(({ config, from }, index) => {
+        const old = from === null ? undefined : host.configs[from];
+        const node = from === null ? null : host.nodes[from];
+        const names = old ? [...new Set([...Object.keys(old), ...Object.keys(config)])].filter((name) => name !== "bypass" && old[name] !== config[name]) : [];
+        changed.push(...names.map((name) => `${target}.fx.${index}.${name}`));
+        const live = names.map((name) => {
+          const value = config[name];
+          const handle = node && typeof value === "number" ? this.nodeHandle("", node, [name]) : null;
+          return handle && (value as number) >= handle.min && (value as number) <= handle.max ? { index, name, value: value as number } : null;
+        });
+        // Switching an effect back on starts it fresh: the old one stopped mid-echo.
+        const woken = old !== undefined && isBypassed(old) && !isBypassed(config);
+        if (node && !woken && live.every((turn) => turn !== null)) {
+          turns.push(...live);
+          nodes.push(node);
+          return;
+        }
+        const fresh = this.createEffect(config);
+        if (fresh) made.push(fresh);
+        rebuilt.add(index);
+        nodes.push(fresh);
+      });
+    } catch (err) {
+      made.forEach((node) => node.dispose());
+      throw err;
+    }
+
+    const before = [host.head, ...inline(host.configs, host.nodes), host.tail];
+    const after = [host.head, ...inline(configs, nodes), host.tail];
+    const joined = (line: Tone.ToneAudioNode[], a: Tone.ToneAudioNode, b: Tone.ToneAudioNode) => line.some((node, i) => node === a && line[i + 1] === b);
+    after.slice(0, -1).forEach((node, i) => { if (!joined(before, node, after[i + 1])) node.connect(after[i + 1]); });
+    before.slice(0, -1).forEach((node, i) => { if (!joined(after, node, before[i + 1])) node.disconnect(before[i + 1]); });
+
+    if (target === "master") {
+      this.masterFx = nodes.filter((node) => node !== null);
+      this.masterFxSlots = nodes;
+      this.masterFxBudget = budget;
+    } else {
+      const track = this.tracks.get(target)!;
+      track.effects = nodes.filter((node) => node !== null);
+      track.fxSlots = nodes;
+      track.fxBudget = budget;
+    }
+    this.commitFx(target, configs, plan.own);
+
+    // Whatever was pointed at an effect follows it to its new place.
+    const moved = new Map(plan.slots.flatMap(({ from }, index) => (from === null ? [] : [[from, index] as const])));
+    const follow = (path: string) => movedFxPath(path, target, moved);
+    const edits = [...this.parameterEdits].flatMap(([path, value]): [string, number][] => {
+      const next = follow(path);
+      return next === null || changed.includes(next) ? [] : [[next, value]];
+    });
+    this.parameterEdits = new Map(edits);
+    let dropped: string[] = [];
+    if (!keepPaths) {
+      dropped = this.mods.retarget(follow);
+      for (const track of this.tracks.values()) {
+        track.rules = track.rules.map((rule) => ({
+          ...rule,
+          ops: rule.ops.flatMap((op): typeof rule.ops => {
+            if (op.type !== "param_walk") return [op];
+            const path = follow(op.path);
+            return path === null ? [] : [{ ...op, path }];
+          }),
+        }));
+      }
+    }
+    for (const node of host.nodes) if (node && !nodes.includes(node)) node.dispose();
+    this.mods.invalidate();
+    for (const { index, name, value } of turns) this.resolveParam(`${target}.fx.${index}.${name}`)?.set(value, 0.03);
+    // Finer edits than the chain records (say an inner filter) carry over to a rebuilt effect.
+    for (const [path, value] of edits) {
+      const [owner, section, index] = path.split(".");
+      if (owner === target && section === "fx" && rebuilt.has(Number(index))) this.resolveParam(path)?.set(value, 0);
+    }
+    this.emitChange();
+    return dropped;
+  }
+
+  /** A chain with every setting, its range and what is moving it. */
+  getFx(target: string): FxView[] {
+    const { configs, own } = this.fxHost(target);
+    const movers = [...this.mods.list(), ...this.mods.automations.values()];
+    return configs.map((config, index) => {
+      const type = fxType(config.type);
+      const spec = type ? FX_TYPES[type] : null;
+      return {
+        index,
+        type: type ?? String(config.type),
+        label: spec?.label ?? String(config.type),
+        from: target === "master" ? "master" : index < own ? "instrument" : "track",
+        bypassed: isBypassed(config),
+        settings: spec ? [
+          ...Object.entries(spec.choices ?? {}).map(([name, options]) => ({ name, value: (config[name] ?? (name === "filterType" ? config.mode : undefined) ?? options[0]) as string | number, options })),
+          ...Object.entries(spec.settings).map(([name, spec]) => ({ ...spec, name, value: (config[name] ?? spec.value) as string | number })),
+        ] : [],
+        movedBy: movers.filter((mover) => mover.target.startsWith(`${target}.fx.${index}.`)).map((mover) => mover.id),
+      };
+    });
+  }
+
+  /** Keep a turned knob with the song, so saving and reopening sounds the same. */
+  private rememberFxSetting(target: string, index: number, name: string, value: number): void {
+    const configs = target === "master" ? this.masterFxConfig : this.fxHost(target).configs;
+    const type = fxType(configs[index]?.type);
+    if (!type || !Object.hasOwn(FX_TYPES[type].settings, name)) return;
+    this.commitFx(target, configs.map((config, i) => (i === index ? { ...config, [name]: value } : config)), target === "master" ? 0 : this.tracks.get(target)!.patchFxCount);
   }
 
   // --- Parameter graph ---
@@ -1304,12 +1514,15 @@ export class AudioEngine {
       min,
       max,
       unit,
+      wake: () => wakeSignal(sig),
       get: () => sig.value as number,
       set: (v, ramp) => {
         if (!Number.isFinite(v)) return;
         const clamped = Math.max(min, Math.min(max, v));
         const c = integer ? Math.round(clamped) : clamped;
-        if (!integer && ramp && Number.isFinite(ramp) && ramp > 0 && typeof sig.rampTo === "function") sig.rampTo(c, Math.min(ramp, 30));
+        const smooth = !integer && ramp && Number.isFinite(ramp) && ramp > 0 ? Math.min(ramp, 30) : 0;
+        if (setResting(sig, c, smooth)) { /* written straight to the audio parameters */ }
+        else if (smooth && typeof sig.rampTo === "function") sig.rampTo(c, smooth);
         else sig.value = c;
         mirror?.(c);
       },
@@ -1335,7 +1548,8 @@ export class AudioEngine {
     if (isGateNode(node) && rest.length === 1 && leaf === "smoothing") return null;
     if (isAutoWahNode(node) && rest.length === 1 && leaf === "follower") return null;
     if (leaf === "maxPolyphony" || leaf === "count") return null;
-    const [min, max] = rangeFor(leaf, node);
+    // On these effects "frequency" is how fast they sweep, not a pitch.
+    const [min, max] = leaf === "frequency" && rest.length === 1 && SWEEPING.has(node.name) ? [0.01, 40] : rangeFor(leaf, node);
     const integer = INTEGER_PARAMS.has(leaf);
     // 1. Direct object walk for Signals/Params (e.g. filter.frequency, wet, feedback, detune).
     let obj: unknown = node;
@@ -1451,6 +1665,7 @@ export class AudioEngine {
       // Index aliases address the same node. Store one key for each real parameter.
       const tail = path.slice(target.length + section.length + index.length + 3);
       this.parameterEdits.set(`${target}.fx.${Number(index)}.${tail}`, c);
+      if (this.started) this.rememberFxSetting(target, Number(index), tail, c);
     }
     this.emitChange();
     return c;
@@ -1507,14 +1722,16 @@ export class AudioEngine {
     const safeVolume = clampFinite(config.volume, -8, -60, 6);
     const safePan = clampFinite(config.pan, 0, -1, 1);
     const safeFx = sanitizeFxList(config.fx);
-    const normalizedConfig: TrackConfig = { ...config, volume: safeVolume, pan: safePan, fx: safeFx };
+    const { patchFx: rawPatchFx, ...rest } = config;
+    const normalizedConfig: TrackConfig = { ...rest, volume: safeVolume, pan: safePan, fx: safeFx, ...(Array.isArray(rawPatchFx) ? { patchFx: sanitizeFxList(rawPatchFx) } : {}) };
+    const patchFx = patchEffects(normalizedConfig);
     const existing = this.tracks.get(config.id);
     const seed = existing?.seed ?? config.pattern.notes.map((s) => ({ ...s }));
     const rules = existing?.rules ?? [];
     const existingIndex = existing ? [...this.tracks.keys()].indexOf(config.id) : -1;
     const resume = existing && { stepIndex: existing.stepIndex, nextTick: existing.nextTick, subdivision: existing.config.pattern.subdivision ?? "16n" };
     const preset = Object.hasOwn(INSTRUMENT_PRESETS, config.instrument) ? INSTRUMENT_PRESETS[config.instrument] : undefined;
-    const incomingFxBudget = fxResourceUsage([...(preset?.effects ?? []), ...safeFx], preset?.type);
+    const incomingFxBudget = fxResourceUsage([...patchFx, ...safeFx], preset?.type);
     const excludeTrackIds = this.budgetExcludeTrackIds ? new Set(this.budgetExcludeTrackIds) : undefined;
     if (existing && excludeTrackIds) excludeTrackIds.add(config.id);
     this.assertEffectBudget(incomingFxBudget, excludeTrackIds ? { excludeTrackIds } : { excludeTrackId: existing ? config.id : undefined });
@@ -1533,14 +1750,12 @@ export class AudioEngine {
     const synth = this.createSynth(config.instrument);
     const effects: Tone.ToneAudioNode[] = [];
     const fxSlots: (Tone.ToneAudioNode | null)[] = [];
-    let patchFxCount = 0;
     try {
-      for (const fx of preset?.effects ?? []) {
+      for (const fx of patchFx) {
         const node = this.createEffect(fx);
         fxSlots.push(node);
         if (node) effects.push(node);
       }
-      patchFxCount = effects.length;
       for (const fx of safeFx) {
         const node = this.createEffect(fx);
         fxSlots.push(node);
@@ -1556,7 +1771,7 @@ export class AudioEngine {
     const channel = new Tone.Volume(safeVolume);
     const meter = new Tone.Meter({ normalRange: true, smoothing: 0.3 });
     channel.connect(meter);
-    const chain: Tone.ToneAudioNode[] = [synth, ...effects, panner, channel];
+    const chain: Tone.ToneAudioNode[] = [synth, ...inline([...patchFx, ...safeFx], fxSlots), panner, channel];
     for (let i = 0; i < chain.length - 1; i++) chain[i].connect(chain[i + 1]);
     channel.connect(this.master);
 
@@ -1572,7 +1787,7 @@ export class AudioEngine {
       effects,
       fxBudget: incomingFxBudget,
       fxSlots,
-      patchFxCount,
+      patchFxCount: patchFx.length,
       panner,
       channel,
       meter,
@@ -1821,6 +2036,7 @@ export class AudioEngine {
       pan: safePan,
       pattern: { ...track.config.pattern, ...(updates.pattern ?? {}) },
     };
+    if (updates.instrument && updates.instrument !== track.config.instrument) delete config.patchFx;
     if (updates.notes) config.pattern = { ...config.pattern, notes: updates.notes };
 
     const needsRebuild =
@@ -1894,8 +2110,10 @@ export class AudioEngine {
       pattern: t.current,
       stepCount: t.current.notes.length,
       // The addressable chain: patch effects first, then track effects (<track>.fx.<index>).
-      fx: [...(Object.hasOwn(INSTRUMENT_PRESETS, t.config.instrument) ? (INSTRUMENT_PRESETS[t.config.instrument].effects ?? []) : []), ...(t.config.fx ?? [])],
-      trackFx: [...(t.config.fx ?? [])],
+      // Copies, because the UI store merges each update into the objects it was last given.
+      fx: [...patchEffects(t.config), ...(t.config.fx ?? [])].map((fx) => ({ ...fx })),
+      trackFx: (t.config.fx ?? []).map((fx) => ({ ...fx })),
+      patchFxCount: t.patchFxCount,
       // Shallow copies so the UI store sees `fired` counters change.
       rules: t.rules.map((r) => ({ ...r })),
       modCount: this.mods.list().filter((m) => m.target.startsWith(`${t.config.id}.`) || (m.source.type === "follower" && m.source.track === t.config.id)).length,
@@ -2285,7 +2503,7 @@ export class AudioEngine {
     const sections = [...this.sections.values()].map((s) => ({ id: s.id, name: s.name, bars: s.bars, timeSignature: s.timeSignature, bpm: s.bpm, trackIds: Object.keys(s.trackPatterns) }));
     const customPatches = Object.entries(INSTRUMENT_PRESETS)
       .filter(([, p]) => p.custom)
-      .map(([id, p]) => ({ id, type: p.type, effects: p.effects ?? [] }));
+      .map(([id, p]) => ({ id, type: p.type, effects: (p.effects ?? []).map((fx) => ({ ...fx })) }));
     return {
       ...this.deck.state(),
       bpm: this.bpm,
@@ -2301,7 +2519,7 @@ export class AudioEngine {
       currentBar: this.currentBar,
       totalBars: this.totalBars,
       customPatches,
-      masterFx: this.masterFxConfig,
+      masterFx: this.masterFxConfig.map((fx) => ({ ...fx })),
       modulations: this.mods.list(),
       automations: [...this.mods.automations.values()],
       macros: Object.fromEntries(this.mods.macros),
@@ -2363,7 +2581,7 @@ export class AudioEngine {
     const rawTracks = Array.isArray(song.tracks) ? song.tracks.slice(0, MAX_TRACKS) : [];
     const tracks = rawTracks.map((t) => {
       if (!t || typeof t !== "object" || Array.isArray(t)) throw new Error("song track entry must be an object");
-      const { muted, solo, rules, seed, id, name, instrument, volume, pan, fx, pattern } = t as Partial<SongFile["tracks"][number]>;
+      const { muted, solo, rules, seed, id, name, instrument, volume, pan, fx, patchFx, pattern } = t as Partial<SongFile["tracks"][number]>;
       if (!isSafeEngineKey(id) || id === "bpm" || id === "master") {
         throw new Error(`invalid track id "${String(id)}"`);
       }
@@ -2386,6 +2604,7 @@ export class AudioEngine {
           volume: clampFinite(volume, -8, -60, 6),
           pan: clampFinite(pan, 0, -1, 1),
           fx: sanitizeFxList(fx),
+          ...(Array.isArray(patchFx) ? { patchFx: sanitizeFxList(patchFx) } : {}),
           pattern: { subdivision, notes: parsedNotes },
         },
       };
@@ -2408,7 +2627,7 @@ export class AudioEngine {
         !customPatch && Object.hasOwn(INSTRUMENT_PRESETS, config.instrument) && INSTRUMENT_PRESETS[config.instrument].custom !== true
           ? INSTRUMENT_PRESETS[config.instrument]
           : undefined;
-      const patchFx = customPatch?.effects ?? builtinPreset?.effects;
+      const patchFx = config.patchFx ?? customPatch?.effects ?? builtinPreset?.effects;
       const synthType = customPatch?.type ?? builtinPreset?.type;
       const u = fxResourceUsage([...(patchFx ?? []), ...(config.fx ?? [])], synthType);
       totalImportFx.effects += u.effects;

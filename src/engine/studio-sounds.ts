@@ -687,34 +687,49 @@ function struck(shape: { seconds: number; operators: Operator[]; width: number; 
   };
 }
 
-/** Voices singing "ah": harmonics shaped by the mouth, each singer slightly out with the others. */
+/**
+ * A choir that breathes: men below and women above, each singer with their own
+ * vibrato and swell, all moving slowly between a closed "oo" and an open "oh".
+ */
 function choir(rate: number, note: number, strength: number, random: () => number): Rendered {
-  const seam = new Seam(rate, note, 1.2, 4), out = seam.make();
-  const mouth = (f: number) => [[730, 110, 1], [1150, 130, 0.55], [2800, 210, 0.22], [3500, 260, 0.13]]
-    .reduce((sum, [at, width, gain]) => sum + gain / (1 + ((f - at) / width) ** 2), 0.035);
-  const size = 2048, cycle = new Float64Array(size + 1);
-  for (let singer = 0; singer < 6; singer++) {
-    // One cycle of this singer's voice, then sung with their own vibrato.
-    cycle.fill(0);
-    for (let h = 1; h <= 28 && h * seam.base < 8500; h++) {
-      const gain = (mouth(h * seam.base * (0.96 + 0.016 * singer)) / h ** 0.55) * (h > 6 ? 0.5 + 0.5 * strength : 1), start = random();
-      for (let i = 0; i <= size; i++) cycle[i] += sine((h * i) / size + start) * gain;
-    }
-    const pan = 0.08 + 0.84 * (singer / 5), left = Math.cos((pan * Math.PI) / 2), right = Math.sin((pan * Math.PI) / 2);
-    const step = seam.pitch(cents((random() - 0.5) * 17)) / rate, slow = seam.slow(18 + singer) / rate;
-    const depth = (seam.base / (TAU * 5)) * 0.0045 * (0.6 + random()), turn = random(), begin = random();
+  const seam = new Seam(rate, note, 1, 4), out = seam.make();
+  const vowel = (formants: number[][], floor: number) => (f: number) => formants.reduce((sum, [at, width, gain]) => sum + gain / (1 + ((f - at) / width) ** 2), floor);
+  const closed = vowel([[330, 130, 1], [760, 130, 0.3], [2500, 280, 0.08]], 0.018), open = vowel([[520, 170, 1], [980, 170, 0.5], [2650, 320, 0.34], [3400, 380, 0.22]], 0.045);
+  const size = 2048, singers = 10;
+  for (let singer = 0; singer < singers; singer++) {
+    // Every third singer is an octave down, unless that would crowd the bass.
+    const low = singer % 3 === 1 && seam.base > 150, ratio = low ? 0.5 : 1, pitch = seam.base * ratio, mouth = (low ? 1.12 : 0.93) + 0.02 * (singer % 4);
+    const shapes = [closed, open].map((shape) => {
+      const cycle = new Float64Array(size + 1);
+      for (let h = 1; h <= 40 && h * pitch < 7500; h++) {
+        const gain = (shape(h * pitch * mouth) + (h === 1 ? 0.22 : 0)) / h ** 0.62 * (h * pitch > 1800 ? 0.4 + 0.6 * strength : 1), start = (h * h * 0.31 + singer * 0.17) % 1;
+        for (let i = 0; i <= size; i++) cycle[i] += sine((h * i) / size + start) * gain;
+      }
+      return cycle;
+    });
+    const pan = 0.04 + 0.92 * (((singer * 7) % singers) / (singers - 1)), left = Math.cos((pan * Math.PI) / 2), right = Math.sin((pan * Math.PI) / 2);
+    const step = seam.pitch(ratio * cents((random() - 0.5) * 24)) / rate, slow = seam.slow(17 + (singer % 7)) / rate, turning = seam.slow(1 + (singer % 2)) / rate;
+    const depth = (pitch / (TAU * 5)) * 0.004 * (0.5 + random()), turn = random(), begin = random(), swell = random(), when = random() * 0.25;
+    let level = 1, morph = 0;
     for (let i = 0; i < out.left.length; i++) {
-      const at = wrap(step * i + begin + depth * sine(slow * (i - seam.start) + turn)) * size, k = at | 0;
-      const value = cycle[k] + (cycle[k + 1] - cycle[k]) * (at - k);
+      const from = i - seam.start;
+      if (i % CONTROL === 0) {
+        // The section opens and closes together, with each singer a little early or late.
+        morph = 0.42 + 0.38 * sine(turning * from + when);
+        level = (low ? 0.6 : 1) * (0.78 + 0.22 * sine(seam.slow(2 + (singer % 3)) / rate * from + swell));
+      }
+      const at = wrap(step * i + begin + depth * sine(slow * from + turn)) * size, k = at | 0, part = at - k;
+      const one = shapes[0][k] + (shapes[0][k + 1] - shapes[0][k]) * part, two = shapes[1][k] + (shapes[1][k + 1] - shapes[1][k]) * part;
+      const value = (one * (1 - morph) + two * morph) * level;
       out.left[i] += value * left;
       out.right[i] += value * right;
     }
   }
-  const breath = [new Filter(rate, 3600, 0.7), new Filter(rate, 4200, 0.7)];
+  const breath = [new Filter(rate, 3000, 0.6), new Filter(rate, 3700, 0.6)];
   for (let i = 0; i < out.left.length; i++) {
-    const level = rise(i / rate, 0.42);
-    out.left[i] = (out.left[i] + breath[0].run(random() * 2 - 1).band * 0.09) * level;
-    out.right[i] = (out.right[i] + breath[1].run(random() * 2 - 1).band * 0.09) * level;
+    const level = rise(i / rate, 0.28);
+    out.left[i] = (out.left[i] + breath[0].run(random() * 2 - 1).band * 0.07) * level;
+    out.right[i] = (out.right[i] + breath[1].run(random() * 2 - 1).band * 0.07) * level;
   }
   return closeSeam(out, rate);
 }
@@ -893,7 +908,8 @@ export const STUDIO_SOUNDS = {
 
   // Pads
   "studio-pad-warm": held(-19, 0.9, MIDDLE, analog({ lead: 1.3, loop: 4, voices: 5, detune: 10, width: 1, second: { ratio: 2, gain: 0.28, voices: 2, detune: 8 }, sub: 0.16, attack: 0.4, sustain: 1, decay: 1, cutoff: 1750, open: 1, close: 1, track: 0.4, drift: 0.5, turns: 1, air: 0.012, cut: 120 })),
-  "studio-pad-choir": held(-19, 0.9, MIDDLE, choir),
+  "studio-pad-choir": held(-19, 0.7, MIDDLE, choir),
+  "studio-pad-dusk": held(-19, 0.6, MIDDLE, analog({ lead: 0.9, loop: 4, voices: 5, detune: 15, width: 1, second: { ratio: 0.5, gain: 0.5, voices: 2, detune: 7 }, attack: 0.14, sustain: 0.85, decay: 0.5, cutoff: 900, open: 1.7, close: 0.35, track: 0.35, resonance: 0.5, drift: 0.85, turns: 1, drive: 1.3, air: 0.02, cut: 110 })),
   "studio-pad-glass": held(-19, 1.1, HIGH, additive({ lead: 1.1, loop: 4, attack: 0.3, width: 0.7, swirl: 0.08, partials: [
     { ratio: 1, gain: 0.7, detune: 5 }, { ratio: 2, gain: 0.34, detune: 6, wobble: 0.5 }, { ratio: 3, gain: 0.17, detune: 5, wobble: 0.8 }, { ratio: 4, gain: 0.13, detune: 7, wobble: 0.9 }, { ratio: 6, gain: 0.13, detune: 6, wobble: 1 }, { ratio: 8, gain: 0.11, detune: 6, wobble: 1 }, { ratio: 12, gain: 0.09, detune: 5, wobble: 1 }, { ratio: 16, gain: 0.07, detune: 4, wobble: 1 }, { ratio: 24, gain: 0.05, detune: 3, wobble: 1 },
   ] })),

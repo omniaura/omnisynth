@@ -67,7 +67,8 @@ export const STUDIO_PATCHES: LibraryPatch[] = [
   studio("supersaw", "chords", -4, [3, 5], "Huge detuned saw stack, wide and bright", "trance edm future-bass pop anthem", { effects: hall(0.18, 2.4), grid: "8n" }),
   studio("brass", "chords", -7, [3, 4], "Warm eighties synth brass", "synthwave pop retro brass", { effects: room(0.16), grid: "8n" }),
   studio("pad-warm", "pad", -10, [3, 5], "Slow, wide analog pad", "ambient house pop warm lush", { effects: hall(0.24), grid: "4n" }),
-  studio("pad-choir", "pad", -10, [3, 5], "Soft choir of many voices", "ambient cinematic vocal choir", { effects: hall(0.28), grid: "4n" }),
+  studio("pad-choir", "pad", -8, [3, 5], "Choir that breathes, moving between oo and oh", "ambient cinematic vocal choir trap", { effects: hall(0.28), grid: "4n" }),
+  studio("pad-dusk", "pad", -8, [3, 4], "Dark analog pad that slowly opens and closes", "trap rap drill rnb dark moody cinematic lofi", { effects: hall(0.22, 2.6), grid: "4n" }),
   studio("pad-glass", "pad", -9, [3, 5], "Clear, shimmering glass pad", "ambient cinematic airy bright", { effects: hall(0.28), grid: "4n" }),
   // Leads, plucks and bells
   studio("lead-ember", "lead", -10, [4, 5], "Warm twin-saw lead with a soft pluck at the front", "synthwave pop trance hook warm", { effects: [...echo(0.17), ...room(0.18, 2)], note: "One note at a time; a step's slide glides into it" }),

@@ -169,7 +169,8 @@ test("set_song_title is the same action for the producer and the CLI, and round-
 test("model titles become one plain line", () => {
   assert.equal(cleanTitle(' "Laminate\n Cathedral" '), "Laminate Cathedral");
   assert.equal(cleanTitle('"Laminate Cathedral'), "Laminate Cathedral");
-  assert.equal(cleanTitle("**Glass Harbor**"), "Glass Harbor");
+  for (const wrapped of ["**Glass Harbor**", '**"Glass Harbor"**', '"**Glass Harbor**"', "“Glass Harbor”"]) assert.equal(cleanTitle(wrapped), "Glass Harbor");
+  for (const kept of ["“A” and “B”", '"A" and "B"', "‘Til Dawn", "Rain_"]) assert.equal(cleanTitle(kept), kept);
   assert.equal(cleanTitle("abc\u202edef"), "abcdef");
   assert.equal(cleanTitle("x".repeat(200)).length, 80);
   for (const empty of ["Untitled", " untitled ", "", null, 4]) assert.equal(cleanTitle(empty), "");

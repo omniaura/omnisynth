@@ -185,4 +185,15 @@ test("songToMidi bounds examined steps/chord notes, guards prototype lookups, an
   }));
   assert.ok(read(fracMidi).length >= 2);
   assert.ok(Date.now() - startedFrac < 1000, "fractional bars must not cause unbounded conductor loop");
+
+  // 5. Valid short arrangement (< 0.25 beats, e.g., 1 bar of 1/32 = 0.125 beats) still repeats across an audio clip.
+  const shortMeterMidi = songToMidi(song({
+    timeSignature: [1, 32],
+    arrangement: ["pulse"],
+    sections: [{ id: "pulse", name: "Pulse", bars: 1, timeSignature: [1, 32], trackPatterns: {} }],
+    tracks: [{ id: "kick", name: "Kick", instrument: "kick-909", pattern: { subdivision: "32n", notes: [hit()] } }],
+    audioTracks: [{ id: "voice", clips: [{ id: "c1", take: "t1", start: 0, offset: 0, duration: 0.5 }] }],
+  }));
+  const [, shortKick] = read(shortMeterMidi);
+  assert.ok(shortKick.filter((e) => e.kind === "on").length >= 4, "short valid 1/32 arrangement must repeat across audio clip");
 });

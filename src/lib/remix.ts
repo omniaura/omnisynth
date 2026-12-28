@@ -86,23 +86,26 @@ export const canChangeTune = (song: RemixSong) => song.tracks.some(leads(song));
 
 const hits = (bar: Step[]) => bar.map((step) => step.rest ? "." : "x").join("");
 const bars = (steps: Step[]) => Array.from({ length: Math.ceil(steps.length / BAR) }, (_, index) => Array.from({ length: BAR }, (_, i) => steps[(index * BAR + i) % steps.length]));
-const MAX_REMIX_BARS = 512;
+const MAX_REMIX_BARS_PER_PASS = 512;
+const MAX_REMIX_SECTIONS = 128;
 
 /** Run one change over the loop and every section, leaving silent bars silent. */
 function over(song: RemixSong, change: (track: RemixTrack, bar: Step[], index: number, patternOf: (track: RemixTrack) => Step[]) => Step[], applies: (track: RemixTrack) => boolean): Remix {
   if (!isFourFourSong(song)) return { base: {}, sections: {} };
-  let barBudget = MAX_REMIX_BARS;
-  const pass = (patternOf: (track: RemixTrack) => Step[], only: (track: RemixTrack) => boolean) => Object.fromEntries(song.tracks.filter((track) => track.subdivision === "16n" && applies(track) && only(track)).map((track) => {
-    const steps = patternOf(track);
-    return [track.id, bars(steps).flatMap((bar, index) => {
-      if (!bar.some((step) => !step.rest) || barBudget <= 0) return bar;
-      barBudget--;
-      return change(track, bar, index, patternOf);
-    })];
-  }));
+  const pass = (patternOf: (track: RemixTrack) => Step[], only: (track: RemixTrack) => boolean) => {
+    let barBudget = MAX_REMIX_BARS_PER_PASS;
+    return Object.fromEntries(song.tracks.filter((track) => track.subdivision === "16n" && applies(track) && only(track)).map((track) => {
+      const steps = patternOf(track);
+      return [track.id, bars(steps).flatMap((bar, index) => {
+        if (!bar.some((step) => !step.rest) || barBudget <= 0) return bar;
+        barBudget--;
+        return change(track, bar, index, patternOf);
+      })];
+    }));
+  };
   return {
     base: pass((track) => track.notes, (track) => track.notes.length > 0),
-    sections: Object.fromEntries(song.sections.map((section) => [section.id, pass((track) => sectionPattern(section, track.id) ?? track.notes, (track) => Boolean(sectionPattern(section, track.id)?.length))])),
+    sections: Object.fromEntries(song.sections.slice(0, MAX_REMIX_SECTIONS).map((section) => [section.id, pass((track) => sectionPattern(section, track.id) ?? track.notes, (track) => Boolean(sectionPattern(section, track.id)?.length))])),
   };
 }
 

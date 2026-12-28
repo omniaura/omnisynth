@@ -1,4 +1,4 @@
-import { layout } from "../../shared/audio-track";
+import { layout, tempoOf } from "../../shared/audio-track";
 import { songBeats, songShape, songToMidi } from "../../shared/midi";
 import { bridge } from "../agent/client";
 import { engine, type SongFile } from "../engine/engine";
@@ -61,6 +61,32 @@ export function withEnding(song: SongFile, beats: number): SongFile {
   };
 }
 
+/**
+ * Effective export beat length after `withEnding` caps repeated arrangements,
+ * while preserving the full extent of any audible recorded audio tracks.
+ */
+export function exportDurationBeats(song: SongFile, ending: SongFile, requestedBeats: number): number {
+  if (ending === song || !song.arrangement.length) return requestedBeats;
+  const { length } = layout(songShape(song));
+  if (!length) return requestedBeats;
+  const repeats = Math.max(1, Math.floor((ending.arrangement.length - 1) / song.arrangement.length));
+  const arrangedBeats = repeats * length;
+  let audioExtent = 0;
+  const { voices } = audible(song);
+  if (voices.length && song.audioTracks?.length) {
+    const voiceSet = new Set(voices);
+    const tempo = tempoOf(songShape(song), song.bpm);
+    for (const track of song.audioTracks) {
+      if (!voiceSet.has(track.id)) continue;
+      for (const clip of track.clips) {
+        const end = tempo.end(clip.start, clip.duration);
+        if (Number.isFinite(end) && end > audioExtent) audioExtent = end;
+      }
+    }
+  }
+  return Math.max(Math.min(requestedBeats, arrangedBeats), Math.min(requestedBeats, audioExtent));
+}
+
 export async function exportSongAs(kind: "mix" | "stems"): Promise<string | null> {
   const desktop = bridge();
   if (!desktop) throw new Error("Export needs the OmniSynth desktop app.");
@@ -74,7 +100,8 @@ export async function exportSongAs(kind: "mix" | "stems"): Promise<string | null
   const loop = layout(songShape(song)).length;
   const beats = song.arrangement.length || voices.length ? songBeats(song) : loop * Math.max(1, Math.ceil(64 / loop));
   const ending = withEnding(song, beats);
-  const seconds = engine.deck.tempo().seconds(0, beats) + (ending === song ? 0 : RING_SECONDS);
+  const effectiveBeats = exportDurationBeats(song, ending, beats);
+  const seconds = engine.deck.tempo().seconds(0, effectiveBeats) + (ending === song ? 0 : RING_SECONDS);
   return desktop.files.exportSong({
     kind, name: store.songName(), seconds, fade: ending === song ? 0.05 : 1, song: only(ending, parts, false),
     parts: song.tracks.filter((track) => parts.includes(track.id)).map((track) => ({ name: track.name, song: kind === "stems" ? only(ending, [track.id], true) : only(ending, [], true) })),

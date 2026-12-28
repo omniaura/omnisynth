@@ -166,4 +166,6 @@ test("remix resists prototype-key track IDs, pitchless section bars, and large m
   const largeRes = changeTune(largeSong, () => 0.25);
   assert.ok(Object.keys(largeRes.base).length === 1);
   assert.ok(Date.now() - started < 1500, "changeTune must finish quickly on 64-track / 64-section songs");
+  // Base budget must not starve later sections: the final section (sec-63) must still be remixed.
+  assert.notDeepEqual(largeRes.sections["sec-63"]?.t0, hugeNotes, "final section must be remixed without budget starvation");
 });

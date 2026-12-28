@@ -4,7 +4,8 @@
  *   node scripts/fx-bench.mjs [--song songs/x.omnisynth.json] [--arrangement drop2,final]
  *     [--seconds 20] [--rounds 3] [--only filter,eq] [--save before.json] [--compare before.json]
  *
- * --compare also checks that both builds make the same sound.
+ * --compare also checks that both builds make the same sound. Save both files with
+ * the same --only, because reverb is made from a shared stream of random numbers.
  */
 import { createServer } from "node:http";
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
@@ -69,10 +70,11 @@ try {
       console.log(`${type.padEnd(14)} ${row.percent.toFixed(3)}% of a core, ${row.nodes} nodes${old ? `  (was ${old.percent.toFixed(3)}%, sound differs by ${difference(samples(before.pcm[type]), samples(out.pcm[type])).toFixed(0)} dB)` : ""}`);
     }
   }
-  if (values.only !== "none" && !values.only) {
-    const all = await page.evaluate(() => window.effectTypes);
+  if (!values.only) {
+    // These two would need more audio worklets than a song may have.
+    const all = (await page.evaluate(() => window.effectTypes)).filter((type) => type !== "freeverb" && type !== "bitcrusher");
     const empty = await runFx([]), off = await runFx(all.map((type) => ({ type, bypass: true })));
-    console.log(`all ${all.length} bypassed on one track: ${((off.load - empty.load) / COPIES * 100).toFixed(3)}% of a core`);
+    console.log(`${all.length} bypassed effects on one track: ${((off.load - empty.load) / COPIES * 100).toFixed(3)}% of a core`);
   }
   if (values.song) {
     const song = JSON.parse(readFileSync(values.song, "utf8"));

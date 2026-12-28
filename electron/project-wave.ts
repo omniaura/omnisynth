@@ -2,6 +2,7 @@ import { execFile, type ChildProcess } from "node:child_process";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { app, dialog, type BrowserWindow } from "electron";
+import { resolveTrustedWindowsSystemRoot } from "../cli/env";
 import { writeOutputFileAtomic } from "../cli/fs-safe";
 import { normalizeLoudness } from "../cli/dsp";
 import {
@@ -104,7 +105,7 @@ export async function cleanupProjectWaveExports(): Promise<void> {
 function rendererEnv(dir: string): NodeJS.ProcessEnv {
   if (process.platform !== "win32") return { PATH: "/usr/bin:/bin", HOME: resolveTrustedUserHome(), TMPDIR: dir };
   const home = resolveTrustedUserHome();
-  const root = process.env.SystemRoot || "C:\\Windows";
+  const root = resolveTrustedWindowsSystemRoot();
   return {
     SystemRoot: root, windir: root, SystemDrive: root.slice(0, 2), PATH: `${join(root, "System32")};${root}`,
     USERPROFILE: home, APPDATA: app.getPath("appData"), LOCALAPPDATA: join(home, "AppData", "Local"), TEMP: dir, TMP: dir,

@@ -1,6 +1,6 @@
-import { accessSync, closeSync, constants, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
-import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 as win32Path } from "node:path";
 
 /**
  * Strip API keys, tokens, secrets, passwords, credentialed connection URLs,
@@ -103,6 +103,114 @@ export function windowsTrustedBinaryDirs(home = accountHome()): { dirs: string[]
   };
 }
 
+/** Trusted installation directories where Node.js may live on Windows when packaged CLI runs an npm `.cmd` shim. */
+export function windowsTrustedNodeDirs(home = accountHome()): { dirs: string[]; realPrefixes: string[] } {
+  const base = windowsTrustedBinaryDirs(home);
+  const nodejs = "C:\\Program Files\\nodejs";
+  const nodejs86 = "C:\\Program Files (x86)\\nodejs";
+  return {
+    dirs: [nodejs, nodejs86, ...base.dirs],
+    realPrefixes: [nodejs, nodejs86, ...base.realPrefixes],
+  };
+}
+
+const WINDOWS_SYSTEM_ROOT_RE = /^[A-Za-z]:\\Windows$/i;
+
+/**
+ * Validate `SystemRoot` before using it to locate `powershell.exe`, `taskkill.exe`, or system `PATH`.
+ * Rejects arbitrary directories, UNC/device paths, traversal, symlinks/junctions, and `SUBST` drive
+ * redirections (via `realpathSync.native`), falling back to `C:\Windows`.
+ */
+export function resolveTrustedWindowsSystemRoot(
+  rawSystemRoot: string | undefined = process.env.SystemRoot,
+  opts: {
+    platform?: NodeJS.Platform;
+    lstat?: (p: string) => { isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean };
+    realPathNative?: (p: string) => string;
+  } = {},
+): string {
+  const fallback = "C:\\Windows";
+  if (typeof rawSystemRoot !== "string") return fallback;
+  const normalized = rawSystemRoot.trim().replace(/[\\/]+$/, "").replace(/\//g, "\\");
+  if (!WINDOWS_SYSTEM_ROOT_RE.test(normalized)) return fallback;
+  const platform = opts.platform ?? process.platform;
+  if (platform !== "win32" && !opts.lstat && !opts.realPathNative) return normalized;
+  const doLstat = opts.lstat ?? ((p: string) => lstatSync(p));
+  const doReal = opts.realPathNative ?? ((p: string) => (typeof realpathSync.native === "function" ? realpathSync.native(p) : realpathSync(p)));
+  try {
+    const rootSt = doLstat(normalized);
+    if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) return fallback;
+    const realRoot = doReal(normalized).replace(/[\\/]+$/, "").replace(/\//g, "\\");
+    if (!WINDOWS_SYSTEM_ROOT_RE.test(realRoot)) return fallback;
+    const sys32 = win32Path.join(realRoot, "System32");
+    const sys32St = doLstat(sys32);
+    if (sys32St.isSymbolicLink() || !sys32St.isDirectory()) return fallback;
+    for (const marker of ["kernel32.dll", "ntoskrnl.exe"]) {
+      const st = doLstat(win32Path.join(sys32, marker));
+      if (st.isSymbolicLink() || !st.isFile()) return fallback;
+    }
+    return realRoot;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Minimal clean Windows environment for spawning system utilities (`powershell.exe`, `taskkill.exe`).
+ * Strips secrets, `PSModulePath`, and untrusted `PATH` entries while keeping validated Windows system paths.
+ */
+export function windowsSystemToolEnv(
+  base: NodeJS.ProcessEnv = process.env,
+  systemRoot: string = resolveTrustedWindowsSystemRoot(base.SystemRoot),
+): Record<string, string> {
+  const sys32 = win32Path.join(systemRoot, "System32");
+  const psDir = win32Path.join(sys32, "WindowsPowerShell", "v1.0");
+  const out: Record<string, string> = {
+    SystemRoot: systemRoot,
+    windir: systemRoot,
+    SystemDrive: systemRoot.slice(0, 2),
+    ComSpec: win32Path.join(sys32, "cmd.exe"),
+    PATH: `${sys32};${psDir};${systemRoot}`,
+  };
+  const home = accountHome();
+  if (home) out.USERPROFILE = home;
+  for (const key of ["APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH"] as const) {
+    const val = base[key];
+    if (typeof val === "string" && val.length > 0 && !/[\u0000-\u001f\u007f]/.test(val)) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+/** True only for explicit, non-UNC, non-drive-relative absolute PATH directories. */
+export function isSafeAbsolutePathDir(dir: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (!dir || /[\u0000-\u001f\u007f]/.test(dir)) return false;
+  if (platform === "win32") {
+    if (!/^[a-zA-Z]:[\\/]/.test(dir)) return false;
+    if (dir.indexOf(":", 2) >= 0) return false;
+    const segments = dir.slice(2).split(/[\\/]/);
+    if (segments.some((seg) => seg === "..")) return false;
+    return true;
+  }
+  return dir.startsWith("/") && isAbsolute(dir);
+}
+
+function realPathCanonical(p: string): string {
+  return process.platform === "win32" && typeof realpathSync.native === "function"
+    ? realpathSync.native(p)
+    : realpathSync(p);
+}
+
+function isPathInsideDir(candidate: string, dir: string, platform: NodeJS.Platform = process.platform): boolean {
+  const pathImpl = platform === "win32" ? win32Path : { relative, sep };
+  const fold = platform === "win32" || platform === "darwin";
+  const c = fold ? candidate.toLowerCase() : candidate;
+  const d = fold ? dir.toLowerCase() : dir;
+  const rel = pathImpl.relative(d, c);
+  return Boolean(rel && rel !== "." && rel !== ".." && !rel.startsWith(`..${pathImpl.sep}`) && !rel.startsWith("../") && !/^[a-zA-Z]:/.test(rel) && !rel.startsWith("/") && !rel.startsWith("\\"));
+}
+
 export function isPackagedBundledCli(): boolean {
   return (globalThis as Record<PropertyKey, unknown>)[PACKAGED_CLI_SYMBOL] === true;
 }
@@ -150,16 +258,29 @@ export function findExecutableOnPath(
   name: string,
   pathEnv: string | undefined = process.env.PATH,
   platform: NodeJS.Platform = process.platform,
+  opts: { requireSafeDir?: boolean; rejectGroupWritable?: boolean } = {},
 ): string | null {
   if (!name || /[\/\\\u0000]/.test(name)) return null;
-  const dirs = (pathEnv || "").split(delimiter).filter(Boolean);
+  const pathDelim = platform === "win32" ? ";" : delimiter;
+  const dirs = (pathEnv || "").split(pathDelim).filter(Boolean);
   // Only what directCommand can start: an unrelated .bat must not hide a later .exe.
   const exts = platform === "win32" ? [".exe", ".cmd"] : [""];
   for (const dir of dirs) {
-    if (!isAbsolute(dir)) continue;
+    if (!isSafeAbsolutePathDir(dir, platform)) continue;
+    if (opts.requireSafeDir && !isTrustedBinaryDirectory(dir)) continue;
     for (const ext of exts) {
       const candidate = join(dir, ext && !name.toLowerCase().endsWith(ext.toLowerCase()) ? `${name}${ext}` : name);
-      if (isExecutableRegularFile(candidate)) return candidate;
+      if (!isExecutableRegularFile(candidate, { rejectGroupWritable: opts.rejectGroupWritable })) continue;
+      if (opts.requireSafeDir) {
+        try {
+          const canonical = realPathCanonical(candidate);
+          if (!isTrustedBinaryDirectory(dirname(canonical))) continue;
+          if (!isExecutableRegularFile(canonical, { rejectGroupWritable: opts.rejectGroupWritable })) continue;
+        } catch {
+          continue;
+        }
+      }
+      return candidate;
     }
   }
   return null;
@@ -222,6 +343,84 @@ export function resolveTrustedCliBinary(
   return binaryName;
 }
 
+export interface DirectCommandOptions {
+  packagedCli?: boolean;
+  trustedNodeDirs?: readonly string[];
+  trustedNodeRealPrefixes?: readonly string[];
+  platform?: NodeJS.Platform;
+}
+
+function extractCmdShimTarget(text: string): string | null {
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (/^(?:@?rem(?:\s|$)|::)/i.test(trimmed)) continue;
+    const match = /"%(?:~dp0|dp0%)[\\/]*([^"%\r\n]+\.(?:exe|[cm]?js))"\s+%\*/i.exec(trimmed);
+    if (match?.[1]) return match[1];
+  }
+  return null;
+}
+
+function resolveTrustedNodeBinary(
+  dir: string,
+  pathEnv: string | undefined,
+  opts: DirectCommandOptions,
+): string | null {
+  const packaged = opts.packagedCli ?? isPackagedBundledCli();
+  const beside = join(dir, "node.exe");
+  if (isTrustedBinaryDirectory(dir) && isExecutableRegularFile(beside, { rejectGroupWritable: true })) {
+    try {
+      const canonDir = realPathCanonical(dir);
+      const canonBeside = realPathCanonical(beside);
+      if (
+        isTrustedBinaryDirectory(dirname(canonBeside)) &&
+        isExecutableRegularFile(canonBeside, { rejectGroupWritable: true }) &&
+        isPathInsideDir(canonBeside, canonDir)
+      ) {
+        return canonBeside;
+      }
+    } catch {
+      /* ignore invalid beside node.exe */
+    }
+  }
+  if (packaged) {
+    const trusted = windowsTrustedNodeDirs();
+    const dirs = opts.trustedNodeDirs ?? trusted.dirs;
+    const rawRealPrefixes = opts.trustedNodeRealPrefixes ?? trusted.realPrefixes;
+    const fold = (opts.platform ?? process.platform) === "win32" || process.platform === "darwin";
+    const realPrefixes = rawRealPrefixes.map((prefix) => {
+      let resolved = prefix;
+      try {
+        resolved = realPathCanonical(prefix);
+      } catch {
+        /* directory may not exist on this host */
+      }
+      const norm = fold ? resolved.toLowerCase() : resolved;
+      return norm.endsWith(sep) ? norm : `${norm}${sep}`;
+    });
+    for (const candidateDir of dirs) {
+      const candidate = join(candidateDir, "node.exe");
+      if (!isTrustedBinaryDirectory(candidateDir)) continue;
+      if (!isExecutableRegularFile(candidate, { rejectGroupWritable: true })) continue;
+      let canonical: string;
+      try {
+        canonical = realPathCanonical(candidate);
+      } catch {
+        continue;
+      }
+      if (!isTrustedBinaryDirectory(dirname(canonical))) continue;
+      if (!isExecutableRegularFile(canonical, { rejectGroupWritable: true })) continue;
+      const normCanon = fold ? canonical.toLowerCase() : canonical;
+      if (realPrefixes.some((prefix) => normCanon.startsWith(prefix))) return canonical;
+    }
+    return null;
+  }
+  return findExecutableOnPath("node.exe", pathEnv, opts.platform ?? process.platform, {
+    requireSafeDir: true,
+    rejectGroupWritable: true,
+  });
+}
+
 /**
  * The program and arguments to start for `file`. Node refuses to run .cmd files
  * without a shell, and a shell would reinterpret prompts and paths, so npm, pnpm
@@ -231,23 +430,59 @@ export function directCommand(
   file: string,
   args: readonly string[],
   pathEnv: string | undefined = process.env.PATH,
+  opts: DirectCommandOptions = {},
 ): { file: string; args: string[] } {
   if (!/\.(?:cmd|bat)$/i.test(file)) return { file, args: [...args] };
   const head = Buffer.alloc(16 * 1024);
   const fd = openSync(file, "r");
   let text: string;
   try {
+    if (!fstatSync(fd).isFile()) {
+      throw new Error(`${file} is not a regular launcher file.`);
+    }
     text = head.toString("utf8", 0, readSync(fd, head, 0, head.length, 0));
   } finally {
     closeSync(fd);
   }
-  const target = /"%(?:~dp0|dp0%)[\\/]*([^"%\r\n]+\.(?:exe|[cm]?js))"\s+%\*/i.exec(text)?.[1];
+  const target = extractCmdShimTarget(text);
   if (!target) throw new Error(`${file} is not a launcher OmniSynth can read. Choose the program's .exe instead.`);
-  const dir = dirname(file);
+  if (/[\u0000-\u001f\u007f:]/.test(target) || /^[\\/]/.test(target)) {
+    throw new Error(`${file} points to an unsafe launcher target. Choose the program's .exe instead.`);
+  }
+  const targetSegments = target.split(/[\\/]/);
+  if (targetSegments.some((seg) => seg === "..")) {
+    throw new Error(`${file} points outside its launcher directory. Choose the program's .exe instead.`);
+  }
+  const dir = resolve(dirname(file));
   const program = resolve(dir, target.replace(/\\/g, "/"));
-  if (/\.exe$/i.test(program)) return { file: program, args: [...args] };
-  const beside = join(dir, "node.exe");
-  const node = isExecutableRegularFile(beside) ? beside : findExecutableOnPath("node.exe", pathEnv);
-  if (!node) throw new Error(`${file} needs Node.js, which was not found on PATH.`);
-  return { file: node, args: [program, ...args] };
+  if (!isPathInsideDir(program, dir)) {
+    throw new Error(`${file} points outside its launcher directory. Choose the program's .exe instead.`);
+  }
+  // When the resolved target exists on disk, ensure it is a regular file and that symlinks
+  // cannot redirect execution outside the launcher's canonical directory.
+  let canonicalProgram = program;
+  let targetExists = false;
+  try {
+    const st = statSync(program);
+    targetExists = true;
+    if (!st.isFile()) {
+      throw new Error(`${file} points to a non-regular launcher target.`);
+    }
+    const canonDir = realPathCanonical(dir);
+    canonicalProgram = realPathCanonical(program);
+    if (!isPathInsideDir(canonicalProgram, canonDir)) {
+      throw new Error(`${file} points outside its launcher directory. Choose the program's .exe instead.`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+  }
+  if (/\.exe$/i.test(program)) {
+    if (targetExists && !isExecutableRegularFile(canonicalProgram, { rejectGroupWritable: true })) {
+      throw new Error(`${file} points to an untrusted executable target.`);
+    }
+    return { file: targetExists ? canonicalProgram : program, args: [...args] };
+  }
+  const node = resolveTrustedNodeBinary(dir, pathEnv, opts);
+  if (!node) throw new Error(`${file} needs Node.js, which was not found in a trusted directory.`);
+  return { file: node, args: [targetExists ? canonicalProgram : program, ...args] };
 }

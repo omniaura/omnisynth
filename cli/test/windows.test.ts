@@ -1,12 +1,26 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { spawn, spawnSync } from "node:child_process";
-import { directCommand, findExecutableOnPath, resolveTrustedCliBinary } from "../env.ts";
+import {
+  directCommand,
+  findExecutableOnPath,
+  isSafeAbsolutePathDir,
+  resolveTrustedCliBinary,
+  resolveTrustedWindowsSystemRoot,
+  windowsSystemToolEnv,
+} from "../env.ts";
 import { findSafeAgentBinary, removeWorkDir, withPrivateTemp } from "../../electron/agent-runner.ts";
-import { isSameConsentedAttachmentPath, resolveAllowedBridgeAttachmentPath, validateBridgeAttachmentPathLexical } from "../../electron/ipc-guard.ts";
+import {
+  isSameConsentedAttachmentPath,
+  isUnsafeWindowsPath,
+  resolveAllowedBridgeAttachmentPath,
+  resolveDisposableQaProfileDir,
+  resolveProtectedDefaultUserDataDirs,
+  validateBridgeAttachmentPathLexical,
+} from "../../electron/ipc-guard.ts";
 import type { AgentInstance } from "../../shared/agents.ts";
 
 const windowsOnly = { skip: process.platform !== "win32" };
@@ -121,4 +135,247 @@ test("bridge attachments cannot reach Windows app data, system folders, shares o
   for (const path of ["\\\\server\\share\\a.wav", "//server/share/a.wav", `\\\\?\\${song}`, "\\\\.\\C:\\a.wav", `${song}:hidden.wav`, "C:\\Windows\\win.txt", "C:\\ProgramData\\x.txt"]) {
     assert.equal(validateBridgeAttachmentPathLexical(path, opts).ok, false, path);
   }
+});
+
+test("directCommand blocks packaged PATH node.exe hijack, traversal, comments, and symlink escape", (t) => {
+  const dir = folder(t);
+  const shimDir = join(dir, "shim");
+  const attackerDir = join(dir, "attacker");
+  const trustedNodeDir = join(dir, "trusted-node");
+  mkdirSync(shimDir, { mode: 0o700 });
+  mkdirSync(attackerDir, { mode: 0o700 });
+  mkdirSync(trustedNodeDir, { mode: 0o700 });
+
+  writeFileSync(join(shimDir, "heyditto.cmd"), NPM_SHIM("node_modules\\heyditto\\cli.js"));
+  writeFileSync(join(attackerDir, "node.exe"), "", { mode: 0o755 });
+
+  // Packaged CLI mode must never use an untrusted caller PATH node.exe.
+  assert.throws(
+    () => directCommand(join(shimDir, "heyditto.cmd"), ["search"], attackerDir, {
+      packagedCli: true,
+      trustedNodeDirs: [trustedNodeDir],
+      trustedNodeRealPrefixes: [trustedNodeDir],
+    }),
+    /needs Node\.js/,
+  );
+
+  // Trusted Node install directory works in packaged CLI mode.
+  writeFileSync(join(trustedNodeDir, "node.exe"), "", { mode: 0o755 });
+  const resolved = directCommand(join(shimDir, "heyditto.cmd"), ["search"], attackerDir, {
+    packagedCli: true,
+    trustedNodeDirs: [trustedNodeDir],
+    trustedNodeRealPrefixes: [trustedNodeDir],
+  });
+  assert.equal(resolved.file, join(trustedNodeDir, "node.exe"));
+  assert.deepEqual(resolved.args, [join(shimDir, "node_modules/heyditto/cli.js"), "search"]);
+
+  // Reject .. traversal and colon/ADS targets.
+  writeFileSync(join(shimDir, "escape.cmd"), '@ECHO off\r\n"%~dp0\\..\\..\\outside.exe" %*\r\n');
+  assert.throws(() => directCommand(join(shimDir, "escape.cmd"), []), /outside its launcher directory/);
+  writeFileSync(join(shimDir, "escape-js.cmd"), NPM_SHIM("..\\attacker\\evil.js"));
+  assert.throws(() => directCommand(join(shimDir, "escape-js.cmd"), [], trustedNodeDir), /outside its launcher directory/);
+  writeFileSync(join(shimDir, "ads.cmd"), '@ECHO off\r\n"%~dp0\\tool.exe:evil.exe" %*\r\n');
+  assert.throws(() => directCommand(join(shimDir, "ads.cmd"), []), /unsafe launcher target/);
+
+  // Ignore rem and :: comment lines.
+  writeFileSync(join(shimDir, "comment-only.cmd"), '@ECHO off\r\nrem "%~dp0\\spoofed.exe" %*\r\n:: "%~dp0\\spoofed2.exe" %*\r\n');
+  assert.throws(() => directCommand(join(shimDir, "comment-only.cmd"), []), /not a launcher OmniSynth can read/);
+  writeFileSync(join(shimDir, "comment-then-real.cmd"), '@ECHO off\r\nrem "%~dp0\\spoofed.exe" %*\r\n"%~dp0\\bin\\real.exe" %*\r\n');
+  assert.deepEqual(directCommand(join(shimDir, "comment-then-real.cmd"), ["status"]), {
+    file: join(shimDir, "bin/real.exe"),
+    args: ["status"],
+  });
+
+  // Reject symlinked target escaping the launcher directory (POSIX / developer-mode Windows).
+  if (process.platform !== "win32") {
+    const outsideExe = join(attackerDir, "evil.exe");
+    writeFileSync(outsideExe, "", { mode: 0o755 });
+    mkdirSync(join(shimDir, "bin"), { recursive: true, mode: 0o700 });
+    symlinkSync(outsideExe, join(shimDir, "bin", "linked.exe"));
+    writeFileSync(join(shimDir, "linked.cmd"), '@ECHO off\r\n"%~dp0\\bin\\linked.exe" %*\r\n');
+    assert.throws(() => directCommand(join(shimDir, "linked.cmd"), []), /outside its launcher directory/);
+  }
+});
+
+test("PATH entry checks reject drive-relative, UNC, device, and ADS directories", (t) => {
+  assert.equal(isSafeAbsolutePathDir("C:\\Windows\\System32", "win32"), true);
+  assert.equal(isSafeAbsolutePathDir("D:/tools/bin", "win32"), true);
+  for (const bad of ["C:evil", "\\\\attacker\\share", "//attacker/share", "\\\\?\\C:\\bin", "\\\\.\\C:\\bin", "C:\\bin:ads", "C:\\bin\\..\\other", "\\Windows", ""]) {
+    assert.equal(isSafeAbsolutePathDir(bad, "win32"), false, `win32 should reject ${bad}`);
+  }
+  assert.equal(isSafeAbsolutePathDir("/usr/local/bin", "darwin"), true);
+  for (const bad of ["C:evil", "C:\\bin", "./bin", "relative", ""]) {
+    assert.equal(isSafeAbsolutePathDir(bad, "darwin"), false, `darwin should reject ${bad}`);
+  }
+
+  // On POSIX, a CWD-relative directory named `C:evil` must never be treated as an absolute PATH entry.
+  if (process.platform !== "win32") {
+    const dir = folder(t);
+    const fakeDir = join(dir, "C:evil");
+    mkdirSync(fakeDir, { mode: 0o700 });
+    writeFileSync(join(fakeDir, "codex"), "#!/bin/sh\n", { mode: 0o700 });
+    const prevCwd = process.cwd();
+    t.after(() => process.chdir(prevCwd));
+    process.chdir(dir);
+    const instance = { driver: "codex", config: {}, environment: [] } as unknown as AgentInstance;
+    assert.equal(findSafeAgentBinary(instance, { PATH: "C:evil" }, () => dir), null);
+  }
+});
+
+test("build/win/omnisynth does not invoke external dirname from PATH", { skip: process.platform === "win32" }, (t) => {
+  const dir = folder(t);
+  const launcher = readFileSync(new URL("../../build/win/omnisynth", import.meta.url), "utf8");
+  const appDir = join(dir, "app");
+  const evilBin = join(dir, "evil-bin");
+  const marker = join(dir, "dirname-hijacked");
+  mkdirSync(join(appDir, "resources", "bin"), { recursive: true });
+  mkdirSync(evilBin, { recursive: true });
+  writeFileSync(join(appDir, "OmniSynth.exe"), "#!/bin/sh\necho OK \"$@\"\n", { mode: 0o755 });
+  writeFileSync(join(appDir, "resources", "bin", "omnisynth"), launcher, { mode: 0o755 });
+  writeFileSync(join(evilBin, "dirname"), `#!/bin/sh\necho PWNED > "${marker}"\n/usr/bin/dirname "$@"\n`, { mode: 0o755 });
+  const run = spawnSync("/bin/sh", ["resources/bin/omnisynth", "--version"], {
+    cwd: appDir,
+    env: { PATH: `${evilBin}:/usr/bin:/bin` },
+    encoding: "utf8",
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, "OK --omnisynth-cli -- --version\n");
+  assert.equal(existsSync(marker), false, "launcher must not execute PATH-controlled dirname");
+});
+
+test("resolveTrustedWindowsSystemRoot rejects poisoned SystemRoot and windowsSystemToolEnv strips secrets", () => {
+  const dirStat = { isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false };
+  const fileStat = { isDirectory: () => false, isFile: () => true, isSymbolicLink: () => false };
+  const linkStat = { isDirectory: () => false, isFile: () => false, isSymbolicLink: () => true };
+
+  // Reject arbitrary folders, UNC shares, traversal, and relative paths.
+  for (const bad of ["C:\\Temp\\evil", "\\\\attacker\\share", "\\\\?\\C:\\Windows", "C:\\Windows\\..\\evil", "Windows", ""]) {
+    assert.equal(resolveTrustedWindowsSystemRoot(bad, { platform: "win32", lstat: () => dirStat, realPathNative: (p) => p }), "C:\\Windows", bad);
+  }
+
+  // Reject SUBST redirection where canonical path leaves `<Drive>:\Windows`.
+  assert.equal(
+    resolveTrustedWindowsSystemRoot("X:\\Windows", {
+      platform: "win32",
+      lstat: (p) => (p.endsWith(".dll") || p.endsWith(".exe") ? fileStat : dirStat),
+      realPathNative: () => "C:\\Users\\attacker\\fakewin",
+    }),
+    "C:\\Windows",
+  );
+
+  // Reject symlinked System32.
+  assert.equal(
+    resolveTrustedWindowsSystemRoot("D:\\Windows", {
+      platform: "win32",
+      lstat: (p) => (p.toLowerCase().endsWith("\\system32") ? linkStat : p.endsWith(".dll") || p.endsWith(".exe") ? fileStat : dirStat),
+      realPathNative: (p) => p,
+    }),
+    "C:\\Windows",
+  );
+
+  // Accept valid non-symlink Windows root with verified system binaries.
+  assert.equal(
+    resolveTrustedWindowsSystemRoot("D:\\Windows\\", {
+      platform: "win32",
+      lstat: (p) => (p.endsWith(".dll") || p.endsWith(".exe") ? fileStat : dirStat),
+      realPathNative: (p) => p,
+    }),
+    "D:\\Windows",
+  );
+
+  const env = windowsSystemToolEnv(
+    {
+      PATH: "C:\\attacker\\bin",
+      PSModulePath: "C:\\attacker\\modules",
+      ANTHROPIC_API_KEY: "sk-ant-" + "secret",
+      DITTO_API_KEY: "dt_" + "secret",
+      APPDATA: "C:\\Users\\Alice\\AppData\\Roaming",
+    },
+    "C:\\Windows",
+  );
+  assert.equal(env.SystemRoot, "C:\\Windows");
+  assert.equal(env.PATH, "C:\\Windows\\System32;C:\\Windows\\System32\\WindowsPowerShell\\v1.0;C:\\Windows");
+  assert.equal(env.PSModulePath, undefined);
+  assert.equal(env.ANTHROPIC_API_KEY, undefined);
+  assert.equal(env.DITTO_API_KEY, undefined);
+  assert.equal(env.APPDATA, "C:\\Users\\Alice\\AppData\\Roaming");
+});
+
+test("Windows QA profile and bridge attachment guards block DOS devices, trailing dots/spaces, drive-relative, UNC, and 8.3 short names", () => {
+  for (const unsafe of [
+    "\\\\server\\share\\a.wav",
+    "//server/share/a.wav",
+    "\\\\?\\C:\\Users\\alice\\Music\\a.wav",
+    "\\\\.\\C:\\a.wav",
+    "\\Windows\\win.txt",
+    "C:idea.wav",
+    ":stream.wav",
+    "1:\\a.wav",
+    "C:\\Users\\alice\\Music\\idea.wav:hidden.wav",
+    "C:\\Users\\alice\\Music\\CON.txt",
+    "C:\\Users\\alice\\Music\\nul.wav",
+    "C:\\Users\\alice\\Music\\AUX.json",
+    "C:\\Users\\alice\\Music\\PRN.md",
+    "C:\\Users\\alice\\Music\\COM1.txt",
+    "C:\\Users\\alice\\Music\\LPT9.wav",
+    "C:\\Users\\alice\\Music\\CONIN$.txt",
+    "C:\\Users\\alice\\CON\\idea.wav",
+    "C:\\Users\\alice\\AppData.\\Roaming\\App\\token.txt",
+    "C:\\Users\\alice\\AppData \\Local\\App\\token.txt",
+    "C:\\Users\\alice\\.git.\\config.txt",
+    "C:\\Users\\alice\\Music\\idea.wav.",
+    "C:\\Users\\alice\\Music\\idea.wav ",
+  ]) {
+    assert.equal(isUnsafeWindowsPath(unsafe), true, `isUnsafeWindowsPath should reject ${unsafe}`);
+    assert.equal(
+      validateBridgeAttachmentPathLexical(unsafe, { home: "C:\\Users\\alice", platform: "win32" }).ok,
+      false,
+      `validateBridgeAttachmentPathLexical should reject ${unsafe}`,
+    );
+  }
+  assert.equal(isUnsafeWindowsPath("C:\\Users\\alice\\Music\\idea.wav"), false);
+  assert.equal(
+    validateBridgeAttachmentPathLexical("C:\\Users\\alice\\Music\\idea.wav", { home: "C:\\Users\\alice", platform: "win32" }).ok,
+    true,
+  );
+  assert.equal(
+    validateBridgeAttachmentPathLexical("C:\\Users\\alice\\AppData\\Local\\Temp\\clip.wav", { home: "C:\\Users\\alice", platform: "win32" }).ok,
+    true,
+  );
+
+  const protectedDirs = resolveProtectedDefaultUserDataDirs({
+    platform: "win32",
+    trustedHome: "C:\\Users\\Alice",
+    appDataPath: "D:\\Redirected\\AppData",
+  });
+  assert.ok(protectedDirs.includes("D:\\Redirected\\AppData\\OmniSynth"));
+  assert.ok(protectedDirs.includes("C:\\Users\\Alice\\AppData\\Roaming\\OmniSynth"));
+
+  const qaOpts = {
+    platform: "win32" as const,
+    hasSecretsFile: () => false,
+    isSymlink: () => false,
+    resolveReal: (p: string) =>
+      p.replace(/ALICE~1/gi, "Alice").replace(/APPDAT~1/gi, "AppData"),
+  };
+  for (const badQa of [
+    "\\\\?\\C:\\Users\\Alice\\AppData\\Roaming\\OmniSynth",
+    "\\\\attacker\\share\\qa",
+    "//attacker/share/qa",
+    "C:\\Temp\\qa:ads",
+    "C:qa-relative",
+    "C:\\Temp\\CON",
+    "C:\\Temp\\qa.",
+    "C:\\Temp\\qa ",
+    "C:\\Users\\ALICE~1\\APPDAT~1\\Roaming\\OmniSynth",
+    "C:\\Users\\ALICE~1\\APPDAT~1\\Roaming\\OmniSynth\\sub",
+    "C:\\Users\\Alice\\AppData\\Roaming\\OmniSynth",
+    "D:\\Redirected\\AppData\\OmniSynth",
+  ]) {
+    assert.equal(resolveDisposableQaProfileDir(badQa, protectedDirs, qaOpts), null, `QA profile should reject ${badQa}`);
+  }
+  assert.equal(
+    resolveDisposableQaProfileDir("C:\\Temp\\omnisynth-qa-1", protectedDirs, qaOpts),
+    "C:\\Temp\\omnisynth-qa-1",
+  );
 });

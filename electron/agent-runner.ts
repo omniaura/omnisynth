@@ -10,7 +10,7 @@ import { accessSync, chmodSync, constants, mkdtempSync, realpathSync, rmSync, st
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { directCommand, sanitizedChildEnv } from "../cli/env.ts";
+import { directCommand, isSafeAbsolutePathDir, resolveTrustedWindowsSystemRoot, sanitizedChildEnv, windowsSystemToolEnv } from "../cli/env.ts";
 import { AGENT_ENV_BLOCKED, DRIVER_INFO, isValidAgentModel, type AgentInstance, type AgentRunRequest } from "../shared/agents.ts";
 import { redactSecrets } from "../shared/redact.ts";
 import { sanitizeCliBlock, sanitizeCliText } from "../shared/sanitize.ts";
@@ -314,7 +314,7 @@ export function findSafeAgentBinary(
   const usual = !home ? []
     : windows ? [join(home, ".local", "bin"), join(home, ".bun", "bin"), join(home, "AppData", "Roaming", "npm")]
     : [join(home, ".local/bin"), join(home, ".bun/bin"), "/opt/homebrew/bin", "/usr/local/bin"];
-  for (const dir of [...(env.PATH ?? "").split(delimiter).filter((entry) => entry.startsWith("/") || /^[a-zA-Z]:/.test(entry)), ...usual]) {
+  for (const dir of [...(env.PATH ?? "").split(delimiter).filter((entry) => isSafeAbsolutePathDir(entry, process.platform)), ...usual]) {
     if (!safePathDir(dir)) continue;
     for (const name of names) {
       const resolved = resolveSafeExecutable(join(dir, name));
@@ -475,8 +475,9 @@ function stop(child: ChildProcessWithoutNullStreams): void {
   if (process.platform === "win32") {
     if (!child.pid) { child.kill(); return; }
     // Windows has no process groups to signal; taskkill also ends the helpers the agent started.
-    const taskkill = join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
-    execFile(taskkill, ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (error) => {
+    const systemRoot = resolveTrustedWindowsSystemRoot();
+    const taskkill = join(systemRoot, "System32", "taskkill.exe");
+    execFile(taskkill, ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, env: windowsSystemToolEnv(process.env, systemRoot) }, (error) => {
       if (error && child.exitCode == null && child.signalCode == null) child.kill();
     });
     return;

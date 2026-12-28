@@ -1,4 +1,5 @@
 import { cleanupProjectWaveExports, exportProjectWave, exportSong, parseSongExport, hasActiveProjectWaveExport } from "./project-wave";
+import { createProjectStore } from "./project-store";
 import { createDownloadUpdates, createUpdates, readWindowsUpdateFeed, RELEASE_DOWNLOADS } from "./updates";
 import { app, autoUpdater, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
 import { mkdirSync, readFileSync, existsSync, writeSync } from "node:fs";
@@ -938,7 +939,8 @@ function registerIpc(): void {
   // renderer (Composer.tsx) rather than accepting renderer-asserted paths in the main process.
   function projectsDirectory() {
     try {
-      const directory = join(app.getPath("music"), "OmniSynth", "Projects");
+      // A test profile must never write songs into the person's own Music folder.
+      const directory = qaUserData ? join(qaUserData, "Projects") : join(app.getPath("music"), "OmniSynth", "Projects");
       mkdirSync(directory, { recursive: true });
       return directory;
     } catch {
@@ -957,7 +959,27 @@ function registerIpc(): void {
     if (!win || isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return null;
     return exportSong(win, parseSongExport(request));
   });
-  ipcMain.handle(IPC.filesSaveJson, async (e, suggestedName: string, json: string) => {
+  const projectFilesBlocked = isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed });
+  let openStore: ReturnType<typeof createProjectStore> | undefined;
+  const projectStore = () => openStore ??= createProjectStore({ dataDir: app.getPath("userData"), projectsDir: projectsDirectory });
+  const projectFiles = <T,>(channel: string, run: (...args: unknown[]) => T) => ipcMain.handle(channel, (e, ...args: unknown[]) => {
+    assertMainFrame(e);
+    return projectFilesBlocked ? null : run(...args);
+  });
+  projectFiles(IPC.projectsSave, (request) => projectStore().save(request));
+  projectFiles(IPC.projectsList, () => projectStore().list());
+  projectFiles(IPC.projectsOpen, (id) => projectStore().open(id));
+  projectFiles(IPC.projectsVersions, (id) => projectStore().versions(id));
+  projectFiles(IPC.projectsVersion, (id, version) => projectStore().version(id, version));
+  // The closing window waits for this reply, so the last edit is on disk before the app quits.
+  ipcMain.on(IPC.projectsSaveNow, (e, request: unknown) => {
+    try {
+      if (isMainFrameSender(e) && !projectFilesBlocked) projectStore().saveNow(request);
+    } catch (error) {
+      console.error("[omnisynth] could not save the open project:", errorMessage(error));
+    } finally { e.returnValue = null; }
+  });
+  ipcMain.handle(IPC.filesSaveJson, async (e, suggestedName: string, json: string, chat: unknown) => {
     assertMainFrame(e);
     if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return null;
     if (typeof json !== "string") throw new Error("song JSON must be a string");
@@ -969,6 +991,7 @@ function registerIpc(): void {
     const result = await dialog.showSaveDialog(win!, { defaultPath: directory ? join(directory, safeName) : safeName, filters: [{ name: "OmniSynth project", extensions: ["omnisynth"] }] });
     if (result.canceled || !result.filePath) return null;
     writeOutputFileAtomic(result.filePath, json, { mode: 0o600 });
+    projectStore().noteCopy(result.filePath, chat);
     return result.filePath;
   });
   ipcMain.handle(IPC.filesOpenJson, async (e) => {
@@ -978,7 +1001,7 @@ function registerIpc(): void {
     if (result.canceled || !result.filePaths[0]) return null;
     const filePath = result.filePaths[0];
     try {
-      return { path: filePath, json: readRegularFileBounded(filePath, MAX_SONG_JSON_BYTES).toString("utf-8") };
+      return projectStore().openPath(filePath);
     } catch (err) {
       if (err instanceof FileTooLargeError) {
         throw new Error(`song file is ${Math.round(err.actualBytes / 1024 / 1024)} MB; song files are limited to ${MAX_SONG_JSON_BYTES / 1024 / 1024} MB`);
@@ -1103,8 +1126,10 @@ function installMenu(): void {
         ["New Project", "CommandOrControl+N", "new"],
         ["Open Project…", "CommandOrControl+O", "open"],
         ["Import Share Link…", "CommandOrControl+Shift+O", "import"],
-        ["Save Project…", "CommandOrControl+S", "save"],
-        ["Share Project…", "CommandOrControl+Shift+S", "share"],
+        ["Save Now", "CommandOrControl+S", "save"],
+        ["Save a Copy…", undefined, "copy"],
+        ["Earlier Versions…", undefined, "versions"],
+        ["Publish…", "CommandOrControl+Shift+S", "share"],
       ].map(([label, accelerator, action]) => ({
         label, accelerator, click: () => {
           if (win && !win.isDestroyed()) win.webContents.send(IPC.projectAction, action);

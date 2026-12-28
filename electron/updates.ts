@@ -53,7 +53,7 @@ export function createDownloadUpdates(
       }
       const choice = await show({
         type: "info", message: `OmniSynth ${next} is available`,
-        detail: `You’re running ${version}. Your browser downloads the installer. Save your work and close OmniSynth before you run it. Your songs and settings are kept.`,
+        detail: `You’re running ${version}. Your browser downloads the installer. Close OmniSynth before you run it. Your songs and settings are kept.`,
         buttons: ["Download", "Later"], defaultId: 0, cancelId: 1,
       });
       if (choice === 0) await open(`${RELEASE_DOWNLOADS}/${WINDOWS_INSTALLER}`);
@@ -94,7 +94,7 @@ export function createUpdates(
     try {
       const choice = await notify({
         type: "info", message: `OmniSynth ${target} is ready`,
-        detail: `You’re running ${version}. Save your work before restarting. If you wait, the update installs when you quit.`,
+        detail: `You’re running ${version}. Your open project is saved before OmniSynth restarts. If you wait, the update installs when you quit.`,
         buttons: ["Restart and Install", "Later"], defaultId: 1, cancelId: 1,
       });
       if (choice === 0 && state === "ready") updater.quitAndInstall();

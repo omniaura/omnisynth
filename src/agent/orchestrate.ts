@@ -140,8 +140,8 @@ export function createRunHandle(): RunHandle {
 
 /** Tools that only read state (get_state, list_library, search_conversation_history, …). */
 const READ_ONLY_TOOL = /^(get|list|read|search)_/;
-/** Transport controls change playback, not the song. */
-const TRANSPORT_TOOL = new Set(["play", "stop"]);
+/** Transport controls change playback, not the song. Looking at or saving the project changes neither. */
+const TRANSPORT_TOOL = new Set(["play", "stop", "project_status", "save_project"]);
 
 /**
  * Tools withheld from external jobs (`omnisynth://generate` deep links and bridge `/generate`)
@@ -155,6 +155,12 @@ export const EXTERNAL_JOB_BLOCKED_TOOLS = new Set([
   "list_songs",
   "load_song",
   "save_song",
+  "project_status",
+  "save_project",
+  "list_projects",
+  "open_project",
+  "list_project_versions",
+  "restore_project_version",
   "new_project",
   "get_project",
   "project_link",

@@ -202,6 +202,14 @@ export type ArtifactRequest =
   | {action:"open"|"revoke"|"edition";id:string}
   | {action:"save"|"share"|"publish";title:string;data:unknown};
 
+/** A project is named by id. Only the main process knows or chooses its path. */
+export interface ProjectSaveRequest { id: string; name: string; json: string; chat?: string }
+/** `forked` names the file another program changed, when the save went to a new file instead. */
+export interface SavedProject { path: string; fileName: string; savedAt: number; forked?: string }
+export interface OpenedProject { id: string; path: string; fileName: string; json: string; chat?: string }
+export interface ProjectListing { id: string; fileName: string; folder: string; modifiedAt: number }
+export interface ProjectVersion { version: string; savedAt: number; name: string; tracks: number }
+
 export interface OmniSynthBridge {
   artifacts(request: ArtifactRequest): Promise<unknown>;
   updates: {
@@ -252,8 +260,20 @@ export interface OmniSynthBridge {
     exportWave(json: string, cycles: number): Promise<boolean>;
     /** Asks where to save, then writes a finished song or a folder of stems and MIDI. Resolves to the path, or null when cancelled. */
     exportSong(request: SongExportRequest): Promise<string | null>;
-    saveJson(suggestedName: string, json: string): Promise<string | null>;
-    openJson(): Promise<{path:string; json:string} | null>;
+    /** Asks where to put a copy of the project. The open project stays where it is. */
+    saveJson(suggestedName: string, json: string, chat?: string): Promise<string | null>;
+    openJson(): Promise<OpenedProject | null>;
+  };
+  /** Project files on this computer. Every call resolves to null where OmniSynth may not touch files. */
+  projects: {
+    /** Null also means that a newer save of the same project took over. */
+    save(request: ProjectSaveRequest): Promise<SavedProject | null>;
+    /** Blocks until the file is written. Only for a window that is closing. */
+    saveNow(request: ProjectSaveRequest): void;
+    list(): Promise<ProjectListing[] | null>;
+    open(id: string): Promise<OpenedProject | null>;
+    versions(id: string): Promise<ProjectVersion[] | null>;
+    version(id: string, version: string): Promise<string | null>;
   };
   shell: {
     openExternal(url: string): Promise<void>;
@@ -298,6 +318,12 @@ export const IPC = {
   filesExportSong: "files:exportSong",
   filesSaveJson: "files:saveJson",
   filesOpenJson: "files:openJson",
+  projectsSave: "projects:save",
+  projectsSaveNow: "projects:saveNow",
+  projectsList: "projects:list",
+  projectsOpen: "projects:open",
+  projectsVersions: "projects:versions",
+  projectsVersion: "projects:version",
   projectAction: "project:action",
   projectHistory: "project:history",
   shellOpenExternal: "shell:openExternal",

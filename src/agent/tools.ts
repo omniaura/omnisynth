@@ -44,6 +44,8 @@ export interface ToolContext {
   projectToolActor?: string;
 }
 
+const PROJECT_FILE_TOOLS = new Set(["project_status", "save_project", "list_projects", "open_project", "list_project_versions", "restore_project_version"]);
+
 const CONFIRM_CONTROL_AND_BIDI_RE =
   /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u061c\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
 
@@ -55,6 +57,12 @@ export function formatProjectToolConfirm(
 ): string | null {
   if (name === "new_project" && args.confirm === true) {
     return `${actor} wants to start a new empty project and replace the current project. Continue? You can undo to return to it.`;
+  }
+  if (name === "open_project" && args.confirm === true) {
+    return `${actor} wants to open another saved project in place of the current one. Continue? You can undo to return to it.`;
+  }
+  if (name === "restore_project_version" && args.confirm === true) {
+    return `${actor} wants to replace the current song with an earlier version. Continue? You can undo to return to it.`;
   }
   if (name === "load_song" && args.confirm === true) {
     const rawKey = typeof args.key === "string" ? args.key.trim() : "";
@@ -430,11 +438,17 @@ export function toolDefinitions(): ChatToolDefinition[] {
     // --- Transport / persistence ---
     def("play", "Start playback.", {}),
     def("stop", "Stop playback.", {}),
-    def("new_project", "Start an empty project. Pass confirm=true after saving; requires user approval in the desktop window.", { confirm: { type: "boolean" } }, ["confirm"]),
+    def("new_project", "Start an empty project. The current one stays saved in its own file. Pass confirm=true; requires user approval in the desktop window.", { confirm: { type: "boolean" } }, ["confirm"]),
     def("get_project", "Return the editable .omnisynth project JSON.", {}),
     def("project_link", "Make an editable snapshot URL. Default is offline. Set managed=true and confirm=true only on explicit request to publish under the user’s Ditto handle; requires user approval in the desktop window.", { managed: { type: "boolean" }, confirm: { type: "boolean" } }),
     def("import_project_link", "Open a trusted OmniSynth link with playback stopped. Confirm replacement first; requires user approval in the desktop window.", { link: { type: "string" }, confirm: { type: "boolean" } }, ["link", "confirm"]),
-    def("save_song", "Save the current song. Pass confirm=true if overwriting an existing saved song; overwriting requires user approval in the desktop window.", { name: { type: "string" }, confirm: { type: "boolean" } }, ["name"]),
+    def("project_status", "Which project is open: title, file, whether every edit is saved, and its published link. Edits save to the project's own file automatically.", {}),
+    def("save_project", "Write any waiting edit to the open project's file now. Rarely needed, because edits save automatically.", {}),
+    def("list_projects", "List project files on this computer, newest first, with the id open_project takes.", {}),
+    def("open_project", "Open a saved project by id from list_projects, with playback stopped. The current one stays saved. Pass confirm=true; requires user approval in the desktop window.", { id: { type: "string" }, confirm: { type: "boolean" } }, ["id", "confirm"]),
+    def("list_project_versions", "List earlier versions of the open project that OmniSynth kept while saving, newest first.", {}),
+    def("restore_project_version", "Bring back an earlier version from list_project_versions. Undoable. Pass confirm=true; requires user approval in the desktop window.", { version: { type: "string" }, confirm: { type: "boolean" } }, ["version", "confirm"]),
+    def("save_song", "Keep a named copy of the current song in the library, apart from its project file. Pass confirm=true if overwriting an existing saved song; overwriting requires user approval in the desktop window.", { name: { type: "string" }, confirm: { type: "boolean" } }, ["name"]),
     def("list_songs", "List saved songs.", {}),
     def("load_song", "Load a saved song by key, replacing the current project. Pass confirm=true; requires user approval in the desktop window.", { key: { type: "string" }, confirm: { type: "boolean" } }, ["key", "confirm"]),
     // --- Library / knowledge ---
@@ -619,6 +633,17 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
       return "Error: Declined in OmniSynth: the user did not approve this project action.";
     }
     return projects.paste(args.link, ctx.projectToolActor === "Producer");
+  }
+  if (PROJECT_FILE_TOOLS.has(name)) {
+    const needs = name === "open_project" ? "id" : name === "restore_project_version" ? "version" : null;
+    if (needs) {
+      if (typeof args[needs] !== "string" || !args[needs].trim()) return `Error: ${needs} required`;
+      if (args.confirm !== true) return "Error: confirm=true required to replace the current song";
+      if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
+        return "Error: Declined in OmniSynth: the user did not approve this project action.";
+      }
+    }
+    return (await import("../lib/project-files")).runProjectFileTool(name, args, ctx.projectToolActor === "Producer");
   }
   if (name === "load_song") {
     if (typeof args.key !== "string" || !args.key.trim()) return "Error: song key required";

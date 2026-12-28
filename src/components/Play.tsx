@@ -13,7 +13,7 @@ import { STARTERS } from "../library/starters";
 import { store } from "../stores/app";
 import { attachmentRoom, fileToAttachment } from "./Composer";
 import Microphone from "./Microphone";
-import Projects from "./Projects";
+import Projects, { SaveStatus } from "./Projects";
 import Timeline from "./Timeline";
 import "./Play.css";
 
@@ -155,6 +155,7 @@ export default function Play() {
       <div class="brand"><span class="brand-mark" /><span class="brand-name">OmniSynth</span></div>
       <Show when={started()}>
         <input class="song-name" value={store.songName()} disabled={projectHistory.busy()} aria-label="Song name" onChange={(event) => store.setSongName(event.currentTarget.value)} />
+        <SaveStatus />
       </Show>
       <span class="spacer" />
       <Show when={started()}>

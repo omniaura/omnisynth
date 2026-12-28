@@ -229,7 +229,7 @@ export default function DittoFiles() {
                   setPreview(projectLoop(exportProject(title())));
                   setLink("");
                 })}>Share a loop…</button>
-                <p>Use Share in the studio for the full project. Add its link to your Ditto profile to feature it.</p>
+                <p>Use Publish in the studio for the full project. Add its link to your Ditto profile to feature it.</p>
               </section>
               <Show when={preview()}>
                 {(loop) => (
@@ -321,7 +321,7 @@ export default function DittoFiles() {
             </Show>
             <details class="mix">
               <summary>Export an audio mix</summary>
-              <p>For editable web playback, use Share in the studio. This WAV contains an audio mix and embedded source. Offline export includes muted parts and code. No upload or sign-in.</p>
+              <p>For editable web playback, use Publish in the studio. This WAV contains an audio mix and embedded source. Offline export includes muted parts and code. No upload or sign-in.</p>
               <Show when={strudel.selected() === "strudel"}>
                 <label>Cycles <input type="number" min="1" max="256" value={cycles()}
                   onInput={(e) => setCycles(e.currentTarget.valueAsNumber)} /></label>

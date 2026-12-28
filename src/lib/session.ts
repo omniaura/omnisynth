@@ -1,59 +1,134 @@
+import { bridge } from "../agent/client";
+import { DEFAULT_STRUDEL } from "../engine/strudel";
+import type { OpenedProject } from "../../shared/ipc";
+import { autosave, contentOf } from "./autosave";
 import { chats } from "./chats";
 import { readProject } from "../../shared/project";
 import { strudel } from "../engine/strudel";
 import { projectHistory } from "./history";
 import { openProject, snapshot } from "./projects";
-import { store } from "../stores/app";
+import { openProjectFile } from "./songs";
+import { DEFAULT_VISUALS, store } from "../stores/app";
 
 const sessionKey = "omnisynth.lastSession";
 // There was exactly one pre-upgrade desktop slot and one v1 transcript.
 // Only that first slot can claim it, even if recovery is later discarded.
 const claimedKey = "omnisynth.originalChatClaimed";
+/** The id of the project to reopen. */
+const openKey = "omnisynth.openProject";
 const maxChars = 1_000_000;
-const warning = "Session recovery unavailable. Use Save project to keep your work.";
+const warning = "Session recovery unavailable. Use Save a copy to keep your work.";
 
-// A single desktop recovery slot, never a write to a user's project file.
+/** Nothing anyone would miss: no sound, no code and the visuals every project starts with. */
+export function isEmptyProject(project: ReturnType<typeof snapshot>): boolean {
+  const code = project.strudel?.code.trim() ?? "";
+  return !project.tracks.length && !project.audioTracks?.length && !project.sections.length && !project.masterFx?.length &&
+    !project.customPatches.length && (!code || code === DEFAULT_STRUDEL.trim()) && (project.visuals ?? DEFAULT_VISUALS).trim() === DEFAULT_VISUALS.trim();
+}
+
+function rememberOpen(id: string) {
+  try { localStorage.setItem(openKey, id); } catch { /* The recovery slot still works. */ }
+}
+
+function connectAutosave() {
+  // Undefined until the first answer; test copies of the packaged app may not touch files.
+  const files = bridge()?.projects;
+  autosave.connect({
+    available: () => files !== undefined && mayWrite,
+    capture() {
+      const project = snapshot();
+      return { name: store.songName(), chat: chats.project(), content: contentOf(project), empty: isEmptyProject(project) };
+    },
+    save: (request) => files!.save(request),
+    saveNow: (request) => files!.saveNow(request),
+    remember: rememberOpen,
+    tell: store.showToast,
+  });
+}
+let mayWrite = false;
+
+// A single desktop recovery slot beside the project's own file. It catches the
+// moment between an edit and its save, and songs too new to have a file.
 // Debounce grouped edits so fader motion and playback don't serialize on every tick.
-function watchSession() {
+function watchSession(slot = true) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let warned = false;
   function remember() {
     clearTimeout(timer);
     timer = undefined;
+    if (!slot) return;
     // Pending edits were flushed before the exclusive operation. Never
     // overwrite that complete state with a partially imported project.
     if (projectHistory.busy()) return;
     try {
-      const json = JSON.stringify({...snapshot(), localChatProject:chats.project()});
+      const project = snapshot();
+      const json = JSON.stringify({...project, localChatProject:chats.project(), projectId:autosave.id(), ahead:autosave.ahead(contentOf(project))});
       if (json.length > maxChars) throw Error("Session too large");
       localStorage.setItem(sessionKey, json);
       try { localStorage.setItem(claimedKey, "1"); } catch { store.showToast("Session saved, but chat recovery metadata could not be recorded."); }
       warned = false;
     } catch {
       try { localStorage.removeItem(sessionKey); } catch { /* storage unavailable */ }
-      if (!warned) store.showToast(warning);
+      // A song too big for this slot is still safe in its file.
+      if (!warned && autosave.current().state === "off") store.showToast(warning);
       warned = true;
     }
   }
   projectHistory.onEdit(() => {
+    autosave.touch();
     clearTimeout(timer);
     timer = setTimeout(remember, 300);
   }, () => {
     if (timer !== undefined) remember();
+    void autosave.flush();
   });
-  window.addEventListener("beforeunload", remember);
-  window.addEventListener("pagehide", remember);
+  const closing = () => {
+    if (timer !== undefined) remember();
+    if (!projectHistory.busy()) autosave.closing();
+  };
+  window.addEventListener("beforeunload", closing);
+  window.addEventListener("pagehide", closing);
+}
+
+// Only reuse the visuals already selected by desktop preferences.
+// Unexecuted imports stay staged in the editor.
+function restoreVisuals(active: string, saved: string | undefined) {
+  store.syncProjectVisuals(active, saved !== undefined && saved !== active ? saved : null);
+}
+
+function newer(slot: string | null, file: OpenedProject): boolean {
+  try {
+    const kept = JSON.parse(slot ?? "null");
+    return kept?.projectId === file.id && kept.ahead === true && kept.timestamp > (JSON.parse(file.json).timestamp ?? 0);
+  } catch { return false; }
 }
 
 export async function resumeSession() {
   let readable = false;
+  mayWrite = await bridge()?.projects.list().then((list) => list !== null, () => true) ?? false;
+  connectAutosave();
+  const last = localStorage.getItem(openKey);
+  let file: OpenedProject | null = null;
   try {
-    const raw = localStorage.getItem(sessionKey);
+    if (last && mayWrite) file = await bridge()!.projects.open(last).catch(() => null);
+    const slot = localStorage.getItem(sessionKey);
+    // The file is the project, even if something else has changed it since. The slot wins only with
+    // edits that never reached the file. After a crash it can also be older than the file.
+    const raw = file && !newer(slot, file) ? null : slot;
+    if (raw === null && file) {
+      const activeVisuals = store.visuals();
+      readable = true;
+      await openProjectFile(file);
+      restoreVisuals(activeVisuals, snapshot().visuals);
+      projectHistory.clear();
+      watchSession();
+      return;
+    }
     const claimed = localStorage.getItem(claimedKey) === "1";
     if (raw === null && claimed) store.changeChat(() => chats.open());
     if (raw !== null) {
       if (raw.length > maxChars) throw Error("Session too large");
-      const project = readProject(raw) as ReturnType<typeof readProject> & {localChatProject?: string};
+      const project = readProject(raw) as ReturnType<typeof readProject> & {localChatProject?: string; projectId?: string; ahead?: boolean};
       readable = true;
       if (!project.localChatProject) {
         project.localChatProject = claimed ? crypto.randomUUID() : "legacy";
@@ -66,25 +141,28 @@ export async function resumeSession() {
       const draft = strudel.captureProject();
       if (project.strudel && localStorage.getItem("omnisynth.strudel.code") !== null) project.strudel = draft;
       const activeVisuals = store.visuals();
-      await openProject(project, project.localChatProject);
-      // Only reuse the visuals already selected by desktop preferences.
-      // Unexecuted imports stay staged in the editor.
-      store.syncProjectVisuals(
-        activeVisuals,
-        project.visuals !== undefined && project.visuals !== activeVisuals ? project.visuals : null,
-      );
+      await openProject(project, project.localChatProject, false, project.projectId);
+      restoreVisuals(activeVisuals, project.visuals);
       projectHistory.clear();
       if (!claimed) localStorage.setItem(claimedKey, "1");
+      // The slot can be ahead of the file, and songs from before autosave have none.
+      const mine = file?.id === project.projectId ? file : null;
+      // A shared song that was only listened to still needs none.
+      const untouched = !mine && project.projectId !== undefined && project.ahead === false;
+      autosave.opened(autosave.id(), mine ? contentOf(readProject(mine.json)) : untouched ? contentOf(snapshot()) : null, mine ?? undefined);
+      autosave.touch();
     }
   } catch {
     if (readable) {
-      // Leave the last good copy for a retry. In particular, don't register
-      // an exit handler that would overwrite it with a half-loaded project.
-      store.showToast("Recovery paused. Previous session kept for retry. Save new work before quitting.");
+      // Leave the last good copy for a retry: whatever half-loaded is a new
+      // project, which saves to a file of its own and stays out of the slot.
+      autosave.opened(crypto.randomUUID(), null);
+      store.showToast("Couldn’t reopen the last project. It is kept as it was, and new work saves separately.");
+      watchSession(false);
       return;
     }
     try { localStorage.removeItem(sessionKey); } catch { /* storage unavailable */ }
-    store.showToast("Could not reopen the previous session. Open your saved project to continue.");
+    store.showToast("Could not reopen the previous session. Choose Open to find your saved projects.");
   }
   watchSession();
 }

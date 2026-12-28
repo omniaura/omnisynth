@@ -173,13 +173,28 @@ agent tool surface here are ported from
 
 ### Editable projects on desktop and web
 
-File → New Project (⌘N) starts an empty set. Save Project (⌘S) writes a version 3 JSON document with the extension `.omnisynth` under Music/OmniSynth/Projects by default. Open Project (⌘O) also accepts existing JSON exports. The OS handles the file chooser. Save to library is separate local browser storage.
+On desktop, a project saves itself. The first sound creates a `.omnisynth` file (version 3 JSON) in Music/OmniSynth/Projects, and every edit after that goes to the same file within about half a second. The status beside the song name says whether the last edit is saved. Point at it to see the file.
 
-Use Share to copy a compressed snapshot. Open it on the web or paste it into File → Import Share Link (⇧⌘O). Play starts the selected engine. Check the source before running a stranger’s project. Open Visuals and press Run to start imported Hydra. Edits stay local until you save or share again. Links include inactive code, comments and muted material. They cannot be revoked. Large projects need a file. Some messengers truncate long links. External samples are unavailable on the web.
+- The file follows the song's title. A file you named yourself in a file chooser keeps its name.
+- New (⌘N) and Open (⌘O) leave the current project saved. Open lists your projects and any songs from the older library. **Choose a file…** opens the OS file chooser.
+- **Earlier versions** brings back an older state. OmniSynth keeps one every five minutes while you work and always before tracks disappear.
+- If another program changes the open file, OmniSynth leaves that change alone and continues in a new file.
+- **Save a copy** writes the song somewhere else. The open project stays where it is. ⌘S saves right away.
+- Recordings stay in OmniSynth on this computer, not in the project file.
+
+A shared song, library song or Ditto file gets a project file once you change it. The web studio does not save by itself. Use **Download project** there.
+
+Use Publish to put a song on share.omnisynth.music under your Ditto name. Publishing again after a change makes a new link, and the old link keeps the old version. **Get a link without publishing** copies a compressed snapshot instead (Share on the web). Open it on the web or paste it into File → Import Share Link (⇧⌘O). Play starts the selected engine. Check the source before running a stranger’s project. Open Visuals and press Run to start imported Hydra. Edits stay local until you publish or share again. Links include inactive code, comments and muted material. They cannot be revoked. Large projects need a file. Some messengers truncate long links. External samples are unavailable on the web.
 
 With the app running, the CLI uses the same project operations.
 
 ```sh
+omnisynth call project_status          # which project is open, its file, and whether it is saved
+omnisynth call list_projects
+omnisynth call open_project --args '{"id":"<id from list_projects>","confirm":true}'
+omnisynth call list_project_versions
+omnisynth call restore_project_version --args '{"version":"<version>","confirm":true}'
+omnisynth call save_project            # write a waiting edit now
 omnisynth call get_project > draft.omnisynth
 omnisynth call project_link
 # Publish under your Ditto handle after confirming in the desktop dialog
@@ -198,7 +213,7 @@ variation and instrument keywords. Use Producer for open-ended instructions.
 Solo the bass, bring the kick back in and ride the faders while the loop runs.
 In Clips, switch parts on or off across eight sections. Drums uses 16 steps
 per bar, or 14 in Gallop. Score edits restart active playback. Mix moves keep
-time. Save the project to reopen the controls. Editing the generated source
+time. Reopen the project to get the controls back. Editing the generated source
 directly switches to freeform Strudel.
 
 ```sh
@@ -212,11 +227,9 @@ omnisynth studio afterglow --section song --clips 20,31,48,63,29,49,63,18 \
 Each clip mask adds the parts you want. Kick is 1, snap 2, hats 4, bass 8,
 keys 16 and hook 32. A silent section is 0 and the full ensemble is 63.
 
-On desktop, reopening OmniSynth restores a local recovery copy with playback
-stopped. Imported visuals remain in the editor until you run them. Use Save
-project for a permanent file. Recovery keeps one session up to one million
-JSON characters when local storage has room. Recent edits can be lost on a
-crash. Web share links open their own projects.
+On desktop, reopening OmniSynth opens the last project with playback stopped.
+Imported visuals remain in the editor until you run them. A crash can cost
+about the last half second of edits. Web share links open their own projects.
 
 ## Shape a Studio sound
 
@@ -243,7 +256,7 @@ omnisynth call shape_studio --args '{"part":"keys","patch":"original"}'
 
 ### Producer links
 
-Connect Ditto Files in the desktop app, choose Share → Publish with Ditto and
+Connect Ditto Files in the desktop app, choose Publish and
 approve the full project snapshot. Anyone with the link can play or copy it.
 Open it on the web or paste it into Import link on desktop. Sharing includes
 both engines and visuals, up to 1 MiB. Review your code before publishing.
@@ -258,7 +271,7 @@ usable. Offline links embed the project and cannot be revoked.
 Sign in through **Ditto Files** and choose **Copy profile link**. Your Ditto
 username is your producer handle at `https://share.omnisynth.music/@handle`.
 The page uses your public Ditto bio. To feature an editable project, use
-**Share → Publish with Ditto**, then add its link to your public Ditto profile
+**Publish**, then add its link to your public Ditto profile
 links. Anyone who sees the link can download a copy. The page checks the
 first six distinct OmniSynth edition links and only displays projects credited
 to you. Remove a profile link to unfeature it. Use **Revoke** in Ditto Files

@@ -46,7 +46,7 @@ export default function ProducerProfile(props: { handle: string }) {
             <Show when={!p().tracks.length && !p().unavailable}>
               <p>No featured projects yet.</p>
               <details><summary>How to feature a project</summary>
-                <p>In OmniSynth, choose Share and publish a project. Add its remix link to your public Ditto profile links. Only projects published under your handle appear here.</p>
+                <p>In OmniSynth, choose Publish. Add its remix link to your public Ditto profile links. Only projects published under your handle appear here.</p>
               </details>
             </Show>
             <Show when={p().unavailable}>

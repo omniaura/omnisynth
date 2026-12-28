@@ -171,7 +171,7 @@ export function songToMidi(song: MidiSong): Uint8Array {
   const end = tick(total);
 
   const conductor: Event[] = [{ at: 0, order: 0, bytes: text(3, safeString(song.name, "OmniSynth")) }];
-  const safeLength = Number.isFinite(length) && length >= 0.25 ? length : 4;
+  const safeLength = Number.isFinite(length) && length > 0 ? length : 4;
   let shown = "";
   let conductorSteps = MAX_CONDUCTOR_EVENTS;
   for (let lap = 0; lap < total - 1e-6; lap += safeLength) {

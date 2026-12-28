@@ -54,8 +54,15 @@ function signedIn(instance: AgentInstance, binary: string, env: NodeJS.ProcessEn
   const cached = checks.get(instance.id);
   if (cached && Date.now() - cached.at < HEALTH_TTL_MS) return cached.health;
   const health = new Promise<AgentHealth>((resolve) => {
-    const dir = mkdtempSync(join(tmpdir(), "omnisynth-agent-check-"));
-    if (process.platform !== "win32") chmodSync(dir, 0o700);
+    let dir = "";
+    try {
+      dir = mkdtempSync(join(tmpdir(), "omnisynth-agent-check-"));
+      if (process.platform !== "win32") chmodSync(dir, 0o700);
+    } catch {
+      if (dir) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore cleanup errors */ } }
+      resolve("installed");
+      return;
+    }
     execFile(binary, command.args, { cwd: dir, env: agentEnvironment(env, instance), timeout: 6000, maxBuffer: 256 * 1024 }, (error, stdout, stderr) => {
       try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore cleanup errors */ }
       if (command.signedOut.test(`${stdout}\n${stderr}`)) resolve("signin");

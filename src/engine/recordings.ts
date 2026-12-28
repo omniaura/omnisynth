@@ -112,7 +112,7 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     if (!buffer) return;
     const toneContext = Tone.getContext();
     if (toneContext.isOffline) {
-      if (this.allVoices.size >= MAX_OFFLINE_VOICES) return;
+      if (this.allVoices.size >= MAX_OFFLINE_VOICES) throw new Error("This song has too many recorded-instrument notes to render; simplify the pattern or split the export.");
     } else if (this.allVoices.size >= MAX_LIVE_VOICES) {
       const oldest = this.allVoices.values().next().value;
       if (oldest) this.drop(oldest);

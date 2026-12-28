@@ -1,40 +1,42 @@
-import { expect, test } from "bun:test";
+import assert from "node:assert/strict";
 import { existsSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { PATCH_LIBRARY } from "../library/patches";
-import { DRUM_INSTRUMENTS } from "./presets";
 import { isAllowedSynthType } from "./engine";
+import { DRUM_INSTRUMENTS } from "./presets";
 import { fitting, isRecordedSound } from "./recordings";
 import kit from "./recordings/kit.json";
 
-const folder = join(import.meta.dir, "recordings");
+const folder = join(dirname(fileURLToPath(import.meta.url)), "recordings");
 
 test("every recording listed ships, and nothing else does", () => {
   const listed = Object.values(kit).flatMap((takes) => takes.map((take) => take.file)).sort();
-  expect(readdirSync(folder).filter((file) => file.endsWith(".flac")).sort()).toEqual(listed);
-  expect(existsSync(join(folder, "SOURCES.md"))).toBe(true);
+  assert.deepEqual(readdirSync(folder).filter((file) => file.endsWith(".flac")).sort(), listed);
+  assert.ok(existsSync(join(folder, "SOURCES.md")));
 });
 
 test("how hard a note is played picks a different recording", () => {
   const files = (velocity: number) => fitting("snare", velocity).map((take) => take.file);
-  expect(files(0.2)).toHaveLength(3);
-  expect(new Set([...files(0.2), ...files(0.5), ...files(1)]).size).toBe(9);
-  expect(files(-1)).toEqual(files(0));
-  expect(files(5)).toEqual(files(1));
+  assert.equal(files(0.2).length, 3);
+  assert.equal(new Set([...files(0.2), ...files(0.5), ...files(1)]).size, 9);
+  assert.deepEqual(files(-1), files(0));
+  assert.deepEqual(files(5), files(1));
 });
 
 test("piano notes use the closest recorded pitch", () => {
   for (let midi = 28; midi <= 90; midi++) {
     const takes = fitting("piano", 0.7, midi);
-    expect(takes).toHaveLength(1);
-    if (midi >= 35 && midi <= 83) expect(Math.abs(takes[0].note! - midi)).toBeLessThanOrEqual(2);
+    assert.equal(takes.length, 1);
+    if (midi >= 35 && midi <= 83) assert.ok(Math.abs(takes[0].note! - midi) <= 2);
   }
 });
 
 test("recorded instruments are built in, and a patch cannot ask for one", () => {
   const recorded = PATCH_LIBRARY.filter((patch) => patch.type === "Recording");
-  expect(recorded.map((patch) => patch.options.sound).sort()).toEqual(Object.keys(kit).sort());
-  for (const patch of recorded) if (patch.id !== "real-piano") expect(DRUM_INSTRUMENTS.has(patch.id)).toBe(true);
-  expect(isAllowedSynthType("Recording")).toBe(false);
-  expect(isRecordedSound("__proto__")).toBe(false);
+  assert.deepEqual(recorded.map((patch) => patch.options.sound).sort(), Object.keys(kit).sort());
+  for (const patch of recorded) if (patch.id !== "real-piano") assert.ok(DRUM_INSTRUMENTS.has(patch.id), patch.id);
+  assert.equal(isAllowedSynthType("Recording"), false);
+  assert.equal(isRecordedSound("__proto__"), false);
 });

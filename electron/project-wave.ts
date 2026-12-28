@@ -93,8 +93,8 @@ async function runRenderer(args: string[], dir: string, stopped: () => boolean):
         if (activeChild === child) activeChild = null;
         // The command line says nothing useful; the renderer's last word does.
         if (err) {
-          const reason = String(stderr).split("\n").filter((line) => /^omnisynth: (?!rendering |page error: Render host)/.test(line)).at(-1)?.slice(11, 211);
-          reject(Error(reason ?? (err.killed ? "It took too long." : `The renderer stopped (${err.signal ?? err.code ?? "unknown"}).`)));
+          const reason = String(stderr).split("\n").filter((line) => /^omnisynth: (?!rendering |page error: Render host)/.test(line)).at(-1)?.slice(11, 211).trim();
+          reject(Error(reason || (err.killed ? "It took too long." : `The renderer stopped (${err.signal ?? err.code ?? "unknown"}).`)));
         }
         else resolve();
       },

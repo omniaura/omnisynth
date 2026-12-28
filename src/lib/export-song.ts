@@ -42,8 +42,10 @@ export function withEnding(song: SongFile, beats: number): SongFile {
   const steps = { "4n": 1, "8n": 2, "16n": 4, "32n": 8 };
   const landing = (track: SongFile["tracks"][number]) => {
     const step = (first?.trackPatterns[track.id] ?? track.pattern.notes)[0] ?? { rest: true };
-    const count = Math.max(1, Math.round(bars * meter[0] * (4 / meter[1]) * steps[track.pattern.subdivision ?? "16n"]));
-    return Array.from({ length: count }, (_, i) => i ? { rest: true } : step.note === undefined ? step : { ...step, duration: "1m" });
+    // It always sounds, whatever chance, repeat or roll that step has.
+    const { prob: _prob, cond: _cond, ratchet: _ratchet, ...plain } = step;
+    const count = Math.max(1, Math.round(bars * meter[0] * (4 / meter[1]) * (steps[track.pattern.subdivision ?? "16n"] ?? 4)));
+    return Array.from({ length: count }, (_, i) => i ? { rest: true } : plain.note === undefined ? plain : { ...plain, duration: "1m" });
   };
   return {
     ...song,

@@ -817,7 +817,8 @@ export class AudioEngine {
 
   async play(countInBars = 0): Promise<void> {
     await this.init();
-    // Recordings load when a part is added; the first beat should not be missing them.
+    // Recordings load when a part is added, so this is normally instant. If one is slow, the
+    // song starts and that part joins in: silence would be worse.
     const recorded = [...this.tracks.values()].flatMap((t) => { const sound = INSTRUMENT_PRESETS[t.config.instrument]?.options.sound; return isRecordedSound(sound) ? [loadRecording(sound).catch(() => undefined)] : []; });
     if (recorded.length) {
       const all = Promise.all(recorded);

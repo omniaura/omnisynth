@@ -1,0 +1,31 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { SongFile } from "../engine/engine";
+import { withEnding } from "./export-song";
+
+const song = (over: object = {}): SongFile => ({
+  version: 3, timestamp: 0, bpm: 120, timeSignature: [4, 4], key: "C", scale: "major", customPatches: [], masterFx: [], modulations: [],
+  arrangement: ["a", "b"],
+  sections: [{ id: "a", name: "A", bars: 1, trackPatterns: { keys: [{ note: "C4", prob: 0.1, cond: "!1:2", ratchet: 3, velocity: 0.5 }] } }, { id: "b", name: "B", bars: 1, bpm: 60, timeSignature: [3, 4], trackPatterns: {} }],
+  tracks: [
+    { id: "keys", name: "Keys", instrument: "synth", pattern: { subdivision: "8n", notes: [{ rest: true }] } },
+    { id: "kick", name: "Kick", instrument: "kick", pattern: { subdivision: "odd", notes: [{ hit: true }] } },
+  ], ...over,
+}) as unknown as SongFile;
+
+test("the ending lands once on the first beat, at the tempo and meter the song ended in", () => {
+  const { arrangement, sections } = withEnding(song(), 7);
+  assert.deepEqual(arrangement, ["a", "b", "omnisynth-ending"]);
+  const ending = sections.at(-1)!;
+  assert.deepEqual([ending.bpm, ending.timeSignature, ending.bars], [60, [3, 4], 2]);
+  assert.deepEqual(ending.trackPatterns.keys[0], { note: "C4", velocity: 0.5, duration: "1m" }, "chance and repeats cannot skip it");
+  assert.equal(ending.trackPatterns.keys.length, 12);
+  assert.equal(ending.trackPatterns.kick.length, 24, "an unknown grid counts as sixteenths, as in the engine");
+  for (const steps of Object.values(ending.trackPatterns)) assert.ok(steps.slice(1).every((step) => step.rest));
+});
+
+test("a long recording repeats the song before the ending, and a bare loop has none", () => {
+  assert.deepEqual(withEnding(song(), 14).arrangement, ["a", "b", "a", "b", "omnisynth-ending"]);
+  const loop = song({ arrangement: [], sections: [] });
+  assert.equal(withEnding(loop, 16), loop);
+});

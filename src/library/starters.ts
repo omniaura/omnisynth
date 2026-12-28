@@ -90,7 +90,7 @@ export const STARTERS: Starter[] = [
     id: "sleep", label: "Falling asleep", mood: "a soft drift to fall asleep to", words: /sleep|dream|lullaby|ambient|meditat|peace|float|space|soft|gentle|baby|spa|yoga/, bpm: 60, key: "C", progression: "I-V-vi-IV",
     parts: [
       { id: "pad", name: "Warm air", instrument: "sine-pad", volume: -12, tones: "chord", rhythm: "x...............", length: "1m", voicing: "root", octave: 3, fx: [{ type: "chorus", frequency: 0.3, depth: 0.3, wet: 0.35 }, { type: "reverb", decay: 5, wet: 0.45 }] },
-      { id: "bass", name: "Low hum", instrument: "sub-sine", volume: -18, tones: "bass", octave: 2, rhythm: "x...............", length: "1m" },
+      { id: "bass", name: "Low hum", instrument: "sine-pad", volume: -17, tones: "bass", octave: 2, rhythm: "x...............", length: "1m" },
       { id: "bells", name: "Tiny bells", instrument: "bell-fm-silver", volume: -30, tones: "melody", rhythm: "..x.....x....x..", length: "2n", octave: 4, fx: [{ type: "filter", frequency: 1800, Q: 0.3, filterType: "lowpass" }] },
       { id: "keys", name: "Music box", instrument: "bell-dx-ep", volume: -22, tones: "melody", rhythm: "x...x...x...x...", length: "4n", octave: 4, soft: 0.8, fx: [{ type: "filter", frequency: 1600, Q: 0.3, filterType: "lowpass" }] },
       { id: "rain", name: "Soft rain", instrument: "texture-rain", volume: -28, once: "bar" },

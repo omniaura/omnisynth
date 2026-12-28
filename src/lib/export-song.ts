@@ -28,17 +28,27 @@ function only(song: SongFile, ids: string[], stem: boolean): string {
 
 const RING_SECONDS = 3;
 
-/** Adds silence after the last section so the final notes ring out instead of being cut. A song that is one short loop has no ending. */
+/**
+ * Lands once more on the song's first beat, which is what follows when it loops,
+ * then lets it ring. A song that is one short loop has no ending.
+ */
 export function withEnding(song: SongFile, beats: number): SongFile {
   const { length } = layout(songShape(song));
   const last = song.sections.find((section) => section.id === song.arrangement.at(-1));
   if (!last || !length) return song;
   const id = "omnisynth-ending", meter = last.timeSignature ?? song.timeSignature, bpm = last.bpm ?? song.bpm;
   const bars = Math.ceil((RING_SECONDS + 1) / ((60 / bpm) * meter[0] * (4 / meter[1])));
+  const first = song.sections.find((section) => section.id === song.arrangement[0]);
+  const steps = { "4n": 1, "8n": 2, "16n": 4, "32n": 8 };
+  const landing = (track: SongFile["tracks"][number]) => {
+    const step = (first?.trackPatterns[track.id] ?? track.pattern.notes)[0] ?? { rest: true };
+    const count = Math.max(1, Math.round(bars * meter[0] * (4 / meter[1]) * steps[track.pattern.subdivision ?? "16n"]));
+    return Array.from({ length: count }, (_, i) => i ? { rest: true } : step.note === undefined ? step : { ...step, duration: "1m" });
+  };
   return {
     ...song,
     arrangement: [...Array.from({ length: Math.max(1, Math.round(beats / length)) }, () => song.arrangement).flat(), id],
-    sections: [...song.sections, { id, name: "Ending", bars, timeSignature: meter, bpm, trackPatterns: Object.fromEntries(song.tracks.map((track) => [track.id, [{ rest: true }]])) }],
+    sections: [...song.sections, { id, name: "Ending", bars, timeSignature: meter, bpm, trackPatterns: Object.fromEntries(song.tracks.map((track) => [track.id, landing(track)])) }],
   };
 }
 
@@ -57,7 +67,7 @@ export async function exportSongAs(kind: "mix" | "stems"): Promise<string | null
   const ending = withEnding(song, beats);
   const seconds = engine.deck.tempo().seconds(0, beats) + (ending === song ? 0 : RING_SECONDS);
   return desktop.files.exportSong({
-    kind, name: store.songName(), seconds, song: only(ending, parts, false),
+    kind, name: store.songName(), seconds, fade: ending === song ? 0.05 : 1, song: only(ending, parts, false),
     parts: song.tracks.filter((track) => parts.includes(track.id)).map((track) => ({ name: track.name, song: kind === "stems" ? only(ending, [track.id], true) : only(ending, [], true) })),
     voices: await Promise.all(voices.map(async (id) => ({ name: song.audioTracks!.find((track) => track.id === id)!.name, ...await engine.deck.render(id, seconds, 48000) }))),
     midi: kind === "stems" ? songToMidi(song) : new Uint8Array(),

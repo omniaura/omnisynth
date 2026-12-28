@@ -89,7 +89,7 @@ export const STARTERS: Starter[] = [
   {
     id: "sleep", label: "Falling asleep", mood: "a soft drift to fall asleep to", words: /sleep|dream|lullaby|ambient|meditat|peace|float|space|soft|gentle|baby|spa|yoga/, bpm: 60, key: "C", progression: "I-V-vi-IV",
     parts: [
-      { id: "pad", name: "Warm air", instrument: "pad-airy", volume: -14, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread", fx: [{ type: "filter", frequency: 1100, Q: 0.3, filterType: "lowpass" }] },
+      { id: "pad", name: "Warm air", instrument: "sine-pad", volume: -12, tones: "chord", rhythm: "x...............", length: "1m", voicing: "root", octave: 3, fx: [{ type: "chorus", frequency: 0.3, depth: 0.3, wet: 0.35 }, { type: "reverb", decay: 5, wet: 0.45 }] },
       { id: "bass", name: "Low hum", instrument: "sub-sine", volume: -18, tones: "bass", octave: 2, rhythm: "x...............", length: "1m" },
       { id: "bells", name: "Tiny bells", instrument: "bell-fm-silver", volume: -30, tones: "melody", rhythm: "..x.....x....x..", length: "2n", octave: 4, fx: [{ type: "filter", frequency: 1800, Q: 0.3, filterType: "lowpass" }] },
       { id: "keys", name: "Music box", instrument: "bell-dx-ep", volume: -22, tones: "melody", rhythm: "x...x...x...x...", length: "4n", octave: 4, soft: 0.8, fx: [{ type: "filter", frequency: 1600, Q: 0.3, filterType: "lowpass" }] },
@@ -119,7 +119,7 @@ export const STARTERS: Starter[] = [
       { id: "bass", name: "Round bass", instrument: "bass-juno-house", volume: -13, tones: "bass", rhythm: "x..x..x.x..x..x.", length: "16n" },
       { id: "pluck", name: "Plucked strings", instrument: "pluck-karplus", volume: -10, tones: "melody", rhythm: "x.xx.xx.x.xx.x.x", length: "8n" },
       { id: "keys", name: "Piano", instrument: "real-piano", volume: -7, tones: "chord", rhythm: "x.......x..x....", length: "4n", voicing: "root" },
-      { id: "tune", name: "Happy tune", instrument: "bell-dx-ep", volume: -13, tones: "melody", rhythm: "x..x..x.x.x...x.", length: "8n", octave: 5, later: true },
+      { id: "tune", name: "Happy tune", instrument: "keys-rhodes", volume: -9, tones: "melody", rhythm: "x..x..x.x.x...x.", length: "8n", octave: 5, later: true },
       { id: "tambourine", name: "Tambourine", instrument: "real-tambourine", volume: -15, drum: "house-hat-offbeat-open", soft: 0.8 },
       { id: "crash", name: "Cymbal crash", instrument: "real-crash", volume: -19, once: "section" },
     ],
@@ -250,6 +250,9 @@ export function buildStarter(starter: Starter, bpm: number, arrange: boolean): s
       engine.setSectionPattern("break", part.id, [...rest(), ...rest(), ...build]);
     }
     engine.setArrangement(["groove", "break", "return"]);
+  } else if (arrange) {
+    engine.createSection("drift", "Drift", 16);
+    engine.setArrangement(["drift"]);
   }
   return starter.parts.map((part) => part.id);
 }

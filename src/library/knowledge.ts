@@ -60,6 +60,7 @@ Prefer library material + small edits over hand-writing 64-step arrays.
 - Movement beats loudness: a static loop at −6 is worse than an evolving one at −9.
 
 ## Sound design shortcuts (use_patch ids)
+Real recordings: real-kick, real-snare, real-rim, real-hat, real-open-hat, real-claps, real-shaker, real-tambourine, real-crash, real-piano. Prefer these for warm, acoustic, lo-fi, pop and emotional music; keep the synthesized drums for techno, trap and other electronic styles. Velocity changes which take is played, so vary it: ghost notes near 0.25, accents near 0.85. texture-rain is steady rain.
 Drums: kick-909, kick-808, kick-rumble, kick-dnb, snare-909, snare-dnb, clap-909, hat-closed-909, hat-open-909, hat-trap, ride-909, rim-808, tom-808, perc-glitch.
 Bass: sub-sine, bass-prism (EDM mid, double sub-sine an octave up), bass-303, bass-303-square, bass-moog, bass-juno-house, bass-reese, bass-wobble, bass-growl-fm, bass-fm-dx, bass-pluck-garage.
 Keys/chords: keys-m1-piano, keys-m1-organ, keys-rhodes, chords-juno-stab, chords-trance-supersaw, chords-dark-stab.

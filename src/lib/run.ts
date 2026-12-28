@@ -249,7 +249,12 @@ export async function runGenerate(input?: {
         summary = await orchestrate({ ...shared, brief, attached, maxTurns });
       } catch (error) {
         // Some accounts and endpoints refuse audio even though the model supports it.
-        if (!attached || acted || !wantsPerceive || handle.cancelled || !isAudioRejected(errorMessage(error))) throw error;
+        if (!attached || acted || handle.cancelled || !isAudioRejected(errorMessage(error))) {
+          throw error;
+        }
+        if (!wantsPerceive) {
+          throw new Error(`${model || provider} can't use this audio directly. Turn perception back on in Settings, or pick a producer model that accepts audio and attach WAV or MP3.`);
+        }
         store.pushLog({ type: "status", text: `${model} could not take the audio here. Describing it first instead…` });
         await describeAttachments();
         assertApprovedProvider();

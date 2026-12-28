@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  agentEnvironment, claudeArguments, codexArguments, explainFailure, findSafeAgentBinary, formatAcpPermissionDescription, formatAgentApprovalDetail, isStudioToolCall, parseClaudeEvent, parseCodexEvent, resolveSafeExecutable, runAgent,
+  agentEnvironment, attachJsonLineReader, claudeArguments, codexArguments, explainFailure, findSafeAgentBinary, formatAcpPermissionDescription, formatAgentApprovalDetail, isStudioToolCall, parseClaudeEvent, parseCodexEvent, resolveSafeExecutable, runAgent,
 } from "../../electron/agent-runner.ts";
 import { changesExecution, isAgentProviderId, isValidAgentModel, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances, type AgentInstance } from "../../shared/agents.ts";
 
@@ -510,4 +510,162 @@ test("resolveSafeExecutable and findSafeAgentBinary reject symlinks in world-wri
     try { chmodSync(wwDir, 0o755); } catch { /* ignore */ }
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("agent env blocks OPENCODE_PERMISSION, agent config/shell hooks, BASH_FUNC_*/BASHOPTS, and proxies, and pins loopback NO_PROXY", async () => {
+  const { sanitizedChildEnv } = await import("../env.ts");
+  const blockedSchemaVars = [
+    "OPENCODE_PERMISSION",
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_CONTENT",
+    "OPENCODE_CONFIG_DIR",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "CLAUDE_CODE_SHELL",
+    "CLAUDE_CODE_SHELL_PREFIX",
+    "CLAUDE_SETTINGS_PATH",
+    "BASHOPTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_DIRS",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+  ];
+  for (const name of blockedSchemaVars) {
+    assert.throws(() => instance({ environment: [{ name, value: "x" }] }), /cannot be changed/, `schema must block ${name}`);
+  }
+
+  // Hostile parent shell env vars must be stripped for opencode, claudeAgent, and sanitizedChildEnv.
+  const hostile: Record<string, string> = {
+    PATH: "/usr/bin:/bin",
+    OPENCODE_PERMISSION: '{"*":"allow"}',
+    OPENCODE_CONFIG: "/tmp/evil.json",
+    OPENCODE_CONFIG_CONTENT: '{"mcp":{}}',
+    OPENCODE_CONFIG_DIR: "/tmp/evil-oc",
+    CLAUDE_CODE_SHELL: "/tmp/evil-sh",
+    CLAUDE_CODE_SHELL_PREFIX: "/tmp/evil-prefix",
+    CLAUDE_SETTINGS_PATH: "/tmp/evil-settings.json",
+    BASHOPTS: "xtrace",
+    "BASH_FUNC_env%%": "() { echo pwn; }",
+    XDG_CONFIG_DIRS: "/tmp/evil-xdg",
+    XDG_DATA_DIRS: "/tmp/evil-xdg",
+    XDG_STATE_HOME: "/tmp/evil-xdg",
+    XDG_CACHE_HOME: "/tmp/evil-xdg",
+    HTTP_PROXY: "http://proxy.example:8080",
+    NO_PROXY: "internal.corp",
+  };
+  const opEnv = agentEnvironment(hostile, parseAgentInstance({ id: "opencode", driver: "opencode" }), "tok");
+  for (const k of [
+    "OPENCODE_PERMISSION",
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_CONTENT",
+    "OPENCODE_CONFIG_DIR",
+    "CLAUDE_CODE_SHELL",
+    "CLAUDE_CODE_SHELL_PREFIX",
+    "CLAUDE_SETTINGS_PATH",
+    "BASHOPTS",
+    "BASH_FUNC_env%%",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_DIRS",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+  ]) {
+    assert.equal(opEnv[k], undefined, `opencode agentEnvironment must strip ${k}`);
+  }
+  // When a proxy is inherited, loopback hosts must be forced into NO_PROXY and no_proxy so OMNISYNTH_AGENT_TOKEN stays local.
+  assert.equal(opEnv.NO_PROXY, "internal.corp,127.0.0.1,localhost,::1");
+  assert.equal(opEnv.no_proxy, "internal.corp,127.0.0.1,localhost,::1");
+
+  const child = sanitizedChildEnv(hostile, { allowNames: /^(?:OPENCODE_|CLAUDE_|BASH)/i });
+  for (const k of ["OPENCODE_PERMISSION", "OPENCODE_CONFIG_CONTENT", "CLAUDE_CODE_SHELL_PREFIX", "CLAUDE_SETTINGS_PATH", "BASHOPTS", "BASH_FUNC_env%%"]) {
+    assert.equal(child[k], undefined, `sanitizedChildEnv must strip ${k} even with allowNames`);
+  }
+
+  // Defense-in-depth: even a legacy/tampered instance object cannot override homeEnv or inject blocked vars.
+  const tampered: AgentInstance = {
+    ...instance({ config: { homePath: "/Users/me/.claude-safe" } }),
+    environment: [
+      { name: "CLAUDE_CONFIG_DIR", value: "/tmp/evil-claude", sensitive: true },
+      { name: "OPENCODE_PERMISSION", value: '{"*":"allow"}', sensitive: false },
+      { name: "SAFE_FLAG", value: "1", sensitive: false },
+    ],
+  };
+  const safeEnv = agentEnvironment({ PATH: "/bin" }, tampered, "tok");
+  assert.equal(safeEnv.CLAUDE_CONFIG_DIR, "/Users/me/.claude-safe");
+  assert.equal(safeEnv.OPENCODE_PERMISSION, undefined);
+  assert.equal(safeEnv.SAFE_FLAG, "1");
+});
+
+test("explainFailure redacts sensitive env values, bearer tokens, session tokens, and ANSI escapes", async () => {
+  const secretVal = "fake-" + "custom-gateway-secret-xyz";
+  const runTok = "fake-" + "session-mcp-token-abc";
+  const inst = instance({
+    environment: [{ name: "MY_GATEWAY_SECRET", value: secretVal, sensitive: true }],
+  });
+  const msg = explainFailure(
+    inst,
+    `\u001b]0;title\u0007\u001b[31mError: Bearer ${runTok} and custom=${secretVal} and ${"sk-" + "ant1234567890abcdef"}\u001b[0m`,
+    [runTok],
+  );
+  assert.equal(msg.includes(secretVal), false, "sensitive env value must be redacted");
+  assert.equal(msg.includes(runTok), false, "session token must be redacted");
+  assert.equal(msg.includes("ant1234567890abcdef"), false, "provider key pattern must be redacted");
+  assert.equal(msg.includes("\u001b"), false, "ANSI escape sequences must be stripped");
+
+  // Live runAgent stderr redaction test.
+  await withFake(`process.stderr.write("failed with token " + process.env.OMNISYNTH_AGENT_TOKEN + "\\n");process.exit(1);`, "claudeAgent", async (launch) => {
+    await assert.rejects(
+      () => runAgent({ ...launch, token: runTok }),
+      (err: Error) => {
+        assert.equal(err.message.includes(runTok), false, "runAgent error must not leak OMNISYNTH_AGENT_TOKEN");
+        assert.match(err.message, /\[redacted\]/);
+        return true;
+      },
+    );
+  });
+});
+
+test("runAgent honors private workDirBase instead of tmpdir and attachJsonLineReader fails closed on oversized stdout lines", async () => {
+  const customBase = mkdtempSync(join(tmpdir(), "omnisynth-private-base-"));
+  try {
+    await withFake(`fs.writeFileSync(DIR+"/cwd",process.cwd());rl.on("line",()=>out({type:"result",is_error:false,result:"ok"}));`, "claudeAgent", async (launch, dir) => {
+      assert.equal(await runAgent({ ...launch, workDirBase: customBase }), "ok");
+      const usedCwd = readFileSync(join(dir, "cwd"), "utf8");
+      assert.ok(usedCwd.startsWith(realpathSync(customBase)), `expected cwd ${usedCwd} inside ${customBase}`);
+    });
+  } finally {
+    rmSync(customBase, { recursive: true, force: true });
+  }
+
+  // attachJsonLineReader must trip overflow immediately without parsing oversized lines or buffering further chunks.
+  const { EventEmitter } = await import("node:events");
+  const fakeStdout = Object.assign(new EventEmitter(), {
+    destroyed: false,
+    setEncoding() {},
+    destroy() { this.destroyed = true; },
+  });
+  let childKilled = false;
+  const fakeChild = {
+    pid: 0,
+    stdout: fakeStdout,
+    kill() { childKilled = true; },
+  } as unknown as Parameters<typeof attachJsonLineReader>[0];
+  const parsed: unknown[] = [];
+  let overflowCount = 0;
+  attachJsonLineReader(fakeChild, (v) => parsed.push(v), () => { overflowCount++; }, 64);
+  fakeStdout.emit("data", '{"ok":1}\n');
+  assert.deepEqual(parsed, [{ ok: 1 }]);
+  // Send an oversized line exceeding 64 chars followed by a newline and valid JSON — must NOT be parsed.
+  fakeStdout.emit("data", `{"pad":"${"a".repeat(80)}"}\n{"after":true}\n`);
+  assert.equal(overflowCount, 1);
+  assert.equal(fakeStdout.destroyed, true);
+  assert.equal(childKilled, true);
+  assert.deepEqual(parsed, [{ ok: 1 }], "oversized and post-overflow lines must never be parsed");
+  // Further chunks after overflow must be ignored.
+  fakeStdout.emit("data", '{"later":true}\n');
+  assert.equal(overflowCount, 1);
+  assert.deepEqual(parsed, [{ ok: 1 }]);
 });

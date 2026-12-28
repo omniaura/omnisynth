@@ -1,6 +1,6 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -25,6 +25,7 @@ bun.plugin({
 });
 const { Bridge } = await import("../../electron/bridge");
 const { findBinary, removeAgent, saveAgent } = await import("../../electron/agents");
+const { deleteSecret, getSecret, MAX_SECRETS_FILE_BYTES, setSecret } = await import("../../electron/secrets");
 const { parseAgentInstance } = await import("../../shared/agents");
 
 const calls: Array<{ id: string; kind: string; name?: string; agentRun?: string }> = [];
@@ -92,7 +93,7 @@ test("findBinary rejects world-writable PATH directories and world-writable bina
   chmodSync(safeBin, 0o755);
 
   const claudeInst = parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent" });
-  assert.equal(findBinary(claudeInst, { PATH: `${wwDir}:${safeDir}` }), safeBin, "must skip world-writable directory on PATH");
+  assert.equal(findBinary(claudeInst, { PATH: `${wwDir}:${safeDir}` }), realpathSync(safeBin), "must skip world-writable directory on PATH");
 
   const codexInst = parseAgentInstance({ id: "codex", driver: "codex" });
   assert.equal(findBinary(codexInst, { PATH: safeDir }), null, "must reject world-writable executable");
@@ -148,4 +149,25 @@ test("removeAgent requires approval when resetting a built-in agent with custom 
 
   await removeAgent("claudeAgent", async () => { approvals++; return true; });
   assert.equal(approvals, 3);
+});
+
+test("secrets store rejects writes exceeding MAX_SECRETS_FILE_BYTES and refuses to wipe an oversized store", () => {
+  setSecret("existing.key", "keep-me-safe");
+  assert.equal(getSecret("existing.key"), "keep-me-safe");
+
+  // Writing a payload whose base64-encoded JSON exceeds 1 MiB must fail before overwriting secrets.json.
+  const hugeVal = "x".repeat(MAX_SECRETS_FILE_BYTES);
+  assert.throws(() => setSecret("too.big", hugeVal), /exceed the 1 MiB storage limit/);
+  assert.equal(getSecret("existing.key"), "keep-me-safe", "prior secrets must stay intact after rejected oversized write");
+
+  // If secrets.json on disk is already oversized, updateSecrets/setSecret/deleteSecret must fail closed instead of wiping it.
+  const secretsFile = join(dir, "secrets.json");
+  const backup = writeFileSync;
+  void backup;
+  const before = JSON.stringify({ "existing.key": `enc:${Buffer.from("keep-me-safe", "utf8").toString("base64")}`, pad: "y".repeat(MAX_SECRETS_FILE_BYTES + 128) });
+  writeFileSync(secretsFile, before, { mode: 0o600 });
+  assert.throws(() => setSecret("another.key", "v"), /exceeds the 1 MiB storage limit/);
+  assert.throws(() => deleteSecret("existing.key"), /exceeds the 1 MiB storage limit/);
+  // Clean up oversized file so any later test in this file sees a valid store.
+  rmSync(secretsFile, { force: true });
 });

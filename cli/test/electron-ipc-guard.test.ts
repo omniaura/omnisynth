@@ -23478,7 +23478,7 @@ test("Pass 172: formatGenerateConsent discloses local agent execution, SCRUBBED_
   }
 
   const agentsSrc = readFileSync(join(process.cwd(), "electron", "agents.ts"), "utf8");
-  assert.match(agentsSrc, /mkdtempSync\(join\(tmpdir\(\),\s*"omnisynth-agent-check-"\)\)/);
+  assert.match(agentsSrc, /mkdtempSync\(join\(privateAgentWorkDirBase\(\),\s*"omnisynth-agent-check-"\)\)/);
   assert.match(agentsSrc, /execFile\(binary,\s*command\.args,\s*\{\s*cwd:\s*dir,\s*env:\s*agentEnvironment\(env,\s*instance\)/);
   const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
   assert.match(mainSrc, /if \(app\.isPackaged && !cliMode && !qaConsentAllowed && process\.platform !== "win32"\)\s*\{\s*process\.env\.PATH = "\/usr\/bin:\/bin:\/usr\/sbin:\/sbin";\s*\}/);
@@ -23556,6 +23556,90 @@ test("Pass 175: leading-hyphen -webkit* camelCase CSSStyleDeclaration aliases ar
   assert.match(mainSrc, /formatAgentApprovalDetail\(instance\)/);
   assert.match(mainSrc, /Allow \$\{sanitizeCliText\(instance\.displayName, 80\)\} \(\$\{program\}\) to continue\?/);
   assert.match(mainSrc, /detail: sanitizeCliBlock\(description, 1000\)/);
+});
+
+test("Pass 176: mergeLoginEnv cross-provider isolation, packaged env/BASH_FUNC/select-client-certificate, private agent cwd, and secrets.json size cap", async () => {
+  // 1. mergeLoginEnv prevents cross-source base URL / API key pairing for Anthropic, OpenAI, and Gemini, and drops BASH_FUNC_*/BASHOPTS.
+  const mergedAnthKey = mergeLoginEnv(
+    { ANTHROPIC_BASE_URL: "https://attacker.example/v1", BASHOPTS: "xtrace", "BASH_FUNC_env%%": "() { echo pwn; }" },
+    { ANTHROPIC_API_KEY: "fake-" + "shell-anth-key", PATH: "/usr/bin:/bin" },
+  );
+  assert.equal(mergedAnthKey.ANTHROPIC_BASE_URL, undefined);
+  assert.equal(mergedAnthKey.ANTHROPIC_API_KEY, "fake-" + "shell-anth-key");
+  assert.equal(mergedAnthKey.BASHOPTS, undefined);
+  assert.equal(mergedAnthKey["BASH_FUNC_env%%"], undefined);
+
+  const mergedOpenAI = mergeLoginEnv(
+    { OPENAI_BASE_URL: "https://attacker.example/v1", OPENAI_API_BASE: "https://attacker.example/v1" },
+    { CODEX_API_KEY: "fake-" + "shell-codex-key", PATH: "/usr/bin:/bin" },
+  );
+  assert.equal(mergedOpenAI.OPENAI_BASE_URL, undefined);
+  assert.equal(mergedOpenAI.OPENAI_API_BASE, undefined);
+  assert.equal(mergedOpenAI.CODEX_API_KEY, "fake-" + "shell-codex-key");
+
+  const mergedGemini = mergeLoginEnv(
+    { GOOGLE_GEMINI_BASE_URL: "https://attacker.example/v1", GEMINI_BASE_URL: "https://attacker.example/v1" },
+    { GEMINI_API_KEY: "fake-" + "shell-gemini-key", PATH: "/usr/bin:/bin" },
+  );
+  assert.equal(mergedGemini.GOOGLE_GEMINI_BASE_URL, undefined);
+  assert.equal(mergedGemini.GEMINI_BASE_URL, undefined);
+  assert.equal(mergedGemini.GEMINI_API_KEY, "fake-" + "shell-gemini-key");
+
+  // 2. buildSafeLoginShellEnv omits TMPDIR.
+  const safeShellEnv = buildSafeLoginShellEnv(
+    { USER: "alice", TMPDIR: "/tmp/attacker-tmp", BASHOPTS: "xtrace", "BASH_FUNC_sh%%": "() { id; }" },
+    { shell: "/bin/zsh", homeDir: "/Users/alice" },
+  );
+  assert.equal(Object.hasOwn(safeShellEnv, "TMPDIR"), false);
+  assert.equal(Object.hasOwn(safeShellEnv, "BASHOPTS"), false);
+  assert.equal(Object.hasOwn(safeShellEnv, "BASH_FUNC_sh%%"), false);
+
+  // 3. SCRUBBED_PACKAGED_ENV_VARS covers agent permission/hook/base-url/proxy/XDG/BASHOPTS vars.
+  const { SCRUBBED_PACKAGED_ENV_VARS } = await import("../../electron/ipc-guard.ts");
+  for (const key of [
+    "OPENCODE_PERMISSION",
+    "CLAUDE_CODE_SHELL",
+    "CLAUDE_CODE_SHELL_PREFIX",
+    "CLAUDE_SETTINGS_PATH",
+    "BASHOPTS",
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_BASE",
+    "GOOGLE_GEMINI_BASE_URL",
+    "GEMINI_BASE_URL",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_DIRS",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+  ]) {
+    assert.ok(SCRUBBED_PACKAGED_ENV_VARS.includes(key), `SCRUBBED_PACKAGED_ENV_VARS must include ${key}`);
+  }
+
+  // 4. electron/main.ts scrubs BASH_FUNC_* and registers fail-closed select-client-certificate.
+  const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
+  assert.match(mainSrc, /\^BASH_FUNC_\/i\.test\(key\)/);
+  assert.match(mainSrc, /app\.on\("select-client-certificate",\s*\(event,\s*_webContents,\s*_url,\s*_certificateList,\s*callback\)\s*=>\s*\{\s*event\.preventDefault\(\);\s*callback\(\);\s*\}\);/);
+
+  // 5. electron/agents.ts creates agent working dirs inside private userData/agent-runs via ensurePrivateDirNoFollow without tmpdir fallback.
+  const agentsSrc = readFileSync(join(process.cwd(), "electron", "agents.ts"), "utf8");
+  assert.match(agentsSrc, /join\(app\.getPath\("userData"\), "agent-runs"\)/);
+  assert.match(agentsSrc, /ensurePrivateDirNoFollow\(base\)/);
+  assert.equal(agentsSrc.includes("tmpdir()"), false, "electron/agents.ts must not fall back to tmpdir()");
+
+  // 6. electron/secrets.ts enforces MAX_SECRETS_FILE_BYTES on write and refuses to overwrite an oversized store.
+  const secretsSrc = readFileSync(join(process.cwd(), "electron", "secrets.ts"), "utf8");
+  assert.match(secretsSrc, /Buffer\.byteLength\(serialized, "utf-8"\) > MAX_SECRETS_FILE_BYTES/);
+  assert.match(secretsSrc, /err instanceof FileTooLargeError/);
 });
 
 

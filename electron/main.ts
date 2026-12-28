@@ -109,7 +109,7 @@ if (app.isPackaged || cliMode) {
     delete process.env[key];
   }
   for (const key of Object.keys(process.env)) {
-    if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/i.test(key)) delete process.env[key];
+    if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/i.test(key) || /^BASH_FUNC_/i.test(key)) delete process.env[key];
   }
   // Reject child-process launcher, extension, V8, and sandbox/SOP-weakening Chromium flags
   // fail-closed before any browser/utility/renderer child process or profile state initializes.
@@ -1105,6 +1105,12 @@ function installMenu(): void {
 app.on("web-contents-created", (_event, contents) => {
   contents.on("will-attach-webview", (e) => e.preventDefault());
   contents.setWindowOpenHandler(() => ({ action: "deny" }));
+});
+
+// Fail closed on TLS client-certificate requests so Chromium never silently auto-selects an OS Keychain certificate.
+app.on("select-client-certificate", (event, _webContents, _url, _certificateList, callback) => {
+  event.preventDefault();
+  callback();
 });
 
 if (hasSingleInstanceLock && !cliMode) registerIpc();

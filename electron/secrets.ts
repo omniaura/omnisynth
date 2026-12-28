@@ -1,6 +1,6 @@
 import { app, safeStorage } from "electron";
 import { join } from "node:path";
-import { isQaCredentialsIsolated, readRegularFileBounded, writePrivateFileAtomicNoFollow } from "./ipc-guard";
+import { FileTooLargeError, isQaCredentialsIsolated, readRegularFileBounded, writePrivateFileAtomicNoFollow } from "./ipc-guard";
 
 /**
  * Small encrypted key/value store for API keys and the Ditto session.
@@ -10,13 +10,13 @@ import { isQaCredentialsIsolated, readRegularFileBounded, writePrivateFileAtomic
 type SecretMap = Record<string, string>;
 
 const UNSAFE_SECRET_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const MAX_SECRETS_FILE_BYTES = 1024 * 1024;
+export const MAX_SECRETS_FILE_BYTES = 1024 * 1024;
 
 function filePath(): string {
   return join(app.getPath("userData"), "secrets.json");
 }
 
-function readRaw(): Record<string, string> | null {
+function readRaw(opts: { throwOnTooLarge?: boolean } = {}): Record<string, string> | null {
   try {
     const parsed: unknown = JSON.parse(readRegularFileBounded(filePath(), MAX_SECRETS_FILE_BYTES, { noFollow: true }).toString("utf-8"));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
@@ -25,13 +25,20 @@ function readRaw(): Record<string, string> | null {
       if (!UNSAFE_SECRET_KEYS.has(k) && typeof v === "string") out[k] = v;
     }
     return out;
-  } catch {
+  } catch (err) {
+    if (opts.throwOnTooLarge && err instanceof FileTooLargeError) {
+      throw new Error("Stored settings and secrets file exceeds the 1 MiB storage limit.");
+    }
     return null;
   }
 }
 
 function writeRaw(raw: Record<string, string>): void {
-  writePrivateFileAtomicNoFollow(filePath(), JSON.stringify(raw, null, 2));
+  const serialized = JSON.stringify(raw, null, 2);
+  if (Buffer.byteLength(serialized, "utf-8") > MAX_SECRETS_FILE_BYTES) {
+    throw new Error("Stored settings and secrets exceed the 1 MiB storage limit.");
+  }
+  writePrivateFileAtomicNoFollow(filePath(), serialized);
 }
 
 function load(): SecretMap {
@@ -128,7 +135,7 @@ export function updateSecrets(ops: { set?: Record<string, string>; del?: readonl
   }
   if (toSet.length === 0) {
     if (toDel.length === 0) return;
-    const raw = readRaw();
+    const raw = readRaw({ throwOnTooLarge: true });
     if (!raw) return;
     let changed = false;
     for (const k of toDel) {
@@ -141,7 +148,7 @@ export function updateSecrets(ops: { set?: Record<string, string>; del?: readonl
     if (changed) writeRaw(raw);
     return;
   }
-  const stored = readRaw() ?? (Object.create(null) as Record<string, string>);
+  const stored = readRaw({ throwOnTooLarge: true }) ?? (Object.create(null) as Record<string, string>);
   const map = load();
   for (const k of toDel) {
     if (UNSAFE_SECRET_KEYS.has(k)) continue;

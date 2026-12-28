@@ -1,6 +1,6 @@
+import { app } from "electron";
 import { execFile } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   AGENT_DRIVERS, agentProviderId, changesExecution, DRIVER_INFO, MAX_AGENT_INSTANCES, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances,
@@ -8,7 +8,7 @@ import {
 } from "../shared/agents.ts";
 import type { ProviderInfo } from "../shared/ipc";
 import { agentEnvironment, findSafeAgentBinary, runAgent } from "./agent-runner.ts";
-import { isQaCredentialsIsolated, resolveTrustedUserHome } from "./ipc-guard";
+import { ensurePrivateDirNoFollow, isQaCredentialsIsolated, resolveTrustedUserHome } from "./ipc-guard";
 import { loginEnv, warmLoginEnv } from "./providers";
 import { getSecret, setSecret } from "./secrets";
 
@@ -21,6 +21,17 @@ let allowInQa = false;
 export function allowAgentsInQa(): void { allowInQa = true; }
 const disabled = () => isQaCredentialsIsolated() && !allowInQa;
 const environment = () => isQaCredentialsIsolated() ? process.env : loginEnv();
+
+/**
+ * Private `0700` parent directory under `userData` for ephemeral agent working directories,
+ * avoiding attacker-controlled `TMPDIR` or world-writable `/tmp` ancestors that ACP agents
+ * could walk upward to load project configs or hooks. Fails closed on symlink tampering.
+ */
+function privateAgentWorkDirBase(): string {
+  const base = join(app.getPath("userData"), "agent-runs");
+  ensurePrivateDirNoFollow(base);
+  return base;
+}
 
 function load(): AgentInstance[] {
   const raw = getSecret(STORE_KEY);
@@ -56,7 +67,7 @@ function signedIn(instance: AgentInstance, binary: string, env: NodeJS.ProcessEn
   const health = new Promise<AgentHealth>((resolve) => {
     let dir = "";
     try {
-      dir = mkdtempSync(join(tmpdir(), "omnisynth-agent-check-"));
+      dir = mkdtempSync(join(privateAgentWorkDirBase(), "omnisynth-agent-check-"));
       if (process.platform !== "win32") chmodSync(dir, 0o700);
     } catch {
       if (dir) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore cleanup errors */ } }
@@ -165,6 +176,7 @@ export async function startAgent(request: AgentRunRequest, options: {
       instance, binary, env, mcpUrl: session.url, token: session.token, signal: controller.signal,
       request: { ...request, model: request.model || instance.config.model }, onText: options.onText,
       askPermission: (description) => options.askPermission(instance, description),
+      workDirBase: privateAgentWorkDirBase(),
     });
   } catch (error) {
     // A sign-in problem found mid-run should show in Settings straight away.

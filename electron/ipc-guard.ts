@@ -972,7 +972,7 @@ export function buildLoginEnvCommand(marker: string): string {
   return `/usr/bin/env PATH=/usr/bin:/bin awk -v m='${marker}' 'BEGIN{printf "%s%c",m,0; for(k in ENVIRON) printf "%s=%s%c",k,ENVIRON[k],0; printf "%s%c",m,0}'`;
 }
 
-const LOGIN_SHELL_SAFE_ENV_KEYS = ["USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR"] as const;
+const LOGIN_SHELL_SAFE_ENV_KEYS = ["USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM"] as const;
 
 /**
  * Build a minimal, injection-resistant environment for spawning the user's login shell
@@ -1004,41 +1004,52 @@ export function buildSafeLoginShellEnv(
   return out;
 }
 
-const PAIRED_ANTHROPIC_GATEWAY_KEYS = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL"] as const;
+const PAIRED_PROVIDER_ENV_GROUPS: readonly (readonly string[])[] = [
+  ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"],
+  ["OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY", "CODEX_API_KEY"],
+  ["GOOGLE_GEMINI_BASE_URL", "GEMINI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
+];
+
+function isUnsafeMergedEnvKey(key: string): boolean {
+  return (
+    key === "__proto__" ||
+    key === "constructor" ||
+    key === "prototype" ||
+    key.toUpperCase() === "BASHOPTS" ||
+    /^BASH_FUNC_/i.test(key)
+  );
+}
 
 /**
  * Merge caller `process.env` underneath the user's parsed login-shell environment without
- * allowing cross-source pairing of gateway URLs and bearer tokens (e.g. a caller-supplied
- * `ANTHROPIC_BASE_URL` must never pair with a real login-shell `ANTHROPIC_AUTH_TOKEN`, or
- * vice versa).
+ * allowing cross-source pairing of provider gateway URLs and credentials (e.g. a caller-supplied
+ * `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, or `GOOGLE_GEMINI_BASE_URL` must never pair with a
+ * real login-shell API key or auth token, or vice versa), and without inheriting exported bash
+ * functions (`BASH_FUNC_*`) or `BASHOPTS`.
  */
 export function mergeLoginEnv(
   processEnv: NodeJS.ProcessEnv,
   shellEnv: Record<string, string>,
 ): NodeJS.ProcessEnv {
   const out = Object.create(null) as NodeJS.ProcessEnv;
-  const shellOwnsAnthropicGateway =
-    (Object.hasOwn(shellEnv, "ANTHROPIC_BASE_URL") && Boolean(shellEnv.ANTHROPIC_BASE_URL)) ||
-    (Object.hasOwn(shellEnv, "ANTHROPIC_AUTH_TOKEN") && Boolean(shellEnv.ANTHROPIC_AUTH_TOKEN));
-  for (const key of Object.keys(processEnv)) {
-    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
-    if (
-      shellOwnsAnthropicGateway &&
-      (key === "ANTHROPIC_BASE_URL" || key === "ANTHROPIC_AUTH_TOKEN" || key === "ANTHROPIC_MODEL")
-    ) {
-      continue;
+  const shellOwnedKeys = new Set<string>();
+  for (const group of PAIRED_PROVIDER_ENV_GROUPS) {
+    const ownedByShell = group.some((k) => Object.hasOwn(shellEnv, k) && Boolean(shellEnv[k]));
+    if (ownedByShell) {
+      for (const k of group) shellOwnedKeys.add(k);
     }
+  }
+  for (const key of Object.keys(processEnv)) {
+    if (isUnsafeMergedEnvKey(key) || shellOwnedKeys.has(key)) continue;
     const val = processEnv[key];
     if (val !== undefined) out[key] = val;
   }
   for (const key of Object.keys(shellEnv)) {
-    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    if (isUnsafeMergedEnvKey(key)) continue;
     out[key] = shellEnv[key];
   }
-  // If shellEnv did not own the gateway, ensure processEnv's ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN
-  // cannot inherit a stray counterpart from shellEnv (already covered above, asserted explicitly).
-  for (const key of PAIRED_ANTHROPIC_GATEWAY_KEYS) {
-    if (shellOwnsAnthropicGateway && !Object.hasOwn(shellEnv, key)) {
+  for (const key of shellOwnedKeys) {
+    if (!Object.hasOwn(shellEnv, key)) {
       delete out[key];
     }
   }
@@ -2928,10 +2939,33 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "FFMPEG_DATADIR",
   "AVCONV_DATADIR",
   "CLAUDE_CONFIG_DIR",
+  "CLAUDE_CODE_SHELL",
+  "CLAUDE_CODE_SHELL_PREFIX",
+  "CLAUDE_SETTINGS_PATH",
   "CODEX_HOME",
   "OPENCODE_CONFIG",
   "OPENCODE_CONFIG_CONTENT",
   "OPENCODE_CONFIG_DIR",
+  "OPENCODE_PERMISSION",
+  "ANTHROPIC_BASE_URL",
+  "OPENAI_BASE_URL",
+  "OPENAI_API_BASE",
+  "GOOGLE_GEMINI_BASE_URL",
+  "GEMINI_BASE_URL",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_CONFIG_DIRS",
+  "XDG_DATA_DIRS",
+  "XDG_STATE_HOME",
+  "XDG_CACHE_HOME",
   "BUN_OPTIONS",
   "DENO_DIR",
   "PYTHONSTARTUP",
@@ -2965,6 +2999,7 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "GIT_ASKPASS",
   "SSH_ASKPASS",
   "SHELLOPTS",
+  "BASHOPTS",
   "PS4",
   "PROMPT_COMMAND",
   "FPATH",

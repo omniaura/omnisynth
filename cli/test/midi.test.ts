@@ -101,12 +101,78 @@ test("the midi command reads projects with custom sounds, and older ones that li
     const run = spawnSync(process.execPath, ["cli/omnisynth.mjs", "midi", input, "--out", output], { encoding: "utf8" });
     assert.equal(run.status, 0, run.stderr);
     assert.equal(read(readFileSync(output)).length, 4);
+    // Built-in preset FX budgets (e.g. >16 reverb-bearing presets) must not reject structurally valid MIDI export.
+    const manyReverbTracks = Array.from({ length: 18 }, (_, i) => ({
+      id: `piano-${i}`,
+      name: `Piano ${i}`,
+      instrument: "keys-m1-piano",
+      pattern: { subdivision: "4n", notes: [{ note: "C4" }] },
+    }));
+    writeFileSync(input, JSON.stringify({ version: 3, ...rest, tracks: manyReverbTracks }));
+    const reverbRun = spawnSync(process.execPath, ["cli/omnisynth.mjs", "midi", input, "--out", output], { encoding: "utf8" });
+    assert.equal(reverbRun.status, 0, reverbRun.stderr);
+    assert.equal(read(readFileSync(output)).length, 19);
     // A song without tracks is refused with a reason, not a crash.
-    for (const [bad, reason] of [[{}, /no tracks array/], [{ tracks: [] }, /tracks must be a non-empty array/]] as const) {
+    for (const [bad, reason] of [
+      [{}, /no tracks array/],
+      [{ tracks: [] }, /tracks must be a non-empty array/],
+      [{ tracks, bpm: 0 }, /bpm must be/],
+      [{ tracks: [{ ...tracks[0], id: "__proto__" }] }, /id is required/],
+    ] as const) {
       writeFileSync(input, JSON.stringify({ version: 3, ...rest, ...bad, arrangement: ["a"], sections: [{ id: "a", name: "A", bars: 1, trackPatterns: {} }] }));
       const broken = spawnSync(process.execPath, ["cli/omnisynth.mjs", "midi", input, "--out", output], { encoding: "utf8" });
       assert.equal(broken.status, 1);
       assert.match(broken.stderr, reason);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("songToMidi bounds examined steps/chord notes, guards prototype lookups, and sanitizes invalid numeric fields", () => {
+  // 1. CPU DoS regression: huge invalid chord arrays must hit the examined-step budget immediately instead of burning CPU.
+  const badChord = Array.from({ length: 5000 }, () => "INVALID");
+  const dosSong = song({
+    arrangement: ["a"],
+    sections: [{ id: "a", name: "A", bars: 256, trackPatterns: {} }],
+    tracks: Array.from({ length: 8 }, (_, idx) => ({
+      id: `t${idx}`,
+      name: `T${idx}`,
+      instrument: "keys-rhodes",
+      pattern: { subdivision: "32n", notes: [{ note: badChord }] },
+    })),
+  });
+  const started = Date.now();
+  assert.throws(() => songToMidi(dosSong), /too complex to export as MIDI/);
+  assert.ok(Date.now() - started < 1000, "CPU budget must reject oversized invalid note patterns quickly");
+
+  // 2. Prototype-chain track IDs, subdivisions, missing trackPatterns, and NaN/zero numeric values must not crash or corrupt MIDI.
+  const hostile = {
+    name: 123 as unknown as string,
+    bpm: 0,
+    timeSignature: [0, 0] as [number, number],
+    arrangement: ["s1"],
+    sections: [{ id: "s1", name: "S1", bars: 1, bpm: Number.NaN, timeSignature: [0, 0] as [number, number] }] as unknown as MidiSong["sections"],
+    tracks: [
+      {
+        id: "toString",
+        name: null as unknown as string,
+        instrument: undefined as unknown as string,
+        pattern: {
+          subdivision: "toString",
+          notes: [
+            { note: "C4", nudge: Number.NaN, ratchet: Number.POSITIVE_INFINITY, velocity: Number.NaN, cond: "1:0" },
+            { note: [123 as unknown as string, "E4"], duration: "0n" },
+          ],
+        },
+      },
+    ],
+  };
+  const midi = songToMidi(hostile);
+  const parsed = read(midi);
+  assert.equal(parsed.length, 2);
+
+  // 3. Oversized track count is rejected cleanly.
+  assert.throws(
+    () => songToMidi(song({ tracks: Array.from({ length: 129 }, (_, i) => ({ id: `t${i}`, name: `T${i}`, instrument: "kick-909", pattern: { subdivision: "4n", notes: [hit()] } })) })),
+    /too many tracks/,
+  );
 });

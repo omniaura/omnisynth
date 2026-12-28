@@ -6,7 +6,7 @@ import { agentPrompt } from "../agent/agent-run";
 import { hasMusic } from "../agent/tools";
 import { DEFAULT_STRUDEL, strudel } from "../engine/strudel";
 import { sanitizeSettings, store } from "../stores/app";
-import { preferredProvider, titleFrom, wantsStarter } from "./run";
+import { preferredProvider, refreshProviders, titleFrom, wantsStarter } from "./run";
 
 const provider = (id: string, note = ""): ProviderInfo => ({ id: id as ProviderInfo["id"], label: id, baseUrl: "", authenticated: true, note });
 
@@ -69,4 +69,34 @@ test("an installed agent never stays selected as another producer's first step",
   assert.equal(mixed.perceiveProvider, "openrouter");
   assert.equal(mixed.perceiveModel, "");
   assert.equal(sanitizeSettings({ perceiveProvider: "agent:cursor", orchestrateProvider: "agent:cursor" }).perceiveProvider, "agent:cursor");
+});
+
+test("refreshProviders({ preserveSelection: true }) keeps a consent-approved agent even when autoProvider would pick Ditto", async () => {
+  const g = globalThis as unknown as { window?: { omnisynth?: { providers?: { detect: () => Promise<ProviderInfo[]> } } } };
+  const prevWindow = g.window;
+  const prevSettings = { ...store.settings };
+  const prevProviders = store.providers();
+  const discovered = [
+    provider("agent:claudeAgent", "Installed"),
+    provider("ditto", "Connected"),
+  ];
+  g.window = { omnisynth: { providers: { detect: async () => discovered } } };
+  try {
+    store.updateSettings({
+      autoProvider: true,
+      orchestrateProvider: "agent:claudeAgent",
+      perceiveProvider: "agent:claudeAgent",
+    });
+    await refreshProviders({ preserveSelection: true });
+    assert.equal(store.settings.orchestrateProvider, "agent:claudeAgent");
+    assert.equal(store.providers().length, 2);
+
+    // Without preserveSelection, autoProvider updates to the preferred provider (Ditto).
+    await refreshProviders();
+    assert.equal(store.settings.orchestrateProvider, "ditto");
+  } finally {
+    g.window = prevWindow;
+    store.updateSettings(prevSettings);
+    store.setProviders(prevProviders);
+  }
 });

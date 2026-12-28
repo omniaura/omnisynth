@@ -6,6 +6,8 @@ export function formatGenerateConsent(
     mode?: "new" | "iterate";
     attachmentPaths?: string[];
     inlineAttachments?: Array<{ name: string; kind: string }>;
+    /** Set when the active producer is an installed local coding agent rather than a cloud API provider. */
+    agentName?: string;
   },
   via: "bridge" | "deep link",
   hasTracks: boolean,
@@ -17,6 +19,7 @@ export function formatGenerateConsent(
       : via === "bridge"
         ? "Another app on this Mac (bridge)"
         : "A link (omnisynth://)";
+  const agentName = typeof args.agentName === "string" && args.agentName.trim() ? clean(args.agentName.trim().slice(0, 80)) : "";
   const fullPrompt = clean(args.prompt.trim());
   const prompt =
     fullPrompt.length > 300
@@ -27,9 +30,13 @@ export function formatGenerateConsent(
     ...uniquePaths.map((p) => `  • ${clean(p)}`),
     ...(args.inlineAttachments ?? []).map((a) => `  • ${clean(a.name?.trim() || "attachment")} (${clean(a.kind?.trim() || "file")}, inline)`),
   ];
+  const recipient = agentName ? `the local agent ${agentName}` : "your AI provider";
   const filesBlock = files.length
-    ? `\n\nFiles that will be read and sent to your AI provider (${files.length}):\n${files.join("\n")}`
+    ? `\n\nFiles that will be read and sent to ${recipient} (${files.length}):\n${files.join("\n")}`
     : "";
   const replaces = args.mode === "new" && hasTracks ? "\n\nThis starts a new song and discards the current one." : "";
-  return `${source} asks OmniSynth to generate music with your AI provider. This may use credits.\n\nPrompt: "${prompt}"${filesBlock}${replaces}\n\nAllow?`;
+  const action = agentName
+    ? `generate music by running the local agent ${agentName} on this computer. This may use your agent plan or credits.`
+    : "generate music with your AI provider. This may use credits.";
+  return `${source} asks OmniSynth to ${action}\n\nPrompt: "${prompt}"${filesBlock}${replaces}\n\nAllow?`;
 }

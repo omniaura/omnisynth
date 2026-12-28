@@ -973,10 +973,14 @@ async function run(argv: string[]): Promise<number> {
       const input = loadInput(file, "tone");
       if (input.kind !== "tone") throw new ArgError("MIDI export needs an OmniSynth song; Strudel code cannot be written as MIDI");
       const { song } = input;
-      // Sounds do not matter for MIDI, so only the length check decides. Older
-      // projects also list the built-in sounds as custom ones.
-      const checked = validateSong({ ...song, customPatches: [] }, Array.isArray(song.tracks) ? song.tracks.map((track) => track?.instrument) : []);
-      if (checked.lengthSec <= 0) throw new Fail(checked.errors[0] ?? "The song is empty", checked);
+      // Sounds and live FX chains do not matter for MIDI; skip FX budgets while keeping structural validation.
+      // Older projects also list built-in sounds as custom ones.
+      const checked = validateSong(
+        { ...song, customPatches: [] },
+        Array.isArray(song.tracks) ? song.tracks.map((track) => track?.instrument) : [],
+        { skipFxBudget: true },
+      );
+      if (!checked.ok || checked.lengthSec <= 0) throw new Fail(checked.errors[0] ?? "The song is empty", checked);
       const bytes = songToMidi({ ...song, sections: song.sections ?? [], arrangement: song.arrangement ?? [], timeSignature: song.timeSignature ?? [4, 4] });
       writeOutputFileAtomic(resolve(outPath), bytes);
       out(json, { ok: true, path: resolve(outPath), tracks: song.tracks.length, bytes: bytes.length }, () => `${resolve(outPath)} · ${song.tracks.length} tracks`);

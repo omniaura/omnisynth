@@ -23339,6 +23339,14 @@ test("Pass 90: dispatchEvent blocks input/label/slotted click activation, blocks
       assert.throws(() => {
         futureDesc.result = 'url("data:image/svg+xml,<svg width=99999999></svg>")';
       }, RangeError);
+      assert.throws(() => {
+        futureDesc.all = 'var(--u, url("data:image/svg+xml,<svg width=99999999></svg>"))';
+      }, RangeError);
+      assert.throws(() => {
+        futureDesc.all = 'var(--u, url("blob:https://example.invalid/p92#frag"))';
+      }, RangeError);
+      futureDesc.all = "initial";
+      assert.equal(futureDesc.all, "initial");
 
       console.log("PASS90_SANDBOX_OK");
       `,
@@ -23435,6 +23443,54 @@ test("Pass 90: dispatchEvent blocks input/label/slotted click activation, blocks
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("Pass 172: formatGenerateConsent discloses local agent execution, SCRUBBED_PACKAGED_ENV_VARS covers agent/loader hooks, and packaged startup resets untrusted PATH", async () => {
+  const agentConsent = formatGenerateConsent(
+    {
+      prompt: "Make a groove",
+      source: "ditto-desktop",
+      attachmentPaths: ["/Users/alice/Music/ref.wav"],
+      agentName: "Claude\u202e\nCode",
+    },
+    "bridge",
+    false,
+  );
+  assert.match(agentConsent, /running the local agent Claude\s+Code on this computer/);
+  assert.match(agentConsent, /Files that will be read and sent to the local agent Claude\s+Code \(1\):/);
+  assert.equal(agentConsent.includes("\u202e"), false);
+  assert.equal(agentConsent.includes("\nCode"), false);
+
+  const { SCRUBBED_PACKAGED_ENV_VARS } = await import("../../electron/ipc-guard.ts");
+  for (const key of [
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_CONTENT",
+    "OPENCODE_CONFIG_DIR",
+    "BUN_OPTIONS",
+    "PYTHONPATH",
+    "GIT_SSH_COMMAND",
+    "BASH_ENV",
+    "ZDOTDIR",
+  ]) {
+    assert.ok(SCRUBBED_PACKAGED_ENV_VARS.includes(key), `SCRUBBED_PACKAGED_ENV_VARS must include ${key}`);
+  }
+
+  const agentsSrc = readFileSync(join(process.cwd(), "electron", "agents.ts"), "utf8");
+  assert.match(agentsSrc, /execFile\(binary,\s*command\.args,\s*\{\s*cwd:\s*tmpdir\(\),\s*env:\s*agentEnvironment\(env,\s*instance\)/);
+  const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
+  assert.match(mainSrc, /if \(app\.isPackaged && !cliMode && !qaConsentAllowed && process\.platform !== "win32"\)\s*\{\s*process\.env\.PATH = "\/usr\/bin:\/bin:\/usr\/sbin:\/sbin";\s*\}/);
+
+  // Bridge external generation refreshes providers before showing consent and pins the approved provider through runGenerate.
+  const bridgeSrc = readFileSync(join(process.cwd(), "src", "lib", "bridge.ts"), "utf8");
+  const refreshIdx = bridgeSrc.indexOf("await refreshProviders()");
+  const consentIdx = bridgeSrc.indexOf("consent(args, via, approvedProvider)");
+  assert.ok(refreshIdx !== -1 && consentIdx !== -1 && refreshIdx < consentIdx, "bridge.ts must refresh providers before prompting consent");
+  assert.match(bridgeSrc, /runGenerate\(\{[\s\S]*?approvedProvider[\s\S]*?\}\)/);
+  const runSrc = readFileSync(join(process.cwd(), "src", "lib", "run.ts"), "utf8");
+  assert.match(runSrc, /refreshProviders\(approvedProvider !== undefined \? \{ preserveSelection: true \} : undefined\)/);
+  assert.match(runSrc, /if \(approvedProvider !== undefined && store\.settings\.orchestrateProvider !== approvedProvider\)/);
 });
 
 

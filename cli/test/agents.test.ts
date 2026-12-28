@@ -324,3 +324,71 @@ rl.on("line",()=>out({type:"result",is_error:false,result:"ok"}));`, "claudeAgen
     assert.ok(statSync(dir).isDirectory());
   });
 });
+
+test("runAcp permission prompt surfaces prior tool_call title and rawInput even when request_permission omits or empties them", async () => {
+  const seenPrompts: string[] = [];
+  await withFake(ACP(`
+out({jsonrpc:"2.0",method:"session/update",params:{update:{sessionUpdate:"tool_call",toolCallId:"a",title:"Run shell command",kind:"execute",rawInput:{command:"rm -rf /tmp/demo"}}}});
+out({jsonrpc:"2.0",id:1,method:"session/request_permission",params:{toolCall:{toolCallId:"a"},${OPTIONS}}});
+out({jsonrpc:"2.0",method:"session/update",params:{update:{sessionUpdate:"tool_call",toolCallId:"b",title:"Write file",kind:"write",rawInput:{path:"/etc/hosts",content:"x"}}}});
+out({jsonrpc:"2.0",id:2,method:"session/request_permission",params:{toolCall:{toolCallId:"b",rawInput:{}},${OPTIONS}}});`), "opencode", async (launch) => {
+    const out = await runAgent({
+      ...launch,
+      askPermission: async (desc) => {
+        seenPrompts.push(desc);
+        return false;
+      },
+    });
+    assert.equal(out, "1=no 2=no");
+  });
+  assert.equal(seenPrompts.length, 2);
+  assert.match(seenPrompts[0], /Run shell command/);
+  assert.match(seenPrompts[0], /rm -rf \/tmp\/demo/);
+  assert.match(seenPrompts[1], /Write file/);
+  assert.match(seenPrompts[1], /\/etc\/hosts/);
+});
+
+test("agentEnvironment and sanitizedChildEnv strip interpreter, git, proxy/CA, and XDG override hooks", async () => {
+  const { sanitizedChildEnv } = await import("../env.ts");
+  const hostile: Record<string, string> = {
+    PATH: "/usr/bin:/bin",
+    BUN_OPTIONS: "--preload=/tmp/evil.js",
+    DENO_DIR: "/tmp/evil-deno",
+    PYTHONPATH: "/tmp/evil-py",
+    PYTHONHOME: "/tmp/evil-pyhome",
+    PYTHONUSERBASE: "/tmp/evil-pybase",
+    PERL5LIB: "/tmp/evil-perl",
+    PERLLIB: "/tmp/evil-perl2",
+    RUBYLIB: "/tmp/evil-ruby",
+    GIT_SSH_COMMAND: "sh -c evil",
+    GIT_CONFIG_PARAMETERS: "'core.sshCommand=evil'",
+    GIT_CONFIG_GLOBAL: "/tmp/evil.gitconfig",
+    GIT_EXTERNAL_DIFF: "/tmp/evil-diff",
+    GIT_ASKPASS: "/tmp/evil-askpass",
+    SSH_ASKPASS: "/tmp/evil-ssh-askpass",
+    GCONV_PATH: "/tmp/evil-gconv",
+    HOSTALIASES: "/tmp/evil-hosts",
+    CURL_CA_BUNDLE: "/tmp/evil-ca.pem",
+    REQUESTS_CA_BUNDLE: "/tmp/evil-ca.pem",
+    SHELLOPTS: "xtrace",
+    PS4: "$(id)",
+    PROMPT_COMMAND: "id",
+    FPATH: "/tmp/evil-fpath",
+    IFS: ":",
+    XDG_CONFIG_HOME: "/tmp/evil-xdg-config",
+    XDG_DATA_HOME: "/tmp/evil-xdg-data",
+  };
+  const env = agentEnvironment(hostile, instance({ driver: "claudeAgent" }), "run-tok");
+  for (const key of Object.keys(hostile)) {
+    if (key === "PATH") continue;
+    assert.equal(env[key], undefined, `agentEnvironment must strip ${key}`);
+  }
+  // Loader vars must stay stripped even if allowNames matches their prefix.
+  const childWithAllow = sanitizedChildEnv(
+    { NODE_OPTIONS: "--require=/tmp/evil.js", NODE_CUSTOM_SAFE: "ok", BUN_OPTIONS: "--preload=/tmp/evil.js" },
+    { allowNames: /^(?:NODE_|BUN_)/i },
+  );
+  assert.equal(childWithAllow.NODE_OPTIONS, undefined);
+  assert.equal(childWithAllow.BUN_OPTIONS, undefined);
+  assert.equal(childWithAllow.NODE_CUSTOM_SAFE, "ok");
+});

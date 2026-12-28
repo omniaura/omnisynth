@@ -3325,3 +3325,13 @@ test("Pass 86: SVG inspector enforces inheritable typography/geometry attributes
   assert.equal(inspectSvgPayload(new TextEncoder().encode(benign)).ok, true);
 });
 
+test("Pass 92: SVG inspector blocks CSS `all` shorthand declarations in style attributes and <style> blocks", () => {
+  const inlineAll = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><g style="all:var(--x, blur(9999px))"><rect x="20" y="20" width="60" height="60" fill="red"/></g></svg>`;
+  const styleTagAll = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><style>g { all: var(--x, scale(9999)); }</style><g><rect width="10" height="10"/></g></svg>`;
+  for (const svg of [inlineAll, styleTagAll]) {
+    const res = inspectSvgPayload(new TextEncoder().encode(svg));
+    assert.equal(res.ok, false, `Expected SVG CSS \`all\` shorthand to be rejected: ${svg}`);
+    assert.match(res.reason ?? "", /disallowed CSS sizing or font-size declaration/i);
+  }
+});
+

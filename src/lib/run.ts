@@ -36,9 +36,10 @@ export function preferredProvider(ready: ProviderInfo[]): ProviderInfo {
     ?? ready[0];
 }
 
-export async function refreshProviders(): Promise<void> {
+export async function refreshProviders(options?: { preserveSelection?: boolean }): Promise<void> {
   const list = await detectProviders();
   store.setProviders(list);
+  if (options?.preserveSelection) return;
   // Until the user picks a provider explicitly, follow a preference order so
   // a better option (Ditto, OpenRouter) wins over whatever happened to be
   // detected first (e.g. Ollama).
@@ -118,7 +119,12 @@ export function cancelRun(): void {
   activeHandle?.cancel();
 }
 
-export async function runGenerate(input?: { prompt: string; attachments?: import("../../shared/ipc").Attachment[]; source?: string }): Promise<{ status: "complete" | "cancelled" | "error"; summary: string }> {
+export async function runGenerate(input?: {
+  prompt: string;
+  attachments?: import("../../shared/ipc").Attachment[];
+  source?: string;
+  approvedProvider?: string;
+}): Promise<{ status: "complete" | "cancelled" | "error"; summary: string }> {
   if (store.running() !== "idle") return { status: "error", summary: "OmniSynth is already working. Wait or stop the current turn." };
   if (projectHistory.busy()) return { status:"error", summary:"Wait for the project change to finish." };
   const prompt = input?.prompt ?? store.prompt();
@@ -137,10 +143,17 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
 
   try {
     await engine.init();
+    const approvedProvider = input?.approvedProvider;
+    const assertApprovedProvider = () => {
+      if (approvedProvider !== undefined && store.settings.orchestrateProvider !== approvedProvider) {
+        throw Error("Selected provider changed after approval; nothing was generated.");
+      }
+    };
     // Looking for AI tools can take seconds. Music does not wait for it.
-    const found = refreshProviders().catch(() => undefined);
+    const found = refreshProviders(approvedProvider !== undefined ? { preserveSelection: true } : undefined).catch(() => undefined);
     const starting = !input && wantsStarter(prompt);
     if (!starting) await found;
+    assertApprovedProvider();
     if (thread !== chats.selected()) throw Error("Chat changed. Send again in the intended chat.");
     await conversation.begin(prompt, attachments, input ? { external: true, source: input.source } : undefined);
     if (!input) {
@@ -162,6 +175,7 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
     await found;
     if (handle.cancelled) throw new Error("cancelled");
     if (thread !== chats.selected()) throw Error("Chat changed. Send again in the intended chat.");
+    assertApprovedProvider();
     const connected = isConnected();
     if (!connected && !input) {
       summary = note
@@ -199,6 +213,7 @@ export async function runGenerate(input?: { prompt: string; attachments?: import
     }
 
     store.setRunning("orchestrating");
+    assertApprovedProvider();
     const { provider, model, maxTurns } = resolveModel("orchestrate", tier);
     if (!model && !agent) throw new Error(`No model selected for ${provider}; pick a producer model in Settings.`);
     if (!agent) store.pushLog({ type: "status", text: `Producing with ${model || provider} (${tier})…` });

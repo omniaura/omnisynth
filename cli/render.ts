@@ -1186,7 +1186,11 @@ function meterError(value: unknown, where: string): string | null {
 }
 
 /** Structural validation of a Tone song file, without audio. */
-export function validateSong(song: SongFile, instruments: string[]): { ok: boolean; errors: string[]; warnings: string[]; lengthSec: number; bars: number; tracks: number; sections: number; meters: string[] } {
+export function validateSong(
+  song: SongFile,
+  instruments: string[],
+  opts: { skipFxBudget?: boolean } = {},
+): { ok: boolean; errors: string[]; warnings: string[]; lengthSec: number; bars: number; tracks: number; sections: number; meters: string[] } {
   const errors: string[] = [];
   const warnings: string[] = [];
   if (typeof song !== "object" || !song || Array.isArray(song)) return { ok: false, errors: ["song is not an object"], warnings, lengthSec: 0, bars: 0, tracks: 0, sections: 0, meters: [] };
@@ -1246,17 +1250,19 @@ export function validateSong(song: SongFile, instruments: string[]): { ok: boole
     fxUsage.reverbSeconds += pUsage.reverbSeconds + tUsage.reverbSeconds;
     fxUsage.worklets += pUsage.worklets + tUsage.worklets;
   }
-  if (fxUsage.effects > MAX_SONG_TOTAL_EFFECTS) {
-    errors.push(`song exceeds maximum of ${MAX_SONG_TOTAL_EFFECTS} live effects (${fxUsage.effects})`);
-  }
-  if (fxUsage.reverbs > MAX_SONG_TOTAL_REVERBS) {
-    errors.push(`song exceeds maximum of ${MAX_SONG_TOTAL_REVERBS} live reverbs (${fxUsage.reverbs})`);
-  }
-  if (fxUsage.reverbSeconds > MAX_SONG_TOTAL_REVERB_SECONDS) {
-    errors.push(`song exceeds maximum reverb IR budget of ${MAX_SONG_TOTAL_REVERB_SECONDS}s (${Math.round(fxUsage.reverbSeconds * 10) / 10}s)`);
-  }
-  if (fxUsage.worklets > MAX_SONG_TOTAL_WORKLETS) {
-    errors.push(`song exceeds maximum of ${MAX_SONG_TOTAL_WORKLETS} live AudioWorklet nodes (${fxUsage.worklets})`);
+  if (!opts.skipFxBudget) {
+    if (fxUsage.effects > MAX_SONG_TOTAL_EFFECTS) {
+      errors.push(`song exceeds maximum of ${MAX_SONG_TOTAL_EFFECTS} live effects (${fxUsage.effects})`);
+    }
+    if (fxUsage.reverbs > MAX_SONG_TOTAL_REVERBS) {
+      errors.push(`song exceeds maximum of ${MAX_SONG_TOTAL_REVERBS} live reverbs (${fxUsage.reverbs})`);
+    }
+    if (fxUsage.reverbSeconds > MAX_SONG_TOTAL_REVERB_SECONDS) {
+      errors.push(`song exceeds maximum reverb IR budget of ${MAX_SONG_TOTAL_REVERB_SECONDS}s (${Math.round(fxUsage.reverbSeconds * 10) / 10}s)`);
+    }
+    if (fxUsage.worklets > MAX_SONG_TOTAL_WORKLETS) {
+      errors.push(`song exceeds maximum of ${MAX_SONG_TOTAL_WORKLETS} live AudioWorklet nodes (${fxUsage.worklets})`);
+    }
   }
   const sections = Array.isArray(song.sections) ? song.sections : [];
   if (song.sections != null && !Array.isArray(song.sections)) errors.push("sections must be an array");

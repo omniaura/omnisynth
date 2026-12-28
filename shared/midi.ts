@@ -7,6 +7,11 @@ const STEP_BEATS: Record<string, number> = { "4n": 1, "8n": 0.5, "16n": 0.25, "3
 const NOTES: Record<string, number> = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
 const MAX_BEATS = 4096;
 const MAX_NOTES = 200_000;
+const MAX_TRACKS = 128;
+const MAX_SECTIONS = 256;
+const MAX_ARRANGEMENT = 1024;
+const MAX_CHORD_NOTES = 32;
+const MAX_EXAMINED_STEPS = 400_000;
 
 export interface MidiStep { note?: string | string[]; hit?: boolean; rest?: boolean; duration?: string; velocity?: number; prob?: number; ratchet?: number; nudge?: number; cond?: string }
 export interface MidiSong {
@@ -19,7 +24,35 @@ export interface MidiSong {
   audioTracks?: unknown;
 }
 
+const safeString = (value: unknown, fallback = ""): string => (typeof value === "string" ? value : fallback);
+const stepBeatsOf = (subdivision: unknown): number =>
+  typeof subdivision === "string" && Object.hasOwn(STEP_BEATS, subdivision) ? STEP_BEATS[subdivision] : 0.25;
+const clampBpm = (value: unknown, fallback = 120): number =>
+  typeof value === "number" && Number.isFinite(value) ? Math.max(20, Math.min(300, value)) : fallback;
+function safeMeter(value: unknown, fallback: [number, number] = [4, 4]): [number, number] {
+  if (!Array.isArray(value) || value.length < 2) return fallback;
+  const beats = Number(value[0]);
+  const rawUnit = Number(value[1]);
+  if (!Number.isFinite(beats) || beats <= 0 || !Number.isFinite(rawUnit) || rawUnit <= 0) return fallback;
+  const clampedBeats = Math.max(1, Math.min(32, Math.round(beats)));
+  const clampedUnit = Math.max(1, Math.min(32, Math.round(rawUnit)));
+  const unit = 2 ** Math.max(0, Math.min(5, Math.round(Math.log2(clampedUnit))));
+  return [clampedBeats, unit];
+}
+function safeNotes(raw: unknown): MidiStep[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((step): step is MidiStep => Boolean(step && typeof step === "object" && !Array.isArray(step)));
+}
+function patternForTrack(patterns: unknown, trackId: string): MidiStep[] | undefined {
+  if (!trackId || !patterns || typeof patterns !== "object" || Array.isArray(patterns) || !Object.hasOwn(patterns, trackId)) {
+    return undefined;
+  }
+  const raw = (patterns as Record<string, unknown>)[trackId];
+  return Array.isArray(raw) ? safeNotes(raw) : undefined;
+}
+
 export function pitch(name: string): number | null {
+  if (typeof name !== "string") return null;
   const match = /^([A-G])(##|bb|#|b)?(-?\d{1,2})$/.exec(name);
   if (!match) return null;
   const shift = { "##": 2, bb: -2, "#": 1, b: -1 }[match[2]] ?? 0;
@@ -30,44 +63,52 @@ export function pitch(name: string): number | null {
 /** General MIDI drum for a part, judged by its sound and then its name. */
 export function drumNote(instrument: string, name: string): number {
   const table: Array<[RegExp, number]> = [[/kick|bass ?drum|stomp/, 36], [/snare/, 38], [/clap|snap/, 39], [/rim|stick/, 37], [/open|splash/, 46], [/hat|shaker/, 42], [/ride/, 51], [/crash|cymbal/, 49], [/\btom/, 45]];
-  for (const text of [instrument.toLowerCase(), name.toLowerCase()]) for (const [words, note] of table) if (words.test(text)) return note;
+  for (const text of [safeString(instrument).toLowerCase(), safeString(name).toLowerCase()]) for (const [words, note] of table) if (words.test(text)) return note;
   return 37;
 }
 
 /** Tone.js note lengths in beats: "8n", dotted "8n.", triplet "8t", bars "2m", or seconds. */
 export function durationBeats(value: string | undefined, fallback: number, bar: number, bpm: number): number {
-  const match = /^(\d+(?:\.\d+)?)(n\.|n|t|m)?$/.exec(value ?? "");
+  if (typeof value !== "string") return fallback;
+  const match = /^(\d+(?:\.\d+)?)(n\.|n|t|m)?$/.exec(value);
   if (!match) return fallback;
   const size = Number(match[1]);
-  if (!(size > 0)) return fallback;
-  if (match[2] === "m") return size * bar;
-  if (!match[2]) return (size * bpm) / 60;
-  return (4 / size) * (match[2] === "n." ? 1.5 : match[2] === "t" ? 2 / 3 : 1);
+  if (!Number.isFinite(size) || !(size > 0)) return fallback;
+  let beats: number;
+  if (match[2] === "m") beats = size * bar;
+  else if (!match[2]) beats = (size * bpm) / 60;
+  else beats = (4 / size) * (match[2] === "n." ? 1.5 : match[2] === "t" ? 2 / 3 : 1);
+  return Number.isFinite(beats) && beats > 0 ? Math.min(MAX_BEATS, beats) : fallback;
 }
 
 const fires = (step: MidiStep, pass: number): boolean => {
-  if (step.rest || (step.prob !== undefined && step.prob < 0.5)) return false;
-  const match = /^(!)?(\d+):(\d+)$/.exec(step.cond ?? "");
+  if (step.rest || (typeof step.prob === "number" && Number.isFinite(step.prob) && step.prob < 0.5)) return false;
+  const match = typeof step.cond === "string" ? /^(!)?(\d+):(\d+)$/.exec(step.cond) : null;
   if (!match) return true;
-  const on = (pass - 1) % Number(match[3]) === Number(match[2]) - 1;
+  const period = Number(match[3]);
+  if (!Number.isFinite(period) || period <= 0) return false;
+  const on = (pass - 1) % period === Number(match[2]) - 1;
   return match[1] ? !on : on;
 };
 
 function variable(value: number): number[] {
-  const bytes = [value & 0x7f];
-  for (let rest = value >>> 7; rest; rest >>>= 7) bytes.unshift((rest & 0x7f) | 0x80);
+  const n = Number.isFinite(value) && value > 0 ? Math.floor(value) >>> 0 : 0;
+  const bytes = [n & 0x7f];
+  for (let rest = n >>> 7; rest; rest >>>= 7) bytes.unshift((rest & 0x7f) | 0x80);
   return bytes;
 }
-const text = (kind: number, value: string) => { const bytes = [...new TextEncoder().encode(value.slice(0, 120))]; return [0xff, kind, ...variable(bytes.length), ...bytes]; };
+const text = (kind: number, value: string) => { const bytes = [...new TextEncoder().encode(safeString(value).slice(0, 120))]; return [0xff, kind, ...variable(bytes.length), ...bytes]; };
 
 interface Event { at: number; order: number; bytes: number[] }
 function chunk(events: Event[], end: number): number[] {
   const body: number[] = [];
   let last = 0;
   for (const event of events.sort((a, b) => a.at - b.at || a.order - b.order)) {
-    for (const byte of variable(event.at - last)) body.push(byte);
+    const at = Number.isFinite(event.at) && event.at > 0 ? Math.floor(event.at) : 0;
+    const delta = Math.max(0, at - last);
+    for (const byte of variable(delta)) body.push(byte);
     for (const byte of event.bytes) body.push(byte);
-    last = event.at;
+    last = Math.max(last, at);
   }
   body.push(...variable(Math.max(0, end - last)), 0xff, 0x2f, 0);
   const size = body.length;
@@ -77,28 +118,58 @@ function chunk(events: Event[], end: number): number[] {
 /** Song length in beats, long enough for every recorded take. */
 export function songBeats(song: MidiSong): number {
   const shape = songShape(song);
-  const beats = lapBeats(layout(shape).length, parseAudioTracks(song.audioTracks), tempoOf(shape, song.bpm));
+  const beats = lapBeats(layout(shape).length, parseAudioTracks(song.audioTracks), tempoOf(shape, clampBpm(song.bpm, 120)));
   if (beats > MAX_BEATS) throw new Error("This song is too long to export");
   return beats;
 }
 
 export function songShape(song: MidiSong): SongShape {
+  const tracks = Array.isArray(song.tracks) ? song.tracks.slice(0, MAX_TRACKS) : [];
+  const sections = Array.isArray(song.sections) ? song.sections.slice(0, MAX_SECTIONS) : [];
+  const arrangement = Array.isArray(song.arrangement) ? song.arrangement.slice(0, MAX_ARRANGEMENT) : [];
   return {
-    timeSignature: song.timeSignature, arrangement: song.arrangement, sections: song.sections,
-    loopBeats: Math.max(0, ...song.tracks.map((track) => track.pattern.notes.length * (STEP_BEATS[track.pattern.subdivision] ?? 0.25))),
+    timeSignature: safeMeter(song.timeSignature),
+    arrangement,
+    sections: sections.map((section) => ({
+      id: safeString(section?.id),
+      name: safeString(section?.name),
+      bars: typeof section?.bars === "number" ? section.bars : 0,
+      ...(section?.timeSignature !== undefined ? { timeSignature: safeMeter(section.timeSignature, safeMeter(song.timeSignature)) } : {}),
+      ...(section?.bpm !== undefined ? { bpm: clampBpm(section.bpm, clampBpm(song.bpm, 120)) } : {}),
+    })),
+    loopBeats: Math.max(0, ...tracks.map((track) => safeNotes(track?.pattern?.notes).length * stepBeatsOf(track?.pattern?.subdivision))),
   };
 }
 
 export function songToMidi(song: MidiSong): Uint8Array {
-  const { sections, length } = layout(songShape(song));
+  const tracks = Array.isArray(song.tracks) ? song.tracks : [];
+  const rawSections = Array.isArray(song.sections) ? song.sections : [];
+  const arrangement = Array.isArray(song.arrangement) ? song.arrangement : [];
+  if (tracks.length > MAX_TRACKS) throw new Error(`This song has too many tracks to export (maximum ${MAX_TRACKS})`);
+  if (rawSections.length > MAX_SECTIONS) throw new Error(`This song has too many sections to export (maximum ${MAX_SECTIONS})`);
+  if (arrangement.length > MAX_ARRANGEMENT) throw new Error(`This song's arrangement is too long to export (maximum ${MAX_ARRANGEMENT})`);
+
+  const baseBpm = clampBpm(song.bpm, 120);
+  const baseMeter = safeMeter(song.timeSignature, [4, 4]);
+  const shape = songShape(song);
+  const { sections, length } = layout(shape);
   const total = songBeats(song);
   const spans = sections.length
-    ? sections.map((placed) => { const section = song.sections.find((item) => item.id === placed.id)!; return { ...placed, meter: section.timeSignature ?? song.timeSignature, bpm: section.bpm ?? song.bpm, patterns: section.trackPatterns }; })
-    : [{ start: 0, beats: length, name: "", meter: song.timeSignature, bpm: song.bpm, patterns: {} as Record<string, MidiStep[]> }];
-  const tick = (beat: number) => Math.max(0, Math.round(beat * PPQ));
+    ? sections.map((placed) => {
+        const section = rawSections.find((item) => item?.id === placed.id);
+        return {
+          ...placed,
+          name: safeString(placed.name),
+          meter: safeMeter(section?.timeSignature, baseMeter),
+          bpm: clampBpm(section?.bpm, baseBpm),
+          patterns: section?.trackPatterns,
+        };
+      })
+    : [{ start: 0, beats: length, name: "", meter: baseMeter, bpm: baseBpm, patterns: undefined as unknown }];
+  const tick = (beat: number) => (Number.isFinite(beat) ? Math.max(0, Math.round(beat * PPQ)) : 0);
   const end = tick(total);
 
-  const conductor: Event[] = [{ at: 0, order: 0, bytes: text(3, song.name ?? "OmniSynth") }];
+  const conductor: Event[] = [{ at: 0, order: 0, bytes: text(3, safeString(song.name, "OmniSynth")) }];
   let shown = "";
   for (let lap = 0; lap < total - 1e-6; lap += length) {
     for (const span of spans) {
@@ -115,30 +186,46 @@ export function songToMidi(song: MidiSong): Uint8Array {
   }
 
   let budget = MAX_NOTES;
+  let examined = MAX_EXAMINED_STEPS;
   let nextChannel = 0;
-  const parts = song.tracks.map((track) => {
+  const parts = tracks.map((track) => {
+    const trackId = safeString(track?.id);
+    const trackName = safeString(track?.name, "Track");
+    const trackInstrument = safeString(track?.instrument);
+    const baseNotes = safeNotes(track?.pattern?.notes);
     const steps = (notes: MidiStep[]) => notes.some((step) => !step.rest && step.note !== undefined);
-    const drum = !steps(track.pattern.notes) && !song.sections.some((section) => steps(section.trackPatterns[track.id] ?? []));
+    const drum = !steps(baseNotes) && !rawSections.some((section) => steps(patternForTrack(section?.trackPatterns, trackId) ?? []));
     // Channel 10 is for drums; pitched parts share the other fifteen.
     const channel = drum ? 9 : [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15][nextChannel++ % 15];
-    const events: Event[] = [{ at: 0, order: 0, bytes: text(3, track.name) }];
-    const size = STEP_BEATS[track.pattern.subdivision] ?? 0.25;
+    const events: Event[] = [{ at: 0, order: 0, bytes: text(3, trackName) }];
+    const size = stepBeatsOf(track?.pattern?.subdivision);
     for (let lap = 0; lap < total - 1e-6; lap += length) {
       for (const span of spans) {
-        const notes = span.patterns[track.id] ?? track.pattern.notes;
+        const notes = patternForTrack(span.patterns, trackId) ?? baseNotes;
         if (!notes.length) continue;
         const bar = (span.meter[0] * 4) / span.meter[1];
         for (let i = 0; i * size < span.beats - 1e-6; i++) {
+          if (examined-- <= 0) throw new Error("This song is too complex to export as MIDI");
           const step = notes[i % notes.length];
           if (!step || !fires(step, Math.floor(i / notes.length) + 1)) continue;
-          const start = lap + span.start + i * size + ((step.nudge ?? 0) / 1000) * (span.bpm / 60);
-          const times = Math.max(1, Math.min(4, Math.round(step.ratchet ?? 1)));
-          const pitches = drum ? [drumNote(track.instrument, track.name)] : (Array.isArray(step.note) ? step.note : [step.note ?? "C3"]).map(pitch).filter((value): value is number => value !== null);
+          const nudgeMs = typeof step.nudge === "number" && Number.isFinite(step.nudge) ? Math.max(-500, Math.min(500, step.nudge)) : 0;
+          const start = lap + span.start + i * size + (nudgeMs / 1000) * (span.bpm / 60);
+          const times = typeof step.ratchet === "number" && Number.isFinite(step.ratchet) ? Math.max(1, Math.min(4, Math.round(step.ratchet))) : 1;
+          let pitches: number[];
+          if (drum) {
+            pitches = [drumNote(trackInstrument, trackName)];
+          } else {
+            const rawList = Array.isArray(step.note) ? step.note.slice(0, MAX_CHORD_NOTES) : [step.note ?? "C3"];
+            examined -= Math.max(0, rawList.length - 1);
+            if (examined < 0) throw new Error("This song is too complex to export as MIDI");
+            pitches = rawList.map((n) => pitch(n as string)).filter((value): value is number => value !== null);
+          }
           const lasts = times > 1 ? (size / times) * 0.9 : drum ? size : durationBeats(step.duration, size, bar, span.bpm);
-          const velocity = Math.max(1, Math.min(127, Math.round((step.velocity ?? 0.8) * 127)));
+          const rawVel = typeof step.velocity === "number" && Number.isFinite(step.velocity) ? step.velocity : 0.8;
+          const velocity = Math.max(1, Math.min(127, Math.round(rawVel * 127)));
           for (let n = 0; n < times; n++) for (const note of pitches) {
             const raw = start + (n * size) / times;
-            if (raw >= total) continue;
+            if (!Number.isFinite(raw) || raw >= total) continue;
             if (budget-- <= 0) throw new Error("This song has too many notes for one MIDI file");
             const at = tick(raw);
             events.push({ at, order: 2, bytes: [0x90 | channel, note, velocity] });

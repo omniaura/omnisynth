@@ -5,7 +5,9 @@
 .listen main { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 12px 18px 24px; text-align: center; }
 .listen main > * { flex: none; }
 .listen h1, .listen-title { font-size: clamp(28px, 8.4vw, 48px); font-weight: 700; letter-spacing: -0.03em; line-height: 1.1; text-wrap: balance; overflow-wrap: anywhere; }
-.listen-title { width: 100%; max-width: 640px; text-align: center; background: none; border: 0; border-bottom: 2px dashed #ffffff55; border-radius: 0; padding: 4px; color: #fff; }
+.listen-title { width: auto; max-width: calc(100% - 40px); text-align: center; background: none; border: 0; padding: 4px; field-sizing: content; min-width: 0; color: #fff; }
+.listen-name { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; max-width: 640px; border-bottom: 2px dashed #ffffff55; }
+.listen-name span { font-size: 26px; opacity: 0.8; }
 .listen p { color: #dcdce8; line-height: 1.45; }
 .listen-play { width: 124px; height: 124px; margin: 10px 0 4px; border-radius: 50%; background: #fff; color: #15151f; font-size: 44px; display: grid; place-items: center; box-shadow: 0 0 0 0 #fff6, 0 20px 60px #000a; animation: listen-call 1.8s infinite; }
 .listen-play span { transform: translateX(0.06em); }
@@ -20,10 +22,15 @@
 .listen .play-parts { width: min(640px, 100%); grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .listen .part { padding: 0; gap: 0; border-width: 2px; border-color: color-mix(in srgb, var(--part) 45%, transparent); background: color-mix(in srgb, var(--part) 20%, #12121c); backdrop-filter: none; }
 .listen .part.hit { border-color: var(--part); }
-.listen .part.off { border-color: #ffffff22; background: #15151f; opacity: 0.75; }
+.listen .part.off, .listen .part.off.hit { border-color: #ffffff1a; background: #12121a; opacity: 0.55; }
 .listen .part-name { min-height: 72px; padding: 10px 14px; }
 .listen .part-name strong { font-size: 16px; white-space: normal; line-height: 1.2; }
 .listen .part-volume, .listen:not(.by-hand) .part-cells { display: none; }
+.listen-bar { display: flex; gap: 12px; width: min(640px, 100%); }
+.listen-bar .listen-main { flex: 1; width: auto; min-width: 0; }
+.listen .listen-bar .listen-play { flex: none; width: 58px; height: 58px; margin: 0; font-size: 18px; animation: none; box-shadow: none; }
+.listen:not(.playing):not(.remix) main { justify-content: center; }
+.listen-legal.alone { position: absolute; bottom: calc(env(safe-area-inset-bottom) + 14px); }
 .listen.by-hand .play-parts { grid-template-columns: minmax(0, 1fr); }
 .listen.by-hand .part-name { min-height: 52px; }
 .listen .part-cells { grid-template-columns: repeat(8, 1fr); gap: 5px; padding: 0 12px 12px; }

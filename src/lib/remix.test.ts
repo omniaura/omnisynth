@@ -9,10 +9,14 @@ import { beatCount, canChangeBeat, canChangeTune, changeBeat, changeTune, differ
 const isDrum = (instrument: string) => DRUM_INSTRUMENTS.has(instrument) || /^(kick|snare|clap|hat|rim|tom|ride|texture)/.test(instrument);
 const songOf = (id: string): RemixSong => {
   const starter = STARTERS.find((item) => item.id === id)!;
-  const quiet = Object.fromEntries(starter.parts.filter(isBeat).map((part) => [part.id, drumArrangement(starter, part).quiet]));
+  const drums = starter.parts.filter(isBeat).map((part) => [part.id, drumArrangement(starter, part)] as const);
+  const later = starter.parts.filter((part) => "later" in part && part.later).map((part) => [part.id, Array.from({ length: 16 }, () => ({ rest: true }))]);
   return {
-    timeSignature: [4, 4], sections: [{ id: "break", trackPatterns: quiet }],
-    tracks: starter.parts.map((part) => ({ id: part.id, name: part.name, instrument: part.instrument, isDrum: isDrum(part.instrument), subdivision: "16n", notes: starterSteps(starter, part) })),
+    timeSignature: [4, 4], sections: [
+      { id: "groove", trackPatterns: Object.fromEntries([...drums.map(([id, { groove }]) => [id, groove]), ...later]) },
+      { id: "break", trackPatterns: Object.fromEntries(drums.map(([id, { quiet }]) => [id, quiet])) },
+    ],
+    tracks: starter.parts.map((part) => ({ id: part.id, name: part.name, instrument: part.instrument, isDrum: isDrum(part.instrument), volume: part.volume, subdivision: "16n", notes: starterSteps(starter, part) })),
   };
 };
 const tones = (steps: Step[]) => new Set(steps.flatMap((step) => step.note === undefined ? [] : [step.note].flat().map((note) => pitch(note)! % 12)));
@@ -25,12 +29,34 @@ test("every starter with drums can change its beat, and quiet bars stay quiet", 
       const { base, sections } = changeBeat(song, choice);
       assert.ok(Object.values(base).every((steps) => steps.some((step) => step.hit)), id);
       for (const [part, steps] of Object.entries(sections.break)) {
-        const before = song.sections[0].trackPatterns[part];
+        const before = song.sections[1].trackPatterns[part];
         assert.equal(steps.length, before.length);
         for (let bar = 0; bar < 4; bar++) assert.equal(steps.slice(bar * 16, bar * 16 + 16).some((step) => !step.rest), before.slice(bar * 16, bar * 16 + 16).some((step) => !step.rest), `${id}/${part} bar ${bar}`);
       }
     }
   }
+});
+
+test("a new beat keeps the fill and the build-up", () => {
+  for (const id of ["dance", "rainy", "sunny", "dark"]) {
+    const song = songOf(id);
+    const back = song.tracks.find((track) => /snare|clap/.test(track.id))!.id;
+    const { sections } = changeBeat(song, 3);
+    assert.deepEqual(sections.break[back], song.sections[1].trackPatterns[back], `${id} build-up`);
+    assert.deepEqual(sections.groove[back].slice(112), song.sections[0].trackPatterns[back].slice(112), `${id} fill`);
+    assert.notDeepEqual(sections.groove[back].slice(0, 16), song.sections[0].trackPatterns[back].slice(0, 16), `${id} beat`);
+  }
+});
+
+test("a new tune is one part, heard from the first section", () => {
+  for (const { id } of STARTERS) {
+    const song = songOf(id);
+    const { base, sections } = changeTune(song, () => 0.5);
+    assert.equal(Object.keys(base).length, 1, id);
+    const [part] = Object.keys(base);
+    if (sections.groove?.[part]) assert.ok(sections.groove[part].some((step) => step.note), `${id} starts with it`);
+  }
+  assert.deepEqual(Object.keys(changeTune(songOf("rainy"), () => 0.5).base), ["tune"]);
 });
 
 test("a new tune only uses notes the song already plays in that bar", () => {

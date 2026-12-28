@@ -10,7 +10,7 @@ const WEB_STUDIO_CSP =
 // What a message app shows for a shared song. The song itself stays in the part of the link
 // that is never sent to a server, so every link has the same card.
 const PREVIEW = `
-    <meta property="og:title" content="A friend sent you a song" />
+    <meta property="og:title" content="A friend sent you a song 🎵" />
     <meta property="og:description" content="Tap to play it, take it apart and make your own." />
     <meta property="og:image" content="https://share.omnisynth.music/workstation/share-card.png" />
     <meta property="og:image:width" content="1200" />

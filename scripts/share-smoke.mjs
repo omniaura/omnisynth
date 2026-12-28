@@ -51,7 +51,8 @@ try {
 
   await page.goto(local(await projectLink(song)));
   await page.getByRole("heading", { name: "Rainy day" }).waitFor();
-  await page.getByTestId("part-kick").waitFor();
+  await page.getByTestId("listen-play").waitFor();
+  assert.equal(await page.locator(".part").count(), 0, "only the song and play");
   assert.equal(await page.getByTestId("transport").count() + await page.locator(".transport").count(), 0, "no studio controls");
   await fits("the first screen");
   await page.screenshot({ path: join(out, "1-open.png") });

@@ -89,9 +89,13 @@ async function runRenderer(args: string[], dir: string, stopped: () => boolean):
       process.execPath,
       [...(app.isPackaged ? [] : [app.getAppPath()]), "--omnisynth-cli"],
       { env, cwd: dir, timeout: 900000, maxBuffer: 4 * 1024 * 1024 },
-      (err) => {
+      (err, _stdout, stderr) => {
         if (activeChild === child) activeChild = null;
-        if (err) reject(err);
+        // The command line says nothing useful; the renderer's last word does.
+        if (err) {
+          const reason = String(stderr).split("\n").filter((line) => /^omnisynth: (?!rendering |page error: Render host)/.test(line)).at(-1)?.slice(11, 211);
+          reject(Error(reason ?? (err.killed ? "It took too long." : `The renderer stopped (${err.signal ?? err.code ?? "unknown"}).`)));
+        }
         else resolve();
       },
     );

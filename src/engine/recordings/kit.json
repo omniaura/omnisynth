@@ -191,6 +191,16 @@
    "layer": 1
   }
  ],
+ "crash": [
+  {
+   "file": "crash-0.flac",
+   "layer": 0
+  },
+  {
+   "file": "crash-1.flac",
+   "layer": 0
+  }
+ ],
  "piano": [
   {
    "file": "piano-0.flac",

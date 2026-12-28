@@ -48,6 +48,7 @@ for rr in (1, 2, 3): write("open-hat", 0, cut(read(f"mid_hh_open_vl3_rr{rr}.flac
 for rr in range(1, 7): write("claps", 0, cut(read(f"Clap_rr{rr}.wav"), 0.4, 0.2))
 for name in ("Down_rr1", "Up_rr1", "Down_rr2", "Up_rr2"): write("shaker", 0, cut(read(f"Mid_ShakerLowFaster_{name}.wav"), 0.17, 0.05))
 for vl in (1, 2): write("tambourine", vl - 1, cut(read(f"Tamb1_Hit_v{vl}_rr1_Mid.wav"), 0.5, 0.25))
+for rr in (1, 2): write("crash", 0, cut(read(f"mid_crash_crash_vl3_rr{rr}.flac"), 2.2, 1.6))
 STEP = {"A": 9, "C#": 1, "F": 5}
 for layer, vl in enumerate((1, 2)):
     # The source names its octaves one lower than MIDI does; a tuning check confirmed it.

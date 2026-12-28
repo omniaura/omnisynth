@@ -184,7 +184,7 @@ On desktop, a project saves itself. The first sound creates a `.omnisynth` file 
 
 A shared song, library song or Ditto file gets a project file once you change it. The web studio does not save by itself. Use **Download project** there.
 
-Use Publish to put a song on share.omnisynth.music under your Ditto name. Publishing again after a change makes a new link, and the old link keeps the old version. **Get a link without publishing** copies a compressed snapshot instead (Share on the web). Open it on the web or paste it into File → Import Share Link (⇧⌘O). Play starts the selected engine. Check the source before running a stranger’s project. Open Visuals and press Run to start imported Hydra. Edits stay local until you publish or share again. Links include inactive code, comments and muted material. They cannot be revoked. Large projects need a file. Some messengers truncate long links. External samples are unavailable on the web.
+Use Publish to put a song on share.omnisynth.music under your Ditto name. Publishing again after a change updates that page and keeps its link, even if you rename the song. A saved copy is a separate song and gets its own page. If you published a song before OmniSynth kept track of its page, or on another computer, Publish lists your pages with the same title and asks which to update. **Get a link without publishing** copies a compressed snapshot instead (Share on the web). Open it on the web or paste it into File → Import Share Link (⇧⌘O). Play starts the selected engine. Check the source before running a stranger’s project. Open Visuals and press Run to start imported Hydra. Edits stay local until you publish or share again. Links include inactive code, comments and muted material. They cannot be revoked. Large projects need a file. Some messengers truncate long links. External samples are unavailable on the web.
 
 With the app running, the CLI uses the same project operations.
 
@@ -198,7 +198,9 @@ omnisynth call save_project            # write a waiting edit now
 omnisynth call get_project > draft.omnisynth
 omnisynth call project_link
 # Publish under your Ditto handle after confirming in the desktop dialog
-omnisynth call project_link --args '{"managed":true}'
+omnisynth call project_link --args '{"managed":true,"confirm":true}'
+# Publishing again updates the same page. When asked to choose, pass the page's id, or "new"
+omnisynth call project_link --args '{"managed":true,"confirm":true,"page":"new"}'
 omnisynth call import_project_link --args '{"confirm":true,"link":"https://share.omnisynth.music/project/murmur"}'
 omnisynth call new_project --args '{"confirm":true}'
 ```

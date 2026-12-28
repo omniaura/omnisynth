@@ -3,6 +3,7 @@ import { shapeStudio } from "../engine/strudel";
 import { parts, sections, styles, studioCode, readStudio, fromBrief } from "../../shared/studio";
 import { editTone } from "../lib/tone-history";
 import type { ChatToolDefinition } from "../../shared/ipc";
+import { inspectTuning, parseTuning, requireKey, requireScale, scaleCatalog, TUNING_NAMES, tuningLabel } from "../../shared/tuning";
 import { AudioEngine, engine, type SongState } from "../engine/engine";
 import { FX_ACTIONS, FX_TYPES, describeChain, type FxEdit } from "../engine/fx";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS, OSCILLATOR_TYPES, SCALE_NAMES, SYNTH_TYPES, type EffectConfig, type Patch, type SynthType } from "../engine/presets";
@@ -82,6 +83,7 @@ export function formatProjectToolConfirm(
   if (name === "project_link" && args.managed === true && args.confirm === true) {
     return (
       `${actor} wants to publish the current project publicly under your Ditto handle. ` +
+      (args.page === "new" ? "It gets a new page and link. " : "If it is already published, its page is replaced and keeps its link. ") +
       "Anyone with the link can play and copy the whole project (including both engines, inactive tracks, samples, Strudel and visuals code). Continue?"
     );
   }
@@ -138,6 +140,18 @@ const NOTES_DOC =
   'JSON array of steps. Melodic: [{"note":"C4","duration":"8n","velocity":0.8},{"rest":true},{"note":["C4","Eb4","G4"],"duration":"4n"}]. Drums: [{"hit":true,"velocity":0.9},{"rest":true}]. Shorthand: "C4" note, null or "-" rest, 1/0 drum hit/rest. Optional per step: prob 0-1 (chance to fire), ratchet 2-4 (retriggers), nudge ms (-50..50 swing/laid-back), cond "1:4" (only pass 1 of 4) or "!1:2", slide seconds (mono glide), lock true (evolution never touches it).';
 
 const FX_DOC = `JSON array applied in order. Types: ${AudioEngine.EFFECT_TYPES.join(", ")}. Examples: {"type":"filter","frequency":900,"Q":2,"filterType":"lowpass"} {"type":"distortion","distortion":0.3,"wet":0.5} {"type":"saturation","order":3,"wet":0.3} {"type":"delay","delayTime":"8n.","feedback":0.35,"wet":0.25} {"type":"pingpong","delayTime":"16n","feedback":0.4,"wet":0.2} {"type":"reverb","decay":4,"wet":0.3} {"type":"chorus","frequency":1.2,"depth":0.6,"wet":0.4} {"type":"phaser","frequency":0.4,"octaves":3,"baseFrequency":300,"wet":0.5} {"type":"bitcrusher","bits":6,"wet":0.4} {"type":"autofilter","frequency":"2n","baseFrequency":150,"octaves":4,"wet":0.8} {"type":"autopanner","frequency":"1m","depth":0.6} {"type":"eq","low":-3,"mid":0,"high":2} {"type":"compressor","threshold":-18,"ratio":4,"attack":0.005,"release":0.15} {"type":"stereowidener","width":0.8} {"type":"pitchshift","pitch":12,"wet":0.3} {"type":"limiter","threshold":-1}`;
+
+const TUNING_ARGS = {
+  system: { type: "string", enum: TUNING_NAMES, description: "Named tuning system" },
+  edo: { type: "integer", minimum: 2, maximum: 96, description: "Custom equal division of the octave, instead of system" },
+  cents: { type: "array", minItems: 2, maxItems: 128, items: { type: "number" }, description: "Custom pitches in cents above the key, rising from 0 to below 1200, instead of system. Up to 12 pitches each get their own note name" },
+  a4Hz: { type: "number", minimum: 415, maximum: 466, description: "Reference pitch, default 440" },
+};
+
+/** Only the tuning fields of a tool call; parseTuning checks and bounds the values. */
+function tuningArgs(args: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.keys(TUNING_ARGS).filter((key) => Object.hasOwn(args, key)).map((key) => [key, args[key]]));
+}
 
 /** Settings and ranges, from the same table that validates them. */
 const FX_SETTINGS_DOC = Object.entries(FX_TYPES).map(([type, { settings, choices }]) => `${type}(${[
@@ -204,6 +218,11 @@ export function toolDefinitions(): ChatToolDefinition[] {
       { key: { type: "string", description: "Root: C, C#, D, Eb, E, F, F#, G, Ab, A, Bb, B" }, scale: { type: "string", enum: SCALE_NAMES } },
       ["key", "scale"],
     ),
+    def("list_scales", "List every scale (12-TET intervals, plus exact cents for microtonal ones) and tuning system as JSON.", { filter: { type: "string", maxLength: 64, description: "e.g. maqam, japan, jazz, edo" } }),
+    def("set_tuning", "Tune the Tone song. Keep writing ordinary note names: the tuning changes how they sound, measured from the key. Microtonal scales such as maqam_bayati or pelog bring their own exact cents, so set_key is enough for those. Omitted fields keep their value; system 12-tet with a4Hz 440 is standard. In Strudel code use n(\"0 1 2\").microscale(\"D4:maqam_bayati\") or note(\"d4 e4\").retune(\"D:dorian:19-edo:432\") instead.", TUNING_ARGS),
+    def("inspect_tuning", "Show the cents and Hz of each scale degree and note name, for the song's current key, scale and tuning or for a preview of other values. Changes nothing.", {
+      key: { type: "string", maxLength: 32 }, scale: { type: "string", enum: SCALE_NAMES }, ...TUNING_ARGS,
+    }),
     def("set_time_signature", "Set the song's default time signature (sections may override).", { beats: { type: "integer" }, unit: { type: "integer", description: "4 = quarter note, 8 = eighth" } }, ["beats", "unit"]),
 
     // --- Tracks ---
@@ -444,7 +463,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("stop", "Stop playback.", {}),
     def("new_project", "Start an empty project. The current one stays saved in its own file. Pass confirm=true; requires user approval in the desktop window.", { confirm: { type: "boolean" } }, ["confirm"]),
     def("get_project", "Return the editable .omnisynth project JSON.", {}),
-    def("project_link", "Make an editable snapshot URL. Default is offline. Set managed=true and confirm=true only on explicit request to publish under the user’s Ditto handle; requires user approval in the desktop window.", { managed: { type: "boolean" }, confirm: { type: "boolean" } }),
+    def("project_link", "Make an editable snapshot URL. Default is offline. Set managed=true and confirm=true only on explicit request to publish under the user’s Ditto handle; requires user approval in the desktop window. Publishing a song again updates its page and keeps the link.", { managed: { type: "boolean" }, confirm: { type: "boolean" }, page: { type: "string", maxLength: 128, description: "Only when a previous call asked for it: the id of the page to replace, or \"new\" for a new page and link" } }),
     def("import_project_link", "Open a trusted OmniSynth link with playback stopped. Confirm replacement first; requires user approval in the desktop window.", { link: { type: "string" }, confirm: { type: "boolean" } }, ["link", "confirm"]),
     def("project_status", "Which project is open: title, file, whether every edit is saved, and its published link. Edits save to the project's own file automatically.", {}),
     def("save_project", "Write any waiting edit to the open project's file now. Rarely needed, because edits save automatically.", {}),
@@ -615,7 +634,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
         if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
           return "Error: Declined in OmniSynth: the user did not approve this project action.";
         }
-        return projects.publish();
+        return projects.publishTool(typeof args.page === "string" && args.page.trim() ? args.page.trim() : undefined);
       }
       return projects.share();
     }
@@ -715,7 +734,7 @@ export async function playStarter(prompt: string, setVisuals: (code: string) => 
 }
 
 const TONE_EDITS = new Set([
-  "set_bpm", "set_key", "set_time_signature", "add_track", "update_track", "remove_track",
+  "set_bpm", "set_key", "set_tuning", "set_time_signature", "add_track", "update_track", "remove_track",
   "mute_track", "create_patch", "set_track_fx", "set_master_fx", "edit_fx", "set_param",
   "automate_param", "add_modulation", "remove_modulation", "set_macro", "create_section",
   "update_section", "set_section_pattern", "set_arrangement", "mutate_pattern", "set_evolution",
@@ -739,6 +758,18 @@ function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext
       if (!KEY_ROOTS.includes(key)) return `Error: key must be one of ${KEY_ROOTS.join(", ")}`;
       engine.setKey(key, scale);
       return `Key ${engine.key} ${engine.scale}.`;
+    }
+    case "list_scales":
+      return JSON.stringify(scaleCatalog(validatePatternToken(args.filter, "filter", 64)));
+    case "set_tuning": {
+      const change = tuningArgs(args);
+      if (!Object.values(change).some((value) => value !== undefined && value !== null)) return "Error: give system, edo, cents or a4Hz";
+      return `Tuning ${tuningLabel(engine.setTuning(change))}.`;
+    }
+    case "inspect_tuning": {
+      const key = args.key == null ? engine.key : requireKey(args.key);
+      const scale = args.scale == null ? engine.scale : requireScale(args.scale);
+      return JSON.stringify(inspectTuning(key, scale, parseTuning(tuningArgs(args), engine.tuning)));
     }
     case "set_time_signature":
       engine.setTimeSignature(argNum(args, "beats") ?? 4, argNum(args, "unit") ?? 4);
@@ -1087,6 +1118,7 @@ export function compactState(state: SongState): Record<string, unknown> {
     bpm: state.bpm,
     timeSignature: state.timeSignature.join("/"),
     key: `${state.key} ${state.scale}`,
+    tuning: tuningLabel(state.tuning),
     playing: state.isPlaying,
     bar: state.totalBars,
     tracks: state.tracks.map((t) => ({

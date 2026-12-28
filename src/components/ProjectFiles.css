@@ -14,3 +14,7 @@
 .publish-link input { flex: 1; min-width: 0; }
 .publish-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 16px; }
 .projects .publish-snapshot { margin-right: auto; padding-left: 0; background: none; border-color: transparent; color: var(--text-secondary); text-decoration: underline; }
+.publish-choices { list-style: none; margin: 14px 0; padding: 0; max-height: 30vh; overflow-y: auto; }
+.publish-choices li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0; }
+.publish-choices span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.publish-choices small { margin-left: 8px; color: var(--text-secondary); }

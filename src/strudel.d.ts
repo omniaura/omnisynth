@@ -7,6 +7,7 @@ declare module "@strudel/web" {
     stop(): void;
   }>;
   export function evaluate(code: string, play?: boolean): Promise<unknown>;
+  export function register(name: string, fn: (...args: any[]) => unknown, patternify?: boolean, preserveSteps?: boolean): unknown;
   export function hush(): void;
   export function getAudioContext(): AudioContext;
   export function getAnalyserById(id: number, fftSize?: number): AnalyserNode;

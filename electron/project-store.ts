@@ -3,8 +3,8 @@ import { closeSync, constants, existsSync, fchmodSync, fsyncSync, lstatSync, mkd
 import { open as openFileHandle } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { errorMessage } from "../shared/errors.ts";
-import type { OpenedProject, ProjectListing, ProjectSaveRequest, ProjectVersion, SavedProject } from "../shared/ipc.ts";
-import { maxBytes, readProject } from "../shared/project.ts";
+import type { OpenedProject, ProjectListing, ProjectPage, ProjectSaveRequest, ProjectVersion, SavedProject } from "../shared/ipc.ts";
+import { EDITION_HANDLE_RE, MAX_EDITION_TITLE_CHARS, maxBytes, readProject } from "../shared/project.ts";
 import { writeOutputFileAtomic } from "../cli/fs-safe.ts";
 import { readRegularFileBounded } from "./ipc-guard.ts";
 
@@ -42,6 +42,8 @@ const RECENT_VERSIONS = 20;
 const MAX_VERSIONS = 60;
 const MAX_RECORDS = 1000;
 const MAX_LISTED = 500;
+const MAX_PAGES = 5000;
+const SHARE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 const withoutTime = (json: string) => { const { timestamp: _saved, ...project } = JSON.parse(json); return JSON.stringify(project); };
@@ -55,6 +57,16 @@ export function projectFileBase(title: unknown): string {
     .trim().replace(/^[.\s]+/, "");
   const base = Array.from(clean).slice(0, 80).join("").replace(/[.\s]+$/, "") || "Untitled";
   return /^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(base) ? `${base} song` : base;
+}
+
+function checkPage(value: unknown): ProjectPage {
+  const page = value as ProjectPage;
+  if (!page || typeof page.shareId !== "string" || !SHARE_ID.test(page.shareId) || typeof page.handle !== "string" || !EDITION_HANDLE_RE.test(page.handle) ||
+      typeof page.title !== "string" || page.title.length > MAX_EDITION_TITLE_CHARS || !Number.isFinite(page.at) || typeof page.content !== "string" || page.content.length > 128 ||
+      (page.revision !== undefined && !Number.isSafeInteger(page.revision))) {
+    throw new Error("Unknown published page.");
+  }
+  return { shareId: page.shareId, handle: page.handle, title: page.title, at: page.at, content: page.content, ...(page.revision === undefined ? {} : { revision: page.revision }) };
 }
 
 export function createProjectStore(options: { dataDir: string; projectsDir: () => string | undefined; now?: () => number }) {
@@ -71,6 +83,18 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
       if (ID.test(item?.id) && typeof item.path === "string" && typeof item.hash === "string") records.set(item.id, { ...item, keptAt: 0 });
     }
   } catch { /* First launch, or an unreadable list: files are found again when they are opened. */ }
+
+  // By project id and apart from the files: a project can be published before it has one, and moving on to a new file keeps the page.
+  const pagesFile = join(options.dataDir, "project-pages.json");
+  const pages = new Map<string, ProjectPage>();
+  try {
+    const saved = JSON.parse(readRegularFileBounded(pagesFile, 8 * 1024 * 1024).toString("utf8")) as Array<[string, unknown]>;
+    for (const [id, page] of saved) if (ID.test(id)) pages.set(id, checkPage(page));
+  } catch { /* Nothing published from this computer yet, or an unreadable list. Ditto Files still has every page. */ }
+  function writePages() {
+    for (const id of [...pages.keys()].slice(0, Math.max(0, pages.size - MAX_PAGES))) pages.delete(id);
+    writeOutputFileAtomic(pagesFile, JSON.stringify([...pages]), { mode: 0o600 });
+  }
 
   function remember(record: FileRecord) {
     records.delete(record.id);
@@ -135,7 +159,8 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
   /** Under its real name. A linked folder or a Windows short name would make each song look like two. */
   function projectsFolder(): string | undefined {
     const directory = options.projectsDir();
-    return directory && realpathSync.native(directory);
+    if (!directory) return undefined;
+    try { return realpathSync.native(directory); } catch { return undefined; }
   }
 
   function newPath(title: string, json: string): string {
@@ -293,8 +318,13 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
 
     /** A copy was written to a chosen file. Reopening it brings the same chats back. */
     noteCopy(picked: string, chat: unknown) {
+      const path = realpathSync.native(picked);
+      const replaced = [...records.values()].find((item) => item.path === path);
+      const own = typeof chat === "string" && CHAT.test(chat) ? chat : undefined;
       const opened = openPath(picked);
-      remember({ ...recordFor(opened.id), chat: typeof chat === "string" && CHAT.test(chat) ? chat : undefined });
+      remember({ ...recordFor(opened.id), chat: own });
+      // Written over another project's file: that project's page must not pass to this song.
+      if (replaced && replaced.chat !== own && pages.delete(replaced.id)) writePages();
     },
 
     /** Projects in the projects folder and any opened from elsewhere, newest first. */
@@ -319,6 +349,28 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
         }
         return { id: record.id, fileName: basename(path), folder: dirname(path), modifiedAt };
       });
+    },
+
+    page(id: unknown): ProjectPage | null {
+      if (typeof id !== "string" || !ID.test(id)) throw new Error("Unknown project.");
+      return pages.get(id) ?? null;
+    },
+
+    setPage(id: unknown, page: unknown) {
+      if (typeof id !== "string" || !ID.test(id)) throw new Error("Unknown project.");
+      const checked = checkPage(page);
+      pages.delete(id);
+      pages.set(id, checked);
+      writePages();
+    },
+
+    pageIds: () => [...pages.values()].map((page) => page.shareId),
+
+    /** The page was taken down. */
+    forgetPage(shareId: string) {
+      const gone = [...pages].filter(([, page]) => page.shareId === shareId);
+      for (const [id] of gone) pages.delete(id);
+      if (gone.length) writePages();
     },
 
     versions(id: unknown): ProjectVersion[] {

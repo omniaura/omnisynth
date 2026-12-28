@@ -200,7 +200,12 @@ export interface SongExportRequest {
 export type ArtifactRequest =
   | {action:"progress"|"begin"|"connect"|"logout"|"status"|"handle"|"list"}
   | {action:"open"|"revoke"|"edition";id:string}
-  | {action:"save"|"share"|"publish";title:string;data:unknown};
+  | {action:"save"|"share";title:string;data:unknown}
+  /** With `update`, replaces what that page shows and keeps its link. */
+  | {action:"publish";title:string;data:unknown;update?:{shareId:string;revision?:number}};
+
+/** Why a page was left as it is. "changed": someone updated it since the revision given. "gone": this account has no such page now. */
+export interface PageKept { kept: "changed" | "gone" }
 
 /** A project is named by id. Only the main process knows or chooses its path. */
 export interface ProjectSaveRequest { id: string; name: string; json: string; chat?: string }
@@ -208,6 +213,18 @@ export interface ProjectSaveRequest { id: string; name: string; json: string; ch
 export interface SavedProject { path: string; fileName: string; savedAt: number; forked?: string }
 export interface OpenedProject { id: string; path: string; fileName: string; json: string; chat?: string }
 export interface ProjectListing { id: string; fileName: string; folder: string; modifiedAt: number }
+/** Where a project is published. Kept beside the projects, never inside one, so a copied or shared file has no page. */
+export interface ProjectPage {
+  shareId: string;
+  handle: string;
+  /** As first published. The link is made from it, so the link stays the same when the song is renamed. */
+  title: string;
+  at: number;
+  /** Counts updates of the page. Absent when the server did not say. */
+  revision?: number;
+  /** Fingerprint of what was published, to tell whether the song has changed since. */
+  content: string;
+}
 export interface ProjectVersion { version: string; savedAt: number; name: string; tracks: number }
 
 export interface OmniSynthBridge {
@@ -274,6 +291,10 @@ export interface OmniSynthBridge {
     open(id: string): Promise<OpenedProject | null>;
     versions(id: string): Promise<ProjectVersion[] | null>;
     version(id: string, version: string): Promise<string | null>;
+    page(id: string): Promise<ProjectPage | null>;
+    setPage(id: string, page: ProjectPage): Promise<void>;
+    /** Every page known to belong to a project on this computer. */
+    pageIds(): Promise<string[] | null>;
   };
   shell: {
     openExternal(url: string): Promise<void>;
@@ -324,6 +345,9 @@ export const IPC = {
   projectsOpen: "projects:open",
   projectsVersions: "projects:versions",
   projectsVersion: "projects:version",
+  projectsPage: "projects:page",
+  projectsSetPage: "projects:setPage",
+  projectsPageIds: "projects:pageIds",
   projectAction: "project:action",
   projectHistory: "project:history",
   shellOpenExternal: "shell:openExternal",

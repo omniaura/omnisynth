@@ -781,7 +781,7 @@ function registerIpc(): void {
     return listModels(provider, { blockedPorts });
   });
 
-  ipcMain.handle(IPC.artifacts, (e, request) => {
+  ipcMain.handle(IPC.artifacts, async (e, request) => {
     assertMainFrame(e);
     if (!isPackagedQaArtifactsAllowed({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) {
       if (request && typeof request === "object" && !Array.isArray(request) && (request as { action?: unknown }).action === "status") {
@@ -789,7 +789,10 @@ function registerIpc(): void {
       }
       throw new Error("Ditto Files is disabled in packaged QA sessions.");
     }
-    return runArtifactRequest(request, { parentWindow: win ?? undefined });
+    const answer = await runArtifactRequest(request, { parentWindow: win ?? undefined });
+    // A page that was taken down is no longer where its song is published.
+    if (request.action === "revoke" && answer === true && !projectFilesBlocked) projectStore().forgetPage(request.id);
+    return answer;
   });
   ipcMain.handle(IPC.dittoStatus, (e) => {
     assertMainFrame(e);
@@ -971,6 +974,9 @@ function registerIpc(): void {
   projectFiles(IPC.projectsOpen, (id) => projectStore().open(id));
   projectFiles(IPC.projectsVersions, (id) => projectStore().versions(id));
   projectFiles(IPC.projectsVersion, (id, version) => projectStore().version(id, version));
+  projectFiles(IPC.projectsPage, (id) => projectStore().page(id));
+  projectFiles(IPC.projectsSetPage, (id, page) => projectStore().setPage(id, page));
+  projectFiles(IPC.projectsPageIds, () => projectStore().pageIds());
   // The closing window waits for this reply, so the last edit is on disk before the app quits.
   ipcMain.on(IPC.projectsSaveNow, (e, request: unknown) => {
     try {

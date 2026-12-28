@@ -85,10 +85,15 @@ try {
   await page.reload();
   await page.getByTestId("app").waitFor();
   assert.equal(await page.evaluate(() => localStorage.getItem("omnisynth.release-qa")), "profile persists");
+  // Text typed while the old project is still closing is discarded, so wait for that to finish.
+  const newProject = async () => {
+    await page.getByRole("button", { name: "New", exact: true }).click();
+    await page.locator(".projects").getByText("Working…").waitFor({ state: "hidden" });
+  };
   // The first thing a new person does, with no AI connected: ask for music and touch it.
   await page.getByTestId("mode-simple").click();
   page.once("dialog", (dialog) => void dialog.accept());
-  await page.getByRole("button", { name: "New", exact: true }).click();
+  await newProject();
   await page.getByTestId("play-input").fill("music for a party");
   await page.getByTestId("play-input").press("Enter");
   await page.getByTestId("part-kick").waitFor();
@@ -107,7 +112,7 @@ try {
   await page.reload();
   await page.getByTestId("part-kick").waitFor();
   page.once("dialog", (dialog) => void dialog.accept());
-  await page.getByRole("button", { name: "New", exact: true }).click();
+  await newProject();
   await page.getByTestId("part-kick").waitFor({ state: "detached" });
   await page.getByTestId("play-input").fill("music for a party");
   await page.getByTestId("play-input").press("Enter");

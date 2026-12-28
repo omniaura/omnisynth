@@ -19076,7 +19076,11 @@ test("Pass 62: createImageBitmap/createPattern TOCTOU, multi-frame aspectUncerta
       // swapping the ancestor symlink afterwards cannot redirect to defaultProfile.
       const resolvedChild = resolveDisposableQaProfileDir(join(ancestorLink, "sub"), defaultProfile);
       assert.ok(resolvedChild, "valid disposable QA child should resolve");
-      assert.equal(resolvedChild, join(realpathSync(emptyTarget), "sub"));
+      const canonicalEmptyTarget =
+        process.platform === "win32" && typeof realpathSync.native === "function"
+          ? realpathSync.native(emptyTarget)
+          : realpathSync(emptyTarget);
+      assert.equal(resolvedChild, join(canonicalEmptyTarget, "sub"));
 
       // ensurePrivateDirNoFollow refuses symlinked directory without touching target permissions.
       const permTarget = join(tmpDir, "perm-target");

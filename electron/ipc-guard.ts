@@ -1896,9 +1896,9 @@ const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b
  */
 export function isUnsafeWindowsPath(p: string): boolean {
   if (!p) return true;
-  // Reject UNC shares (`\\server\share`, `//server/share`), device/extended paths (`\\?\`, `\\.\`),
-  // and drive-root-relative paths (`\foo`, `/foo`) that omit an explicit drive letter.
-  if (/^[\\/]/.test(p)) return true;
+  // Reject UNC shares (`\\server\share`, `//server/share`, `/\server\share`, `\/server\share`),
+  // device/extended paths (`\\?\`, `\\.\`), and backslash drive-root-relative paths (`\Windows\...`).
+  if (/^[\\/]{2}|^\\/.test(p)) return true;
   const firstColon = p.indexOf(":");
   if (firstColon >= 0) {
     if (!/^[a-zA-Z]:[\\/]/.test(p) || p.indexOf(":", 2) >= 0) return true;

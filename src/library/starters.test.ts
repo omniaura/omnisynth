@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { INSTRUMENT_PRESETS } from "../engine/presets";
 import { registerLibraryPatches } from "./register";
-import { chooseStarter, STARTERS, starterSteps } from "./starters";
+import { chooseStarter, drumArrangement, isBeat, STARTERS, starterSteps } from "./starters";
 
 test("everyday requests land on a fitting groove", () => {
   const expected: Record<string, string> = {
@@ -36,5 +36,15 @@ test("every starter uses real sounds and loops in whole bars", () => {
     });
     const longest = Math.max(...lengths);
     for (const length of lengths) assert.equal(longest % length, 0, `${starter.id} parts line up`);
+  }
+});
+
+test("the quiet section fills its four bars exactly and builds back up at the end", () => {
+  for (const starter of STARTERS) for (const part of starter.parts.filter(isBeat)) {
+    const { groove, quiet } = drumArrangement(starter, part);
+    const where = `${starter.id}/${part.id}`;
+    assert.deepEqual([groove.length, quiet.length], [128, 64], where);
+    assert.ok(quiet.slice(0, 32).every((step) => step.rest), `${where} starts quiet`);
+    assert.equal(quiet.slice(48).some((step) => step.hit), /snare|clap/.test(part.id), `${where} ends on a fill`);
   }
 });

@@ -1,12 +1,10 @@
 .listen { position: relative; z-index: 1; height: 100%; display: flex; flex-direction: column; color: #fff; font-size: 16px;
   background: radial-gradient(120% 60% at 50% 0%, #7a2f5c 0%, transparent 70%), radial-gradient(100% 60% at 0% 100%, #1d3f73 0%, transparent 70%), #0d0d16; }
 .listen button { cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
-.listen header { flex: none; display: flex; align-items: center; justify-content: space-between; min-height: 52px; padding: env(safe-area-inset-top) 18px 0; }
-.listen header a { display: inline-flex; align-items: center; gap: 8px; color: #fff; text-decoration: none; font-weight: 600; opacity: 0.85; }
-.listen header button { min-height: 44px; padding: 0 12px; }
+.listen header { flex: none; display: grid; gap: 4px; justify-items: center; text-align: center; padding: calc(env(safe-area-inset-top) + 18px) 18px 10px; }
 .listen main { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 12px 18px 24px; text-align: center; }
 .listen main > * { flex: none; }
-.listen h1, .listen-title { font-size: clamp(30px, 9vw, 52px); font-weight: 700; letter-spacing: -0.03em; line-height: 1.1; text-wrap: balance; overflow-wrap: anywhere; }
+.listen h1, .listen-title { font-size: clamp(28px, 8.4vw, 48px); font-weight: 700; letter-spacing: -0.03em; line-height: 1.1; text-wrap: balance; overflow-wrap: anywhere; }
 .listen-title { width: 100%; max-width: 640px; text-align: center; background: none; border: 0; border-bottom: 2px dashed #ffffff55; border-radius: 0; padding: 4px; color: #fff; }
 .listen p { color: #dcdce8; line-height: 1.45; }
 .listen-play { width: 124px; height: 124px; margin: 10px 0 4px; border-radius: 50%; background: #fff; color: #15151f; font-size: 44px; display: grid; place-items: center; box-shadow: 0 0 0 0 #fff6, 0 20px 60px #000a; animation: listen-call 1.8s infinite; }
@@ -25,19 +23,23 @@
 .listen .part.off { border-color: #ffffff22; background: #15151f; opacity: 0.75; }
 .listen .part-name { min-height: 72px; padding: 10px 14px; }
 .listen .part-name strong { font-size: 16px; white-space: normal; line-height: 1.2; }
-.listen .part-volume, .listen:not(.remix) .part-cells { display: none; }
-.listen.remix .play-parts { grid-template-columns: minmax(0, 1fr); }
-.listen.remix .part-name { min-height: 52px; }
+.listen .part-volume, .listen:not(.by-hand) .part-cells { display: none; }
+.listen.by-hand .play-parts { grid-template-columns: minmax(0, 1fr); }
+.listen.by-hand .part-name { min-height: 52px; }
 .listen .part-cells { grid-template-columns: repeat(8, 1fr); gap: 5px; padding: 0 12px 12px; }
 .listen .part-cells button { height: 40px; border-radius: 8px; }
 
-.listen-speed { display: flex; gap: 10px; }
-.listen-speed button { min-height: 44px; padding: 0 22px; border-radius: 999px; background: #ffffff1f; font-weight: 600; }
+.listen-change { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; width: min(640px, 100%); }
+.listen-change button { min-height: 64px; display: flex; align-items: center; justify-content: center; gap: 10px; border-radius: 18px; background: #fff; color: #15151f; font-size: 17px; font-weight: 700; }
+.listen-change button:active { transform: scale(0.96); background: #ffe3da; }
+.listen-change span { font-size: 24px; }
+.listen-undo, .listen-hand { min-height: 44px; padding: 0 14px; color: #fff; text-decoration: underline; }
+.listen-undo:disabled { opacity: 0.35; }
 .listen-more { max-width: 460px; }
 .listen-more a, .listen-more button { color: #fff; font: inherit; font-weight: 600; text-decoration: underline; padding: 0; }
-.listen-legal { margin-top: auto; padding-top: 12px; font-size: 12px; }
-.listen .listen-legal a { color: #b9b9c9; }
-.listen footer { flex: none; display: grid; gap: 8px; justify-items: center; padding: 12px 18px calc(14px + env(safe-area-inset-bottom)); background: #0d0d16e6; }
+.listen-legal { margin-top: auto; padding-top: 48px; font-size: 12px; line-height: 1.9; }
+.listen .listen-legal, .listen .listen-legal a { color: #a9a9bb; }
+.listen footer { animation: part-in 0.4s ease-out; flex: none; display: grid; gap: 8px; justify-items: center; padding: 12px 18px calc(14px + env(safe-area-inset-bottom)); background: #0d0d16e6; }
 .listen-main { width: min(640px, 100%); min-height: 58px; border-radius: 999px; background: #ff8768; color: #1b0f0b; font-size: 19px; font-weight: 700; }
-@media (min-width: 760px) { .listen .play-parts { grid-template-columns: repeat(3, minmax(0, 1fr)); } .listen.remix .play-parts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 760px) { .listen .play-parts { grid-template-columns: repeat(3, minmax(0, 1fr)); } .listen.by-hand .play-parts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (prefers-reduced-motion: reduce) { .listen-play { animation: none; } }

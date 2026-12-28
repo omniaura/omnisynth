@@ -13,9 +13,10 @@ const steps = (marks, step) => [...marks].map((mark) => mark === "x" ? step : { 
 const song = {
   version: 3, name: "Rainy day", timestamp: 0, bpm: 78, timeSignature: [4, 4], key: "D", scale: "dorian", customPatches: [], masterFx: [], modulations: [],
   tracks: [
-    ["kick", "Soft kick", "real-kick", steps("x.......x.x.....", { hit: true, velocity: 0.8 })], ["snare", "Lazy snare", "real-snare", steps("....x.......x...", { hit: true, velocity: 0.6 })],
+    ["kick", "Soft drum", "real-kick", steps("x.......x.x.....", { hit: true, velocity: 0.8 })], ["snare", "Snappy drum", "real-snare", steps("....x.......x...", { hit: true, velocity: 0.6 })],
     ["shaker", "Shaker", "real-shaker", steps("xxxxxxxxxxxxxxxx", { hit: true, velocity: 0.5 })], ["keys", "Piano", "real-piano", steps("x.........x.....", { note: ["D3", "F3", "A3", "C4"], duration: "2n", velocity: 0.6 })],
     ["bass", "Warm bass", "sub-sine", steps("x.....x...x.....", { note: "D2", duration: "8n", velocity: 0.7 })],
+    ["bells", "Little bells", "bell-dx-ep", steps("....x..x....x...", { note: "A4", duration: "4n", velocity: 0.6 })],
   ].map(([id, name, instrument, notes]) => ({ id, name, instrument, volume: -8, pan: 0, muted: false, solo: false, rules: [], seed: notes, pattern: { subdivision: "16n", notes } })),
   sections: [{ id: "a", name: "Groove", bars: 4, trackPatterns: {} }, { id: "b", name: "Return", bars: 4, trackPatterns: {} }], arrangement: ["a", "b"],
 };
@@ -55,6 +56,7 @@ try {
   await fits("the first screen");
   await page.screenshot({ path: join(out, "1-open.png") });
   const pressed = Date.now();
+  assert.equal(await page.getByTestId("make-yours").count(), 0, "hear it first");
   await page.getByTestId("listen-play").tap();
   await loud();
   console.log(`sound ${Date.now() - pressed} ms after the tap`);
@@ -62,19 +64,29 @@ try {
   await kick.tap();
   await page.locator('[data-testid="part-kick"] .part-name[aria-pressed="false"]').waitFor({ timeout: 2000 });
   await page.screenshot({ path: join(out, "2-playing.png") });
-  await kick.tap();
-  await page.locator('[data-testid="part-kick"] .part-name[aria-pressed="true"]').waitFor({ timeout: 2000 });
 
   await page.getByTestId("make-yours").tap();
   assert.equal(await page.getByLabel("Name your version").inputValue(), "My Rainy day");
-  await page.getByTestId("part-snare").getByRole("button", { name: "Beat 3", exact: true }).tap();
+  assert.equal(await kick.getAttribute("aria-pressed"), "false", "what was already changed stays changed");
+  assert.equal(await page.locator(".part-cells:visible").count(), 0, "no squares until someone asks");
+  await page.getByTestId("new-beat").tap();
+  await page.getByTestId("new-tune").tap();
   await page.getByRole("button", { name: "Faster" }).tap();
+  await loud();
+  await page.waitForTimeout(300);
   await fits("the remix screen");
   await page.screenshot({ path: join(out, "3-yours.png") });
+  await page.getByRole("button", { name: "Change it by hand" }).tap();
+  await page.getByTestId("part-shaker").getByRole("button", { name: "Beat 2", exact: true }).tap();
+  await fits("the squares");
+  await page.screenshot({ path: join(out, "4-by-hand.png") });
   await page.getByTestId("send-yours").tap();
   const shared = await page.waitForFunction(() => window.__shared).then((handle) => handle.jsonValue());
   const copy = await fromLink(shared.url);
-  assert.deepEqual([copy.name, copy.bpm, Boolean(copy.tracks[1].pattern.notes[2].rest)], ["My Rainy day", 83, false], "the link carries the changes");
+  assert.deepEqual([copy.name, copy.bpm, copy.tracks[0].muted], ["My Rainy day", 84, true], "the link carries the changes");
+  const shape = (project, parts) => parts.map((i) => project.tracks[i].pattern.notes.map((step) => [Boolean(step.rest), step.note]));
+  assert.notDeepEqual(shape(copy, [0, 1]), shape(song, [0, 1]), "the new beat is in the link");
+  assert.notDeepEqual(shape(copy, [5]), shape(song, [5]), "the new tune is in the link");
 
   // The friend's friend opens that one.
   const next = await context.newPage();

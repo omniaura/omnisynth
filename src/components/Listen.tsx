@@ -5,6 +5,7 @@ import { strudel } from "../engine/strudel";
 import { projectHistory } from "../lib/history";
 import { openLanding, setListening } from "../lib/landing";
 import { share } from "../lib/projects";
+import { beatCount, canChangeBeat, canChangeTune, changeBeat, changeTune, until, type Remix, type RemixSong } from "../lib/remix";
 import { editTone } from "../lib/tone-history";
 import { store } from "../stores/app";
 import { Part } from "./Play";
@@ -21,8 +22,11 @@ export default function Listen() {
   const [remix, setRemix] = createSignal(false);
   const [starting, setStarting] = createSignal(false);
   const [sent, setSent] = createSignal("");
+  const [byHand, setByHand] = createSignal(false);
   const song = store.song;
+  const playing = () => song.isPlaying || strudel.status().playing;
   let page: HTMLElement | undefined;
+  let beat = Math.floor(Math.random() * beatCount);
   const fail = (error: unknown) => store.showToast(errorMessage(error));
 
   onMount(() => {
@@ -40,7 +44,7 @@ export default function Listen() {
       // Without this an iPhone on silent plays nothing at all.
       const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession;
       if (session) session.type = "playback";
-      if (song.isPlaying) await strudel.stop();
+      if (playing()) await strudel.stop();
       else { await strudel.play(); setHeard(true); }
     } catch (error) { fail(error); }
     finally { setStarting(false); }
@@ -50,13 +54,29 @@ export default function Listen() {
     setRemix(true);
     page?.scrollTo({ top: 0 });
     if (!store.songName().startsWith("My ")) store.setSongName(`My ${store.songName()}`.slice(0, 80));
-    if (!song.isPlaying) void toggle();
+    if (!playing()) void toggle();
   }
+
+  const remixable = (): RemixSong => ({
+    timeSignature: engine.timeSignature, sections: [...engine.sections.values()],
+    tracks: song.tracks.map((track) => ({ id: track.id, name: track.name, instrument: track.instrument, isDrum: track.isDrum, subdivision: track.pattern.subdivision ?? "16n", notes: track.pattern.notes })),
+  });
+  function change(make: (from: RemixSong) => Remix) {
+    try {
+      const { base, sections } = make(remixable());
+      editTone(() => {
+        for (const [id, notes] of Object.entries(base)) engine.updateTrack(id, { notes });
+        for (const [section, parts] of Object.entries(sections)) for (const [id, notes] of Object.entries(parts)) engine.setSectionPattern(section, id, notes);
+      });
+      if (!playing()) void toggle();
+    } catch (error) { fail(error); }
+  }
+  const speed = (by: number) => editTone(() => engine.setBPM(Math.max(40, Math.min(220, Math.round(engine.bpm * by)))));
 
   async function send() {
     try {
       const url = await share();
-      const message = { title: store.songName(), text: "I made this. Tap to play, then make yours.", url };
+      const message = { title: store.songName(), text: `I made “${store.songName()}”. Tap to play it, then make yours.`, url };
       if (navigator.share) { await navigator.share(message); setSent("Sent!"); }
       else { await navigator.clipboard.writeText(url); setSent("Link copied. Paste it to a friend."); }
     } catch (error) {
@@ -64,42 +84,45 @@ export default function Listen() {
     }
   }
 
-  return <div class="listen" classList={{ remix: remix(), playing: song.isPlaying }} data-testid="listen">
-    <header>
-      <a href="https://omnisynth.music/" target="_blank" rel="noopener"><span class="brand-mark" />OmniSynth</a>
-      <Show when={remix()}><button disabled={!projectHistory.canUndo()} onClick={() => void projectHistory.undo().catch(fail)}>Undo</button></Show>
-    </header>
+  return <div class="listen" classList={{ remix: remix(), "by-hand": byHand(), playing: playing() }} data-testid="listen">
     <Show when={state() !== "failed"} fallback={<main><h1>This song didn’t open</h1><p role="alert">{problem()}</p>
       <button class="listen-main" onClick={() => location.reload()}>Try again</button></main>}>
-      <main ref={page}>
+      <header>
         <Show when={remix()} fallback={<h1>{state() === "ready" ? store.songName() : "Opening the song…"}</h1>}>
-          <input class="listen-title" aria-label="Name your version" value={store.songName()} onChange={(event) => store.setSongName(event.currentTarget.value)} />
+          <input class="listen-title" aria-label="Name your version" value={store.songName()} onChange={(event) => store.setSongName(event.currentTarget.value.trim() || "My song")} />
         </Show>
+        <Show when={state() === "ready" && !remix()}><p>{store.editionProducer() ? `By @${store.editionProducer()}` : "A friend sent you a song"}</p></Show>
+      </header>
+      <main ref={page}>
         <Show when={state() === "ready"}>
-          <p>{remix() ? "Tap the squares to change the rhythm. It’s yours now." : store.editionProducer() ? `By @${store.editionProducer()}` : "A friend sent you a song."}</p>
-          <button class="listen-play" onClick={() => void toggle()} aria-label={song.isPlaying ? "Stop" : "Play"} data-testid="listen-play">
-            <span aria-hidden="true">{song.isPlaying ? "■" : "▶"}</span>
+          <button class="listen-play" onClick={() => void toggle()} aria-label={playing() ? "Stop" : "Play"} data-testid="listen-play">
+            <span aria-hidden="true">{playing() ? "■" : "▶"}</span>
           </button>
           <Show when={song.arrangement.length > 1}>
             <ol class="listen-sections" aria-hidden="true"><For each={song.arrangement}>{(id, i) =>
-              <li classList={{ now: song.isPlaying && song.currentSectionIndex === i() }} style={{ "flex-grow": song.sections.find((item) => item.id === id)?.bars ?? 4 }} />}</For></ol>
+              <li classList={{ now: playing() && song.currentSectionIndex === i() }} style={{ "flex-grow": song.sections.find((item) => item.id === id)?.bars ?? 4 }} />}</For></ol>
           </Show>
-          <Show when={!remix()}><p class="listen-hint" role="status">{heard() ? "Tap a part to take it out or bring it back." : "Tap to play"}</p></Show>
           <Show when={remix()}>
-            <div class="listen-speed" role="group" aria-label="Speed">
-              <button onClick={() => editTone(() => engine.setBPM(Math.max(40, Math.round(engine.bpm * 0.94))))}>Slower</button>
-              <button onClick={() => editTone(() => engine.setBPM(Math.min(220, Math.round(engine.bpm * 1.06))))}>Faster</button>
+            <div class="listen-change" role="group" aria-label="Change the song">
+              <Show when={canChangeBeat(remixable())}><button onClick={() => change((from) => until(from, () => changeBeat(from, ++beat)))} data-testid="new-beat"><span aria-hidden="true">🥁</span>Different beat</button></Show>
+              <Show when={canChangeTune(remixable())}><button onClick={() => change((from) => until(from, () => changeTune(from, Math.random)))} data-testid="new-tune"><span aria-hidden="true">🎵</span>New tune</button></Show>
+              <button onClick={() => speed(0.92)}><span aria-hidden="true">🐢</span>Slower</button>
+              <button onClick={() => speed(1.08)}><span aria-hidden="true">🐇</span>Faster</button>
             </div>
+            <button class="listen-undo" disabled={!projectHistory.canUndo()} onClick={() => void projectHistory.undo().catch(fail)}>Undo the last change</button>
           </Show>
+          <p class="listen-hint" role="status">{remix() ? "Keep pressing until you like it. You can’t break it." : heard() ? "Tap a part to take it out or bring it back" : "Tap to play"}</p>
           <ul class="play-parts"><For each={song.tracks}>{(track, i) => <Part track={track} index={i()} />}</For></ul>
           <Show when={remix()}>
-            <p class="listen-more">Want to sing over it, or describe a change and hear it? <a href="https://omnisynth.music/" target="_blank" rel="noopener">Get the free Mac app</a>
+            <button class="listen-hand" aria-expanded={byHand()} onClick={() => setByHand(!byHand())}>{byHand() ? "Hide the squares" : "Change it by hand"}</button>
+            <p class="listen-more">Want to sing over it? <a href="https://omnisynth.music/" target="_blank" rel="noopener">Get the free Mac app</a>
               {" "}or <button onClick={() => setListening(false)}>open the full studio here</button>.</p>
           </Show>
         </Show>
-        <p class="listen-legal"><a href="/workstation/NOTICES.txt">Licenses</a> · <a href="/workstation/source.tar.gz">Source (AGPLv3)</a></p>
+        <p class="listen-legal">Made with <a href="https://omnisynth.music/" target="_blank" rel="noopener">OmniSynth</a><br />
+          <a href="/workstation/NOTICES.txt">Licenses</a> · <a href="/workstation/source.tar.gz">Source code</a></p>
       </main>
-      <Show when={state() === "ready"}>
+      <Show when={heard() || remix()}>
         <footer>
           <Show when={sent()}><p role="status">{sent()}</p></Show>
           <Show when={remix()} fallback={<button class="listen-main" onClick={makeYours} data-testid="make-yours">Make yours</button>}>

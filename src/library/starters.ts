@@ -48,8 +48,8 @@ export const STARTERS: Starter[] = [
   {
     id: "rainy", label: "Rainy day", mood: "a slow, cozy rainy-day beat", words: /rain|chill|lo-?fi|study|cozy|cosy|relax|coffee|calm|mellow|sunday|jazz/, bpm: 78, key: "D", progression: "i7-IV-dorian", swing: 24,
     parts: [
-      { id: "kick", name: "Soft kick", instrument: "real-kick", volume: -7, drum: "breaks-kick-funk", soft: 0.6 },
-      { id: "snare", name: "Lazy snare", instrument: "real-snare", volume: -7, drum: "breaks-snare-24-ghost", soft: 0.65 },
+      { id: "kick", name: "Soft drum", instrument: "real-kick", volume: -7, drum: "breaks-kick-funk", soft: 0.6 },
+      { id: "snare", name: "Snappy drum", instrument: "real-snare", volume: -7, drum: "breaks-snare-24-ghost", soft: 0.65 },
       { id: "hats", name: "Shaker", instrument: "real-shaker", volume: -9, drum: "deep-house-perc-shaker" },
       { id: "bass", name: "Warm bass", instrument: "sub-sine", volume: -17, tones: "bass", octave: 2, rhythm: "x.....x...x....." , length: "8n" },
       { id: "keys", name: "Piano", instrument: "real-piano", volume: -3, tones: "chord", rhythm: "x.........x.....", length: "2n", voicing: "root", soft: 0.55 },
@@ -62,10 +62,10 @@ export const STARTERS: Starter[] = [
   {
     id: "dance", label: "Dance floor", mood: "an upbeat dance-floor groove", words: /danc|party|club|house|disco|edm|rave|energetic|upbeat|workout|gym|festival/, bpm: 124, key: "A", progression: "i-VI-III-VII", swing: 8,
     parts: [
-      { id: "kick", name: "Kick", instrument: "kick-909", volume: -5, drum: "techno-kick-4x4-rumble" },
+      { id: "kick", name: "Deep drum", instrument: "kick-909", volume: -5, drum: "techno-kick-4x4-rumble" },
       { id: "clap", name: "Claps", instrument: "real-claps", volume: -9, drum: "house-clap-24" },
-      { id: "hats", name: "Hi-hats", instrument: "real-hat", volume: -15, drum: "house-hat-16ths" },
-      { id: "openhat", name: "Splashy hat", instrument: "real-open-hat", volume: -17, drum: "house-hat-offbeat-open" },
+      { id: "hats", name: "Ticking cymbal", instrument: "real-hat", volume: -15, drum: "house-hat-16ths" },
+      { id: "openhat", name: "Splashy cymbal", instrument: "real-open-hat", volume: -17, drum: "house-hat-offbeat-open" },
       { id: "bass", name: "Bouncy bass", instrument: "bass-juno-house", volume: -9, tones: "bass", rhythm: "..x...x...x..xx.", length: "16n" },
       { id: "chords", name: "Piano chords", instrument: "real-piano", volume: -6, tones: "chord", rhythm: "x..x..x...x..x..", length: "8n", voicing: "stab", soft: 0.85 },
       { id: "crash", name: "Cymbal crash", instrument: "real-crash", volume: -16, once: "section" },
@@ -75,8 +75,8 @@ export const STARTERS: Starter[] = [
   {
     id: "boss", label: "Boss fight", mood: "a tense boss-fight theme", words: /boss|fight|battle|game|epic|war|chase|action|villain|intense|aggressive|metal/, bpm: 150, key: "E", progression: "andalusian",
     parts: [
-      { id: "kick", name: "Pounding kick", instrument: "kick-dnb", volume: -5, drum: "breaks-kick-funk" },
-      { id: "snare", name: "Big snare", instrument: "snare-dnb", volume: -9, drum: "house-clap-24" },
+      { id: "kick", name: "Pounding drum", instrument: "kick-dnb", volume: -5, drum: "breaks-kick-funk" },
+      { id: "snare", name: "Big snappy drum", instrument: "snare-dnb", volume: -9, drum: "house-clap-24" },
       { id: "ride", name: "Cymbals", instrument: "hat-open-909", volume: -27, drum: "house-hat-offbeat-open" },
       { id: "bass", name: "Growling bass", instrument: "bass-moog", volume: -11, tones: "bass", rhythm: "x.xxx.xxx.xxx.x.", length: "16n" },
       { id: "chords", name: "Dark brass", instrument: "chords-dark-stab", volume: -14, tones: "chord", rhythm: "x..x..x.........", length: "8n", voicing: "root" },
@@ -100,12 +100,12 @@ export const STARTERS: Starter[] = [
   {
     id: "drive", label: "Night drive", mood: "a neon night drive", words: /drive|driving|night|neon|80s|eighties|retro|synthwave|car|city|cruis/, bpm: 98, key: "F#", progression: "i-VI-III-VII",
     parts: [
-      { id: "kick", name: "Kick", instrument: "kick-909", volume: -6, drum: "techno-kick-4x4-rumble" },
-      { id: "snare", name: "Big snare", instrument: "snare-909", volume: -10, drum: "house-clap-24" },
-      { id: "hats", name: "Hi-hats", instrument: "hat-closed-909", volume: -22, drum: "techno-hat-16-roll" },
+      { id: "kick", name: "Deep drum", instrument: "kick-909", volume: -6, drum: "techno-kick-4x4-rumble" },
+      { id: "snare", name: "Big snappy drum", instrument: "snare-909", volume: -10, drum: "house-clap-24" },
+      { id: "hats", name: "Ticking cymbal", instrument: "hat-closed-909", volume: -22, drum: "techno-hat-16-roll" },
       { id: "bass", name: "Pulsing bass", instrument: "bass-moog", volume: -10, tones: "bass", rhythm: "x.x.x.x.x.x.x.x.", length: "16n" },
       { id: "pad", name: "Glowing strings", instrument: "pad-juno-strings", volume: -18, tones: "chord", rhythm: "x...............", length: "1m", voicing: "spread" },
-      { id: "lead", name: "Neon lead", instrument: "lead-pwm-synthwave", volume: -22, tones: "melody", rhythm: "x.....x...x.x...", length: "8n" },
+      { id: "lead", name: "Neon tune", instrument: "lead-pwm-synthwave", volume: -22, tones: "melody", rhythm: "x.....x...x.x...", length: "8n" },
       { id: "crash", name: "Cymbal crash", instrument: "real-crash", volume: -18, once: "section" },
     ],
     visuals: visuals("0.9, 0.2, 0.7", "0.15, 0.2, 0.8", 0.05, ".rotate(1.2, 0.03)"),
@@ -113,7 +113,7 @@ export const STARTERS: Starter[] = [
   {
     id: "sunny", label: "Sunny morning", mood: "a bright, sunny tune", words: /sun|happy|summer|beach|joy|fun|cute|bright|birthday|pop|cheer|morning|love|holiday/, bpm: 108, key: "G", progression: "I-V-vi-IV", swing: 12,
     parts: [
-      { id: "kick", name: "Kick", instrument: "real-kick", volume: -7, drum: "breaks-kick-funk" },
+      { id: "kick", name: "Deep drum", instrument: "real-kick", volume: -7, drum: "breaks-kick-funk" },
       { id: "clap", name: "Claps", instrument: "real-claps", volume: -10, drum: "house-clap-24" },
       { id: "shaker", name: "Shaker", instrument: "real-shaker", volume: -12, drum: "deep-house-perc-shaker" },
       { id: "bass", name: "Round bass", instrument: "bass-juno-house", volume: -13, tones: "bass", rhythm: "x..x..x.x..x..x.", length: "16n" },
@@ -139,9 +139,9 @@ export const STARTERS: Starter[] = [
   {
     id: "dark", label: "Underground", mood: "a dark, late-night pulse", words: /dark|techno|underground|scary|horror|creepy|spooky|evil|industrial|hypno|trap|drill/, bpm: 130, key: "F", progression: "i-VII-VI-VII",
     parts: [
-      { id: "kick", name: "Deep kick", instrument: "kick-rumble", volume: -8, drum: "techno-kick-4x4-rumble" },
+      { id: "kick", name: "Deep drum", instrument: "kick-rumble", volume: -8, drum: "techno-kick-4x4-rumble" },
       { id: "clap", name: "Clap", instrument: "clap-909", volume: -17, drum: "techno-clap-sparse" },
-      { id: "hats", name: "Hi-hats", instrument: "hat-closed-909", volume: -21, drum: "techno-hat-16-roll" },
+      { id: "hats", name: "Ticking cymbal", instrument: "hat-closed-909", volume: -21, drum: "techno-hat-16-roll" },
       { id: "perc", name: "Metal taps", instrument: "rim-808", volume: -20, drum: "techno-perc-3-step" },
       { id: "bass", name: "Squelchy bass", instrument: "bass-303", volume: -13, tones: "bass", rhythm: "..x.x.xx..x.xx.x", length: "16n" },
       { id: "stab", name: "Echo chords", instrument: "chords-dark-stab", volume: -18, tones: "chord", rhythm: "...x.......x....", length: "8n", voicing: "stab" },

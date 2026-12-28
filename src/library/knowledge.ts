@@ -17,8 +17,14 @@ export const KNOWLEDGE = `# OmniSynth producer knowledge (read this; don't reinv
 1. Pick an arrangement template (list_library kind=arrangement, then apply_template) for the genre/energy curve — it creates sections with bars, meters and a recipe per section.
 2. Pick a progression (use_progression) in the brief's key; it returns voiced chord notes per bar.
 3. Drums from the pattern library (use_pattern role=kick/snare/hat…); bass/leads from patterns + patches (use_patch) — then personalise with mutate_pattern / set_evolution.
-4. Movement: sidechain (follower on kick → bass/pad volume), 1–3 slow LFOs, automate_param across builds, evolution on ≥2 tracks. Visuals last.
+4. Take parts away per section (set_section_pattern), then a sidechain and one or two slow changes. Visuals last.
 Prefer library material + small edits over hand-writing 64-step arrays.
+
+## What makes it sound finished
+- Six or seven rhythmic parts at the fullest point, about 30 hits a bar in all, hats included. Good songs that feel huge are mostly gaps.
+- One hook of 3–5 notes, two bars long, with at least a beat of rest. A second sound answers in that rest, quieter and to one side. Everything else gets out of its way.
+- Bass: 4–6 notes a bar, silent on the kick. Chords: 2–4 short stabs a bar or one held chord, not both.
+- A shape that works in most styles: chords alone → groove without hook → lift without drums, hook hinted → full with hook → strip → bass and hook alone → full again, hook changed and answered → chords out.
 
 ## Keys and harmony
 - EDM is ~90% minor; A/C/F#/G minor most common. One tonal center per track is normal in techno/DnB; chords change every 1–2 bars elsewhere (harmonic rhythm on beat 1).
@@ -38,13 +44,14 @@ Prefer library material + small edits over hand-writing 64-step arrays.
 - Root on the kick; 5th/octave for movement; ≤3 pitches for dark genres (one-note basslines work). Rhythm either locks with the kick or answers it — not both busy.
 - House: root on offbeat 8ths (kick owns the downbeat). Disco: root/octave bounce. Trance: offbeat rolling. DnB: long Reese notes with glide, movement from LFO on cutoff. Dubstep: write the wobble rhythm against the drums; LFO 4n=slow, 8n=classic wub, 16n=talking; double the rate in the last 2 bars of a build.
 - 303: velocity 0.6 normal / 1.0 accents (accent before a kick = bounce), slide on every 3rd–4th note, octave jumps, resonance high, cutoff low.
+- Modern rap: 4 or 5 parts are enough (808, tight kick on the 808 hits, snare or clap on beat 3, hats, one melody, sometimes a dark pad). The melody is a 2-bar minor motif on a bell, piano, choir, guitar or lead, looped with holes for a voice. The 808 is the second melody: 3–5 notes per two bars that move with the chords, a slide or octave jump at the end of the phrase, and bars where it stops. Melodic: 130–145, wet bells and pads. Rage: 150–165, one bright saturated synth and hard 808. Plugg: soft bells and muffled clap. Drill: 140–145, sliding 808. Do not mix these in one beat. Hook within 8 bars; the verse drops the melody’s top layer or the drums for a bar or two; mute everything but the melody for the last beat before the hook returns.
 - 808 (trap/drill): the kick is the bassline; notes F0–A#1; slide between notes; drill puts the second hit on the and-a of 3 (step 11).
 
 ## Drums and groove (16n grid, 1 bar)
 - House/techno: kick 1,5,9,13; clap 5,13; open hat 3,7,11,15; closed 16ths at ~50% velocity with accents. Techno darker: clap only on 13; add ride 16ths; 3- and 5-step perc cycles for hypnosis.
 - DnB (174): kick 1 and 11; snare 5,13; quiet 16th hat pickups on 8/16; ghost snare after offbeat hats.
 - Dubstep/halftime (140): kick 1, snare 9 (beat 3); hats keep the 140 pulse; 2-bar loop with bar-2 variation and fills.
-- Trap (130–150): snare 9; hats 8ths with 1/32 rolls (ratchet) before snares, crescendo velocity; no swing.
+- Trap (130–150): snare 9; hats 8ths with 1/32 rolls (ratchet) before snares, crescendo velocity; no swing. One or two rolls per two bars, never every bar.
 - UKG 2-step (130–135): kick 1 and 11, snare 5,13, swung 16th hats (~60%, nudge +20 ms on offbeat 16ths), scattered rims.
 - Footwork (160): tresillo kick runs, pitched 808 toms, triplet feel.
 - Euclid: E(3,8) tresillo, E(5,8) cinquillo, E(7,12) bembé, E(5,16) bossa, E(3,7)=7/8 as 2+2+3, E(4,9) aksak. Odd meters: 7/8 (2+2+3 or 3+2+2), 5/4 (3+2), 11/8 (3+3+3+2) — anchors on the group starts.
@@ -52,10 +59,10 @@ Prefer library material + small edits over hand-writing 64-step arrays.
 
 ## Arrangement
 - Phrases of 8/16/32 bars; changes on 8-bar boundaries. Club ABAB: intro 16–32 (DJ-friendly), build 8–16, drop 16–32, breakdown 16, build, drop 2 longer, outro 16. Bass music: drop at bar 32; drops are 3 statements of the bass idea. Techno: no hard drop, themes recur, continuous evolution. Pop/synthwave: verse/chorus, 4-bar intro.
-- Tension tools: filter opening over a build, snare roll (ratchet 2→4), riser cutoff automation, probability erosion, 1 bar of silence before a drop. Release: everything in, sidechain pumping, hook returns.
+- Tension tools: filter opening over a build, snare roll (ratchet 2→4), riser cutoff automation, probability erosion, 1 bar of silence before a drop. Release: the hook returns with the low end. One new thing is enough.
 
 ## Mix (dB, Tone.js volume)
-- Kick −4 to −6, snare/clap −6 to −9, hats −12 to −14, sub −7, bass −8, chords −11 to −13, pads −14 to −16, leads −10 to −12, FX −16. Master: compressor (−14 thr, 3:1, attack 0.02) → saturation (order 3, wet 0.15) → gain (1.5–2) → limiter (−1). A limiter alone does not make a mix louder; the gain before it does.
+- Start studio-* and real-* sounds at the volume list_library shows, then move by 1–3 dB: hook, kick and backbeat lead, pads and answers sit 3–6 dB under their suggestion. Master: compressor (−14 thr, 3:1, attack 0.02) → saturation (order 3, wet 0.15) → gain (1.5–2) → limiter (−1). A limiter alone does not make a mix louder; the gain before it does.
 - Clear is the default. Only darken when the artist asks for lo-fi, dusty, dark or muffled. A low-pass is for making room (bass, pads) or for movement, never a habit: leave hats, cymbals, shakers, claps and snares open (no low-pass under 12 kHz), and leads and keys open to 6 kHz or more. Something must carry 5 kHz and up in every full section.
 - One idea per register. When two parts share a register and rhythm, move one an octave, thin it with a high-pass, or drop it. Eight parts that each have a job beat twelve that blur.
 - Place every part: kick, snare, bass and lead at pan 0; hats 0.25, shaker/perc −0.35, chords −0.3 against a pad, pluck or counter-melody +0.3. A song with every pan at 0 is mono.

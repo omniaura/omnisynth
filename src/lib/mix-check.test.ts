@@ -3,6 +3,7 @@ import { test } from "node:test";
 import type { ChatRequest, MixCheckRequest, MixCheckResult } from "../../shared/ipc";
 import type { SongFile } from "../engine/engine";
 import { fullestSection, MixCheck, mixCheckRequest } from "../agent/mix-check";
+import { writingIssues } from "../agent/writing-check";
 
 const hit = [{ hit: true }], rest = [{ rest: true }];
 const song = (over: object = {}) => ({
@@ -45,21 +46,24 @@ test("the check hears the fullest section, without recordings", () => {
   assert.equal(mixCheckRequest({ ...song({ tracks: [] }), strudel: { selected: true } })?.engine, "strudel");
 });
 
-test("a new song is held until its mix is fixed, listens once, and always ends", async () => {
-  await withDesktop([{ issues: 2, notes: "dull" }, { issues: 1, notes: "narrow" }], "1. Raise the hats.", async (seen) => {
+test("a new song is held once, listens once, and is held again only if the fixes made it worse", async () => {
+  const run = (second: number) => withDesktop([{ issues: 2, notes: "dull" }, { issues: second, notes: "narrow" }], "1. Raise the hats.", async (seen) => {
     const check = new MixCheck({ song, newSong: true, prompt: "a bright song", listener });
     assert.equal(await check.beforeDone(), null, "nothing was made yet");
     check.edited();
     assert.match((await check.beforeDone())!, /dull[\s\S]*Raise the hats/);
     assert.equal(await check.beforeDone(), null, "unchanged since the check");
     check.edited();
-    assert.match((await check.beforeDone())!, /narrow/);
+    const again = await check.beforeDone();
+    if (second > 2) assert.match(again!, /narrow/); else assert.equal(again, null, "good enough after one round of fixes");
     check.edited();
     assert.equal(await check.beforeDone(), null, "two passes at most");
     assert.equal(seen.checks.length, 2);
     assert.equal(seen.chats.length, 1, "the clip is sent once");
     assert.deepEqual((seen.chats[0].messages[1].content as Array<{ type: string }>).map((part) => part.type), ["text", "input_audio"]);
   });
+  await run(1);
+  await run(3);
 });
 
 test("a finished mix passes at once", async () => {
@@ -81,4 +85,20 @@ test("small edits are not held up, and a check that cannot run holds nothing bac
     blocked.edited();
     assert.equal(await blocked.beforeDone(), null);
   });
+});
+
+test("the writing check names crowded, flat and copied arrangements, and leaves a spacious one alone", () => {
+  const bar = (every: number, note?: string) => Array.from({ length: 16 }, (_, i) => i % every ? { rest: true } : note ? { note } : { hit: true });
+  const build = (parts: Record<string, object[]>, sections: Record<string, string[]>) => song({
+    tracks: Object.entries(parts).map(([id, notes]) => ({ id, name: id, instrument: "synth", pattern: { subdivision: "16n", notes } })),
+    sections: Object.entries(sections).map(([id, silent]) => ({ id, name: id, bars: 8, trackPatterns: Object.fromEntries(silent.map((part) => [part, rest])) })),
+    arrangement: Object.keys(sections),
+  });
+  const good = { kick: bar(4), clap: bar(8), hat: bar(2), bass: bar(4, "C2"), chords: bar(4, "C4"), hook: bar(4, "C5") };
+  assert.deepEqual(writingIssues(build(good, { intro: ["kick", "clap", "bass", "hook"], drop: ["clap"], bare: ["kick", "clap", "hat", "chords"], drop2: [] })), []);
+
+  const crowd = { ...good, arp: bar(1, "C5"), pluck: bar(1, "E5"), shaker: bar(1), hats2: bar(1), perc: bar(2) };
+  const said = writingIssues(build(crowd, { intro: [], drop: [], drop2: [] })).join("\n");
+  for (const fault of [/Crowded: 11/, /Too many notes: .*(arp|pluck) \(16 a bar\)/, /Busy drums/, /Little contrast/, /intro opens with everything/, /drop2 repeats intro note for note/]) assert.match(said, fault);
+  assert.deepEqual(writingIssues(song({ arrangement: [] })), [], "a loop with no arrangement is not judged");
 });

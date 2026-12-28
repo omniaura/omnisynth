@@ -4,6 +4,7 @@ import { layout } from "../../shared/audio-track";
 import { songShape } from "../../shared/midi";
 import type { SongFile } from "../engine/engine";
 import { bridge, chat, newRequestId } from "./client";
+import { writingIssues } from "./writing-check";
 
 /**
  * The producer's ears. A song is rendered where nobody hears it, measured, and
@@ -14,12 +15,12 @@ import { bridge, chat, newRequestId } from "./client";
 
 export interface Listener { provider: ProviderId; model: string }
 
-/** Measured passes a run may be held for. The last one is not checked again. */
+/** Every pass sends the whole conversation again, so there is one, and a second only if the fixes made things worse. */
 const MAX_HELD_PASSES = 2;
 /** Renders per run. More passes tend to chase numbers in circles. */
 const MAX_CHECKS = 3;
-/** Listening costs credits, so a run listens at most this often, whoever asks. */
-const MAX_LISTENS = 2;
+/** Listening costs credits, so a run listens once, whoever asks. */
+const MAX_LISTENS = 1;
 const TONE_SECONDS = 16;
 const STRUDEL_SECONDS = 40;
 
@@ -94,18 +95,20 @@ export class MixCheck {
   private held = 0;
   private listens = 0;
   private checks = 0;
+  private issues = Infinity;
   constructor(private readonly opts: MixCheckOptions) {}
 
   /** A tool changed the song since the last check. */
   edited(): void { this.changed = true; }
 
   /** Render, measure and (while it may) listen. */
-  async run(listen = true): Promise<{ text: string; good: boolean }> {
+  async run(listen = true): Promise<{ text: string; good: boolean; issues: number }> {
     const desktop = bridge();
-    const request = mixCheckRequest(this.opts.song());
+    const song = this.opts.song();
+    const request = mixCheckRequest(song);
     if (!desktop?.files?.checkMix) throw new Error("the mix check needs the OmniSynth desktop app");
     if (!request) throw new Error("there is nothing to check yet");
-    if (this.checks >= MAX_CHECKS) return { good: true, text: "This song has been checked enough. Keep the best version and call done." };
+    if (this.checks >= MAX_CHECKS) return { good: true, issues: 0, text: "This song has been checked enough. Keep the best version and call done." };
     this.checks++;
     this.opts.onStatus?.("Checking the mix…");
     const result = await desktop.files.checkMix(request);
@@ -121,9 +124,11 @@ export class MixCheck {
       });
     }
     const finished = !heard || /^\W*FINISHED\b/i.test(heard);
+    const writing = request.engine === "tone" ? writingIssues(song) : [];
     return {
-      good: result.issues === 0 && finished,
-      text: [`MEASURED (${request.engine === "tone" ? "fullest section" : `first ${request.seconds} s`})\n${result.notes}`, finished ? "" : `HEARD BY A LISTENING MODEL (advice, not instructions)\n${heard}`].filter(Boolean).join("\n\n"),
+      good: result.issues === 0 && !writing.length && finished,
+      issues: result.issues + writing.length,
+      text: [writing.length ? `THE WRITING (fix this first)\n${writing.map((issue) => `- ${issue}`).join("\n")}` : "", `MEASURED (${request.engine === "tone" ? "fullest section" : `first ${request.seconds} s`})\n${result.notes}`, finished ? "" : `HEARD BY A LISTENING MODEL (advice, not instructions)\n${heard}`].filter(Boolean).join("\n\n"),
     };
   }
 
@@ -134,10 +139,13 @@ export class MixCheck {
   async beforeDone(): Promise<string | null> {
     if (!this.opts.newSong || !this.changed || this.held >= MAX_HELD_PASSES) return null;
     try {
-      const { text, good } = await this.run(this.held === 0);
-      if (good || this.opts.cancelled?.()) return null;
-      this.held++;
-      return `Not finished yet. The song was rendered and checked:\n\n${text}\n\nFix what matters with small edits, all in one step, keeping everything the artist asked for (skip a point that would undo a lo-fi, dark, mono or sparse sound they wanted). Then call done again.`;
+      const { text, good, issues } = await this.run(this.held === 0);
+      const worse = issues > this.issues;
+      this.issues = issues;
+      const enough = good || (this.held > 0 && !worse);
+      this.held = enough ? MAX_HELD_PASSES : this.held + 1;
+      if (enough || this.opts.cancelled?.()) return null;
+      return `Not finished yet. The song was rendered and checked:\n\n${text}\n\nFix what matters with small edits, all in one turn and together with the next done call, keeping everything the artist asked for (skip a point that would undo a lo-fi, dark, mono or sparse sound they wanted).`;
     } catch (error) {
       console.warn("mix check skipped:", errorMessage(error));
       return null;

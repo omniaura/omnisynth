@@ -11,6 +11,8 @@ test("everyday requests land on a fitting groove", () => {
     "a slow dreamy song for falling asleep": "sleep",
     "happy birthday tune for my mum": "sunny",
     "dark techno": "dark",
+    "a hard trap beat": "trap",
+    "something to rap over": "trap",
     "sad movie ending": "movie",
     "80s night drive": "drive",
     "PARTY music": "dance",

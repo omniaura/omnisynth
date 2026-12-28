@@ -1951,8 +1951,16 @@ function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): 
     }
   }
   const blockedSysDirs: Array<{ sysDir: string; blocked: string }> = [];
+  let trustedWindowsRoot = "C:\\Windows";
+  if (windows) {
+    try {
+      trustedWindowsRoot = resolveTrustedWindowsSystemRoot();
+    } catch {
+      trustedWindowsRoot = "C:\\Windows";
+    }
+  }
   const systemDirs = windows
-    ? [...new Set([...SENSITIVE_WINDOWS_SYSTEM_DIRS, resolveTrustedWindowsSystemRoot(), process.env.ProgramData].filter((d): d is string => Boolean(d)))]
+    ? [...new Set([...SENSITIVE_WINDOWS_SYSTEM_DIRS, trustedWindowsRoot, process.env.ProgramData].filter((d): d is string => Boolean(d)))]
     : SENSITIVE_SYSTEM_DIRS;
   for (const sysDir of systemDirs) {
     const canon = canonicalDir(sysDir) ?? sysDir;

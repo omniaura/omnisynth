@@ -283,6 +283,33 @@ test("resolveTrustedWindowsSystemRoot rejects poisoned SystemRoot and windowsSys
     "D:\\Windows",
   );
 
+  // Missing spoofed roots (ENOENT) fall back to C:\Windows; unexpected I/O errors surface.
+  assert.equal(
+    resolveTrustedWindowsSystemRoot("Z:\\Windows", {
+      platform: "win32",
+      lstat: () => {
+        const err = new Error("missing") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      },
+      realPathNative: (p) => p,
+    }),
+    "C:\\Windows",
+  );
+  assert.throws(
+    () =>
+      resolveTrustedWindowsSystemRoot("D:\\Windows", {
+        platform: "win32",
+        lstat: () => {
+          const err = new Error("access denied") as NodeJS.ErrnoException;
+          err.code = "EACCES";
+          throw err;
+        },
+        realPathNative: (p) => p,
+      }),
+    /Unable to validate Windows SystemRoot/,
+  );
+
   const env = windowsSystemToolEnv(
     {
       PATH: "C:\\attacker\\bin",

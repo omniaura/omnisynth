@@ -151,6 +151,10 @@ export function resolveTrustedWindowsSystemRoot(
     }
     return realRoot;
   } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") {
+      return fallback;
+    }
     throw new Error(`Unable to validate Windows SystemRoot "${normalized}": ${String(err)}`);
   }
 }

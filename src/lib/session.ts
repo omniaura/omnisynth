@@ -157,6 +157,8 @@ export async function resumeSession() {
       // Leave the last good copy for a retry: whatever half-loaded is a new
       // project, which saves to a file of its own and stays out of the slot.
       autosave.opened(crypto.randomUUID(), null);
+      // The next launch tries the project itself again.
+      try { if (last) localStorage.setItem(openKey, last); else localStorage.removeItem(openKey); } catch { /* Its recovery slot is still there. */ }
       store.showToast("Couldn’t reopen the last project. It is kept as it was, and new work saves separately.");
       watchSession(false);
       return;

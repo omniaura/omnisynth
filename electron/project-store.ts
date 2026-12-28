@@ -100,7 +100,9 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     records.delete(record.id);
     for (const other of records.values()) if (other.path === record.path) records.delete(other.id);
     records.set(record.id, record);
-    for (const id of [...records.keys()].slice(0, Math.max(0, records.size - MAX_RECORDS))) records.delete(id);
+    // Files that were only listed (no hash) go first: they are found again by listing.
+    const oldest = [...records.values()].sort((a, b) => Number(a.hash !== "") - Number(b.hash !== ""));
+    for (const { id } of oldest.slice(0, Math.max(0, records.size - MAX_RECORDS))) if (id !== record.id) records.delete(id);
     writeOutputFileAtomic(registry, JSON.stringify([...records.values()]), { mode: 0o600 });
   }
 
@@ -249,16 +251,21 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
       let temporary: string | undefined;
       try {
         const tracks = trackCount(request.json);
-        const prepared = prepare(request, tracks);
-        temporary = temporaryFor(prepared.record.path, request.id);
-        const file = await openFileHandle(temporary, CREATE, 0o600);
-        try {
-          await file.writeFile(request.json);
-          await file.chmod(mode(prepared.record.path));
-          await file.sync();
-        } finally { await file.close(); }
-        if (replaced()) { rmSync(temporary, { force: true }); return null; }
-        return finish(request, tracks, prepared, temporary);
+        let prepared = prepare(request, tracks);
+        for (;;) {
+          temporary = temporaryFor(prepared.record.path, request.id);
+          const file = await openFileHandle(temporary, CREATE, 0o600);
+          try {
+            await file.writeFile(request.json);
+            await file.chmod(mode(prepared.record.path));
+            await file.sync();
+          } finally { await file.close(); }
+          if (replaced()) { rmSync(temporary, { force: true }); return null; }
+          // During the write, another song or program may have put a file there. Decide again; nothing can come between this and the rename.
+          prepared = prepare(request, tracks);
+          if (dirname(prepared.record.path) === dirname(temporary)) return finish(request, tracks, prepared, temporary);
+          rmSync(temporary, { force: true });
+        }
       } catch (error) {
         if (temporary) rmSync(temporary, { force: true });
         return rescue(request, error);

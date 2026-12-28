@@ -27,9 +27,12 @@ def cut(x, seconds, fade):
 kit = {}
 def write(sound, layer, x, note=None):
     """Every take is stored at the same peak; how hard it was played decides which one is chosen."""
+    peak = np.abs(x).max()
+    if not np.isfinite(peak) or peak == 0:
+        raise ValueError(f"source for {sound} is silent or non-finite")
     group = kit.setdefault(sound, [])
     file = f"{sound}-{len(group)}.flac"
-    pcm = (x / np.abs(x).max() * 0.95 * 32767).astype("<i2").tobytes()
+    pcm = (x / peak * 0.95 * 32767).astype("<i2").tobytes()
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-i", "-", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact", "-compression_level", "12", os.path.join(out, file)], input=pcm, check=True)
     group.append({"file": file, "layer": layer, **({"note": note} if note is not None else {})})
 

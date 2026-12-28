@@ -240,10 +240,10 @@ export function buildStarter(starter: Starter, bpm: number, arrange: boolean): s
       const hits = (pattern: string, from: number, to: number): Step[] => [...pattern].map((mark, i) => {
         if (mark === "." ) return { rest: true };
         const level = from + (to - from) * (i / pattern.length) - (mark === "o" ? 0.22 : 0);
-        return { hit: true, velocity: Math.round(Math.max(0.1, level + wander(part.id, i + 300) * 0.05) * 100) / 100, nudge: Math.round(wander(part.id, i + 400) * 8) };
+        return { hit: true, velocity: Math.round(Math.max(0.1, level + wander(part.id, i + 300) * 0.05) * 100) / 100, nudge: Math.round((i % 2 ? starter.swing ?? 0 : 0) + (/snare|clap/.test(part.id) ? 5 : 0) + wander(part.id, i + 400) * 8) };
       });
       const fill = backbeat ? [...bar.slice(0, 10), ...hits(gentle ? "..o.xo" : "o.xoxx", 0.45, gentle ? 0.5 : 0.8)] : /kick/.test(part.id) ? bar.map((step, i) => i > 11 ? { rest: true } : step) : bar;
-      const build = !backbeat ? [...rest(), ...rest()] : gentle ? [...rest(), ...hits("........o..o.xox", 0.3, 0.5)] : hits("x...x...x...x...x.o.x.o.xoxoxxxx", 0.25, 0.95);
+      const build = !backbeat ? [...rest(), ...rest()] : gentle ? [...rest(), ...rest(), ...hits("........o..o.xox", 0.3, 0.5), ...hits("x...x...o.o..xox", 0.4, 0.65)] : hits("x...x...x...x...x.o.x.o.xoxoxxxx", 0.25, 0.95);
       const whole = starterSteps(starter, part);
       const groove = Array.from({ length: 128 }, (_, i) => i < 112 ? whole[i % whole.length] : fill[i - 112]);
       engine.setSectionPattern("groove", part.id, groove);

@@ -1,5 +1,6 @@
 import { drumNote, pitch } from "../../shared/midi";
 import type { Step } from "../engine/patterns";
+import { wander } from "../library/starters";
 
 /**
  * One-tap changes nobody can get wrong. They keep the song's chords, its quiet
@@ -90,12 +91,21 @@ export function changeBeat(song: RemixSong, choice: number): Remix {
   const beat = beats[((choice % beats.length) + beats.length) % beats.length];
   // Bars that are not the usual beat are fills and build-ups. They are what makes a song lift, so they stay.
   const usual = new Map(song.tracks.map((track) => [track.id, new Set(bars(track.notes).map(hits))]));
-  return over(song, (track, bar) => {
+  return over(song, (track, bar, index) => {
     if (!usual.get(track.id)!.has(hits(bar))) return bar;
     const level = Math.max(0.3, middle(bar.filter((step) => !step.rest).map((step) => step.velocity ?? 0.8)));
     const swing = middle(bar.filter((step, i) => i % 2 && !step.rest).map((step) => step.nudge ?? 0)) || 0;
-    return [...beat[role(track)!]].map((mark, i): Step => mark === "." ? { rest: true }
-      : { hit: true, velocity: Math.round(Math.min(1, level * (mark === "o" ? 0.5 : i % 8 ? 1 : 1.1)) * 100) / 100, ...(i % 2 && swing ? { nudge: Math.round(swing) } : {}) });
+    const part = role(track)!;
+    // A fast kick is a machine on purpose. Everything else is played by hand.
+    const machine = part === "low" && song.bpm >= 110;
+    return [...beat[part]].map((mark, i): Step => {
+      if (mark === ".") return { rest: true };
+      const at = index * BAR + i;
+      const accent = (mark === "o" ? 0.5 : i % 8 ? 1 : 1.1) * (part === "tick" && i % 4 === 2 ? 0.8 : 1);
+      const strength = level * accent * (machine ? 1 : 1 + wander(track.id, at) * 0.16);
+      const nudge = Math.round((i % 2 && swing ? swing : part === "back" ? 5 : 0) + (machine ? 0 : wander(track.id, at + 101) * 7));
+      return { hit: true, velocity: Math.round(Math.max(0.08, Math.min(1, strength)) * 100) / 100, ...(nudge ? { nudge } : {}) };
+    });
   }, (track) => role(track) !== null);
 }
 
@@ -129,7 +139,7 @@ export function changeTune(song: RemixSong, random: () => number): Remix {
     });
     return [...(index % 2 ? answer : rhythm)].map((mark, i): Step => mark === "." ? { rest: true } : {
       note: named(near[Math.min(near.length - 1, shape[count++ % shape.length] + (index % 4 === 3 ? 1 : 0))]),
-      duration: played.duration ?? "8n", velocity: Math.round((played.velocity ?? 0.7) * (i ? 0.92 : 1) * 100) / 100,
+      duration: played.duration ?? "8n", velocity: Math.round(Math.min(1, (played.velocity ?? 0.7) * (i ? 0.92 : 1) * (1 + wander(track.id, index * BAR + i) * 0.15)) * 100) / 100, nudge: Math.round(wander(track.id, index * BAR + i + 101) * 8),
     });
   }, lead);
 }

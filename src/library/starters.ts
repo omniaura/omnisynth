@@ -187,7 +187,7 @@ export function starterSteps(starter: Starter, part: Part): Step[] {
 }
 
 /** A repeatable value between -1 and 1 for one step of one part. */
-function wander(part: string, step: number): number {
+export function wander(part: string, step: number): number {
   let hash = 2166136261;
   for (const char of `${part}:${step}`) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
   return ((hash >>> 0) % 2001) / 1000 - 1;

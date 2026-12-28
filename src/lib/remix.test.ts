@@ -59,6 +59,16 @@ test("a new beat touches drums only, and fast songs keep a steady pulse", () => 
   }
 });
 
+test("a slow beat is played, not typed", () => {
+  const { sections } = changeBeat(songOf("rainy"), 0);
+  const [first, second] = [0, 16].map((from) => sections.groove.snare.slice(from, from + 16));
+  assert.deepEqual(first.map((step) => Boolean(step.hit)), second.map((step) => Boolean(step.hit)), "the same beat");
+  assert.notDeepEqual(first, second, "never quite the same twice");
+  for (const step of [...first, ...second]) assert.ok(Math.abs(step.nudge ?? 0) <= 40);
+  const kick = changeBeat(songOf("dance"), 0).base.kick.filter((step) => step.hit);
+  assert.ok(kick.every((step) => !step.nudge), "a dance kick stays exactly on the beat");
+});
+
 test("a new tune is one part, heard from the first section", () => {
   for (const { id } of STARTERS) {
     const song = songOf(id);

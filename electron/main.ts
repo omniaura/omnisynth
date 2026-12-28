@@ -976,6 +976,7 @@ function registerIpc(): void {
   projectFiles(IPC.projectsVersion, (id, version) => projectStore().version(id, version));
   projectFiles(IPC.projectsPage, (id) => projectStore().page(id));
   projectFiles(IPC.projectsSetPage, (id, page) => projectStore().setPage(id, page));
+  projectFiles(IPC.projectsPageIds, () => projectStore().pageIds());
   // The closing window waits for this reply, so the last edit is on disk before the app quits.
   ipcMain.on(IPC.projectsSaveNow, (e, request: unknown) => {
     try {

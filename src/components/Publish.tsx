@@ -1,7 +1,7 @@
-import { createEffect, createSignal, on, Show } from "solid-js";
+import { createEffect, createSignal, For, on, Show } from "solid-js";
 import { errorMessage } from "../../shared/errors";
 import { bridge } from "../agent/client";
-import { publish, published, share } from "../lib/projects";
+import { PAGE_CHANGED, PAGE_GONE, publish, published, share, type FoundPage } from "../lib/projects";
 import { store } from "../stores/app";
 import "./ProjectFiles.css";
 
@@ -13,6 +13,9 @@ export default function Publish(props: { open: boolean; close: () => void }) {
   let field: HTMLInputElement | undefined;
   const [last, setLast] = createSignal<Awaited<ReturnType<typeof published>>>(null);
   const [snapshot, setSnapshot] = createSignal("");
+  const [choices, setChoices] = createSignal<FoundPage[]>([]);
+  /** Why the last try left the page alone. */
+  const [kept, setKept] = createSignal<"changed" | "gone" | null>(null);
   const [busy, setBusy] = createSignal(false);
   const [message, setMessage] = createSignal("");
   /** Changes when the window closes, so an unfinished sign-in never publishes later. */
@@ -35,6 +38,8 @@ export default function Publish(props: { open: boolean; close: () => void }) {
     visit++;
     setSnapshot("");
     setLast(null);
+    setChoices([]);
+    setKept(null);
     setMessage("");
     if (!dialog.open) dialog.showModal();
     void published().then(setLast, () => {});
@@ -55,14 +60,18 @@ export default function Publish(props: { open: boolean; close: () => void }) {
       if (progress !== "waiting") throw new Error("Sign-in ended. Publish again to retry.");
     }
   }
-  const send = () => run(async () => {
+  const send = (to?: string) => run(async () => {
     const ticket = visit;
     if (!(await signIn(ticket)) || ticket !== visit) return;
     setMessage("");
-    await publish();
+    const result = await publish(to);
+    if (ticket !== visit) return;
+    setChoices("choose" in result ? result.choose : []);
+    setKept("kept" in result ? result.kept : null);
+    if (!("url" in result)) return;
     setSnapshot("");
     setLast(await published());
-    copy("Published. The link is copied.");
+    copy(result.updated ? "Updated. The link is the same, and it is copied." : "Published. The link is copied.");
   });
   function copy(done = "Copied link") {
     field?.focus();
@@ -81,11 +90,21 @@ export default function Publish(props: { open: boolean; close: () => void }) {
 
   return <dialog ref={dialog} data-testid="publish" onClose={closed} onKeyDown={(event) => event.stopPropagation()}>
     <h2>Publish “{store.songName()}”</h2>
-    <p>{last() && !last()!.changed ? "This song is published. Anyone with the link can play it and make their own version."
-      : last() ? "You’ve changed this song since you published it. Publishing again makes a new link. The old link keeps the old version."
+    <p>{choices().length ? "You already published a song with this title. Update that page and keep its link, or make a new page?"
+      : kept() ? kept() === "gone" ? PAGE_GONE : PAGE_CHANGED
+      : last() && !last()!.changed ? "This song is published. Anyone with the link can play it and make their own version."
+      : last() ? "You’ve changed this song since you published it. Updating the page keeps its link, and everyone who opens it hears the new version."
       : `Puts the song on ${HOST} under your Ditto name. Anyone with the link can play it and make their own version.`}</p>
     <Show when={hasVoice()}><p>Your recorded voice stays on this computer. The published song has the beat without it.</p></Show>
-    <Show when={link()}>
+    <Show when={choices().length}>
+      <ul class="publish-choices">
+        <For each={choices()}>{(page) => <li>
+          <span title={page.url}>…/{page.shareId}<Show when={page.updatedAt && Date.parse(page.updatedAt)}>{(time) => <small>{new Date(time()).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}</small>}</Show></span>
+          <button classList={{ "btn-primary": choices().length === 1 }} disabled={busy()} onClick={() => void send(page.shareId)}>Update this page</button>
+        </li>}</For>
+      </ul>
+    </Show>
+    <Show when={link() && kept() !== "gone"}>
       <div class="publish-link">
         <input ref={field} readOnly aria-label="Project link" value={link()} onFocus={(event) => event.currentTarget.select()} />
         <button onClick={() => copy()}>Copy link</button>
@@ -100,8 +119,14 @@ export default function Publish(props: { open: boolean; close: () => void }) {
         })}>Get a link without publishing</button>
       </Show>
       <button onClick={() => props.close()}>Close</button>
-      <Show when={!last() || last()!.changed}>
-        <button class="btn-primary" disabled={busy()} onClick={() => void send()} data-testid="publish-send">{last() ? "Publish new version" : "Publish"}</button>
+      <Show when={choices().length || kept() === "gone"}>
+        <button classList={{ "btn-primary": !choices().length }} disabled={busy()} onClick={() => void send("new")} data-testid="publish-new">Make a new page</button>
+      </Show>
+      <Show when={kept() === "changed" && last()}>
+        <button class="btn-primary" disabled={busy()} onClick={() => void send(last()!.shareId)} data-testid="publish-replace">Replace it anyway</button>
+      </Show>
+      <Show when={!choices().length && !kept() && (!last() || last()!.changed)}>
+        <button class="btn-primary" disabled={busy()} onClick={() => void send()} data-testid="publish-send">{last() ? "Update page" : "Publish"}</button>
       </Show>
     </div>
   </dialog>;

@@ -136,6 +136,10 @@ from a native file dialog or from the projects folder.
 - Earlier versions and the id list live in the app's data folder.
   `omnisynth.lastSession` in browser storage remains for songs without a file.
   On launch it wins only with edits that are newer than the file.
+- `project-pages.json` in the data folder maps project ids to their published
+  pages. It is never written into a project, so a copied or shared file has no
+  page. An update sends the last known revision: a newer one on the server, or a
+  page that is gone, is reported and never overwritten or recreated unasked.
 - Packaged QA runs may not write project files, so autosave is off there. QA
   profiles of a checkout save inside the profile, never in Music.
 

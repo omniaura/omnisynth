@@ -83,6 +83,7 @@ export function formatProjectToolConfirm(
   if (name === "project_link" && args.managed === true && args.confirm === true) {
     return (
       `${actor} wants to publish the current project publicly under your Ditto handle. ` +
+      (args.page === "new" ? "It gets a new page and link. " : "If it is already published, its page is replaced and keeps its link. ") +
       "Anyone with the link can play and copy the whole project (including both engines, inactive tracks, samples, Strudel and visuals code). Continue?"
     );
   }
@@ -462,7 +463,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("stop", "Stop playback.", {}),
     def("new_project", "Start an empty project. The current one stays saved in its own file. Pass confirm=true; requires user approval in the desktop window.", { confirm: { type: "boolean" } }, ["confirm"]),
     def("get_project", "Return the editable .omnisynth project JSON.", {}),
-    def("project_link", "Make an editable snapshot URL. Default is offline. Set managed=true and confirm=true only on explicit request to publish under the user’s Ditto handle; requires user approval in the desktop window.", { managed: { type: "boolean" }, confirm: { type: "boolean" } }),
+    def("project_link", "Make an editable snapshot URL. Default is offline. Set managed=true and confirm=true only on explicit request to publish under the user’s Ditto handle; requires user approval in the desktop window. Publishing a song again updates its page and keeps the link.", { managed: { type: "boolean" }, confirm: { type: "boolean" }, page: { type: "string", maxLength: 128, description: "Only when a previous call asked for it: the id of the page to replace, or \"new\" for a new page and link" } }),
     def("import_project_link", "Open a trusted OmniSynth link with playback stopped. Confirm replacement first; requires user approval in the desktop window.", { link: { type: "string" }, confirm: { type: "boolean" } }, ["link", "confirm"]),
     def("project_status", "Which project is open: title, file, whether every edit is saved, and its published link. Edits save to the project's own file automatically.", {}),
     def("save_project", "Write any waiting edit to the open project's file now. Rarely needed, because edits save automatically.", {}),
@@ -633,7 +634,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
         if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
           return "Error: Declined in OmniSynth: the user did not approve this project action.";
         }
-        return projects.publish();
+        return projects.publishTool(typeof args.page === "string" && args.page.trim() ? args.page.trim() : undefined);
       }
       return projects.share();
     }

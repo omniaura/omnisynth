@@ -62,10 +62,11 @@ export function projectFileBase(title: unknown): string {
 function checkPage(value: unknown): ProjectPage {
   const page = value as ProjectPage;
   if (!page || typeof page.shareId !== "string" || !SHARE_ID.test(page.shareId) || typeof page.handle !== "string" || !EDITION_HANDLE_RE.test(page.handle) ||
-      typeof page.title !== "string" || page.title.length > MAX_EDITION_TITLE_CHARS || !Number.isFinite(page.at) || typeof page.content !== "string" || page.content.length > 128) {
+      typeof page.title !== "string" || page.title.length > MAX_EDITION_TITLE_CHARS || !Number.isFinite(page.at) || typeof page.content !== "string" || page.content.length > 128 ||
+      (page.revision !== undefined && !Number.isSafeInteger(page.revision))) {
     throw new Error("Unknown published page.");
   }
-  return { shareId: page.shareId, handle: page.handle, title: page.title, at: page.at, content: page.content };
+  return { shareId: page.shareId, handle: page.handle, title: page.title, at: page.at, content: page.content, ...(page.revision === undefined ? {} : { revision: page.revision }) };
 }
 
 export function createProjectStore(options: { dataDir: string; projectsDir: () => string | undefined; now?: () => number }) {
@@ -362,6 +363,8 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
       pages.set(id, checked);
       writePages();
     },
+
+    pageIds: () => [...pages.values()].map((page) => page.shareId),
 
     /** The page was taken down. */
     forgetPage(shareId: string) {

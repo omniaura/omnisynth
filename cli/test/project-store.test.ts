@@ -152,7 +152,7 @@ test("a projects folder that is gone gets a plain explanation, and the work is k
 
 test("a published page stays with its project, through a rename, a new file and a restart, but not with a copy", async () => {
   const { store, make, folder } = setup();
-  const page = { shareId: "abc", handle: "ghost", title: "Song", at: 5, content: "f" };
+  const page = { shareId: "abc", handle: "ghost", title: "Song", at: 5, content: "f", revision: 3 };
   store.setPage(A, page);
   await store.save(save("Song", ["a"]));
   await store.save(save("New name", ["a"]));

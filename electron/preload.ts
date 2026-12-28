@@ -95,6 +95,7 @@ const bridge: OmniSynthBridge = {
     version: (id, version) => ipcRenderer.invoke(IPC.projectsVersion, id, version),
     page: (id) => ipcRenderer.invoke(IPC.projectsPage, id),
     setPage: (id, page) => ipcRenderer.invoke(IPC.projectsSetPage, id, page),
+    pageIds: () => ipcRenderer.invoke(IPC.projectsPageIds),
   },
   shell: {
     openExternal: (url) => ipcRenderer.invoke(IPC.shellOpenExternal, url),

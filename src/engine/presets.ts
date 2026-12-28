@@ -55,7 +55,7 @@ export interface Patch {
 
 export const DRUM_INSTRUMENTS = new Set(["kick", "tom", "snare", "hihat", "cymbal", "noise-sweep", "metallic-perc", "glitch-perc", "clap", "rim",
   "real-kick", "real-snare", "real-rim", "real-hat", "real-open-hat", "real-claps", "real-shaker", "real-tambourine", "real-crash",
-  "studio-kick-punch", "studio-kick-deep", "studio-kick-hard", "studio-kick-tight", "studio-snare-crack", "studio-snare-fat", "studio-snare-trap",
+  "studio-kick-punch", "studio-kick-deep", "studio-kick-hard", "studio-kick-tight", "studio-snare-crack", "studio-snare-fat", "studio-snare-trap", "studio-kick-trap", "studio-clap-dry", "studio-hat-trap",
   "studio-clap", "studio-snap", "studio-hat", "studio-open-hat", "studio-ride", "studio-crash", "studio-shaker", "studio-impact"]);
 export const MEMBRANE_INSTRUMENTS = new Set(["kick", "tom"]);
 /** Synth classes that are monophonic / untuned and must not be wrapped in PolySynth. */

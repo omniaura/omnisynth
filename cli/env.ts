@@ -150,8 +150,8 @@ export function resolveTrustedWindowsSystemRoot(
       if (st.isSymbolicLink() || !st.isFile()) return fallback;
     }
     return realRoot;
-  } catch {
-    return fallback;
+  } catch (err) {
+    throw new Error(`Unable to validate Windows SystemRoot "${normalized}": ${String(err)}`);
   }
 }
 

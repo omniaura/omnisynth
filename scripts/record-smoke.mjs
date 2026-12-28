@@ -50,6 +50,24 @@ try {
   await page.evaluate(() => { const { engine } = window.__omnisynth; for (const id of [...engine.tracks.keys()]) if (id !== "kick") engine.setMute(id, true); });
   // An effect with its own audio module once kept the recorder's from loading, so Record did nothing.
   await page.evaluate(() => { const { engine } = window.__omnisynth; const id = [...engine.tracks.keys()].find((name) => name !== "kick"); engine.setTrackFx(id, [{ type: "bitcrusher", bits: 8 }]); });
+  // patches/standardized-audio-context drops the silent output connection in Chromium. A signal that drives only a
+  // parameter must still run there, start and stop on time, and report its end even with nothing connected.
+  const signals = await page.evaluate(async () => {
+    const context = window.__omnisynth.engine.master.context;
+    const now = context.currentTime, carrier = context.createConstantSource(), gain = context.createGain(), meter = context.createAnalyser(), quiet = context.createGain();
+    gain.gain.value = 0; quiet.gain.value = 0;
+    carrier.connect(gain); gain.connect(meter); meter.connect(quiet); quiet.connect(context.rawContext.destination);
+    const drive = context.createConstantSource(); drive.offset.value = 0.5; drive.connect(gain.gain);
+    carrier.start(now); drive.start(now + 0.2); drive.stop(now + 0.6);
+    const loose = context.createConstantSource(), ended = { drive: false, loose: false };
+    drive.onended = () => { ended.drive = true; }; loose.onended = () => { ended.loose = true; };
+    loose.start(now); loose.stop(now + 0.3);
+    const read = async (at) => { while (context.currentTime < now + at) await new Promise((done) => setTimeout(done, 5)); const data = new Float32Array(32); meter.getFloatTimeDomainData(data); return Math.round(data[31] * 1000) / 1000; };
+    const levels = [await read(0.12), await read(0.4), await read(0.9)];
+    carrier.stop();
+    return { levels, ended };
+  });
+  assert.deepEqual(signals, { levels: [0, 0.5, 0], ended: { drive: true, loose: true } });
   const take = page.getByTestId("record-take");
   await take.click();
   await page.waitForFunction(() => window.__omnisynth.engine.deck.state().recording && window.__omnisynth.engine.deck.position() > 9, undefined, { timeout: 20000 });

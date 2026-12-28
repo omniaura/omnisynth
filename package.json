@@ -45,7 +45,7 @@
     "@strudel/web": "1.3.0",
     "hydra-synth": "^1.4.0",
     "solid-js": "1.9.18",
-    "tone": "^15.1.22",
+    "tone": "15.1.22",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -73,6 +73,7 @@
     "postcss": "^8.5.23",
     "rollup": "^4.59.0",
     "source-map-js": "^1.2.2",
+    "standardized-audio-context": "25.3.77",
     "undici": "^6.29.1"
   },
   "patchedDependencies": {

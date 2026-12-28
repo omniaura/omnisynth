@@ -79,7 +79,7 @@ function signedIn(instance: AgentInstance, binary: string, env: NodeJS.ProcessEn
     try {
       program = directCommand(binary, command.args, env.PATH);
     } catch {
-      rmSync(dir, { recursive: true, force: true });
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore cleanup errors */ }
       resolve("installed");
       return;
     }

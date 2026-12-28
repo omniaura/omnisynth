@@ -123,7 +123,6 @@ export default function Timeline(props: { simple?: boolean }) {
   const [device, setDevice] = createSignal(remembered());
   const [armed, setArmed] = createSignal("");
   const [starting, setStarting] = createSignal(false);
-  const [hearMyself, setHearMyself] = createSignal(false);
   const recording = () => song.recording !== null;
   const shape = createMemo(() => { void song.tracks.length; return layout({ timeSignature: song.timeSignature, arrangement: song.arrangement, sections: song.sections, loopBeats: engine.deck.length() }); });
   const total = createMemo(() => {
@@ -134,6 +133,10 @@ export default function Timeline(props: { simple?: boolean }) {
   });
   const target = () => song.audioTracks.find((track) => track.id === armed()) ?? song.audioTracks[0];
 
+  createEffect(() => {
+    if (props.simple && song.monitoring) void engine.deck.setMonitor(false);
+  });
+
   onMount(() => {
     let frame = 0;
     const follow = () => { setPosition(engine.deck.position()); setLevel(engine.deck.level()); frame = requestAnimationFrame(follow); };
@@ -141,7 +144,11 @@ export default function Timeline(props: { simple?: boolean }) {
     const refresh = () => void listInputs().then(setInputs).catch(() => undefined);
     refresh();
     navigator.mediaDevices?.addEventListener("devicechange", refresh);
-    onCleanup(() => { cancelAnimationFrame(frame); navigator.mediaDevices?.removeEventListener("devicechange", refresh); });
+    onCleanup(() => {
+      cancelAnimationFrame(frame);
+      navigator.mediaDevices?.removeEventListener("devicechange", refresh);
+      void engine.deck.setMonitor(false);
+    });
   });
 
   async function record() {
@@ -172,7 +179,7 @@ export default function Timeline(props: { simple?: boolean }) {
   function choose(id: string) {
     setDevice(id);
     try { localStorage.setItem(deviceKey, id); } catch { /* remembered for this session only */ }
-    void engine.deck.setMonitor(false).then(() => setHearMyself(false));
+    void engine.deck.setMonitor(false);
   }
   const lanes = () => props.simple ? [] : song.tracks;
   const bars = () => Math.round(total() / ((song.timeSignature[0] * 4) / song.timeSignature[1]));
@@ -191,7 +198,7 @@ export default function Timeline(props: { simple?: boolean }) {
       </Show>
       <Show when={!props.simple}>
         <button class="btn-ghost small" classList={{ active: song.metronome }} aria-pressed={song.metronome} onClick={() => engine.deck.setMetronome(!song.metronome)}>Metronome</button>
-        <button class="btn-ghost small" classList={{ active: hearMyself() }} aria-pressed={hearMyself()} title="Use headphones, or it will feed back" disabled={recording()} onClick={() => { const on = !hearMyself(); void engine.init().then(() => engine.deck.setMonitor(on, device())).then(() => setHearMyself(on)).catch((error) => store.showToast(errorMessage(error))); }}>Hear myself</button>
+        <button class="btn-ghost small" classList={{ active: song.monitoring }} aria-pressed={song.monitoring} title="Use headphones, or it will feed back" disabled={recording()} onClick={() => { const on = !song.monitoring; void engine.init().then(() => engine.deck.setMonitor(on, device())).catch((error) => store.showToast(errorMessage(error))); }}>Hear myself</button>
         <span class="spacer" />
         <button class="btn-ghost small" disabled={projectHistory.busy()} onClick={() => { void engine.init().then(() => editTone(() => engine.deck.add())).catch((error) => store.showToast(errorMessage(error))); }}>+ Voice track</button>
       </Show>

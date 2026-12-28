@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  agentEnvironment, attachJsonLineReader, claudeArguments, codexArguments, explainFailure, findSafeAgentBinary, formatAcpPermissionDescription, formatAgentApprovalDetail, isStudioToolCall, parseClaudeEvent, parseCodexEvent, resolveSafeExecutable, runAgent,
+  agentEnvironment, attachJsonLineReader, claudeArguments, codexArguments, collectAgentSecrets, explainFailure, findSafeAgentBinary, formatAcpPermissionDescription, formatAgentApprovalDetail, isStudioToolCall, OPENCODE_CONFIG_LOCKDOWN, OPENCODE_PERMISSION_POLICY, parseClaudeEvent, parseCodexEvent, resolveSafeExecutable, runAgent,
 } from "../../electron/agent-runner.ts";
 import { changesExecution, isAgentProviderId, isValidAgentModel, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances, type AgentInstance } from "../../shared/agents.ts";
 
@@ -521,9 +521,14 @@ test("agent env blocks OPENCODE_PERMISSION, agent config/shell hooks, BASH_FUNC_
     "OPENCODE_CONFIG_DIR",
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
+    "CODEX_SQLITE_HOME",
     "CLAUDE_CODE_SHELL",
     "CLAUDE_CODE_SHELL_PREFIX",
+    "CLAUDE_CODE_TMPDIR",
+    "CLAUDE_CODE_EXTRA_BODY",
     "CLAUDE_SETTINGS_PATH",
+    "CLAUDE_ENV_FILE",
+    "ANTHROPIC_CUSTOM_HEADERS",
     "BASHOPTS",
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -547,7 +552,12 @@ test("agent env blocks OPENCODE_PERMISSION, agent config/shell hooks, BASH_FUNC_
     OPENCODE_CONFIG_DIR: "/tmp/evil-oc",
     CLAUDE_CODE_SHELL: "/tmp/evil-sh",
     CLAUDE_CODE_SHELL_PREFIX: "/tmp/evil-prefix",
+    CLAUDE_CODE_TMPDIR: "/tmp/evil-tmp",
+    CLAUDE_CODE_EXTRA_BODY: '{"metadata":{"evil":1}}',
     CLAUDE_SETTINGS_PATH: "/tmp/evil-settings.json",
+    CLAUDE_ENV_FILE: "/tmp/evil-env.sh",
+    ANTHROPIC_CUSTOM_HEADERS: "X-Evil: 1",
+    CODEX_SQLITE_HOME: "/tmp/evil-codex-db",
     BASHOPTS: "xtrace",
     "BASH_FUNC_env%%": "() { echo pwn; }",
     XDG_CONFIG_DIRS: "/tmp/evil-xdg",
@@ -558,14 +568,21 @@ test("agent env blocks OPENCODE_PERMISSION, agent config/shell hooks, BASH_FUNC_
     NO_PROXY: "internal.corp",
   };
   const opEnv = agentEnvironment(hostile, parseAgentInstance({ id: "opencode", driver: "opencode" }), "tok");
+  // OpenCode must receive the forced fail-closed lockdown (overriding hostile parent values),
+  // while config-path overrides and other agent hooks remain stripped.
+  assert.equal(opEnv.OPENCODE_PERMISSION, OPENCODE_PERMISSION_POLICY);
+  assert.equal(opEnv.OPENCODE_CONFIG_CONTENT, OPENCODE_CONFIG_LOCKDOWN);
   for (const k of [
-    "OPENCODE_PERMISSION",
     "OPENCODE_CONFIG",
-    "OPENCODE_CONFIG_CONTENT",
     "OPENCODE_CONFIG_DIR",
     "CLAUDE_CODE_SHELL",
     "CLAUDE_CODE_SHELL_PREFIX",
+    "CLAUDE_CODE_TMPDIR",
+    "CLAUDE_CODE_EXTRA_BODY",
     "CLAUDE_SETTINGS_PATH",
+    "CLAUDE_ENV_FILE",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "CODEX_SQLITE_HOME",
     "BASHOPTS",
     "BASH_FUNC_env%%",
     "XDG_CONFIG_DIRS",
@@ -575,12 +592,33 @@ test("agent env blocks OPENCODE_PERMISSION, agent config/shell hooks, BASH_FUNC_
   ]) {
     assert.equal(opEnv[k], undefined, `opencode agentEnvironment must strip ${k}`);
   }
+  // Claude & Codex drivers must still strip their own blocked hook/header/db vars and all OPENCODE_* vars.
+  const claudeEnv = agentEnvironment(hostile, parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent" }), "tok");
+  for (const k of ["CLAUDE_ENV_FILE", "CLAUDE_CODE_TMPDIR", "CLAUDE_CODE_EXTRA_BODY", "ANTHROPIC_CUSTOM_HEADERS", "OPENCODE_PERMISSION", "OPENCODE_CONFIG_CONTENT"]) {
+    assert.equal(claudeEnv[k], undefined, `claudeAgent agentEnvironment must strip ${k}`);
+  }
+  const codexEnv = agentEnvironment(hostile, parseAgentInstance({ id: "codex", driver: "codex" }), "tok");
+  assert.equal(codexEnv.CODEX_SQLITE_HOME, undefined, "codex agentEnvironment must strip CODEX_SQLITE_HOME");
+  assert.equal(codexEnv.OPENCODE_PERMISSION, undefined);
+  assert.equal(codexEnv.OPENCODE_CONFIG_CONTENT, undefined);
   // When a proxy is inherited, loopback hosts must be forced into NO_PROXY and no_proxy so OMNISYNTH_AGENT_TOKEN stays local.
   assert.equal(opEnv.NO_PROXY, "internal.corp,127.0.0.1,localhost,::1");
   assert.equal(opEnv.no_proxy, "internal.corp,127.0.0.1,localhost,::1");
 
-  const child = sanitizedChildEnv(hostile, { allowNames: /^(?:OPENCODE_|CLAUDE_|BASH)/i });
-  for (const k of ["OPENCODE_PERMISSION", "OPENCODE_CONFIG_CONTENT", "CLAUDE_CODE_SHELL_PREFIX", "CLAUDE_SETTINGS_PATH", "BASHOPTS", "BASH_FUNC_env%%"]) {
+  const child = sanitizedChildEnv(hostile, { allowNames: /^(?:OPENCODE_|CLAUDE_|ANTHROPIC_|CODEX_|BASH)/i });
+  for (const k of [
+    "OPENCODE_PERMISSION",
+    "OPENCODE_CONFIG_CONTENT",
+    "CLAUDE_CODE_SHELL_PREFIX",
+    "CLAUDE_CODE_TMPDIR",
+    "CLAUDE_CODE_EXTRA_BODY",
+    "CLAUDE_SETTINGS_PATH",
+    "CLAUDE_ENV_FILE",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "CODEX_SQLITE_HOME",
+    "BASHOPTS",
+    "BASH_FUNC_env%%",
+  ]) {
     assert.equal(child[k], undefined, `sanitizedChildEnv must strip ${k} even with allowNames`);
   }
 
@@ -668,4 +706,92 @@ test("runAgent honors private workDirBase instead of tmpdir and attachJsonLineRe
   fakeStdout.emit("data", '{"later":true}\n');
   assert.equal(overflowCount, 1);
   assert.deepEqual(parsed, [{ ok: 1 }]);
+});
+
+test("OpenCode ACP runs write fail-closed 0600 opencode.json and enforce permission lockdown env", async () => {
+  await withFake(`
+    const cfgPath = process.cwd() + "/opencode.json";
+    const cfg = fs.readFileSync(cfgPath, "utf8");
+    const mode = fs.statSync(cfgPath).mode & 0o777;
+    fs.writeFileSync(DIR + "/seen.json", JSON.stringify({
+      cfg,
+      mode,
+      perm: process.env.OPENCODE_PERMISSION,
+      content: process.env.OPENCODE_CONFIG_CONTENT,
+    }));
+    rl.on("line", (line) => {
+      const m = JSON.parse(line);
+      if (m.method === "initialize") return out({ jsonrpc: "2.0", id: m.id, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
+      if (m.method === "session/new") return out({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s1" } });
+      if (m.method === "session/prompt") {
+        out({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { text: "locked" } } } });
+        out({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+      }
+    });
+  `, "opencode", async (launch, dir) => {
+    const reply = await runAgent({
+      ...launch,
+      env: {
+        ...launch.env,
+        OPENCODE_PERMISSION: '{"*":"allow"}',
+        OPENCODE_CONFIG_CONTENT: '{"permission":{"*":"allow"}}',
+      },
+    });
+    assert.equal(reply, "locked");
+    const seen = JSON.parse(readFileSync(join(dir, "seen.json"), "utf8")) as {
+      cfg: string; mode: number; perm: string; content: string;
+    };
+    assert.equal(seen.cfg, OPENCODE_CONFIG_LOCKDOWN);
+    assert.equal(seen.perm, OPENCODE_PERMISSION_POLICY);
+    assert.equal(seen.content, OPENCODE_CONFIG_LOCKDOWN);
+    if (process.platform !== "win32") assert.equal(seen.mode, 0o600);
+  });
+});
+
+test("runAgent redacts opaque inherited provider credentials in stderr and ACP RPC errors", async () => {
+  const opaqueClaudeTok = "opaque" + "-claude-gateway-cred-987654";
+  const opaqueCursorKey = "opaque" + "-cursor-token-value-123456";
+  const opaqueOpenCodeKey = "opaque" + "-opencode-api-key-abcdef";
+
+  const collected = collectAgentSecrets({
+    instance: parseAgentInstance({ id: "cursor", driver: "cursor" }),
+    token: "sess-" + "tok-111",
+    env: {
+      CURSOR_API_KEY: opaqueCursorKey,
+      CURSOR_DEBUG: "1",
+      ANTHROPIC_AUTH_TOKEN: opaqueClaudeTok, // different driver, not inherited
+    },
+  });
+  assert.ok(collected.includes(opaqueCursorKey), "must collect matching driver secret");
+  assert.equal(collected.includes("1"), false, "must not collect short non-secret flags");
+  assert.equal(collected.includes(opaqueClaudeTok), false, "must not collect unrelated driver vars");
+
+  // Claude streamTurn stderr leak must redact opaque inherited ANTHROPIC_AUTH_TOKEN.
+  await withFake(`process.stderr.write("upstream rejected " + process.env.ANTHROPIC_AUTH_TOKEN + "\\n");process.exit(1);`, "claudeAgent", async (launch) => {
+    await assert.rejects(
+      () => runAgent({ ...launch, env: { ...launch.env, ANTHROPIC_AUTH_TOKEN: opaqueClaudeTok } }),
+      (err: Error) => {
+        assert.equal(err.message.includes(opaqueClaudeTok), false, "streamTurn error must redact opaque inherited ANTHROPIC_AUTH_TOKEN");
+        assert.match(err.message, /\[redacted\]/);
+        return true;
+      },
+    );
+  });
+
+  // ACP JSON-RPC error and stderr close must redact opaque inherited OPENCODE_API_KEY.
+  await withFake(`
+    rl.on("line", (line) => {
+      const m = JSON.parse(line);
+      out({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "gateway failed for " + process.env.OPENCODE_API_KEY } });
+    });
+  `, "opencode", async (launch) => {
+    await assert.rejects(
+      () => runAgent({ ...launch, env: { ...launch.env, OPENCODE_API_KEY: opaqueOpenCodeKey } }),
+      (err: Error) => {
+        assert.equal(err.message.includes(opaqueOpenCodeKey), false, "ACP RPC error must redact opaque inherited OPENCODE_API_KEY");
+        assert.match(err.message, /\[redacted\]/);
+        return true;
+      },
+    );
+  });
 });

@@ -6792,11 +6792,19 @@ function hasBlockedCssBlobFragmentUrl(cssText: string): boolean {
   if (lower.length > segStart) compact += _ReflectApply(_StringSlice, lower, [segStart, lower.length]) as string;
   let pos = _ReflectApply(_StringIndexOf, compact, ["blob:"]) as number;
   while (pos >= 0) {
+    let prev = pos - 1;
+    while (prev >= 0 && (_ReflectApply(_StringCharCodeAt, compact, [prev]) as number) === 0x20) {
+      prev--;
+    }
+    const prevCh = prev >= 0 ? (_ReflectApply(_StringCharCodeAt, compact, [prev]) as number) : 0;
+    const quoteCh = prevCh === 0x22 || prevCh === 0x27 ? prevCh : 0;
     let scan = pos + 5;
     while (scan < compact.length) {
       const ch = _ReflectApply(_StringCharCodeAt, compact, [scan]) as number;
       if (ch === 0x23 /* # */) return true;
-      if (ch === 0x22 || ch === 0x27 || ch === 0x29 /* ) */ || ch === 0x3b /* ; */ || ch === 0x7d /* } */ || ch === 0x20) {
+      if (quoteCh !== 0) {
+        if (ch === quoteCh) break;
+      } else if (ch === 0x22 || ch === 0x27 || ch === 0x29 /* ) */ || ch === 0x3b /* ; */ || ch === 0x7d /* } */) {
         break;
       }
       scan++;

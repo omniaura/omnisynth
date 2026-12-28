@@ -103,6 +103,8 @@ export const PATTERN_LIBRARY: LibraryPattern[] = [
   { id: "trap-kick", role: "kick", genre: ["trap", "hip-hop"], bpm: [130, 150], subdivision: "16n", grid: "X......x..X....." },
   { id: "trap-snare-3", role: "snare", genre: ["trap", "drill"], bpm: [130, 150], subdivision: "16n", grid: "........X......." },
   { id: "trap-hat-rolls", role: "hat", genre: ["trap", "drill"], bpm: [130, 150], subdivision: "16n", grid: "x.x.x.x.x.rrx.xr", notes: "8ths with 32nd rolls (ratchet) before the snare / at phrase ends; crescendo velocity" },
+  { id: "rage-kick", role: "kick", genre: ["rage", "trap", "rap"], bpm: [145, 165], subdivision: "16n", grid: "X......x..X...x.", notes: "Follow it with the 808" },
+  { id: "rage-stabs", role: "chords", genre: ["rage", "trap", "rap"], bpm: [145, 165], subdivision: "16n", grid: "x..x..x...x..x..", notes: "Distorted lead or stabs in minor; same rhythm every bar" },
   { id: "drill-kick-slide", role: "kick", genre: ["drill", "uk-drill"], bpm: [138, 146], subdivision: "16n", grid: "X.........x.....", notes: "808 on 1 and the and-a of 3 (step 11); slide between notes" },
     { id: "trap-808-notes", role: "bass", genre: ["trap", "drill"], bpm: [130, 150], subdivision: "16n", grid: "X......x..X.....", degrees: [1, 5, 1], notes: "808 follows the kick pattern; slide into the 5th" },
 

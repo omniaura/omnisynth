@@ -347,22 +347,89 @@ function handDrum(rate: number, note: number, strength: number, random: () => nu
   return fadeEnd(room(out, rate, 0.4, random), rate, 0.1);
 }
 
-/** The long bass drum: pitched, and driven so a phone speaker still plays its melody. */
-function longKick(rate: number, note: number, strength: number, random: () => number): Rendered {
-  const out = make(rate, 2.4);
-  const base = hz(note), click = new Filter(rate, 2800, 0.8), warm = new Filter(rate, 2400, 0.6), cut = new Filter(rate, 22);
-  let phase = 0;
-  for (let i = 0; i < out.left.length; i++) {
-    const t = i / rate;
-    phase += (base * (1 + 2.6 * fall(t, 0.011) + 0.35 * fall(t, 0.05))) / rate;
-    const gain = rise(t, 0.0008) * (0.25 * fall(t, 0.09) + 0.75 * fall(t, 0.75));
-    const pure = sine(phase) * gain;
-    // Leaning on one side of the curve adds the even harmonics that carry the pitch.
-    const amount = 1.7 + 1.5 * strength;
-    const warmed = warm.run(Math.tanh(pure * amount + 0.22 * gain) - Math.tanh(0.22 * gain)).low;
-    out.left[i] = out.right[i] = cut.run(pure * 0.45 + warmed * 0.62 + click.run((random() * 2 - 1) * fall(t, 0.0016)).band * 0.4 * strength).high;
-  }
-  return fadeEnd(out, rate, 0.5);
+interface EightShape { drive: number; lean: number; grit: number; top: number; punch: number; time: number; seconds: number }
+/**
+ * A tuned 808. The sine is pushed into a clipper, so it stays level while it
+ * rings and grows the harmonics that phones and laptops can play. The grit is a
+ * second, much harder clip with the low end taken out, laid over a clean sub.
+ */
+function eight(shape: EightShape) {
+  return (rate: number, note: number, strength: number, random: () => number): Rendered => {
+    const out = make(rate, shape.seconds), base = hz(note);
+    const click = new Filter(rate, 2800, 0.8), warm = new Steep(rate, shape.top), cut = new Filter(rate, 22);
+    const over = new Filter(rate, 190), smooth = new Steep(rate, shape.top * 1.5);
+    const push = shape.drive * (0.6 + 0.4 * strength);
+    let phase = 0;
+    for (let i = 0; i < out.left.length; i++) {
+      const t = i / rate;
+      phase += (base * (1 + shape.punch * fall(t, 0.011) + 0.35 * fall(t, 0.045))) / rate;
+      const gain = rise(t, 0.0008) * (0.2 * fall(t, 0.09) + 0.8 * fall(t, shape.time));
+      const pure = sine(phase) * gain;
+      // Leaning on one side of the curve adds the even harmonics that carry the pitch.
+      const lean = shape.lean * gain;
+      const warmed = warm.run((Math.tanh(pure * push + lean) - Math.tanh(lean)) / Math.tanh(push));
+      const torn = shape.grit ? smooth.run(over.run(Math.max(-1, Math.min(1, pure * push * 4 + lean))).high) * shape.grit * (0.5 + 0.5 * strength) * Math.min(1, gain * 3) : 0;
+      out.left[i] = out.right[i] = cut.run(pure * 0.3 + warmed * 0.75 + torn + click.run((random() * 2 - 1) * fall(t, 0.0016)).band * 0.45 * strength).high;
+    }
+    return fadeEnd(out, rate, 0.5);
+  };
+}
+
+/** Rap snare: a knock, a crack and a short dry clap, clipped together so they land as one hit. */
+function trapSnare(rate: number, _note: number, strength: number, random: () => number): Rendered {
+  const out = make(rate, 0.42), tone = 196 * (1 + (random() - 0.5) * 0.01);
+  const shared = Float32Array.from({ length: out.left.length }, () => random() * 2 - 1);
+  [out.left, out.right].forEach((side) => {
+    const wires = new Filter(rate, 1500), top = new Filter(rate, 7000 + 5000 * strength, 0.6), crack = new Filter(rate, 3100, 1.1), hands = new Filter(rate, 1500, 1.3);
+    let one = 0, two = 0;
+    for (let i = 0; i < side.length; i++) {
+      const t = i / rate, bend = 1 + 0.9 * fall(t, 0.006);
+      one += (tone * bend) / rate;
+      two += (tone * 1.72 * bend) / rate;
+      const knock = (sine(one) * fall(t, 0.04) + 0.5 * sine(two) * fall(t, 0.022)) * rise(t, 0.0005) * 0.68;
+      const hiss = shared[i] * 0.85 + (random() * 2 - 1) * 0.45;
+      const rattle = top.run(wires.run(hiss).high).low * (0.75 * fall(t, 0.028) + 0.25 * fall(t, 0.095)) * (0.45 + 0.55 * strength);
+      const clapped = t < 0.022 ? fall(t % 0.011, 0.004) : fall(t - 0.022, 0.03) * 0.8;
+      const value = knock + rattle * 0.95 + crack.run(hiss).band * fall(t, 0.012) * 1.5 * strength + hands.run(hiss).band * clapped * 1.25;
+      side[i] = Math.tanh(value * 1.9);
+    }
+  });
+  return fadeEnd(room(out, rate, 0.22, random, 0.8), rate, 0.1);
+}
+
+/** Dry rap clap: three quick hands and almost no room, clipped until it is all front. */
+function dryClap(rate: number, _note: number, strength: number, random: () => number): Rendered {
+  const out = make(rate, 0.35), gap = 0.0085 + random() * 0.001;
+  const shared = Float32Array.from({ length: out.left.length }, () => random() * 2 - 1);
+  [out.left, out.right].forEach((side) => {
+    const mid = new Filter(rate, 1350, 1.7), high = new Filter(rate, 3000, 0.8), cut = new Filter(rate, 600), top = new Filter(rate, 9500, 0.6);
+    for (let i = 0; i < side.length; i++) {
+      const t = i / rate, last = t - gap * 2;
+      const gain = last < 0 ? 0.8 * fall(t % gap, 0.003) : 0.9 * fall(last, 0.02) + 0.2 * fall(last, 0.06);
+      const hiss = shared[i] * 0.9 + (random() * 2 - 1) * 0.4;
+      side[i] = top.run(Math.tanh(cut.run(mid.run(hiss).band * 1.8 + high.run(hiss).band * (0.35 + 0.35 * strength)).high * gain * 3)).low;
+    }
+  });
+  return fadeEnd(room(out, rate, 0.15, random, 0.7), rate, 0.1);
+}
+
+/** Rap hat: the six square waves of a drum machine hat, kept only at the top. Hits barely differ, so fast rolls stay even. */
+function trapHat(rate: number, _note: number, strength: number, random: () => number): Rendered {
+  const out = make(rate, 0.12);
+  const tones = [205.3, 304.4, 369.6, 522.7, 800, 1053].map((frequency) => ({ step: (frequency * 4.1) / rate, phase: random() }));
+  const metal = Float32Array.from({ length: out.left.length }, () => tones.reduce((sum, tone) => {
+    tone.phase = wrap(tone.phase + tone.step);
+    return sum + pulse(tone.phase, tone.step, 0.5);
+  }, 0) / 6);
+  [out.left, out.right].forEach((side) => {
+    const cut = new Filter(rate, 7600, 0.9), again = new Filter(rate, 6400), top = new Filter(rate, 12500 + 3500 * strength, 0.6);
+    for (let i = 0; i < side.length; i++) {
+      const t = i / rate;
+      const value = metal[i] * 0.95 + (random() * 2 - 1) * 0.32;
+      side[i] = top.run(again.run(cut.run(value).high).high).low * rise(t, 0.0003) * (0.7 * fall(t, 0.011) + 0.3 * fall(t, 0.026));
+    }
+  });
+  return fadeEnd(out, rate, 0.04);
 }
 
 function impact(rate: number, _note: number, _strength: number, random: () => number): Rendered {
@@ -778,10 +845,14 @@ export const STUDIO_SOUNDS = {
   "studio-kick-deep": hit(-5.5, 2, 1, kick({ floor: 44, sweep: 95, sweepTime: 0.03, snap: 700, hold: 0.05, tail: 0.15, drive: 1.5, click: 0.6, seconds: 0.75 })),
   "studio-kick-hard": hit(-5, 2, 1, kick({ floor: 50, sweep: 260, sweepTime: 0.026, snap: 2600, hold: 0.09, tail: 0.1, drive: 5.5, click: 1.7, seconds: 0.6 })),
   "studio-kick-tight": hit(-5.5, 2, 1, kick({ floor: 56, sweep: 190, sweepTime: 0.014, snap: 2200, hold: 0.03, tail: 0.045, drive: 2.3, click: 1.7, seconds: 0.3 })),
-  "studio-808": { zones: steps(24, 49, 5), layers: 2, takes: 1, mono: true, release: 0.35, level: -8, render: longKick },
+  "studio-808": { zones: steps(24, 49, 5), layers: 2, takes: 1, mono: true, release: 0.3, level: -8, render: eight({ drive: 4.2, lean: 0.45, grit: 0.13, top: 3200, punch: 2.6, time: 0.95, seconds: 2.6 }) },
+  "studio-808-hard": { zones: steps(24, 49, 5), layers: 2, takes: 1, mono: true, release: 0.16, level: -6.5, render: eight({ drive: 9, lean: 0.6, grit: 0.75, top: 4600, punch: 3.2, time: 0.8, seconds: 2.2 }) },
+  "studio-kick-trap": hit(-5, 2, 1, kick({ floor: 54, sweep: 250, sweepTime: 0.017, snap: 2400, hold: 0.035, tail: 0.06, drive: 4, click: 1.3, seconds: 0.35 })),
   "studio-snare-crack": hit(-11, 3, 2, backbeat),
   "studio-snare-fat": hit(-11, 3, 2, snare({ tone: 158, body: 1.15, bodyTime: 0.095, noise: 1.15, noiseTime: 0.19, low: 850, crack: 1.4, room: 0.75, seconds: 0.75 })),
-  "studio-snare-trap": hit(-11, 3, 2, snare({ tone: 232, body: 0.65, bodyTime: 0.042, noise: 1.25, noiseTime: 0.15, low: 2300, crack: 2.8, room: 0.5, seconds: 0.55 })),
+  "studio-snare-trap": hit(-10, 3, 2, trapSnare),
+  "studio-clap-dry": hit(-12.5, 2, 2, dryClap),
+  "studio-hat-trap": hit(-20, 3, 2, trapHat),
   "studio-clap": hit(-14, 2, 3, clap),
   "studio-snap": hit(-15, 1, 3, snap),
   "studio-hat": hit(-21, 3, 3, metal({ from: 7400, to: 16500, tones: 30, time: 0.012, hiss: 0.8, hissTime: 0.011, seconds: 0.09, cut: 7900 })),
@@ -843,6 +914,12 @@ export const STUDIO_SOUNDS = {
     { wave: "sine", ratio: 1, cents: 0, pan: 0.5, gain: 0.16, level: [[0, 0], [0.002, 1], [0.087, 0]], bend: { amount: 2.4, ratio: 3, time: 0.042, rest: 0 } },
   ], top: { cutoff: 4200, open: 0, shape: [[0, 0], [1, 0]], q: 0.8, track: 0.3, from: 70 } }), { layers: 2 }),
   "studio-pluck-saw": held(-17, 0.16, HIGH, analog({ lead: 0.9, loop: 1, voices: 5, detune: 13, width: 1, second: { ratio: 2, gain: 0.35, voices: 2, detune: 10 }, attack: 0.002, sustain: 0.05, decay: 0.15, cutoff: 1300, open: 9, close: 0.075, track: 0.45, resonance: 0.4, tick: 0.2, cut: 180 }), { layers: 2 }),
+  "studio-lead-rage": held(-15, 0.09, MIDDLE.concat([86, 92]), analog({ lead: 0.4, loop: 1.6, voices: 6, detune: 24, width: 0.9, second: { ratio: 2, gain: 0.55, voices: 4, detune: 17 }, attack: 0.003, sustain: 0.9, decay: 0.15, cutoff: 5200, open: 1.5, close: 0.14, track: 0.2, resonance: 0.5, drive: 3.6, cut: 210 })),
+  "studio-bell-dark": held(-18, 0.6, HIGH, struck({ seconds: 2.4, width: 0.6, click: 0.08, operators: [
+    { ratio: 1, modulator: 2, index: 1.7, indexTime: 0.12, indexRest: 0.12, gain: 0.7, time: 0.75, detune: 9 },
+    { ratio: 0.5, modulator: 1, index: 0.5, indexTime: 0.2, gain: 0.26, time: 0.9, detune: 6 },
+    { ratio: 3.01, modulator: 1, index: 0.6, indexTime: 0.05, gain: 0.12, time: 0.2, detune: 8 },
+  ] }), { layers: 2 }),
   "studio-bell-glass": held(-19, 0.9, HIGH, struck({ seconds: 3, width: 0.7, click: 0.05, operators: [
     { ratio: 1, modulator: 3.5, index: 1.25, indexTime: 0.4, indexRest: 0.05, gain: 0.62, time: 1.3, detune: 3 },
     { ratio: 2.76, modulator: 1, index: 0.4, indexTime: 0.2, gain: 0.2, time: 0.62, detune: 5 },

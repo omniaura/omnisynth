@@ -139,6 +139,7 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
         <MenuItem keys={web ? undefined : keys("S")} onClick={() => action("save")}>Save project</MenuItem>
         <MenuItem disabled={projectHistory.busy()} onClick={saveToLibrary}>Save to library</MenuItem>
         <Show when={window.omnisynth?.artifacts}><DittoFiles /></Show>
+        <Show when={!props.empty}><MenuItem onClick={() => action("share")}>Share</MenuItem></Show>
         <Show when={!web}>
           <hr />
           <MenuItem disabled={projectHistory.busy()} onClick={openExport} testid="export">Export</MenuItem>

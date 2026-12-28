@@ -48,7 +48,10 @@ function role(track: RemixTrack): Role | null {
 }
 
 const MAX_REMIX_CHORD_NOTES = 16;
-const MAX_REMIX_SCAN_STEPS = 512;
+const MAX_REMIX_BARS_PER_PASS = 512;
+const MAX_REMIX_TOTAL_BARS = 2048;
+const MAX_REMIX_SECTIONS = 128;
+const MAX_REMIX_PASS_STEPS = MAX_REMIX_BARS_PER_PASS * BAR;
 const pitches = (step: Step): number[] => {
   if (step.rest || step.note === undefined) return [];
   const list = Array.isArray(step.note) ? step.note : [step.note];
@@ -72,29 +75,28 @@ const stepToneMask = (step: Step): number => {
   return mask;
 };
 const middle = (values: number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
-/** Parts that carry a tune: one note at a time, above the bass. */
-function sings(track: RemixTrack): boolean {
-  if (track.isDrum) return false;
-  const limit = Math.min(track.notes.length, MAX_REMIX_SCAN_STEPS);
+/**
+ * Classify a melodic track across the full remixable window (`MAX_REMIX_PASS_STEPS`):
+ * - `"chord"` if any step plays multiple notes (short-circuits on first chord)
+ * - `"lead"` if it plays single notes above the bass (`average >= 57`)
+ * - `"none"` otherwise.
+ */
+function classifyTrack(track: RemixTrack): "lead" | "chord" | "none" {
+  if (track.isDrum) return "none";
+  const limit = Math.min(track.notes.length, MAX_REMIX_PASS_STEPS);
   let count = 0;
   let sum = 0;
   for (let i = 0; i < limit; i++) {
-    const notes = pitches(track.notes[i]);
-    if (!notes.length) continue;
-    if (notes.length !== 1) return false;
-    count++;
-    sum += notes[0];
+    const step = track.notes[i];
+    if (!step || step.rest || step.note === undefined) continue;
+    const notes = pitches(step);
+    if (notes.length > 1) return "chord";
+    if (notes.length === 1) {
+      count++;
+      sum += notes[0];
+    }
   }
-  return count > 1 && sum / count >= 57;
-}
-/** Parts that play whole chords. They get the new rhythm when nothing in the song carries a tune. */
-function strums(track: RemixTrack): boolean {
-  if (track.isDrum) return false;
-  const limit = Math.min(track.notes.length, MAX_REMIX_SCAN_STEPS);
-  for (let i = 0; i < limit; i++) {
-    if (pitches(track.notes[i]).length > 1) return true;
-  }
-  return false;
+  return count > 1 && sum / count >= 57 ? "lead" : "none";
 }
 const isFourFourSong = (song: RemixSong) =>
   song.timeSignature[0] === 4 && song.timeSignature[1] === 4 &&
@@ -112,8 +114,15 @@ const sectionPattern = (section: RemixSong["sections"][number], trackId: string)
 /** One part carries the new tune: the loudest that can, so it is heard and does not fight another. */
 function leads(song: RemixSong): (track: RemixTrack) => boolean {
   if (!isFourFourSong(song)) return () => false;
-  const loudest = (can: (track: RemixTrack) => boolean) => song.tracks.filter((track) => track.subdivision === "16n" && can(track)).sort((a, b) => b.volume - a.volume)[0]?.id;
-  const id = loudest(sings) ?? loudest(strums);
+  let bestLead: RemixTrack | undefined;
+  let bestChord: RemixTrack | undefined;
+  for (const track of song.tracks) {
+    if (track.subdivision !== "16n") continue;
+    const kind = classifyTrack(track);
+    if (kind === "lead" && (!bestLead || track.volume > bestLead.volume)) bestLead = track;
+    else if (kind === "chord" && (!bestChord || track.volume > bestChord.volume)) bestChord = track;
+  }
+  const id = bestLead?.id ?? bestChord?.id;
   return (track) => track.id === id;
 }
 
@@ -125,9 +134,6 @@ export const canChangeTune = (song: RemixSong) => song.tracks.some(leads(song));
 
 const hits = (bar: Step[]) => bar.map((step) => step.rest ? "." : "x").join("");
 const bars = (steps: Step[]) => Array.from({ length: Math.ceil(steps.length / BAR) }, (_, index) => Array.from({ length: BAR }, (_, i) => steps[(index * BAR + i) % steps.length]));
-const MAX_REMIX_BARS_PER_PASS = 512;
-const MAX_REMIX_TOTAL_BARS = 2048;
-const MAX_REMIX_SECTIONS = 128;
 
 /** Run one change over the loop and every section, leaving silent bars silent. */
 function over(song: RemixSong, change: (track: RemixTrack, bar: Step[], index: number, patternOf: (track: RemixTrack) => Step[]) => Step[], applies: (track: RemixTrack) => boolean): Remix {

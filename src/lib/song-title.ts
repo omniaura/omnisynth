@@ -35,10 +35,15 @@ export function autoTitle(value: unknown, placeholder = false): boolean {
 export function titleSong(args: Record<string, unknown>): string {
   const title = cleanTitle(args.title);
   if (!title) return "Error: title must be a short name for the song.";
-  if (args.replace === true) store.setSongName(title);
+  if (args.replace === true) {
+    if (editingTitle()) return "Error: the artist is naming the song now. Leave the title to them.";
+    store.setSongName(title);
+  }
   else if (!autoTitle(title)) {
     return store.needsTitle()
-      ? "Error: the artist is naming the song now. Leave the title to them."
+      ? projectHistory.busy()
+        ? "Error: Wait for the current project change to finish."
+        : "Error: the artist is naming the song now. Leave the title to them."
       : `Error: the song is already titled "${store.songName()}". Pass replace=true only if the artist asked to rename it.`;
   }
   return `Song titled "${title}".`;

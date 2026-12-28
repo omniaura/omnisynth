@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { launchOverCdp, WINDOWS_ENV } from "./qa-launch.mjs";
 import { checkTempoHistory } from "./tempo-history-qa.mjs";
 import { withCleanup } from "./with-cleanup.mjs";
-import { chooseEngine, openMenu, openStudio } from "./open-studio.mjs";
+import { chooseEngine, findFrame, openMenu, openStudio } from "./open-studio.mjs";
 
 const executablePath = process.argv[2];
 if (!executablePath) throw new Error("Usage: node scripts/package-smoke.mjs /path/to/OmniSynth.app/Contents/MacOS/OmniSynth");
@@ -72,8 +72,9 @@ try {
   const evaluated = await tool("evaluate_strudel", { code: 'setcpm(30); note("c3 eb3 g3 bb3").s("sine").gain(0.2)' });
   assert.equal(evaluated.ok, true, evaluated.error);
   assert.equal(JSON.parse(evaluated.result).playing, true);
-  const audioFrame = page.frames().find((frame) => frame.url().includes("/strudel/index.html"));
-  assert.ok(audioFrame, "Packaged Strudel frame did not load");
+  // The tool replies over HTTP, so it can overtake the browser's own report that the frame loaded.
+  const audioFrame = await findFrame(page, "/strudel/index.html");
+  assert.ok(audioFrame, `Packaged Strudel frame did not load; frames: ${page.frames().map((frame) => frame.url()).join(", ")}`);
   assert.equal(await audioFrame.evaluate(() => typeof window.omnisynth), "undefined");
   const strudelState = await (await fetch(`${base}/state`, { headers: { Authorization: `Bearer ${discovery.token}` } })).json();
   assert.equal(strudelState.musicEngine, "strudel");

@@ -20,3 +20,13 @@ export async function chooseEngine(page, engine) {
   await page.getByTestId("music-engine").selectOption(engine);
   await page.keyboard.press("Escape");
 }
+
+/** The loaded frame whose address contains `path`, or undefined if it has not appeared in time. */
+export async function findFrame(page, path, timeout = 15000) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    const found = page.frames().find((frame) => frame.url().includes(path));
+    if (found || Date.now() > deadline) return found;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}

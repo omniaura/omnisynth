@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { homedir, userInfo } from "node:os";
+import { join, resolve, sep } from "node:path";
 import { validateServiceBaseUrl } from "./http.ts";
 
 /**
@@ -14,14 +14,42 @@ export interface HeydittoCliConfig {
 
 const MAX_CLI_CONFIG_BYTES = 64 * 1024;
 
+function resolveTrustedHomeDir(): string {
+  try {
+    const osHome = userInfo().homedir;
+    if (osHome && osHome.trim()) return osHome;
+  } catch {
+    /* fallback when OS account lookup is unavailable */
+  }
+  return homedir();
+}
+
+function hasUnsafeSymlinkAncestor(filePath: string): boolean {
+  const abs = resolve(filePath);
+  const parts = abs.split(sep);
+  let cur = abs.startsWith(sep) ? sep : parts[0] || "";
+  for (let i = 1; i < parts.length - 1; i++) {
+    const seg = parts[i];
+    if (!seg) continue;
+    cur = cur === sep ? `${sep}${seg}` : `${cur}${sep}${seg}`;
+    if (process.platform === "darwin" && (cur === "/tmp" || cur === "/var" || cur === "/etc")) {
+      continue;
+    }
+    const st = lstatSync(cur);
+    if (st.isSymbolicLink() || !st.isDirectory()) return true;
+  }
+  return false;
+}
+
 export function heydittoConfigDir(): string {
-  return process.env.DITTO_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "heyditto", "cli");
+  return process.env.DITTO_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(resolveTrustedHomeDir(), ".config"), "heyditto", "cli");
 }
 
 export function readHeydittoCliConfig(): HeydittoCliConfig | undefined {
   const file = join(heydittoConfigDir(), "config.json");
   let fd: number | undefined;
   try {
+    if (hasUnsafeSymlinkAncestor(file)) return undefined;
     const pre = lstatSync(file);
     if (pre.isSymbolicLink() || !pre.isFile() || pre.size > MAX_CLI_CONFIG_BYTES) return undefined;
     const flags =
@@ -31,6 +59,9 @@ export function readHeydittoCliConfig(): HeydittoCliConfig | undefined {
     fd = openSync(file, flags);
     const st = fstatSync(fd);
     if (!st.isFile() || st.size > MAX_CLI_CONFIG_BYTES) return undefined;
+    if (hasUnsafeSymlinkAncestor(file)) return undefined;
+    const post = lstatSync(file);
+    if (post.isSymbolicLink() || !post.isFile() || post.dev !== st.dev || post.ino !== st.ino) return undefined;
     const buf = Buffer.alloc(MAX_CLI_CONFIG_BYTES + 1);
     let total = 0;
     while (total < buf.length) {

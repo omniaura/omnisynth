@@ -9673,17 +9673,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             }
             const safeTransfer = extractSafeTransferList(rawTransfer, "MessagePort.postMessage");
             const bridgedTarget = resolveWorkletPostTarget(this);
-            const isWorkletPort = Boolean(bridgedTarget) || isProtectedWorkletPort(this);
-            if (safeTransfer) {
+            const isWorkletPort =
+              Boolean(bridgedTarget) ||
+              isProtectedWorkletPort(this) ||
+              _ReflectApply(_WeakSetHas, closedWorkletPorts, [this]);
+            if (!isWorkletPort && safeTransfer) {
               for (let i = 0; i < safeTransfer.length; i++) {
                 const item = safeTransfer[i];
                 if (
-                  isWorkletPort
-                    ? isNativeMessagePort(item)
-                    : (typeof item === "object" &&
-                        item !== null &&
-                        (Boolean(resolveWorkletPostTarget(item as MessagePort)) ||
-                          isProtectedWorkletPort(item as MessagePort)))
+                  typeof item === "object" &&
+                  item !== null &&
+                  (Boolean(resolveWorkletPostTarget(item as MessagePort)) ||
+                    isProtectedWorkletPort(item as MessagePort))
                 ) {
                   throw new _TypeError("Transferring a MessagePort into an AudioWorklet is disabled.");
                 }
@@ -9695,6 +9696,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             if (isWorkletPort) {
               if (_ReflectApply(_WeakSetHas, closedWorkletPorts, [this])) return;
               if (asyncEpoch && asyncEpoch.isActive && !asyncEpoch.isActive()) return;
+              if (safeTransfer) {
+                for (let i = 0; i < safeTransfer.length; i++) {
+                  if (isNativeMessagePort(safeTransfer[i])) {
+                    throw new _TypeError("Transferring a MessagePort into an AudioWorklet is disabled.");
+                  }
+                }
+              }
               workletCountKey = bridgedTarget ?? this;
               const prevCount = (_ReflectApply(_WeakMapGet, workletPortPostCounts, [workletCountKey]) as number | undefined) ?? 0;
               if (prevCount >= MAX_WORKLET_PORT_MESSAGES) {

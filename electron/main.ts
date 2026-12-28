@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { writeOutputFileAtomic } from "../cli/fs-safe";
 import { applyCliLink, planCliLink } from "./cli-link";
 import { dittoApiBase, dittoRouterBase } from "../shared/ditto-cli-login";
+import { validateDeviceVerificationUrl } from "../shared/http";
 import { errorMessage } from "../shared/errors";
 import type { Attachment, ChatRequest, ProviderId } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
@@ -54,12 +55,14 @@ import {
   MAX_SECRET_VALUE_CHARS,
   MAX_TOTAL_ATTACHMENT_BYTES,
   parseGenerateDeepLink,
+  parseSafeBase64Attachment,
   readRegularFileBounded,
   resolveTrustedDefaultUserDataDir,
   resolveTrustedDevServerUrl,
   resolveTrustedQaPort,
   resolveTrustedUserHome,
   sanitizeSuggestedFilename,
+  SCRUBBED_PACKAGED_DESKTOP_ENV_VARS,
   SCRUBBED_PACKAGED_ENV_VARS,
   setQaCredentialsIsolated,
   shouldExposeQaDebugHandle,
@@ -108,8 +111,15 @@ if (app.isPackaged || cliMode) {
   for (const key of SCRUBBED_PACKAGED_ENV_VARS) {
     delete process.env[key];
   }
+  if (app.isPackaged && !cliMode) {
+    for (const key of SCRUBBED_PACKAGED_DESKTOP_ENV_VARS) {
+      delete process.env[key];
+    }
+  }
   for (const key of Object.keys(process.env)) {
-    if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/i.test(key) || /^BASH_FUNC_/i.test(key)) delete process.env[key];
+    if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/i.test(key) || /^BASH_FUNC_/i.test(key) || /^OTEL_/i.test(key)) {
+      delete process.env[key];
+    }
   }
   // Reject child-process launcher, extension, V8, and sandbox/SOP-weakening Chromium flags
   // fail-closed before any browser/utility/renderer child process or profile state initializes.
@@ -579,9 +589,10 @@ function parseAgentRun(raw: unknown): AgentRunRequest {
       if ((entry.kind !== "image" && entry.kind !== "audio") || typeof entry.data !== "string") return [];
       const mime = sanitizeAttachmentMime(entry.kind, typeof entry.mime === "string" ? entry.mime : "");
       if (!mime) return [];
-      bytes += entry.data.length;
-      if (bytes > MAX_TOTAL_ATTACHMENT_BYTES * 1.4) return [];
-      return [{ kind: entry.kind, mime, data: entry.data }];
+      const parsed = parseSafeBase64Attachment(entry.data);
+      if (!parsed || bytes + parsed.bytes > MAX_TOTAL_ATTACHMENT_BYTES) return [];
+      bytes += parsed.bytes;
+      return [{ kind: entry.kind, mime, data: parsed.data }];
     }),
   };
 }
@@ -868,19 +879,14 @@ function registerIpc(): void {
       assertPackagedQaDittoAllowed();
       await deviceLogin((code) => {
         if (!e.sender.isDestroyed()) e.sender.send(IPC.dittoLoginCode, code);
-        // Only open a credential-free https verification page; never another scheme from a network response.
+        // Only open a verified Ditto verification page matching the configured API origin.
         try {
-          const v = new URL(code.verification_url);
-          if (
-            !isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed }) &&
-            v.protocol === "https:" &&
-            !v.username &&
-            !v.password
-          ) {
-            void shell.openExternal(code.verification_url);
+          const safeUrl = validateDeviceVerificationUrl(code.verification_url, dittoApiBase());
+          if (!isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) {
+            void shell.openExternal(safeUrl);
           }
         } catch {
-          /* malformed URL: the code is still shown in Settings */
+          /* malformed or untrusted URL: the code is still shown in Settings */
         }
       });
       return { ok: true };

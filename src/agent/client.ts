@@ -132,8 +132,11 @@ export async function listModels(provider: ProviderId): Promise<ModelInfo[]> {
     throw new Error(`${provider} /models failed: ${redactSecrets(errorMessage(err), key)}`);
   }
   if (!res.ok) throw new Error(`${provider} /models: HTTP ${res.status}`);
-  const data = await readBoundedResponseJson<{ data?: Array<{ id: string; name?: string }> }>(res, 8 * 1024 * 1024);
-  return (data.data ?? []).map((m) => ({ id: m.id, name: m.name }));
+  const data = await readBoundedResponseJson<{ data?: Array<{ id: string; name?: string; architecture?: { input_modalities?: unknown } }> }>(res, 8 * 1024 * 1024);
+  return (data.data ?? []).map((m) => {
+    const mods = m.architecture?.input_modalities;
+    return { id: m.id, name: m.name, inputModalities: Array.isArray(mods) ? mods.filter((x): x is string => typeof x === "string") : undefined };
+  });
 }
 
 export function newRequestId(): string {

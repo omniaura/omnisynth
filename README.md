@@ -54,6 +54,8 @@ get a complete groove to play with.
 1. **Perceive** — a cheap multimodal model turns the prompt and attachments
    into a creative brief: mood, tempo, key, energy curve, sound palette, visual
    palette. Attached audio is also analyzed locally (BPM, key, energy curve).
+   When the producer model can hear audio itself, such as Gemini 4 Neon, this
+   step is skipped and the recording goes straight to the producer.
 2. **Orchestrate** — a tool-calling producer agent builds the song: designs
    patches, adds tracks, writes sections and the arrangement, sets visuals,
    hits play.
@@ -145,8 +147,10 @@ screenshot into the message field. Choose **Record**, hum or tap, then stop
 and preview the WAV before sending. Discard cancels recording. Capture stops
 after 60 seconds. Close the producer to cancel. A clip stays on this device
 until Send. With Ditto and automatic model selection, Gemini Flash Lite hears
-the clip and Jev Router handles the resulting brief on Balanced. Other models
-may receive only local analysis. Audio requires perception.
+the clip and Jev Router handles the resulting brief on Balanced. If you pick a
+producer model that hears audio, such as `google/gemini-4-neon`, it gets the WAV
+or MP3 directly and no brief is written. Otherwise audio requires perception, and
+a perception model that cannot hear receives only local analysis.
 
 ## Feedback
 

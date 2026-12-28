@@ -44,7 +44,7 @@ export default function Arrangement() {
               return (
                 <div class={`section-chip ${i() === song.currentSectionIndex ? "current" : ""}`} style={{ "--bars": sec()?.bars ?? 8 }}>
                   <button disabled={projectHistory.busy()} class="section-jump" onClick={() => engine.jumpToSection(id)} title="Jump to section">
-                    <span class="section-name">{sec()?.name ?? id}</span>
+                    <span class="section-name" data-testid={i() === song.currentSectionIndex ? "current-section" : undefined}>{sec()?.name ?? id}</span>
                     <span class="section-bars">
                       {sec()?.bars ?? "?"} bars
                       <Show when={sec()?.timeSignature}>{(t) => <span class="section-meta"> · {t()[0]}/{t()[1]}</span>}</Show>

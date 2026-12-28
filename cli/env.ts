@@ -1,4 +1,4 @@
-import { accessSync, constants, readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
@@ -233,7 +233,14 @@ export function directCommand(
   pathEnv: string | undefined = process.env.PATH,
 ): { file: string; args: string[] } {
   if (!/\.(?:cmd|bat)$/i.test(file)) return { file, args: [...args] };
-  const text = readFileSync(file, "utf8").slice(0, 16 * 1024);
+  const head = Buffer.alloc(16 * 1024);
+  const fd = openSync(file, "r");
+  let text: string;
+  try {
+    text = head.toString("utf8", 0, readSync(fd, head, 0, head.length, 0));
+  } finally {
+    closeSync(fd);
+  }
   const target = /"%(?:~dp0|dp0%)[\\/]*([^"%\r\n]+\.(?:exe|[cm]?js))"\s+%\*/i.exec(text)?.[1];
   if (!target) throw new Error(`${file} is not a launcher OmniSynth can read. Choose the program's .exe instead.`);
   const dir = dirname(file);

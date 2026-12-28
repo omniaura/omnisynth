@@ -111,6 +111,13 @@ jobs:
         run: node scripts/verify-windows.mjs
       - name: Verify continuing producer conversation (isolated model fixture)
         run: node scripts/conversation-smoke.mjs .tmp/conversation-qa release/win-unpacked/OmniSynth.exe
+      - name: Stage only conversation evidence for retention
+        if: always()
+        run: |
+          mkdir -p release
+          for file in conversation.png proof.json failure.png; do
+            if [ -f ".tmp/conversation-qa/$file" ]; then cp ".tmp/conversation-qa/$file" "release/producer-$file"; fi
+          done
       - name: Retain the unsigned installer
         if: always()
         # Organization artifact storage can be full; retention must not fail QA.
@@ -121,4 +128,5 @@ jobs:
           path: |
             release/OmniSynth-*-windows-x64.exe
             release/package-*
+            release/producer-*
           retention-days: 14

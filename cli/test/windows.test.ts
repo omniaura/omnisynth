@@ -33,6 +33,8 @@ test("npm launchers run their script directly, with arguments no shell can reint
   assert.deepEqual(directCommand(join(dir, "opencode.cmd"), ["acp"]), { file: join(dir, "node_modules/opencode-ai/bin/opencode.exe"), args: ["acp"] });
   writeFileSync(join(dir, "other.cmd"), "@powershell -Command evil %*\r\n");
   assert.throws(() => directCommand(join(dir, "other.cmd"), []), /not a launcher OmniSynth can read/);
+  writeFileSync(join(dir, "padded.cmd"), `${"rem\r\n".repeat(4000)}"%~dp0\\late.exe" %*\r\n`);
+  assert.throws(() => directCommand(join(dir, "padded.cmd"), []), /not a launcher/, "only the start of the file is read");
   assert.deepEqual(directCommand("/usr/bin/claude", ["-p"]), { file: "/usr/bin/claude", args: ["-p"] });
 });
 

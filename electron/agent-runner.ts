@@ -479,8 +479,7 @@ function stop(child: ChildProcessWithoutNullStreams): void {
     try {
       systemRoot = resolveTrustedWindowsSystemRoot();
     } catch {
-      child.kill();
-      return;
+      systemRoot = "C:\\Windows";
     }
     const taskkill = join(systemRoot, "System32", "taskkill.exe");
     execFile(taskkill, ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, env: windowsSystemToolEnv(process.env, systemRoot) }, (error) => {

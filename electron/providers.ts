@@ -4,6 +4,7 @@ import { userInfo } from "node:os";
 import { delimiter, join } from "node:path";
 import { execFile } from "node:child_process";
 import type { InferenceProviderId, ProviderId, ProviderInfo } from "../shared/ipc";
+import { isSafeAbsolutePathDir } from "../cli/env";
 import { readBoundedResponseJson } from "../shared/http";
 import { buildLoginEnvCommand, buildSafeLoginShellEnv, isQaCredentialsIsolated, isValidProviderId, mergeLoginEnv, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveClaudeCodeGateway, resolveCodexEnvKeyName, resolveSafeLoginShell, resolveTrustedUserHome, validateCustomBaseUrl } from "./ipc-guard";
 import { getSecret, hasRawSecretEntry, setSecret } from "./secrets";
@@ -61,7 +62,7 @@ function codexConfig(path: string): { baseUrl?: string; envKey?: string; model?:
 export function which(bin: string): boolean {
   const exts = process.platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";") : [""];
   for (const dir of (loginEnv().PATH ?? "").split(delimiter)) {
-    if (!dir) continue;
+    if (!isSafeAbsolutePathDir(dir, process.platform)) continue;
     for (const ext of exts) {
       const candidate = join(dir, bin + ext);
       try {

@@ -2,7 +2,7 @@
 # omnisynth for Git Bash and other POSIX shells on Windows. cmd and PowerShell
 # use omnisynth.cmd in the same folder. See that file for what it does.
 set -e
-app="$(unset CDPATH; cd -- "$(dirname -- "$0")/../.." && pwd)/OmniSynth.exe"
+app="$(unset CDPATH; cd -- "$(dirname -- "$0")/../.." && pwd -P)/OmniSynth.exe"
 if [ ! -f "$app" ]; then
   echo "omnisynth: cannot find OmniSynth.exe next to this launcher" >&2
   exit 1

@@ -142,6 +142,14 @@ test("a projects folder reached through a link lists each song once", async () =
   assert.equal(store.openPath(join(linked, "Song.omnisynth")).id, A);
 });
 
+test("a projects folder that is gone gets a plain explanation, and the work is kept", async () => {
+  const { dataDir, folder } = setup();
+  const store = createProjectStore({ dataDir, projectsDir: () => join(folder, "gone") });
+  await assert.rejects(store.save(save("Song", ["a"])), /can’t reach your Music folder/);
+  assert.deepEqual(store.versions(A).map((item) => item.version), ["unsaved"]);
+  assert.deepEqual(store.list(), []);
+});
+
 test("titles become names every system accepts", () => {
   assert.equal(projectFileBase("AC/DC: live?"), "AC-DC- live-");
   assert.equal(projectFileBase("../../etc"), "-..-etc");

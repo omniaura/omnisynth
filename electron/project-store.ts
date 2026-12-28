@@ -135,7 +135,8 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
   /** Under its real name. A linked folder or a Windows short name would make each song look like two. */
   function projectsFolder(): string | undefined {
     const directory = options.projectsDir();
-    return directory && realpathSync.native(directory);
+    if (!directory) return undefined;
+    try { return realpathSync.native(directory); } catch { return undefined; }
   }
 
   function newPath(title: string, json: string): string {

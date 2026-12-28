@@ -55,7 +55,7 @@ export const RETIRED: Readonly<Record<string, string>> = {
   "clap-909": "studio-clap",
   "hat-closed-909": "studio-hat",
   "hat-open-909": "studio-open-hat",
-  "hat-trap": "studio-hat",
+  "hat-trap": "studio-hat-trap",
   "ride-909": "studio-ride",
   "rim-808": "real-rim",
   "perc-glitch": "studio-snap",

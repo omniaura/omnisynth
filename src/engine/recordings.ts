@@ -225,12 +225,18 @@ export async function loadPlayed(sound: RecordedSound, notes: Iterable<PlayedNot
 async function renderSound(sound: StudioName, key: string): Promise<void> {
   const rate = Tone.getContext().sampleRate;
   let bytes = 0;
-  // Loudest first: until the softer versions are ready, these stand in.
-  for (const take of [...takes[sound]].sort((a, b) => b.layer - a.layer)) {
-    const rendered = await renderAside(sound, take.studio!, rate), buffer = toBuffer(rendered);
-    take.loop = rendered.loop;
-    buffers.set(`${rate}:${take.file}`, buffer);
-    bytes += buffer.length * buffer.numberOfChannels * 4;
+  try {
+    // Loudest first: until the softer versions are ready, these stand in.
+    for (const take of [...takes[sound]].sort((a, b) => b.layer - a.layer)) {
+      const rendered = await renderAside(sound, take.studio!, rate), buffer = toBuffer(rendered);
+      take.loop = rendered.loop;
+      buffers.set(`${rate}:${take.file}`, buffer);
+      bytes += buffer.length * buffer.numberOfChannels * 4;
+    }
+  } catch (error) {
+    // Nothing would ever clear a half-made sound away.
+    for (const take of takes[sound]) buffers.delete(`${rate}:${take.file}`);
+    throw error;
   }
   studioBytes.set(key, bytes);
   forgetOldStudioSounds();

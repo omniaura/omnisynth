@@ -103,6 +103,11 @@ try {
   assert.match(await asked("open_project", { id: untitled }), /open “Untitled\.omnisynth” from .*Projects in place of/);
   const version = cli("list_project_versions").split(" ")[0];
   assert.match(await asked("restore_project_version", { version }), /the version of “Ghost Memo” from .* \(\d+ tracks\)/);
+  // The same through the CLI, which asks before the tool runs.
+  assert.throws(() => cli("open_project", { id: untitled, confirm: true }), /Declined/);
+  assert.match(await page.evaluate(() => window.__asked), /bridge client wants to open “Untitled\.omnisynth” from /);
+  assert.throws(() => cli("restore_project_version", { version, confirm: true }), /Declined/);
+  assert.match(await page.evaluate(() => window.__asked), /the version of “Ghost Memo” from /);
   await page.evaluate(() => { window.confirm = window.__confirm; });
 
   // Switching lists while the first is still loading shows the second.

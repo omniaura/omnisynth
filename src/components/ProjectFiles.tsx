@@ -3,6 +3,7 @@ import { errorMessage } from "../../shared/errors";
 import type { ProjectListing, ProjectVersion } from "../../shared/ipc";
 import { listProjects, listVersions, openListedProject, restoreVersion } from "../lib/project-files";
 import { importSongFile, listSongs, loadSong, mayReplaceProject, type SavedSong } from "../lib/songs";
+import { projectHistory } from "../lib/history";
 import { store } from "../stores/app";
 import "./ProjectFiles.css";
 
@@ -29,7 +30,7 @@ export default function ProjectFiles(props: { view: "open" | "versions" | null; 
   const [error, setError] = createSignal("");
 
   async function run(task: () => Promise<unknown>) {
-    if (busy()) return;
+    if (busy() || projectHistory.busy()) return;
     setBusy(true);
     setError("");
     try { await task(); } catch (reason) { setError(plain(reason)); }

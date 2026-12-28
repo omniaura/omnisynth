@@ -146,7 +146,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     }
     if (!stat.isFile()) return "changed";
     if (stat.mtimeMs === record.mtimeMs && stat.size === record.size) return "ours";
-    try { return digest(readRegularFileBounded(record.path, maxBytes).toString("utf8")) === record.hash ? "ours" : "changed"; }
+    try { return digest(readRegularFileBounded(record.path, maxBytes, { noFollow: true }).toString("utf8")) === record.hash ? "ours" : "changed"; }
     catch { return "changed"; }
   }
 
@@ -193,7 +193,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
       if (!existsSync(dirname(record.path))) throw new Error(`The folder with “${basename(record.path)}” is not available.`);
       if (state === "ours") {
         if (now() - record.keptAt >= VERSION_EVERY_MS || tracks < known.tracks) {
-          keepVersion(request.id, readRegularFileBounded(record.path, maxBytes).toString("utf8"));
+          keepVersion(request.id, readRegularFileBounded(record.path, maxBytes, { noFollow: true }).toString("utf8"));
           record.keptAt = now();
         }
         const base = basename(record.path, EXTENSION), wanted = projectFileBase(request.name);
@@ -331,7 +331,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
       const opened = openPath(picked);
       remember({ ...recordFor(opened.id), chat: own });
       // Written over another project's file: that project's page must not pass to this song.
-      if (replaced && replaced.chat !== own && pages.delete(replaced.id)) writePages();
+      if (replaced && (replaced.chat !== own || replaced.hash !== recordFor(opened.id).hash) && pages.delete(replaced.id)) writePages();
     },
 
     /** Projects in the projects folder and any opened from elsewhere, newest first. */
@@ -401,7 +401,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
       if (typeof version !== "string" || (version !== UNSAVED && !VERSION.test(version))) throw new Error("Unknown version.");
       const json = readVersionFile(id, version);
       const record = records.get(id);
-      if (record && onDisk(record) === "ours") keepVersion(id, readRegularFileBounded(record.path, maxBytes).toString("utf8"));
+      if (record && onDisk(record) === "ours") keepVersion(id, readRegularFileBounded(record.path, maxBytes, { noFollow: true }).toString("utf8"));
       return json;
     },
   };

@@ -202,7 +202,8 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
           field.focus();
           field.select();
           try {
-            if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(field.value);
+            // Electron denies the async clipboard, so desktop copies the selection.
+            if (web && navigator.clipboard?.writeText) await navigator.clipboard.writeText(field.value);
             else if (!document.execCommand("copy")) throw new Error("Copy unavailable");
             setMessage("Copied link");
           } catch {

@@ -174,6 +174,17 @@ test("a published page stays with its project, through a rename, a new file and 
   store.noteCopy(join(folder, "Other.omnisynth"), CHAT);
   assert.equal(store.page(B), null);
 
+  // The same holds when neither song has a chat. Writing back the same song keeps its page.
+  const plain = join(folder, "Plain.omnisynth");
+  writeFileSync(plain, song("Plain", ["p"]));
+  const { id } = store.openPath(plain);
+  store.setPage(id, { ...page, shareId: "plain" });
+  store.noteCopy(plain, undefined);
+  assert.equal(store.page(id)?.shareId, "plain");
+  writeFileSync(plain, song("New name", ["a", "b"]));
+  store.noteCopy(plain, undefined);
+  assert.equal(store.page(id), null);
+
   store.forgetPage("abc");
   assert.equal(make().page(A), null);
   assert.throws(() => store.setPage(A, { ...page, shareId: "../x" }), /Unknown published page/);

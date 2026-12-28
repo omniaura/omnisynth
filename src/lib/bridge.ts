@@ -19,6 +19,7 @@ export function confirmBridgeToolCall(
   name: string,
   args: Record<string, unknown>,
   confirmFn?: (message: string) => boolean,
+  target?: string,
 ): void {
   if (name === "record_audio") {
     if (confirmFn?.("Another app on this computer wants OmniSynth to record from your microphone. Allow it?")) return;
@@ -54,7 +55,7 @@ export function confirmBridgeToolCall(
     // Reject invalid or oversized links before rendering any blocking native confirmation dialog.
     parseProjectLink(args.link);
   }
-  if (!confirmProjectTool(name, args, confirmFn, "An external bridge client")) {
+  if (!confirmProjectTool(name, args, confirmFn, "An external bridge client", target)) {
     throw new Error("Declined in OmniSynth: the user did not approve this project action.");
   }
 }
@@ -270,20 +271,24 @@ export function installBridgeHandlers(): () => void {
             throw new Error("OmniSynth is generating; tool calls are accepted when the current run finishes.");
           }
           await engine.init();
-          // Re-check after awaiting `engine.init()` so a concurrent `generate()` that started
+          const toolName = call.name ?? "";
+          const toolArgs = (call.args as Record<string, unknown>) ?? {};
+          // Name the file or version in the prompt, not only its id.
+          const chosen = toolName === "open_project" ? toolArgs.id : toolName === "restore_project_version" ? toolArgs.version : undefined;
+          const target = toolArgs.confirm === true && typeof chosen === "string" && chosen.trim()
+            ? await (await import("./project-files")).describeTarget(toolName, chosen) : undefined;
+          // Re-check after awaiting so a concurrent `generate()` that started
           // during initialization is never overlapped by an unserialized `evaluate_strudel`.
           if (externalGeneratePending > 0 || store.running() !== "idle") {
             throw new Error("OmniSynth is generating; tool calls are accepted when the current run finishes.");
           }
-          const toolName = call.name ?? "";
-          const toolArgs = (call.args as Record<string, unknown>) ?? {};
           let bridgeProjectActionApproved = false;
           confirmBridgeToolCall(toolName, toolArgs, (prompt) => {
             const approved =
               typeof window !== "undefined" && typeof window.confirm === "function" && window.confirm(prompt) === true;
             bridgeProjectActionApproved = approved;
             return approved;
-          });
+          }, target);
           const execPromise = executeTool(toolName, toolArgs, {
             ...toolContext,
             confirmProjectTool: () => bridgeProjectActionApproved,

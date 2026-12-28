@@ -29,6 +29,7 @@ const tool = (name, args = {}) => page.evaluate(([name, args]) => window.__omnis
 const saved = () => page.locator('[data-testid="save-status"][data-state="saved"]').waitFor();
 const cli = (name, args = {}) => execFileSync("node", ["cli/omnisynth.mjs", "call", name, "--args", JSON.stringify(args)], { env, encoding: "utf8" }).trim();
 const volume = (value) => page.evaluate((value) => window.__omnisynth.tools("update_track", { id: "kick", volume: value }), value);
+const tuning = (value) => [value?.system, value?.a4Hz];
 const kick = (project) => project.tracks.find((track) => track.id === "kick").volume;
 
 try {
@@ -72,8 +73,14 @@ try {
   assert.equal(kick(read("Ghost Memo.omnisynth")), -12);
   assert.equal(read("Untitled.omnisynth").tracks.length, 0, "the new project kept its own undo");
 
+  // A song's tuning is part of it: saved, kept in versions, and there after a quit and a crash.
+  await tool("set_tuning", { system: "19-edo", a4Hz: 432 });
+  await page.waitForTimeout(1500);
+  assert.deepEqual(tuning(read("Ghost Memo.omnisynth").tuning), ["19-edo", 432]);
+
   // Clearing a song by mistake: the full one is still among its versions.
   await page.evaluate(() => { const { engine } = window.__omnisynth; for (const id of [...engine.tracks.keys()].slice(1)) engine.removeTrack(id); });
+  await tool("set_tuning", { system: "12-tet", a4Hz: 440 });
   await tool("update_track", { id: "kick", volume: -13 });
   await page.waitForTimeout(1500);
   assert.equal(read("Ghost Memo.omnisynth").tracks.length, 1);
@@ -86,6 +93,7 @@ try {
   await page.waitForFunction(() => window.__omnisynth.engine.tracks.size > 1);
   await page.waitForTimeout(1500);
   assert.ok(read("Ghost Memo.omnisynth").tracks.length > 1, "the restored song is saved in the same file");
+  assert.deepEqual(tuning(read("Ghost Memo.omnisynth").tuning), ["19-edo", 432], "an earlier version brings its tuning back");
   assert.match(cli("list_project_versions"), /"Ghost Memo", 1 tracks/);
 
   // Someone approving another app's request sees which song they would get.
@@ -134,10 +142,12 @@ try {
   await launch();
   await page.waitForFunction(() => window.__omnisynth.engine.tracks.has("kick"));
   assert.equal(JSON.parse(await tool("project_status")).fileName, "Ghost Memo.omnisynth", "the same project is open again");
+  assert.deepEqual(tuning(await page.evaluate(() => window.__omnisynth.engine.tuning)), ["19-edo", 432], "the tuning is there after a quit");
   await openStudio(page);
 
   // The app dies just after an edit. Browser storage would still be seconds from reaching the disk.
   await volume(-15);
+  await tool("set_tuning", { a4Hz: 442 });
   await page.waitForTimeout(700);
   const gone = new Promise((resolve) => app.process().once("exit", resolve));
   app.process().kill("SIGKILL");
@@ -146,6 +156,7 @@ try {
   await launch();
   await page.waitForFunction(() => window.__omnisynth.engine.tracks.has("kick"));
   const recovered = await page.evaluate(() => window.__omnisynth.engine.trackMixValue("kick", "volume"));
+  assert.deepEqual(tuning(await page.evaluate(() => window.__omnisynth.engine.tuning)), ["19-edo", 442], "a crash keeps the last tuning");
   console.log(`after the crash the file had ${afterCrash} dB and the app reopened with ${recovered} dB`);
 
   // Changed by something else while closed: that is what opens.

@@ -3,7 +3,7 @@ import type { Attachment, ProviderId } from "../../shared/ipc";
 import { isSafeCssColor, sanitizeAttachmentMime, sanitizeImageMime } from "../../shared/sanitize";
 import { store } from "../stores/app";
 import { bridge } from "../agent/client";
-import { cancelRun, runGenerate, resolveModel } from "../lib/run";
+import { cancelRun, effectiveTier, runGenerate, resolveModel } from "../lib/run";
 import { audioIsSendable, hearsAudio, type Brief } from "../agent/perceive";
 import Microphone from "./Microphone";
 import { setShowFeedback } from "../lib/feedback";
@@ -196,7 +196,9 @@ export default function Composer() {
   const [listener] = createResource(
     () => {
       if (agent() || !audioIsSendable(store.attachments())) return false;
-      const { provider, model } = resolveModel("orchestrate");
+      // The same balance limit the run applies, or this could describe a model that is never used.
+      const tier = effectiveTier(store.settings.orchestrateProvider === "ditto" ? store.credits()?.balance : null);
+      const { provider, model } = resolveModel("orchestrate", tier);
       return `${provider}\n${model}`;
     },
     async (key) => {

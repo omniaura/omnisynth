@@ -206,9 +206,8 @@ export async function runGenerate(input?: {
     // A producer that can hear gets the recording itself: a brief in between only loses detail.
     const direct = !agent && audioIsSendable(attachments) && await hearsAudio(provider as ProviderId, model);
     if (handle.cancelled) throw new Error("cancelled");
-    if (!agent && !direct && !wantsPerceive && attachments.some((a) => a.kind === "audio")) {
-      throw new Error(`${model || provider} can't use this audio directly. Turn perception back on in Settings, or pick a producer model that accepts audio and attach WAV or MP3.`);
-    }
+    const audioRefused = () => new Error(`${model || provider} can't use this audio directly. Turn perception back on in Settings, or pick a producer model that accepts audio and attach WAV or MP3.`);
+    if (!agent && !direct && !wantsPerceive && attachments.some((a) => a.kind === "audio")) throw audioRefused();
     const describeAttachments = async () => {
       store.setRunning("perceiving");
       const { provider, model } = resolveModel("perceive", perceiveTier, attachments);
@@ -220,11 +219,9 @@ export async function runGenerate(input?: {
       if (handle.cancelled) throw new Error("cancelled");
       store.setRunning("orchestrating");
     };
-    if (direct) {
-      // An earlier brief describes something else.
-      brief = null;
-      if (!input) store.setBrief(null);
-    } else if (wantsPerceive) await describeAttachments();
+    // An earlier brief describes something else.
+    if (direct) brief = null;
+    else if (wantsPerceive) await describeAttachments();
 
     assertApprovedProvider();
     if (!model && !agent) throw new Error(`No model selected for ${provider}; pick a producer model in Settings.`);
@@ -247,9 +244,12 @@ export async function runGenerate(input?: {
       if (attached) store.pushLog({ type: "status", text: `${model} is listening to your audio directly…` });
       try {
         summary = await orchestrate({ ...shared, brief, attached, maxTurns });
+        // Dropped only now, so a failed run leaves the artist's brief alone.
+        if (direct && !input) store.setBrief(null);
       } catch (error) {
         // Some accounts and endpoints refuse audio even though the model supports it.
-        if (!attached || acted || !wantsPerceive || handle.cancelled || !isAudioRejected(errorMessage(error))) throw error;
+        if (!attached || acted || handle.cancelled || !isAudioRejected(errorMessage(error))) throw error;
+        if (!wantsPerceive) throw audioRefused();
         store.pushLog({ type: "status", text: `${model} could not take the audio here. Describing it first instead…` });
         await describeAttachments();
         assertApprovedProvider();

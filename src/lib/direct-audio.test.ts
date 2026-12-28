@@ -42,6 +42,20 @@ test("the provider's model list decides for other models, and beats the name", a
   });
 });
 
+test("the browser build keeps the audio flag from the provider's model list", async () => {
+  const globals = globalThis as { window?: unknown; fetch: typeof fetch };
+  const before = { window: globals.window, fetch: globals.fetch };
+  globals.window = {};
+  globals.fetch = (async () => Response.json({ data: [{ id: "acme/listener", architecture: { input_modalities: ["text", "audio"] } }] })) as unknown as typeof fetch;
+  try {
+    assert.equal(await hearsAudio("openrouter", "acme/listener"), true);
+  } finally {
+    globals.fetch = before.fetch;
+    if (before.window === undefined) delete globals.window;
+    else globals.window = before.window;
+  }
+});
+
 test("only WAV and MP3 go direct, and one other format holds the whole message back", () => {
   const wav = file("audio", "audio/wav");
   assert.equal(audioIsSendable([wav, file("audio", "audio/mpeg"), file("image", "image/png")]), true);

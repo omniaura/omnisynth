@@ -91,8 +91,13 @@ try {
   }));
   assert.ok(saved.includes("Heard the rhythm.") && !saved.includes("input_audio"));
   // An endpoint that refuses audio falls back to a brief.
-  await page.evaluate(() => window.__omnisynth.store.updateSettings({ skipPerceive: false }));
+  // With perception off there is nothing to fall back to: explain, and keep the brief.
   await app.evaluate(() => { globalThis.refuseAudio = true; });
+  await page.evaluate((title) => window.__omnisynth.store.setBrief({ title, mood: [], genre: [], references: [], sound_palette: [], visual_palette: [] }), "Kept");
+  assert.equal((await sendClip()).length, 1);
+  assert.equal(await page.evaluate(() => window.__omnisynth.store.brief()?.title), "Kept");
+  assert.match(await page.evaluate(() => window.__omnisynth.store.log().findLast(e => e.type === "error")?.text ?? ""), /Turn perception back on in Settings/);
+  await page.evaluate(() => window.__omnisynth.store.updateSettings({ skipPerceive: false }));
   const refused = await sendClip();
   assert.deepEqual(refused.map(r => r.model), ["google/gemini-4-neon", "google/gemini-3.5-flash-lite", "google/gemini-4-neon"]);
   assert.equal(audioParts(refused[2]).length, 0);

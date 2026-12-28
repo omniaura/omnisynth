@@ -24,10 +24,10 @@ export function cleanTitle(value: unknown): string {
 const editingTitle = () => typeof document !== "undefined" && document.activeElement?.classList?.contains("song-name") === true;
 
 /** Title a song nobody has named. Returns false, changing nothing, when someone has. */
-export function autoTitle(value: unknown): boolean {
+export function autoTitle(value: unknown, placeholder = false): boolean {
   const title = cleanTitle(value);
   if (!title || !store.needsTitle() || editingTitle() || projectHistory.busy()) return false;
-  store.setSongName(title);
+  store.setSongName(title, true, placeholder);
   return true;
 }
 

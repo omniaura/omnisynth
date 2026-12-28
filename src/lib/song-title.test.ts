@@ -22,12 +22,14 @@ let requests: ChatRequest[] = [];
 let briefTitle = "";
 let beforeBrief = () => {};
 let toolTitle: Record<string, unknown> | undefined;
+let musicTool = false;
 
 beforeEach(() => {
   requests = [];
   briefTitle = "Laminate Cathedral";
   beforeBrief = () => {};
   toolTitle = undefined;
+  musicTool = false;
   engine.init = async () => {};
   Object.assign(conversation, { begin: async () => {}, finish: async () => {}, context: async () => [], messages: () => {}, event: () => {} });
   const say = (message: unknown) => ({ message }) as ChatResponse;
@@ -39,6 +41,7 @@ beforeEach(() => {
       requests.push(request);
       if (!request.tools) { beforeBrief(); return say({ role: "assistant", content: briefJson(briefTitle) }); }
       if (toolTitle && request.messages.at(-1)?.role !== "tool") return call("set_song_title", toolTitle);
+      if (musicTool && request.messages.at(-1)?.role !== "tool") return call("add_track", { id: "title-qa", name: "Kick", instrument: "synth", subdivision: "16n", notes: '["C3",null]' });
       return call("done", { summary: "Done." });
     } },
   } };
@@ -101,6 +104,25 @@ test("a text prompt has no brief, so the producer is asked for a title", async (
   await generate("make it faster");
   assert.equal(asked(), false);
   assert.equal(store.songName(), "Glass Harbor");
+});
+
+test("music the producer left untitled is named after the prompt until a real title arrives", async () => {
+  // There is no audio context here; the tool only has to succeed.
+  const addTrack = engine.addTrack;
+  engine.addTrack = ((track: { id: string; instrument: string }) => ({ ...track, stepCount: 2, pattern: { subdivision: "16n" }, fx: [] })) as never;
+  musicTool = true;
+  try { await generate("make me a slow track"); } finally { engine.addTrack = addTrack; }
+  assert.equal(store.songName(), "A slow track");
+  assert.equal(store.needsTitle(), true);
+  toolTitle = { title: "Glass Harbor" };
+  musicTool = false;
+  await generate("make it faster");
+  assert.equal(store.songName(), "Glass Harbor");
+});
+
+test("a question leaves the song untitled", async () => {
+  await generate("what is reverb?");
+  assert.equal(store.songName(), "Untitled");
 });
 
 test("a placeholder made from the prompt gives way to a title, but not once the artist keeps it", () => {

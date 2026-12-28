@@ -116,6 +116,9 @@ export function titleFrom(prompt: string): string {
 
 const STARTER_NOTE = `A placeholder groove began playing the moment the artist pressed Send, only so they had something to hear at once. Its tracks are in the song state. Turn it into what they asked for: change the tempo and key, and replace, rework or remove its parts one at a time so the music never stops. Nothing generic from the placeholder should be left by the end.`;
 
+/** Tools that put music into an empty song. A question never uses them. */
+const MUSIC_TOOLS = new Set(["add_track", "evaluate_strudel", "play_studio", "studio_brief", "play_starter"]);
+
 export function cancelRun(): void {
   activeHandle?.cancel();
 }
@@ -220,7 +223,9 @@ export async function runGenerate(input?: {
     if (!model && !agent) throw new Error(`No model selected for ${provider}; pick a producer model in Settings.`);
     if (!agent) store.pushLog({ type: "status", text: `Producing with ${model || provider} (${tier})…` });
     const history = input ? [] : await conversation.context();
+    let madeMusic = false;
     const onEvent = (event: RunEvent) => {
+      if (event.type === "tool_result" && event.ok && MUSIC_TOOLS.has(event.tool ?? "")) madeMusic = true;
       if (thread === chats.selected()) return store.pushLog(event);
       // A confirmed project tool just changed the active project. Keep its
       // result on the original turn and stop before executing another call.
@@ -230,6 +235,8 @@ export async function runGenerate(input?: {
     };
     const shared = { provider: provider as ProviderId, model, prompt, brief, ctx: toolContext, onEvent, handle, history, allowHistory: !input, note: [note, store.needsTitle() ? TITLE_NOTE : ""].filter(Boolean).join("\n\n"), onMessages: conversation.messages };
     summary = agent ? await produceWithAgent({ ...shared, attachments }) : await orchestrate({ ...shared, maxTurns });
+    // Last resort when the producer made music without titling it. Still a placeholder, so the next prompt asks again.
+    if (madeMusic && thread === chats.selected()) autoTitle(titleFrom(prompt), true);
     if (!store.log().some((event) => (event.type === "done" || event.type === "assistant") && event.text === summary)) store.pushLog({ type: "assistant", text: summary });
     void bridge()?.ditto.credits().then((c) => store.setCredits(c)).catch(() => undefined);
     store.setStatus("");

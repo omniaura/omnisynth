@@ -19,7 +19,8 @@ the app does not silently discard the message's durability guarantee.
 
 An untitled song is titled by the first prompt that asks for music. When
 attachments produce a brief, the song takes the brief's title; otherwise the
-producer picks one with `set_song_title`. A title the artist typed, saved or
+producer picks one with `set_song_title`. If it makes music without a title, the
+prompt's own words stand in until a later turn supplies one. A title the artist typed, saved or
 opened is never replaced unless they ask. Undo restores the previous title.
 
 External bridge jobs receive the supplied prompt and current song. They do not

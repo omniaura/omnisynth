@@ -91,6 +91,8 @@ try {
   const newProject = async () => {
     await page.getByRole("button", { name: "New", exact: true }).click();
     await page.locator(".projects").getByText("Working…").waitFor({ state: "hidden" });
+    // The old song's view, prompt included, is replaced a moment later. Only a song can be exported.
+    await page.getByTestId("export").waitFor({ state: "detached" });
   };
   // The first thing a new person does, with no AI connected: ask for music and touch it.
   await openMenu(page, "more-menu");

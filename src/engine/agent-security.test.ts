@@ -712,6 +712,9 @@ describe("renderer settings, model resolution, song persistence, and tool guards
 
       // End-to-end bridge dispatch through installBridgeHandlers() must enforce user confirmation.
       let onCallHandler: ((call: unknown) => Promise<unknown>) | null = null;
+      assert.match(formatProjectToolConfirm("open_project", { id: "abc", confirm: true }, "Producer", "“Night\u202e.omnisynth” from /Music") ?? "", /open “Night\.omnisynth” from \/Music in place/);
+      assert.match(formatProjectToolConfirm("open_project", { id: "abc\u202e", confirm: true }) ?? "", /open "abc" in place/);
+      assert.match(formatProjectToolConfirm("restore_project_version", { version: "123", confirm: true }) ?? "", /with "123"/);
       let confirmPrompt = "";
       (globalThis as Record<string, unknown>).window = {
         confirm: (msg: string) => {

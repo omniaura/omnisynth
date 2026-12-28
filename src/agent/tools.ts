@@ -54,15 +54,18 @@ export function formatProjectToolConfirm(
   name: string,
   args: Record<string, unknown>,
   actor = "Producer",
+  target?: string,
 ): string | null {
+  // The full id or version stands in when there is no better name for it.
+  const chosen = (key: string) => (target ?? `"${String(args[key] ?? "")}"`).replace(CONFIRM_CONTROL_AND_BIDI_RE, "");
   if (name === "new_project" && args.confirm === true) {
     return `${actor} wants to start a new empty project and replace the current project. Continue? You can undo to return to it.`;
   }
   if (name === "open_project" && args.confirm === true) {
-    return `${actor} wants to open another saved project in place of the current one. Continue? You can undo to return to it.`;
+    return `${actor} wants to open ${chosen("id")} in place of the current project. Continue? You can undo to return to it.`;
   }
   if (name === "restore_project_version" && args.confirm === true) {
-    return `${actor} wants to replace the current song with an earlier version. Continue? You can undo to return to it.`;
+    return `${actor} wants to replace the current song with ${chosen("version")}. Continue? You can undo to return to it.`;
   }
   if (name === "load_song" && args.confirm === true) {
     const rawKey = typeof args.key === "string" ? args.key.trim() : "";
@@ -122,8 +125,9 @@ export function confirmProjectTool(
   args: Record<string, unknown>,
   confirmFn?: (message: string) => boolean,
   actor = "Producer",
+  target?: string,
 ): boolean {
-  const prompt = formatProjectToolConfirm(name, args, actor);
+  const prompt = formatProjectToolConfirm(name, args, actor, target);
   if (!prompt) return true;
   if (confirmFn) return confirmFn(prompt) === true;
   if (typeof window !== "undefined" && typeof window.confirm === "function") return window.confirm(prompt) === true;
@@ -635,15 +639,17 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     return projects.paste(args.link, ctx.projectToolActor === "Producer");
   }
   if (PROJECT_FILE_TOOLS.has(name)) {
+    const files = await import("../lib/project-files");
     const needs = name === "open_project" ? "id" : name === "restore_project_version" ? "version" : null;
     if (needs) {
       if (typeof args[needs] !== "string" || !args[needs].trim()) return `Error: ${needs} required`;
       if (args.confirm !== true) return "Error: confirm=true required to replace the current song";
-      if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor)) {
+      const target = await files.describeTarget(name, args[needs]);
+      if (!confirmProjectTool(name, args, ctx.confirmProjectTool, ctx.projectToolActor, target)) {
         return "Error: Declined in OmniSynth: the user did not approve this project action.";
       }
     }
-    return (await import("../lib/project-files")).runProjectFileTool(name, args, ctx.projectToolActor === "Producer");
+    return files.runProjectFileTool(name, args, ctx.projectToolActor === "Producer");
   }
   if (name === "load_song") {
     if (typeof args.key !== "string" || !args.key.trim()) return "Error: song key required";

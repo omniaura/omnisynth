@@ -68,6 +68,18 @@ export async function restoreVersion(version: string, fromProducer = false): Pro
   });
 }
 
+/** What a caller is about to put in place of the current song, in the words a person knows it by. */
+export async function describeTarget(tool: string, id: string): Promise<string> {
+  if (tool === "open_project") {
+    const found = (await listProjects()).find((item) => item.id === id);
+    if (!found) throw new Error("That project is no longer in the list.");
+    return `“${found.fileName}” from ${found.folder}`;
+  }
+  const found = (await listVersions()).find((item) => item.version === id);
+  if (!found) throw new Error("That version is no longer in the list.");
+  return `the version of “${found.name}” from ${new Date(found.savedAt).toLocaleString()} (${found.tracks} tracks)`;
+}
+
 export async function runProjectFileTool(name: string, args: Record<string, unknown>, fromProducer: boolean): Promise<string> {
   switch (name) {
     case "project_status": return JSON.stringify(await projectStatus());

@@ -88,6 +88,23 @@ try {
   assert.ok(read("Ghost Memo.omnisynth").tracks.length > 1, "the restored song is saved in the same file");
   assert.match(cli("list_project_versions"), /"Ghost Memo", 1 tracks/);
 
+  // Someone approving another app's request sees which song they would get.
+  const untitled = /^Untitled\.omnisynth \[id: ([^\]]+)/m.exec(cli("list_projects"))[1];
+  await page.evaluate(() => { window.__confirm = window.confirm; window.confirm = (message) => { window.__asked = message; return false; }; });
+  const asked = async (name, args) => { const answer = await tool(name, { ...args, confirm: true }).catch(String); assert.match(answer, /Declined/); return page.evaluate(() => window.__asked); };
+  assert.match(await asked("open_project", { id: untitled }), /open “Untitled\.omnisynth” from .*Projects in place of/);
+  const version = cli("list_project_versions").split(" ")[0];
+  assert.match(await asked("restore_project_version", { version }), /the version of “Ghost Memo” from .* \(\d+ tracks\)/);
+  await page.evaluate(() => { window.confirm = window.__confirm; });
+
+  // Switching lists while the first is still loading shows the second.
+  const choose = (...actions) => app.evaluate(({ BrowserWindow }, actions) => { for (const action of actions) BrowserWindow.getAllWindows()[0].webContents.send("project:action", action); }, actions); // As the File menu does.
+  await choose("open", "versions");
+  await panel.getByRole("heading", { name: "Earlier versions" }).waitFor();
+  await panel.getByText("Ghost Memo · 1 track", { exact: true }).waitFor();
+  await choose("versions", "open");
+  await panel.getByText("Untitled", { exact: true }).waitFor();
+
   // A library song from before autosave is still reachable.
   await page.evaluate(() => { const { version, ...song } = { version: 3, name: "Old library song", timestamp: 1, bpm: 90, tracks: [], sections: [], arrangement: [] }; localStorage.setItem("omnisynth.song.old", JSON.stringify({ version, ...song })); localStorage.setItem("omnisynth.songs", JSON.stringify(["omnisynth.song.old"])); });
   await page.keyboard.press("Escape");

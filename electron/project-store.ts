@@ -209,6 +209,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     const request = value as ProjectSaveRequest;
     if (!request || typeof request.id !== "string" || !ID.test(request.id)) throw new Error("Unknown project.");
     if (typeof request.name !== "string" || typeof request.json !== "string") throw new Error("A project needs a name and its song.");
+    if (Buffer.byteLength(request.json) > maxBytes) throw new Error("This song is larger than 16 MB, the most a project file can hold.");
     return { id: request.id, name: request.name, json: request.json, chat: typeof request.chat === "string" && CHAT.test(request.chat) ? request.chat : undefined };
   }
 

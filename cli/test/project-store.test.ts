@@ -126,6 +126,10 @@ test("lists the folder and rejects unknown ids and bad projects", async () => {
   assert.throws(() => store.open(B), /no longer in the list/);
   assert.throws(() => store.save({ ...save("x", []), id: "../../x" }), /Unknown project/);
   await assert.rejects(store.save({ ...save("x", [], B), json: "{}" }), /v3 project/);
+  const huge = { ...save("x", [], B), json: `"${"é".repeat(8.5 * 1024 * 1024)}"` };
+  assert.throws(() => store.save(huge), /16 MB/);
+  assert.throws(() => store.saveNow(huge), /16 MB/);
+  assert.deepEqual(store.versions(B).map((item) => item.version), [], "an oversized song is not written anywhere");
 });
 
 test("a projects folder reached through a link lists each song once", async () => {

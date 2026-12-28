@@ -15,6 +15,7 @@ const when = (time: number) => {
   return `${date.toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" })}, ${clock}`;
 };
 const title = (fileName: string) => fileName.replace(/\.omnisynth(?:\.json)?$|\.json$/i, "");
+const plain = (reason: unknown) => errorMessage(reason).replace(/^Error invoking remote method '[^']*': (?:Error: )?/, "");
 const parts = (count: number) => count === 1 ? "1 track" : `${count} tracks`;
 
 /** Every saved project, or the earlier versions of the open one. */
@@ -24,24 +25,36 @@ export default function ProjectFiles(props: { view: "open" | "versions" | null; 
   const [songs, setSongs] = createSignal<SavedSong[]>([]);
   const [versions, setVersions] = createSignal<ProjectVersion[]>([]);
   const [busy, setBusy] = createSignal(false);
+  const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal("");
 
   async function run(task: () => Promise<unknown>) {
     if (busy()) return;
     setBusy(true);
     setError("");
-    try { await task(); } catch (reason) { setError(errorMessage(reason).replace(/^Error invoking remote method '[^']*': (?:Error: )?/, "")); }
+    try { await task(); } catch (reason) { setError(plain(reason)); }
     finally { setBusy(false); }
   }
+  let shown = 0;
   createEffect(on(() => props.view, (view) => {
+    // The menu can switch lists while one is loading. Only the latest may fill the dialog.
+    const turn = ++shown;
     if (!view) { if (dialog.open) dialog.close(); return; }
     setProjects([]); setSongs([]); setVersions([]);
     if (!dialog.open) dialog.showModal();
-    void run(async () => {
-      if (view === "versions") { setVersions(await listVersions()); return; }
+    setError("");
+    setLoading(true);
+    const load = async () => {
+      if (view === "versions") {
+        const found = await listVersions();
+        if (turn === shown) setVersions(found);
+        return;
+      }
       setSongs(listSongs());
-      setProjects(await listProjects());
-    });
+      const found = await listProjects();
+      if (turn === shown) setProjects(found);
+    };
+    void load().catch((reason) => { if (turn === shown) setError(plain(reason)); }).finally(() => { if (turn === shown) setLoading(false); });
   }));
   const replace = (open: () => Promise<unknown>) => run(async () => {
     if (!(await mayReplaceProject())) return;
@@ -66,7 +79,7 @@ export default function ProjectFiles(props: { view: "open" | "versions" | null; 
             </button>
           </li>}</For>
         </Show>
-        <Show when={!busy() && !projects().length && !songs().length}><li class="project-files-empty">Your projects appear here once you make some sound.</li></Show>
+        <Show when={!loading() && !projects().length && !songs().length}><li class="project-files-empty">Your projects appear here once you make some sound.</li></Show>
       </ul>
     </>}>
       <h2>Earlier versions</h2>
@@ -77,7 +90,7 @@ export default function ProjectFiles(props: { view: "open" | "versions" | null; 
             <strong>{when(item.savedAt)}{item.version === "unsaved" ? " · could not be saved to the file" : ""}</strong><small>{item.name} · {parts(item.tracks)}</small>
           </button>
         </li>}</For>
-        <Show when={!busy() && !versions().length}><li class="project-files-empty">No earlier versions yet. They build up as you work.</li></Show>
+        <Show when={!loading() && !versions().length}><li class="project-files-empty">No earlier versions yet. They build up as you work.</li></Show>
       </ul>
     </Show>
     <Show when={error()}><p class="error" role="alert">{error()}</p></Show>

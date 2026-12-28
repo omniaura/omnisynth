@@ -17,7 +17,7 @@ export interface PartLevel {
 }
 
 export interface MixIssue {
-  id: "silent" | "quiet" | "peaky" | "clipping" | "dull" | "harsh" | "muddy" | "narrow" | "phasey" | "rumble" | "missing-part";
+  id: "silent" | "quiet" | "peaky" | "clipping" | "dull" | "harsh" | "hollow" | "muddy" | "narrow" | "phasey" | "rumble" | "missing-part";
   problem: string;
   fix: string;
 }
@@ -51,6 +51,7 @@ const STRUDEL_FIX: Record<MixIssue["id"], string> = {
   peaky: "lower the kick's .gain() a little, shorten its attack layer, then raise every other part",
   dull: "raise .lpf() on the hook, keys and hats, add a quiet high-passed white-noise hat with .hpf(7900), and give the kick and snare a short noise click",
   harsh: "lower the .gain() or .lpf() of the brightest hook or hat",
+  hollow: "raise .lpf() or .gain() a little on the hook and keys, so 2–5 kHz comes back",
   muddy: "add .hpf(180) to the keys and hook, so only the bass and kick live below that",
   narrow: "keep kick, snare and bass centred. Play the keys and hook as two copies detuned by .add(note(.08)) and .add(note(-.08)) with .pan(.2) and .pan(.8), and pan the hats per step",
   phasey: "bring the widest .pan() values closer to .5",
@@ -99,6 +100,8 @@ export function mixNotes(channels: Float32Array[], sampleRate: number, parts: Pa
   }).sort((a, b) => (b.levelDb ?? -999) - (a.levelDb ?? -999));
 
   const issues: MixIssue[] = [];
+  /** The two parts with the most energy in a band. */
+  const strongest = (band: number) => names([...parts].filter((part) => part.power[band] > 0).sort((a, b) => b.power[band] - a.power[band]).slice(0, 2));
   if (loud.truePeakDb > 0) issues.push({ id: "clipping", problem: `peaks reach ${loud.truePeakDb} dBTP and will distort`, fix: "turn the loudest part down, or end the master chain with a limiter at -1" });
 
   const lift = -15 - loud.integratedLufs;
@@ -129,7 +132,9 @@ export function mixNotes(channels: Float32Array[], sampleRate: number, parts: Pa
       fix: `first remove low-pass filters that are there for tone rather than space, starting with hats, snare and claps. ${bright.length ? `Raise ${names(bright)} 2–4 dB. ` : "No part carries the top: add or brighten hats, a shaker or a ride. "}${dull.length ? `Darkest parts: ${names(dull)}; open one of them up. ` : ""}Only then add master eq high +1 to +2`,
     });
   } else if (topDb > -6 && shape.harshDb > 4) {
-    issues.push({ id: "harsh", problem: `harsh: 2–5 kHz is ${shape.harshDb} dB over a balanced mix`, fix: "lower the brightest lead or hat 2–3 dB, or cut its eq high" });
+    issues.push({ id: "harsh", problem: `harsh: 2–5 kHz is ${shape.harshDb} dB over a balanced mix`, fix: `${strongest(3) ? `most of it is ${strongest(3)}: lower that part 2 dB or cut` : "lower the brightest lead 2 dB, or cut"} its eq there by 2–3 dB at most, then check again. Do not cut the master` });
+  } else if (presenceDb !== null && presenceDb < -25 && topDb - presenceDb > 10) {
+    issues.push({ id: "hollow", problem: `hollow: 2–5 kHz is ${-presenceDb} dB under the mids (clear mixes are around 16 to 20), so the parts lose their detail`, fix: "undo part of the eq or low-pass cuts between 1.5 and 5 kHz on the lead, chords and master, 3 dB at a time" });
   }
   if (shape.mudDb > 4) {
     issues.push({ id: "muddy", problem: `muddy: 200–500 Hz is ${shape.mudDb} dB over a balanced mix`, fix: "high-pass chords, pads and leads near 150–200 Hz, and let only the bass and kick live below that" });

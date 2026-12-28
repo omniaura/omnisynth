@@ -16,6 +16,8 @@ export interface Listener { provider: ProviderId; model: string }
 
 /** Measured passes a run may be held for. The last one is not checked again. */
 const MAX_HELD_PASSES = 2;
+/** Renders per run. More passes tend to chase numbers in circles. */
+const MAX_CHECKS = 3;
 /** Listening costs credits, so a run listens at most this often, whoever asks. */
 const MAX_LISTENS = 2;
 const TONE_SECONDS = 16;
@@ -91,6 +93,7 @@ export class MixCheck {
   private changed = false;
   private held = 0;
   private listens = 0;
+  private checks = 0;
   constructor(private readonly opts: MixCheckOptions) {}
 
   /** A tool changed the song since the last check. */
@@ -102,6 +105,8 @@ export class MixCheck {
     const request = mixCheckRequest(this.opts.song());
     if (!desktop?.files?.checkMix) throw new Error("the mix check needs the OmniSynth desktop app");
     if (!request) throw new Error("there is nothing to check yet");
+    if (this.checks >= MAX_CHECKS) return { good: true, text: "This song has been checked enough. Keep the best version and call done." };
+    this.checks++;
     this.opts.onStatus?.("Checking the mix…");
     const result = await desktop.files.checkMix(request);
     if (!result) throw new Error("the mix check is unavailable here");
@@ -132,7 +137,7 @@ export class MixCheck {
       const { text, good } = await this.run(this.held === 0);
       if (good || this.opts.cancelled?.()) return null;
       this.held++;
-      return `Not finished yet. The song was rendered and checked:\n\n${text}\n\nFix what matters with small edits, keeping everything the artist asked for (skip a point that would undo a lo-fi, dark, mono or sparse sound they wanted). Then call done again.`;
+      return `Not finished yet. The song was rendered and checked:\n\n${text}\n\nFix what matters with small edits, all in one step, keeping everything the artist asked for (skip a point that would undo a lo-fi, dark, mono or sparse sound they wanted). Then call done again.`;
     } catch (error) {
       console.warn("mix check skipped:", errorMessage(error));
       return null;

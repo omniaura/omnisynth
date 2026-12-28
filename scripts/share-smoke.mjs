@@ -1,0 +1,90 @@
+// Opens a shared song the way a friend would: on a phone, from a link, then sends a changed one back.
+// Needs `bun run build:web`. Usage: node scripts/share-smoke.mjs [output folder]
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { createServer } from "node:http";
+import { extname, join } from "node:path";
+import { chromium } from "playwright-core";
+import { fromLink, projectLink } from "../shared/project.ts";
+
+const out = process.argv[2] || ".tmp/share-qa";
+mkdirSync(out, { recursive: true });
+const steps = (marks, step) => [...marks].map((mark) => mark === "x" ? step : { rest: true });
+const song = {
+  version: 3, name: "Rainy day", timestamp: 0, bpm: 78, timeSignature: [4, 4], key: "D", scale: "dorian", customPatches: [], masterFx: [], modulations: [],
+  tracks: [
+    ["kick", "Soft kick", "real-kick", steps("x.......x.x.....", { hit: true, velocity: 0.8 })], ["snare", "Lazy snare", "real-snare", steps("....x.......x...", { hit: true, velocity: 0.6 })],
+    ["shaker", "Shaker", "real-shaker", steps("xxxxxxxxxxxxxxxx", { hit: true, velocity: 0.5 })], ["keys", "Piano", "real-piano", steps("x.........x.....", { note: ["D3", "F3", "A3", "C4"], duration: "2n", velocity: 0.6 })],
+    ["bass", "Warm bass", "sub-sine", steps("x.....x...x.....", { note: "D2", duration: "8n", velocity: 0.7 })],
+  ].map(([id, name, instrument, notes]) => ({ id, name, instrument, volume: -8, pan: 0, muted: false, solo: false, rules: [], seed: notes, pattern: { subdivision: "16n", notes } })),
+  sections: [{ id: "a", name: "Groove", bars: 4, trackPatterns: {} }, { id: "b", name: "Return", bars: 4, trackPatterns: {} }], arrangement: ["a", "b"],
+};
+const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png" };
+const server = createServer((request, response) => {
+  const path = new URL(request.url, "http://local").pathname;
+  const file = path.startsWith("/workstation/") ? join("dist-web", path.slice(13)) : join("dist-web", "index.html");
+  if (path.includes("..") || !existsSync(file) || statSync(file).isDirectory()) { response.writeHead(404); response.end(); return; }
+  response.writeHead(200, { "content-type": types[extname(file)] ?? "application/octet-stream" });
+  response.end(readFileSync(file));
+}).listen(0, "127.0.0.1");
+await new Promise((ready) => server.once("listening", ready));
+const base = `http://127.0.0.1:${server.address().port}`;
+const local = (link) => link.replace("https://share.omnisynth.music", base);
+const browser = await chromium.launch(process.env.OMNISYNTH_CHROMIUM ? { executablePath: process.env.OMNISYNTH_CHROMIUM } : { channel: "chrome" });
+try {
+  const context = await browser.newContext({ viewport: { width: 375, height: 667 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true });
+  await context.addInitScript(() => {
+    navigator.share = async (data) => { window.__shared = data; };
+    // Listen to what reaches the speakers.
+    const connect = AudioNode.prototype.connect;
+    AudioNode.prototype.connect = function (target, ...rest) {
+      if (target instanceof AudioDestinationNode && !(target.context instanceof OfflineAudioContext)) { const tap = target.context.createAnalyser(); connect.call(this, tap); (window.__taps ??= []).push(tap); }
+      return connect.call(this, target, ...rest);
+    };
+  });
+  const page = await context.newPage();
+  const problems = [];
+  page.on("pageerror", (error) => problems.push(error.message));
+  const loud = () => page.waitForFunction(() => (window.__taps ?? []).some((tap) => { const data = new Float32Array(tap.fftSize); tap.getFloatTimeDomainData(data); return data.some((value) => Math.abs(value) > 0.02); }), undefined, { timeout: 5000 });
+  const fits = async (what) => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${what} fits the screen`);
+
+  await page.goto(local(await projectLink(song)));
+  await page.getByRole("heading", { name: "Rainy day" }).waitFor();
+  await page.getByTestId("part-kick").waitFor();
+  assert.equal(await page.getByTestId("transport").count() + await page.locator(".transport").count(), 0, "no studio controls");
+  await fits("the first screen");
+  await page.screenshot({ path: join(out, "1-open.png") });
+  const pressed = Date.now();
+  await page.getByTestId("listen-play").tap();
+  await loud();
+  console.log(`sound ${Date.now() - pressed} ms after the tap`);
+  const kick = page.getByTestId("part-kick").locator(".part-name");
+  await kick.tap();
+  await page.locator('[data-testid="part-kick"] .part-name[aria-pressed="false"]').waitFor({ timeout: 2000 });
+  await page.screenshot({ path: join(out, "2-playing.png") });
+  await kick.tap();
+  await page.locator('[data-testid="part-kick"] .part-name[aria-pressed="true"]').waitFor({ timeout: 2000 });
+
+  await page.getByTestId("make-yours").tap();
+  assert.equal(await page.getByLabel("Name your version").inputValue(), "My Rainy day");
+  await page.getByTestId("part-snare").getByRole("button", { name: "Beat 3", exact: true }).tap();
+  await page.getByRole("button", { name: "Faster" }).tap();
+  await fits("the remix screen");
+  await page.screenshot({ path: join(out, "3-yours.png") });
+  await page.getByTestId("send-yours").tap();
+  const shared = await page.waitForFunction(() => window.__shared).then((handle) => handle.jsonValue());
+  const copy = await fromLink(shared.url);
+  assert.deepEqual([copy.name, copy.bpm, Boolean(copy.tracks[1].pattern.notes[2].rest)], ["My Rainy day", 83, false], "the link carries the changes");
+
+  // The friend's friend opens that one.
+  const next = await context.newPage();
+  await next.goto(local(shared.url));
+  await next.getByRole("heading", { name: "My Rainy day" }).waitFor();
+  await next.goto("about:blank");
+
+  await page.goto(`${base}/project/#p=broken`);
+  // The page reloads itself when the address gets a different song.
+  await page.getByRole("heading", { name: "This song didn’t open" }).waitFor();
+  assert.deepEqual(problems, []);
+  console.log("PASS a shared song plays, comes apart, and goes back changed");
+} finally { await browser.close(); server.close(); }

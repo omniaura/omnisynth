@@ -40,7 +40,7 @@ export function activity(event: RunEvent | undefined): string {
   }
 }
 
-function Part(props: { track: TrackState; index: number }) {
+export function Part(props: { track: TrackState; index: number }) {
   const step = () => store.song.isPlaying ? store.currentStep[props.track.id] ?? -1 : -1;
   const notes = () => props.track.pattern.notes;
   /** The stretch of the pattern being played now. */

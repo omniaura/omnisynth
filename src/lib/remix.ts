@@ -7,32 +7,43 @@ import type { Step } from "../engine/patterns";
  */
 
 export interface RemixTrack { id: string; name: string; instrument: string; isDrum: boolean; volume: number; subdivision: string; notes: Step[] }
-export interface RemixSong { timeSignature: [number, number]; tracks: RemixTrack[]; sections: Array<{ id: string; timeSignature?: [number, number]; trackPatterns: Record<string, Step[]> }> }
+export interface RemixSong { bpm: number; timeSignature: [number, number]; tracks: RemixTrack[]; sections: Array<{ id: string; timeSignature?: [number, number]; trackPatterns: Record<string, Step[]> }> }
 /** New steps for the loop itself and for every section, by part. */
 export interface Remix { base: Record<string, Step[]>; sections: Record<string, Record<string, Step[]>> }
 
 const BAR = 16;
 type Role = "low" | "back" | "tick";
-/** x is a hit, o a soft one. Every rhythm works at any speed. */
-const BEATS: Array<Record<Role, string>> = [
-  { low: "x...x...x...x...", back: "....x.......x...", tick: "..x...x...x...x." },
+type Beat = Record<Role, string>;
+/** x is a hit, o a soft one. Slow songs lean back; fast ones keep a pulse to move to. */
+const SLOW: Beat[] = [
   { low: "x......x.x......", back: "....x.......x..o", tick: "x.o.x.o.x.o.x.o." },
   { low: "x.....x......x..", back: "........x.......", tick: "xoooxoooxoooxooo" },
-  { low: "x...x...x...x...", back: "...x..x....x..x.", tick: "x.x.x.x.x.x.x.x." },
   { low: "x.x.......x..x..", back: "....x..o.o..x...", tick: "x.x.xox.x.x.xox." },
-  { low: "x..x..x...x..x..", back: "....x.......x...", tick: "x.xox.xox.xox.xo" },
+  { low: "x..x......x.....", back: "....x.......x...", tick: "x.oxx.oxx.oxx.ox" },
+  { low: "x.......x.......", back: "....x..o....x...", tick: "..x...x...x...x." },
 ];
+const FAST: Beat[] = [
+  { low: "x...x...x...x...", back: "....x.......x...", tick: "..x...x...x...x." },
+  { low: "x...x...x...x.o.", back: "....x.......x..o", tick: "x.oxx.oxx.oxx.ox" },
+  { low: "x...x...x...x...", back: "....x..o.o..x...", tick: "xoxoxoxoxoxoxoxo" },
+  { low: "x..x..x.x..x..x.", back: "....x.......x...", tick: "x.x.x.x.x.x.x.x." },
+  { low: "x...x..xx...x...", back: "....x.......x.oo", tick: "ooxoooxoooxoooxo" },
+];
+const beatsFor = (song: RemixSong) => song.bpm >= 110 ? FAST : SLOW;
 const TUNES = ["x...x...x.x.x...", "x..x..x...x.....", "..x.x...x...x.x.", "x.x...x.....x...", "x.....x.x...x..."];
 /** Chords are struck the way hands do it; a tune's rhythm sounds clumsy on them. */
-const STABS = ["x..x..x...x..x..", "..x..x....x..x..", "x.....x..x......", "x..x....x..x....", "..x...x...x...x.", "x.....x...x.x..."];
+const STABS = ["x..x..x...x..x..", "..x..x....x..x..", "x.....x..x......", "x..x....x..x....", "x..x..x..x..x...", "x.....x...x.x..."];
 const SHAPES = [[0, 1, 2, 1], [2, 1, 0, 1], [0, 2, 1, 2], [0, 0, 2, 1], [1, 2, 0, 2], [2, 2, 1, 0]];
 
-export const beatCount = BEATS.length;
+export const beatCount = Math.max(SLOW.length, FAST.length);
 
+/** Rain, crashes and anything unfamiliar keep doing what they were doing. */
 function role(track: RemixTrack): Role | null {
   if (!track.isDrum) return null;
   const drum = drumNote(track.instrument, track.name);
-  return drum === 36 ? "low" : [37, 38, 39].includes(drum) ? "back" : drum === 42 ? "tick" : null;
+  if (drum === 36) return "low";
+  if (drum === 42) return "tick";
+  return /snare|clap|snap/i.test(`${track.instrument} ${track.name}`) ? "back" : null;
 }
 
 const pitches = (step: Step): number[] => step.rest || step.note === undefined ? [] : (Array.isArray(step.note) ? step.note : [step.note]).map(pitch).filter((value): value is number => value !== null);
@@ -75,7 +86,8 @@ function over(song: RemixSong, change: (track: RemixTrack, bar: Step[], index: n
 }
 
 export function changeBeat(song: RemixSong, choice: number): Remix {
-  const beat = BEATS[((choice % BEATS.length) + BEATS.length) % BEATS.length];
+  const beats = beatsFor(song);
+  const beat = beats[((choice % beats.length) + beats.length) % beats.length];
   // Bars that are not the usual beat are fills and build-ups. They are what makes a song lift, so they stay.
   const usual = new Map(song.tracks.map((track) => [track.id, new Set(bars(track.notes).map(hits))]));
   return over(song, (track, bar) => {

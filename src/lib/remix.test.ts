@@ -12,7 +12,7 @@ const songOf = (id: string): RemixSong => {
   const drums = starter.parts.filter(isBeat).map((part) => [part.id, drumArrangement(starter, part)] as const);
   const later = starter.parts.filter((part) => "later" in part && part.later).map((part) => [part.id, Array.from({ length: 16 }, () => ({ rest: true }))]);
   return {
-    timeSignature: [4, 4], sections: [
+    bpm: starter.bpm, timeSignature: [4, 4], sections: [
       { id: "groove", trackPatterns: Object.fromEntries([...drums.map(([id, { groove }]) => [id, groove]), ...later]) },
       { id: "break", trackPatterns: Object.fromEntries(drums.map(([id, { quiet }]) => [id, quiet])) },
     ],
@@ -45,6 +45,17 @@ test("a new beat keeps the fill and the build-up", () => {
     assert.deepEqual(sections.break[back], song.sections[1].trackPatterns[back], `${id} build-up`);
     assert.deepEqual(sections.groove[back].slice(112), song.sections[0].trackPatterns[back].slice(112), `${id} fill`);
     assert.notDeepEqual(sections.groove[back].slice(0, 16), song.sections[0].trackPatterns[back].slice(0, 16), `${id} beat`);
+  }
+});
+
+test("a new beat touches drums only, and fast songs keep a steady pulse", () => {
+  for (const starter of STARTERS) {
+    const song = songOf(starter.id);
+    for (let choice = 0; choice < beatCount; choice++) {
+      const { base } = changeBeat(song, choice);
+      for (const left of ["rain", "crash", "openhat", "ride", "perc", "bass", "keys", "chords"]) assert.ok(!(left in base), `${starter.id} leaves ${left} alone`);
+      if (starter.bpm >= 110 && base.kick) assert.ok(base.kick.slice(0, 16).filter((step) => step.hit).length >= 4, `${starter.id} beat ${choice} keeps moving`);
+    }
   }
 });
 

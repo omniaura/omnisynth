@@ -58,7 +58,7 @@ export default function Listen() {
   }
 
   const remixable = (): RemixSong => ({
-    timeSignature: engine.timeSignature, sections: [...engine.sections.values()],
+    bpm: song.bpm, timeSignature: engine.timeSignature, sections: [...engine.sections.values()],
     tracks: song.tracks.map((track) => ({ id: track.id, name: track.name, instrument: track.instrument, isDrum: track.isDrum, volume: track.volume, subdivision: track.pattern.subdivision ?? "16n", notes: track.pattern.notes })),
   });
   function change(make: (from: RemixSong) => Remix) {

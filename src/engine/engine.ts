@@ -1,6 +1,7 @@
 import { AudioDeck, type DeckState } from "./audio-deck";
 import { PLAY_DELAY_SECONDS, type AudioTrack } from "../../shared/audio-track";
 import * as Tone from "tone";
+import { createPeakLimiterNode, loadPeakLimiter } from "./limiter";
 import { isRecordedSound, loadRecording, RecordingSynth } from "./recordings";
 import { DRUM_INSTRUMENTS, INSTRUMENT_PRESETS, MEMBRANE_INSTRUMENTS, MONO_TYPES, type EffectConfig, type Patch, type SynthType } from "./presets";
 import { MAX_EXPANDED_STEPS, STEPS_PER_BAR, expandToBars, isValidMeter, meterOrThrow, parseSteps, stepFires, stepsPerBar, type Pattern, type Step, type Subdivision } from "./patterns";
@@ -678,7 +679,9 @@ export class AudioEngine {
   /** Runtime node per configured master effect (master.fx.<i>); null where an unknown effect was skipped. */
   private masterFxSlots: (Tone.ToneAudioNode | null)[] = [];
   private masterFxConfig: EffectConfig[] = [];
-  private limiter!: Tone.Limiter;
+  /** Last stop before the speakers. Holds every peak under -1 dB, however hot the mix runs. */
+  private limiter!: Tone.ToneAudioNode;
+  private limiterReady = false;
   analyser: Tone.Analyser | null = null;
   /** Raw Web Audio analyser for visuals (Hydra consumes an AnalyserNode). */
   analyserNode: AnalyserNode | null = null;
@@ -722,14 +725,35 @@ export class AudioEngine {
       let timer: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([Tone.start(), new Promise<void>((done) => { timer = setTimeout(done, OUTPUT_WAIT_MS); })]).finally(() => clearTimeout(timer));
     }
+    if (!this.started) await this.prepareLimiter();
     this.prepareGraph();
+  }
+
+  private async prepareLimiter(): Promise<void> {
+    const context = Tone.getContext();
+    try {
+      const loading = loadPeakLimiter(context);
+      if (context.isOffline) await loading;
+      else {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([loading, new Promise((_, fail) => { timer = setTimeout(() => fail(new Error("timed out")), OUTPUT_WAIT_MS); })]).finally(() => clearTimeout(timer));
+      }
+      this.limiterReady = true;
+    } catch (error) {
+      console.warn("Peak limiter unavailable, using the basic one:", (error as Error).message);
+    }
   }
 
   // A browser may suspend audio until the first gesture. Opening a link must
   // still populate the editors before that gesture, without starting audio.
   private prepareGraph(): void {
     if (this.started) return;
-    this.limiter = wake(new Tone.Limiter(-1)).toDestination();
+    if (this.limiterReady) {
+      this.limiter = new Tone.Gain();
+      const peak = createPeakLimiterNode(Tone.getContext(), -1);
+      Tone.connect(this.limiter, peak);
+      Tone.connect(peak, Tone.getDestination());
+    } else this.limiter = wake(new Tone.Limiter(-1)).toDestination();
     this.master = new Tone.Gain(0.8);
     this.master.connect(this.limiter);
     this.analyser = new Tone.Analyser("fft", 256);

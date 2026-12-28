@@ -33,6 +33,10 @@
       },
     },
   },
+  "patchedDependencies": {
+    "tone@15.1.22": "patches/tone@15.1.22.patch",
+    "standardized-audio-context@25.3.77": "patches/standardized-audio-context@25.3.77.patch",
+  },
   "overrides": {
     "@babel/core": "^7.29.1",
     "baseline-browser-mapping": "^2.11.0",

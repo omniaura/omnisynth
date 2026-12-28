@@ -74,5 +74,9 @@
     "rollup": "^4.59.0",
     "source-map-js": "^1.2.2",
     "undici": "^6.29.1"
+  },
+  "patchedDependencies": {
+    "standardized-audio-context@25.3.77": "patches/standardized-audio-context@25.3.77.patch",
+    "tone@15.1.22": "patches/tone@15.1.22.patch"
   }
 }

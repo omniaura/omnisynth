@@ -48,6 +48,8 @@ try {
   await page.getByTestId("mood-dance").click();
   await page.getByTestId("part-kick").waitFor();
   await page.evaluate(() => { const { engine } = window.__omnisynth; for (const id of [...engine.tracks.keys()]) if (id !== "kick") engine.setMute(id, true); });
+  // An effect with its own audio module once kept the recorder's from loading, so Record did nothing.
+  await page.evaluate(() => { const { engine } = window.__omnisynth; const id = [...engine.tracks.keys()].find((name) => name !== "kick"); engine.setTrackFx(id, [{ type: "bitcrusher", bits: 8 }]); });
   const take = page.getByTestId("record-take");
   await take.click();
   await page.waitForFunction(() => window.__omnisynth.engine.deck.state().recording && window.__omnisynth.engine.deck.position() > 9, undefined, { timeout: 20000 });
@@ -65,8 +67,9 @@ try {
   assert.ok(Math.max(...first.errors) - Math.min(...first.errors) < 15, `take does not drift (${first.errors} ms)`);
 
   // Play the take back on its own and record that: a second generation has the same timing.
+  // This starts the recorder directly, because the record_audio tool asks the person for permission first.
   await page.evaluate(() => { const { engine, tools } = window.__omnisynth; engine.setMute("kick", true); return tools("add_audio_track", { name: "Second", id: "second" }); });
-  await page.evaluate(() => window.__omnisynth.tools("record_audio", { track_id: "second", count_in_bars: 1 }));
+  await page.evaluate(() => window.__omnisynth.engine.deck.record("second", { countIn: 1 }));
   await page.waitForFunction(() => window.__omnisynth.engine.deck.position() > 9, undefined, { timeout: 20000 });
   await page.evaluate(() => window.__omnisynth.tools("stop", {}));
   await page.waitForFunction(() => window.__omnisynth.engine.deck.tracks[1]?.clips.length === 1);
@@ -80,7 +83,7 @@ try {
   await page.evaluate(() => {
     const open = navigator.mediaDevices.getUserMedia;
     navigator.mediaDevices.getUserMedia = async (...args) => (window.__mic = await open(...args));
-    return window.__omnisynth.tools("add_audio_track", { name: "Dropout", id: "dropout" }).then(() => window.__omnisynth.tools("record_audio", { track_id: "dropout", count_in_bars: 0 }));
+    return window.__omnisynth.tools("add_audio_track", { name: "Dropout", id: "dropout" }).then(() => window.__omnisynth.engine.deck.record("dropout", { countIn: 0 }));
   });
   await page.waitForFunction(() => window.__omnisynth.engine.deck.position() > 3, undefined, { timeout: 15000 });
   await page.evaluate(() => window.__mic.getAudioTracks()[0].dispatchEvent(new Event("ended")));

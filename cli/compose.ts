@@ -8,6 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
+import { SCALE_NAMES, TUNING_NAMES } from "../shared/tuning.ts";
 import { STRUDEL_SYSTEM, SYSTEM as TONE_SYSTEM } from "../src/agent/instructions.ts";
 import { analyzeFile } from "./analyze.ts";
 import { bpmToCps } from "./args.ts";
@@ -52,6 +53,7 @@ const COMPOSED_TONE_SONG_ALLOWED_KEYS = [
   "timeSignature",
   "key",
   "scale",
+  "tuning",
   "tracks",
   "sections",
   "arrangement",
@@ -159,7 +161,7 @@ function toneTools(maxPreview: number): ToolDefinition[] {
     properties: {
       version: { type: "integer", enum: [3] }, name: { type: "string" }, timestamp: { type: "number" },
       bpm: { type: "number" }, timeSignature: { type: "array", items: { type: "integer" } },
-      key: { type: "string" }, scale: { type: "string" },
+      key: { type: "string" }, scale: { type: "string", enum: SCALE_NAMES }, tuning: { type: "object", description: "optional; omit for 12-TET at A4 = 440 Hz", properties: { system: { type: "string" }, edo: { type: "integer" }, cents: { type: "array", items: { type: "number" } }, a4Hz: { type: "number" } } },
       tracks: { type: "array", items: { type: "object" } }, sections: { type: "array", items: { type: "object" } },
       arrangement: { type: "array", items: { type: "string" } },
       customPatches: { type: "array", items: { type: "object" } }, masterFx: { type: "array", items: { type: "object" } },
@@ -197,15 +199,17 @@ HEADLESS CLI SESSION. There is no app, no evaluate_strudel/strudel_status, no vi
 - submit(code, title, notes): the final answer.
 Samples ARE available in this CLI. Load banks either with a first-line directive comment, e.g. "// @samples tidal-drum-machines,piano,dirt", which the CLI resolves to the official strudel.cc banks (cached), or with explicit samples('github:…') calls. Presets: ${Object.entries(BANK_PRESETS).map(([k, v]) => `${k} (${v.description})`).join("; ")}.
 General MIDI soundfont instruments work without loading: gm_epiano1 (Rhodes), gm_epiano2, gm_acoustic_bass, gm_electric_bass_finger, gm_fretless_bass, gm_piano, gm_string_ensemble_1, gm_pad_warm, gm_vibraphone, gm_drawbar_organ, gm_nylon_guitar, gm_trumpet, gm_alto_sax, gm_flute, gm_choir_aahs … (soundfont names are case-sensitive and use the gm_ prefix).
+For microtonal or non-Western scales use n("0 1 2").microscale("D4:maqam_bayati") on scale degrees or note("d4 e4").retune("D:maqam_bayati") on note names; the string is tonic:scale:tuning:A4, e.g. "C:dorian:19-edo:432". Scales: ${SCALE_NAMES.join(", ")}. Tunings: ${TUNING_NAMES.join(", ")}.
 Write one complete program ending in a pattern expression (stack(...) or $: lines). Leave headroom when layering sounds. For a stem request, compare the requested count to check_strudel orbits. The check covers the first 16 cycles, so account for parts that enter later. Do not use visual functions. Never ask the user questions; make decisions.`;
 
 const TONE_CLI_ADDENDUM = `
 HEADLESS CLI SESSION. There is no running DAW and no DAW tools. Instead, write the whole song as an OmniSynth SongFile v3 JSON document:
-{ "version": 3, "name": string, "timestamp": 0, "bpm": number, "timeSignature": [beats, unit], "key": "D", "scale": "dorian",
+{ "version": 3, "name": string, "timestamp": 0, "bpm": number, "timeSignature": [beats, unit], "key": "D", "scale": "dorian", "tuning": {"system": "24-edo", "a4Hz": 440} (optional),
   "tracks": [ { "id": "kick", "name": "Kick", "instrument": <instrument id>, "volume": -6 (dB), "pan": 0, "pattern": { "subdivision": "16n"|"8n"|"4n"|"32n", "notes": [Step…] }, "fx": [EffectConfig…] } ],
   "sections": [ { "id": "intro", "name": "Intro", "bars": 8, "timeSignature": [7,8] (optional), "bpm": 112 (optional), "trackPatterns": { "<trackId>": [Step…] } } ],
   "arrangement": ["intro", "a", …], "customPatches": [], "masterFx": [EffectConfig…] }
 Step: {"note":"C3","duration":"8n","velocity":0.8} | {"note":["C4","Eb4","G4"],"duration":"4n"} | {"hit":true,"velocity":0.9} | {"rest":true}; optional prob, ratchet, nudge (ms), cond ("1:4").
+Scales: ${SCALE_NAMES.join(", ")}. Tunings: ${TUNING_NAMES.join(", ")}, or {"edo": 17} or {"cents": [0, 150, …]}. Always write ordinary note names; a microtonal scale (maqam_bayati, pelog, …) or tuning retunes them from the key.
 A bar of 16n steps has 16*beats/unit steps (7/8 → 14, 5/4 → 20, 11/8 → 22). Patterns loop; a section's trackPatterns override the track pattern while that section plays; omit a track from a section's trackPatterns to keep its main pattern, give it all rests to mute it.
 Effect types: reverb, freeverb, delay, pingpong, chorus, vibrato, distortion, saturation, phaser, tremolo, bitcrusher, autofilter, autopanner, autowah, stereowidener, pitchshift, eq, compressor, limiter, gate, filter, gain.
 Pass the song as a nested object, never a string. Tools: check_song(song) (must pass), render_preview(song, seconds), submit(song, title, notes). Never ask questions.`;

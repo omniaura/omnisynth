@@ -62,7 +62,7 @@ audio-reactive visuals.
 
 ## Tool surface
 
-Transport/song: `set_bpm`, `set_key`, `set_time_signature`
+Transport/song: `set_bpm`, `set_key`, `set_tuning`, `inspect_tuning`, `list_scales`, `set_time_signature`
 Tracks: `add_track`, `update_track`, `remove_track`, `mute_track`
 Sound design: `create_patch`, `set_track_fx`, `set_master_fx`
 Parameter graph: `list_params`, `set_param`, `automate_param`

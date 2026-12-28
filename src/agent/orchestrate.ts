@@ -342,6 +342,8 @@ export function describeCall(name: string, args: Record<string, unknown>): strin
         return `set_bpm ${args.bpm}`;
       case "set_key":
         return `set_key ${args.key} ${args.scale}`;
+      case "set_tuning":
+        return `set_tuning ${String(args.system ?? (args.edo ? `${args.edo}-edo` : args.cents ? "custom cents" : `A4 ${args.a4Hz}`)).slice(0, MAX_DESCRIBE_CALL_CHARS)}`;
       case "create_section":
         return `create_section ${args.id} · ${args.bars} bars`;
       case "set_section_pattern":

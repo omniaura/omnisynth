@@ -3,11 +3,12 @@ import { Show, createSignal, onCleanup, onMount } from "solid-js";
 import { engine } from "../engine/engine";
 import { store } from "../stores/app";
 import { strudel } from "../engine/strudel";
-import { NOTE_NAMES, SCALE_NAMES } from "../engine/presets";
+import { NOTE_NAMES } from "../engine/presets";
 import { saveSong } from "../lib/songs";
 
 import DittoFiles from "./DittoFiles";
 import TempoControl from "./TempoControl";
+import TuningControl, { ScaleOptions } from "./TuningControl";
 import { projectHistory } from "../lib/history";
 import { editTone } from "../lib/tone-history";
 
@@ -78,17 +79,16 @@ export default function Transport(props: { onToggleView: () => void }) {
         <Show when={strudel.selected() === "tone"}>
         <label class="field">
           <span>Key</span>
-          <select disabled={strudel.selected() === "strudel" || projectHistory.busy()} value={song.key} onChange={(e) => editTone(() => engine.setKey(e.currentTarget.value, song.scale))} data-testid="key">
+          <select disabled={strudel.selected() === "strudel" || projectHistory.busy()} value={song.key} onChange={(e) => editTone(() => engine.setKey(e.currentTarget.value, engine.scale))} data-testid="key">
             {NOTE_NAMES.map((n) => (
               <option value={n}>{n}</option>
             ))}
           </select>
-          <select disabled={strudel.selected() === "strudel" || projectHistory.busy()} value={song.scale} onChange={(e) => editTone(() => engine.setKey(song.key, e.currentTarget.value))} data-testid="scale">
-            {SCALE_NAMES.map((s) => (
-              <option value={s}>{s}</option>
-            ))}
+          <select disabled={strudel.selected() === "strudel" || projectHistory.busy()} value={song.scale} onChange={(e) => editTone(() => engine.setKey(engine.key, e.currentTarget.value))} data-testid="scale">
+            <ScaleOptions />
           </select>
         </label>
+        <TuningControl />
         <label class="field">
           <span>Sig</span>
           <select disabled={strudel.selected() === "strudel" || projectHistory.busy()} value={`${song.timeSignature[0]}/${song.timeSignature[1]}`} onChange={(e) => {

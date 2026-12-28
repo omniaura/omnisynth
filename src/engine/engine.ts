@@ -1,6 +1,7 @@
 import { AudioDeck, type DeckState } from "./audio-deck";
 import { PLAY_DELAY_SECONDS, type AudioTrack } from "../../shared/audio-track";
 import * as Tone from "tone";
+import { defaultTuning, isDefaultTuning, parseTuning, pitchResolver, type PitchResolver, type Tuning } from "../../shared/tuning.ts";
 import { isRecordedSound, loadRecording, RecordingSynth } from "./recordings";
 import { DRUM_INSTRUMENTS, INSTRUMENT_PRESETS, MEMBRANE_INSTRUMENTS, MONO_TYPES, type EffectConfig, type Patch, type SynthType } from "./presets";
 import { MAX_EXPANDED_STEPS, STEPS_PER_BAR, expandToBars, isValidMeter, meterOrThrow, parseSteps, stepFires, stepsPerBar, type Pattern, type Step, type Subdivision } from "./patterns";
@@ -99,6 +100,7 @@ export interface SongState extends DeckState {
   timeSignature: [number, number];
   key: string;
   scale: string;
+  tuning: Tuning;
   isPlaying: boolean;
   tracks: TrackState[];
   sections: Array<{ id: string; name: string; bars: number; timeSignature?: [number, number]; bpm?: number; trackIds: string[] }>;
@@ -122,6 +124,8 @@ export interface SongFile {
   timeSignature: [number, number];
   key: string;
   scale: string;
+  /** Absent in standard tuning (12-TET, A4 = 440 Hz), as in every song saved before tunings existed. */
+  tuning?: Tuning;
   tracks: Array<TrackConfig & { muted?: boolean; solo?: boolean; rules?: EvolveRule[]; seed?: Step[] }>;
   sections: Section[];
   arrangement: string[];
@@ -669,6 +673,7 @@ export class AudioEngine {
   timeSignature: [number, number] = [4, 4];
   key = "C";
   scale = "minor";
+  tuning: Tuning = defaultTuning();
 
   private started = false;
   private master!: Tone.Gain;
@@ -810,6 +815,25 @@ export class AudioEngine {
     this.key = safeKey;
     this.scale = safeScale;
     this.emitChange();
+  }
+
+  /** Change the tuning; omitted fields keep their value. Throws on anything out of range. */
+  setTuning(change: unknown): Tuning {
+    this.tuning = parseTuning(change, this.tuning);
+    this.emitChange();
+    return this.tuning;
+  }
+
+  private pitches?: { key: string; scale: string; tuning: Tuning; resolver: PitchResolver };
+
+  /** Note names as exact frequencies in the song's tuning. Standard tuning keeps the names, so old songs render unchanged. */
+  tunedPitch<T extends string | string[]>(note: T): T | number | Array<string | number> {
+    if (this.pitches?.key !== this.key || this.pitches.scale !== this.scale || this.pitches.tuning !== this.tuning) {
+      this.pitches = { key: this.key, scale: this.scale, tuning: this.tuning, resolver: pitchResolver(this.key, this.scale, this.tuning) };
+    }
+    const { resolver } = this.pitches;
+    if (resolver.standard) return note;
+    return Array.isArray(note) ? note.map((name) => resolver.hz(name) ?? name) : resolver.hz(note as string) ?? note;
   }
 
   /** Audio-clock time at which the current playback began. */
@@ -1621,6 +1645,7 @@ export class AudioEngine {
       const slot = ratchet > 1 ? Tone.Time(subdivision).toSeconds() : 0;
       if (typeof synth.portamento === "number") synth.portamento = step.slide ?? basePortamento;
       try {
+        const note = step.note ? this.tunedPitch(step.note) : undefined;
         for (let r = 0; r < ratchet; r++) {
           const t = t0 + (r * slot) / ratchet;
           const rawDur = ratchet > 1 ? slot / ratchet / 1.2 : (step.duration ?? (isDrum ? "16n" : "8n"));
@@ -1629,21 +1654,21 @@ export class AudioEngine {
           const vel = ratchet > 1 ? velocity * (1 - r * 0.12) : velocity;
           if (isDrum) {
             if (!step.hit && !step.note) return;
-            if (isMembrane) synth.triggerAttackRelease?.(step.note ?? "C1", dur, t, vel);
+            if (isMembrane) synth.triggerAttackRelease?.(note ?? "C1", dur, t, vel);
             else if (isMetal || isNoise) {
               const drumDurRaw = ratchet > 1 ? dur : (step.duration ?? (isMetal ? "32n" : "16n"));
               const drumDurSec = typeof drumDurRaw === "number" ? drumDurRaw : Tone.Time(drumDurRaw).toSeconds();
               const drumDur = Number.isFinite(drumDurSec) ? Math.max(0.005, Math.min(30, drumDurSec)) : 0.125;
               // MetalSynth inherits Instrument's pitched signature. NoiseSynth omits the pitch.
               if (isMetal) {
-                const pitch = Array.isArray(step.note) ? step.note[0] : step.note;
+                const pitch = Array.isArray(note) ? note[0] : note;
                 synth.triggerAttackRelease?.(pitch ?? 200, drumDur, t, vel);
               } else synth.triggerAttackRelease?.(drumDur, t, vel);
-            } else synth.triggerAttackRelease?.(step.note ?? "C2", dur, t, vel);
+            } else synth.triggerAttackRelease?.(note ?? "C2", dur, t, vel);
           } else if (step.note) {
-            synth.triggerAttackRelease?.(step.note, dur, t, vel);
+            synth.triggerAttackRelease?.(note, dur, t, vel);
           } else if (step.hit) {
-            synth.triggerAttackRelease?.("C3", dur, t, vel);
+            synth.triggerAttackRelease?.(this.tunedPitch("C3"), dur, t, vel);
           }
         }
       } catch (err) {
@@ -2292,6 +2317,7 @@ export class AudioEngine {
       timeSignature: this.timeSignature,
       key: this.key,
       scale: this.scale,
+      tuning: this.tuning,
       isPlaying: this.isPlaying,
       tracks,
       sections,
@@ -2317,6 +2343,7 @@ export class AudioEngine {
       timeSignature: this.timeSignature,
       key: this.key,
       scale: this.scale,
+      ...(isDefaultTuning(this.tuning) ? {} : { tuning: this.tuning }),
       tracks: [...this.tracks.values()].map((t) => ({ ...t.config, muted: t.muted, solo: t.solo, rules: t.rules, seed: t.seed })),
       sections: [...this.sections.values()].map((s) => ({ ...s, trackPatterns: { ...s.trackPatterns } })),
       arrangement: [...this.arrangement],
@@ -2450,6 +2477,12 @@ export class AudioEngine {
     Tone.getTransport().timeSignature = this.timeSignature;
     this.key = typeof song.key === "string" && song.key.trim() ? song.key.trim().slice(0, 32) : "C";
     this.scale = typeof song.scale === "string" && song.scale.trim() ? song.scale.trim().slice(0, 32) : "minor";
+    try {
+      this.tuning = parseTuning(song.tuning);
+    } catch (err) {
+      console.warn("skip song tuning:", (err as Error).message);
+      this.tuning = defaultTuning();
+    }
     for (const [id, preset] of Object.entries(INSTRUMENT_PRESETS)) {
       if (preset.custom) delete INSTRUMENT_PRESETS[id];
     }

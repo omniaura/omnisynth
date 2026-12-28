@@ -16,8 +16,10 @@ import {
   MAX_GLOBAL_OFFLINE_VOICES,
   RecordingSynth,
   releaseRecordingVoiceSlot,
+  type RecordedSound,
 } from "./recordings";
 import kit from "./recordings/kit.json";
+import { STUDIO_SOUNDS } from "./studio-sounds";
 
 const folder = join(dirname(fileURLToPath(import.meta.url)), "recordings");
 
@@ -43,10 +45,27 @@ test("piano notes use the closest recorded pitch", () => {
   }
 });
 
+test("instruments with loud and soft recordings answer velocity on every note, and stay near their recorded pitch", () => {
+  for (const [sound, low, high] of [["grand", 30, 90], ["electric-bass", 28, 56], ["studio-808", 24, 49]] as const) {
+    for (let midi = low; midi <= high; midi++) {
+      const soft = fitting(sound, 0.2, midi), loud = fitting(sound, 1, midi);
+      assert.notEqual(soft[0].file, loud[0].file, `${sound} ${midi}`);
+      for (const take of [...soft, ...loud]) assert.ok(Math.abs(take.note! - midi) <= 4, `${sound} ${midi} plays ${take.note}`);
+    }
+  }
+});
+
+test("held recordings loop inside their own length", () => {
+  for (const [sound, takes] of Object.entries(kit)) for (const take of takes as { loop?: number[] }[]) {
+    if (take.loop) assert.ok(take.loop[0] > 0 && take.loop[1] - take.loop[0] > 0.2, sound);
+  }
+});
+
 test("recorded instruments are built in, and a patch cannot ask for one", () => {
   const recorded = PATCH_LIBRARY.filter((patch) => patch.type === "Recording");
-  assert.deepEqual(recorded.map((patch) => patch.options.sound).sort(), Object.keys(kit).sort());
-  for (const patch of recorded) if (patch.id !== "real-piano") assert.ok(DRUM_INSTRUMENTS.has(patch.id), patch.id);
+  assert.deepEqual(recorded.map((patch) => patch.options.sound).sort(), [...Object.keys(kit), ...Object.keys(STUDIO_SOUNDS)].sort());
+  // A drum has no notes to choose; everything else does.
+  for (const patch of recorded) assert.equal(DRUM_INSTRUMENTS.has(patch.id), fitting(patch.options.sound as RecordedSound, 0.8)[0].note === undefined, patch.id);
   assert.equal(isAllowedSynthType("Recording"), false);
   assert.equal(isRecordedSound("__proto__"), false);
 });

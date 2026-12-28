@@ -4,6 +4,7 @@ import * as Tone from "tone";
 import { createPeakLimiterNode, loadPeakLimiter } from "./limiter";
 import { isRecordedSound, loadRecording, RecordingSynth } from "./recordings";
 import { restEffect, setResting, wakeSignal } from "./resting";
+import { StereoPan } from "./stereo-pan";
 import { FX_TYPES, MAX_FX_PER_CHAIN, fxType, isBypassed, movedFxPath, planFxEdit, type FxEdit, type FxPlan, type FxSetting } from "./fx";
 import { DRUM_INSTRUMENTS, INSTRUMENT_PRESETS, MEMBRANE_INSTRUMENTS, MONO_TYPES, type EffectConfig, type Patch, type SynthType } from "./presets";
 import { MAX_EXPANDED_STEPS, STEPS_PER_BAR, expandToBars, isValidMeter, meterOrThrow, parseSteps, stepFires, stepsPerBar, type Pattern, type Step, type Subdivision } from "./patterns";
@@ -61,7 +62,7 @@ interface Track {
   fxSlots: (Tone.ToneAudioNode | null)[];
   /** How many entries of the addressable chain come from the patch. */
   patchFxCount: number;
-  panner: Tone.Panner;
+  panner: StereoPan;
   channel: Tone.Volume;
   meter: Tone.Meter;
   playbackError: string | null;
@@ -1516,7 +1517,7 @@ export class AudioEngine {
       case "volume":
         return this.signalHandle(path, track.channel.volume as unknown as Tone.Signal<"number">, -60, 6, "dB", (v) => (track.config.volume = v));
       case "pan":
-        return this.signalHandle(path, track.panner.pan as unknown as Tone.Signal<"number">, -1, 1, undefined, (v) => (track.config.pan = v));
+        return this.signalHandle(path, track.panner.pan, -1, 1, undefined, (v) => (track.config.pan = v));
       case "synth":
         return this.nodeHandle(path, track.synth, parts.slice(2));
       case "fx": {
@@ -1791,7 +1792,7 @@ export class AudioEngine {
       throw err;
     }
     if (existing) this.removeTrack(config.id, false, true);
-    const panner = new Tone.Panner(safePan);
+    const panner = new StereoPan(safePan);
     const channel = new Tone.Volume(safeVolume);
     const meter = new Tone.Meter({ normalRange: true, smoothing: 0.3 });
     channel.connect(meter);
@@ -2090,7 +2091,7 @@ export class AudioEngine {
     }
     this.applySectionPatterns();
     if (updates.volume !== undefined) track.channel.volume.rampTo(safeVolume, 0.05);
-    if (updates.pan !== undefined) track.panner.pan.rampTo(safePan ?? 0, 0.05);
+    if (updates.pan !== undefined && !setResting(track.panner.pan, safePan ?? 0, 0.05)) track.panner.pan.rampTo(safePan ?? 0, 0.05);
     this.emitChange();
     return this.trackState(track);
   }

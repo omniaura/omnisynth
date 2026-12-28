@@ -10,6 +10,8 @@ import { MAX_STEPS, Mutators, STEPS_PER_BAR, describeSteps, normalizeNote, parse
 import { EVOLVE_OP_DOC, cellular as caStep, lsystem as lsys, parseRules } from "../engine/evolution";
 import { MOD_SOURCE_DOC, parseModSource, type Modulation } from "../engine/modulation";
 import { buildStarter, chooseStarter, STARTERS } from "../library/starters";
+import { offeredInstruments } from "../library/palette";
+import { PATCH_BY_ID } from "../library/patches";
 import { applyTemplate, listLibrary, usePatch, usePattern, useProgression } from "../library";
 import { KNOWLEDGE } from "../library/knowledge";
 import { listInputs } from "../engine/recorder";
@@ -143,8 +145,9 @@ function fxEdit(args: Record<string, unknown>): FxEdit {
   return { action: args.action, index, to: argNum(args, "to"), bypass: args.bypass, effect: jsonArg(args.effect, "effect"), settings: jsonArg(args.settings, "settings") } as FxEdit;
 }
 
+/** What Producer picks from. Older sounds still play, and are accepted by name, but are not suggested. */
 export function instrumentEnum(): string[] {
-  return Object.keys(INSTRUMENT_PRESETS);
+  return offeredInstruments();
 }
 
 export function toolDefinitions(): ChatToolDefinition[] {
@@ -724,7 +727,7 @@ function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext
         id,
         name: String(args.name ?? id),
         instrument,
-        volume: argNum(args, "volume") ?? -8,
+        volume: argNum(args, "volume") ?? PATCH_BY_ID[instrument]?.mix.volume ?? -8,
         pan: argNum(args, "pan") ?? 0,
         pattern: { subdivision: (args.subdivision as Subdivision) ?? "16n", notes },
         fx: parseFx(args.fx),

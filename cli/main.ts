@@ -5,6 +5,7 @@
  * through its local bridge. See docs/CLI.md.
  */
 import { patches, defaults, instruments } from "../shared/voices.ts";
+import { isRetired, PALETTE } from "../src/library/palette.ts";
 import { parts, sections, styles, sketch, studioCode, fromBrief, type Sketch } from "../shared/studio.ts";
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, resolve, sep } from "node:path";
@@ -132,11 +133,11 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
     },
   },
   sounds: {
-    usage: "omnisynth sounds [--bank tidal-drum-machines] [--type sample] [--filter bd] [--json]",
+    usage: "omnisynth sounds [--bank tidal-drum-machines] [--type tone] [--filter studio-] [--json]",
     summary: "list synths, General MIDI soundfonts, sample-bank sounds, Tone instruments and effects",
     flags: {
       bank: { type: "string", multiple: true, value: "BANK", description: "load a sample bank preset or URL and list its sounds" },
-      type: { type: "string", value: "KIND", description: "synth | soundfont | sample | tone | effects | banks" },
+      type: { type: "string", value: "KIND", description: "synth | soundfont | sample | tone (studio-* and real-* first) | older (kept so saved songs sound the same) | effects | banks" },
       filter: { type: "string", value: "TEXT", description: "substring filter on names" },
       offline: assets.offline,
       ...common,
@@ -879,11 +880,12 @@ async function run(argv: string[]): Promise<number> {
               const safe = safeSoundName(s.name);
               return s.variants && s.variants > 1 ? `${safe}(${s.variants})` : safe;
             }),
-          tone: r.tone.all.map(safeSoundName).filter(match),
+          tone: [...new Set([...PALETTE.map((patch) => patch.id), ...r.tone.all])].filter((n) => !isRetired(n)).map(safeSoundName).filter(match),
+          older: r.tone.all.filter(isRetired).map(safeSoundName).filter(match),
           effects: r.effects.map(safeSoundName).filter(match),
         };
         const pick = type ? (Object.hasOwn(groups, type) ? { [type]: groups[type] } : null) : groups;
-        if (!pick) throw new ArgError("--type must be synth, soundfont, sample, tone, effects or banks");
+        if (!pick) throw new ArgError("--type must be synth, soundfont, sample, tone, older, effects or banks");
         const payload = { banks: list(flags, "bank"), ...pick, cache: host.stats };
         out(json, payload, () =>
           [

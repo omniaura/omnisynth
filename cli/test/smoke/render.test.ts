@@ -317,6 +317,31 @@ test("Tone discovers and renders the desktop 909 patch without synth fallback", 
   assert.ok(wav.channels[0].some(sample => Math.abs(sample) > 0.01));
 });
 
+test("a track keeps a wide sound wide, and pans a mono one without changing its level", async () => {
+  const fixture = readFileSync(resolve("cli/test/fixtures/meter-tempo-click.omnisynth.json"), "utf8");
+  const render = async (name: string, instrument: string, pan: number) => {
+    const song = JSON.parse(fixture);
+    Object.assign(song.tracks[0], { instrument, pan });
+    const out = join(dir, `${name}.wav`);
+    const result = await renderInput({ kind: "tone", song, source: name }, { out, seconds: 2, host, seed: 1 });
+    assert.equal(result.ok, true, result.error ?? "");
+    assert.doesNotMatch((result.logs ?? []).join("\n"), /unsupported instrument|playback error/i);
+    const [left, right] = decodeWav(new Uint8Array(readFileSync(out))).channels;
+    const rms = (value: (i: number) => number) => Math.sqrt(left.reduce((sum, _, i) => sum + value(i) ** 2, 0) / left.length);
+    return { left: rms((i) => left[i]), right: rms((i) => right[i]), mid: rms((i) => (left[i] + right[i]) / 2), side: rms((i) => (left[i] - right[i]) / 2) };
+  };
+  const wide = await render("wide", "studio-supersaw", 0);
+  assert.ok(wide.mid > 0.005 && wide.side > wide.mid * 0.2, JSON.stringify(wide));
+  const centre = await render("centre", "sub-sine", 0), panned = await render("panned", "sub-sine", 0.5), hard = await render("hard", "sub-sine", -1);
+  assert.ok(centre.side < centre.mid / 1000);
+  const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < b * 0.01 + 1e-4, `${a} vs ${b}`);
+  // Equal power, as Tone's own panner did: older songs keep their balance.
+  near(panned.left, centre.left * Math.SQRT2 * Math.cos((0.75 * Math.PI) / 2));
+  near(panned.right, centre.left * Math.SQRT2 * Math.sin((0.75 * Math.PI) / 2));
+  near(hard.left, centre.left * Math.SQRT2);
+  near(hard.right, 0);
+});
+
 test("the shared Producer example renders drums, bass and lead on separate orbits", async () => {
   const { STRUDEL_SYSTEM } = await import("../../../src/agent/instructions.ts");
   const code = STRUDEL_SYSTEM.split("\n").find(line => line.startsWith("Example: "))?.slice(9);

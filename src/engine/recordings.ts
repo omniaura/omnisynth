@@ -1,16 +1,50 @@
 import * as Tone from "tone";
 import kit from "./recordings/kit.json";
+import { renderAside } from "./studio-render";
+import { isStudioName, renderStudio, STUDIO_SOUNDS, studioTakes, type StudioName, type StudioSound, type StudioTake } from "./studio-sounds";
 
 /**
- * Instruments made of real recordings: a drum kit, hand percussion and an
- * upright piano. The files ship with the app, so they work offline, and are in
- * the public domain (see recordings/SOURCES.md).
+ * Instruments played from memory: real recordings (drums, pianos, guitars,
+ * strings, winds) and the studio sounds, which are rendered here once instead of
+ * loaded. The recordings ship with the app, so they work offline, and are in the
+ * public domain (see recordings/SOURCES.md).
  */
 
-export type RecordedSound = keyof typeof kit;
-interface Take { file: string; layer: number; note?: number }
+export type RecordedSound = keyof typeof kit | StudioName;
+/** `loop` is the stretch, in seconds, that repeats while a note is held. */
+interface Take { file: string; layer: number; note?: number; loop?: number[]; studio?: StudioTake }
 
-const takes = kit as Record<RecordedSound, Take[]>;
+const takes = {
+  ...kit,
+  ...Object.fromEntries((Object.keys(STUDIO_SOUNDS) as StudioName[]).map((name) => [name, studioTakes(name).map((studio) => ({
+    file: `${name}/${studio.note ?? "hit"}/${studio.layer}/${studio.take}`, layer: studio.layer, note: studio.note, studio,
+  }))])),
+} as Record<RecordedSound, Take[]>;
+
+interface Manner {
+  /** One note at a time, and a step's slide bends into it from the last one. */
+  mono?: boolean;
+  /** Seconds a note keeps ringing after it is let go. */
+  release?: number;
+}
+const MANNERS: Partial<Record<RecordedSound, Manner>> = {
+  "electric-bass": { mono: true, release: 0.09 },
+  "upright-bass": { mono: true, release: 0.14 },
+  grand: { release: 0.3 },
+  "nylon-guitar": { release: 0.35 },
+  "electric-guitar": { release: 0.25 },
+  vibraphone: { release: 0.8 },
+  strings: { release: 0.45 },
+  "brass-section": { release: 0.2 },
+  flute: { release: 0.16 },
+  saxophone: { release: 0.14 },
+};
+export function mannerOf(sound: RecordedSound): Manner {
+  if (!isStudioName(sound)) return MANNERS[sound] ?? {};
+  const { mono, release } = STUDIO_SOUNDS[sound] as StudioSound;
+  return { mono, release };
+}
+
 export const isRecordedSound = (value: unknown): value is RecordedSound => typeof value === "string" && Object.hasOwn(takes, value);
 
 const MAX_VOICES = 32;
@@ -23,8 +57,10 @@ const MAX_NOTE_LENGTH_SECONDS = 30;
 const MIN_PLAYBACK_RATE = 0.0625;
 const MAX_PLAYBACK_RATE = 16;
 const LAP = 0.005;
-/** How long a note keeps ringing after its key is let go. */
+/** How long a note keeps ringing after its key is let go, unless its sound says otherwise. */
 const DAMP = 0.22;
+/** Studio sounds nobody is playing are forgotten beyond this, oldest first. They take a moment to make again. */
+export const MAX_STUDIO_BYTES = 256 * 1024 * 1024;
 
 interface RecordingVoice {
   source: AudioBufferSourceNode;
@@ -105,6 +141,39 @@ function files(): Record<string, () => Promise<unknown>> {
 }
 const sources = files();
 
+/** How many instruments hold each studio sound right now, and what each one takes up. */
+const holders = new Map<string, number>();
+const studioBytes = new Map<string, number>();
+export const getStudioBytes = (): number => [...studioBytes.values()].reduce((sum, bytes) => sum + bytes, 0);
+
+function forgetOldStudioSounds(): void {
+  for (const key of studioBytes.keys()) {
+    if (getStudioBytes() <= MAX_STUDIO_BYTES) return;
+    if (holders.get(key)) continue;
+    const sound = key.slice(key.indexOf(":") + 1) as RecordedSound, rate = key.slice(0, key.indexOf(":"));
+    for (const take of takes[sound]) buffers.delete(`${rate}:${take.file}`);
+    studioBytes.delete(key);
+    loading.delete(key);
+  }
+}
+
+async function renderSound(sound: StudioName, key: string): Promise<void> {
+  const context = Tone.getContext(), rate = context.sampleRate;
+  let bytes = 0;
+  // Loudest first: until the softer versions are ready, these stand in.
+  for (const take of [...takes[sound]].sort((a, b) => b.layer - a.layer)) {
+    const rendered = context.isOffline ? renderStudio(sound, take.studio!, rate) : await renderAside(sound, take.studio!, rate);
+    const buffer = context.createBuffer(2, rendered.left.length, rate) as unknown as AudioBuffer;
+    buffer.getChannelData(0).set(rendered.left);
+    buffer.getChannelData(1).set(rendered.right);
+    take.loop = rendered.loop;
+    buffers.set(`${rate}:${take.file}`, buffer);
+    bytes += rendered.left.length * 8;
+  }
+  studioBytes.set(key, bytes);
+  forgetOldStudioSounds();
+}
+
 async function decode(file: string): Promise<void> {
   const key = bufferKey(file);
   const source = sources[`./recordings/${file}`];
@@ -120,24 +189,24 @@ export function loadRecording(sound: RecordedSound): Promise<void> {
   const key = bufferKey(sound);
   const started = loading.get(key);
   if (started) return started;
-  const work = Promise.all(takes[sound].map((take) => decode(take.file))).then(() => undefined);
+  const work = isStudioName(sound)
+    ? Promise.resolve().then(() => renderSound(sound, key))
+    : Promise.all(takes[sound].map((take) => decode(take.file))).then(() => undefined);
   loading.set(key, work);
   // A failed load can be tried again the next time the sound is used.
   work.catch(() => loading.delete(key));
   return work;
 }
 
-/** The takes that fit a note: nearest pitch, then how hard it was played. */
+/** The takes that fit a note: how hard it was played, then nearest pitch. */
 export function fitting(sound: RecordedSound, velocity: number, midi?: number): Take[] {
-  let options = takes[sound];
-  if (midi !== undefined && Number.isFinite(midi) && options[0].note !== undefined) {
-    const nearest = options.reduce((best, take) => Math.abs(take.note! - midi) < Math.abs(best - midi) ? take.note! : best, options[0].note);
-    options = options.filter((take) => take.note === nearest);
-  }
   const safeVelocity = Number.isFinite(velocity) ? Math.max(0, Math.min(1, velocity)) : 0.8;
-  const layers = Math.max(...options.map((take) => take.layer)) + 1;
+  const layers = Math.max(...takes[sound].map((take) => take.layer)) + 1;
   const layer = Math.min(layers - 1, Math.floor(safeVelocity * layers));
-  return options.filter((take) => take.layer === layer);
+  const options = takes[sound].filter((take) => take.layer === layer);
+  if (midi === undefined || !Number.isFinite(midi) || options[0].note === undefined) return options;
+  const nearest = options.reduce((best, take) => Math.abs(take.note! - midi) < Math.abs(best - midi) ? take.note! : best, options[0].note);
+  return options.filter((take) => take.note === nearest);
 }
 
 export class RecordingSynth extends Tone.ToneAudioNode {
@@ -148,9 +217,15 @@ export class RecordingSynth extends Tone.ToneAudioNode {
   /** Tracks every live and fading voice until onended so dispose() never leaks shifted nodes. */
   private allVoices = new Set<RecordingVoice>();
   private turn = 0;
+  /** Seconds the next note takes to bend up or down from the last one. The engine sets it from a step's slide. */
+  portamento = 0;
+  private lastMidi: number | undefined;
+  private readonly holding: string;
 
   constructor(private readonly sound: RecordedSound) {
     super();
+    this.holding = bufferKey(sound);
+    holders.set(this.holding, (holders.get(this.holding) ?? 0) + 1);
     void loadRecording(sound).catch(() => undefined);
   }
 
@@ -158,7 +233,8 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     const rawAt = this.toSeconds(time), rawLength = this.toSeconds(duration);
     const at = Number.isFinite(rawAt) ? Math.max(0, rawAt) : 0;
     const length = Number.isFinite(rawLength) ? Math.max(0, Math.min(MAX_NOTE_LENGTH_SECONDS, rawLength)) : 0.25;
-    const list = Array.isArray(notes) ? notes.slice(0, MAX_CHORD_NOTES) : [notes];
+    // A one-note instrument given a chord plays its root.
+    const list = Array.isArray(notes) ? notes.slice(0, mannerOf(this.sound).mono ? 1 : MAX_CHORD_NOTES) : [notes];
     for (const note of list) this.play(note, length, at, velocity);
     return this;
   }
@@ -170,10 +246,12 @@ export class RecordingSynth extends Tone.ToneAudioNode {
       midi = Tone.Frequency(note).toMidi();
       if (!Number.isFinite(midi) || midi < 0 || midi > 127) return;
     }
+    const { mono, release = DAMP } = mannerOf(this.sound);
     const options = fitting(this.sound, velocity, midi);
     if (!options.length) return;
     // Take turns, so a repeated hit is never the same recording twice in a row.
-    const take = options[this.turn++ % options.length];
+    let take = options[this.turn++ % options.length];
+    if (take.studio && !buffers.has(bufferKey(take.file))) take = fitting(this.sound, 1, midi)[0];
     const buffer = buffers.get(bufferKey(take.file));
     if (!buffer) return;
     const toneContext = Tone.getContext();
@@ -189,16 +267,30 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     }
     const source = context.createBufferSource(), gain = context.createGain();
     source.buffer = buffer;
-    if (midi !== undefined) {
-      const rate = 2 ** ((midi - take.note!) / 12);
-      source.playbackRate.value = Math.max(MIN_PLAYBACK_RATE, Math.min(MAX_PLAYBACK_RATE, Number.isFinite(rate) ? rate : 1));
+    if (take.loop) {
+      source.loop = true;
+      [source.loopStart, source.loopEnd] = take.loop;
     }
+    if (midi !== undefined) {
+      const speed = (note: number) => {
+        const rate = 2 ** ((note - take.note!) / 12);
+        return Math.max(MIN_PLAYBACK_RATE, Math.min(MAX_PLAYBACK_RATE, Number.isFinite(rate) ? rate : 1));
+      };
+      source.playbackRate.value = speed(midi);
+      const slide = Number.isFinite(this.portamento) ? Math.min(1, this.portamento) : 0;
+      if (mono && slide > 0 && this.lastMidi !== undefined && this.lastMidi !== midi) {
+        source.playbackRate.setValueAtTime(speed(this.lastMidi), at);
+        source.playbackRate.exponentialRampToValueAtTime(speed(midi), at + slide);
+      }
+      this.lastMidi = midi;
+    }
+    if (mono) for (const voice of this.voices.splice(0)) this.quiet(voice, at);
     const safeVelocity = Number.isFinite(velocity) ? Math.max(0, Math.min(1, velocity)) : 0.8;
     const level = safeVelocity ** 1.4;
     gain.gain.setValueAtTime(level, at);
     if (pitched) {
       gain.gain.setValueAtTime(level, at + Math.max(LAP, length));
-      gain.gain.setTargetAtTime(0, at + Math.max(LAP, length), DAMP / 3);
+      gain.gain.setTargetAtTime(0, at + Math.max(LAP, length), release / 3);
     }
     source.connect(gain);
     Tone.connect(gain as unknown as AudioNode, this.output);
@@ -214,7 +306,7 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     };
     try {
       source.start(at);
-      if (pitched) source.stop(at + length + DAMP * 2);
+      if (pitched) source.stop(at + length + release * 2);
     } catch {
       this.drop(voice);
       return;
@@ -237,7 +329,8 @@ export class RecordingSynth extends Tone.ToneAudioNode {
   }
 
   private quiet(voice: RecordingVoice, at: number): void {
-    try { voice.gain.gain.setTargetAtTime(0, at, LAP); voice.source.stop(at + LAP * 6); } catch { /* already finished */ }
+    // Whatever its own ending had planned no longer applies.
+    try { voice.gain.gain.cancelScheduledValues(at); voice.gain.gain.setTargetAtTime(0, at, LAP); voice.source.stop(at + LAP * 6); } catch { /* already finished */ }
   }
 
   dispose(): this {
@@ -248,6 +341,9 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     }
     this.voices = [];
     this.allVoices.clear();
+    const left = (holders.get(this.holding) ?? 0) - 1;
+    if (left > 0) holders.set(this.holding, left);
+    else holders.delete(this.holding);
     this.output.dispose();
     super.dispose();
     return this;

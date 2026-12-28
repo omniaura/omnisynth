@@ -27,6 +27,7 @@ function only(song: SongFile, ids: string[], stem: boolean): string {
 }
 
 const RING_SECONDS = 3;
+const MAX_ENDING_ARRANGEMENT = 256;
 
 /**
  * Lands once more on the song's first beat, which is what follows when it loops,
@@ -35,21 +36,27 @@ const RING_SECONDS = 3;
 export function withEnding(song: SongFile, beats: number): SongFile {
   const { length } = layout(songShape(song));
   const last = song.sections.find((section) => section.id === song.arrangement.at(-1));
-  if (!last || !length) return song;
-  const id = "omnisynth-ending", meter = last.timeSignature ?? song.timeSignature, bpm = last.bpm ?? song.bpm;
+  if (!last || !length || song.arrangement.length >= MAX_ENDING_ARRANGEMENT) return song;
+  const usedIds = new Set(song.sections.map((section) => section.id));
+  let id = "omnisynth-ending";
+  for (let n = 2; usedIds.has(id); n++) id = `omnisynth-ending-${n}`;
+  const meter = last.timeSignature ?? song.timeSignature, bpm = last.bpm ?? song.bpm;
   const bars = Math.ceil((RING_SECONDS + 1) / ((60 / bpm) * meter[0] * (4 / meter[1])));
   const first = song.sections.find((section) => section.id === song.arrangement[0]);
   const steps = { "4n": 1, "8n": 2, "16n": 4, "32n": 8 };
   const landing = (track: SongFile["tracks"][number]) => {
-    const step = (first?.trackPatterns[track.id] ?? track.pattern.notes)[0] ?? { rest: true };
+    const firstPattern = first?.trackPatterns && Object.hasOwn(first.trackPatterns, track.id) ? first.trackPatterns[track.id] : undefined;
+    const step = (firstPattern ?? track.pattern.notes)[0] ?? { rest: true };
     // It always sounds, whatever chance, repeat or roll that step has.
     const { prob: _prob, cond: _cond, ratchet: _ratchet, ...plain } = step;
     const count = Math.max(1, Math.round(bars * meter[0] * (4 / meter[1]) * (steps[track.pattern.subdivision ?? "16n"] ?? 4)));
     return Array.from({ length: count }, (_, i) => i ? { rest: true } : plain.note === undefined ? plain : { ...plain, duration: "1m" });
   };
+  const maxRepeats = Math.max(1, Math.floor((MAX_ENDING_ARRANGEMENT - 1) / song.arrangement.length));
+  const repeats = Math.min(maxRepeats, Math.max(1, Math.round(beats / length)));
   return {
     ...song,
-    arrangement: [...Array.from({ length: Math.max(1, Math.round(beats / length)) }, () => song.arrangement).flat(), id],
+    arrangement: [...Array.from({ length: repeats }, () => song.arrangement).flat(), id],
     sections: [...song.sections, { id, name: "Ending", bars, timeSignature: meter, bpm, trackPatterns: Object.fromEntries(song.tracks.map((track) => [track.id, landing(track)])) }],
   };
 }

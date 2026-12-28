@@ -25,7 +25,17 @@ export interface DeckState {
 
 interface Strip { gate: Tone.Gain; channel: Tone.Channel }
 
-const newId = (prefix: string) => `${prefix}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+const newId = (prefix: string) => {
+  let token: string;
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    token = crypto.randomUUID().replaceAll("-", "").slice(0, 24);
+  } else {
+    const bytes = new Uint8Array(12);
+    crypto.getRandomValues(bytes);
+    token = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return `${prefix}-${token}`;
+};
 const FADE = 0.005;
 const MAX_UNSAVED_TAKES = 16;
 

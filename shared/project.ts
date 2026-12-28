@@ -78,6 +78,13 @@ export function editionLink(handle: string, title: string, id: string) {
   return site + "/project/@" + label + "/" + slug + "/" + id;
 }
 
+/** Recordings stay on the computer that made them, so inbound share links must never reference local takes. */
+function stripRemoteAudioTracks(project: Project): Project {
+  if (project.audioTracks === undefined) return project;
+  const { audioTracks: _recorded, ...rest } = project;
+  return rest;
+}
+
 type Attribution = { handle: string; url: string; title: string };
 export async function fromLink(input: string, onEdition?: (info: Attribution) => void): Promise<Project> {
   const parsed = parseProjectLink(input);
@@ -95,7 +102,7 @@ export async function fromLink(input: string, onEdition?: (info: Attribution) =>
     if (measured === "too-large") throw Error("Project edition exceeds 16 MB.");
     if (measured === "too-complex") throw Error("Project edition exceeds maximum JSON complexity.");
     if (measured === "unsupported") throw Error("Expected an OmniSynth project edition.");
-    const project = readProject(JSON.stringify(item.data));
+    const project = stripRemoteAudioTracks(readProject(JSON.stringify(item.data)));
     onEdition?.({handle:item.handle, title:item.title, url:editionLink(item.handle, item.title, parsed.id)});
     return project;
   }
@@ -104,11 +111,11 @@ export async function fromLink(input: string, onEdition?: (info: Attribution) =>
       credentials: "omit", redirect: "error", signal: AbortSignal.timeout(15000),
     });
     if (!response.ok || !response.body) throw Error("Could not load shared project.");
-    return readProject(new TextDecoder().decode(await collect(response.body, maxBytes)));
+    return stripRemoteAudioTracks(readProject(new TextDecoder().decode(await collect(response.body, maxBytes))));
   }
   const bytes = Uint8Array.from(atob(parsed.encoded.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
-  return readProject(new TextDecoder().decode(await collect(stream, maxBytes)));
+  return stripRemoteAudioTracks(readProject(new TextDecoder().decode(await collect(stream, maxBytes))));
 }
 
 export async function readPublicEdition(id: string) {

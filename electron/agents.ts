@@ -1,13 +1,13 @@
 import { execFile } from "node:child_process";
-import { accessSync, constants, realpathSync, statSync, type Stats } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { join } from "node:path";
 import {
   AGENT_DRIVERS, agentProviderId, changesExecution, DRIVER_INFO, MAX_AGENT_INSTANCES, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances,
   type AgentHealth, type AgentInstance, type AgentRunRequest, type AgentStatus,
 } from "../shared/agents.ts";
 import type { ProviderInfo } from "../shared/ipc";
-import { agentEnvironment, runAgent } from "./agent-runner.ts";
+import { agentEnvironment, findSafeAgentBinary, runAgent } from "./agent-runner.ts";
 import { isQaCredentialsIsolated, resolveTrustedUserHome } from "./ipc-guard";
 import { loginEnv, warmLoginEnv } from "./providers";
 import { getSecret, setSecret } from "./secrets";
@@ -34,56 +34,9 @@ function load(): AgentInstance[] {
 
 const all = () => withDefaultInstances(load());
 
-function isOwnedByCurrentOrRoot(st: Stats): boolean {
-  if (process.platform === "win32" || typeof process.getuid !== "function") return true;
-  const uid = process.getuid();
-  return st.uid === 0 || st.uid === uid;
-}
-
-function isSafeDirStat(st: Stats): boolean {
-  if (!st.isDirectory()) return false;
-  if (process.platform === "win32") return true;
-  if ((st.mode & 0o002) !== 0) return false;
-  const isDarwinPrivilegedAdminGroup = process.platform === "darwin" && (st.gid === 0 || st.gid === 80);
-  if ((st.mode & 0o020) !== 0 && !isDarwinPrivilegedAdminGroup) return false;
-  return isOwnedByCurrentOrRoot(st);
-}
-
-function safePathDir(dir: string): boolean {
-  try {
-    if (!isSafeDirStat(statSync(dir))) return false;
-    const canonical = realpathSync(dir);
-    return canonical === dir || isSafeDirStat(statSync(canonical));
-  } catch { return false; }
-}
-
-function executable(path: string): boolean {
-  try {
-    accessSync(path, constants.X_OK);
-    const st = statSync(path);
-    if (!st.isFile()) return false;
-    if (process.platform !== "win32" && ((st.mode & 0o022) !== 0 || !isOwnedByCurrentOrRoot(st))) return false;
-    const canonical = realpathSync(path);
-    const canonSt = canonical === path ? st : statSync(canonical);
-    if (!canonSt.isFile()) return false;
-    if (process.platform !== "win32" && ((canonSt.mode & 0o022) !== 0 || !isOwnedByCurrentOrRoot(canonSt))) return false;
-    return safePathDir(dirname(canonical));
-  } catch { return false; }
-}
-
-/** Resolve to a full path so a run never depends on the working directory. */
+/** Resolve to a verified canonical full path so a run never depends on CWD or writable symlink dirs. */
 export function findBinary(instance: AgentInstance, env: NodeJS.ProcessEnv): string | null {
-  if (instance.config.binaryPath) return executable(instance.config.binaryPath) ? instance.config.binaryPath : null;
-  const names = process.platform === "win32" ? [`${DRIVER_INFO[instance.driver].binary}.exe`] : [DRIVER_INFO[instance.driver].binary];
-  // A Finder launch can miss these when the login shell could not be read in time.
-  // Use the OS account's real home directory rather than a caller-spoofable env.HOME.
-  const home = env.HOME ? resolveTrustedUserHome() : "";
-  const usual = home ? [join(home, ".local/bin"), join(home, ".bun/bin"), "/opt/homebrew/bin", "/usr/local/bin"] : [];
-  for (const dir of [...(env.PATH ?? "").split(delimiter).filter((entry) => entry.startsWith("/") || /^[a-zA-Z]:/.test(entry)), ...usual]) {
-    if (!safePathDir(dir)) continue;
-    for (const name of names) if (executable(join(dir, name))) return join(dir, name);
-  }
-  return null;
+  return findSafeAgentBinary(instance, env, resolveTrustedUserHome);
 }
 
 const STATUS_COMMAND: Partial<Record<AgentInstance["driver"], { args: string[]; signedOut: RegExp }>> = {
@@ -101,7 +54,10 @@ function signedIn(instance: AgentInstance, binary: string, env: NodeJS.ProcessEn
   const cached = checks.get(instance.id);
   if (cached && Date.now() - cached.at < HEALTH_TTL_MS) return cached.health;
   const health = new Promise<AgentHealth>((resolve) => {
-    execFile(binary, command.args, { cwd: tmpdir(), env: agentEnvironment(env, instance), timeout: 6000, maxBuffer: 256 * 1024 }, (error, stdout, stderr) => {
+    const dir = mkdtempSync(join(tmpdir(), "omnisynth-agent-check-"));
+    if (process.platform !== "win32") chmodSync(dir, 0o700);
+    execFile(binary, command.args, { cwd: dir, env: agentEnvironment(env, instance), timeout: 6000, maxBuffer: 256 * 1024 }, (error, stdout, stderr) => {
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore cleanup errors */ }
       if (command.signedOut.test(`${stdout}\n${stderr}`)) resolve("signin");
       else resolve(error ? "installed" : "ready");
     });

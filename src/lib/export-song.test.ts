@@ -29,3 +29,19 @@ test("a long recording repeats the song before the ending, and a bare loop has n
   const loop = song({ arrangement: [], sections: [] });
   assert.equal(withEnding(loop, 16), loop);
 });
+
+test("withEnding avoids section ID collisions and caps arrangement length at 256", () => {
+  const collided = song({
+    arrangement: ["omnisynth-ending"],
+    sections: [{ id: "omnisynth-ending", name: "Existing", bars: 1, trackPatterns: { keys: [{ note: "C4" }] } }],
+  });
+  const res = withEnding(collided, 4);
+  assert.equal(res.arrangement.length, 2);
+  assert.equal(res.arrangement[0], "omnisynth-ending");
+  assert.equal(res.arrangement[1], "omnisynth-ending-2");
+  assert.equal(new Set(res.sections.map((s) => s.id)).size, 2, "ending section ID must not collide with existing sections");
+
+  const huge = withEnding(song(), 999_999);
+  assert.ok(huge.arrangement.length <= 256, `arrangement length ${huge.arrangement.length} must be <= 256`);
+  assert.equal(huge.arrangement.at(-1), "omnisynth-ending");
+});

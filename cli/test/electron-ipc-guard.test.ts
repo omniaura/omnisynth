@@ -23478,7 +23478,8 @@ test("Pass 172: formatGenerateConsent discloses local agent execution, SCRUBBED_
   }
 
   const agentsSrc = readFileSync(join(process.cwd(), "electron", "agents.ts"), "utf8");
-  assert.match(agentsSrc, /execFile\(binary,\s*command\.args,\s*\{\s*cwd:\s*tmpdir\(\),\s*env:\s*agentEnvironment\(env,\s*instance\)/);
+  assert.match(agentsSrc, /mkdtempSync\(join\(tmpdir\(\),\s*"omnisynth-agent-check-"\)\)/);
+  assert.match(agentsSrc, /execFile\(binary,\s*command\.args,\s*\{\s*cwd:\s*dir,\s*env:\s*agentEnvironment\(env,\s*instance\)/);
   const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
   assert.match(mainSrc, /if \(app\.isPackaged && !cliMode && !qaConsentAllowed && process\.platform !== "win32"\)\s*\{\s*process\.env\.PATH = "\/usr\/bin:\/bin:\/usr\/sbin:\/sbin";\s*\}/);
 
@@ -23491,6 +23492,70 @@ test("Pass 172: formatGenerateConsent discloses local agent execution, SCRUBBED_
   const runSrc = readFileSync(join(process.cwd(), "src", "lib", "run.ts"), "utf8");
   assert.match(runSrc, /refreshProviders\(approvedProvider !== undefined \? \{ preserveSelection: true \} : undefined\)/);
   assert.match(runSrc, /if \(approvedProvider !== undefined && store\.settings\.orchestrateProvider !== approvedProvider\)/);
+});
+
+test("Pass 175: leading-hyphen -webkit* camelCase CSSStyleDeclaration aliases are guarded and packaged startup scrubs GIT_CONFIG_* and shows full agent approval/permission identity", async () => {
+  // 1. Subprocess check for all 10 leading-hyphen -webkit* camelCase CSSStyleDeclaration aliases.
+  const childScript = `
+    import assert from "node:assert/strict";
+    import { installGraphicsAllocationGuards } from "./shared/graphics-budget.ts";
+
+    const setProps = [];
+    class FakeCSSStyleDeclaration {
+      setProperty(k, v) { setProps.push([k, v]); }
+      getPropertyValue(k) { return ""; }
+    }
+    class FakeCSSStyleProperties extends FakeCSSStyleDeclaration {}
+    globalThis.CSSStyleDeclaration = FakeCSSStyleDeclaration;
+    globalThis.CSSStyleProperties = FakeCSSStyleProperties;
+    installGraphicsAllocationGuards({ maxDim: 4096 });
+
+    const hugeSvg = 'url("data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="99999" height="99999"></svg>') + '")';
+    const hugePng = new Uint8Array(24);
+    hugePng.set([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82], 0);
+    new DataView(hugePng.buffer).setUint32(16, 16384, false);
+    new DataView(hugePng.buffer).setUint32(20, 16384, false);
+    const pngBomb = 'url("data:image/png;base64,' + Buffer.from(hugePng).toString("base64") + '")';
+
+    const aliases = [
+      "-webkitMask",
+      "-webkitMaskImage",
+      "-webkitMaskBoxImage",
+      "-webkitMaskBoxImageSource",
+      "-webkitBoxReflect",
+      "-webkitBorderImage",
+      "-webkitClipPath",
+      "-webkitFilter",
+      "-webkitShapeOutside",
+      "-webkitBackdropFilter",
+    ];
+    for (const proto of [FakeCSSStyleDeclaration.prototype, FakeCSSStyleProperties.prototype]) {
+      const st = Object.create(proto);
+      for (const alias of aliases) {
+        const desc = Object.getOwnPropertyDescriptor(proto, alias);
+        assert.ok(desc, "descriptor missing for " + alias);
+        assert.equal(desc.configurable, false, alias + " must be non-configurable");
+        assert.throws(() => { st[alias] = hugeSvg; }, RangeError, alias + " must reject oversized SVG data URL");
+        assert.throws(() => { st[alias] = pngBomb; }, RangeError, alias + " must reject oversized PNG data URL");
+      }
+    }
+    assert.equal(setProps.length, 0);
+    console.log("PASS175_WEBKIT_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", childScript], { encoding: "utf8", timeout: 15000 });
+  assert.equal(run.status, 0, `Pass 175 subprocess failed:\n${run.stderr}`);
+  assert.match(run.stdout, /PASS175_WEBKIT_OK/);
+
+  // 2. SCRUBBED_PACKAGED_ENV_VARS and electron/main.ts scrub GIT_CONFIG_* / GIT_DIR / GIT_WORK_TREE and disclose program identity in askPermission.
+  const { SCRUBBED_PACKAGED_ENV_VARS } = await import("../../electron/ipc-guard.ts");
+  for (const key of ["GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_SYSTEM", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) {
+    assert.ok(SCRUBBED_PACKAGED_ENV_VARS.includes(key), `SCRUBBED_PACKAGED_ENV_VARS must include ${key}`);
+  }
+  const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
+  assert.match(mainSrc, /\^GIT_CONFIG_\(\?:KEY\|VALUE\)_\\d\+\$/);
+  assert.match(mainSrc, /formatAgentApprovalDetail\(instance\)/);
+  assert.match(mainSrc, /Allow \$\{sanitizeCliText\(instance\.displayName, 80\)\} \(\$\{program\}\) to continue\?/);
+  assert.match(mainSrc, /detail: sanitizeCliBlock\(description, 1000\)/);
 });
 
 

@@ -116,3 +116,54 @@ test("songs these changes do not fit are left alone", () => {
   assert.equal(canChangeTune({ ...song, tracks: song.tracks.filter((track) => track.isDrum) }), false);
   assert.deepEqual(changeBeat({ ...song, tracks: [], sections: [] }, 0), { base: {}, sections: {} });
 });
+
+test("remix resists prototype-key track IDs, pitchless section bars, and large multi-track songs", () => {
+  // 1. Prototype-key track ID ("constructor") must not crash section trackPatterns lookup.
+  const protoSong: RemixSong = {
+    bpm: 120,
+    timeSignature: [4, 4],
+    sections: [{ id: "s1", trackPatterns: {} }],
+    tracks: [
+      { id: "constructor", name: "Kick", instrument: "kick", isDrum: true, volume: -3, subdivision: "16n", notes: Array.from({ length: 16 }, (_, i) => (i % 4 === 0 ? { hit: true } : { rest: true })) },
+      { id: "snare", name: "Snare", instrument: "snare", isDrum: true, volume: -3, subdivision: "16n", notes: Array.from({ length: 16 }, (_, i) => (i % 8 === 4 ? { hit: true } : { rest: true })) },
+    ],
+  };
+  const beat = changeBeat(protoSong, 0);
+  const protoKick = Object.getOwnPropertyDescriptor(beat.base, "constructor")?.value as Step[] | undefined;
+  assert.ok(Array.isArray(protoKick) && protoKick.some((s) => s.hit));
+
+  // 2. Pitchless section bar ({ hit: true } with no note) must never emit corrupt "undefinedNaN" notes.
+  const pitchlessSectionSong: RemixSong = {
+    bpm: 120,
+    timeSignature: [4, 4],
+    sections: [{ id: "s1", trackPatterns: { lead: Array.from({ length: 16 }, () => ({ hit: true })) } }],
+    tracks: [
+      { id: "lead", name: "Lead", instrument: "synth", isDrum: false, volume: -3, subdivision: "16n", notes: Array.from({ length: 16 }, (_, i) => (i % 4 === 0 ? { note: "C4" } : { rest: true })) },
+    ],
+  };
+  const tuned = changeTune(pitchlessSectionSong, () => 0.5);
+  for (const step of [...(tuned.base.lead ?? []), ...(tuned.sections.s1?.lead ?? [])]) {
+    if (typeof step.note === "string") assert.equal(step.note.includes("undefined") || step.note.includes("NaN"), false, `corrupt note ${step.note}`);
+  }
+
+  // 3. Large 64-track / 64-section song completes quickly without cubic blowup.
+  const hugeNotes = Array.from({ length: 128 }, (_, i) => (i % 4 === 0 ? { note: "C4" } : { rest: true }));
+  const largeSong: RemixSong = {
+    bpm: 120,
+    timeSignature: [4, 4],
+    sections: Array.from({ length: 64 }, (_, s) => ({ id: `sec-${s}`, trackPatterns: { t0: hugeNotes } })),
+    tracks: Array.from({ length: 64 }, (_, i) => ({
+      id: `t${i}`,
+      name: `Track ${i}`,
+      instrument: "synth",
+      isDrum: false,
+      volume: -6,
+      subdivision: "16n",
+      notes: hugeNotes,
+    })),
+  };
+  const started = Date.now();
+  const largeRes = changeTune(largeSong, () => 0.25);
+  assert.ok(Object.keys(largeRes.base).length === 1);
+  assert.ok(Date.now() - started < 1500, "changeTune must finish quickly on 64-track / 64-section songs");
+});

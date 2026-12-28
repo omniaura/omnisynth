@@ -122,6 +122,16 @@ test("layout, tempoOf, and lapBeats handle zero, negative, and non-finite inputs
   assert.ok(Number.isFinite(badTempo.seconds(0, 8)) && badTempo.seconds(0, 8) > 0);
   assert.ok(Number.isFinite(lapBeats(0, [track([clip("a", 0, 4)])], badTempo)));
   assert.ok(Number.isFinite(lapBeats(Number.NaN, [], badTempo)));
+
+  // Fractional bars < 1 must not produce microscopic sub-beat section lengths.
+  const fracLayout = layout({
+    timeSignature: [4, 4],
+    arrangement: ["tiny"],
+    sections: [{ id: "tiny", name: "Tiny", bars: 1e-9 }],
+    loopBeats: 0,
+  });
+  assert.equal(fracLayout.sections.length, 0);
+  assert.equal(fracLayout.length, 16);
 });
 
 test("assemble bounds sample allocation and ignores empty or negative-offset blocks", () => {

@@ -89,7 +89,7 @@ export function layout(song: SongShape): { sections: TimelineSection[]; length: 
   const sections = song.arrangement.flatMap((id, index): TimelineSection[] => {
     const section = song.sections.find((item) => item.id === id);
     if (!section) return [];
-    const safeBars = Number.isFinite(section.bars) && section.bars > 0 ? Math.min(512, section.bars) : 0;
+    const safeBars = Number.isFinite(section.bars) && section.bars >= 1 ? Math.min(512, Math.floor(section.bars)) : 0;
     if (safeBars <= 0) return [];
     const beats = safeBars * beatsPerBar(section.timeSignature ?? song.timeSignature);
     const placed = { index, id, name: section.name, start, beats, bars: safeBars };

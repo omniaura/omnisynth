@@ -6,12 +6,12 @@
  * No Electron imports: the protocol handling is tested directly under Node.
  */
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { sanitizedChildEnv } from "../cli/env.ts";
 import { DRIVER_INFO, isValidAgentModel, type AgentInstance, type AgentRunRequest } from "../shared/agents.ts";
-import { sanitizeCliBlock } from "../shared/sanitize.ts";
+import { sanitizeCliBlock, sanitizeCliText } from "../shared/sanitize.ts";
 
 export const MCP_SERVER = "omnisynth";
 const TOKEN_ENV = "OMNISYNTH_AGENT_TOKEN";
@@ -49,7 +49,7 @@ const record = (value: unknown): Json => value && typeof value === "object" && !
 const string = (value: unknown): string => typeof value === "string" ? value : "";
 
 /** Markers of a parent agent session, unrelated OmniSynth/Ditto/OpenRouter credentials, and loader/TLS hijack hooks. */
-const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION)|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG_PARAMETERS|CONFIG_GLOBAL|EXTERNAL_DIFF|ASKPASS)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|XDG_(?:CONFIG_HOME|DATA_HOME))$/i;
+const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION)|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|XDG_(?:CONFIG_HOME|DATA_HOME))$/i;
 
 /** Each built-in agent only inherits its own provider namespace from the parent shell; unrelated secrets are stripped. */
 const DRIVER_ENV_ALLOW: Partial<Record<AgentInstance["driver"], RegExp>> = {
@@ -164,6 +164,141 @@ export function isStudioToolCall(driver: AgentInstance["driver"], seen: Json): b
       && Object.keys(input).every((key) => ["providerIdentifier", "toolName", "args"].includes(key));
   }
   return false;
+}
+
+function isOwnedByCurrentOrRoot(st: Stats): boolean {
+  if (process.platform === "win32" || typeof process.getuid !== "function") return true;
+  const uid = process.getuid();
+  return st.uid === 0 || st.uid === uid;
+}
+
+function isSafeDirStat(st: Stats): boolean {
+  if (!st.isDirectory()) return false;
+  if (process.platform === "win32") return true;
+  if ((st.mode & 0o002) !== 0) return false;
+  const isDarwinPrivilegedAdminGroup = process.platform === "darwin" && (st.gid === 0 || st.gid === 80);
+  if ((st.mode & 0o020) !== 0 && !isDarwinPrivilegedAdminGroup) return false;
+  return isOwnedByCurrentOrRoot(st);
+}
+
+function safePathDir(dir: string): boolean {
+  try {
+    if (!isSafeDirStat(statSync(dir))) return false;
+    const canonical = realpathSync(dir);
+    return canonical === dir || isSafeDirStat(statSync(canonical));
+  } catch { return false; }
+}
+
+/**
+ * Verify that `path` and its canonical target live in non-group/world-writable directories
+ * owned by the current user or root and are executable regular files. Returns the canonical
+ * path so callers execute the exact validated binary without symlink TOCTOU.
+ */
+export function resolveSafeExecutable(path: string): string | null {
+  try {
+    // Reject symlinks planted inside writable directories (such as /tmp) before resolving.
+    if (!safePathDir(dirname(path))) return null;
+    accessSync(path, constants.X_OK);
+    const st = statSync(path);
+    if (!st.isFile()) return null;
+    if (process.platform !== "win32" && ((st.mode & 0o022) !== 0 || !isOwnedByCurrentOrRoot(st))) return null;
+    const canonical = realpathSync(path);
+    const canonSt = canonical === path ? st : statSync(canonical);
+    if (!canonSt.isFile()) return null;
+    if (process.platform !== "win32" && ((canonSt.mode & 0o022) !== 0 || !isOwnedByCurrentOrRoot(canonSt))) return null;
+    if (!safePathDir(dirname(canonical))) return null;
+    return canonical;
+  } catch { return null; }
+}
+
+/** Resolve an agent binary to its verified canonical path so execution never depends on CWD or symlinks. */
+export function findSafeAgentBinary(
+  instance: AgentInstance,
+  env: NodeJS.ProcessEnv,
+  resolveHome: () => string,
+): string | null {
+  if (instance.config.binaryPath) return resolveSafeExecutable(instance.config.binaryPath);
+  const names = process.platform === "win32" ? [`${DRIVER_INFO[instance.driver].binary}.exe`] : [DRIVER_INFO[instance.driver].binary];
+  // A Finder launch can miss these when the login shell could not be read in time.
+  // Use the OS account's real home directory rather than a caller-spoofable env.HOME.
+  const home = env.HOME ? resolveHome() : "";
+  const usual = home ? [join(home, ".local/bin"), join(home, ".bun/bin"), "/opt/homebrew/bin", "/usr/local/bin"] : [];
+  for (const dir of [...(env.PATH ?? "").split(delimiter).filter((entry) => entry.startsWith("/") || /^[a-zA-Z]:/.test(entry)), ...usual]) {
+    if (!safePathDir(dir)) continue;
+    for (const name of names) {
+      const resolved = resolveSafeExecutable(join(dir, name));
+      if (resolved) return resolved;
+    }
+  }
+  return null;
+}
+
+function clipWithNotice(value: string, max: number): string {
+  const clean = sanitizeCliText(value, max + 1);
+  if (clean.length <= max) return clean;
+  return `${clean.slice(0, max)}… [truncated]`;
+}
+
+/**
+ * Format the native agent approval dialog body so every configured argument and
+ * environment variable name remains visible and cannot be pushed off-screen by
+ * earlier long values.
+ */
+export function formatAgentApprovalDetail(instance: AgentInstance): string {
+  const program = clipWithNotice(instance.config.binaryPath || DRIVER_INFO[instance.driver].binary, 300);
+  const lines: string[] = [`Program: ${program}`];
+  const args = instance.config.commandArgs ?? [];
+  if (args.length) {
+    const formattedArgs = args.map((arg, idx) => `[${idx + 1}] ${clipWithNotice(arg, 120)}`).join("  ");
+    lines.push(`Arguments (${args.length}): ${formattedArgs}`);
+  }
+  if (instance.config.homePath) {
+    lines.push(`Settings folder: ${clipWithNotice(instance.config.homePath, 300)}`);
+  }
+  if (instance.environment.length) {
+    const formattedEnv = instance.environment
+      .map((item) => item.sensitive ? `${item.name}=(secret)` : `${item.name}=${clipWithNotice(item.value, 80)}`)
+      .join(", ");
+    lines.push(`Environment (${instance.environment.length}): ${formattedEnv}`);
+  }
+  lines.push("", "It runs as you, with access to your files. Only add programs you trust.");
+  return lines.join("\n");
+}
+
+function isEmptyRawInput(value: unknown): boolean {
+  if (value === undefined || value === null || value === "") return true;
+  if (Array.isArray(value)) return value.length === 0;
+  if (typeof value === "object") return Object.keys(value as object).length === 0;
+  return false;
+}
+
+/**
+ * Format an ACP permission prompt so model-influenced `title` text is independently
+ * capped and cannot hide structured tool identity (`kind`/`name`) or `rawInput`.
+ */
+export function formatAcpPermissionDescription(opts: {
+  title?: string;
+  kind?: string;
+  name?: string;
+  rawInput?: unknown;
+}): string {
+  const rawTitle = sanitizeCliText(opts.title || opts.name || "use a tool", 121);
+  const titleLine = rawTitle.length > 120 ? `${rawTitle.slice(0, 120)}…` : rawTitle;
+  const kind = sanitizeCliText(opts.kind ?? "", 40);
+  const name = sanitizeCliText(opts.name ?? "", 80);
+  const identityParts = [kind, name && name !== kind ? `(${name})` : ""].filter(Boolean).join(" ");
+  let serialized = "{}";
+  try {
+    serialized = JSON.stringify(opts.rawInput ?? {}) ?? "{}";
+  } catch {
+    serialized = "[unserializable input]";
+  }
+  const cleanInput = sanitizeCliBlock(serialized, 421);
+  const inputLine = cleanInput.length > 420 ? `${cleanInput.slice(0, 420)}… [truncated]` : cleanInput;
+  const lines = [titleLine];
+  if (identityParts) lines.push(`Tool: ${identityParts}`);
+  lines.push(`Input: ${inputLine}`);
+  return lines.join("\n");
 }
 
 /** Turn a raw agent failure into something a person can act on. */
@@ -313,9 +448,7 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
   const child = start(instance.driver === "acp" ? instance.config.commandArgs ?? [] : ["acp"]);
   const waiting = new Map<number, { resolve: (value: Json) => void; reject: (error: Error) => void }>();
   const calls = new Map<string, Json>();
-  const displayCalls = new Map<string, { title?: string; rawInput?: unknown }>();
-  const isEmptyPlainObject = (value: unknown): boolean =>
-    value !== null && typeof value === "object" && !Array.isArray(value) && Object.keys(value as object).length === 0;
+  const displayCalls = new Map<string, { title?: string; kind?: string; name?: string; rawInput?: unknown }>();
   let nextId = 0;
   let errors = "";
   let message = "";
@@ -362,11 +495,18 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
         pendingPermissions++;
         const priorDisplay = callId ? displayCalls.get(callId) : undefined;
         const shownTitle = string(tool.title) || priorDisplay?.title || string(seen.name) || "use a tool";
+        const shownKind = string(tool.kind) || priorDisplay?.kind || string(seen.kind);
+        const shownName = string(tool.name) || priorDisplay?.name || string(seen.name);
         const shownInput =
-          tool.rawInput !== undefined && !isEmptyPlainObject(tool.rawInput)
+          !isEmptyRawInput(tool.rawInput)
             ? tool.rawInput
             : (priorDisplay?.rawInput !== undefined ? priorDisplay.rawInput : (tool.rawInput ?? {}));
-        const description = sanitizeCliBlock(`${shownTitle}\n${JSON.stringify(shownInput) ?? "{}"}`, 600);
+        const description = formatAcpPermissionDescription({
+          title: shownTitle,
+          kind: shownKind,
+          name: shownName,
+          rawInput: shownInput,
+        });
         const ask = () => (launch.signal.aborted ? Promise.resolve(false) : (launch.askPermission?.(description) ?? Promise.resolve(false)));
         const ticket = permissionQueue.then(ask, ask);
         permissionQueue = ticket.then(() => undefined, () => undefined);
@@ -422,11 +562,13 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
           calls.set(key, merged);
           const prevDisplay = displayCalls.get(key);
           const nextTitle = string(update.title) || prevDisplay?.title;
+          const nextKind = string(update.kind) || prevDisplay?.kind;
+          const nextName = string(update.name) || prevDisplay?.name;
           const nextInput =
-            update.rawInput !== undefined && !isEmptyPlainObject(update.rawInput)
+            !isEmptyRawInput(update.rawInput)
               ? update.rawInput
               : prevDisplay?.rawInput;
-          displayCalls.set(key, { title: nextTitle, rawInput: nextInput });
+          displayCalls.set(key, { title: nextTitle, kind: nextKind, name: nextName, rawInput: nextInput });
         }
       }
       return;

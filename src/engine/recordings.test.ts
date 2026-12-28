@@ -3,10 +3,11 @@ import { existsSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import * as Tone from "tone";
 import { PATCH_LIBRARY } from "../library/patches";
 import { isAllowedSynthType } from "./engine";
 import { DRUM_INSTRUMENTS } from "./presets";
-import { fitting, isRecordedSound } from "./recordings";
+import { fitting, isRecordedSound, RecordingSynth } from "./recordings";
 import kit from "./recordings/kit.json";
 
 const folder = join(dirname(fileURLToPath(import.meta.url)), "recordings");
@@ -39,4 +40,84 @@ test("recorded instruments are built in, and a patch cannot ask for one", () => 
   for (const patch of recorded) if (patch.id !== "real-piano") assert.ok(DRUM_INSTRUMENTS.has(patch.id), patch.id);
   assert.equal(isAllowedSynthType("Recording"), false);
   assert.equal(isRecordedSound("__proto__"), false);
+});
+
+test("fitting handles NaN velocity/midi and RecordingSynth bounds chords, playbackRate, and disposes shifted voices", () => {
+  assert.ok(fitting("snare", Number.NaN).length > 0, "NaN velocity must fall back to default velocity");
+  assert.ok(fitting("piano", Number.POSITIVE_INFINITY, Number.NaN).length > 0, "NaN midi must not produce empty takes");
+
+  // Exercise RecordingSynth bounds and dispose cleanup with a lightweight stubbed Tone context.
+  const prevContext = Tone.getContext();
+  const createdSources: Array<{ stopped: boolean; playbackRate: { value: number }; startedAt: number | null; onended?: () => void }> = [];
+  const createdGains: Array<{ disconnected: boolean }> = [];
+  const fakeRawContext = {
+    createBufferSource() {
+      const src = {
+        buffer: null as unknown,
+        playbackRate: { value: 1 },
+        stopped: false,
+        startedAt: null as number | null,
+        onended: undefined as (() => void) | undefined,
+        connect() {},
+        start(when?: number) { this.startedAt = when ?? 0; },
+        stop() { this.stopped = true; },
+      };
+      createdSources.push(src);
+      return src;
+    },
+    createGain() {
+      const gain = {
+        disconnected: false,
+        gain: { setValueAtTime() {}, setTargetAtTime() {} },
+        connect() {},
+        disconnect() { this.disconnected = true; },
+      };
+      createdGains.push(gain);
+      return gain;
+    },
+  };
+  const fakeContext = {
+    sampleRate: 48000,
+    isOffline: false,
+    rawContext: fakeRawContext,
+    transport: { bpm: { value: 120 }, timeSignature: 4 },
+    createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {}, dispose() {} }; },
+  };
+  Tone.setContext(fakeContext as unknown as Tone.BaseContext);
+  try {
+    // Construct a prototype-backed RecordingSynth instance so we can exercise triggerAttackRelease/dispose in Node/Bun without Web Audio globals.
+    const synth = Object.create(RecordingSynth.prototype) as RecordingSynth;
+    Object.assign(synth, {
+      sound: "piano",
+      voices: [],
+      allVoices: new Set(),
+      turn: 0,
+      output: { dispose() {} },
+      toSeconds: (v: unknown) => (typeof v === "number" ? v : Number.NaN),
+    });
+    // Should not throw on huge chord array, NaN time/duration, or invalid MIDI notes.
+    synth.triggerAttackRelease(Array.from({ length: 100 }, () => "C4"), Number.NaN, -5, Number.NaN);
+    synth.triggerAttackRelease(["C-99", "C999"], 99999, Number.NaN, 0.8);
+    // Inject shifted/fading voices directly into allVoices and verify dispose() stops and disconnects every one.
+    const s1 = fakeRawContext.createBufferSource();
+    const g1 = fakeRawContext.createGain();
+    const s2 = fakeRawContext.createBufferSource();
+    const g2 = fakeRawContext.createGain();
+    const allVoices = (synth as unknown as { allVoices: Set<{ source: unknown; gain: unknown }> }).allVoices;
+    allVoices.add({ source: s1, gain: g1 });
+    allVoices.add({ source: s2, gain: g2 });
+    // Avoid super.dispose() touching Tone's real context graph on our lightweight prototype stub.
+    const origSuperDispose = Tone.ToneAudioNode.prototype.dispose;
+    Tone.ToneAudioNode.prototype.dispose = function () { return this; };
+    try {
+      synth.dispose();
+    } finally {
+      Tone.ToneAudioNode.prototype.dispose = origSuperDispose;
+    }
+    assert.equal(s1.stopped && s2.stopped, true, "dispose() must stop all live and shifted fading voices");
+    assert.equal(g1.disconnected && g2.disconnected, true, "dispose() must disconnect all gains");
+    assert.equal(allVoices.size, 0);
+  } finally {
+    Tone.setContext(prevContext);
+  }
 });

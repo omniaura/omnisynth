@@ -585,7 +585,11 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
         signal: signal ?? AbortSignal.timeout(240_000),
       });
     } catch (error) {
-      if (signal?.aborted || (error as Error).name === "AbortError" || (error as Error).name === "TimeoutError") throw error;
+      if (signal?.aborted || (error as Error).name === "AbortError" || (error as Error).name === "TimeoutError") {
+        const redacted = new Error(redact((error as Error).message || (error as Error).name, cred.apiKey));
+        redacted.name = (error as Error).name || "AbortError";
+        throw redacted;
+      }
       throw new Error(`Ditto Router request failed: ${redact((error as Error).message, cred.apiKey)}`);
     }
     const text = await readBoundedResponseText(res, 16 * 1024 * 1024);

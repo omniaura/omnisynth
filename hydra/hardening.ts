@@ -766,12 +766,20 @@ export const MAX_HYDRA_OUTPUT_RESIZE_CALLS_PER_SKETCH = 64;
 
 export const BLOCKED_SYNTH_KEYS: ReadonlySet<string> = new _Set(["screencap", "loadScript", "tick"]);
 
+/** A generated picture as tightly packed RGBA bytes. */
+export interface HostImage {
+  width: number;
+  height: number;
+  pixels: Uint8Array;
+}
+
 export interface HardenedHydraRuntime {
   resetSketch: () => void;
   tickFrame: (dt: number) => void;
   needsFrameReset: () => boolean;
   assertResizeAllowed: (label?: string) => void;
   runHostResize: <T>(fn: () => T) => T;
+  setHostSourceImage: (index: number, image: HostImage) => void;
 }
 
 const _ObjectProtoRef = Object.prototype;
@@ -4340,5 +4348,25 @@ export function hardenHydraRuntime(
     );
   }
 
-  return { resetSketch, tickFrame, needsFrameReset, assertResizeAllowed, runHostResize };
+  /**
+   * Host-only: put a picture the app generated into `s0..s3`. Goes through the same guarded `init()`
+   * path as a sketch's own pixels, but is exempt from the per-sketch upload budget because only the
+   * trusted parent can send one. Never exposed to sketches.
+   */
+  function setHostSourceImage(index: number, image: HostImage): void {
+    const source = synth[`s${index}`] as { init?: (opts: unknown, params?: unknown) => void } | undefined;
+    if (!source || typeof source.init !== "function") return;
+    const savedReset = inHostResetSketch;
+    inHostResetSketch = true;
+    try {
+      source.init(
+        { src: image.pixels, dynamic: false },
+        { width: image.width, height: image.height, min: "linear", mag: "linear" },
+      );
+    } finally {
+      inHostResetSketch = savedReset;
+    }
+  }
+
+  return { resetSketch, tickFrame, needsFrameReset, assertResizeAllowed, runHostResize, setHostSourceImage };
 }

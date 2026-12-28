@@ -3,7 +3,8 @@ export { registerLibraryPatches };
 import { INSTRUMENT_PRESETS, SCALE_INTERVALS } from "../engine/presets";
 import { engine } from "../engine/engine";
 import { scaleNotes, type Step } from "../engine/patterns";
-import { PATCH_BY_ID, PATCH_LIBRARY, searchPatches, type LibraryPatch } from "./patches";
+import { PATCH_BY_ID, searchPatches, type LibraryPatch } from "./patches";
+import { isRetired, PALETTE, RETIRED } from "./palette";
 import { PATTERN_BY_ID, PATTERN_LIBRARY, gridToSteps, searchPatterns, type LibraryPattern } from "./patterns";
 import { ARRANGEMENT_BY_ID, ARRANGEMENTS, PROGRESSION_BY_ID, PROGRESSIONS, chordNotes, searchArrangements, searchProgressions, voice, type Voicing } from "./theory";
 
@@ -17,6 +18,8 @@ import { ARRANGEMENT_BY_ID, ARRANGEMENTS, PROGRESSION_BY_ID, PROGRESSIONS, chord
 export function usePatch(id: string, as?: string): { instrument: string; patch: LibraryPatch } {
   const patch = Object.hasOwn(PATCH_BY_ID, id) ? PATCH_BY_ID[id] : undefined;
   if (!patch) throw new Error(`no library patch "${id}". Try list_library kind=patch query=…`);
+  // Recordings are loaded by name, so there is nothing to copy under another one.
+  if (as && as !== id && patch.type === "Recording") throw new Error(`"${id}" is a finished sound: use it by its own id and shape the part with set_track_fx`);
   const instrument = as ?? id;
   if (as && as !== id && Object.hasOwn(INSTRUMENT_PRESETS, as)) throw new Error(`instrument "${as}" already exists; choose a new id`);
   // Library presets are registered at startup; make sure before deciding whether to create one.
@@ -146,7 +149,10 @@ export function listLibrary(kind: "patch" | "pattern" | "progression" | "arrange
   const q = query?.trim();
   const lines: string[] = [];
   if (kind === "patch" || kind === "all") {
-    const list = q ? searchPatches(q) : PATCH_LIBRARY;
+    const found = q ? searchPatches(q) : PALETTE;
+    const good = found.filter((p) => !isRetired(p.id));
+    // An older sound is only mentioned when nothing better matches, with the one to use instead.
+    const list = good.length ? good : [...new Set(found.map((p) => PATCH_BY_ID[RETIRED[p.id]]))];
     lines.push(`PATCHES (${list.length})`, ...list.map((p) => `  ${p.id} [${p.role}] ${p.tags.join(",")} — ${p.reference} | vol ${p.mix.volume} dB, oct ${p.mix.octaveLow}-${p.mix.octaveHigh}, grid ${p.grid}${p.mix.note ? ` | ${p.mix.note}` : ""}`));
   }
   if (kind === "pattern" || kind === "all") {

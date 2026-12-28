@@ -8,6 +8,10 @@ export function formatGenerateConsent(
     inlineAttachments?: Array<{ name: string; kind: string }>;
     /** Set when the active producer is an installed local coding agent rather than a cloud API provider. */
     agentName?: string;
+    /** Display name of the active cloud/local API producer provider when not running an installed agent. */
+    providerName?: string;
+    /** Display name of a distinct perception provider that may receive attachments when it differs from the producer provider. */
+    perceiveProviderName?: string;
   },
   via: "bridge" | "deep link",
   hasTracks: boolean,
@@ -20,6 +24,11 @@ export function formatGenerateConsent(
         ? "Another app on this computer (bridge)"
         : "A link (omnisynth://)";
   const agentName = typeof args.agentName === "string" && args.agentName.trim() ? clean(args.agentName.trim().slice(0, 80)) : "";
+  const providerName = typeof args.providerName === "string" && args.providerName.trim() ? clean(args.providerName.trim().slice(0, 80)) : "";
+  const perceiveProviderName =
+    typeof args.perceiveProviderName === "string" && args.perceiveProviderName.trim()
+      ? clean(args.perceiveProviderName.trim().slice(0, 80))
+      : "";
   const fullPrompt = clean(args.prompt.trim());
   const prompt =
     fullPrompt.length > 300
@@ -30,13 +39,28 @@ export function formatGenerateConsent(
     ...uniquePaths.map((p) => `  • ${clean(p)}`),
     ...(args.inlineAttachments ?? []).map((a) => `  • ${clean(a.name?.trim() || "attachment")} (${clean(a.kind?.trim() || "file")}, inline)`),
   ];
-  const recipient = agentName ? `the local agent ${agentName}` : "your AI provider";
+  const separatePerceive = !agentName && files.length > 0 && perceiveProviderName && perceiveProviderName !== providerName;
+  const recipient = agentName
+    ? `the local agent ${agentName}`
+    : providerName
+      ? separatePerceive
+        ? `${providerName} and ${perceiveProviderName}`
+        : providerName
+      : separatePerceive
+        ? `your AI provider and ${perceiveProviderName}`
+        : "your AI provider";
   const filesBlock = files.length
     ? `\n\nFiles that will be read and sent to ${recipient} (${files.length}):\n${files.join("\n")}`
     : "";
   const replaces = args.mode === "new" && hasTracks ? "\n\nThis starts a new song and discards the current one." : "";
   const action = agentName
     ? `generate music by running the local agent ${agentName} on this computer. This may use your agent plan or credits.`
-    : "generate music with your AI provider. This may use credits.";
+    : providerName
+      ? separatePerceive
+        ? `generate music with ${providerName} (using ${perceiveProviderName} to analyze attachments). This may use credits.`
+        : `generate music with ${providerName}. This may use credits.`
+      : separatePerceive
+        ? `generate music with your AI provider (using ${perceiveProviderName} to analyze attachments). This may use credits.`
+        : "generate music with your AI provider. This may use credits.";
   return `${source} asks OmniSynth to ${action}\n\nPrompt: "${prompt}"${filesBlock}${replaces}\n\nAllow?`;
 }

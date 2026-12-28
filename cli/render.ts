@@ -105,7 +105,23 @@ const isValidToneBpm = (bpm: unknown): bpm is number => typeof bpm === "number" 
 const ALLOWED_SYNTH_TYPES = new Set<string>(SYNTH_TYPES);
 registerLibraryPatches();
 const BUILTIN_INSTRUMENT_SET = new Set(Object.keys(INSTRUMENT_PRESETS));
-const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const UNSAFE_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+]);
+const isSafeSongKey = (key: unknown): key is string =>
+  typeof key === "string" && key.length > 0 && key.length <= 128 && !UNSAFE_KEYS.has(key);
 
 export type LoadedInput =
   | { kind: "strudel"; code: string; source: string; projectCps?: number }
@@ -921,6 +937,33 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
   if (opts.monoBelow !== undefined && (!Number.isFinite(opts.monoBelow) || opts.monoBelow <= 0 || opts.monoBelow >= sampleRate / 2)) {
     throw new Error(`--mono-below must be between 0 and ${sampleRate / 2} Hz (got ${String(opts.monoBelow)})`);
   }
+  let preparedTone: { song: SongFile; length: ReturnType<typeof songLength>; start: number; total: number } | undefined;
+  if (input.kind === "tone") {
+    if (opts.cycles !== undefined) throw new Error("--cycles applies to Strudel; use --seconds (or omit it to render the whole arrangement) for Tone songs");
+    if (opts.stems) throw new Error("--stems is supported for Strudel orbits only");
+    if (hasOrbitFx(opts.mix)) throw new Error("mix-chain orbit settings apply to Strudel orbits only; use \"master\" settings for Tone songs");
+    if (opts.fromCycle !== undefined) throw new Error("--from-cycle applies to Strudel; use --start <seconds> for Tone songs");
+    let song = input.song;
+    if (opts.bpm !== undefined) song = withSongTempo(song, opts.bpm);
+    if (opts.meter) song = withSongMeter(song, opts.meter);
+    // Refuse a broken saved tuning here: the engine would quietly fall back to 12-TET.
+    song = retuneSong(song, opts.retune ?? {});
+    const validation = validateSong(song, []);
+    if (!validation.ok) {
+      throw new Error(`invalid Tone song: ${validation.errors[0]}`);
+    }
+    const length = songLength(song);
+    const seconds = opts.seconds ?? length.seconds;
+    const start = Math.max(0, opts.start ?? 0);
+    const total = start + seconds + (opts.tail ?? 0);
+    if (!Number.isFinite(total) || total <= 0 || total > MAX_RENDER_SECONDS + MAX_RENDER_TAIL_SECONDS) {
+      throw new Error(`Tone render duration must be between 0 and ${MAX_RENDER_SECONDS + MAX_RENDER_TAIL_SECONDS} s (got ${total})`);
+    }
+    if (Math.ceil(total * sampleRate) > maxRenderFrames(sampleRate)) {
+      throw new Error(`Tone render exceeds maximum of ${maxRenderFrames(sampleRate)} stereo frames`);
+    }
+    preparedTone = { song, length, start, total };
+  }
   const userSources = resolveBanks(opts.samples ?? []);
   const host = opts.host ?? (await openRenderHost({ seed, offline: opts.offline, log: opts.log, allowUrl: renderUrlPolicy(userSources), userSources }));
   const cache = () => ({ hits: host.stats.hits, misses: host.stats.misses, failures: [...host.stats.failures], cacheWarnings: [...host.stats.cacheWarnings] });
@@ -1143,26 +1186,8 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
         renderMs: Date.now() - started,
       };
     }
-    // Tone song
-    if (opts.cycles !== undefined) throw new Error("--cycles applies to Strudel; use --seconds (or omit it to render the whole arrangement) for Tone songs");
-    if (opts.stems) throw new Error("--stems is supported for Strudel orbits only");
-    if (hasOrbitFx(opts.mix)) throw new Error("mix-chain orbit settings apply to Strudel orbits only; use \"master\" settings for Tone songs");
-    let song = input.song;
-    if (opts.bpm !== undefined) song = withSongTempo(song, opts.bpm);
-    if (opts.meter) song = withSongMeter(song, opts.meter);
-    // Refuse a broken saved tuning here: the engine would quietly fall back to 12-TET.
-    song = retuneSong(song, opts.retune ?? {});
-    const length = songLength(song);
-    const seconds = opts.seconds ?? length.seconds;
-    if (opts.fromCycle !== undefined) throw new Error("--from-cycle applies to Strudel; use --start <seconds> for Tone songs");
-    const start = Math.max(0, opts.start ?? 0);
-    const total = start + seconds + (opts.tail ?? 0);
-    if (!Number.isFinite(total) || total <= 0 || total > MAX_RENDER_SECONDS + MAX_RENDER_TAIL_SECONDS) {
-      throw new Error(`Tone render duration must be between 0 and ${MAX_RENDER_SECONDS + MAX_RENDER_TAIL_SECONDS} s (got ${total})`);
-    }
-    if (Math.ceil(total * sampleRate) > maxRenderFrames(sampleRate)) {
-      throw new Error(`Tone render exceeds maximum of ${maxRenderFrames(sampleRate)} stereo frames`);
-    }
+    // Tone song (validated before opening the render host)
+    const { song, length, start, total } = preparedTone!;
     const toneOpts = { ...opts, seconds: total };
     const toneDeadlineMs = Date.now() + watchdogBudgetMs(toneOpts);
     const rawTone = await withWatchdog(
@@ -1226,9 +1251,10 @@ export function validateSong(
       return;
     }
     const rec = p as Record<string, unknown>;
-    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    const rawId = typeof rec.id === "string" ? rec.id : "";
+    const id = rawId.trim();
     const type = typeof rec.type === "string" ? rec.type : "";
-    if (!id || UNSAFE_KEYS.has(id)) {
+    if (!id || id !== rawId || !isSafeSongKey(id)) {
       errors.push(`customPatches[${i}]: invalid patch id`);
       return;
     }
@@ -1240,9 +1266,14 @@ export function validateSong(
       errors.push(`customPatches[${i}] (${sanitizeCliText(id, 128)}): unsupported synth type "${sanitizeCliText(type, 64)}"`);
       return;
     }
+    if (rec.effects != null && !Array.isArray(rec.effects)) {
+      errors.push(`customPatches[${i}] (${sanitizeCliText(id, 128)}): effects must be an array`);
+      return;
+    }
     known.add(id);
     patchFxMap.set(id, { effects: rec.effects, type });
   });
+  if (song.masterFx != null && !Array.isArray(song.masterFx)) errors.push("masterFx must be an array");
   if (!isValidToneBpm(song.bpm)) errors.push(`bpm must be ${MIN_TONE_BPM}..${MAX_TONE_BPM}, got ${sanitizeCliText(String(song.bpm), 64)}`);
   const m = meterError(song.timeSignature, "song");
   if (m) errors.push(m);
@@ -1257,19 +1288,26 @@ export function validateSong(
   const fxUsage = countSongFxUsage(song.masterFx);
   for (const [i, t] of (Array.isArray(song.tracks) ? song.tracks.slice(0, MAX_TRACKS) : []).entries()) {
     const where = `tracks[${i}]${typeof t?.id === "string" && t.id ? ` (${sanitizeCliText(t.id, 128)})` : ""}`;
-    if (!t?.id || typeof t.id !== "string" || UNSAFE_KEYS.has(t.id)) errors.push(`${where}: id is required`);
+    if (!isSafeSongKey(t?.id) || t.id === "bpm" || t.id === "master") errors.push(`${where}: id is required`);
     else if (ids.has(t.id)) errors.push(`${where}: duplicate id`);
     else ids.add(t.id);
-    if (!known.has(t?.instrument)) errors.push(`${where}: unknown instrument "${sanitizeCliText(String(t?.instrument ?? ""), 128)}"`);
+    const trackInstrument = typeof t?.instrument === "string" ? t.instrument.trim() : "";
+    if (!isSafeSongKey(trackInstrument) || !known.has(trackInstrument)) {
+      errors.push(`${where}: unknown instrument "${sanitizeCliText(String(t?.instrument ?? ""), 128)}"`);
+    }
     if (!t?.pattern || !Array.isArray(t.pattern.notes)) errors.push(`${where}: pattern.notes must be an array`);
     else if (!t.pattern.notes.length) warnings.push(`${where}: empty pattern`);
     if (t?.pattern?.subdivision && !SUBDIVISIONS.has(t.pattern.subdivision)) errors.push(`${where}: subdivision must be 4n, 8n, 16n or 32n`);
-    const customPatch = typeof t?.instrument === "string" ? patchFxMap.get(t.instrument) : undefined;
+    if (t?.fx != null && !Array.isArray(t.fx)) errors.push(`${where}: fx must be an array`);
+    const rawPatchFx = (t as { patchFx?: unknown })?.patchFx;
+    if (rawPatchFx != null && !Array.isArray(rawPatchFx)) errors.push(`${where}: patchFx must be an array`);
+    const customPatch = trackInstrument ? patchFxMap.get(trackInstrument) : undefined;
     const builtinPreset =
-      !customPatch && typeof t?.instrument === "string" && Object.hasOwn(INSTRUMENT_PRESETS, t.instrument)
-        ? INSTRUMENT_PRESETS[t.instrument]
+      !customPatch && trackInstrument && Object.hasOwn(INSTRUMENT_PRESETS, trackInstrument)
+        ? INSTRUMENT_PRESETS[trackInstrument]
         : undefined;
-    const pUsage = countSongFxUsage((t as { patchFx?: unknown })?.patchFx ?? customPatch?.effects ?? builtinPreset?.effects, customPatch?.type ?? builtinPreset?.type);
+    const effectivePatchFx = Array.isArray(rawPatchFx) ? rawPatchFx : (customPatch?.effects ?? builtinPreset?.effects);
+    const pUsage = countSongFxUsage(effectivePatchFx, customPatch?.type ?? builtinPreset?.type);
     const tUsage = countSongFxUsage(t?.fx);
     fxUsage.effects += pUsage.effects + tUsage.effects;
     fxUsage.reverbs += pUsage.reverbs + tUsage.reverbs;
@@ -1301,7 +1339,7 @@ export function validateSong(
       continue;
     }
     const where = `sections[${i}]${typeof s.id === "string" && s.id ? ` (${sanitizeCliText(s.id, 128)})` : ""}`;
-    if (!s.id || typeof s.id !== "string") errors.push(`${where}: id is required`);
+    if (!isSafeSongKey(s.id)) errors.push(`${where}: id is required`);
     else if (sectionIds.has(s.id)) errors.push(`${where}: duplicate id`);
     else sectionIds.add(s.id);
     if (!Number.isInteger(s.bars) || s.bars < 1 || s.bars > MAX_SECTION_BARS) errors.push(`${where}: bars must be an integer between 1 and ${MAX_SECTION_BARS}`);

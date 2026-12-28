@@ -2338,11 +2338,13 @@ export function playwrightChromium(): { version: string | null; revision: string
 /** True only for credential-free navigations targeting the local render page itself. */
 const MAX_HOST_LOG_CHARS = 1024;
 const MAX_HOST_PAGE_ERROR_LOGS = 50;
-// Strip C0/C1 control sequences (including ESC/BEL/OSC/CSI) and collapse CR/LF so untrusted
-// pageerror / console-message text cannot inject terminal escape sequences or forge log lines.
+// Strip C0/C1/BiDi control sequences (including ESC/BEL/OSC/CSI) and collapse CR/LF/LS/PS so untrusted
+// pageerror / console-message text cannot inject terminal escape sequences, reorder text, or forge log lines.
 export function formatBoundedHostLog(prefix: string, raw: unknown, maxChars = MAX_HOST_LOG_CHARS): string {
   const str = typeof raw === "string" ? raw : String(raw ?? "");
-  const cleaned = str.replace(/[\r\n]+/g, " ").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+  const cleaned = str
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
+    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
   const body = cleaned.length > maxChars ? `${cleaned.slice(0, maxChars)}…` : cleaned;
   return `${prefix}${body}`;
 }

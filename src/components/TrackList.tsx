@@ -304,7 +304,7 @@ export default function TrackList() {
     let n = song.tracks.length + 1;
     while (song.tracks.some((track) => track.id === `track-${n}`)) n++;
     const id = `track-${n}`;
-    editTone(() => engine.addTrack({ id, name: `Track ${n}`, instrument: "synth", volume: -8, pattern: { subdivision: "16n", notes: Array.from({ length: 16 }, () => ({ rest: true })) } }));
+    editTone(() => engine.addTrack({ id, name: `Track ${n}`, instrument: "studio-keys-tines", volume: -7, pattern: { subdivision: "16n", notes: Array.from({ length: 16 }, () => ({ rest: true })) } }));
   }
 
   return (

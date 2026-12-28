@@ -1,5 +1,6 @@
 import type * as Tone from "tone";
 import { MAX_TAKE_SECONDS } from "../../shared/audio-track";
+import { loadWorklet } from "./worklets";
 
 /** Raw microphone capture on the music's own audio clock, so a take can be placed to the sample. */
 
@@ -38,8 +39,6 @@ export interface Input {
   monitor(on: boolean): void;
   close(): void;
 }
-
-const loaded = new WeakSet<object>();
 
 export interface CapturedBlock { frame: number; channels: Float32Array[] }
 
@@ -91,10 +90,7 @@ export async function openInput(context: Tone.BaseContext, deviceId: string | un
   const [track] = stream.getAudioTracks();
   const stopStream = () => stream.getTracks().forEach((item) => item.stop());
   try {
-    if (!loaded.has(context)) {
-      const url = URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" }));
-      try { await context.addAudioWorkletModule(url); loaded.add(context); } finally { URL.revokeObjectURL(url); }
-    }
+    await loadWorklet(context, WORKLET);
     const source = context.createMediaStreamSource(stream);
     const node = context.createAudioWorkletNode("omnisynth-capture", { numberOfOutputs: 0, channelCountMode: "max" });
     const through = context.createGain();

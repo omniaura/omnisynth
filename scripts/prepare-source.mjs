@@ -12,7 +12,7 @@ export function prepareSource(destination, root = process.cwd()) {
   const source = join(destination, "source");
   mkdirSync(source, { recursive: true });
   const entries = ["src", "electron", "shared", "strudel", "vite.strudel.config.ts", "hydra", "vite.hydra.config.ts", "cli", "vite.cli-render.config.ts", "packaging", "docs", "scripts", "build", "assets", "public", ".github", "index.html",
-    "LICENSE", "README.md", "third-party", "package.json", "bun.lock", "tsconfig.json",
+    "LICENSE", "README.md", "third-party", "patches", "package.json", "bun.lock", "tsconfig.json",
     "tsconfig.node.json", "vite.config.ts", "electron-builder.json"];
   const excluded = new Set([".git", "node_modules", ".tmp", ".env", ".npmrc", ".yarnrc", ".pypirc", ".netrc", ".ds_store"]);
   const sensitiveExt = /\.(p8|p12|pem|key|mobileprovision|cer|crt|jks|keystore)$/i;

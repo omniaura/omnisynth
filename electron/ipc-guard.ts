@@ -2198,9 +2198,11 @@ export function extractBundledCliArgs(
     return out;
   }
   const idx = argv.indexOf(cliFlag);
-  const argCount = idx >= 0 ? argv.length - idx - 1 : 0;
+  // The Windows launchers put `--` after the flag, so Chromium stops reading switches there.
+  const start = argv[idx + 1] === "--" ? idx + 2 : idx + 1;
+  const argCount = idx >= 0 ? argv.length - start : 0;
   if (argCount > MAX_CLI_ARGS) throw new RangeError(`CLI argument count exceeds ${MAX_CLI_ARGS}`);
-  return idx >= 0 ? argv.slice(idx + 1) : [];
+  return idx >= 0 ? argv.slice(start) : [];
 }
 
 /**

@@ -4267,6 +4267,7 @@ test("bundled CLI launcher passes user args via env transport (preventing Electr
   // Direct appBinary invocation without env transport preserves trailing argv fallback (used by verify-macos.mjs).
   const directEnv: NodeJS.ProcessEnv = { OMNISYNTH_CLI_ARG_0: "stale" };
   assert.deepEqual(extractBundledCliArgs(["OmniSynth", "--omnisynth-cli", "--version"], directEnv), ["--version"]);
+  assert.deepEqual(extractBundledCliArgs(["OmniSynth", "--omnisynth-cli", "--", "render", "--", "-x"], {}), ["render", "--", "-x"]);
   assert.equal(Object.hasOwn(directEnv, "OMNISYNTH_CLI_ARG_0"), false);
 
   // Enforces MAX_CLI_ARGS (4096) cap on both env transport and trailing argv fallback while scrubbing all transport keys.

@@ -3,8 +3,22 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import * as Tone from "tone";
-import { AudioDeck, type DeckHost } from "./audio-deck";
-import type { Input } from "./recorder";
+import { AudioDeck, type DeckHost, type RecordingKeeper } from "./audio-deck";
+import type { CapturedBlock, Input } from "./recorder";
+import type { UnfinishedPass } from "./unfinished";
+
+// Enough storage to accept a take.
+(globalThis as { indexedDB?: unknown }).indexedDB = {
+  open: () => {
+    const transaction = () => {
+      const tx: Record<string, unknown> = { objectStore: () => ({ put: () => setTimeout(() => (tx.oncomplete as () => void)()) }) };
+      return tx;
+    };
+    const request: Record<string, unknown> = { result: { transaction } };
+    setTimeout(() => (request.onsuccess as () => void)());
+    return request;
+  },
+};
 
 function createFakeHost(): DeckHost & { changedCount: number; stoppedCount: number } {
   const host = {
@@ -34,6 +48,7 @@ function createFakeInput() {
     level: () => 0,
     record: () => { state.recorded++; },
     finish: () => null,
+    drain: () => ({ sampleRate: 48_000, inputLatency: 0, blocks: [] }),
     monitor: (on: boolean) => { state.monitorCalls.push(on); },
     close: () => { state.closed++; },
   };
@@ -223,3 +238,89 @@ test("AudioDeck.finish() ignores a deferred onRecorded apply callback if load() 
     ctx.createBuffer = origCreateBuffer;
   }
 });
+
+/** Two seconds of sound that began half a second before the music. */
+const pieces: CapturedBlock[] = [{ frame: 0, channels: [new Int16Array(96_000).fill(8192)] }];
+const cutShort: UnfinishedPass = {
+  id: "take-cut", createdAt: 1, project: "song", projectName: "Song", track: "voice", trackName: "Lead vocal",
+  start: 8, musicStart: 0.5, sampleRate: 48_000, inputLatency: 0, outputLatency: 0,
+};
+function createFakeKeeper() {
+  const log = { written: [] as Array<{ pass: UnfinishedPass; blocks: CapturedBlock[] }>, forgotten: [] as string[], interrupted: 0 };
+  const keeper: RecordingKeeper = {
+    project: () => ({ id: "song", name: "Song" }),
+    write: async (pass, blocks) => { log.written.push({ pass, blocks }); },
+    forget: (id) => { log.forgotten.push(id); },
+    interrupted: () => { log.interrupted++; },
+  };
+  return { keeper, log };
+}
+async function withBuffers(work: () => Promise<void>) {
+  const ctx = Tone.getContext() as unknown as { createBuffer: unknown };
+  const original = ctx.createBuffer;
+  ctx.createBuffer = (_c: number, length: number) => ({ getChannelData: () => new Float32Array(length) });
+  try { await work(); } finally { ctx.createBuffer = original; }
+}
+
+test("closing in the middle of a recording stores the last piece and where it belongs", async () => {
+  const mic = createFakeInput();
+  mic.handle.drain = () => ({ sampleRate: 48_000, inputLatency: 0.01, blocks: pieces });
+  const { keeper, log } = createFakeKeeper();
+  const host = createFakeHost();
+  host.play = async () => 3;
+  const deck = new AudioDeck(host, { openInput: async () => mic.handle });
+  deck.keeper = keeper;
+  const track = deck.add("Voice");
+  deck.closing();
+  assert.equal(log.written.length, 0, "nothing to keep when nothing is recording");
+  await deck.record(track.id, { countIn: 1 });
+  deck.closing();
+  const [{ pass, blocks }] = log.written;
+  assert.deepEqual([pass.project, pass.track, pass.trackName, pass.musicStart, pass.inputLatency], ["song", track.id, "Voice", 3, 0.01]);
+  assert.equal(blocks, pieces);
+  assert.ok(deck.handles(pass.id), "a recording still going is not one to bring back");
+  assert.deepEqual(log.forgotten, []);
+  deck.onStop();
+  assert.deepEqual(log.forgotten, [pass.id], "a recording that captured nothing leaves nothing behind");
+});
+
+test("a recording that was cut short comes back once, in time with the song", () => withBuffers(async () => {
+  const { keeper, log } = createFakeKeeper();
+  const deck = new AudioDeck(createFakeHost());
+  deck.keeper = keeper;
+  // Its track was added moments before the crash and never reached the file.
+  assert.equal(await deck.recover(cutShort, pieces), true);
+  assert.deepEqual([deck.tracks[0].id, deck.tracks[0].name], ["voice", "Lead vocal"]);
+  const [clip] = deck.tracks[0].clips;
+  assert.deepEqual([clip.take, clip.start, clip.offset, clip.duration], ["take-cut", 8, 0.5, 1.5]);
+  assert.deepEqual(log.forgotten, ["take-cut"]);
+  assert.ok(deck.handles("take-cut"), "undoing it does not bring it back again");
+}));
+
+test("a recording cut short during the count-in adds nothing", async () => {
+  const { keeper, log } = createFakeKeeper();
+  const deck = new AudioDeck(createFakeHost());
+  deck.keeper = keeper;
+  assert.equal(await deck.recover({ ...cutShort, musicStart: Infinity }, pieces), false);
+  assert.equal(deck.tracks.length, 0);
+  assert.deepEqual(log.forgotten, ["take-cut"]);
+});
+
+test("the stored recording stays until the song that holds the take is saved", () => withBuffers(async () => {
+  const { keeper, log } = createFakeKeeper();
+  const deck = new AudioDeck(createFakeHost());
+  deck.keeper = keeper;
+  deck.onRecorded = async (_id, apply) => { apply(); return false; };
+  assert.equal(await deck.recover(cutShort, pieces), true);
+  assert.deepEqual(log.forgotten, []);
+}));
+
+test("a take whose song was replaced waits for that song instead of being dropped", () => withBuffers(async () => {
+  const { keeper, log } = createFakeKeeper();
+  const deck = new AudioDeck(createFakeHost());
+  deck.keeper = keeper;
+  const done = deck.recover(cutShort, pieces);
+  deck.load([]);
+  assert.equal(await done, false);
+  assert.deepEqual([log.forgotten, log.interrupted, deck.handles("take-cut")], [[], 1, false]);
+}));

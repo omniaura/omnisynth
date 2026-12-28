@@ -31,6 +31,8 @@ import { projectHistory } from "./lib/history";
 import { shouldRevealUntrustedStrudel } from "./lib/play-guard";
 import { editTone } from "./lib/tone-history";
 import { errorMessage } from "../shared/errors";
+import { autosave } from "./lib/autosave";
+import { keepRecordings } from "./lib/recordings";
 
 export default function App() {
   const [visualError, setVisualError] = createSignal<string | null>(null);
@@ -177,10 +179,17 @@ export default function App() {
     registerLibraryPatches();
     engine.deck.onRecorded = (_id, apply) => {
       // Undo or a project change may still be running; the take waits its turn.
-      const place = () => { if (projectHistory.busy()) setTimeout(place, 50); else editTone(apply); };
-      place();
+      return new Promise<boolean>((resolve, reject) => {
+        const place = () => {
+          if (projectHistory.busy()) { setTimeout(place, 50); return; }
+          try { editTone(apply); } catch (error) { reject(error); return; }
+          void autosave.flush().then(() => resolve(autosave.current().state !== "failed"));
+        };
+        place();
+      });
     };
     engine.deck.onProblem = store.showToast;
+    if (bridge()) onCleanup(keepRecordings());
     const uninstallBridge = installBridgeHandlers();
     onCleanup(uninstallBridge);
     const unsubHistory = bridge()?.onProjectHistory?.((direction) => {

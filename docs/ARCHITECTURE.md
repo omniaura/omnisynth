@@ -139,6 +139,14 @@ from a native file dialog or from the projects folder.
 - Packaged QA runs may not write project files, so autosave is off there. QA
   profiles of a checkout save inside the profile, never in Music.
 
+- A recording is stored apart from the project while it is made
+  (`engine/unfinished.ts`): once a second, and once more when the window closes,
+  the deck hands the new samples to IndexedDB with the song, track, beat and
+  latencies. `lib/recordings.ts` turns what a quit or a crash left behind into a
+  take when its song is open. A stored recording is deleted only after the
+  project that holds its take is saved. `node scripts/take-recovery-smoke.mjs`
+  quits and kills the built app mid-recording.
+
 `node scripts/autosave-smoke.mjs` runs all of this in the built app, including
 a killed process.
 

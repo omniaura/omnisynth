@@ -20,7 +20,7 @@ export function cleanTitle(value: unknown): string {
     .replace(/[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, "")
     .replace(/\s+/g, " ")
     .trim();
-  line = unwrap(line).replace(/^["“](?=[^"”]*$)/, "").trim();
+  line = unwrap(line).replace(/^["“]+(?=[^"”]*$)/, "").trim();
   const title = Array.from(line).slice(0, MAX_TITLE_CHARS).join("").trim();
   return /^untitled$/i.test(title) ? "" : title;
 }

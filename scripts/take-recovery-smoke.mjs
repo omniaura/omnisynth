@@ -139,4 +139,4 @@ try {
   await page?.screenshot({ path: join(out, "failure.png") }).catch(() => {});
   console.error({ problems });
   throw error;
-} finally { await app.close().catch(() => {}); }
+} finally { await app?.close().catch(() => {}); }

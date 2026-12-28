@@ -205,3 +205,25 @@ test("fromLink strips inbound audioTracks references and audio-deck generates CS
   assert.match(deckSrc, /crypto\.randomUUID\(\)/);
   assert.equal(deckSrc.includes("Math.random()"), false, "audio-deck must not use Math.random() for take/clip IDs");
 });
+
+test("Pass 93: sanitizeToneShareProject drops hidden unreviewed visuals and inactive Strudel code for Listen remixes", async () => {
+  const { sanitizeToneShareProject } = await import("../../shared/project");
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+
+  const smuggled: Project = {
+    ...song,
+    visuals: "osc(999).out() // unreviewed attacker visuals",
+    strudel: { code: 'samples("https://attacker.example/s.json"); s("bd")', selected: false },
+    audioTracks: [{ id: "t1", name: "Mic", volume: 0, pan: 0, muted: false, solo: false, clips: [] }],
+  };
+  const clean = sanitizeToneShareProject(smuggled, "osc().out()");
+  assert.equal(clean.visuals, "osc().out()");
+  assert.deepEqual(clean.strudel, { code: "", selected: false });
+  assert.equal("audioTracks" in clean, false);
+  assert.equal(clean.name, smuggled.name);
+  assert.equal(clean.bpm, smuggled.bpm);
+
+  const listenSrc = readFileSync(resolve(process.cwd(), "src/components/Listen.tsx"), "utf8");
+  assert.match(listenSrc, /share\(\{\s*toneOnly:\s*true\s*\}\)/);
+});

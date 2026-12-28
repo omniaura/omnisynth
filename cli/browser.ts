@@ -555,6 +555,24 @@ export function initScript(seed: number): string {
         });
       }
     }
+    const xmlStandaloneDesc = _getOwnProp(Document.prototype, "xmlStandalone");
+    if (xmlStandaloneDesc && xmlStandaloneDesc.configurable !== false) {
+      _defineProperty(Document.prototype, "xmlStandalone", {
+        configurable: false,
+        enumerable: xmlStandaloneDesc.enumerable !== undefined ? xmlStandaloneDesc.enumerable : true,
+        get() { return false; },
+        set() { throw new Error("Document.prototype.xmlStandalone is disabled in the render host."); },
+      });
+    }
+    const xmlVersionDesc = _getOwnProp(Document.prototype, "xmlVersion");
+    if (xmlVersionDesc && xmlVersionDesc.configurable !== false) {
+      _defineProperty(Document.prototype, "xmlVersion", {
+        configurable: false,
+        enumerable: xmlVersionDesc.enumerable !== undefined ? xmlVersionDesc.enumerable : true,
+        get() { return null; },
+        set() { throw new Error("Document.prototype.xmlVersion is disabled in the render host."); },
+      });
+    }
   }
   if (typeof Element !== "undefined") {
     for (const elMethod of ["requestFullscreen", "webkitRequestFullscreen", "webkitRequestFullScreen", "requestPointerLock", "ariaNotify"]) {
@@ -575,6 +593,54 @@ export function initScript(seed: number): string {
         writable: false,
         enumerable: attachShadowDesc.enumerable !== undefined ? attachShadowDesc.enumerable : true,
         value() { throw new Error("The render host disables Element.prototype.attachShadow()."); },
+      });
+    }
+    const ariaElProps = new Set([
+      "ariaActionsElements",
+      "ariaActiveDescendantElement",
+      "ariaControlsElements",
+      "ariaDescribedByElements",
+      "ariaDetailsElements",
+      "ariaErrorMessageElements",
+      "ariaFlowToElements",
+      "ariaLabelledByElements",
+      "ariaOwnsElements",
+    ]);
+    const ariaHosts = [{ proto: Element.prototype, name: "Element" }];
+    if (typeof ElementInternals !== "undefined" && ElementInternals.prototype) {
+      ariaHosts.push({ proto: ElementInternals.prototype, name: "ElementInternals" });
+    }
+    for (const host of ariaHosts) {
+      for (const propName of Object.getOwnPropertyNames(host.proto)) {
+        if (/^aria.*Elements?$/.test(propName)) ariaElProps.add(propName);
+      }
+      for (const propName of ariaElProps) {
+        const desc = _getOwnProp(host.proto, propName);
+        if (desc && desc.configurable !== false) {
+          _defineProperty(host.proto, propName, {
+            configurable: false,
+            enumerable: desc.enumerable !== undefined ? desc.enumerable : true,
+            get() { return null; },
+            set() { throw new Error(host.name + ".prototype." + propName + " is disabled in the render host."); },
+          });
+        }
+      }
+    }
+  }
+  for (const ctorInfo of [
+    { ctor: typeof HTMLElement === "function" ? HTMLElement : undefined, name: "HTMLElement" },
+    { ctor: typeof SVGElement === "function" ? SVGElement : undefined, name: "SVGElement" },
+    { ctor: typeof MathMLElement === "function" ? MathMLElement : undefined, name: "MathMLElement" },
+  ]) {
+    const proto = ctorInfo.ctor && ctorInfo.ctor.prototype;
+    if (!proto) continue;
+    const nonceDesc = _getOwnProp(proto, "nonce");
+    if (nonceDesc && nonceDesc.configurable !== false) {
+      _defineProperty(proto, "nonce", {
+        configurable: false,
+        enumerable: nonceDesc.enumerable !== undefined ? nonceDesc.enumerable : true,
+        get() { return ""; },
+        set() { throw new Error(ctorInfo.name + ".prototype.nonce is disabled in the render host."); },
       });
     }
   }

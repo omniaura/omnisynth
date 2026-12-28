@@ -1,6 +1,7 @@
 import { audioPart } from "@heyditto/sdk";
 import type { Attachment, ChatMessage, ChatMessageContent, ProviderId } from "../../shared/ipc";
 import { sanitizeImageMime } from "../../shared/sanitize";
+import { SCALE_NAMES } from "../../shared/tuning";
 import { chat, listModels, newRequestId } from "./client";
 import { analyzeAudio, describeFeatures } from "../lib/audio-analysis";
 
@@ -68,7 +69,7 @@ const BRIEF_SCHEMA = {
     references: { type: "array", items: { type: "string" }, description: "Artists/tracks/scenes this evokes" },
     bpm: { type: "number" },
     key: { type: "string", description: "Root note like F# or Eb" },
-    scale: { type: "string", description: "minor, major, dorian, phrygian, lydian, mixolydian, pentatonic, minor-pentatonic, blues, harmonic_minor, whole_tone" },
+    scale: { type: "string", description: SCALE_NAMES.join(", ") },
     energy_curve: { type: "string", description: "How the piece should move: e.g. 'slow build, hard drop at 1:00, eerie break, final drop'" },
     sound_palette: { type: "array", items: { type: "string" }, description: "Concrete synthesis language: 'detuned saw stabs', 'rubbery 303 acid', 'tape-saturated kick'" },
     rhythm: { type: "string", description: "Groove: swing, syncopation, breakbeat/four-on-the-floor/half-time, hat density" },

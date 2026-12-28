@@ -3,6 +3,7 @@ import { shapeStudio } from "../engine/strudel";
 import { parts, sections, styles, studioCode, readStudio, fromBrief } from "../../shared/studio";
 import { editTone } from "../lib/tone-history";
 import type { ChatToolDefinition } from "../../shared/ipc";
+import { inspectTuning, parseTuning, requireKey, requireScale, scaleCatalog, TUNING_NAMES, tuningLabel } from "../../shared/tuning";
 import { AudioEngine, engine, type SongState } from "../engine/engine";
 import { FX_ACTIONS, FX_TYPES, describeChain, type FxEdit } from "../engine/fx";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS, OSCILLATOR_TYPES, SCALE_NAMES, SYNTH_TYPES, type EffectConfig, type Patch, type SynthType } from "../engine/presets";
@@ -139,6 +140,18 @@ const NOTES_DOC =
 
 const FX_DOC = `JSON array applied in order. Types: ${AudioEngine.EFFECT_TYPES.join(", ")}. Examples: {"type":"filter","frequency":900,"Q":2,"filterType":"lowpass"} {"type":"distortion","distortion":0.3,"wet":0.5} {"type":"saturation","order":3,"wet":0.3} {"type":"delay","delayTime":"8n.","feedback":0.35,"wet":0.25} {"type":"pingpong","delayTime":"16n","feedback":0.4,"wet":0.2} {"type":"reverb","decay":4,"wet":0.3} {"type":"chorus","frequency":1.2,"depth":0.6,"wet":0.4} {"type":"phaser","frequency":0.4,"octaves":3,"baseFrequency":300,"wet":0.5} {"type":"bitcrusher","bits":6,"wet":0.4} {"type":"autofilter","frequency":"2n","baseFrequency":150,"octaves":4,"wet":0.8} {"type":"autopanner","frequency":"1m","depth":0.6} {"type":"eq","low":-3,"mid":0,"high":2} {"type":"compressor","threshold":-18,"ratio":4,"attack":0.005,"release":0.15} {"type":"stereowidener","width":0.8} {"type":"pitchshift","pitch":12,"wet":0.3} {"type":"limiter","threshold":-1}`;
 
+const TUNING_ARGS = {
+  system: { type: "string", enum: TUNING_NAMES, description: "Named tuning system" },
+  edo: { type: "integer", minimum: 2, maximum: 96, description: "Custom equal division of the octave, instead of system" },
+  cents: { type: "array", minItems: 2, maxItems: 128, items: { type: "number" }, description: "Custom pitches in cents above the key, rising from 0 to below 1200, instead of system. Up to 12 pitches each get their own note name" },
+  a4Hz: { type: "number", minimum: 415, maximum: 466, description: "Reference pitch, default 440" },
+};
+
+/** Only the tuning fields of a tool call; parseTuning checks and bounds the values. */
+function tuningArgs(args: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.keys(TUNING_ARGS).filter((key) => Object.hasOwn(args, key)).map((key) => [key, args[key]]));
+}
+
 /** Settings and ranges, from the same table that validates them. */
 const FX_SETTINGS_DOC = Object.entries(FX_TYPES).map(([type, { settings, choices }]) => `${type}(${[
   ...Object.entries(settings).map(([name, { min, max }]) => `${name} ${min}..${max}`),
@@ -204,6 +217,11 @@ export function toolDefinitions(): ChatToolDefinition[] {
       { key: { type: "string", description: "Root: C, C#, D, Eb, E, F, F#, G, Ab, A, Bb, B" }, scale: { type: "string", enum: SCALE_NAMES } },
       ["key", "scale"],
     ),
+    def("list_scales", "List every scale (12-TET intervals, plus exact cents for microtonal ones) and tuning system as JSON.", { filter: { type: "string", maxLength: 64, description: "e.g. maqam, japan, jazz, edo" } }),
+    def("set_tuning", "Tune the Tone song. Keep writing ordinary note names: the tuning changes how they sound, measured from the key. Microtonal scales such as maqam_bayati or pelog bring their own exact cents, so set_key is enough for those. Omitted fields keep their value; system 12-tet with a4Hz 440 is standard. In Strudel code use n(\"0 1 2\").microscale(\"D4:maqam_bayati\") or note(\"d4 e4\").retune(\"D:dorian:19-edo:432\") instead.", TUNING_ARGS),
+    def("inspect_tuning", "Show the cents and Hz of each scale degree and note name, for the song's current key, scale and tuning or for a preview of other values. Changes nothing.", {
+      key: { type: "string", maxLength: 32 }, scale: { type: "string", enum: SCALE_NAMES }, ...TUNING_ARGS,
+    }),
     def("set_time_signature", "Set the song's default time signature (sections may override).", { beats: { type: "integer" }, unit: { type: "integer", description: "4 = quarter note, 8 = eighth" } }, ["beats", "unit"]),
 
     // --- Tracks ---
@@ -715,7 +733,7 @@ export async function playStarter(prompt: string, setVisuals: (code: string) => 
 }
 
 const TONE_EDITS = new Set([
-  "set_bpm", "set_key", "set_time_signature", "add_track", "update_track", "remove_track",
+  "set_bpm", "set_key", "set_tuning", "set_time_signature", "add_track", "update_track", "remove_track",
   "mute_track", "create_patch", "set_track_fx", "set_master_fx", "edit_fx", "set_param",
   "automate_param", "add_modulation", "remove_modulation", "set_macro", "create_section",
   "update_section", "set_section_pattern", "set_arrangement", "mutate_pattern", "set_evolution",
@@ -739,6 +757,18 @@ function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext
       if (!KEY_ROOTS.includes(key)) return `Error: key must be one of ${KEY_ROOTS.join(", ")}`;
       engine.setKey(key, scale);
       return `Key ${engine.key} ${engine.scale}.`;
+    }
+    case "list_scales":
+      return JSON.stringify(scaleCatalog(validatePatternToken(args.filter, "filter", 64)));
+    case "set_tuning": {
+      const change = tuningArgs(args);
+      if (!Object.values(change).some((value) => value !== undefined && value !== null)) return "Error: give system, edo, cents or a4Hz";
+      return `Tuning ${tuningLabel(engine.setTuning(change))}.`;
+    }
+    case "inspect_tuning": {
+      const key = args.key == null ? engine.key : requireKey(args.key);
+      const scale = args.scale == null ? engine.scale : requireScale(args.scale);
+      return JSON.stringify(inspectTuning(key, scale, parseTuning(tuningArgs(args), engine.tuning)));
     }
     case "set_time_signature":
       engine.setTimeSignature(argNum(args, "beats") ?? 4, argNum(args, "unit") ?? 4);
@@ -1087,6 +1117,7 @@ export function compactState(state: SongState): Record<string, unknown> {
     bpm: state.bpm,
     timeSignature: state.timeSignature.join("/"),
     key: `${state.key} ${state.scale}`,
+    tuning: tuningLabel(state.tuning),
     playing: state.isPlaying,
     bar: state.totalBars,
     tracks: state.tracks.map((t) => ({

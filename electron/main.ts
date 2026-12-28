@@ -13,6 +13,7 @@ import { IPC } from "../shared/ipc";
 import { sanitizeAttachmentMime, sanitizeCliBlock, sanitizeCliText } from "../shared/sanitize";
 import { detectProviders } from "./providers";
 import { agentProviders, allowAgentsInQa, cancelAgent, cancelAllAgents, listAgents, removeAgent, saveAgent, startAgent } from "./agents";
+import { formatAgentApprovalDetail } from "./agent-runner";
 import { DRIVER_INFO, isAgentInstanceId, isValidAgentModel, type AgentInstance, type AgentRunRequest } from "../shared/agents";
 import { cancelChat, chat, listModels } from "./inference";
 import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints, logout, readDittoSession, routerKey, useEndpoint } from "./ditto";
@@ -106,6 +107,9 @@ if (app.isPackaged || cliMode) {
   }
   for (const key of SCRUBBED_PACKAGED_ENV_VARS) {
     delete process.env[key];
+  }
+  for (const key of Object.keys(process.env)) {
+    if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/i.test(key)) delete process.env[key];
   }
   // Reject child-process launcher, extension, V8, and sandbox/SOP-weakening Chromium flags
   // fail-closed before any browser/utility/renderer child process or profile state initializes.
@@ -584,19 +588,10 @@ function parseAgentRun(raw: unknown): AgentRunRequest {
 
 async function approveAgent(instance: AgentInstance): Promise<boolean> {
   if (!win || win.isDestroyed()) return false;
-  const envSummary = instance.environment
-    .map((item) => item.sensitive ? `${item.name}=(secret)` : `${item.name}=${sanitizeCliText(item.value, 120)}`)
-    .join(", ");
   const { response } = await dialog.showMessageBox(win, {
     type: "warning", buttons: ["Cancel", "Save"], defaultId: 0, cancelId: 0,
     message: `Let OmniSynth run “${sanitizeCliText(instance.displayName, 80)}”?`,
-    detail: [
-      `Program: ${sanitizeCliText(instance.config.binaryPath || DRIVER_INFO[instance.driver].binary, 400)}`,
-      instance.config.commandArgs?.length ? `Arguments: ${sanitizeCliText(instance.config.commandArgs.join(" "), 400)}` : "",
-      instance.config.homePath ? `Settings folder: ${sanitizeCliText(instance.config.homePath, 400)}` : "",
-      instance.environment.length ? `Environment: ${sanitizeCliText(envSummary, 500)}` : "",
-      "", "It runs as you, with access to your files. Only add programs you trust.",
-    ].filter((line, index) => line || index === 4).join("\n"),
+    detail: formatAgentApprovalDetail(instance),
   });
   return response === 1;
 }
@@ -645,10 +640,11 @@ function registerIpc(): void {
       onText: (value) => { if (!e.sender.isDestroyed()) e.sender.send(IPC.agentsEvent, { runId: request.runId, type: "text", text: value }); },
       askPermission: async (instance, description) => {
         if (!win || win.isDestroyed()) return false;
+        const program = sanitizeCliText(instance.config.binaryPath || DRIVER_INFO[instance.driver].binary || instance.driver, 200);
         const { response } = await dialog.showMessageBox(win, {
           type: "question", buttons: ["Don’t allow", "Allow once"], defaultId: 0, cancelId: 0,
-          message: `Allow ${sanitizeCliText(instance.displayName, 80)} to continue?`,
-          detail: sanitizeCliBlock(description, 600),
+          message: `Allow ${sanitizeCliText(instance.displayName, 80)} (${program}) to continue?`,
+          detail: sanitizeCliBlock(description, 1000),
         });
         return response === 1;
       },

@@ -12,6 +12,7 @@ const MAX_SECTIONS = 256;
 const MAX_ARRANGEMENT = 1024;
 const MAX_CHORD_NOTES = 32;
 const MAX_EXAMINED_STEPS = 400_000;
+const MAX_CONDUCTOR_EVENTS = 50_000;
 
 export interface MidiStep { note?: string | string[]; hit?: boolean; rest?: boolean; duration?: string; velocity?: number; prob?: number; ratchet?: number; nudge?: number; cond?: string }
 export interface MidiSong {
@@ -170,9 +171,12 @@ export function songToMidi(song: MidiSong): Uint8Array {
   const end = tick(total);
 
   const conductor: Event[] = [{ at: 0, order: 0, bytes: text(3, safeString(song.name, "OmniSynth")) }];
+  const safeLength = Number.isFinite(length) && length > 0 ? length : 4;
   let shown = "";
-  for (let lap = 0; lap < total - 1e-6; lap += length) {
+  let conductorSteps = MAX_CONDUCTOR_EVENTS;
+  for (let lap = 0; lap < total - 1e-6; lap += safeLength) {
     for (const span of spans) {
+      if (conductorSteps-- <= 0) throw new Error("This song is too complex to export as MIDI");
       const at = tick(lap + span.start);
       const micros = Math.round(60_000_000 / span.bpm);
       const key = `${span.bpm}/${span.meter}`;
@@ -199,7 +203,7 @@ export function songToMidi(song: MidiSong): Uint8Array {
     const channel = drum ? 9 : [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15][nextChannel++ % 15];
     const events: Event[] = [{ at: 0, order: 0, bytes: text(3, trackName) }];
     const size = stepBeatsOf(track?.pattern?.subdivision);
-    for (let lap = 0; lap < total - 1e-6; lap += length) {
+    for (let lap = 0; lap < total - 1e-6; lap += safeLength) {
       for (const span of spans) {
         const notes = patternForTrack(span.patterns, trackId) ?? baseNotes;
         if (!notes.length) continue;

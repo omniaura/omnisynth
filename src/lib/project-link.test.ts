@@ -172,3 +172,36 @@ test("Pass 88: parseProjectLink rejects leading dot/dash handles and producer/re
     globalThis.fetch = original;
   }
 });
+
+test("fromLink strips inbound audioTracks references and audio-deck generates CSPRNG ids", async () => {
+  const { editionLink } = await import("../../shared/project");
+  const withAudio = {
+    ...song,
+    audioTracks: [{ id: "voice", name: "Voice", volume: 0, pan: 0, muted: false, solo: false, clips: [{ id: "c1", take: "local-take-id", start: 0, offset: 0, duration: 4 }] }],
+  } as Project;
+  const portable = await projectLink(withAudio);
+  const parsedPortable = await fromLink(portable);
+  assert.equal("audioTracks" in parsedPortable, false, "portable link must strip inbound audioTracks");
+
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = async () =>
+      Response.json({
+        clientId: "omnisynth-15ab81",
+        handle: "alice",
+        title: "Track",
+        format: "music.omnisynth.project",
+        data: withAudio,
+      });
+    const parsedEdition = await fromLink(editionLink("alice", "Track", "ed1"));
+    assert.equal("audioTracks" in parsedEdition, false, "edition link must strip inbound audioTracks");
+  } finally {
+    globalThis.fetch = original;
+  }
+
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const deckSrc = readFileSync(resolve(process.cwd(), "src/engine/audio-deck.ts"), "utf8");
+  assert.match(deckSrc, /crypto\.randomUUID\(\)/);
+  assert.equal(deckSrc.includes("Math.random()"), false, "audio-deck must not use Math.random() for take/clip IDs");
+});

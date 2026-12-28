@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { SongFile } from "../engine/engine";
-import { withEnding } from "./export-song";
+import { exportDurationBeats, withEnding } from "./export-song";
 
 const song = (over: object = {}): SongFile => ({
   version: 3, timestamp: 0, bpm: 120, timeSignature: [4, 4], key: "C", scale: "major", customPatches: [], masterFx: [], modulations: [],
@@ -28,4 +28,26 @@ test("a long recording repeats the song before the ending, and a bare loop has n
   assert.deepEqual(withEnding(song(), 14).arrangement, ["a", "b", "a", "b", "omnisynth-ending"]);
   const loop = song({ arrangement: [], sections: [] });
   assert.equal(withEnding(loop, 16), loop);
+});
+
+test("withEnding avoids section ID collisions and caps arrangement length at 256", () => {
+  const collided = song({
+    arrangement: ["omnisynth-ending"],
+    sections: [{ id: "omnisynth-ending", name: "Existing", bars: 1, trackPatterns: { keys: [{ note: "C4" }] } }],
+  });
+  const res = withEnding(collided, 4);
+  assert.equal(res.arrangement.length, 2);
+  assert.equal(res.arrangement[0], "omnisynth-ending");
+  assert.equal(res.arrangement[1], "omnisynth-ending-2");
+  assert.equal(new Set(res.sections.map((s) => s.id)).size, 2, "ending section ID must not collide with existing sections");
+
+  const huge = withEnding(song(), 999_999);
+  assert.ok(huge.arrangement.length <= 256, `arrangement length ${huge.arrangement.length} must be <= 256`);
+  assert.equal(huge.arrangement.at(-1), "omnisynth-ending");
+  // Export duration matches capped arrangement when no longer audio track exists, and preserves audible audio extent when present.
+  const cappedBeats = exportDurationBeats(song(), huge, 999_999);
+  assert.ok(cappedBeats < 999_999 && cappedBeats > 0, `cappedBeats ${cappedBeats} should reflect capped arrangement`);
+  const withVoice = song({ audioTracks: [{ id: "v", name: "Voice", volume: 0, pan: 0, muted: false, solo: false, clips: [{ id: "c1", take: "t1", start: 0, offset: 0, duration: 1500 }] }] });
+  const voiceBeats = exportDurationBeats(withVoice, withEnding(withVoice, 999_999), 999_999);
+  assert.ok(voiceBeats > cappedBeats, "audible recorded audio extent must be preserved");
 });

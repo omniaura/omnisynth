@@ -1202,3 +1202,48 @@ test("Pass 47: bundled packaged CLI blocks OMNISYNTH_FFMPEG/HEYDITTO_BIN/PATH hi
   const launcherSrc = readFileSync(resolve(process.cwd(), "build", "bin", "omnisynth"), "utf8");
   assert.match(launcherSrc, /unset .*OMNISYNTH_FFMPEG.*HEYDITTO_BIN.*OMNISYNTH_CHROMIUM/);
 });
+
+test("cli/main top-level error output and cli/ditto AbortError paths redact secret tokens", async () => {
+  const fakeToken = ["dk_live_", "AbortRedactTestToken1234567890abcdef"].join("");
+  const mainSrc = readFileSync(resolve(process.cwd(), "cli", "main.ts"), "utf8");
+  assert.match(mainSrc, /const message = redactSecrets\(String\(/);
+  assert.match(mainSrc, /const safeStderr = \(v: unknown\) =>\s*redactSecrets\(String\(v \?\? ""\)\)/);
+
+  // Verify cli/main.ts redacts token embedded in a CLI error path (e.g., invalid input file path containing a secret token).
+  const run = await new Promise<{ status: number | null; stderr: string }>((res) => {
+    const child = spawn(process.execPath, ["cli/omnisynth.mjs", "midi", `/nonexistent/${fakeToken}.json`], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (d) => { stderr += String(d); });
+    child.on("close", (status) => res({ status, stderr }));
+  });
+  assert.notEqual(run.status, 0);
+  assert.equal(run.stderr.includes(fakeToken), false, `CLI stderr must redact secret token: ${run.stderr}`);
+
+  // Verify cli/ditto.ts redacts secret tokens when fetch throws an AbortError while preserving error.name.
+  const origFetch = globalThis.fetch;
+  const savedEnv = { ...process.env };
+  try {
+    process.env.DITTO_ENDPOINT_KEY = fakeToken;
+    globalThis.fetch = (async () => {
+      const err = new Error(`aborted request with Bearer ${fakeToken}`);
+      err.name = "AbortError";
+      throw err;
+    }) as typeof fetch;
+    await assert.rejects(
+      () => chat(
+        { apiKey: fakeToken, baseUrl: "https://router.heyditto.ai/v1", source: "env" },
+        { model: "openai/gpt-4o-mini", messages: [{ role: "user", content: "hi" }] },
+      ),
+      (err: Error) => {
+        assert.equal(err.name, "AbortError");
+        assert.equal(err.message.includes(fakeToken), false, `AbortError message leaked token: ${err.message}`);
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    process.env = savedEnv;
+  }
+});

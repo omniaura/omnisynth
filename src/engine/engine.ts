@@ -819,7 +819,11 @@ export class AudioEngine {
     await this.init();
     // Recordings load when a part is added, so this is normally instant. If one is slow, the
     // song starts and that part joins in: silence would be worse.
-    const recorded = [...this.tracks.values()].flatMap((t) => { const sound = INSTRUMENT_PRESETS[t.config.instrument]?.options.sound; return isRecordedSound(sound) ? [loadRecording(sound).catch(() => undefined)] : []; });
+    const recorded = [...this.tracks.values()].flatMap((t) => {
+      const preset = Object.hasOwn(INSTRUMENT_PRESETS, t.config.instrument) ? INSTRUMENT_PRESETS[t.config.instrument] : undefined;
+      const sound = preset?.type === "Recording" ? preset.options?.sound : undefined;
+      return isRecordedSound(sound) ? [loadRecording(sound).catch(() => undefined)] : [];
+    });
     if (recorded.length) {
       const all = Promise.all(recorded);
       await (Tone.getContext().isOffline ? all : Promise.race([all, new Promise((done) => setTimeout(done, OUTPUT_WAIT_MS))]));
@@ -2363,7 +2367,8 @@ export class AudioEngine {
       if (!isSafeEngineKey(id) || id === "bpm" || id === "master") {
         throw new Error(`invalid track id "${String(id)}"`);
       }
-      const safeInstrument = typeof instrument === "string" && instrument.trim() ? instrument.trim().slice(0, 128) : "synth";
+      const rawInstrument = typeof instrument === "string" && instrument.trim() ? instrument.trim().slice(0, 128) : "synth";
+      const safeInstrument = isSafeEngineKey(rawInstrument) ? rawInstrument : "synth";
       const safeName = typeof name === "string" && name.trim() ? name.trim().slice(0, 128) : id;
       // A song file can carry anything: unknown subdivisions fall back to 16n instead of producing an empty loop.
       const subdivision = pattern?.subdivision && Object.hasOwn(STEPS_PER_BAR, pattern.subdivision) ? pattern.subdivision : "16n";

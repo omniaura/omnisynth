@@ -1682,4 +1682,67 @@ describe("importSong validation", () => {
     assert.match(songsSrc, /const noAutoResume = opts\.noAutoResume === true && validCode && file\.strudel!\.code\.trim\(\)\.length > 0;/);
     assert.match(songsSrc, /noAutoResume: opts\.noAutoResume === true \|\| strudel\.isUntrustedDraft\(\)/);
   });
+
+  test("importSong rejects prototype-key track.instrument values and play() guards INSTRUMENT_PRESETS with Object.hasOwn", async () => {
+    const prevContext = Tone.getContext();
+    Tone.setContext({
+      transport: {
+        bpm: { value: 120, rampTo() {}, cancelScheduledValues() {}, setValueAtTime() {} },
+        timeSignature: [4, 4],
+        stop() {},
+        start() {},
+        position: 0,
+      },
+      state: "running",
+    } as unknown as Tone.BaseContext);
+    const eng = new AudioEngine();
+    (eng as unknown as { init: () => Promise<void> }).init = async () => {
+      (eng as unknown as { started: boolean }).started = true;
+    };
+    (eng as unknown as { setMasterFx: () => void }).setMasterFx = () => {};
+    (eng as unknown as { addTrack: (cfg: import("./engine").TrackConfig) => void }).addTrack = (cfg) => {
+      (eng.tracks as unknown as Map<string, unknown>).set(cfg.id, {
+        config: cfg,
+        current: cfg.pattern,
+        seed: cfg.pattern.notes,
+        muted: false,
+        solo: false,
+        rules: [],
+        fxSlots: [],
+        effects: [],
+        synth: { dispose() {} },
+        loop: { start() {}, stop() {}, dispose() {} },
+        panner: { pan: { value: 0 }, dispose() {} },
+        channel: { volume: { value: 0 }, dispose() {} },
+        meter: { dispose() {} },
+      });
+    };
+    try {
+      await eng.importSong({
+        version: 3,
+        timestamp: 0,
+        bpm: 120,
+        timeSignature: [4, 4],
+        key: "C",
+        scale: "minor",
+        tracks: [
+          { id: "t1", name: "T1", instrument: "toString", volume: -6, pattern: { subdivision: "16n", notes: [{ note: "C4" }] } },
+          { id: "t2", name: "T2", instrument: "constructor", volume: -6, pattern: { subdivision: "16n", notes: [{ note: "C4" }] } },
+          { id: "t3", name: "T3", instrument: "__proto__", volume: -6, pattern: { subdivision: "16n", notes: [{ note: "C4" }] } },
+        ],
+        sections: [],
+        arrangement: [],
+        customPatches: [],
+      });
+      for (const id of ["t1", "t2", "t3"]) {
+        assert.equal(eng.tracks.get(id)?.config.instrument, "synth", `${id} must sanitize prototype-key instrument to synth`);
+      }
+      // Even if a track config is mutated in memory to "toString", play()'s recording preload must not throw.
+      eng.tracks.get("t1")!.config.instrument = "toString";
+      const engineSrc = (await import("node:fs")).readFileSync((await import("node:path")).resolve(process.cwd(), "src/engine/engine.ts"), "utf8");
+      assert.match(engineSrc, /Object\.hasOwn\(INSTRUMENT_PRESETS,\s*t\.config\.instrument\)/);
+    } finally {
+      Tone.setContext(prevContext);
+    }
+  });
 });

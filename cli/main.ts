@@ -21,6 +21,7 @@ import { compose } from "./compose.ts";
 import { saveMemory } from "./ditto.ts";
 import { checkStrudel, loadInput, renderInput, sanitizeCliText, songLength, validateSong, withSongMeter, withSongTempo, withWatchdog } from "./render.ts";
 import { sanitizeCliBlock } from "../shared/sanitize.ts";
+import { redactSecrets } from "../shared/redact.ts";
 import { BANK_PRESETS, cacheDir, renderUrlPolicy, resolveBanks } from "./samples.ts";
 import type { BitDepth } from "./wav.ts";
 import { formatMixcheck, MAX_STEMS, mixcheck, parseLabels, parseRoles, stemPaths, type Target } from "./mixcheck.ts";
@@ -1062,9 +1063,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     return await run(argv);
   } catch (error) {
     const usage = error instanceof ArgError;
-    const message = (error as Error).message;
+    const message = redactSecrets(String((error as Error)?.message ?? error ?? "unknown error"));
     const safeStderr = (v: unknown) =>
-      String(v ?? "")
+      redactSecrets(String(v ?? ""))
         .replace(/\r\n?/g, "\n")
         .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
     if (json) process.stdout.write(safeJsonStringify({ ok: false, error: message, ...(error instanceof Fail && error.payload && typeof error.payload === "object" ? { detail: error.payload } : {}) }) + "\n");

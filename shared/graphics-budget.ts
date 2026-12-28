@@ -12677,12 +12677,19 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const camel = imageStyleProps[i][0];
           const kebab = imageStyleProps[i][1];
           // Blink also resolves hyphenless `webkit-*` named property aliases (e.g. `style["webkit-mask-image"]`)
-          // directly onto the live `-webkit-*`/standard CSS properties.
+          // and leading-hyphen camelCase aliases (e.g. `style["-webkitMaskImage"]`) directly onto the live
+          // `-webkit-*`/standard CSS properties.
           const names = camel === kebab ? [camel] : [camel, kebab];
           if (kebab.length > 1 && kebab[0] === "-") {
             const noLeadingHyphen = kebab.slice(1);
             if (noLeadingHyphen !== camel && noLeadingHyphen !== kebab) {
               names[names.length] = noLeadingHyphen;
+            }
+            if (camel.length > 0 && camel[0] !== "-") {
+              const leadingHyphenCamel = `-${camel}`;
+              if (leadingHyphenCamel !== kebab && leadingHyphenCamel !== noLeadingHyphen) {
+                names[names.length] = leadingHyphenCamel;
+              }
             }
           }
           for (let j = 0; j < names.length; j++) {

@@ -1,4 +1,4 @@
-import { layout } from "../../shared/audio-track";
+import { layout, tempoOf } from "../../shared/audio-track";
 import { songBeats, songShape, songToMidi } from "../../shared/midi";
 import { bridge } from "../agent/client";
 import { engine, type SongFile } from "../engine/engine";
@@ -27,6 +27,7 @@ function only(song: SongFile, ids: string[], stem: boolean): string {
 }
 
 const RING_SECONDS = 3;
+const MAX_ENDING_ARRANGEMENT = 256;
 
 /**
  * Lands once more on the song's first beat, which is what follows when it loops,
@@ -35,23 +36,55 @@ const RING_SECONDS = 3;
 export function withEnding(song: SongFile, beats: number): SongFile {
   const { length } = layout(songShape(song));
   const last = song.sections.find((section) => section.id === song.arrangement.at(-1));
-  if (!last || !length) return song;
-  const id = "omnisynth-ending", meter = last.timeSignature ?? song.timeSignature, bpm = last.bpm ?? song.bpm;
+  if (!last || !length || song.arrangement.length >= MAX_ENDING_ARRANGEMENT) return song;
+  const usedIds = new Set(song.sections.map((section) => section.id));
+  let id = "omnisynth-ending";
+  for (let n = 2; usedIds.has(id); n++) id = `omnisynth-ending-${n}`;
+  const meter = last.timeSignature ?? song.timeSignature, bpm = last.bpm ?? song.bpm;
   const bars = Math.ceil((RING_SECONDS + 1) / ((60 / bpm) * meter[0] * (4 / meter[1])));
   const first = song.sections.find((section) => section.id === song.arrangement[0]);
   const steps = { "4n": 1, "8n": 2, "16n": 4, "32n": 8 };
   const landing = (track: SongFile["tracks"][number]) => {
-    const step = (first?.trackPatterns[track.id] ?? track.pattern.notes)[0] ?? { rest: true };
+    const firstPattern = first?.trackPatterns && Object.hasOwn(first.trackPatterns, track.id) ? first.trackPatterns[track.id] : undefined;
+    const step = (firstPattern ?? track.pattern.notes)[0] ?? { rest: true };
     // It always sounds, whatever chance, repeat or roll that step has.
     const { prob: _prob, cond: _cond, ratchet: _ratchet, ...plain } = step;
     const count = Math.max(1, Math.round(bars * meter[0] * (4 / meter[1]) * (steps[track.pattern.subdivision ?? "16n"] ?? 4)));
     return Array.from({ length: count }, (_, i) => i ? { rest: true } : plain.note === undefined ? plain : { ...plain, duration: "1m" });
   };
+  const maxRepeats = Math.max(1, Math.floor((MAX_ENDING_ARRANGEMENT - 1) / song.arrangement.length));
+  const repeats = Math.min(maxRepeats, Math.max(1, Math.round(beats / length)));
   return {
     ...song,
-    arrangement: [...Array.from({ length: Math.max(1, Math.round(beats / length)) }, () => song.arrangement).flat(), id],
+    arrangement: [...Array.from({ length: repeats }, () => song.arrangement).flat(), id],
     sections: [...song.sections, { id, name: "Ending", bars, timeSignature: meter, bpm, trackPatterns: Object.fromEntries(song.tracks.map((track) => [track.id, landing(track)])) }],
   };
+}
+
+/**
+ * Effective export beat length after `withEnding` caps repeated arrangements,
+ * while preserving the full extent of any audible recorded audio tracks.
+ */
+export function exportDurationBeats(song: SongFile, ending: SongFile, requestedBeats: number): number {
+  if (ending === song || !song.arrangement.length) return requestedBeats;
+  const { length } = layout(songShape(song));
+  if (!length) return requestedBeats;
+  const repeats = Math.max(1, Math.floor((ending.arrangement.length - 1) / song.arrangement.length));
+  const arrangedBeats = repeats * length;
+  let audioExtent = 0;
+  const { voices } = audible(song);
+  if (voices.length && song.audioTracks?.length) {
+    const voiceSet = new Set(voices);
+    const tempo = tempoOf(songShape(song), song.bpm);
+    for (const track of song.audioTracks) {
+      if (!voiceSet.has(track.id)) continue;
+      for (const clip of track.clips) {
+        const end = tempo.end(clip.start, clip.duration);
+        if (Number.isFinite(end) && end > audioExtent) audioExtent = end;
+      }
+    }
+  }
+  return Math.max(Math.min(requestedBeats, arrangedBeats), Math.min(requestedBeats, audioExtent));
 }
 
 export async function exportSongAs(kind: "mix" | "stems"): Promise<string | null> {
@@ -67,7 +100,8 @@ export async function exportSongAs(kind: "mix" | "stems"): Promise<string | null
   const loop = layout(songShape(song)).length;
   const beats = song.arrangement.length || voices.length ? songBeats(song) : loop * Math.max(1, Math.ceil(64 / loop));
   const ending = withEnding(song, beats);
-  const seconds = engine.deck.tempo().seconds(0, beats) + (ending === song ? 0 : RING_SECONDS);
+  const effectiveBeats = exportDurationBeats(song, ending, beats);
+  const seconds = engine.deck.tempo().seconds(0, effectiveBeats) + (ending === song ? 0 : RING_SECONDS);
   return desktop.files.exportSong({
     kind, name: store.songName(), seconds, fade: ending === song ? 0.05 : 1, song: only(ending, parts, false),
     parts: song.tracks.filter((track) => parts.includes(track.id)).map((track) => ({ name: track.name, song: kind === "stems" ? only(ending, [track.id], true) : only(ending, [], true) })),

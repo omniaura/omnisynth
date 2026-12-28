@@ -205,6 +205,27 @@ function snare(shape: SnareShape) {
   };
 }
 
+/** Snare and clap as one hit: a short tuned body, three quick hands and a burst that is gone in an eighth of a second. */
+function backbeat(rate: number, _note: number, strength: number, random: () => number): Rendered {
+  const out = make(rate, 0.5);
+  const tone = 147 * (1 + (random() - 0.5) * 0.01);
+  const shared = Float32Array.from({ length: out.left.length }, () => random() * 2 - 1);
+  [out.left, out.right].forEach((side) => {
+    const cut = new Filter(rate, 980), top = new Filter(rate, 4800 + 3200 * strength), hands = new Filter(rate, 1600, 1.15);
+    let phase = 0;
+    for (let i = 0; i < side.length; i++) {
+      const t = i / rate;
+      phase += (tone * (1 + 0.35 * fall(t, 0.006))) / rate;
+      const body = (sine(phase) - 0.11 * sine(3 * phase)) * rise(t, 0.0008) * fall(t, 0.038) * 0.55;
+      const hiss = shared[i] * 0.88 + (random() * 2 - 1) * 0.42;
+      const burst = top.run(cut.run(hiss).high).low * rise(t, 0.0006) * fall(t, 0.052) * (0.5 + 0.5 * strength);
+      const clapped = t < 0.039 ? fall(t % 0.013, 0.006) : fall(t - 0.039, 0.022) * 0.6;
+      side[i] = Math.tanh((body + burst * 1.25 + hands.run(hiss).band * clapped * 0.6) * 1.1);
+    }
+  });
+  return fadeEnd(room(out, rate, 0.4, random, 1.3), rate, 0.1);
+}
+
 function clap(rate: number, _note: number, strength: number, random: () => number): Rendered {
   const out = make(rate, 0.55);
   const hands = [0, 0.0095, 0.0205, 0.031].map((at) => at + random() * 0.0022);
@@ -660,6 +681,90 @@ function growl(rate: number, note: number, strength: number, random: () => numbe
   return fadeEnd(out, rate, 0.15);
 }
 
+// ───────────────────────── Night voices ─────────────────────────
+
+/** Straight lines between points, the way a synth's envelope moves. `points` are [seconds, value]. */
+function line(points: [number, number][]) {
+  return (t: number): number => {
+    for (let n = 1; n < points.length; n++) {
+      const [from, a] = points[n - 1], [to, b] = points[n];
+      if (t < to) return a + ((b - a) * Math.max(0, t - from)) / (to - from);
+    }
+    return points[points.length - 1][1];
+  };
+}
+
+interface Layer {
+  wave: "sine" | "saw" | "triangle" | "square";
+  ratio: number; cents: number;
+  /** 0 is left, 1 is right. */
+  pan: number; gain: number;
+  /** One tone bending this one: how far, at what multiple of the note, and how it calms down. */
+  bend?: { amount: number; ratio: number; time: number; rest: number };
+  /** Leaves the filters alone, so a sub stays whole. */
+  clean?: boolean;
+  level?: [number, number][];
+}
+interface LayeredShape {
+  lead: number; loop: number;
+  layers: Layer[];
+  level: [number, number][];
+  cut: number;
+  /** Vibrato: speed in Hz and depth in cents. */
+  sway?: { speed: number; cents: number };
+  /** The low-pass: where it rests, how far it opens (octaves), and how it moves. */
+  top: { cutoff: number; open: number; shape: [number, number][]; q: number; track: number; from: number };
+}
+/**
+ * A few plain waves, each with its own place in the stereo field, behind one soft filter.
+ * These are the voices of the app's own Afterglow sketch: warm, uncluttered, and quiet up top.
+ */
+function layered(shape: LayeredShape) {
+  return (rate: number, note: number, strength: number, random: () => number): Rendered => {
+    const seam = new Seam(rate, note, shape.lead, shape.loop), out = seam.make();
+    const level = line(shape.level), open = line(shape.top.shape);
+    const under = [new Filter(rate, shape.cut), new Filter(rate, shape.cut)];
+    const top = [new Filter(rate, 1000, shape.top.q), new Filter(rate, 1000, shape.top.q)];
+    const rest = shape.top.cutoff * 2 ** (((note - shape.top.from) / 12) * shape.top.track);
+    const sway = shape.sway ? seam.slow(Math.max(1, Math.round(shape.sway.speed * shape.loop))) : 0, bendBy = shape.sway ? cents(shape.sway.cents) - 1 : 0;
+    const wide = 2 ** (shape.top.open * (0.55 + 0.45 * strength)) - 1;
+    const voices = shape.layers.map((layer) => ({
+      ...layer, step: seam.pitch(layer.ratio * cents(layer.cents)) / rate, phase: layer.clean ? 0 : random(), turn: 0,
+      other: layer.bend ? seam.pitch(layer.ratio * layer.bend.ratio * cents(layer.cents)) / rate : 0,
+      left: Math.cos((layer.pan * Math.PI) / 2) * layer.gain, right: Math.sin((layer.pan * Math.PI) / 2) * layer.gain,
+      own: layer.level ? line(layer.level) : null,
+    }));
+    for (let i = 0; i < out.left.length; i++) {
+      const t = i / rate;
+      if (i % CONTROL === 0) for (const filter of top) filter.tune(rest * (1 + wide * open(t)));
+      const gain = level(t);
+      const lean = sway ? 1 + bendBy * sine(sway * (t - shape.lead)) * rise(t, 0.35) : 1;
+      let left = 0, right = 0, clean = 0;
+      for (const voice of voices) {
+        voice.phase = wrap(voice.phase + voice.step * lean);
+        const own = voice.own ? voice.own(t) : gain;
+        let value: number;
+        if (voice.bend) {
+          voice.turn = wrap(voice.turn + voice.other * lean);
+          const { amount, time, rest: calm } = voice.bend;
+          const depth = amount * (0.4 + 0.6 * strength) * (t < time ? 1 - ((1 - calm) * t) / time : calm);
+          const at = wrap(voice.phase + (depth * sine(voice.turn)) / TAU);
+          value = voice.wave === "triangle" ? 1 - 4 * Math.abs(at - 0.5) : sine(at);
+        } else if (voice.wave === "saw") value = saw(voice.phase, voice.step);
+        else if (voice.wave === "square") value = pulse(voice.phase, voice.step, 0.5);
+        else if (voice.wave === "triangle") value = 1 - 4 * Math.abs(voice.phase - 0.5);
+        else value = sine(voice.phase);
+        value *= own;
+        if (voice.clean) clean += value * voice.gain;
+        else { left += value * voice.left; right += value * voice.right; }
+      }
+      out.left[i] = top[0].run(under[0].run(left).high).low + clean;
+      out.right[i] = top[1].run(under[1].run(right).high).low + clean;
+    }
+    return closeSeam(out, rate);
+  };
+}
+
 // ───────────────────────── The palette ─────────────────────────
 
 const steps = (from: number, to: number, by: number) => Array.from({ length: Math.floor((to - from) / by) + 1 }, (_, i) => from + i * by);
@@ -669,41 +774,45 @@ const hit = (level: number, layers: number, takes: number, render: StudioSound["
 
 export const STUDIO_SOUNDS = {
   // Drums
-  "studio-kick-punch": hit(-5.5, 2, 1, kick({ floor: 49, sweep: 165, sweepTime: 0.021, snap: 1500, hold: 0.055, tail: 0.085, drive: 1.9, click: 1.4, seconds: 0.5 })),
+  "studio-kick-punch": hit(-5, 2, 1, kick({ floor: 45, sweep: 175, sweepTime: 0.024, snap: 420, hold: 0.045, tail: 0.075, drive: 1.1, click: 0.32, seconds: 0.5 })),
   "studio-kick-deep": hit(-5.5, 2, 1, kick({ floor: 44, sweep: 95, sweepTime: 0.03, snap: 700, hold: 0.05, tail: 0.15, drive: 1.5, click: 0.6, seconds: 0.75 })),
   "studio-kick-hard": hit(-5, 2, 1, kick({ floor: 50, sweep: 260, sweepTime: 0.026, snap: 2600, hold: 0.09, tail: 0.1, drive: 5.5, click: 1.7, seconds: 0.6 })),
   "studio-kick-tight": hit(-5.5, 2, 1, kick({ floor: 56, sweep: 190, sweepTime: 0.014, snap: 2200, hold: 0.03, tail: 0.045, drive: 2.3, click: 1.7, seconds: 0.3 })),
   "studio-808": { zones: steps(24, 49, 5), layers: 2, takes: 1, mono: true, release: 0.35, level: -8, render: longKick },
-  "studio-snare-crack": hit(-11, 3, 2, snare({ tone: 196, body: 0.8, bodyTime: 0.055, noise: 1.1, noiseTime: 0.12, low: 1500, crack: 2.2, room: 0.4, seconds: 0.5 })),
+  "studio-snare-crack": hit(-11, 3, 2, backbeat),
   "studio-snare-fat": hit(-11, 3, 2, snare({ tone: 158, body: 1.15, bodyTime: 0.095, noise: 1.15, noiseTime: 0.19, low: 850, crack: 1.4, room: 0.75, seconds: 0.75 })),
   "studio-snare-trap": hit(-11, 3, 2, snare({ tone: 232, body: 0.65, bodyTime: 0.042, noise: 1.25, noiseTime: 0.15, low: 2300, crack: 2.8, room: 0.5, seconds: 0.55 })),
   "studio-clap": hit(-14, 2, 3, clap),
   "studio-snap": hit(-15, 1, 3, snap),
-  "studio-hat": hit(-21, 3, 3, metal({ from: 4200, to: 15500, tones: 34, time: 0.024, hiss: 0.5, hissTime: 0.022, seconds: 0.13, cut: 6200 })),
-  "studio-open-hat": hit(-18, 2, 2, metal({ from: 3600, to: 15500, tones: 48, time: 0.2, hiss: 0.36, hissTime: 0.17, seconds: 0.75, cut: 5400 })),
+  "studio-hat": hit(-21, 3, 3, metal({ from: 7400, to: 16500, tones: 30, time: 0.012, hiss: 0.8, hissTime: 0.011, seconds: 0.09, cut: 7900 })),
+  "studio-open-hat": hit(-18, 2, 2, metal({ from: 6800, to: 16500, tones: 44, time: 0.055, hiss: 0.7, hissTime: 0.05, seconds: 0.35, cut: 7700 })),
   "studio-ride": hit(-19, 2, 2, metal({ from: 2500, to: 14500, tones: 60, time: 0.42, hiss: 0.09, hissTime: 0.1, seconds: 1.6, cut: 2700, ping: 0.4 })),
-  "studio-crash": hit(-17, 1, 2, metal({ from: 900, to: 16000, tones: 110, time: 0.85, hiss: 0.3, hissTime: 0.7, seconds: 3.4, cut: 750, attack: 0.003 })),
+  "studio-crash": hit(-17, 1, 2, metal({ from: 1900, to: 16500, tones: 110, time: 0.8, hiss: 0.42, hissTime: 0.7, seconds: 3.4, cut: 2300, attack: 0.004 })),
   "studio-shaker": hit(-22, 2, 4, shaker),
   "studio-hand-drum": { zones: steps(48, 72, 6), layers: 2, takes: 1, release: 0.4, level: -13, render: handDrum },
   "studio-impact": hit(-12, 1, 1, impact),
 
   // Bass
   "studio-bass-sub": held(-10, 0.05, LOW, additive({ lead: 0.4, loop: 0.6, attack: 0.006, width: 0, drive: 1.1, partials: [{ ratio: 1, gain: 1 }, { ratio: 2, gain: 0.13 }, { ratio: 3, gain: 0.06 }, { ratio: 2, gain: 0.3, time: 0.05 }] }), { mono: true }),
-  "studio-bass-round": held(-10, 0.06, LOW, struck({ seconds: 1.9, width: 0.35, click: 0.12, cut: 28, drive: 1.3, scale: 0.12, operators: [
-    { ratio: 1, modulator: 1, index: 0.7, indexTime: 0.12, gain: 0.8, time: 0.95 },
-    { ratio: 2, modulator: 2, index: 2.9, indexTime: 0.09, indexRest: 0.4, gain: 0.36, time: 0.6, detune: 5 },
-    { ratio: 1, modulator: 5, index: 1.3, indexTime: 0.02, gain: 0.3, time: 0.09 },
-  ] }), { layers: 2, mono: true }),
+  "studio-bass-round": held(-10, 0.05, LOW, layered({ lead: 0.6, loop: 1, cut: 78, level: [[0, 0], [0.005, 1], [0.157, 0.57]], layers: [
+    { wave: "sine", ratio: 1, cents: 0, pan: 0.5, gain: 0.413, clean: true },
+    { wave: "triangle", ratio: 2, cents: 0, pan: 0.5, gain: 0.48, bend: { amount: 1.95, ratio: 2, time: 0.075, rest: 0.12 } },
+  ], top: { cutoff: 480, open: 2.44, shape: [[0, 0], [0.003, 1], [0.122, 0.12]], q: 1.17, track: 0.3, from: 32 } }), { layers: 2, mono: true }),
   "studio-bass-pluck": held(-10, 0.05, LOW, analog({ lead: 0.9, loop: 1, voices: 2, detune: 7, width: 0.4, second: { ratio: 2, gain: 0.3, voices: 2, detune: 9 }, sub: 0.62, attack: 0.003, sustain: 0.42, decay: 0.17, cutoff: 620, open: 9, close: 0.085, track: 0.3, resonance: 0.9, cut: 95, tick: 0.25, drive: 1.5 }), { layers: 2, mono: true }),
-  "studio-bass-reese": held(-10, 0.09, LOW, analog({ lead: 0.5, loop: 3.2, voices: 4, detune: 17, width: 0.95, second: { ratio: 2, gain: 0.45, voices: 2, detune: 12 }, sub: 0.66, attack: 0.008, sustain: 0.9, decay: 0.3, cutoff: 1500, open: 2.4, close: 0.1, track: 0.25, drift: 0.75, turns: 2, drive: 1.9, cut: 105, tick: 0.1 }), { mono: true }),
+  "studio-bass-reese": held(-10, 0.05, LOW, layered({ lead: 0.7, loop: 3.2, cut: 78, level: [[0, 0], [0.005, 1], [0.157, 0.57]], layers: [
+    { wave: "sine", ratio: 1, cents: 0, pan: 0.5, gain: 0.413, clean: true },
+    { wave: "saw", ratio: 2, cents: -16, pan: 0.24, gain: 0.225 }, { wave: "saw", ratio: 2, cents: 16, pan: 0.76, gain: 0.225 },
+  ], top: { cutoff: 384, open: 2.44, shape: [[0, 0], [0.003, 1], [0.122, 0.08]], q: 1.17, track: 0.3, from: 32 } }), { layers: 2, mono: true }),
   "studio-bass-growl": held(-10, 0.05, LOW, growl, { layers: 2, mono: true }),
 
   // Keys
-  "studio-keys-tines": held(-17, 0.22, MIDDLE, struck({ seconds: 2.6, width: 0.75, sway: 0.13, click: 0.05, operators: [
-    { ratio: 1, modulator: 1, index: 1.55, indexTime: 0.5, indexRest: 0.12, gain: 0.72, time: 1.25, detune: 2.4 },
-    { ratio: 1, modulator: 14, index: 0.62, indexTime: 0.055, gain: 0.3, time: 0.8 },
-    { ratio: 4, modulator: 1, index: 0.4, indexTime: 0.1, gain: 0.07, time: 0.32 },
-  ] }), { layers: 2 }),
+  "studio-keys-tines": held(-17, 0.5, MIDDLE, layered({ lead: 0.8, loop: 2.4, cut: 195, level: [[0, 0], [0.004, 1], [0.384, 0.13]], layers: [
+    { wave: "sine", ratio: 1, cents: -8.5, pan: 0.2, gain: 0.7, bend: { amount: 2.5, ratio: 3, time: 0.055, rest: 0.07 } },
+    { wave: "sine", ratio: 1, cents: 8.5, pan: 0.8, gain: 0.7, bend: { amount: 2.5, ratio: 3, time: 0.055, rest: 0.07 } },
+  ], top: { cutoff: 1500, open: 0.7, shape: [[0, 0], [0.224, 1], [0.574, 0.2]], q: 0.9, track: 0.4, from: 60 } }), { layers: 2 }),
+  "studio-keys-velvet": held(-17, 0.45, MIDDLE, layered({ lead: 0.9, loop: 2.4, cut: 195, level: [[0, 0], [0.03, 1], [0.41, 0.48]], layers: [
+    { wave: "saw", ratio: 1, cents: -8.5, pan: 0.2, gain: 0.5 }, { wave: "saw", ratio: 1, cents: 8.5, pan: 0.8, gain: 0.5 },
+  ], top: { cutoff: 1300, open: 1.4, shape: [[0, 0], [0.12, 1], [0.47, 0.25]], q: 0.9, track: 0.4, from: 60 } }), { layers: 2 }),
   "studio-keys-organ": held(-18, 0.06, MIDDLE, additive({ lead: 0.5, loop: 1.6, attack: 0.004, width: 0.7, click: 0.22, swirl: 0.2, turns: 10, drive: 0.7, partials: [
     { ratio: 0.5, gain: 0.42 }, { ratio: 1, gain: 0.8, detune: 2 }, { ratio: 1.5, gain: 0.36 }, { ratio: 2, gain: 0.42, detune: 3 }, { ratio: 3, gain: 0.2, detune: 3 }, { ratio: 4, gain: 0.17, detune: 3 }, { ratio: 6, gain: 0.08 }, { ratio: 8, gain: 0.09, detune: 3 }, { ratio: 3, gain: 0.5, time: 0.14 },
   ] })),
@@ -715,17 +824,24 @@ export const STUDIO_SOUNDS = {
   "studio-pad-warm": held(-19, 0.9, MIDDLE, analog({ lead: 1.3, loop: 4, voices: 5, detune: 10, width: 1, second: { ratio: 2, gain: 0.28, voices: 2, detune: 8 }, sub: 0.16, attack: 0.4, sustain: 1, decay: 1, cutoff: 1750, open: 1, close: 1, track: 0.4, drift: 0.5, turns: 1, air: 0.012, cut: 120 })),
   "studio-pad-choir": held(-19, 0.9, MIDDLE, choir),
   "studio-pad-glass": held(-19, 1.1, HIGH, additive({ lead: 1.1, loop: 4, attack: 0.3, width: 0.7, swirl: 0.08, partials: [
-    { ratio: 1, gain: 0.7, detune: 5 }, { ratio: 2, gain: 0.34, detune: 6, wobble: 0.5 }, { ratio: 3, gain: 0.17, detune: 5, wobble: 0.8 }, { ratio: 4, gain: 0.13, detune: 7, wobble: 0.9 }, { ratio: 6, gain: 0.07, detune: 6, wobble: 1 }, { ratio: 8, gain: 0.05, detune: 6, wobble: 1 }, { ratio: 10, gain: 0.03, detune: 6, wobble: 1 },
+    { ratio: 1, gain: 0.7, detune: 5 }, { ratio: 2, gain: 0.34, detune: 6, wobble: 0.5 }, { ratio: 3, gain: 0.17, detune: 5, wobble: 0.8 }, { ratio: 4, gain: 0.13, detune: 7, wobble: 0.9 }, { ratio: 6, gain: 0.13, detune: 6, wobble: 1 }, { ratio: 8, gain: 0.11, detune: 6, wobble: 1 }, { ratio: 12, gain: 0.09, detune: 5, wobble: 1 }, { ratio: 16, gain: 0.07, detune: 4, wobble: 1 }, { ratio: 24, gain: 0.05, detune: 3, wobble: 1 },
   ] })),
 
   // Leads, plucks and bells
-  "studio-lead-ember": held(-17, 0.2, HIGH, analog({ lead: 0.6, loop: 1.6, voices: 4, detune: 9, width: 0.8, attack: 0.004, sustain: 0.72, decay: 0.25, cutoff: 3600, open: 2.6, close: 0.13, track: 0.4, resonance: 0.35, drift: 0.12, turns: 2, tick: 0.2, cut: 170, drive: 1.15 }), { layers: 2 }),
-  "studio-lead-reed": held(-17, 0.16, HIGH, analog({ lead: 0.6, loop: 2, voices: 2, detune: 5, width: 0.65, pulse: 0.36, second: { ratio: 0.5, gain: 0.22, voices: 1, detune: 0 }, attack: 0.012, sustain: 0.85, decay: 0.2, cutoff: 3000, open: 1.8, close: 0.15, track: 0.5, drift: 0.15, turns: 3, cut: 170 })),
-  "studio-pluck-prism": held(-18, 0.3, HIGH, struck({ seconds: 1.5, width: 0.85, click: 0.16, operators: [
-    { ratio: 1, modulator: 2, index: 2.1, indexTime: 0.09, indexRest: 0.12, gain: 0.72, time: 0.36, detune: 4 },
-    { ratio: 2, modulator: 3.01, index: 2.2, indexTime: 0.035, gain: 0.28, time: 0.13, detune: 6 },
-    { ratio: 1, modulator: 1, index: 0.5, indexTime: 0.2, gain: 0.3, time: 0.5 },
-  ] }), { layers: 2 }),
+  "studio-lead-ember": held(-17, 0.2, HIGH, layered({ lead: 0.6, loop: 1.6, cut: 175, level: [[0, 0], [0.019, 1], [0.279, 0.39]], layers: [
+    { wave: "saw", ratio: 1, cents: -8, pan: 0.19, gain: 0.155 }, { wave: "saw", ratio: 1, cents: 8, pan: 0.81, gain: 0.155 },
+    { wave: "sine", ratio: 1, cents: 0, pan: 0.5, gain: 0.134, level: [[0, 0], [0.002, 1], [0.087, 0]], bend: { amount: 2.2, ratio: 2, time: 0.042, rest: 0 } },
+  ], top: { cutoff: 3778, open: 0, shape: [[0, 0], [1, 0]], q: 1.1, track: 0.3, from: 70 } }), { layers: 2 }),
+  "studio-lead-reed": held(-17, 0.22, HIGH, layered({ lead: 0.7, loop: 2, cut: 175, sway: { speed: 4.5, cents: 9 }, level: [[0, 0], [0.019, 1], [0.279, 0.45]], layers: [
+    { wave: "square", ratio: 1, cents: -3, pan: 0.32, gain: 0.105 }, { wave: "square", ratio: 1, cents: 3, pan: 0.68, gain: 0.105 },
+    { wave: "triangle", ratio: 0.5, cents: 0, pan: 0.5, gain: 0.24 },
+    { wave: "sine", ratio: 1, cents: 0, pan: 0.5, gain: 0.134, level: [[0, 0], [0.002, 1], [0.087, 0]], bend: { amount: 2.2, ratio: 2, time: 0.042, rest: 0 } },
+  ], top: { cutoff: 3400, open: 0, shape: [[0, 0], [1, 0]], q: 0.9, track: 0.3, from: 70 } }), { layers: 2 }),
+  "studio-pluck-prism": held(-18, 0.3, HIGH, layered({ lead: 0.9, loop: 0.9, cut: 175, level: [[0, 0], [0.004, 1], [0.264, 0.3], [0.8, 0.1]], layers: [
+    { wave: "sine", ratio: 1, cents: -4, pan: 0.24, gain: 0.28, bend: { amount: 1.5, ratio: 2, time: 0.17, rest: 0.12 } },
+    { wave: "sine", ratio: 1, cents: 4, pan: 0.76, gain: 0.28, bend: { amount: 1.5, ratio: 2, time: 0.17, rest: 0.12 } },
+    { wave: "sine", ratio: 1, cents: 0, pan: 0.5, gain: 0.16, level: [[0, 0], [0.002, 1], [0.087, 0]], bend: { amount: 2.4, ratio: 3, time: 0.042, rest: 0 } },
+  ], top: { cutoff: 4200, open: 0, shape: [[0, 0], [1, 0]], q: 0.8, track: 0.3, from: 70 } }), { layers: 2 }),
   "studio-pluck-saw": held(-17, 0.16, HIGH, analog({ lead: 0.9, loop: 1, voices: 5, detune: 13, width: 1, second: { ratio: 2, gain: 0.35, voices: 2, detune: 10 }, attack: 0.002, sustain: 0.05, decay: 0.15, cutoff: 1300, open: 9, close: 0.075, track: 0.45, resonance: 0.4, tick: 0.2, cut: 180 }), { layers: 2 }),
   "studio-bell-glass": held(-19, 0.9, HIGH, struck({ seconds: 3, width: 0.7, click: 0.05, operators: [
     { ratio: 1, modulator: 3.5, index: 1.25, indexTime: 0.4, indexRest: 0.05, gain: 0.62, time: 1.3, detune: 3 },

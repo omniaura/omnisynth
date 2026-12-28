@@ -12,6 +12,7 @@ import {
   fitting,
   getRecordingContextVoiceCount,
   isRecordedSound,
+  loadPlayed,
   MAX_GLOBAL_LIVE_VOICES,
   MAX_GLOBAL_OFFLINE_VOICES,
   RecordingSynth,
@@ -194,4 +195,32 @@ test("RecordingSynth enforces global per-context offline and live voice ceilings
     }
   }
   assert.equal(getRecordingContextVoiceCount(liveCtx), 0);
+});
+
+test("an export makes only the studio notes a song plays, only as far as it plays them", async () => {
+  const made: { numberOfChannels: number; length: number }[] = [];
+  const prevContext = Tone.getContext();
+  Tone.setContext({
+    sampleRate: 48000,
+    isOffline: true,
+    transport: { bpm: { value: 120 }, timeSignature: 4 },
+    createBuffer(numberOfChannels: number, length: number) {
+      const data = Array.from({ length: numberOfChannels }, () => new Float32Array(length));
+      made.push({ numberOfChannels, length });
+      return { numberOfChannels, length, duration: length / 48000, getChannelData: (i: number) => data[i] };
+    },
+  } as unknown as Tone.BaseContext);
+  try {
+    await loadPlayed("studio-pad-warm", [{ note: "C4", velocity: 0.8, seconds: 0.2 }, { note: "C4", velocity: 0.8, seconds: 0.1 }]);
+    assert.equal(made.length, 1, "one note at one strength is one take");
+    const short = made[0].length;
+    await loadPlayed("studio-pad-warm", [{ note: "C4", velocity: 0.8, seconds: 0.1 }]);
+    assert.equal(made.length, 1, "a note that is long enough is not made again");
+    await loadPlayed("studio-pad-warm", [{ note: "C4", velocity: 0.8, seconds: 20 }]);
+    assert.ok(made[1].length > short, "a longer note is made again, up to the end of the part that repeats");
+    await loadPlayed("studio-kick-punch", [{ note: "C2", velocity: 1, seconds: 0.1 }]);
+    assert.equal(made.at(-1)!.numberOfChannels, 1, "a sound with no width takes one channel");
+  } finally {
+    Tone.setContext(prevContext);
+  }
 });

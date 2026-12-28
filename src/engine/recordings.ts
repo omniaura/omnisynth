@@ -1,7 +1,7 @@
 import * as Tone from "tone";
 import kit from "./recordings/kit.json";
 import { renderAside } from "./studio-render";
-import { isStudioName, renderStudio, STUDIO_SOUNDS, studioTakes, type StudioName, type StudioSound, type StudioTake } from "./studio-sounds";
+import { isStudioName, renderStudio, STUDIO_SOUNDS, studioTakes, type Rendered, type StudioName, type StudioSound, type StudioTake } from "./studio-sounds";
 
 /**
  * Instruments played from memory: real recordings (drums, pianos, guitars,
@@ -157,18 +157,80 @@ function forgetOldStudioSounds(): void {
   }
 }
 
+/** Studio notes made for an export, which may stop where the song stops using them. Kept for each export, so live playing never gets a short one and one export leaves nothing behind for the next. */
+const exportCuts = new WeakMap<object, Map<string, { buffer: AudioBuffer; whole: boolean }>>();
+
+/** The first `seconds` of a rendered note, or all of it. A sound with no width needs only one channel. */
+function toBuffer(rendered: Rendered, seconds = Infinity): AudioBuffer {
+  const context = Tone.getContext(), end = Math.min(rendered.left.length, Math.ceil(seconds * context.sampleRate));
+  const left = rendered.left.subarray(0, end), right = rendered.right.subarray(0, end);
+  const centred = left.every((value, i) => value === right[i]);
+  const buffer = context.createBuffer(centred ? 1 : 2, left.length, context.sampleRate) as unknown as AudioBuffer;
+  buffer.getChannelData(0).set(left);
+  if (!centred) buffer.getChannelData(1).set(right);
+  return buffer;
+}
+
+/** A note as the engine will ask for it. */
+export interface PlayedNote { note: string | number; velocity: number; seconds: number }
+
+const midiOf = (note: string | number): number =>
+  // Keep the fraction: tuned notes arrive in Hz and may sit between two semitones.
+  typeof note === "number" ? 69 + 12 * Math.log2(note / 440) : Tone.Frequency(note).toMidi();
+
+const speedOf = (take: Take, midi: number): number => {
+  const rate = 2 ** ((midi - take.note!) / 12);
+  return Math.max(MIN_PLAYBACK_RATE, Math.min(MAX_PLAYBACK_RATE, Number.isFinite(rate) ? rate : 1));
+};
+
+/** How much of a take a note gets through: its length, the release after it, and all of it faster when tuned up. */
+const reach = (sound: RecordedSound, seconds: number, speed: number): number =>
+  (Math.max(LAP, seconds) + (mannerOf(sound).release ?? DAMP) * 2) * speed + LAP;
+
+/** A studio note for an export, at least `seconds` long. */
+function cut(sound: StudioName, take: Take, seconds: number): AudioBuffer {
+  const context = Tone.getContext(), key = take.file;
+  const cuts = exportCuts.get(context) ?? new Map<string, { buffer: AudioBuffer; whole: boolean }>();
+  exportCuts.set(context, cuts);
+  const had = cuts.get(key);
+  if (had && (had.whole || had.buffer.duration >= seconds)) return had.buffer;
+  const rendered = renderStudio(sound, take.studio!, context.sampleRate);
+  take.loop = rendered.loop;
+  // A note that reaches the part that repeats needs everything up to the end of it.
+  const whole = seconds >= (rendered.loop?.[1] ?? rendered.left.length / context.sampleRate);
+  const buffer = toBuffer(rendered, whole ? Infinity : seconds);
+  cuts.set(key, { buffer, whole });
+  return buffer;
+}
+
+/**
+ * Only what a song plays, for an export: every note of every instrument at every
+ * strength, to its very end, would use up the memory an export is allowed.
+ */
+export async function loadPlayed(sound: RecordedSound, notes: Iterable<PlayedNote>): Promise<void> {
+  const needed = new Map<Take, number>();
+  const pitched = takes[sound][0].note !== undefined;
+  for (const { note, velocity, seconds } of notes) {
+    const midi = pitched ? midiOf(note) : undefined;
+    for (const take of fitting(sound, velocity, midi)) {
+      needed.set(take, Math.max(needed.get(take) ?? 0, midi === undefined ? Infinity : reach(sound, seconds, speedOf(take, midi))));
+    }
+  }
+  for (const [take, seconds] of needed) {
+    if (take.studio) cut(sound as StudioName, take, seconds);
+    else await decode(take.file);
+  }
+}
+
 async function renderSound(sound: StudioName, key: string): Promise<void> {
-  const context = Tone.getContext(), rate = context.sampleRate;
+  const rate = Tone.getContext().sampleRate;
   let bytes = 0;
   // Loudest first: until the softer versions are ready, these stand in.
   for (const take of [...takes[sound]].sort((a, b) => b.layer - a.layer)) {
-    const rendered = context.isOffline ? renderStudio(sound, take.studio!, rate) : await renderAside(sound, take.studio!, rate);
-    const buffer = context.createBuffer(2, rendered.left.length, rate) as unknown as AudioBuffer;
-    buffer.getChannelData(0).set(rendered.left);
-    buffer.getChannelData(1).set(rendered.right);
+    const rendered = await renderAside(sound, take.studio!, rate), buffer = toBuffer(rendered);
     take.loop = rendered.loop;
     buffers.set(`${rate}:${take.file}`, buffer);
-    bytes += rendered.left.length * 8;
+    bytes += buffer.length * buffer.numberOfChannels * 4;
   }
   studioBytes.set(key, bytes);
   forgetOldStudioSounds();
@@ -226,7 +288,8 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     super();
     this.holding = bufferKey(sound);
     holders.set(this.holding, (holders.get(this.holding) ?? 0) + 1);
-    void loadRecording(sound).catch(() => undefined);
+    // An export loads its notes once it knows them (see loadPlayed).
+    if (!Tone.getContext().isOffline) void loadRecording(sound).catch(() => undefined);
   }
 
   triggerAttackRelease(notes: string | number | Array<string | number>, duration: Tone.Unit.Time, time?: Tone.Unit.Time, velocity = 0.8): this {
@@ -243,8 +306,7 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     const pitched = takes[this.sound][0].note !== undefined;
     let midi: number | undefined;
     if (pitched) {
-      // Keep the fraction: tuned notes arrive in Hz and may sit between two semitones.
-      midi = typeof note === "number" ? 69 + 12 * Math.log2(note / 440) : Tone.Frequency(note).toMidi();
+      midi = midiOf(note);
       if (!Number.isFinite(midi) || midi < 0 || midi > 127) return;
     }
     const { mono, release = DAMP } = mannerOf(this.sound);
@@ -252,10 +314,17 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     if (!options.length) return;
     // Take turns, so a repeated hit is never the same recording twice in a row.
     let take = options[this.turn++ % options.length];
-    if (take.studio && !buffers.has(bufferKey(take.file))) take = fitting(this.sound, 1, midi)[0];
-    const buffer = buffers.get(bufferKey(take.file));
-    if (!buffer) return;
     const toneContext = Tone.getContext();
+    let buffer: AudioBuffer | undefined;
+    if (take.studio && toneContext.isOffline) {
+      // Also covers a note the song did not have written down: it is made here.
+      const speed = midi === undefined ? 1 : Math.max(speedOf(take, midi), this.portamento > 0 && this.lastMidi !== undefined ? speedOf(take, this.lastMidi) : 0);
+      buffer = cut(this.sound as StudioName, take, midi === undefined ? Infinity : reach(this.sound, length, speed));
+    } else {
+      if (!buffers.has(bufferKey(take.file))) take = this.standIn(take, midi);
+      buffer = buffers.get(bufferKey(take.file));
+    }
+    if (!buffer) return;
     const context = toneContext.rawContext as unknown as AudioContext;
     const contextKey: object = (context as unknown as object) ?? (toneContext as unknown as object);
     if (toneContext.isOffline) {
@@ -268,15 +337,13 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     }
     const source = context.createBufferSource(), gain = context.createGain();
     source.buffer = buffer;
-    if (take.loop) {
+    // A take cut short for an export ends before the part that repeats.
+    if (take.loop && buffer.duration >= take.loop[1] - 0.001) {
       source.loop = true;
       [source.loopStart, source.loopEnd] = take.loop;
     }
     if (midi !== undefined) {
-      const speed = (note: number) => {
-        const rate = 2 ** ((note - take.note!) / 12);
-        return Math.max(MIN_PLAYBACK_RATE, Math.min(MAX_PLAYBACK_RATE, Number.isFinite(rate) ? rate : 1));
-      };
+      const speed = (note: number) => speedOf(take, note);
       source.playbackRate.value = speed(midi);
       const slide = Number.isFinite(this.portamento) ? Math.min(1, this.portamento) : 0;
       if (mono && slide > 0 && this.lastMidi !== undefined && this.lastMidi !== midi) {
@@ -313,6 +380,14 @@ export class RecordingSynth extends Tone.ToneAudioNode {
       return;
     }
     if (this.voices.length > MAX_VOICES) this.quiet(this.voices.shift()!, at);
+  }
+
+  /** Something to play when a recording is not ready: a song that changes itself can ask an export for one it did not expect. */
+  private standIn(take: Take, midi?: number): Take {
+    const ready = takes[this.sound].filter((other) => buffers.has(bufferKey(other.file)));
+    // While a sound is still being made, a note may borrow its loud version, but not a distant pitch.
+    const near = Tone.getContext().isOffline || midi === undefined ? ready : ready.filter((other) => other.note === take.note);
+    return near.reduce((best, other) => Math.abs((other.note ?? 0) - (midi ?? 0)) < Math.abs((best.note ?? 0) - (midi ?? 0)) ? other : best, near[0] ?? take);
   }
 
   private releaseVoiceTracking(voice: RecordingVoice): void {

@@ -86,6 +86,8 @@ export const RETIRED: Readonly<Record<string, string>> = {
   "bell-fm-silver": "studio-bell-glass",
   "bell-dx-ep": "studio-keys-tines",
   "fx-impact-sub": "studio-impact",
+  // A recording with a harsh edge that stood out in every mix it was in
+  "real-crash": "studio-crash",
 };
 
 export const isRetired = (id: string): boolean => Object.hasOwn(RETIRED, id);

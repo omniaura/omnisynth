@@ -3,7 +3,7 @@ import { PLAY_DELAY_SECONDS, type AudioTrack } from "../../shared/audio-track";
 import * as Tone from "tone";
 import { defaultTuning, isDefaultTuning, parseTuning, pitchResolver, type PitchResolver, type Tuning } from "../../shared/tuning.ts";
 import { createPeakLimiterNode, loadPeakLimiter } from "./limiter";
-import { isRecordedSound, loadRecording, RecordingSynth } from "./recordings";
+import { isRecordedSound, loadPlayed, loadRecording, RecordingSynth, type PlayedNote } from "./recordings";
 import { restEffect, setResting, wakeSignal } from "./resting";
 import { StereoPan } from "./stereo-pan";
 import { FX_TYPES, MAX_FX_PER_CHAIN, fxType, isBypassed, movedFxPath, planFxEdit, type FxEdit, type FxPlan, type FxSetting } from "./fx";
@@ -713,6 +713,8 @@ export class AudioEngine {
   totalBars = 0;
   isPlaying = false;
   bpm = 120;
+  /** True in an export of a song that never moves a delay time. */
+  private delaysStay = false;
   timeSignature: [number, number] = [4, 4];
   key = "C";
   scale = "minor";
@@ -912,7 +914,8 @@ export class AudioEngine {
     const recorded = [...this.tracks.values()].flatMap((t) => {
       const preset = Object.hasOwn(INSTRUMENT_PRESETS, t.config.instrument) ? INSTRUMENT_PRESETS[t.config.instrument] : undefined;
       const sound = preset?.type === "Recording" ? preset.options?.sound : undefined;
-      return isRecordedSound(sound) ? [loadRecording(sound).catch(() => undefined)] : [];
+      if (!isRecordedSound(sound)) return [];
+      return [(Tone.getContext().isOffline ? loadPlayed(sound, this.notesPlayed(t)) : loadRecording(sound)).catch(() => undefined)];
     });
     if (recorded.length) {
       const all = Promise.all(recorded);
@@ -938,6 +941,30 @@ export class AudioEngine {
     Tone.getTransport().start(this.startedAt);
     this.isPlaying = true;
     this.emitChange();
+  }
+
+  /** Every note a part has written down, in any section, as its instrument will be asked for it. */
+  private *notesPlayed(track: Track): Generator<PlayedNote> {
+    const patterns = [track.current.notes, track.config.pattern.notes, ...[...this.sections.values()].map((section) => section.trackPatterns[track.config.id])];
+    const seen = new Set<string>(), transport = Tone.getTransport();
+    // Lengths come out at the current tempo. A slower section holds the same note longer.
+    const slowest = Math.min(this.bpm, ...[...this.sections.values()].map((section) => section.bpm ?? this.bpm));
+    const stretch = Math.max(1, transport.bpm.value / slowest);
+    for (const steps of new Set(patterns)) for (const step of steps ?? []) {
+      if (!step || (!step.note && !step.hit)) continue;
+      const written = step.note ?? (track.isDrum ? "C2" : "C3"), velocity = step.velocity ?? (track.isDrum ? 0.8 : 0.7);
+      const ratchet = Math.max(1, Math.min(4, Math.round(step.ratchet ?? 1)));
+      const held = ratchet > 1 ? track.config.pattern.subdivision : (step.duration ?? (track.isDrum ? "16n" : "8n"));
+      const length = (typeof held === "number" ? held : Tone.Time(held).toSeconds()) * stretch;
+      const seconds = Number.isFinite(length) ? Math.min(30, length) : 0.25;
+      for (let repeat = 0; repeat < ratchet; repeat++) {
+        const key = `${written}|${velocity}|${repeat}|${seconds}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const tuned = this.tunedPitch(written);
+        for (const note of Array.isArray(tuned) ? tuned : [tuned]) yield { note, velocity: velocity * (1 - repeat * 0.12), seconds };
+      }
+    }
   }
 
   stop(): void {
@@ -985,6 +1012,13 @@ export class AudioEngine {
     return node && restEffect(node);
   }
 
+  /** Room for an echo. Nobody can turn its time up during an export, so there it takes only what it uses. */
+  private longestDelay(fx: EffectConfig): number {
+    if (!this.delaysStay) return 2;
+    const time = Tone.Time(resolveClampedEffectTimeOrRate(fx.delayTime, "8n", 0, 2, "time")).toSeconds();
+    return Number.isFinite(time) ? Math.max(0.05, Math.min(2, time * 1.05)) : 2;
+  }
+
   private buildEffect(fx: EffectConfig): Tone.ToneAudioNode | null {
     const wet = (node: { wet?: Tone.Signal<"normalRange"> }) => {
       if (typeof fx.wet === "number" && Number.isFinite(fx.wet) && node.wet) node.wet.value = Math.max(0, Math.min(1, fx.wet));
@@ -1003,7 +1037,7 @@ export class AudioEngine {
         const n = new Tone.FeedbackDelay({
           delayTime: rateOrTime(fx.delayTime, "8n", 0, 2, "time"),
           feedback: clampFinite(fx.feedback, 0.3, 0, 0.95),
-          maxDelay: 2,
+          maxDelay: this.longestDelay(fx),
         });
         wet(n);
         return n;
@@ -1012,7 +1046,7 @@ export class AudioEngine {
         const n = new Tone.PingPongDelay({
           delayTime: rateOrTime(fx.delayTime, "8n", 0, 2, "time"),
           feedback: clampFinite(fx.feedback, 0.3, 0, 0.95),
-          maxDelay: 2,
+          maxDelay: this.longestDelay(fx),
         });
         wet(n);
         return n;
@@ -2750,6 +2784,7 @@ export class AudioEngine {
         name: typeof name === "string" && name.trim() ? name.trim().slice(0, 128) : id,
       };
     }
+    this.delaysStay = Tone.getContext().isOffline && !JSON.stringify([song.automations, song.modulations, song.macros, tracks.map((track) => track.rules)]).includes("delayTime");
     for (const { muted, solo, rules, seed, config } of tracks) {
       try {
         this.addTrack(config);

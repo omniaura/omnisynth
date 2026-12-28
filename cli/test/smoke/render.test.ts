@@ -342,6 +342,20 @@ test("a track keeps a wide sound wide, and pans a mono one without changing its 
   near(hard.right, 0);
 });
 
+test("a busy song made of recorded and studio sounds stays within the memory an export is allowed", async () => {
+  const song = JSON.parse(readFileSync(resolve("cli/test/fixtures/meter-tempo-click.omnisynth.json"), "utf8"));
+  const parts = ["studio-kick-punch", "studio-snare-crack", "studio-hat", "studio-crash", "studio-808", "studio-supersaw", "studio-keys-tines", "studio-keys-velvet", "studio-pad-choir",
+    "studio-pad-warm", "studio-pluck-prism", "studio-lead-ember", "studio-bell-glass", "real-grand", "real-strings", "real-electric-guitar", "real-nylon-guitar", "real-electric-bass"];
+  const [first] = song.tracks;
+  song.sections = [];
+  song.arrangement = [];
+  song.tracks = parts.map((instrument) => ({ ...first, id: instrument, name: instrument, instrument, volume: -18,
+    pattern: { subdivision: "4n", notes: [{ note: "A2", duration: "4n", velocity: 0.5 }, { note: "E3", duration: "4n", velocity: 0.9 }] } }));
+  const result = await renderInput({ kind: "tone", song, source: "busy" }, { out: join(dir, "busy.wav"), seconds: 1, host, seed: 1 });
+  assert.equal(result.ok, true, result.error ?? "");
+  assert.doesNotMatch((result.logs ?? []).join("\n"), /budget|playback error|too many/i);
+});
+
 test("the shared Producer example renders drums, bass and lead on separate orbits", async () => {
   const { STRUDEL_SYSTEM } = await import("../../../src/agent/instructions.ts");
   const code = STRUDEL_SYSTEM.split("\n").find(line => line.startsWith("Example: "))?.slice(9);

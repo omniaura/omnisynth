@@ -123,19 +123,7 @@ export const INSTRUMENT_PRESETS: Record<string, Patch> = {
 
 export const BUILTIN_INSTRUMENTS = Object.keys(INSTRUMENT_PRESETS);
 
-export const SCALE_INTERVALS: Record<string, number[]> = {
-  major: [0, 2, 4, 5, 7, 9, 11],
-  minor: [0, 2, 3, 5, 7, 8, 10],
-  dorian: [0, 2, 3, 5, 7, 9, 10],
-  phrygian: [0, 1, 3, 5, 7, 8, 10],
-  lydian: [0, 2, 4, 6, 7, 9, 11],
-  mixolydian: [0, 2, 4, 5, 7, 9, 10],
-  pentatonic: [0, 2, 4, 7, 9],
-  "minor-pentatonic": [0, 3, 5, 7, 10],
-  blues: [0, 3, 5, 6, 7, 10],
-  harmonic_minor: [0, 2, 3, 5, 7, 8, 11],
-  whole_tone: [0, 2, 4, 6, 8, 10],
-};
-export const SCALE_NAMES = Object.keys(SCALE_INTERVALS);
+// Scales live with the tunings so the CLI and Strudel hosts share them.
+export { SCALE_INTERVALS, SCALE_NAMES } from "../../shared/tuning.ts";
 
 export const NOTE_NAMES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];

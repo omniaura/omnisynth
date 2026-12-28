@@ -1,5 +1,6 @@
 import { monitorCurve } from "../shared/monitor";
-import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById, getSuperdoughAudioController, resetGlobalEffects as rawResetGlobalEffects, reset_timelines } from "@strudel/web";
+import { Pattern as StrudelPatternCtor, TimeSpan, initStrudel, evaluate, hush, getAudioContext, getAnalyserById, getSuperdoughAudioController, resetGlobalEffects as rawResetGlobalEffects, reset_timelines, register } from "@strudel/web";
+import { installStrudelTuning } from "../shared/tuning.ts";
 import {
   createLiveCycleOnsetTracker,
   installAudioAllocationGuards,
@@ -1473,6 +1474,7 @@ function installEvalTimers(): void {
 
 const initialization = initializationRaw.then(async (repl) => {
   replHandle = repl;
+  installStrudelTuning(register);
   // Trigger Strudel's one-time `injectPatternMethods()` BEFORE sealing Pattern.prototype and
   // locking REPL-injected globals (`all`, `each`, `hush`, `cpm`, `setCps`, `setcps`, `setCpm`, `setcpm`)
   // so every `repl.evaluate()` thereafter sees non-configurable read-only bindings with silent-write

@@ -20,7 +20,7 @@ the whole song is heard on the music but not on the voice.
 
 Parts that are muted, or silenced because another is soloed, are left out of the audio.
 The MIDI file has every part. A song without sections is repeated to at least 16
-bars. Songs with sections get three extra seconds so the last notes can ring out.
+bars. Songs with sections land once more on the first beat, as they do when they loop, and ring out for three seconds.
 
 MIDI carries notes, not sounds. Chance steps are written when they are more likely than
 not to play. Changes made by evolution rules during playback are not written.

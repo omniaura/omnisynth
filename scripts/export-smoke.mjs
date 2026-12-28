@@ -43,7 +43,7 @@ try {
   await page.getByTestId("toast").filter({ hasText: "Saved to" }).waitFor({ timeout: 100000 });
   const folder = join(target, readdirSync(target).find((name) => name.endsWith("stems")));
   const files = readdirSync(folder).sort();
-  assert.deepEqual(files, ["Bouncy bass.wav", "Clap.wav", "Dance floor.mid", "Full mix.wav", "Hi-hats.wav", "Kick.wav", "My voice.wav", "Splashy hat.wav"], "muted parts are left out");
+  assert.deepEqual(files, ["Bouncy bass.wav", "Claps.wav", "Cymbal crash.wav", "Dance floor.mid", "Full mix.wav", "Hi-hats.wav", "Kick.wav", "My voice.wav", "Splashy hat.wav"], "muted parts are left out");
   const wav = Object.fromEntries(files.filter((name) => name.endsWith(".wav")).map((name) => [name, decodeWav(readFileSync(join(folder, name)))]));
   const frames = new Set(Object.values(wav).map((file) => file.channels[0].length));
   assert.equal(frames.size, 1, "every file has the same length");

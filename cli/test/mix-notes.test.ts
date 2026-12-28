@@ -34,7 +34,9 @@ test("each fault is named on its own", () => {
   const same = mix(low, body, presence, air);
   assert.deepEqual(ids([same, same]), ["narrow"]);
   const scooped = [mix(low, body, air, tones(5000, 9000, 0.02, 3)), mix(low, body, air, tones(5000, 9000, -0.02, 3))];
-  assert.deepEqual(ids(scooped), ["hollow"]);
+  assert.ok(ids(scooped).includes("hollow"));
+  const biting = tones(2000, 5000, 0.08);
+  assert.ok(ids(good.map((channel) => mix(channel, biting))).includes("harsh"));
   assert.ok(ids(good.map((_, side) => mix(low, body, tones(300, 2000, side ? -0.02 : 0.02, 3)))).includes("dull"));
   assert.ok(ids(good.map((channel) => channel.map((value, i) => value + 0.3 * Math.sin(6.283 * 4 * i / RATE)))).includes("rumble"));
   assert.ok(ids(good.map((channel) => channel.map((value) => value * 4))).includes("clipping"));

@@ -10,6 +10,7 @@ import { chooseStarter } from "../library/starters";
 import { playStarter } from "../agent/tools";
 import { toolContext } from "./songs";
 import { projectHistory } from "./history";
+import { autoTitle, TITLE_NOTE } from "./song-title";
 import { chats } from "./chats";
 import { conversation } from "./conversation";
 import { errorMessage } from "../../shared/errors";
@@ -115,6 +116,9 @@ export function titleFrom(prompt: string): string {
 
 const STARTER_NOTE = `A placeholder groove began playing the moment the artist pressed Send, only so they had something to hear at once. Its tracks are in the song state. Turn it into what they asked for: change the tempo and key, and replace, rework or remove its parts one at a time so the music never stops. Nothing generic from the placeholder should be left by the end.`;
 
+/** Tools that put music into an empty song. A question never uses them. */
+const MUSIC_TOOLS = new Set(["add_track", "set_section_pattern", "evaluate_strudel", "play_studio", "studio_brief", "play_starter"]);
+
 export function cancelRun(): void {
   activeHandle?.cancel();
 }
@@ -169,7 +173,7 @@ export async function runGenerate(input?: {
       const started = await playStarter(prompt, toolContext.setVisuals, !isConnected());
       if (!started.startsWith("Error")) note = STARTER_NOTE;
       else starterError = started.replace(/^Error:\s*(.)/, (_, first: string) => first.toUpperCase());
-      if (store.songName() === "Untitled") store.setSongName(titleFrom(prompt));
+      if (store.needsTitle()) store.setSongName(titleFrom(prompt), true, true);
       if (handle.cancelled) throw new Error("cancelled");
     }
     await found;
@@ -215,6 +219,7 @@ export async function runGenerate(input?: {
       store.pushLog({ type: "status", text: `Perceiving with ${model || provider}…` });
       brief = await perceive({ provider: provider as never, model, prompt, attachments, signal: handle });
       if (!input) store.setBrief(brief);
+      autoTitle(brief.title);
       store.pushLog({ type: "assistant", text: `Brief: ${brief.title} — ${brief.bpm} BPM, ${brief.key} ${brief.scale}; ${brief.mood.slice(0, 3).join(", ")}` });
       if (handle.cancelled) throw new Error("cancelled");
       store.setRunning("orchestrating");
@@ -228,8 +233,10 @@ export async function runGenerate(input?: {
     if (!agent) store.pushLog({ type: "status", text: `Producing with ${model || provider} (${tier})…` });
     const history = input ? [] : await conversation.context();
     let acted = false;
+    let madeMusic = false;
     const onEvent = (event: RunEvent) => {
       if (event.type === "tool_call") acted = true;
+      if (event.type === "tool_result" && event.ok && MUSIC_TOOLS.has(event.tool ?? "")) madeMusic = true;
       if (thread === chats.selected()) return store.pushLog(event);
       // A confirmed project tool just changed the active project. Keep its
       // result on the original turn and stop before executing another call.
@@ -237,13 +244,15 @@ export async function runGenerate(input?: {
       handle.cancel();
       throw Error("cancelled");
     };
-    const shared = { provider: provider as ProviderId, model, prompt, ctx: toolContext, onEvent, handle, history, allowHistory: !input, note, onMessages: conversation.messages };
-    if (agent) summary = await produceWithAgent({ ...shared, brief, attachments });
+    // Read at each attempt: a brief written in between may have titled the song.
+    const turnNote = () => [note, store.needsTitle() ? TITLE_NOTE : ""].filter(Boolean).join("\n\n");
+    const shared = { provider: provider as ProviderId, model, prompt, ctx: toolContext, onEvent, handle, history, allowHistory: !input, onMessages: conversation.messages };
+    if (agent) summary = await produceWithAgent({ ...shared, note: turnNote(), brief, attachments });
     else {
       const attached = direct ? await attachmentsForProducer(attachments) : undefined;
       if (attached) store.pushLog({ type: "status", text: `${model} is listening to your audio directly…` });
       try {
-        summary = await orchestrate({ ...shared, brief, attached, maxTurns });
+        summary = await orchestrate({ ...shared, note: turnNote(), brief, attached, maxTurns });
         // Dropped only now, so a failed run leaves the artist's brief alone.
         if (direct && !input) store.setBrief(null);
       } catch (error) {
@@ -253,9 +262,11 @@ export async function runGenerate(input?: {
         store.pushLog({ type: "status", text: `${model} could not take the audio here. Describing it first instead…` });
         await describeAttachments();
         assertApprovedProvider();
-        summary = await orchestrate({ ...shared, brief, maxTurns });
+        summary = await orchestrate({ ...shared, note: turnNote(), brief, maxTurns });
       }
     }
+    // Last resort when the producer made music without titling it. Still a placeholder, so the next prompt asks again.
+    if (madeMusic && thread === chats.selected()) autoTitle(titleFrom(prompt), true);
     if (!store.log().some((event) => (event.type === "done" || event.type === "assistant") && event.text === summary)) store.pushLog({ type: "assistant", text: summary });
     void bridge()?.ditto.credits().then((c) => store.setCredits(c)).catch(() => undefined);
     store.setStatus("");

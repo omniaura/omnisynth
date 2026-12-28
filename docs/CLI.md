@@ -273,6 +273,8 @@ stale discovery file was found.
 ```sh
 omnisynth status --json
 omnisynth call set_bpm --args '{"bpm": 112}'
+# Titles an untitled song. Add "replace": true to rename one; `omnisynth state` shows the title.
+omnisynth call set_song_title --args '{"title": "Laminate Cathedral"}'
 # A complete editable groove in an empty project, offline: rainy, dance, boss, sleep, drive, sunny, movie, dark
 omnisynth call play_starter --args '{"prompt": "a slow rainy day, 72 bpm"}'
 # Record the microphone over the song. OmniSynth asks the person at the screen first.

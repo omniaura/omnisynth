@@ -444,7 +444,10 @@ try {
     assert.equal(denied.ok, false);
   }
   await tool("stop");
+  await tool("set_song_title", { title: "Cedar Line" });
+  assert.equal(await page.getByTestId("song-name").inputValue(), "Cedar Line", "A title set through the bridge did not reach the title field");
   const state = await fetch(base + "/state", { headers }).then((response) => response.json());
+  assert.equal(state.title, "Cedar Line");
   assert.ok(state.tracks.some((track) => track.id === "retained"));
   assert.equal(await page.getByTestId("prompt").inputValue(), "Unsent draft survives reload", "A bridge job overwrote an unsent artist draft");
   await page.reload();

@@ -17,6 +17,8 @@ import { listInputs } from "../engine/recorder";
 import { DEFAULT_STRUDEL, mixStudio, strudel } from "../engine/strudel";
 import { conversation } from "../lib/conversation";
 import { findSavedSongKeyByName } from "../lib/songs";
+import { titleSong } from "../lib/song-title";
+import { store } from "../stores/app";
 import { maxLink, parseProjectLink } from "../../shared/project";
 import { errorMessage } from "../../shared/errors";
 
@@ -182,6 +184,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("strudel_status", "Read the Strudel draft, evaluation/scheduler error, playing state, events per cycle, audio-context state, measured RMS and four frequency bands.", {}),
     def("select_music_engine", "Stop playback and choose Strudel live code or the existing Tone DAW. Switching preserves Tone tracks and the Strudel draft.", { engine: { type: "string", enum: ["tone", "strudel"] } }, ["engine"]),
     // --- Transport / song ---
+    def("set_song_title", "Title the song. Works only while it is untitled; pass replace=true only when the artist asks to rename it. get_state returns the current title.", { title: { type: "string", maxLength: 80 }, replace: { type: "boolean" } }, ["title"]),
     def("set_bpm", "Set the tempo of the selected music engine.", { bpm: { type: "number", description: "40-300" } }, ["bpm"]),
     def(
       "set_key",
@@ -463,7 +466,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("record_audio", "Start recording the artist's microphone onto a recorded track, after a count-in, while the song plays. Only when they ask to record. Call stop to finish the take.", { track_id: { type: "string", description: "Existing recorded track; omit to use or create the first one" }, count_in_bars: { type: "number", description: "0..4, default 1" }, microphone: { type: "string", description: "Name from list_microphones; omit for the current one" } }, []),
     def("list_microphones", "List connected microphones and audio interfaces.", {}),
     def("set_metronome", "Turn the click on or off. It is never part of the song.", { on: { type: "boolean" } }, ["on"]),
-    def("get_state", "Return the current song state (tracks, patterns, sections, arrangement, modulations, rules).", {}),
+    def("get_state", "Return the current song state (title, tracks, patterns, sections, arrangement, modulations, rules).", {}),
     def("done", "Call when all changes are made. Summarize what you built for the artist in 1-3 sentences.", { summary: { type: "string" } }, ["summary"]),
   ];
 }
@@ -559,6 +562,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     if (typeof args.code !== "string") return "Error: Strudel code is required.";
     try { return await strudel.evaluate(args.code); } catch (error) { return `Error: ${errorMessage(error)}`; }
   }
+  if (name === "set_song_title") return titleSong(args);
   if (name === "strudel_status") return JSON.stringify({ engine: strudel.selected(), code: strudel.code(), ...strudel.status() });
   if (name === "select_music_engine") {
     if (args.engine !== "tone" && args.engine !== "strudel") return "Error: choose tone or strudel.";
@@ -1046,6 +1050,7 @@ function generatePattern(args: Record<string, unknown>): unknown {
 /** Song state trimmed for the model's context: patterns as short strings. */
 export function compactState(state: SongState): Record<string, unknown> {
   return {
+    title: store.songName(),
     musicEngine: strudel.selected(),
     strudel: { code: strudel.code(), ...strudel.status() },
     bpm: state.bpm,

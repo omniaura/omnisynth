@@ -14,7 +14,7 @@ export function cleanTitle(value: unknown): string {
     .replace(/[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, "")
     .replace(/\s+/g, " ")
     .trim()
-    .replace(/^(["'“‘*_]+)(.*?)["'”’*_]+$/, "$2")
+    .replace(/^(?:["'“‘](.*?)["'”’]|\*\*(.*?)\*\*|__(.*?)__|\*(.*?)\*|_(.*?)_)$/, "$1$2$3$4$5")
     .replace(/^["“‘]+/, "")
     .trim();
   const title = Array.from(line).slice(0, MAX_TITLE_CHARS).join("").trim();
@@ -22,7 +22,7 @@ export function cleanTitle(value: unknown): string {
 }
 
 /** The artist has the title field open; writing to it would discard what they are typing. */
-const editingTitle = () => typeof document !== "undefined" && document.activeElement?.classList?.contains("song-name") === true;
+const editingTitle = () => typeof document !== "undefined" && (document.activeElement?.classList?.contains("song-name") === true || document.activeElement?.classList?.contains("listen-title") === true);
 
 /** Title a song nobody has named. Returns false, changing nothing, when someone has. */
 export function autoTitle(value: unknown, placeholder = false): boolean {

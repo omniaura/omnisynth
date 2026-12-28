@@ -132,8 +132,14 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     }
   }
 
-  function newPath(title: string, json: string): string {
+  /** Under its real name. A linked folder or a Windows short name would make each song look like two. */
+  function projectsFolder(): string | undefined {
     const directory = options.projectsDir();
+    return directory && realpathSync.native(directory);
+  }
+
+  function newPath(title: string, json: string): string {
+    const directory = projectsFolder();
     if (!directory) throw new Error("OmniSynth can’t reach your Music folder.");
     const base = projectFileBase(title);
     const same = join(directory, base + EXTENSION);
@@ -292,14 +298,11 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
 
     /** Projects in the projects folder and any opened from elsewhere, newest first. */
     list(): ProjectListing[] {
-      const directory = options.projectsDir();
       const paths = new Set([...records.values()].map((record) => record.path));
-      if (directory) {
-        try {
-          const root = realpathSync.native(directory);
-          for (const name of readdirSync(root)) if (/\.omnisynth(?:\.json)?$/i.test(name) && !name.startsWith(".")) paths.add(join(root, name));
-        } catch { /* The folder went away; the others still show. */ }
-      }
+      try {
+        const root = projectsFolder();
+        if (root) for (const name of readdirSync(root)) if (/\.omnisynth(?:\.json)?$/i.test(name) && !name.startsWith(".")) paths.add(join(root, name));
+      } catch { /* The folder went away; the others still show. */ }
       const found = [...paths].flatMap((path) => {
         try {
           const stat = lstatSync(path);

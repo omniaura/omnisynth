@@ -128,6 +128,16 @@ test("lists the folder and rejects unknown ids and bad projects", async () => {
   await assert.rejects(store.save({ ...save("x", [], B), json: "{}" }), /v3 project/);
 });
 
+test("a projects folder reached through a link lists each song once", async () => {
+  const { folder, dataDir } = setup();
+  const linked = `${folder}-linked`;
+  symlinkSync(folder, linked, "junction");
+  const store = createProjectStore({ dataDir, projectsDir: () => linked });
+  await store.save(save("Song", ["a"]));
+  assert.deepEqual(store.list().map((item) => [item.id, item.fileName]), [[A, "Song.omnisynth"]]);
+  assert.equal(store.openPath(join(linked, "Song.omnisynth")).id, A);
+});
+
 test("titles become names every system accepts", () => {
   assert.equal(projectFileBase("AC/DC: live?"), "AC-DC- live-");
   assert.equal(projectFileBase("../../etc"), "-..-etc");

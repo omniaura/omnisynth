@@ -6,7 +6,7 @@ import { engine, type TrackState } from "../engine/engine";
 import { store } from "../stores/app";
 import Icon from "./Icon";
 import Menu, { MenuItem } from "./Menu";
-import { INSTRUMENT_PRESETS } from "../engine/presets";
+import { instrumentGroups } from "../library/palette";
 import { MAX_EXPANDED_STEPS, parseSteps, type Step } from "../engine/patterns";
 
 /**
@@ -212,7 +212,7 @@ function TrackRow(props: { track: TrackState; index: number }) {
           <i class="track-color" />
           <input disabled={projectHistory.busy()} class="track-name" value={props.track.name} onChange={(e) => editTone(() => engine.updateTrack(props.track.id, { name: e.currentTarget.value }))} />
           <select disabled={projectHistory.busy()} class="track-instrument" value={props.track.instrument} onChange={(e) => editTone(() => engine.updateTrack(props.track.id, { instrument: e.currentTarget.value }))} title="Instrument">
-            <For each={Object.keys(INSTRUMENT_PRESETS)}>{(name) => <option value={name}>{name}</option>}</For>
+            <For each={instrumentGroups()}>{(group) => <optgroup label={group.label}><For each={group.ids}>{(name) => <option value={name}>{name}</option>}</For></optgroup>}</For>
           </select>
         </div>
         <div class="track-controls">
@@ -304,7 +304,7 @@ export default function TrackList() {
     let n = song.tracks.length + 1;
     while (song.tracks.some((track) => track.id === `track-${n}`)) n++;
     const id = `track-${n}`;
-    editTone(() => engine.addTrack({ id, name: `Track ${n}`, instrument: "synth", volume: -8, pattern: { subdivision: "16n", notes: Array.from({ length: 16 }, () => ({ rest: true })) } }));
+    editTone(() => engine.addTrack({ id, name: `Track ${n}`, instrument: "studio-keys-tines", volume: -7, pattern: { subdivision: "16n", notes: Array.from({ length: 16 }, () => ({ rest: true })) } }));
   }
 
   return (

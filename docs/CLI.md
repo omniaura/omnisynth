@@ -226,14 +226,17 @@ over about 1.5 GiB.
 ### sounds
 
 ```
-omnisynth sounds [--bank BANK]... [--type synth|soundfont|sample|tone|effects|banks] [--filter TEXT] [--json]
+omnisynth sounds [--bank BANK]... [--type synth|soundfont|sample|tone|older|effects|banks] [--filter TEXT] [--json]
 ```
 
 Lists Strudel synths (`sine`, `sawtooth`, `supersaw`, `sbd`, `white`, `crackle`, …),
 the 125 General MIDI soundfont instruments (`gm_epiano1`, `gm_acoustic_bass`, …),
 sample names in the banks you pass (with the number of variants, e.g.
 `gretsch(24)`, usable as `s("gretsch:13")` or `.n(13)`), the Tone engine's
-instrument ids and effect types. `--type banks` prints the bank presets and
+instrument ids and effect types. `tone` starts with the `studio-*` and `real-*`
+sounds, the same list Producer and the desktop menu offer first
+(`omnisynth sounds --type tone --filter studio-`). `older` lists the ids kept only
+so saved songs sound the same. `--type banks` prints the bank presets and
 their licenses.
 
 ### compose

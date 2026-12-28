@@ -30,10 +30,15 @@ source and all required dependency notices available to recipients.
 
 ## Recorded instruments
 
-The drum, percussion and piano recordings in `src/engine/recordings` come from
-[Virtuosity Drums](https://github.com/sfzinstruments/virtuosity_drums) and
-[VCSL](https://github.com/sgossner/VCSL), both released under CC0 1.0. Music made
-with them needs no credit or permission. [Which file came from where](../src/engine/recordings/SOURCES.md).
+The recordings in `src/engine/recordings` come from
+[Virtuosity Drums](https://github.com/sfzinstruments/virtuosity_drums),
+[VCSL](https://github.com/sgossner/VCSL),
+[VSCO 2 CE](https://github.com/sgossner/VSCO-2-CE),
+[FreePats Spanish Classical Guitar](https://github.com/freepats/spanish-classical-guitar),
+[Emilyguitar](https://github.com/sfzinstruments/karoryfer.emilyguitar) and
+[Black and Blue Basses](https://github.com/sfzinstruments/karoryfer.black-and-blue-basses),
+all released under CC0 1.0. Music made with them needs no credit or permission.
+The `studio-*` sounds are computed by OmniSynth and use no recordings. [Which file came from where](../src/engine/recordings/SOURCES.md).
 
 ## Fonts
 

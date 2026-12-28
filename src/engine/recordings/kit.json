@@ -352,5 +352,742 @@
    "layer": 1,
    "note": 81
   }
+ ],
+ "grand": [
+  {
+   "file": "grand-0.flac",
+   "layer": 0,
+   "note": 30.17
+  },
+  {
+   "file": "grand-1.flac",
+   "layer": 0,
+   "note": 36.07
+  },
+  {
+   "file": "grand-2.flac",
+   "layer": 0,
+   "note": 42.04
+  },
+  {
+   "file": "grand-3.flac",
+   "layer": 0,
+   "note": 48.01
+  },
+  {
+   "file": "grand-4.flac",
+   "layer": 0,
+   "note": 54.0
+  },
+  {
+   "file": "grand-5.flac",
+   "layer": 0,
+   "note": 60.04
+  },
+  {
+   "file": "grand-6.flac",
+   "layer": 0,
+   "note": 66.0
+  },
+  {
+   "file": "grand-7.flac",
+   "layer": 0,
+   "note": 72.06
+  },
+  {
+   "file": "grand-8.flac",
+   "layer": 0,
+   "note": 78.01
+  },
+  {
+   "file": "grand-9.flac",
+   "layer": 0,
+   "note": 84.05
+  },
+  {
+   "file": "grand-10.flac",
+   "layer": 0,
+   "note": 89.98
+  },
+  {
+   "file": "grand-11.flac",
+   "layer": 1,
+   "note": 30.22
+  },
+  {
+   "file": "grand-12.flac",
+   "layer": 1,
+   "note": 36.03
+  },
+  {
+   "file": "grand-13.flac",
+   "layer": 1,
+   "note": 42.07
+  },
+  {
+   "file": "grand-14.flac",
+   "layer": 1,
+   "note": 48.03
+  },
+  {
+   "file": "grand-15.flac",
+   "layer": 1,
+   "note": 54.02
+  },
+  {
+   "file": "grand-16.flac",
+   "layer": 1,
+   "note": 60.11
+  },
+  {
+   "file": "grand-17.flac",
+   "layer": 1,
+   "note": 66.01
+  },
+  {
+   "file": "grand-18.flac",
+   "layer": 1,
+   "note": 72.1
+  },
+  {
+   "file": "grand-19.flac",
+   "layer": 1,
+   "note": 78.05
+  },
+  {
+   "file": "grand-20.flac",
+   "layer": 1,
+   "note": 84.05
+  },
+  {
+   "file": "grand-21.flac",
+   "layer": 1,
+   "note": 89.97
+  }
+ ],
+ "nylon-guitar": [
+  {
+   "file": "nylon-guitar-0.flac",
+   "layer": 0,
+   "note": 40.0
+  },
+  {
+   "file": "nylon-guitar-1.flac",
+   "layer": 0,
+   "note": 44.01
+  },
+  {
+   "file": "nylon-guitar-2.flac",
+   "layer": 0,
+   "note": 48.01
+  },
+  {
+   "file": "nylon-guitar-3.flac",
+   "layer": 0,
+   "note": 52.03
+  },
+  {
+   "file": "nylon-guitar-4.flac",
+   "layer": 0,
+   "note": 56.08
+  },
+  {
+   "file": "nylon-guitar-5.flac",
+   "layer": 0,
+   "note": 60.09
+  },
+  {
+   "file": "nylon-guitar-6.flac",
+   "layer": 0,
+   "note": 64.01
+  },
+  {
+   "file": "nylon-guitar-7.flac",
+   "layer": 0,
+   "note": 67.03
+  },
+  {
+   "file": "nylon-guitar-8.flac",
+   "layer": 0,
+   "note": 72.09
+  },
+  {
+   "file": "nylon-guitar-9.flac",
+   "layer": 0,
+   "note": 76.04
+  },
+  {
+   "file": "nylon-guitar-10.flac",
+   "layer": 0,
+   "note": 79.97
+  },
+  {
+   "file": "nylon-guitar-11.flac",
+   "layer": 0,
+   "note": 84.05
+  }
+ ],
+ "electric-guitar": [
+  {
+   "file": "electric-guitar-0.flac",
+   "layer": 0,
+   "note": 40.04
+  },
+  {
+   "file": "electric-guitar-1.flac",
+   "layer": 0,
+   "note": 45.04
+  },
+  {
+   "file": "electric-guitar-2.flac",
+   "layer": 0,
+   "note": 50.99
+  },
+  {
+   "file": "electric-guitar-3.flac",
+   "layer": 0,
+   "note": 53.95
+  },
+  {
+   "file": "electric-guitar-4.flac",
+   "layer": 0,
+   "note": 59.99
+  },
+  {
+   "file": "electric-guitar-5.flac",
+   "layer": 0,
+   "note": 66.01
+  },
+  {
+   "file": "electric-guitar-6.flac",
+   "layer": 0,
+   "note": 69.03
+  },
+  {
+   "file": "electric-guitar-7.flac",
+   "layer": 0,
+   "note": 75.08
+  },
+  {
+   "file": "electric-guitar-8.flac",
+   "layer": 0,
+   "note": 81.05
+  },
+  {
+   "file": "electric-guitar-9.flac",
+   "layer": 0,
+   "note": 84.02
+  }
+ ],
+ "electric-bass": [
+  {
+   "file": "electric-bass-0.flac",
+   "layer": 0,
+   "note": 28.08
+  },
+  {
+   "file": "electric-bass-1.flac",
+   "layer": 0,
+   "note": 32.05
+  },
+  {
+   "file": "electric-bass-2.flac",
+   "layer": 0,
+   "note": 35.97
+  },
+  {
+   "file": "electric-bass-3.flac",
+   "layer": 0,
+   "note": 39.94
+  },
+  {
+   "file": "electric-bass-4.flac",
+   "layer": 0,
+   "note": 43.98
+  },
+  {
+   "file": "electric-bass-5.flac",
+   "layer": 0,
+   "note": 47.96
+  },
+  {
+   "file": "electric-bass-6.flac",
+   "layer": 0,
+   "note": 51.84
+  },
+  {
+   "file": "electric-bass-7.flac",
+   "layer": 0,
+   "note": 55.94
+  },
+  {
+   "file": "electric-bass-8.flac",
+   "layer": 1,
+   "note": 28.08
+  },
+  {
+   "file": "electric-bass-9.flac",
+   "layer": 1,
+   "note": 32.06
+  },
+  {
+   "file": "electric-bass-10.flac",
+   "layer": 1,
+   "note": 35.96
+  },
+  {
+   "file": "electric-bass-11.flac",
+   "layer": 1,
+   "note": 39.97
+  },
+  {
+   "file": "electric-bass-12.flac",
+   "layer": 1,
+   "note": 43.97
+  },
+  {
+   "file": "electric-bass-13.flac",
+   "layer": 1,
+   "note": 47.96
+  },
+  {
+   "file": "electric-bass-14.flac",
+   "layer": 1,
+   "note": 51.88
+  },
+  {
+   "file": "electric-bass-15.flac",
+   "layer": 1,
+   "note": 55.96
+  }
+ ],
+ "upright-bass": [
+  {
+   "file": "upright-bass-0.flac",
+   "layer": 0,
+   "note": 29.7
+  },
+  {
+   "file": "upright-bass-1.flac",
+   "layer": 0,
+   "note": 34.02
+  },
+  {
+   "file": "upright-bass-2.flac",
+   "layer": 0,
+   "note": 38.07
+  },
+  {
+   "file": "upright-bass-3.flac",
+   "layer": 0,
+   "note": 42.57
+  },
+  {
+   "file": "upright-bass-4.flac",
+   "layer": 0,
+   "note": 45.16
+  },
+  {
+   "file": "upright-bass-5.flac",
+   "layer": 0,
+   "note": 49.02
+  },
+  {
+   "file": "upright-bass-6.flac",
+   "layer": 0,
+   "note": 52.0
+  }
+ ],
+ "vibraphone": [
+  {
+   "file": "vibraphone-0.flac",
+   "layer": 0,
+   "note": 52.92
+  },
+  {
+   "file": "vibraphone-1.flac",
+   "layer": 0,
+   "note": 57.0
+  },
+  {
+   "file": "vibraphone-2.flac",
+   "layer": 0,
+   "note": 64.0
+  },
+  {
+   "file": "vibraphone-3.flac",
+   "layer": 0,
+   "note": 67.0
+  },
+  {
+   "file": "vibraphone-4.flac",
+   "layer": 0,
+   "note": 74.0
+  },
+  {
+   "file": "vibraphone-5.flac",
+   "layer": 0,
+   "note": 77.0
+  },
+  {
+   "file": "vibraphone-6.flac",
+   "layer": 0,
+   "note": 84.0
+  },
+  {
+   "file": "vibraphone-7.flac",
+   "layer": 0,
+   "note": 88.0
+  }
+ ],
+ "strings": [
+  {
+   "file": "strings-0.flac",
+   "layer": 0,
+   "note": 36.0,
+   "loop": [
+    1.267755,
+    3.10424
+   ]
+  },
+  {
+   "file": "strings-1.flac",
+   "layer": 0,
+   "note": 41.0,
+   "loop": [
+    1.3,
+    2.368866
+   ]
+  },
+  {
+   "file": "strings-2.flac",
+   "layer": 0,
+   "note": 46.0,
+   "loop": [
+    1.285125,
+    2.962767
+   ]
+  },
+  {
+   "file": "strings-3.flac",
+   "layer": 0,
+   "note": 51.0,
+   "loop": [
+    1.3,
+    2.283673
+   ]
+  },
+  {
+   "file": "strings-4.flac",
+   "layer": 0,
+   "note": 56.0,
+   "loop": [
+    1.276281,
+    2.241678
+   ]
+  },
+  {
+   "file": "strings-5.flac",
+   "layer": 0,
+   "note": 61.0,
+   "loop": [
+    1.3,
+    2.353401
+   ]
+  },
+  {
+   "file": "strings-6.flac",
+   "layer": 0,
+   "note": 66.0,
+   "loop": [
+    1.3,
+    3.505034
+   ]
+  },
+  {
+   "file": "strings-7.flac",
+   "layer": 0,
+   "note": 71.0,
+   "loop": [
+    1.276939,
+    3.381905
+   ]
+  },
+  {
+   "file": "strings-8.flac",
+   "layer": 0,
+   "note": 76.0,
+   "loop": [
+    1.286077,
+    3.192358
+   ]
+  },
+  {
+   "file": "strings-9.flac",
+   "layer": 0,
+   "note": 81.0,
+   "loop": [
+    1.263651,
+    3.515941
+   ]
+  },
+  {
+   "file": "strings-10.flac",
+   "layer": 0,
+   "note": 86.0,
+   "loop": [
+    1.202676,
+    2.646916
+   ]
+  }
+ ],
+ "brass-section": [
+  {
+   "file": "brass-section-0.flac",
+   "layer": 0,
+   "note": 36.0,
+   "loop": [
+    0.787075,
+    1.704467
+   ]
+  },
+  {
+   "file": "brass-section-1.flac",
+   "layer": 0,
+   "note": 41.0,
+   "loop": [
+    0.8,
+    2.094853
+   ]
+  },
+  {
+   "file": "brass-section-2.flac",
+   "layer": 0,
+   "note": 46.0,
+   "loop": [
+    0.8,
+    2.437868
+   ]
+  },
+  {
+   "file": "brass-section-3.flac",
+   "layer": 0,
+   "note": 51.0,
+   "loop": [
+    0.786168,
+    2.212948
+   ]
+  },
+  {
+   "file": "brass-section-4.flac",
+   "layer": 0,
+   "note": 56.0,
+   "loop": [
+    0.8,
+    2.042154
+   ]
+  },
+  {
+   "file": "brass-section-5.flac",
+   "layer": 0,
+   "note": 61.0,
+   "loop": [
+    0.8,
+    1.702154
+   ]
+  },
+  {
+   "file": "brass-section-6.flac",
+   "layer": 0,
+   "note": 66.0,
+   "loop": [
+    0.8,
+    1.794989
+   ]
+  },
+  {
+   "file": "brass-section-7.flac",
+   "layer": 0,
+   "note": 71.0,
+   "loop": [
+    0.8,
+    2.596236
+   ]
+  },
+  {
+   "file": "brass-section-8.flac",
+   "layer": 0,
+   "note": 76.0,
+   "loop": [
+    0.8,
+    1.841995
+   ]
+  },
+  {
+   "file": "brass-section-9.flac",
+   "layer": 0,
+   "note": 81.0,
+   "loop": [
+    0.8,
+    1.854331
+   ]
+  }
+ ],
+ "flute": [
+  {
+   "file": "flute-0.flac",
+   "layer": 0,
+   "note": 60.0,
+   "loop": [
+    0.820385,
+    2.432358
+   ]
+  },
+  {
+   "file": "flute-1.flac",
+   "layer": 0,
+   "note": 64.0,
+   "loop": [
+    0.788844,
+    1.922177
+   ]
+  },
+  {
+   "file": "flute-2.flac",
+   "layer": 0,
+   "note": 68.98,
+   "loop": [
+    0.882789,
+    2.46644
+   ]
+  },
+  {
+   "file": "flute-3.flac",
+   "layer": 0,
+   "note": 75.99,
+   "loop": [
+    0.886349,
+    1.988571
+   ]
+  },
+  {
+   "file": "flute-4.flac",
+   "layer": 0,
+   "note": 81.02,
+   "loop": [
+    0.886757,
+    2.487664
+   ]
+  },
+  {
+   "file": "flute-5.flac",
+   "layer": 0,
+   "note": 83.95,
+   "loop": [
+    0.8839,
+    2.884354
+   ]
+  },
+  {
+   "file": "flute-6.flac",
+   "layer": 0,
+   "note": 88.02,
+   "loop": [
+    0.9,
+    2.967937
+   ]
+  },
+  {
+   "file": "flute-7.flac",
+   "layer": 0,
+   "note": 96.0,
+   "loop": [
+    0.884785,
+    2.901769
+   ]
+  }
+ ],
+ "saxophone": [
+  {
+   "file": "saxophone-0.flac",
+   "layer": 0,
+   "note": 45.94,
+   "loop": [
+    0.88161,
+    1.972857
+   ]
+  },
+  {
+   "file": "saxophone-1.flac",
+   "layer": 0,
+   "note": 50.06,
+   "loop": [
+    0.866893,
+    1.85814
+   ]
+  },
+  {
+   "file": "saxophone-2.flac",
+   "layer": 0,
+   "note": 54.01,
+   "loop": [
+    0.887438,
+    1.924672
+   ]
+  },
+  {
+   "file": "saxophone-3.flac",
+   "layer": 0,
+   "note": 57.92,
+   "loop": [
+    0.869841,
+    1.885215
+   ]
+  },
+  {
+   "file": "saxophone-4.flac",
+   "layer": 0,
+   "note": 62.07,
+   "loop": [
+    0.875737,
+    2.024444
+   ]
+  },
+  {
+   "file": "saxophone-5.flac",
+   "layer": 0,
+   "note": 65.9,
+   "loop": [
+    0.879728,
+    2.765261
+   ]
+  },
+  {
+   "file": "saxophone-6.flac",
+   "layer": 0,
+   "note": 69.99,
+   "loop": [
+    0.9,
+    2.999184
+   ]
+  },
+  {
+   "file": "saxophone-7.flac",
+   "layer": 0,
+   "note": 74.06,
+   "loop": [
+    0.9,
+    1.961179
+   ]
+  },
+  {
+   "file": "saxophone-8.flac",
+   "layer": 0,
+   "note": 79.04,
+   "loop": [
+    0.9,
+    1.816054
+   ]
+  }
  ]
 }

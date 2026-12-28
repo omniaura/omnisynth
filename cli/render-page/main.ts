@@ -2260,6 +2260,7 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
   frames?: number;
   totalBars?: number;
   parts?: Array<{ id: string; power: number[]; peak: number }>;
+  lost?: Array<{ id: string; count: number }>;
   logs: string[];
 }> {
   logs.length = 0;
@@ -2300,7 +2301,7 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
     const errors = engine.getState().tracks.length ? [] : ["song has no tracks"];
     const channels = [buffer.getChannelData(0), buffer.getChannelData(1)];
     storeResult(opts.id, { channels, sampleRate: opts.sampleRate });
-    return nullProto({ ok: errors.length === 0, error: errors[0] ?? null, frames: channels[0].length, totalBars: engine.totalBars, ...(taps ? { parts: taps.levels() } : {}), logs: _ReflectApply(_arraySlice, logs, []) as string[] });
+    return nullProto({ ok: errors.length === 0, error: errors[0] ?? null, frames: channels[0].length, totalBars: engine.totalBars, ...(taps ? { parts: taps.levels() } : {}), ...(engine.lostNotes.size ? { lost: [...engine.lostNotes].map(([id, count]) => ({ id, count })) } : {}), logs: _ReflectApply(_arraySlice, logs, []) as string[] });
   } catch (error) {
     return nullProto({ ok: false, error: error instanceof _Error ? error.message : _String(error), logs: _ReflectApply(_arraySlice, logs, []) as string[] });
   } finally {

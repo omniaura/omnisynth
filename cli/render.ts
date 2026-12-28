@@ -768,7 +768,14 @@ export function validateStrudelResult(raw: unknown, sampleRate: number): Strudel
   };
 }
 
-export function validateToneResult(raw: unknown, sampleRate: number): { ok: boolean; error: string | null; frames: number; totalBars?: number; parts?: PartLevel[]; logs: string[] } {
+export interface LostNotes { id: string; count: number }
+
+function readLostNotes(raw: unknown): LostNotes[] {
+  return (Array.isArray(raw) ? raw : []).slice(0, MAX_TRACKS).flatMap((item: Partial<LostNotes> | null) =>
+    item && typeof item.id === "string" && Number.isSafeInteger(item.count) && item.count! > 0 ? [{ id: sanitizeCliText(item.id, 128), count: item.count! }] : []);
+}
+
+export function validateToneResult(raw: unknown, sampleRate: number): { ok: boolean; error: string | null; frames: number; totalBars?: number; parts?: PartLevel[]; lost?: LostNotes[]; logs: string[] } {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("render page returned an invalid Tone result object");
   }
@@ -789,7 +796,7 @@ export function validateToneResult(raw: unknown, sampleRate: number): { ok: bool
     throw new Error(`render page returned invalid Tone frame count ${JSON.stringify(r.frames)} (expected 1..${maxFrames})`);
   }
   const totalBars = typeof r.totalBars === "number" && Number.isFinite(r.totalBars) && r.totalBars >= 0 ? r.totalBars : undefined;
-  return { ok: true, error: null, frames: r.frames, totalBars, ...(r.parts === undefined ? {} : { parts: readPartLevels(r.parts) }), logs };
+  return { ok: true, error: null, frames: r.frames, totalBars, ...(r.parts === undefined ? {} : { parts: readPartLevels(r.parts) }), ...(r.lost === undefined ? {} : { lost: readLostNotes(r.lost) }), logs };
 }
 
 export function stemPath(out: string, orbit: number): string {
@@ -1180,7 +1187,9 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
     }
     const notes = opts.mixNotes ? mixNotes(mix, sampleRate, r.parts) : undefined;
     const output = finish(mix, sampleRate, opts.out, opts).report;
-    return { ok: true, engine: "tone", input: input.source, seed, bpm: song.bpm, ...(start ? { start } : {}), sections: length.sections, output, ...(toneMix ? { mix: toneMix } : {}), ...(notes ? { mixNotes: notes } : {}), cache: cache(), logs: r.logs, renderMs: Date.now() - started };
+    return { ok: true, engine: "tone", input: input.source, seed, bpm: song.bpm, ...(start ? { start } : {}), sections: length.sections, output, ...(toneMix ? { mix: toneMix } : {}), ...(notes ? { mixNotes: notes } : {}),
+      ...(r.lost?.length ? { skippedVoices: r.lost.reduce((sum, part) => sum + part.count, 0), dropped: r.lost.map((part) => ({ sound: part.id, count: part.count, reason: "the song needs more audio memory than one render may use" })) } : {}),
+      cache: cache(), logs: r.logs, renderMs: Date.now() - started };
   } finally {
     if (!opts.host) await host.close();
   }

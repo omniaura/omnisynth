@@ -3333,3 +3333,8 @@ test("Pass 92: SVG inspector blocks CSS `all` shorthand declarations in style at
   }
 });
 
+
+test("a Tone result reports the notes a render had no room for, and ignores malformed counts", () => {
+  const result = validateToneResult({ ok: true, frames: 10, logs: [], lost: [{ id: "piano", count: 3 }, { id: "x", count: -1 }, null, { id: 4, count: 1 }] }, 48000);
+  assert.deepEqual(result.lost, [{ id: "piano", count: 3 }]);
+});

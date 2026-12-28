@@ -140,6 +140,20 @@ async function runRenderer(args: string[], dir: string, stopped: () => boolean, 
   });
 }
 
+interface LossyReport { skippedVoices?: number; dropped?: Array<{ sound?: unknown }> }
+
+/** An export with notes missing is not the song. Say which parts, rather than saving it. */
+export function assertNothingLost(report: LossyReport, song: unknown): void {
+  if (!report.skippedVoices) return;
+  const tracks = (song as { tracks?: Array<{ id?: unknown; name?: unknown }> } | null)?.tracks;
+  const names = (report.dropped ?? []).map(({ sound }) => {
+    const track = Array.isArray(tracks) ? tracks.find((item) => item?.id === sound) : undefined;
+    return String(track?.name ?? sound).slice(0, 40);
+  });
+  const shown = names.slice(0, 3).join(", ") + (names.length > 3 ? ` and ${names.length - 3} more` : "");
+  throw Error(`This song is too big to export in one go: ${report.skippedVoices} notes would be missing${shown ? ` (${shown})` : ""}. Nothing was saved. Remove a reverb or a busy part, or shorten the song, then try again.`);
+}
+
 const MAX_CHECK_SECONDS = 60;
 const MAX_CHECK_MS = 60_000;
 const CLIP_SECONDS = 16;
@@ -243,8 +257,9 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
         const remainingMs = assertExportBudget(deadline);
         const input = join(dir, `part-${id}.omnisynth.json`), output = join(dir, `part-${id}.wav`);
         await writeFile(input, JSON.stringify(song), { mode: 0o600 });
-        await runRenderer(["render", input, "--engine", "tone", "--out", output, "--offline", "--seed", "11", "--bit-depth", "32",
-          "--sample-rate", String(EXPORT_RATE), "--start", (PLAY_DELAY_SECONDS + masterLatency(song)).toFixed(6), "--seconds", request.seconds.toFixed(4)], dir, stopped, remainingMs);
+        const report = JSON.parse(await runRenderer(["render", input, "--engine", "tone", "--out", output, "--offline", "--seed", "11", "--bit-depth", "32",
+          "--sample-rate", String(EXPORT_RATE), "--start", (PLAY_DELAY_SECONDS + masterLatency(song)).toFixed(6), "--seconds", request.seconds.toFixed(4), "--json", "--quiet"], dir, stopped, remainingMs)) as LossyReport;
+        assertNothingLost(report, song);
         assertExportBudget(deadline);
         const { channels } = decodeWav(readRegularFileBounded(output, 1024 * 1024 * 1024, { noFollow: true, noFollowAncestors: true }));
         await rm(output, { force: true });

@@ -19,7 +19,7 @@ bun.plugin({
     })),
 });
 
-const { assertExportBudget, fitAudioFrames, masterLatency, parseSongExport } = await import("../../electron/project-wave");
+const { assertExportBudget, assertNothingLost, fitAudioFrames, masterLatency, parseSongExport } = await import("../../electron/project-wave");
 
 const VALID_SONG = JSON.stringify({ version: 3, tracks: [] });
 const VALID_MIDI = new Uint8Array([0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 1, 0, 1, 1, 0xe0]);
@@ -121,4 +121,10 @@ test("masterLatency clamps unbounded masterFx chains and exportSong enforces pri
   assert.match(src, /writeOutputFileAtomic\(join\(folder,\s*`\$\{file\}\.\$\{extension\}`\),\s*bytes,\s*\{\s*mode:\s*0o600,\s*baseDir:\s*folder\s*\}\)/);
   assert.match(src, /normalizeLoudness\(mix,\s*EXPORT_RATE,\s*-14,\s*-1\);\s*assertExportBudget\(deadline\);/);
   assert.match(src, /writeOutputFileAtomic\(join\(folder,\s*`\$\{file\}\.\$\{extension\}`\),\s*bytes,\s*\{\s*mode:\s*0o600,\s*baseDir:\s*folder\s*\}\);\s*assertExportBudget\(deadline\);/);
+});
+
+test("an export with missing notes stops and names the parts", () => {
+  const song = { tracks: [{ id: "a", name: "Piano" }, { id: "b" }] };
+  assert.doesNotThrow(() => assertNothingLost({}, song));
+  assert.throws(() => assertNothingLost({ skippedVoices: 7, dropped: [{ sound: "a" }, { sound: "b" }] }, song), /7 notes would be missing \(Piano, b\)\. Nothing was saved/);
 });

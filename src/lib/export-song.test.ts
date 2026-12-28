@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
+import { AudioDeck } from "../engine/audio-deck";
 import type { SongFile } from "../engine/engine";
-import { exportDurationBeats, withEnding } from "./export-song";
+import { buildExportParts, exportDurationBeats, validateExportLimits, withEnding } from "./export-song";
 
 const song = (over: object = {}): SongFile => ({
   version: 3, timestamp: 0, bpm: 120, timeSignature: [4, 4], key: "C", scale: "major", customPatches: [], masterFx: [], modulations: [],
@@ -50,4 +53,44 @@ test("withEnding avoids section ID collisions and caps arrangement length at 256
   const withVoice = song({ audioTracks: [{ id: "v", name: "Voice", volume: 0, pan: 0, muted: false, solo: false, clips: [{ id: "c1", take: "t1", start: 0, offset: 0, duration: 1500 }] }] });
   const voiceBeats = exportDurationBeats(withVoice, withEnding(withVoice, 999_999), 999_999);
   assert.ok(voiceBeats > cappedBeats, "audible recorded audio extent must be preserved");
+});
+
+test("renderer export pre-validates duration/voice limits, avoids 64x mix JSON duplication, and renders voices sequentially", async () => {
+  // Duration & sample-rate & aggregate sample validation before OfflineAudioContext allocation.
+  assert.doesNotThrow(() => validateExportLimits(60, 4, 48_000));
+  assert.throws(() => validateExportLimits(901, 1, 48_000), /15 minutes/);
+  assert.throws(() => validateExportLimits(0, 1, 48_000), /15 minutes/);
+  assert.throws(() => validateExportLimits(Number.NaN, 1, 48_000), /15 minutes/);
+  assert.throws(() => validateExportLimits(10, 1, 4000), /sample rate/);
+  assert.throws(() => validateExportLimits(10, 17, 48_000), /Too many parts/);
+  // 4 voices × 900s × 48kHz × 2ch = 345.6M samples > 256M cap.
+  assert.throws(() => validateExportLimits(900, 4, 48_000), /export size limit/);
+
+  // Mix export must not duplicate the full song JSON per track (at most 1 minimal placeholder entry).
+  const manyTracks = Array.from({ length: 64 }, (_, i) => ({
+    id: `t${i}`,
+    name: `Track ${i}`,
+    instrument: "synth",
+    pattern: { subdivision: "16n", notes: [{ note: "C4" }] },
+  }));
+  const multi = song({ tracks: manyTracks });
+  const allIds = manyTracks.map((t) => t.id);
+  const mixParts = buildExportParts(multi, allIds, "mix");
+  assert.equal(mixParts.length, 1);
+  assert.equal(mixParts[0].song, '{"version":3,"tracks":[]}');
+  assert.deepEqual(buildExportParts(multi, [], "mix"), []);
+
+  const stemParts = buildExportParts(multi, ["t0", "t1"], "stems");
+  assert.equal(stemParts.length, 2);
+  assert.throws(() => buildExportParts(multi, Array.from({ length: 65 }, (_, i) => `t${i}`), "stems"), /Too many parts/);
+
+  // AudioDeck.render rejects invalid/oversized seconds or sampleRate before touching OfflineAudioContext.
+  const deckStub = Object.create(AudioDeck.prototype) as AudioDeck;
+  await assert.rejects(() => deckStub.render("v1", 901, 48_000), /15 minutes/);
+  await assert.rejects(() => deckStub.render("v1", Number.NaN, 48_000), /15 minutes/);
+  await assert.rejects(() => deckStub.render("v1", 10, 500_000), /sample rate/);
+
+  // exportSongAs must render voices sequentially instead of Promise.all(voices.map(...)).
+  const exportSrc = readFileSync(join(process.cwd(), "src", "lib", "export-song.ts"), "utf8");
+  assert.equal(exportSrc.includes("Promise.all(voices.map"), false, "exportSongAs must not concurrently render all voices with Promise.all");
 });

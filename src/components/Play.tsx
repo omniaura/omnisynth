@@ -6,6 +6,7 @@ import { strudel } from "../engine/strudel";
 import { chats } from "../lib/chats";
 import { conversation } from "../lib/conversation";
 import { projectHistory } from "../lib/history";
+import { shouldRevealUntrustedStrudel } from "../lib/play-guard";
 import { cancelRun, runGenerate } from "../lib/run";
 import { editTone } from "../lib/tone-history";
 import { STARTERS } from "../library/starters";
@@ -107,7 +108,18 @@ export default function Play() {
     void runGenerate();
   }
   async function toggle() {
-    try { if (playing()) await strudel.stop(); else await strudel.play(); }
+    try {
+      if (playing()) {
+        await strudel.stop();
+        return;
+      }
+      if (shouldRevealUntrustedStrudel({ selected: strudel.selected(), isUntrustedDraft: strudel.isUntrustedDraft(), mode: store.mode() })) {
+        store.setMode("studio");
+        store.showToast("Review the imported Strudel code in Studio before playing.");
+        return;
+      }
+      await strudel.play();
+    }
     catch (error) { store.showToast(errorMessage(error)); }
   }
   onCleanup(() => setRecording(false));

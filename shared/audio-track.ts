@@ -32,6 +32,13 @@ export const MAX_AUDIO_TRACKS = 16;
 export const MAX_CLIPS = 200;
 export const MAX_TAKE_SECONDS = 15 * 60;
 export const MAX_CLIP_START_BEATS = 16_384;
+export const EXPORT_RATE = 48_000;
+export const MAX_EXPORT_SECONDS = 15 * 60;
+export const MAX_EXPORT_PARTS = 64;
+export const MAX_EXPORT_VOICES = 16;
+export const MAX_SONG_JSON_BYTES = 16 * 1024 * 1024;
+export const MAX_TOTAL_SONG_JSON_BYTES = 64 * 1024 * 1024;
+export const MAX_TOTAL_VOICE_SAMPLES = 256 * 1024 * 1024;
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const RESERVED = new Set(["bpm", "master", "constructor", "prototype", "__proto__"]);
 

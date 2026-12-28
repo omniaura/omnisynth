@@ -27,6 +27,7 @@ import { registerLibraryPatches } from "./library";
 import { executeTool } from "./agent/tools";
 import { toolContext } from "./lib/songs";
 import { projectHistory } from "./lib/history";
+import { shouldRevealUntrustedStrudel } from "./lib/play-guard";
 import { editTone } from "./lib/tone-history";
 import { errorMessage } from "../shared/errors";
 
@@ -130,8 +131,14 @@ export default function App() {
       // Space on a focused control activates it (keyboard access); elsewhere it toggles the transport.
       if (target.closest("button, a[href], summary, [role='button'], [role='checkbox'], [role='switch'], [role='tab'], [role='menuitem'], [role='option']")) return;
       e.preventDefault();
-      if (engine.isPlaying || strudel.status().playing) void strudel.stop().catch((error) => store.showToast(errorMessage(error)));
-      else void strudel.play().catch((error) => store.showToast(errorMessage(error)));
+      if (engine.isPlaying || strudel.status().playing) {
+        void strudel.stop().catch((error) => store.showToast(errorMessage(error)));
+      } else if (shouldRevealUntrustedStrudel({ selected: strudel.selected(), isUntrustedDraft: strudel.isUntrustedDraft(), mode: store.mode() })) {
+        store.setMode("studio");
+        store.showToast("Review the imported Strudel code in Studio before playing.");
+      } else {
+        void strudel.play().catch((error) => store.showToast(errorMessage(error)));
+      }
     }
     if ((e.key === "f" || e.key === "F") && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();

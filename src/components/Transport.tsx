@@ -3,13 +3,14 @@ import { Show, createSignal, onCleanup, onMount } from "solid-js";
 import { engine } from "../engine/engine";
 import { store } from "../stores/app";
 import { strudel } from "../engine/strudel";
-import { NOTE_NAMES, SCALE_NAMES } from "../engine/presets";
+import { NOTE_NAMES } from "../engine/presets";
 import { keys } from "../lib/keys";
 import { setShowFeedback } from "../lib/feedback";
 import Icon from "./Icon";
 import Menu, { MenuItem } from "./Menu";
 import Projects, { projectAction } from "./Projects";
 import TempoControl from "./TempoControl";
+import TuningControl, { ScaleOptions, tuningSummary } from "./TuningControl";
 import { projectHistory } from "../lib/history";
 import { editTone } from "../lib/tone-history";
 
@@ -55,18 +56,18 @@ export default function Transport(props: { onToggleView: () => void }) {
           <Icon name={playing() ? "stop" : "play"} size={20} />
         </button>
         <TempoControl />
-        <Menu label="Key, time and engine" class="btn-ghost song-setup" testid="song-setup" trigger={<>
-          <span>{strudel.selected() === "tone" ? `${song.key} ${scaleName(song.scale)} · ${meter()}` : "Strudel"}</span><Icon name="chevron" size={14} />
+        <Menu label="Key, tuning, time and engine" class="btn-ghost song-setup" testid="song-setup" trigger={<>
+          <span>{strudel.selected() === "tone" ? `${song.key} ${scaleName(song.scale)}${tuningSummary() && ` · ${tuningSummary()}`} · ${meter()}` : "Strudel"}</span><Icon name="chevron" size={14} />
         </>}>
           <Show when={strudel.selected() === "tone"}>
             <label class="menu-field"><span>Key</span>
-              <select disabled={projectHistory.busy()} value={song.key} onChange={(e) => editTone(() => engine.setKey(e.currentTarget.value, song.scale))} data-testid="key">
+              <select disabled={projectHistory.busy()} value={song.key} onChange={(e) => editTone(() => engine.setKey(e.currentTarget.value, engine.scale))} data-testid="key">
                 {NOTE_NAMES.map((n) => <option value={n}>{n}</option>)}
               </select>
             </label>
             <label class="menu-field"><span>Scale</span>
-              <select disabled={projectHistory.busy()} value={song.scale} onChange={(e) => editTone(() => engine.setKey(song.key, e.currentTarget.value))} data-testid="scale">
-                {SCALE_NAMES.map((s) => <option value={s}>{scaleName(s)}</option>)}
+              <select disabled={projectHistory.busy()} value={song.scale} onChange={(e) => editTone(() => engine.setKey(engine.key, e.currentTarget.value))} data-testid="scale">
+                <ScaleOptions />
               </select>
             </label>
             <label class="menu-field"><span>Time signature</span>
@@ -78,6 +79,8 @@ export default function Transport(props: { onToggleView: () => void }) {
                 {METERS.map((s) => <option value={s}>{s}</option>)}
               </select>
             </label>
+            <hr />
+            <TuningControl />
             <hr />
           </Show>
           <label class="menu-field"><span>Music engine</span>

@@ -6,6 +6,7 @@
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, rmSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
+import { parseTuning, retuneSong, type TuningChange } from "../shared/tuning.ts";
 import { registerLibraryPatches } from "../src/library/register.ts";
 import { INSTRUMENT_PRESETS, SYNTH_TYPES } from "../src/engine/presets.ts";
 import { fetchChannels, invokeRender, openRenderHost, type RenderHost } from "./browser.ts";
@@ -455,6 +456,8 @@ export interface RenderOptions {
   /** Mono below this frequency (Hz) on the mix, before --normalize. */
   monoBelow?: number;
   samples?: string[];
+  /** Key, scale or tuning to use instead of the song's (Tone songs). */
+  retune?: TuningChange;
   engine?: "tone" | "strudel";
   offline?: boolean;
   /** Start of the rendered range in seconds (Strudel and Tone). */
@@ -1140,6 +1143,8 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
     let song = input.song;
     if (opts.bpm !== undefined) song = withSongTempo(song, opts.bpm);
     if (opts.meter) song = withSongMeter(song, opts.meter);
+    // Refuse a broken saved tuning here: the engine would quietly fall back to 12-TET.
+    song = retuneSong(song, opts.retune ?? {});
     const length = songLength(song);
     const seconds = opts.seconds ?? length.seconds;
     if (opts.fromCycle !== undefined) throw new Error("--from-cycle applies to Strudel; use --start <seconds> for Tone songs");
@@ -1232,6 +1237,11 @@ export function validateSong(
   if (!isValidToneBpm(song.bpm)) errors.push(`bpm must be ${MIN_TONE_BPM}..${MAX_TONE_BPM}, got ${sanitizeCliText(String(song.bpm), 64)}`);
   const m = meterError(song.timeSignature, "song");
   if (m) errors.push(m);
+  try {
+    parseTuning(song.tuning);
+  } catch (err) {
+    errors.push(`tuning: ${sanitizeCliText((err as Error).message, 512)}`);
+  }
   if (!Array.isArray(song.tracks) || !song.tracks.length) errors.push("tracks must be a non-empty array");
   else if (song.tracks.length > MAX_TRACKS) errors.push(`tracks exceeds maximum of ${MAX_TRACKS}`);
   const ids = new Set<string>();

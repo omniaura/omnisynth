@@ -154,7 +154,7 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     void loadRecording(sound).catch(() => undefined);
   }
 
-  triggerAttackRelease(notes: string | string[] | number, duration: Tone.Unit.Time, time?: Tone.Unit.Time, velocity = 0.8): this {
+  triggerAttackRelease(notes: string | number | Array<string | number>, duration: Tone.Unit.Time, time?: Tone.Unit.Time, velocity = 0.8): this {
     const rawAt = this.toSeconds(time), rawLength = this.toSeconds(duration);
     const at = Number.isFinite(rawAt) ? Math.max(0, rawAt) : 0;
     const length = Number.isFinite(rawLength) ? Math.max(0, Math.min(MAX_NOTE_LENGTH_SECONDS, rawLength)) : 0.25;
@@ -167,7 +167,8 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     const pitched = takes[this.sound][0].note !== undefined;
     let midi: number | undefined;
     if (pitched) {
-      midi = Tone.Frequency(note).toMidi();
+      // Keep the fraction: tuned notes arrive in Hz and may sit between two semitones.
+      midi = typeof note === "number" ? 69 + 12 * Math.log2(note / 440) : Tone.Frequency(note).toMidi();
       if (!Number.isFinite(midi) || midi < 0 || midi > 127) return;
     }
     const options = fitting(this.sound, velocity, midi);

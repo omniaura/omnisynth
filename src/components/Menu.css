@@ -18,5 +18,11 @@
 .menu hr { border: 0; border-top: 1px solid #ffffff14; margin: 5px 10px; }
 .menu-note { padding: 6px 10px; font-size: 12px; color: var(--text-secondary); }
 .menu-field { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 5px 6px 5px 10px; color: var(--text-secondary); }
-.menu-field select { width: 150px; }
+.menu-field select, .menu-field input { width: 150px; }
+.tuning-details summary { padding: 6px 10px; color: var(--text-secondary); cursor: pointer; }
+.tuning-details table { width: calc(100% - 16px); margin: 4px 6px 6px 10px; border-collapse: collapse; font: 12px var(--font-mono); }
+.tuning-details caption { padding: 4px 0; text-align: left; font: 12px var(--font-sans); color: var(--text-muted); }
+.tuning-details :is(th, td) { padding: 3px 0 3px 8px; text-align: right; font-weight: 400; }
+.tuning-details :is(th, td):first-child { padding-left: 0; text-align: left; }
+.tuning-details th { color: var(--text-muted); }
 @media (prefers-reduced-motion: reduce) { .menu:popover-open { animation: none; } }

@@ -34,6 +34,7 @@ import {
   installUntrustedFrameSandbox,
   lockCustomElementRegistry,
 } from "../../shared/frame-sandbox.ts";
+import { installStrudelTuning } from "../../shared/tuning.ts";
 import { installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts";
 import {
   type WorkletGuardController,
@@ -805,6 +806,7 @@ function init(): Promise<void> {
       }),
     };
     Object.assign(extras, { setCps: extras.setcps, setCpm: extras.setcpm });
+    installStrudelTuning(core.register);
     await core.evalScope(core, mini, tonal, webaudio, soundfonts, extras);
     _chordFn = (globalThis as unknown as { chord?: (s: string) => { voicing(): StrudelPattern } }).chord;
     installTimeSpanBudgetGuard();

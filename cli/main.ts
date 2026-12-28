@@ -33,6 +33,7 @@ import { applyPlanToStems, master, normalizeForExport, type MasterTarget } from 
 import { parseMixConfig, type MixConfig } from "./mixchain.ts";
 import { type Clip, DEFAULT_LISTEN_MODEL, encodeClip, type Focus, formatListen, listen, MAX_LISTEN_SECONDS, phoneClip } from "./listen.ts";
 import { describePcm, formatDescribe } from "./describe.ts";
+import { DEFAULT_A4_HZ, MAX_A4_HZ, MAX_EDO, MIN_A4_HZ, MIN_EDO, TUNING_NAMES, formatTuning, inspectTuning, parseTuning, pitchResolver, requireKey, requireScale, retuneSong, scaleCatalog, type TuningChange } from "../shared/tuning.ts";
 
 const VERSION = (() => {
   try {
@@ -57,6 +58,14 @@ const assets: FlagSpecs = {
   offline: { type: "boolean", description: "never touch the network; only cached assets" },
 };
 
+const retune: FlagSpecs = {
+  key: { type: "string", value: "KEY", description: "tonic, e.g. D or Eb" },
+  scale: { type: "string", value: "NAME", description: "scale name, e.g. maqam_bayati or lydian_dominant (see omnisynth scales)" },
+  tuning: { type: "string", value: "NAME", description: `tuning system: ${TUNING_NAMES.join(", ")}` },
+  edo: { type: "number", description: `custom equal division of the octave, ${MIN_EDO} to ${MAX_EDO}` },
+  cents: { type: "string", value: "LIST", description: "custom pitches in cents above the tonic, e.g. 0,150,300,500,700,800,1000" },
+  a4: { type: "number", value: "HZ", description: `reference pitch, ${MIN_A4_HZ} to ${MAX_A4_HZ} (default ${DEFAULT_A4_HZ})` },
+};
 const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; notes?: string }> = {
   studio: {
     usage: "omnisynth studio [house|broken|gallop|afterglow] [flags] > song.strudel",
@@ -103,17 +112,38 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
       mix: { type: "string", value: "FILE", description: "post-render mix chain JSON: per-orbit and master eq, exciter, saturate, compress, monoBelow, width (or an @mix comment in the file)" },
       "mono-below": { type: "number", value: "HZ", description: "make the mix mono below this frequency before --normalize, e.g. 150" },
       engine: { type: "string", value: "tone|strudel", description: "for song files: which engine to render (default: the song's selected engine)" },
+      ...retune,
       analyze: { type: "boolean", description: "include analyze output for the rendered file" },
       "mix-notes": { type: "boolean", description: "also measure the mix and list what to fix: loudness, top end, width, mud, rumble, and each part of a Tone song" },
       strict: { type: "boolean", description: "exit 1 when any note was dropped or any sample failed to load (the WAV is still written)" },
       ...assets,
       ...common,
     },
+    notes: "--key, --scale, --tuning, --edo, --cents and --a4 retune a Tone song for this render only. Example: omnisynth render song.omnisynth --key D --scale maqam_bayati --a4 442 --out bayati.wav\nStrudel code sets its own tuning: n(\"0 1 2\").microscale(\"D4:maqam_bayati\") or note(\"d4 e4\").retune(\"D:dorian:19-edo\").",
   },
   check: {
     usage: "omnisynth check <file> [flags]",
     summary: "evaluate without rendering: errors, unknown sounds, onsets per cycle (Strudel) or structure and timeline (Tone)",
-    flags: { cycles: { type: "number", description: "cycles to query (default 8)" }, ...tempo, engine: { type: "string", value: "tone|strudel", description: "for song files" }, ...assets, ...common },
+    flags: { cycles: { type: "number", description: "cycles to query (default 8)" }, ...tempo, engine: { type: "string", value: "tone|strudel", description: "for song files" }, ...retune, ...assets, ...common },
+  },
+  scales: {
+    usage: "omnisynth scales [--filter TEXT] [--json]",
+    summary: "list scales and tunings: jazz fusion, world and microtonal, with intervals and cents",
+    flags: { filter: { type: "string", value: "TEXT", description: "word to look for in names and groups, e.g. maqam, jazz, edo" }, ...common },
+    notes: "Example: omnisynth scales --filter maqam\nIn the open app: omnisynth call set_key --args '{\"key\":\"D\",\"scale\":\"maqam_bayati\"}'",
+  },
+  tuning: {
+    usage: "omnisynth tuning [song.omnisynth] [--key D] [--scale maqam_bayati] [--tuning 24-edo | --edo N | --cents LIST] [--a4 442] [--out retuned.omnisynth] [--json]",
+    summary: "show the cents and Hz of a scale in a tuning, or retune a song file",
+    flags: { ...retune, out: { type: "string", value: "FILE", description: "write the song with these changes (may equal the input)" }, ...common },
+    notes: [
+      "Examples:",
+      "  omnisynth tuning --key D --scale maqam_bayati",
+      "  omnisynth tuning --key C --scale major --tuning just_intonation --a4 432",
+      "  omnisynth tuning --cents 0,150,350,500,700,850,1000 --json",
+      "  omnisynth tuning song.omnisynth --scale raga_yaman_ji --out yaman.omnisynth",
+      "In the open app: omnisynth call set_tuning --args '{\"system\":\"24-edo\",\"a4Hz\":442}' and omnisynth call inspect_tuning",
+    ].join("\n"),
   },
   analyze: {
     usage: "omnisynth analyze <audio> [--window 2] [--json]",
@@ -288,7 +318,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
   },
 };
 
-const ORDER = ["studio", "render", "check", "analyze", "normalize", "mixcheck", "phone", "master", "listen", "describe", "sounds", "compose", "remember", "doctor", "setup", "producer", "status", "tools", "call", "fx", "state", "generate"];
+const ORDER = ["studio", "render", "check", "analyze", "normalize", "mixcheck", "phone", "master", "listen", "describe", "sounds", "scales", "tuning", "compose", "remember", "doctor", "setup", "producer", "status", "tools", "call", "fx", "state", "generate"];
 
 function mainHelp(): string {
   return [
@@ -344,6 +374,22 @@ function engineFlag(value: string | undefined): "tone" | "strudel" | undefined {
   if (value !== "tone" && value !== "strudel") throw new ArgError("--engine must be tone or strudel");
   return value;
 }
+
+/** Key, scale and tuning flags, checked; undefined when none was given. */
+function retuneFlags(flags: ReturnType<typeof parseArgs>["flags"]): TuningChange | undefined {
+  const given = { system: str(flags, "tuning"), edo: num(flags, "edo"), cents: str(flags, "cents"), a4Hz: num(flags, "a4") };
+  const [key, scale] = [str(flags, "key"), str(flags, "scale")];
+  const tuned = Object.values(given).some((value) => value !== undefined);
+  if (!tuned && key === undefined && scale === undefined) return undefined;
+  try {
+    if (tuned) parseTuning(given);
+    return { ...(key === undefined ? {} : { key: requireKey(key) }), ...(scale === undefined ? {} : { scale: requireScale(scale) }), ...(tuned ? { tuning: given } : {}) };
+  } catch (error) {
+    throw new ArgError((error as Error).message);
+  }
+}
+
+const STRUDEL_RETUNE = 'key, scale and tuning flags apply to Tone songs; in Strudel code use .microscale("D4:maqam_bayati") or .retune("D:dorian:19-edo")';
 
 async function run(argv: string[]): Promise<number> {
   const [command, ...rest] = argv;
@@ -462,9 +508,12 @@ async function run(argv: string[]): Promise<number> {
       const input = loadInput(file, engineFlag(str(flags, "engine")), bool(flags, "embed-project")
         ? (value) => { embeddedSource = value; }
         : undefined);
+      const change = retuneFlags(flags);
+      if (change && input.kind === "strudel") throw new ArgError(STRUDEL_RETUNE);
       log(`rendering ${basename(file)} (${input.kind})…`);
       const report = await renderInput(input, {
         embeddedSource,
+        retune: change,
         out: resolve(outPath),
         seconds: num(flags, "seconds"),
         cycles: num(flags, "cycles"),
@@ -527,6 +576,8 @@ async function run(argv: string[]): Promise<number> {
     case "check": {
       const file = needFile(positionals[0], "input file");
       const input = loadInput(file, engineFlag(str(flags, "engine")));
+      const change = retuneFlags(flags);
+      if (change && input.kind === "strudel") throw new ArgError(STRUDEL_RETUNE);
       if (input.kind === "tone") {
         const host = await openRenderHost({ seed, offline: true, log });
         try {
@@ -539,7 +590,11 @@ async function run(argv: string[]): Promise<number> {
           let song = input.song;
           if (num(flags, "bpm") !== undefined) song = withSongTempo(song, num(flags, "bpm")!);
           if (meter) song = withSongMeter(song, meter);
-          const v = validateSong(song, instruments);
+          let v = validateSong(song, instruments);
+          if (v.ok && change) {
+            song = retuneSong(song, change);
+            v = validateSong(song, instruments);
+          }
           const payload = { ...v, engine: "tone", input: file, timeline: v.ok ? songLength(song).sections : [] };
           if (!v.ok) throw new Fail(`check failed: ${v.errors[0]}`, payload);
           out(json, payload, () => [`ok: ${basename(file)} · Tone song · ${v.tracks} tracks · ${v.sections} sections · ${v.bars} bars · ${v.lengthSec}s · meters ${v.meters.join(", ")}`, ...payload.timeline.map((s) => `  ${String(s.start).padStart(8)}s  ${s.id.padEnd(12)} ${s.bars} bars of ${s.meter.join("/")} at ${s.bpm} bpm`), ...v.warnings.map((w) => `  warning: ${w}`)].join("\n"));
@@ -564,6 +619,31 @@ async function run(argv: string[]): Promise<number> {
           ...(report.logs ?? []).map((l) => `  log: ${l}`),
         ].join("\n"),
       );
+      return 0;
+    }
+    case "scales": {
+      const catalog = scaleCatalog(str(flags, "filter"));
+      out(json, catalog, () => [
+        "Scales:",
+        ...catalog.scales.map((s) => `  ${s.id.padEnd(22)} ${s.label.padEnd(24)} ${s.cents ? `${s.cents.join(" ")} cents` : s.intervals.join(" ")}`),
+        "Tunings:",
+        ...catalog.tunings.map((t) => `  ${t.id.padEnd(22)} ${t.label}`),
+      ].join("\n"));
+      return 0;
+    }
+    case "tuning": {
+      const change = retuneFlags(flags) ?? {};
+      const outPath = str(flags, "out");
+      let song: Parameters<typeof retuneSong>[0] = { key: "C", scale: "major" };
+      if (positionals[0]) {
+        const input = loadInput(needFile(positionals[0], "song file"), "tone");
+        if (input.kind !== "tone") throw new ArgError(STRUDEL_RETUNE);
+        song = input.song;
+      } else if (outPath) throw new ArgError("--out needs a song file to retune");
+      const tuned = retuneSong(song, change);
+      const report = inspectTuning(String(tuned.key ?? "C"), String(tuned.scale ?? "minor"), parseTuning(tuned.tuning));
+      if (outPath) writeOutputFileAtomic(resolve(outPath), Buffer.from(JSON.stringify(tuned, null, 2) + "\n"));
+      out(json, outPath ? { ...report, path: resolve(outPath) } : report, () => formatTuning(report) + (outPath ? `\nwrote ${resolve(outPath)}` : ""));
       return 0;
     }
     case "analyze": {
@@ -1001,7 +1081,10 @@ async function run(argv: string[]): Promise<number> {
       if (!checked.ok || checked.lengthSec <= 0) throw new Fail(checked.errors[0] ?? "The song is empty", checked);
       const bytes = songToMidi({ ...song, sections: song.sections ?? [], arrangement: song.arrangement ?? [], timeSignature: song.timeSignature ?? [4, 4] });
       writeOutputFileAtomic(resolve(outPath), bytes);
-      out(json, { ok: true, path: resolve(outPath), tracks: song.tracks.length, bytes: bytes.length }, () => `${resolve(outPath)} · ${song.tracks.length} tracks`);
+      const warning = pitchResolver(String(song.key ?? "C"), String(song.scale ?? "minor"), parseTuning(song.tuning)).standard
+        ? undefined
+        : "MIDI keeps the note names only; set the same tuning in the program that opens this file";
+      out(json, { ok: true, path: resolve(outPath), tracks: song.tracks.length, bytes: bytes.length, ...(warning ? { warning } : {}) }, () => `${resolve(outPath)} · ${song.tracks.length} tracks${warning ? `\n  warning: ${warning}` : ""}`);
       return 0;
     }
     case "doctor": {

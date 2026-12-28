@@ -18,6 +18,7 @@ failure (render/check errors, silent audio from `analyze`, app not running for
 - [Install and run](#install-and-run)
 - [Commands](#commands)
 - [Tempo, cycles and meters](#tempo-cycles-and-meters)
+- [Scales and tuning](#scales-and-tuning)
 - [Sounds, sample banks and the offline cache](#sounds-sample-banks-and-the-offline-cache)
 - [Rendering details](#rendering-details)
 - [Agentic mixing](#agentic-mixing)
@@ -78,6 +79,8 @@ render page (`dist-cli/pkg`, what the app bundles); `--tarball` also writes
 | `master <audio> --out m.wav` | Deterministic mastering for phones and headphones, with mixcheck before/after and optional mastered stems |
 | `listen <audio>` | A listening model's timestamped critique and scores (on Ditto Router credits; Gemini API key as a fallback) |
 | `describe <audio>` | Tempo, key, sections and instrument families per section, no model |
+| `scales` | Every scale and tuning, with intervals and cents ([Scales and tuning](#scales-and-tuning)) |
+| `tuning [song]` | Cents and Hz of a scale in a tuning, or retune a song file |
 | `sounds` | Synths, General MIDI soundfonts, sample-bank sounds, Tone instruments, effects, bank presets |
 | `compose "<brief>" --out song.strudel` | The Producer writes, checks, repairs (and optionally renders) a track on Ditto Router credits |
 | `remember <file>` | Save a track you made to your Ditto memories |
@@ -116,6 +119,7 @@ omnisynth render <file.strudel|.js|.omnisynth.json> --out track.wav [flags]
 | `--max-polyphony N` | Strudel voice limit (the oldest sounding voice fades out over 0.25 s). Default unlimited offline; `setMaxPolyphony(n)` in the code works too |
 | `--timeout S` | Abort a render that takes longer than S seconds (default 300 + 6× the audio length); a render never hangs |
 | `--engine tone\|strudel` | For song files: which engine to render (default: the song's selected engine) |
+| `--key`, `--scale`, `--tuning`, `--edo`, `--cents`, `--a4` | Tone songs: use another key, scale or tuning for this render ([Scales and tuning](#scales-and-tuning)) |
 | `--samples BANK` | Load a sample bank preset or URL first (repeatable, or comma-separated) |
 | `--seed N` | Seed for `Math.random` (noise, reverb impulses, Tone/OmniSynth randomness). Default 0 |
 | `--offline` | Never touch the network; only cached assets |
@@ -274,6 +278,9 @@ stale discovery file was found.
 ```sh
 omnisynth status --json
 omnisynth call set_bpm --args '{"bpm": 112}'
+omnisynth call set_key --args '{"key": "D", "scale": "maqam_bayati"}'
+omnisynth call set_tuning --args '{"system": "24-edo", "a4Hz": 442}'
+omnisynth call inspect_tuning
 # Titles an untitled song. Add "replace": true to rename one; `omnisynth state` shows the title.
 omnisynth call set_song_title --args '{"title": "Laminate Cathedral"}'
 # A complete editable groove in an empty project, offline: rainy, dance, boss, sleep, drive, sunny, movie, dark
@@ -341,6 +348,57 @@ overrides; the renderer uses the engine's own Transport, so odd meters (7/8,
 5/4, 11/8, 13/16 …) and tempo changes between sections render exactly as the
 app plays them. The section's tempo takes effect on the bar line where it
 starts. `check` on a song prints the timeline.
+
+## Scales and tuning
+
+`omnisynth scales` lists every scale and tuning. Besides the Western modes there
+are jazz fusion scales (`melodic_minor`, `lydian_dominant`, `altered`,
+`half_whole_diminished`), world scales in twelve notes (`hirajoshi`, `bhairav`,
+`hijaz`, `tizita` …) and microtonal scales with exact cents (`maqam_bayati`,
+`pelog`, `raga_yaman_ji`, `thai_7tet` …).
+
+```sh
+omnisynth scales --filter maqam
+omnisynth tuning --key D --scale maqam_bayati                       # cents and Hz of each degree
+omnisynth tuning --key C --scale major --tuning just_intonation --a4 432
+omnisynth tuning song.omnisynth --scale raga_yaman_ji --out yaman.omnisynth
+omnisynth render song.omnisynth --key D --scale maqam_rast --a4 442 --out rast.wav
+```
+
+**Tone songs** keep ordinary note names. The tuning sets what each name sounds
+like, as cents above the key: `hz = tonicHz * 2^(cents / 1200)`. The tonic keeps
+its 12-TET pitch under `--a4` (415 to 466 Hz, default 440). The cents come from
+the first of these that applies:
+
+1. `--cents`, a list that starts at 0, rises and stays below 1200. Up to twelve
+   pitches each take their nearest free note name.
+2. The exact cents of a microtonal scale, for the notes in it. In D
+   `maqam_bayati`, `E4` is 150 cents above `D4`. Choosing another system does not
+   move these notes.
+3. The nearest pitch of the tuning system: `12-tet`, `24-edo`, `19-edo`,
+   `31-edo`, `5-edo`, `7-edo`, `just_intonation`, `22-shruti`, or `--edo N`
+   (2 to 96).
+
+An octave has twelve note names, so a song reaches at most twelve pitches per
+octave at a time. In `24-edo` the names already sit on the grid; reach the
+quarter tones with a maqam scale or `--cents`. Written notes on drum parts
+follow the tuning too; plain hits do not.
+
+The song file stores this in an optional `tuning` field, for example
+`{"system": "custom", "edo": 17, "a4Hz": 440}`. Songs without it play as before.
+MIDI files carry the note names only, and `omnisynth midi` warns about it.
+
+**Strudel** code has two methods that give the same pitches. Both take
+`tonic:scale:tuning:A4`; the last two are optional.
+
+```js
+n("0 1 2 3 4").microscale("D4:maqam_bayati").s("sawtooth")   // scale degrees
+note("c4 eb4 g4").retune("C:dorian:19-edo:432").s("triangle") // note names
+n("0 2 4").microscale({ tonic: 'D4', scale: 'major', cents: [0, 150, 350, 500, 700] })
+```
+
+Transpose before these methods: they set `freq`, so a later `.add(note(12))` has
+no effect.
 
 ## Sounds, sample banks and the offline cache
 

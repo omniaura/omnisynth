@@ -90,9 +90,13 @@ async function runRenderer(args: string[], dir: string, stopped: () => boolean, 
       process.execPath,
       [...(app.isPackaged ? [] : [app.getAppPath()]), "--omnisynth-cli"],
       { env, cwd: dir, timeout: Math.max(1, Math.min(MAX_RENDER_STEP_MS, Math.floor(timeoutMs))), maxBuffer: 4 * 1024 * 1024 },
-      (err) => {
+      (err, _stdout, stderr) => {
         if (activeChild === child) activeChild = null;
-        if (err) reject(err);
+        // The command line says nothing useful; the renderer's last word does.
+        if (err) {
+          const reason = String(stderr).split("\n").filter((line) => /^omnisynth: (?!rendering |page error: Render host)/.test(line)).at(-1)?.slice(11, 211).trim();
+          reject(Error(reason || (err.killed ? "It took too long." : `The renderer stopped (${err.signal ?? err.code ?? "unknown"}).`)));
+        }
         else resolve();
       },
     );
@@ -134,13 +138,13 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
           "--sample-rate", String(EXPORT_RATE), "--start", (PLAY_DELAY_SECONDS + masterLatency(song)).toFixed(6), "--seconds", request.seconds.toFixed(4)], dir, stopped, remainingMs);
         const { channels } = decodeWav(readRegularFileBounded(output, 1024 * 1024 * 1024, { noFollow: true }));
         await rm(output, { force: true });
-        return fit(channels, frames);
+        return fit(channels, frames, request.fade);
       };
-      const beat = request.parts.length ? await render(request.song, 0) : fit([], frames);
+      const beat = request.parts.length ? await render(request.song, 0) : fit([], frames, request.fade);
       const mix = beat.map((channel) => channel.slice());
       // Fold recorded voices into the mix one at a time so multi-voice exports do not materialize all Float32 buffers at once.
       for (const voice of request.voices) {
-        const channels = fit([voice.left, voice.right], frames);
+        const channels = fit([voice.left, voice.right], frames, request.fade);
         for (let side = 0; side < 2; side++) {
           for (let i = 0; i < frames; i++) mix[side][i] += channels[side][i];
         }
@@ -167,7 +171,7 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
       };
       place("Full mix", encodeWav(mix, EXPORT_RATE, 24), "wav");
       place(name, request.midi, "mid");
-      for (const voice of request.voices) place(voice.name, encodeWav(fit([voice.left, voice.right], frames), EXPORT_RATE, 24), "wav");
+      for (const voice of request.voices) place(voice.name, encodeWav(fit([voice.left, voice.right], frames, request.fade), EXPORT_RATE, 24), "wav");
       for (const [index, part] of request.parts.entries()) { const channels = await render(part.song, index + 1); if (stopped()) return null; place(part.name, encodeWav(channels, EXPORT_RATE, 24), "wav"); }
       made = null;
       return folder;
@@ -210,12 +214,12 @@ export function masterLatency(song: { masterFx?: unknown }): number {
 }
 
 /** Exactly two channels of exactly `frames` samples, so every file starts and ends together, and without a click. */
-function fit(channels: ArrayLike<number>[], frames: number): Float32Array[] {
+function fit(channels: ArrayLike<number>[], frames: number, seconds = 0.05): Float32Array[] {
   return [0, 1].map((side) => {
     const out = new Float32Array(frames);
     const from = channels[side] ?? channels[0];
     if (from) { const scale = from instanceof Int16Array ? 1 / 32768 : 1; for (let i = 0; i < Math.min(frames, from.length); i++) out[i] = from[i] * scale; }
-    const fade = Math.min(2400, frames);
+    const fade = Math.min(Math.round(seconds * EXPORT_RATE), frames);
     for (let i = 1; i <= fade; i++) out[frames - i] *= (i - 1) / fade;
     return out;
   });
@@ -265,7 +269,7 @@ export function parseSongExport(raw: unknown): SongExport {
     throw Error("The MIDI file could not be read.");
   }
   return {
-    kind: value.kind, seconds, name: label(value.name), song: songOf(value.song),
+    kind: value.kind, seconds, fade: Math.max(0.01, Math.min(5, Number(value.fade) || 0.05)), name: label(value.name), song: songOf(value.song),
     parts: list(value.parts, 64).map((part) => ({ name: label(part.name), song: songOf(part.song) })),
     voices: list(value.voices, 16).map((voice) => {
       if (!(voice.left instanceof Int16Array) || !(voice.right instanceof Int16Array) || voice.left.length > limit || voice.right.length > limit) throw Error("A recording could not be read.");
@@ -278,7 +282,7 @@ export function parseSongExport(raw: unknown): SongExport {
 }
 
 interface SongExport {
-  kind: "mix" | "stems"; seconds: number; name: string; song: { masterFx?: unknown }; midi: Uint8Array;
+  kind: "mix" | "stems"; seconds: number; fade: number; name: string; song: { masterFx?: unknown }; midi: Uint8Array;
   parts: Array<{ name: string; song: { masterFx?: unknown } }>;
   voices: Array<{ name: string; left: Int16Array; right: Int16Array }>;
 }

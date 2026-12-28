@@ -186,6 +186,8 @@ export interface SongExportRequest {
   kind: "mix" | "stems";
   name: string;
   seconds: number;
+  /** Seconds over which the end fades to silence. */
+  fade: number;
   /** The whole song without recordings, as project JSON. */
   song: string;
   /** Each part on its own, as project JSON. Empty when the song has no parts. */

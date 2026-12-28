@@ -17,6 +17,11 @@ shown explicitly. Cancelling or reopening never resumes an action automatically.
 An initial save failure keeps the draft and stops the turn before inference;
 the app does not silently discard the message's durability guarantee.
 
+An untitled song is titled by the first prompt that asks for music. When
+attachments produce a brief, the song takes the brief's title; otherwise the
+producer picks one with `set_song_title`. A title the artist typed, saved or
+opened is never replaced unless they ask. Undo restores the previous title.
+
 External bridge jobs receive the supplied prompt and current song. They do not
 receive previous Producer messages or its history tools, and the bridge catalog
 and dispatcher reject direct history reads. Their new messages and results are

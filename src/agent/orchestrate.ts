@@ -338,6 +338,8 @@ export function describeCall(name: string, args: Record<string, unknown>): strin
         return `update_track ${args.id}${args.instrument ? ` → ${args.instrument}` : ""}`;
       case "create_patch":
         return `create_patch ${args.id} (${args.type})`;
+      case "set_song_title":
+        return `set_song_title ${args.title}`;
       case "set_bpm":
         return `set_bpm ${args.bpm}`;
       case "set_key":

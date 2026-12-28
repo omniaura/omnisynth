@@ -10,6 +10,7 @@ import { chooseStarter } from "../library/starters";
 import { playStarter } from "../agent/tools";
 import { toolContext } from "./songs";
 import { projectHistory } from "./history";
+import { autoTitle, TITLE_NOTE } from "./song-title";
 import { chats } from "./chats";
 import { conversation } from "./conversation";
 import { errorMessage } from "../../shared/errors";
@@ -169,7 +170,7 @@ export async function runGenerate(input?: {
       const started = await playStarter(prompt, toolContext.setVisuals, !isConnected());
       if (!started.startsWith("Error")) note = STARTER_NOTE;
       else starterError = started.replace(/^Error:\s*(.)/, (_, first: string) => first.toUpperCase());
-      if (store.songName() === "Untitled") store.setSongName(titleFrom(prompt));
+      if (store.songName() === "Untitled") store.setSongName(titleFrom(prompt), true, true);
       if (handle.cancelled) throw new Error("cancelled");
     }
     await found;
@@ -208,6 +209,7 @@ export async function runGenerate(input?: {
       store.pushLog({ type: "status", text: `Perceiving with ${model || provider}…` });
       brief = await perceive({ provider: provider as never, model, prompt, attachments, signal: handle });
       if (!input) store.setBrief(brief);
+      autoTitle(brief.title);
       store.pushLog({ type: "assistant", text: `Brief: ${brief.title} — ${brief.bpm} BPM, ${brief.key} ${brief.scale}; ${brief.mood.slice(0, 3).join(", ")}` });
       if (handle.cancelled) throw new Error("cancelled");
     }
@@ -226,7 +228,7 @@ export async function runGenerate(input?: {
       handle.cancel();
       throw Error("cancelled");
     };
-    const shared = { provider: provider as ProviderId, model, prompt, brief, ctx: toolContext, onEvent, handle, history, allowHistory: !input, note, onMessages: conversation.messages };
+    const shared = { provider: provider as ProviderId, model, prompt, brief, ctx: toolContext, onEvent, handle, history, allowHistory: !input, note: [note, store.needsTitle() ? TITLE_NOTE : ""].filter(Boolean).join("\n\n"), onMessages: conversation.messages };
     summary = agent ? await produceWithAgent({ ...shared, attachments }) : await orchestrate({ ...shared, maxTurns });
     if (!store.log().some((event) => (event.type === "done" || event.type === "assistant") && event.text === summary)) store.pushLog({ type: "assistant", text: summary });
     void bridge()?.ditto.credits().then((c) => store.setCredits(c)).catch(() => undefined);

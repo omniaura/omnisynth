@@ -259,6 +259,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
     usage: "omnisynth call <tool> --args '{\"bpm\":112}' [--json]",
     summary: "run a DAW tool, e.g. omnisynth call project_link or omnisynth call get_project > song.omnisynth",
     flags: { args: { type: "string", value: "JSON", description: "tool arguments as a JSON object (default {})" }, ...common },
+    notes: "Title an untitled song with omnisynth call set_song_title --args '{\"title\":\"Laminate Cathedral\"}'. Add \"replace\":true to rename one. omnisynth state shows the title.",
   },
   state: { usage: "omnisynth state [--json]", summary: "the running app's compact song state (bridge GET /state)", flags: { ...common } },
   generate: {

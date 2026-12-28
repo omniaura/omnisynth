@@ -123,6 +123,8 @@ export const store = createRoot(() => {
   const [visualsOpen, setVisualsOpen] = createSignal(false);
   const [composerOpen, setComposerOpen] = createSignal(true);
   const [songName, writeSongName] = createSignal("Untitled");
+  /** A placeholder made from the prompt, which a real title may still replace. */
+  const [placeholderName, setPlaceholderName] = createSignal<string | null>(null);
   const [editionProducer, setEditionProducer] = createSignal("");
   const [toast, setToast] = createSignal<string | null>(null);
   const [view, setView] = createSignal<"studio" | "visualizer">("studio");
@@ -160,10 +162,11 @@ export const store = createRoot(() => {
     });
   });
 
-  function setSongName(name: string, record = true): void {
+  function setSongName(name: string, record = true, placeholder = false): void {
     if (record) projectHistory.check();
     const before = songName();
     writeSongName(name);
+    setPlaceholderName(placeholder ? name : null);
     if (record) projectHistory.record(before, name, (value) => setSongName(value, false));
   }
 
@@ -267,6 +270,8 @@ export const store = createRoot(() => {
     setComposerOpen,
     songName,
     setSongName,
+    /** Nobody has titled this song yet, so OmniSynth may. */
+    needsTitle: () => !songName().trim() || songName() === "Untitled" || songName() === placeholderName(),
     editionProducer,
     setEditionProducer,
     setToneBpm(value: number) {

@@ -126,7 +126,7 @@ export default function Listen() {
           <Show when={heard() || remix()}><ul class="play-parts"><For each={song.tracks}>{(track, i) => <Part track={track} index={i()} />}</For></ul></Show>
           <Show when={remix()}>
             <button class="listen-hand" aria-expanded={byHand()} onClick={() => setByHand(!byHand())}>{byHand() ? "Hide the squares" : "Change it by hand"}</button>
-            <p class="listen-more">Want to sing over it? <a href="https://omnisynth.music/" target="_blank" rel="noopener">Get the free Mac app</a>
+            <p class="listen-more">Want to sing over it? <a href="https://omnisynth.music/" target="_blank" rel="noopener">Get the free desktop app</a>
               {" "}or <button onClick={() => setListening(false)}>open the full studio here</button>.</p>
           </Show>
         </Show>

@@ -23480,7 +23480,7 @@ test("Pass 172: formatGenerateConsent discloses local agent execution, SCRUBBED_
 
   const agentsSrc = readFileSync(join(process.cwd(), "electron", "agents.ts"), "utf8");
   assert.match(agentsSrc, /mkdtempSync\(join\(privateAgentWorkDirBase\(\),\s*"omnisynth-agent-check-"\)\)/);
-  assert.match(agentsSrc, /execFile\(binary,\s*command\.args,\s*\{\s*cwd:\s*dir,\s*env:\s*agentEnvironment\(env,\s*instance\)/);
+  assert.match(agentsSrc, /execFile\(program\.file,\s*program\.args,\s*\{\s*cwd:\s*dir,\s*env:\s*withPrivateTemp\(agentEnvironment\(env,\s*instance\),\s*dir\)/);
   const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
   assert.match(mainSrc, /if \(app\.isPackaged && !cliMode && !qaConsentAllowed && process\.platform !== "win32"\)\s*\{\s*process\.env\.PATH = "\/usr\/bin:\/bin:\/usr\/sbin:\/sbin";\s*\}/);
 

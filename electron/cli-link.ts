@@ -3,6 +3,7 @@
  * bundled launcher (Contents/Resources/bin/omnisynth). Pure filesystem logic,
  * no Electron, so it is unit-tested in cli/test/cli-link.test.ts.
  */
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { accessSync, constants, lstatSync, mkdirSync, readlinkSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
@@ -170,4 +171,20 @@ export function applyCliLink(plan: CliLinkPlan, launcher: string): void {
     return;
   }
   symlinkSync(launcher, plan.target);
+}
+
+/**
+ * Windows: put the folder with omnisynth.cmd on the user's PATH. Links there need
+ * administrator rights, and PATH edits must keep unexpanded entries, so
+ * resources/cli-path.ps1 (shared with the uninstaller) edits the registry value.
+ */
+export function addToWindowsPath(resources: string): Promise<"added" | "present"> {
+  const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", join(resources, "cli-path.ps1"), "add", join(resources, "bin")];
+  return new Promise((done, fail) => {
+    execFile(powershell, args, { windowsHide: true, timeout: 30_000 }, (error, stdout, stderr) => {
+      if (error) fail(new Error(stderr.trim().split(/\r?\n/)[0] || error.message));
+      else done(stdout.trim() === "present" ? "present" : "added");
+    });
+  });
 }

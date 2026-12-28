@@ -1,3 +1,4 @@
+import { EVALUATE_KEYS } from "../lib/keys";
 import prism from "../../cli/examples/prism-140.strudel?raw";
 import { strudel, DEFAULT_STRUDEL } from "../engine/strudel";
 import { store } from "../stores/app";
@@ -19,7 +20,7 @@ export default function StrudelPanel() {
       <span class="spacer" />
       <button disabled={projectHistory.busy()} onClick={() => loadDemo(DEFAULT_STRUDEL)}>Synth demo</button>
       <button disabled={projectHistory.busy()} onClick={() => loadDemo(prism)} data-testid="prism">Prism 140</button>
-      <button class="btn-primary small" disabled={projectHistory.busy()} onClick={run} data-testid="strudel-evaluate">Evaluate & play ⌘↵</button>
+      <button class="btn-primary small" disabled={projectHistory.busy()} onClick={run} data-testid="strudel-evaluate">Evaluate & play {EVALUATE_KEYS}</button>
         <button onClick={() => void strudel.stop().catch((error) => store.showToast(error.message))} data-testid="strudel-stop">Stop</button>
     </div>
     <div class="strudel-editor"><CodeEditor label="Strudel code" code={strudel.code} onCodeChange={(value) => {

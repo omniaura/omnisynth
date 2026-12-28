@@ -93,17 +93,28 @@ export async function cleanupProjectWaveExports(): Promise<void> {
   activeTempDir = null;
   if (dir) {
     try {
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     } catch {
       /* ignore */
     }
   }
 }
 
+/** Only what the system needs to start the renderer; nothing from the person's own environment. */
+function rendererEnv(dir: string): NodeJS.ProcessEnv {
+  if (process.platform !== "win32") return { PATH: "/usr/bin:/bin", HOME: resolveTrustedUserHome(), TMPDIR: dir };
+  const home = resolveTrustedUserHome();
+  const root = process.env.SystemRoot || "C:\\Windows";
+  return {
+    SystemRoot: root, windir: root, SystemDrive: root.slice(0, 2), PATH: `${join(root, "System32")};${root}`,
+    USERPROFILE: home, APPDATA: app.getPath("appData"), LOCALAPPDATA: join(home, "AppData", "Local"), TEMP: dir, TMP: dir,
+  };
+}
+
 /** Render in a separate process with no access to the network or the person's environment. */
 async function runRenderer(args: string[], dir: string, stopped: () => boolean, timeoutMs = MAX_RENDER_STEP_MS): Promise<void> {
   if (!(timeoutMs > 0)) throw Error("Export timed out.");
-  const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", HOME: resolveTrustedUserHome(), TMPDIR: dir };
+  const env = rendererEnv(dir);
   args.forEach((arg, i) => { env["OMNISYNTH_CLI_ARG_" + i] = arg; });
   env.OMNISYNTH_CLI_ARGC = String(args.length);
   await new Promise<void>((resolve, reject) => {
@@ -227,7 +238,7 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
       activeChild = null;
       await terminateChildAndWait(leftover);
       if (activeTempDir === dir) activeTempDir = null;
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       // Only ever a folder this export created a moment ago.
       if (made) await rm(made, { recursive: true, force: true });
     }
@@ -405,7 +416,7 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
       activeChild = null;
       await terminateChildAndWait(leftover);
       if (activeTempDir === dir) activeTempDir = null;
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   } finally {
     rendering = false;

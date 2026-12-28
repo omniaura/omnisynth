@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { launchOverCdp } from "./qa-launch.mjs";
+import { launchOverCdp, WINDOWS_ENV } from "./qa-launch.mjs";
 import { checkTempoHistory } from "./tempo-history-qa.mjs";
 import { withCleanup } from "./with-cleanup.mjs";
 import { openStudio } from "./open-studio.mjs";
@@ -20,7 +20,7 @@ mkdirSync(ditto, { recursive: true });
 const sentinel = join(ditto, "coexistence.json");
 writeFileSync(sentinel, '{"preserve":"Ditto fixture"}');
 // No real home, agent logins, env credentials, login-shell config or user data.
-const env = Object.fromEntries(["PATH", "DISPLAY", "XAUTHORITY", "TMPDIR", "TEMP", "TMP", "SystemRoot"].filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
+const env = Object.fromEntries([...WINDOWS_ENV, "PATH", "DISPLAY", "XAUTHORITY", "TMPDIR"].filter((key) => process.env[key]).map((key) => [key, process.env[key]]));
 Object.assign(env, { HOME: home, XDG_CONFIG_HOME: join(home, ".config"), SHELL: "/bin/sh", OMNISYNTH_QA_USER_DATA_DIR: profile });
 const pkg = JSON.parse(readFileSync("package.json", "utf8"));
 let session;

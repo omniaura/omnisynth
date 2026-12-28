@@ -23,6 +23,7 @@ import { store } from "./stores/app";
 import { refreshProviders } from "./lib/run";
 import { installBridgeHandlers } from "./lib/bridge";
 import { bridge } from "./agent/client";
+import { EVALUATE_KEYS } from "./lib/keys";
 import { registerLibraryPatches } from "./library";
 import { executeTool } from "./agent/tools";
 import { toolContext } from "./lib/songs";
@@ -186,6 +187,7 @@ export default function App() {
     if (unsubHistory) onCleanup(unsubHistory);
     document.addEventListener("keydown", onKeyDown);
     document.addEventListener("pointermove", onPointerMove);
+    if (bridge() && bridge()?.platform !== "darwin") document.body.classList.add("no-traffic-lights");
     if (import.meta.env.MODE === "web") {
       document.body.classList.add("web");
       store.setComposerOpen(false);
@@ -233,7 +235,7 @@ export default function App() {
                     </Show>
                     <div class="spacer" />
                     <button class="btn-primary small" disabled={projectHistory.busy()} onClick={runDraft}>
-                      Run ⌘↵
+                      Run {EVALUATE_KEYS}
                     </button>
                   </div>
                   <div class="visuals-editor">

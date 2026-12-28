@@ -11,7 +11,7 @@ visuals. Made for the Aphex Twin / Autechre / Four Tet lineage and anyone making
 EDM.
 
 **Use the AI you already pay for.** If Claude Code, Codex, Antigravity or Cursor is
-installed and signed in on your Mac, OmniSynth finds it and makes music with that
+installed and signed in on your computer, OmniSynth finds it and makes music with that
 plan. There is no OmniSynth account. [Ditto](https://heyditto.ai), OpenRouter and
 local models through Ollama work too. See [providers](docs/PROVIDERS.md).
 
@@ -120,7 +120,7 @@ Choose **New chat** to try a different direction without changing the music.
 The picker lists this project’s chats by first message. Each remembers its
 own text draft. **New** starts a project with an empty conversation.
 
-On this Mac, reopening a library song or an unchanged desktop file at its
+On this computer, reopening a library song or an unchanged desktop file at its
 saved location restores the selected chat. A moved or externally edited file
 and a shared link start fresh. Save a project before switching away if you
 want to return to its chats later.

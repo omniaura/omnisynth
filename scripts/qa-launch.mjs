@@ -1,8 +1,17 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+
+/** What a Windows program needs to start at all; none of it is a credential. */
+export const WINDOWS_ENV = ["SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramData"];
+
+/** Ask the app to quit the way a person would. Node's kill() on Windows ends it with no cleanup. */
+export function requestQuit(child) {
+  if (process.platform === "win32") execFile("taskkill", ["/PID", String(child.pid)], () => {});
+  else child.kill("SIGTERM");
+}
 
 export function findFreePort() {
   return new Promise((resolve, reject) => {
@@ -68,7 +77,7 @@ export async function launchOverCdp({ executablePath, args = [], env = {}, timeo
       browser = undefined;
     }
     if (!exited) {
-      try { child.kill("SIGTERM"); } catch { /* already exited */ }
+      try { requestQuit(child); } catch { /* already exited */ }
       const termed = await waitExit(6000);
       if (!termed && !exited) {
         try { child.kill("SIGKILL"); } catch { /* already exited */ }

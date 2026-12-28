@@ -480,7 +480,7 @@ async function mintKey(endpoint: DittoEndpoint, capturedSession?: Session, captu
   const safeEndpointId = assertSafePathSegment(endpoint.id, "endpoint ID");
   const key = await api<{ key?: string; id?: string }>(`/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys`, {
     method: "POST",
-    body: { name: `OmniSynth on ${process.env.HOSTNAME || "this Mac"}` },
+    body: { name: `OmniSynth on ${process.env.HOSTNAME || "this computer"}` },
     session,
   });
   if (!key.key) throw new Error("key creation succeeded but no plaintext key was returned");

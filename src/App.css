@@ -488,6 +488,8 @@ kbd { font-family: var(--font-mono); font-size: 10px; opacity: 0.7; margin-left:
 .projects dialog::backdrop { background:#0009; }
 .projects dialog p { line-height:1.55; margin:12px 0; }
 .projects textarea { padding:10px; width:100%; height:90px; background:#10101a; color:white; overflow-wrap:anywhere; }
+/* Only macOS draws window buttons over the page. */
+body.no-traffic-lights .transport, body.no-traffic-lights .play-bar { padding-left:14px; }
 .web .transport { padding:8px 14px; height:auto; flex-wrap:wrap; }
 .web .composer-tab,.web [title="Toggle composer"],.web [data-testid="settings"],.web .provider-pill { display:none; }
 .web .transport-left { min-width:220px; }

@@ -128,6 +128,8 @@ export async function runGenerate(input?: {
   attachments?: import("../../shared/ipc").Attachment[];
   source?: string;
   approvedProvider?: string;
+  approvedPerceiveProvider?: string;
+  approvedSkipPerceive?: boolean;
 }): Promise<{ status: "complete" | "cancelled" | "error"; summary: string }> {
   if (store.running() !== "idle") return { status: "error", summary: "OmniSynth is already working. Wait or stop the current turn." };
   if (projectHistory.busy()) return { status:"error", summary:"Wait for the project change to finish." };
@@ -148,8 +150,16 @@ export async function runGenerate(input?: {
   try {
     await engine.init();
     const approvedProvider = input?.approvedProvider;
+    const approvedPerceiveProvider = input?.approvedPerceiveProvider;
+    const approvedSkipPerceive = input?.approvedSkipPerceive;
     const assertApprovedProvider = () => {
       if (approvedProvider !== undefined && store.settings.orchestrateProvider !== approvedProvider) {
+        throw Error("Selected provider changed after approval; nothing was generated.");
+      }
+      if (approvedPerceiveProvider !== undefined && store.settings.perceiveProvider !== approvedPerceiveProvider) {
+        throw Error("Selected provider changed after approval; nothing was generated.");
+      }
+      if (approvedSkipPerceive === true && !store.settings.skipPerceive) {
         throw Error("Selected provider changed after approval; nothing was generated.");
       }
     };
@@ -191,12 +201,18 @@ export async function runGenerate(input?: {
       return { status: "complete", summary };
     }
     if (input) store.pushLog({ type: "status", text: `Job from ${(input.source || "another app").slice(0, 80)}` });
-    // Credit-aware: read the router balance and clamp the budget tier before spending.
-    const credits = (await bridge()?.ditto.credits().catch(() => null)) ?? null;
+    // Credit-aware: read the router balance only when this run can spend Ditto credits.
+    const usesDitto =
+      store.settings.orchestrateProvider === "ditto" ||
+      (!isAgentProviderId(store.settings.orchestrateProvider) &&
+        !store.settings.skipPerceive &&
+        attachments.length > 0 &&
+        store.settings.perceiveProvider === "ditto");
+    const credits = usesDitto ? ((await bridge()?.ditto.credits().catch(() => null)) ?? null) : null;
     // Only a stage that spends Ditto credits is clamped by the Ditto balance.
     const perceiveTier = effectiveTier(store.settings.perceiveProvider === "ditto" ? credits?.balance : null);
     const tier = effectiveTier(store.settings.orchestrateProvider === "ditto" ? credits?.balance : null);
-    store.setCredits(credits ?? null);
+    if (usesDitto) store.setCredits(credits ?? null);
     if (tier !== store.settings.budget) store.pushLog({ type: "status", text: `Balance ${credits?.balance?.toFixed(2)} ${credits?.currency ?? ""} — running ${tier} instead of ${store.settings.budget}` });
 
     let brief = input ? null : store.brief();
@@ -213,6 +229,7 @@ export async function runGenerate(input?: {
     const audioRefused = () => new Error(`${model || provider} can't use this audio directly. Turn perception back on in Settings, or pick a producer model that accepts audio and attach WAV or MP3.`);
     if (!agent && !direct && !wantsPerceive && attachments.some((a) => a.kind === "audio")) throw audioRefused();
     const describeAttachments = async () => {
+      assertApprovedProvider();
       store.setRunning("perceiving");
       const { provider, model } = resolveModel("perceive", perceiveTier, attachments);
       if (!model) throw new Error(`No model selected for ${provider}; pick a perception model in Settings.`);
@@ -268,7 +285,7 @@ export async function runGenerate(input?: {
     // Last resort when the producer made music without titling it. Still a placeholder, so the next prompt asks again.
     if (madeMusic && thread === chats.selected()) autoTitle(titleFrom(prompt), true);
     if (!store.log().some((event) => (event.type === "done" || event.type === "assistant") && event.text === summary)) store.pushLog({ type: "assistant", text: summary });
-    void bridge()?.ditto.credits().then((c) => store.setCredits(c)).catch(() => undefined);
+    if (usesDitto) void bridge()?.ditto.credits().then((c) => store.setCredits(c)).catch(() => undefined);
     store.setStatus("");
     // The simple view already shows the reply.
     if (store.mode() !== "simple") store.showToast(summary.length > 160 ? `${summary.slice(0, 160)}…` : summary);

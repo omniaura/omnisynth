@@ -548,17 +548,17 @@ async function run(argv: string[]): Promise<number> {
       out(json, payload, () => {
         const o = report.output!;
         const lines = [
-          `wrote ${o.path}`,
+          `wrote ${sanitizeCliText(o.path, 512)}`,
           `  ${o.durationSec}s @ ${o.sampleRate} Hz ${o.bitDepth}-bit · ${o.lufs} LUFS · peak ${o.peakDb} dBFS · ${report.engine}${report.cps ? ` · cps ${report.cps} (${report.secondsPerCycle} s per cycle)` : ""}${report.bpm ? ` · ${report.bpm} bpm${report.meter ? ` in ${report.meter.join("/")}` : ""}` : ""} · seed ${report.seed}`,
         ];
-        if (o.embeddedSource) lines.push("  Includes full " + o.embeddedSource + " source. Share the original file.");
+        if (o.embeddedSource) lines.push("  Includes full " + sanitizeCliText(o.embeddedSource, 64) + " source. Share the original file.");
         if (o.normalize) lines.push(`  normalized ${o.normalize.inputLufs} → ${o.normalize.outputLufs} LUFS (gain ${o.normalize.gainDb} dB, limiter ${o.normalize.limiterReductionDb} dB, trim ${o.normalize.truePeakTrimDb} dB, ${o.normalize.outputTruePeakDb} dBTP)`);
         if (report.events !== undefined) lines.push(`  ${report.events} events over ${report.cycles} cycles, orbits ${report.orbits?.join(",")}`);
-        if (report.sections?.length) lines.push(`  sections: ${report.sections.map((s) => `${s.id} ${s.bars}×${s.meter.join("/")}@${s.bpm}`).join(" → ")}`);
-        for (const s of report.stems ?? []) lines.push(`  stem orbit ${s.orbit}: ${s.path} (${s.events} events, ${s.lufs} LUFS${s.note ? `; ${s.note}` : ""})`);
+        if (report.sections?.length) lines.push(`  sections: ${report.sections.map((s) => `${sanitizeCliText(s.id, 128)} ${s.bars}×${s.meter.join("/")}@${s.bpm}`).join(" → ")}`);
+        for (const s of report.stems ?? []) lines.push(`  stem orbit ${s.orbit}: ${sanitizeCliText(s.path, 512)} (${s.events} events, ${s.lufs} LUFS${s.note ? `; ${sanitizeCliText(s.note, 256)}` : ""})`);
         if (report.mix) {
-          for (const [orbit, done] of Object.entries(report.mix.orbits)) lines.push(`  mix (${report.mix.source}) orbit ${orbit}: ${done.join(" · ") || "nothing"}`);
-          if (report.mix.master.length) lines.push(`  mix (${report.mix.source}) master: ${report.mix.master.join(" · ")}`);
+          for (const [orbit, done] of Object.entries(report.mix.orbits)) lines.push(`  mix (${sanitizeCliText(report.mix.source, 64)}) orbit ${sanitizeCliText(orbit, 32)}: ${done.map((d) => sanitizeCliText(d, 256)).join(" · ") || "nothing"}`);
+          if (report.mix.master.length) lines.push(`  mix (${sanitizeCliText(report.mix.source, 64)}) master: ${report.mix.master.map((d) => sanitizeCliText(d, 256)).join(" · ")}`);
         }
         lines.push(`  assets: ${report.cache.hits} cached, ${report.cache.misses} downloaded${report.cache.failures.length ? `, ${report.cache.failures.length} failed` : ""}${report.cache.cacheWarnings?.length ? `, ${report.cache.cacheWarnings.length} not cached (cache write failed)` : ""}`);
         for (const l of (report.logs ?? []).filter((x) => !/^skipped an? /.test(x))) lines.push(`  log: ${sanitizeCliText(l, 512)}`);
@@ -593,7 +593,7 @@ async function run(argv: string[]): Promise<number> {
           }
           const payload = { ...v, engine: "tone", input: file, timeline: v.ok ? songLength(song).sections : [] };
           if (!v.ok) throw new Fail(`check failed: ${v.errors[0]}`, payload);
-          out(json, payload, () => [`ok: ${basename(file)} · Tone song · ${v.tracks} tracks · ${v.sections} sections · ${v.bars} bars · ${v.lengthSec}s · meters ${v.meters.join(", ")}`, ...payload.timeline.map((s) => `  ${String(s.start).padStart(8)}s  ${s.id.padEnd(12)} ${s.bars} bars of ${s.meter.join("/")} at ${s.bpm} bpm`), ...v.warnings.map((w) => `  warning: ${w}`)].join("\n"));
+          out(json, payload, () => [`ok: ${sanitizeCliText(basename(file), 256)} · Tone song · ${v.tracks} tracks · ${v.sections} sections · ${v.bars} bars · ${v.lengthSec}s · meters ${v.meters.join(", ")}`, ...payload.timeline.map((s) => `  ${String(s.start).padStart(8)}s  ${sanitizeCliText(s.id, 128).padEnd(12)} ${s.bars} bars of ${s.meter.join("/")} at ${s.bpm} bpm`), ...v.warnings.map((w) => `  warning: ${sanitizeCliText(w, 512)}`)].join("\n"));
         } finally {
           await host.close();
         }
@@ -607,12 +607,12 @@ async function run(argv: string[]): Promise<number> {
       if (!report.ok) throw new Fail(`check failed: ${report.error}`, payload);
       out(json, payload, () =>
         [
-          `ok: ${basename(file)} · cps ${report.cps} · ${Math.round((report.secondsPerCycle ?? 0) * 1000) / 1000} s per cycle (${report.meter ? `= ${report.bpm} bpm in ${report.meter.join("/")}` : `= ${report.bpm4} bpm if a cycle is a 4/4 bar; add // @meter 7/8 or setMeter(7, 8) for other meters`})`,
+          `ok: ${sanitizeCliText(basename(file), 256)} · cps ${report.cps} · ${Math.round((report.secondsPerCycle ?? 0) * 1000) / 1000} s per cycle (${report.meter ? `= ${report.bpm} bpm in ${report.meter.join("/")}` : `= ${report.bpm4} bpm if a cycle is a 4/4 bar; add // @meter 7/8 or setMeter(7, 8) for other meters`})`,
           `  events per cycle: ${report.eventsPerCycle?.join(" ")}`,
-          `  sounds: ${Object.entries(report.sounds ?? {}).map(([n, s]) => `${n}×${s.events} (${s.type})`).join(", ")}`,
+          `  sounds: ${Object.entries(report.sounds ?? {}).map(([n, s]) => `${sanitizeCliText(n, 128)}×${s.events} (${sanitizeCliText(s.type, 64)})`).join(", ")}`,
           `  orbits: ${report.orbits?.join(", ")}`,
-          ...(report.warnings ?? []).map((w) => `  warning: ${w}`),
-          ...(report.logs ?? []).map((l) => `  log: ${l}`),
+          ...(report.warnings ?? []).map((w) => `  warning: ${sanitizeCliText(w, 512)}`),
+          ...(report.logs ?? []).map((l) => `  log: ${sanitizeCliText(l, 512)}`),
         ].join("\n"),
       );
       return 0;
@@ -639,7 +639,7 @@ async function run(argv: string[]): Promise<number> {
       const tuned = retuneSong(song, change);
       const report = inspectTuning(String(tuned.key ?? "C"), String(tuned.scale ?? "minor"), parseTuning(tuned.tuning));
       if (outPath) writeOutputFileAtomic(resolve(outPath), Buffer.from(JSON.stringify(tuned, null, 2) + "\n"));
-      out(json, outPath ? { ...report, path: resolve(outPath) } : report, () => formatTuning(report) + (outPath ? `\nwrote ${resolve(outPath)}` : ""));
+      out(json, outPath ? { ...report, path: resolve(outPath) } : report, () => formatTuning(report) + (outPath ? `\nwrote ${sanitizeCliText(resolve(outPath), 512)}` : ""));
       return 0;
     }
     case "analyze": {
@@ -1141,7 +1141,7 @@ async function run(argv: string[]): Promise<number> {
       const r = await bridgeCall(tool, args);
       if (!r.ok) throw new Fail(`fx failed: ${r.error}`, r);
       const text = String(r.result);
-      if (tool === "edit_fx") out(json, r, () => text);
+      if (tool === "edit_fx") out(json, r, () => sanitizeCliBlock(text));
       else {
         const chain = JSON.parse(text) as Parameters<typeof formatFx>[0];
         out(json, chain, () => formatFx(chain));
@@ -1162,7 +1162,7 @@ async function run(argv: string[]): Promise<number> {
       log("sending the job to the running app…");
       const r = await bridgeGenerate(prompt, { attachments, mode, wait: flags.wait !== false });
       if (!r.ok) throw new Fail(`generate failed: ${r.error}`, r);
-      out(json, r, () => (r.accepted ? "accepted (running in the app)" : (r.summary ?? "done")));
+      out(json, r, () => (r.accepted ? "accepted (running in the app)" : sanitizeCliBlock(String(r.summary ?? "done"))));
       return 0;
     }
   }
@@ -1178,15 +1178,16 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     const message = redactSecrets(String((error as Error)?.message ?? error ?? "unknown error"));
     const safeStderr = (v: unknown) =>
       redactSecrets(String(v ?? ""))
-        .replace(/\r\n?/g, "\n")
-        .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+        .replace(/\r\n?|[\u2028\u2029]/g, "\n")
+        .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
+    const safeStderrLine = (v: unknown) => sanitizeCliText(redactSecrets(String(v ?? "")));
     if (json) process.stdout.write(safeJsonStringify({ ok: false, error: message, ...(error instanceof Fail && error.payload && typeof error.payload === "object" ? { detail: error.payload } : {}) }) + "\n");
     process.stderr.write(`omnisynth: ${safeStderr(message)}\n${usage ? "Run `omnisynth --help` or `omnisynth <command> --help`.\n" : ""}`);
     const detail = error instanceof Fail ? (error.payload as { errors?: unknown; logs?: unknown } | undefined) : undefined;
     if (!json && detail) {
       const errors = Array.isArray(detail.errors) ? detail.errors.slice(1) : [];
-      for (const e of errors) process.stderr.write(`  error: ${safeStderr(e)}\n`);
-      for (const l of Array.isArray(detail.logs) ? detail.logs.slice(0, 10) : []) process.stderr.write(`  log: ${safeStderr(l)}\n`);
+      for (const e of errors) process.stderr.write(`  error: ${safeStderrLine(e)}\n`);
+      for (const l of Array.isArray(detail.logs) ? detail.logs.slice(0, 10) : []) process.stderr.write(`  log: ${safeStderrLine(l)}\n`);
     }
     return usage ? 2 : 1;
   }

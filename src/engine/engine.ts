@@ -1246,13 +1246,13 @@ export class AudioEngine {
     const redesigned = JSON.stringify(existing?.effects ?? []) !== JSON.stringify(safeEffects);
     const affectedTracks = [...this.tracks.values()].filter((track) => track.config.instrument === id);
     if (affectedTracks.length > 0) {
-      const patchUsage = fxResourceUsage(safeEffects, patch.type);
       const excludeTrackIds = new Set(affectedTracks.map((t) => t.config.id));
       let incomingEffects = 0;
       let incomingReverbs = 0;
       let incomingReverbSeconds = 0;
       let incomingWorklets = 0;
       for (const track of affectedTracks) {
+        const patchUsage = fxResourceUsage(redesigned ? safeEffects : patchEffects(track.config), patch.type);
         const trackUsage = fxResourceUsage(track.config.fx);
         incomingEffects += patchUsage.effects + trackUsage.effects;
         incomingReverbs += patchUsage.reverbs + trackUsage.reverbs;

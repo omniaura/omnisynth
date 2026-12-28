@@ -23957,17 +23957,25 @@ test("Pass 92: packaged desktop Ditto/bridge env scrubbing, bridge generate budg
 });
 
 test("Pass 93: sandbox blocks nonce/ARIAMixin-element/xmlStandalone persistence, restores shadowed window.status, and artifacts-controller enforces connect TTL + allowlisted callback params", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const { resolve } = await import("node:path");
+  const frameUrl = pathToFileURL(resolve(process.cwd(), "shared/frame-sandbox.ts")).href;
+
   // 1. Subprocess test of installUntrustedFrameSandbox + installScopedEventListeners for nonce,
   // ARIAMixin element reflection, xmlStandalone/xmlVersion, and shadowed window.status.
-  const sandboxProbe = execFileSync(
+  const sandboxRun = spawnSync(
     process.execPath,
     [
-      "--experimental-strip-types",
+      "--input-type=module",
       "-e",
       `
-      // Settle Node 22 undici before installUntrustedFrameSandbox() removes WebAssembly.
-      await Promise.resolve();
-      const { installUntrustedFrameSandbox, installScopedEventListeners } = await import("./shared/frame-sandbox.ts");
+      // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+      // installUntrustedFrameSandbox() removes WebAssembly.
+      if (typeof fetch === "function") {
+        try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      const { installUntrustedFrameSandbox, installScopedEventListeners } = await import(${JSON.stringify(frameUrl)});
       const nonceStore = new WeakMap();
       const ariaStore = new WeakMap();
       let xmlStandaloneVal = false;
@@ -24066,9 +24074,10 @@ test("Pass 93: sandbox blocks nonce/ARIAMixin-element/xmlStandalone persistence,
       process.stdout.write(JSON.stringify({ afterReset, locked }));
       `,
     ],
-    { encoding: "utf8" },
+    { encoding: "utf8", timeout: 15000 },
   );
-  assert.deepEqual(JSON.parse(sandboxProbe), {
+  assert.equal(sandboxRun.status, 0, `Pass 93 sandbox subprocess failed:\n${sandboxRun.stderr}`);
+  assert.deepEqual(JSON.parse(sandboxRun.stdout), {
     afterReset: {
       nonce: "",
       ariaActions: null,

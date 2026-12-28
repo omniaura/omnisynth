@@ -45,11 +45,11 @@ export const STARTERS: Starter[] = [
   {
     id: "rainy", label: "Rainy day", mood: "a slow, cozy rainy-day beat", words: /rain|chill|lo-?fi|study|cozy|cosy|relax|coffee|calm|mellow|sunday|jazz/, bpm: 78, key: "D", progression: "i7-IV-dorian", swing: 24,
     parts: [
-      { id: "kick", name: "Soft kick", instrument: "kick-808", volume: -7, drum: "breaks-kick-funk" },
-      { id: "snare", name: "Lazy snare", instrument: "rim-808", volume: -13, drum: "breaks-snare-24-ghost" },
-      { id: "hats", name: "Shaker", instrument: "hat-closed-909", volume: -22, drum: "deep-house-perc-shaker" },
+      { id: "kick", name: "Soft kick", instrument: "real-kick", volume: -5, drum: "breaks-kick-funk" },
+      { id: "snare", name: "Lazy snare", instrument: "real-snare", volume: -10, drum: "breaks-snare-24-ghost" },
+      { id: "hats", name: "Shaker", instrument: "real-shaker", volume: -17, drum: "deep-house-perc-shaker" },
       { id: "bass", name: "Warm bass", instrument: "sub-sine", volume: -9, tones: "bass", rhythm: "x.....x...x....." , length: "8n" },
-      { id: "keys", name: "Electric piano", instrument: "keys-rhodes", volume: -13, tones: "chord", rhythm: "x.........x.....", length: "2n", voicing: "root" },
+      { id: "keys", name: "Piano", instrument: "real-piano", volume: -8, tones: "chord", rhythm: "x.........x.....", length: "2n", voicing: "root" },
       { id: "melody", name: "Little bells", instrument: "bell-dx-ep", volume: -19, tones: "melody", rhythm: "....x..x....x...", length: "4n" },
     ],
     visuals: visuals("0.1, 0.25, 0.45", "0.35, 0.3, 0.55", 0.02, ".rotate(0.6, 0.01)"),
@@ -58,11 +58,11 @@ export const STARTERS: Starter[] = [
     id: "dance", label: "Dance floor", mood: "an upbeat dance-floor groove", words: /danc|party|club|house|disco|edm|rave|energetic|upbeat|workout|gym|festival/, bpm: 124, key: "A", progression: "i-VI-III-VII", swing: 8,
     parts: [
       { id: "kick", name: "Kick", instrument: "kick-909", volume: -5, drum: "techno-kick-4x4-rumble" },
-      { id: "clap", name: "Clap", instrument: "clap-909", volume: -13, drum: "house-clap-24" },
-      { id: "hats", name: "Hi-hats", instrument: "hat-closed-909", volume: -20, drum: "house-hat-16ths" },
-      { id: "openhat", name: "Splashy hat", instrument: "hat-open-909", volume: -20, drum: "house-hat-offbeat-open" },
+      { id: "clap", name: "Claps", instrument: "real-claps", volume: -9, drum: "house-clap-24" },
+      { id: "hats", name: "Hi-hats", instrument: "real-hat", volume: -15, drum: "house-hat-16ths" },
+      { id: "openhat", name: "Splashy hat", instrument: "real-open-hat", volume: -17, drum: "house-hat-offbeat-open" },
       { id: "bass", name: "Bouncy bass", instrument: "bass-juno-house", volume: -9, tones: "bass", rhythm: "..x...x...x..xx.", length: "16n" },
-      { id: "chords", name: "Piano chords", instrument: "keys-m1-piano", volume: -14, tones: "chord", rhythm: "x..x..x...x..x..", length: "8n", voicing: "stab" },
+      { id: "chords", name: "Piano chords", instrument: "real-piano", volume: -7, tones: "chord", rhythm: "x..x..x...x..x..", length: "8n", voicing: "stab" },
     ],
     visuals: visuals("0.9, 0.2, 0.5", "0.1, 0.7, 0.8", 0.09, ".kaleid(4)"),
   },
@@ -160,7 +160,24 @@ export function chooseStarter(text: string): { starter: Starter; bpm: number } {
 const CONTOUR = [0, 2, 1, 3, 2, 4, 1, 3];
 
 export function starterSteps(starter: Starter, part: Part): Step[] {
-  return partSteps(starter, part).map((step, i) => step.rest || !starter.swing || i % 2 === 0 ? step : { ...step, nudge: starter.swing });
+  const machine = part.id === "kick" && starter.bpm >= 118;
+  return partSteps(starter, part).map((step, i) => {
+    if (step.rest) return step;
+    const swing = i % 2 ? starter.swing ?? 0 : 0;
+    // A dance kick is a machine on purpose. Everything else is played: no two hits
+    // have quite the same strength or moment, the same way every time.
+    if (machine) return swing ? { ...step, nudge: swing } : step;
+    const drift = wander(part.id, i), lean = /snare|clap/.test(part.id) ? 5 : 0;
+    const accent = /hat|shaker/.test(part.id) ? [1, 0.55, 0.8, 0.5][i % 4] : 1;
+    return { ...step, velocity: Math.round(Math.max(0.08, Math.min(1, (step.velocity ?? 0.75) * accent * (1 + drift * 0.12))) * 100) / 100, nudge: Math.round(swing + lean + wander(part.id, i + 101) * 6) };
+  });
+}
+
+/** A repeatable value between -1 and 1 for one step of one part. */
+function wander(part: string, step: number): number {
+  let hash = 2166136261;
+  for (const char of `${part}:${step}`) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+  return ((hash >>> 0) % 2001) / 1000 - 1;
 }
 
 function partSteps(starter: Starter, part: Part): Step[] {
@@ -198,7 +215,18 @@ export function buildStarter(starter: Starter, bpm: number, arrange: boolean): s
     engine.createSection("groove", "Groove", 8);
     engine.createSection("break", "Breather", 4);
     engine.createSection("return", "Bring it back", 8);
-    for (const part of starter.parts) if (isBeat(part)) engine.setSectionPattern("break", part.id, rest());
+    for (const part of starter.parts) {
+      if (!isBeat(part)) continue;
+      const bar = starterSteps(starter, part).slice(0, 16);
+      const backbeat = /snare|clap/.test(part.id);
+      // The groove ends on a fill, and the breather builds back up instead of just stopping.
+      const fill = bar.map((step, i): Step => backbeat && [10, 12, 13, 14, 15].includes(i) ? { hit: true, velocity: 0.45 + (i - 10) * 0.09 } : /kick/.test(part.id) && i > 11 ? { rest: true } : step);
+      const build = backbeat ? Array.from({ length: 32 }, (_, i): Step => i < 16 && i % 4 ? { rest: true } : i < 24 && i % 2 ? { rest: true } : { hit: true, velocity: Math.round((0.25 + i * 0.021) * 100) / 100 }) : [...rest(), ...rest()];
+      const whole = starterSteps(starter, part);
+      const groove = Array.from({ length: 128 }, (_, i) => i < 112 ? whole[i % whole.length] : fill[i - 112]);
+      engine.setSectionPattern("groove", part.id, groove);
+      engine.setSectionPattern("break", part.id, [...rest(), ...rest(), ...build]);
+    }
     engine.setArrangement(["groove", "break", "return"]);
   }
   return starter.parts.map((part) => part.id);

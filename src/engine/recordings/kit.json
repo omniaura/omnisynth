@@ -1,0 +1,346 @@
+{
+ "kick": [
+  {
+   "file": "kick-0.flac",
+   "layer": 0
+  },
+  {
+   "file": "kick-1.flac",
+   "layer": 0
+  },
+  {
+   "file": "kick-2.flac",
+   "layer": 0
+  },
+  {
+   "file": "kick-3.flac",
+   "layer": 1
+  },
+  {
+   "file": "kick-4.flac",
+   "layer": 1
+  },
+  {
+   "file": "kick-5.flac",
+   "layer": 1
+  }
+ ],
+ "snare": [
+  {
+   "file": "snare-0.flac",
+   "layer": 0
+  },
+  {
+   "file": "snare-1.flac",
+   "layer": 0
+  },
+  {
+   "file": "snare-2.flac",
+   "layer": 0
+  },
+  {
+   "file": "snare-3.flac",
+   "layer": 1
+  },
+  {
+   "file": "snare-4.flac",
+   "layer": 1
+  },
+  {
+   "file": "snare-5.flac",
+   "layer": 1
+  },
+  {
+   "file": "snare-6.flac",
+   "layer": 2
+  },
+  {
+   "file": "snare-7.flac",
+   "layer": 2
+  },
+  {
+   "file": "snare-8.flac",
+   "layer": 2
+  }
+ ],
+ "rim": [
+  {
+   "file": "rim-0.flac",
+   "layer": 0
+  },
+  {
+   "file": "rim-1.flac",
+   "layer": 0
+  },
+  {
+   "file": "rim-2.flac",
+   "layer": 0
+  },
+  {
+   "file": "rim-3.flac",
+   "layer": 1
+  },
+  {
+   "file": "rim-4.flac",
+   "layer": 1
+  },
+  {
+   "file": "rim-5.flac",
+   "layer": 1
+  }
+ ],
+ "hat": [
+  {
+   "file": "hat-0.flac",
+   "layer": 0
+  },
+  {
+   "file": "hat-1.flac",
+   "layer": 0
+  },
+  {
+   "file": "hat-2.flac",
+   "layer": 0
+  },
+  {
+   "file": "hat-3.flac",
+   "layer": 0
+  },
+  {
+   "file": "hat-4.flac",
+   "layer": 1
+  },
+  {
+   "file": "hat-5.flac",
+   "layer": 1
+  },
+  {
+   "file": "hat-6.flac",
+   "layer": 1
+  },
+  {
+   "file": "hat-7.flac",
+   "layer": 1
+  }
+ ],
+ "open-hat": [
+  {
+   "file": "open-hat-0.flac",
+   "layer": 0
+  },
+  {
+   "file": "open-hat-1.flac",
+   "layer": 0
+  },
+  {
+   "file": "open-hat-2.flac",
+   "layer": 0
+  }
+ ],
+ "claps": [
+  {
+   "file": "claps-0.flac",
+   "layer": 0
+  },
+  {
+   "file": "claps-1.flac",
+   "layer": 0
+  },
+  {
+   "file": "claps-2.flac",
+   "layer": 0
+  },
+  {
+   "file": "claps-3.flac",
+   "layer": 0
+  },
+  {
+   "file": "claps-4.flac",
+   "layer": 0
+  },
+  {
+   "file": "claps-5.flac",
+   "layer": 0
+  }
+ ],
+ "shaker": [
+  {
+   "file": "shaker-0.flac",
+   "layer": 0
+  },
+  {
+   "file": "shaker-1.flac",
+   "layer": 0
+  },
+  {
+   "file": "shaker-2.flac",
+   "layer": 0
+  },
+  {
+   "file": "shaker-3.flac",
+   "layer": 0
+  }
+ ],
+ "tambourine": [
+  {
+   "file": "tambourine-0.flac",
+   "layer": 0
+  },
+  {
+   "file": "tambourine-1.flac",
+   "layer": 1
+  }
+ ],
+ "piano": [
+  {
+   "file": "piano-0.flac",
+   "layer": 0,
+   "note": 25
+  },
+  {
+   "file": "piano-1.flac",
+   "layer": 0,
+   "note": 29
+  },
+  {
+   "file": "piano-2.flac",
+   "layer": 0,
+   "note": 33
+  },
+  {
+   "file": "piano-3.flac",
+   "layer": 0,
+   "note": 37
+  },
+  {
+   "file": "piano-4.flac",
+   "layer": 0,
+   "note": 41
+  },
+  {
+   "file": "piano-5.flac",
+   "layer": 0,
+   "note": 45
+  },
+  {
+   "file": "piano-6.flac",
+   "layer": 0,
+   "note": 49
+  },
+  {
+   "file": "piano-7.flac",
+   "layer": 0,
+   "note": 53
+  },
+  {
+   "file": "piano-8.flac",
+   "layer": 0,
+   "note": 57
+  },
+  {
+   "file": "piano-9.flac",
+   "layer": 0,
+   "note": 61
+  },
+  {
+   "file": "piano-10.flac",
+   "layer": 0,
+   "note": 65
+  },
+  {
+   "file": "piano-11.flac",
+   "layer": 0,
+   "note": 69
+  },
+  {
+   "file": "piano-12.flac",
+   "layer": 0,
+   "note": 73
+  },
+  {
+   "file": "piano-13.flac",
+   "layer": 0,
+   "note": 77
+  },
+  {
+   "file": "piano-14.flac",
+   "layer": 0,
+   "note": 81
+  },
+  {
+   "file": "piano-15.flac",
+   "layer": 1,
+   "note": 25
+  },
+  {
+   "file": "piano-16.flac",
+   "layer": 1,
+   "note": 29
+  },
+  {
+   "file": "piano-17.flac",
+   "layer": 1,
+   "note": 33
+  },
+  {
+   "file": "piano-18.flac",
+   "layer": 1,
+   "note": 37
+  },
+  {
+   "file": "piano-19.flac",
+   "layer": 1,
+   "note": 41
+  },
+  {
+   "file": "piano-20.flac",
+   "layer": 1,
+   "note": 45
+  },
+  {
+   "file": "piano-21.flac",
+   "layer": 1,
+   "note": 49
+  },
+  {
+   "file": "piano-22.flac",
+   "layer": 1,
+   "note": 53
+  },
+  {
+   "file": "piano-23.flac",
+   "layer": 1,
+   "note": 57
+  },
+  {
+   "file": "piano-24.flac",
+   "layer": 1,
+   "note": 61
+  },
+  {
+   "file": "piano-25.flac",
+   "layer": 1,
+   "note": 65
+  },
+  {
+   "file": "piano-26.flac",
+   "layer": 1,
+   "note": 69
+  },
+  {
+   "file": "piano-27.flac",
+   "layer": 1,
+   "note": 73
+  },
+  {
+   "file": "piano-28.flac",
+   "layer": 1,
+   "note": 77
+  },
+  {
+   "file": "piano-29.flac",
+   "layer": 1,
+   "note": 81
+  }
+ ]
+}

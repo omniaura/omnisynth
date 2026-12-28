@@ -1,6 +1,7 @@
 import { AudioDeck, type DeckState } from "./audio-deck";
 import { PLAY_DELAY_SECONDS, type AudioTrack } from "../../shared/audio-track";
 import * as Tone from "tone";
+import { isRecordedSound, loadRecording, RecordingSynth } from "./recordings";
 import { DRUM_INSTRUMENTS, INSTRUMENT_PRESETS, MEMBRANE_INSTRUMENTS, MONO_TYPES, type EffectConfig, type Patch, type SynthType } from "./presets";
 import { MAX_EXPANDED_STEPS, STEPS_PER_BAR, expandToBars, isValidMeter, meterOrThrow, parseSteps, stepFires, stepsPerBar, type Pattern, type Step, type Subdivision } from "./patterns";
 import { ModMatrix, type Automation, type Modulation, type ParamHandle } from "./modulation";
@@ -474,7 +475,7 @@ const FILTER_TYPES = new Set<BiquadFilterType>(["lowpass", "highpass", "bandpass
 const FILTER_ROLLOFFS = new Set([-12, -24, -48, -96]);
 
 /** Explicit Tone synth constructor allowlist: never look up arbitrary classes (e.g. Player/Sampler/UserMedia) on Tone. */
-const SYNTH_CONSTRUCTORS: Record<SynthType, new (opts?: never) => Tone.ToneAudioNode> = {
+const SYNTH_CONSTRUCTORS: Record<Exclude<SynthType, "Recording">, new (opts?: never) => Tone.ToneAudioNode> = {
   Synth: Tone.Synth as unknown as new (opts?: never) => Tone.ToneAudioNode,
   FMSynth: Tone.FMSynth as unknown as new (opts?: never) => Tone.ToneAudioNode,
   AMSynth: Tone.AMSynth as unknown as new (opts?: never) => Tone.ToneAudioNode,
@@ -486,7 +487,7 @@ const SYNTH_CONSTRUCTORS: Record<SynthType, new (opts?: never) => Tone.ToneAudio
   NoiseSynth: Tone.NoiseSynth as unknown as new (opts?: never) => Tone.ToneAudioNode,
 };
 
-export function isAllowedSynthType(type: unknown): type is SynthType {
+export function isAllowedSynthType(type: unknown): type is Exclude<SynthType, "Recording"> {
   return typeof type === "string" && Object.hasOwn(SYNTH_CONSTRUCTORS, type);
 }
 
@@ -816,6 +817,12 @@ export class AudioEngine {
 
   async play(countInBars = 0): Promise<void> {
     await this.init();
+    // Recordings load when a part is added; the first beat should not be missing them.
+    const recorded = [...this.tracks.values()].flatMap((t) => { const sound = INSTRUMENT_PRESETS[t.config.instrument]?.options.sound; return isRecordedSound(sound) ? [loadRecording(sound).catch(() => undefined)] : []; });
+    if (recorded.length) {
+      const all = Promise.all(recorded);
+      await (Tone.getContext().isOffline ? all : Promise.race([all, new Promise((done) => setTimeout(done, OUTPUT_WAIT_MS))]));
+    }
     // Asking a playing song to play must not jump back to the start.
     if (this.isPlaying) return;
     this.tracks.forEach((t) => {
@@ -864,6 +871,7 @@ export class AudioEngine {
   // --- Patches & effects ---
   private createSynth(instrument: string): SynthNode {
     const preset = Object.hasOwn(INSTRUMENT_PRESETS, instrument) ? INSTRUMENT_PRESETS[instrument] : undefined;
+    if (preset?.type === "Recording" && isRecordedSound(preset.options.sound)) return new RecordingSynth(preset.options.sound) as unknown as SynthNode;
     if (!preset || !isAllowedSynthType(preset.type)) {
       console.warn(`Unknown or unsupported instrument "${instrument}", using default synth`);
       return new Tone.PolySynth(Tone.Synth) as unknown as SynthNode;

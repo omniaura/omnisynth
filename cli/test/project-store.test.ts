@@ -180,6 +180,34 @@ test("a published page stays with its project, through a rename, a new file and 
   assert.throws(() => store.setPage("x", page), /Unknown project/);
 });
 
+test("two new songs with one title never share a file, even when one saves while the other is still writing", async () => {
+  const { store, files, read, folder } = setup();
+  const slow = store.save(save("Song", ["slow"]));
+  await Promise.resolve();
+  const quick = store.saveNow(save("Song", ["quick"], B));
+  const other = await slow;
+  assert.notEqual(other?.fileName, quick.fileName);
+  assert.deepEqual(files(), ["Song 2.omnisynth", "Song.omnisynth"]);
+  assert.equal(JSON.parse(read(quick.fileName)).tracks[0].id, "quick");
+  assert.equal(JSON.parse(read(other!.fileName)).tracks[0].id, "slow");
+  assert.equal(store.openPath(join(folder, quick.fileName)).id, B);
+});
+
+test("files that were only listed never push a saved project out of the records", async () => {
+  const { store, make, folder } = setup();
+  await store.save(save("Mine", ["a"]));
+  for (let batch = 0; batch < 3; batch++) {
+    for (let n = 0; n < 400; n++) writeFileSync(join(folder, `f${n}.omnisynth`), song("x", []));
+    store.list();
+    for (let n = 0; n < 400; n++) renameSync(join(folder, `f${n}.omnisynth`), join(folder, `gone${batch}-${n}.txt`));
+    for (let n = 0; n < 400; n++) writeFileSync(join(folder, `g${batch}-${n}.omnisynth`), song("x", []));
+    store.list();
+    for (let n = 0; n < 400; n++) rmSync(join(folder, `g${batch}-${n}.omnisynth`));
+  }
+  await store.save(save("Other", ["b"], B));
+  assert.equal(make().open(A).chat, CHAT);
+});
+
 test("titles become names every system accepts", () => {
   assert.equal(projectFileBase("AC/DC: live?"), "AC-DC- live-");
   assert.equal(projectFileBase("../../etc"), "-..-etc");

@@ -83,7 +83,8 @@ export function formatProjectToolConfirm(
   if (name === "project_link" && args.managed === true && args.confirm === true) {
     return (
       `${actor} wants to publish the current project publicly under your Ditto handle. ` +
-      (args.page === "new" ? "It gets a new page and link. " : "If it is already published, its page is replaced and keeps its link. ") +
+      (args.page === "new" ? "It gets a new page and link. " : typeof args.page === "string" && args.page.trim()
+        ? `It replaces what the published page "${args.page.trim().slice(0, 128).replace(CONFIRM_CONTROL_AND_BIDI_RE, "")}" shows, and that page keeps its link. ` : "If it is already published, its page is replaced and keeps its link. ") +
       "Anyone with the link can play and copy the whole project (including both engines, inactive tracks, samples, Strudel and visuals code). Continue?"
     );
   }

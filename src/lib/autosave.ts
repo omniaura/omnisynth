@@ -90,8 +90,8 @@ export function createAutosave(timing: { quiet?: number; longest?: number; retry
       const reason = errorMessage(error).replace(/^Error invoking remote method '[^']*': (?:Error: )?/, "");
       if (about(project).state !== "failed") host!.tell(`Couldn’t save “${request.name}”. ${reason}`);
       note(project, { state: "failed", error: reason });
-      clearTimeout(retryTimer);
-      retryTimer = setTimeout(() => { if (id() === project && about(project).state === "failed") void flush(); }, retry);
+      // One timer for whichever project is open when it ends. Another that failed is tried again once it is back.
+      retryTimer ??= setTimeout(() => { retryTimer = undefined; if (about(id()).state === "failed") void flush(); }, retry);
     } finally {
       if (current()) inFlight.delete(project);
     }
@@ -126,7 +126,7 @@ export function createAutosave(timing: { quiet?: number; longest?: number; retry
   return {
     id, touch, flush,
     /** Follow undo and redo back to the project they belong to. */
-    setId(value: string) { writeId(value); host?.remember(value); },
+    setId(value: string) { writeId(value); host?.remember(value); if (about(value).state === "failed") touch(); },
     /** Whether the song holds edits that its file does not. */
     ahead: (content: string) => about(id()).content !== content,
     connect(value: AutosaveHost) { host = value; },

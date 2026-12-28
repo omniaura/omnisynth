@@ -81,6 +81,23 @@ test("a failed save says so once, retries and recovers", async () => {
   assert.equal(autosave.current().state, "saved");
 });
 
+test("a failed project is tried again when it is back, even if another failed in between", async () => {
+  let fail = true;
+  const { autosave, song, sent } = setup(async (request) => { if (fail) throw new Error("Disk full"); return { path: "/p", fileName: request.name, savedAt: 1 }; });
+  song.tracks.push("a");
+  autosave.opened("one", null);
+  await autosave.flush();
+  autosave.opened("two", null);
+  await autosave.flush();
+  autosave.setId("one");
+  fail = false;
+  await pause(60);
+  assert.deepEqual([sent.at(-1)?.id, autosave.current().state], ["one", "saved"]);
+  autosave.setId("two");
+  await pause(60);
+  assert.deepEqual([sent.at(-1)?.id, autosave.current().state], ["two", "saved"]);
+});
+
 test("closing writes an edit that is waiting or still on its way", async () => {
   const { autosave, song, now } = setup(() => new Promise(() => {}));
   song.tracks.push("a");

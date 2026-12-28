@@ -216,7 +216,16 @@ export function resolveTrustedCliBinary(
   const override = envOverrideKey ? env[envOverrideKey] : undefined;
   if (override && override.trim()) return override.trim();
   // Windows only starts .exe files by bare name, so find npm's .cmd launchers first.
-  if (process.platform === "win32") return findExecutableOnPath(binaryName, env.PATH) ?? (opts.requireAbsolute ? null : binaryName);
+  if (process.platform === "win32") {
+    const pathDirs = (env.PATH || "").split(delimiter).filter(isAbsolute);
+    for (const ext of [".exe", ".cmd"]) {
+      for (const dir of pathDirs) {
+        const candidate = join(dir, `${binaryName}${ext}`);
+        if (isExecutableRegularFile(candidate)) return candidate;
+      }
+    }
+    return findExecutableOnPath(binaryName, env.PATH) ?? (opts.requireAbsolute ? null : binaryName);
+  }
   if (opts.requireAbsolute) return findExecutableOnPath(binaryName, env.PATH);
   return binaryName;
 }

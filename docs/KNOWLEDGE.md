@@ -2,7 +2,12 @@
 
 `src/library/knowledge.ts` is the compact pack the agent reads on every run.
 This page records where each claim came from so the pack can be audited and
-extended. Patches live in `src/library/patches.ts`, grids in
+extended. Producer picks from the finished `studio-*` and `real-*` sounds in
+`src/library/studio-patches.ts` and the few classics `src/library/palette.ts`
+keeps; that file also names the replacement for every older sound. Never remove
+or change an older one, because saved songs use it. `studio-*` are built in memory
+by `src/engine/studio-sounds.ts`; `real-*` are recordings (`src/engine/recordings`).
+Older patches live in `src/library/patches.ts`, grids in
 `src/library/patterns.ts`, harmony/arrangement in `src/library/theory.ts`.
 
 ## Harmony and songwriting

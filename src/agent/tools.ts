@@ -11,6 +11,8 @@ import { MAX_STEPS, Mutators, STEPS_PER_BAR, describeSteps, normalizeNote, parse
 import { EVOLVE_OP_DOC, cellular as caStep, lsystem as lsys, parseRules } from "../engine/evolution";
 import { MOD_SOURCE_DOC, parseModSource, type Modulation } from "../engine/modulation";
 import { buildStarter, chooseStarter, STARTERS } from "../library/starters";
+import { offeredInstruments } from "../library/palette";
+import { PATCH_BY_ID } from "../library/patches";
 import { applyTemplate, listLibrary, usePatch, usePattern, useProgression } from "../library";
 import { KNOWLEDGE } from "../library/knowledge";
 import { listInputs } from "../engine/recorder";
@@ -81,10 +83,11 @@ export function formatProjectToolConfirm(
     return `${actor} wants to overwrite the existing saved song "${displayName}". This cannot be undone. Continue?`;
   }
   if (name === "project_link" && args.managed === true && args.confirm === true) {
+    const page = typeof args.page === "string" ? args.page.trim() : "";
     return (
       `${actor} wants to publish the current project publicly under your Ditto handle. ` +
-      (args.page === "new" ? "It gets a new page and link. " : typeof args.page === "string" && args.page.trim()
-        ? `It replaces what the published page "${args.page.trim().slice(0, 128).replace(CONFIRM_CONTROL_AND_BIDI_RE, "")}" shows, and that page keeps its link. ` : "If it is already published, its page is replaced and keeps its link. ") +
+      (page === "new" ? "It gets a new page and link. " : page
+        ? `It replaces what the published page "${page.slice(0, 128).replace(CONFIRM_CONTROL_AND_BIDI_RE, "")}" shows, and that page keeps its link. ` : "If it is already published, its page is replaced and keeps its link. ") +
       "Anyone with the link can play and copy the whole project (including both engines, inactive tracks, samples, Strudel and visuals code). Continue?"
     );
   }
@@ -170,8 +173,9 @@ function fxEdit(args: Record<string, unknown>): FxEdit {
   return { action: args.action, index, to: argNum(args, "to"), bypass: args.bypass, effect: jsonArg(args.effect, "effect"), settings: jsonArg(args.settings, "settings") } as FxEdit;
 }
 
+/** What Producer picks from. Older sounds still play, and are accepted by name, but are not suggested. */
 export function instrumentEnum(): string[] {
-  return Object.keys(INSTRUMENT_PRESETS);
+  return offeredInstruments();
 }
 
 export function toolDefinitions(): ChatToolDefinition[] {
@@ -787,7 +791,7 @@ function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext
         id,
         name: String(args.name ?? id),
         instrument,
-        volume: argNum(args, "volume") ?? -8,
+        volume: argNum(args, "volume") ?? PATCH_BY_ID[instrument]?.mix.volume ?? -8,
         pan: argNum(args, "pan") ?? 0,
         pattern: { subdivision: (args.subdivision as Subdivision) ?? "16n", notes },
         fx: parseFx(args.fx),

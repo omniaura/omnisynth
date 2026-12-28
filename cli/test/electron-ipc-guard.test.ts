@@ -23549,9 +23549,9 @@ test("Pass 172: formatGenerateConsent discloses local agent execution, SCRUBBED_
   // Bridge external generation refreshes providers before showing consent and pins the approved provider through runGenerate.
   const bridgeSrc = readFileSync(join(process.cwd(), "src", "lib", "bridge.ts"), "utf8");
   const refreshIdx = bridgeSrc.indexOf("await refreshProviders()");
-  const consentIdx = bridgeSrc.indexOf("consent(args, via, approvedProvider)");
+  const consentIdx = bridgeSrc.indexOf("consent(args, via, approvedProvider, approvedPerceiveProvider, approvedSkipPerceive)");
   assert.ok(refreshIdx !== -1 && consentIdx !== -1 && refreshIdx < consentIdx, "bridge.ts must refresh providers before prompting consent");
-  assert.match(bridgeSrc, /runGenerate\(\{[\s\S]*?approvedProvider[\s\S]*?\}\)/);
+  assert.match(bridgeSrc, /runGenerate\(\{[\s\S]*?approvedProvider[\s\S]*?approvedPerceiveProvider[\s\S]*?approvedSkipPerceive[\s\S]*?\}\)/);
   const runSrc = readFileSync(join(process.cwd(), "src", "lib", "run.ts"), "utf8");
   assert.match(runSrc, /refreshProviders\(approvedProvider !== undefined \? \{ preserveSelection: true \} : undefined\)/);
   assert.match(runSrc, /if \(approvedProvider !== undefined && store\.settings\.orchestrateProvider !== approvedProvider\)/);
@@ -24237,6 +24237,72 @@ test("Pass 93: sandbox blocks nonce/ARIAMixin-element/xmlStandalone persistence,
   assert.equal(parsedCb.searchParams.get("code"), "abc123");
   assert.equal(parsedCb.searchParams.get("state"), state);
   assert.equal(parsedCb.searchParams.get("iss"), "https://api.heyditto.ai");
+});
+
+test("Pass 190: formatGenerateConsent discloses producer and distinct perceiveProvider, runGenerate pins perceiveProvider before describeAttachments, and ditto.credits is gated to Ditto runs", () => {
+  // 1. Disclose both producer provider and distinct perception provider when attachments are present, stripping BiDi/newlines.
+  const splitConsent = formatGenerateConsent(
+    {
+      prompt: "Make a breakbeat",
+      source: "ditto-desktop",
+      attachmentPaths: ["/Users/alice/Music/ref.wav"],
+      providerName: "Ollama\u202e\nLocal",
+      perceiveProviderName: "Ditto\u2066\r\nRouter",
+    },
+    "bridge",
+    false,
+  );
+  assert.match(splitConsent, /generate music with Ollama\s+Local \(using Ditto\s+Router to analyze attachments\)/);
+  assert.match(splitConsent, /Files that will be read and sent to Ollama\s+Local and Ditto\s+Router \(1\):/);
+  assert.doesNotMatch(splitConsent, /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/);
+
+  // When producer and perception use the same provider, do not duplicate the name.
+  const sameConsent = formatGenerateConsent(
+    {
+      prompt: "Make a breakbeat",
+      attachmentPaths: ["/Users/alice/Music/ref.wav"],
+      providerName: "OpenRouter",
+      perceiveProviderName: "OpenRouter",
+    },
+    "bridge",
+    false,
+  );
+  assert.match(sameConsent, /generate music with OpenRouter\. This may use credits\./);
+  assert.match(sameConsent, /Files that will be read and sent to OpenRouter \(1\):/);
+
+  // Without attachments, a distinct perceiveProviderName is not mentioned.
+  const noAttachConsent = formatGenerateConsent(
+    {
+      prompt: "Make a breakbeat",
+      providerName: "Ollama",
+      perceiveProviderName: "Ditto",
+    },
+    "deep link",
+    false,
+  );
+  assert.match(noAttachConsent, /generate music with Ollama\. This may use credits\./);
+  assert.equal(noAttachConsent.includes("Ditto"), false);
+
+  // 2. bridge.ts and run.ts pin approvedPerceiveProvider + approvedSkipPerceive, check them before perceive(), and gate ditto.credits().
+  const bridgeSrc = readFileSync(join(process.cwd(), "src", "lib", "bridge.ts"), "utf8");
+  assert.match(bridgeSrc, /const approvedPerceiveProvider = store\.settings\.perceiveProvider;/);
+  assert.match(bridgeSrc, /const approvedSkipPerceive = store\.settings\.skipPerceive;/);
+  assert.match(bridgeSrc, /store\.settings\.perceiveProvider !== approvedPerceiveProvider/);
+  assert.match(bridgeSrc, /approvedSkipPerceive && !store\.settings\.skipPerceive/);
+
+  const runSrc = readFileSync(join(process.cwd(), "src", "lib", "run.ts"), "utf8");
+  assert.match(runSrc, /if \(approvedPerceiveProvider !== undefined && store\.settings\.perceiveProvider !== approvedPerceiveProvider\)/);
+  assert.match(runSrc, /if \(approvedSkipPerceive === true && !store\.settings\.skipPerceive\)/);
+  const describeIdx = runSrc.indexOf("const describeAttachments = async () => {");
+  const describeAssertIdx = runSrc.indexOf("assertApprovedProvider();", describeIdx);
+  const perceiveCallIdx = runSrc.indexOf("await perceive(", describeIdx);
+  assert.ok(
+    describeIdx !== -1 && describeAssertIdx !== -1 && perceiveCallIdx !== -1 && describeAssertIdx < perceiveCallIdx,
+    "describeAttachments() must enforce assertApprovedProvider() before calling perceive()",
+  );
+  assert.match(runSrc, /const usesDitto =/);
+  assert.match(runSrc, /const credits = usesDitto \? \(\(await bridge\(\)\?\.ditto\.credits\(\)/);
+  assert.match(runSrc, /if \(usesDitto\) void bridge\(\)\?\.ditto\.credits\(\)/);
 });
 
 

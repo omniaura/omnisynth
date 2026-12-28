@@ -1264,13 +1264,21 @@ export function initScript(seed: number): string {
     const rejectBlobFragments = (src) => {
       let blobFragPos = _reflectApply(_indexOf, src, ["blob:", 0]);
       while (blobFragPos >= 0) {
+        let prev = blobFragPos - 1;
+        while (prev >= 0 && _reflectApply(_charCodeAt, src, [prev]) === 0x20) {
+          prev--;
+        }
+        const prevCh = prev >= 0 ? _reflectApply(_charCodeAt, src, [prev]) : 0;
+        const quoteCh = prevCh === 0x22 || prevCh === 0x27 ? prevCh : 0;
         let scan = blobFragPos + 5;
         while (scan < src.length) {
           const ch = _reflectApply(_charCodeAt, src, [scan]);
           if (ch === 0x23) {
             throw new Error("blob: URLs with #fragment identifiers inside <style> are disabled in the render host.");
           }
-          if (ch === 0x22 || ch === 0x27 || ch === 0x29 || ch === 0x3b || ch === 0x7d || ch === 0x20) {
+          if (quoteCh !== 0) {
+            if (ch === quoteCh) break;
+          } else if (ch === 0x22 || ch === 0x27 || ch === 0x29 || ch === 0x3b || ch === 0x7d) {
             break;
           }
           scan++;

@@ -37,6 +37,7 @@ export interface DeckHost {
 export interface DeckState {
   audioTracks: AudioTrack[];
   metronome: boolean;
+  monitoring: boolean;
   recording: { track: string; start: number } | null;
 }
 
@@ -78,16 +79,21 @@ export class AudioDeck {
   private origin = 0;
   private catchUp = false;
   private monitoring = false;
+  private monitorSeq = 0;
   private input: { device: string; handle: Input } | null = null;
   private opening: Promise<unknown> = Promise.resolve();
+  private readonly openInputFn: (device: string | undefined, onEnded: () => void) => Promise<Input>;
   /** Changes when another project is loaded, so a late take never lands in the wrong song. */
   private generation = 0;
   private pass: { track: string; start: number; musicStart: number } | null = null;
 
-  constructor(host: DeckHost) { this.host = host; }
+  constructor(host: DeckHost, options?: { openInput?: (device: string | undefined, onEnded: () => void) => Promise<Input> }) {
+    this.host = host;
+    this.openInputFn = options?.openInput ?? ((device, onEnded) => openInput(Tone.getContext(), device, onEnded));
+  }
 
   state(): DeckState {
-    return { audioTracks: this.tracks.map((track) => ({ ...track, clips: track.clips.map((clip) => ({ ...clip })) })), metronome: this.metronome, recording: this.pass && { track: this.pass.track, start: this.pass.start } };
+    return { audioTracks: this.tracks.map((track) => ({ ...track, clips: track.clips.map((clip) => ({ ...clip })) })), metronome: this.metronome, monitoring: this.monitoring, recording: this.pass && { track: this.pass.track, start: this.pass.start } };
   }
 
   // --- Tracks ---
@@ -122,7 +128,11 @@ export class AudioDeck {
   /** Replace everything, for opening a project and for undo. */
   load(raw: unknown): void {
     this.silence();
+    this.monitorSeq++;
+    this.monitoring = false;
+    this.input?.handle.monitor(false);
     if (this.pass) void this.finish();
+    else this.closeMicrophone();
     this.generation++;
     this.tracks = parseAudioTracks(raw);
     const activeTakes = new Set(this.tracks.flatMap((track) => track.clips.map((clip) => clip.take)));
@@ -369,7 +379,7 @@ export class AudioDeck {
       if (this.input?.device === device) return this.input.handle;
       if (this.pass) throw new Error("Stop recording before changing the microphone");
       this.closeMicrophone();
-      const handle: Input = await openInput(Tone.getContext(), device || undefined, () => this.lost(handle));
+      const handle: Input = await this.openInputFn(device || undefined, () => this.lost(handle));
       this.input = { device, handle };
       return handle;
     });
@@ -379,12 +389,16 @@ export class AudioDeck {
 
   private lost(handle: Input): void {
     if (this.input?.handle !== handle) return;
+    this.monitorSeq++;
     this.monitoring = false;
     if (this.pass) {
       // Stopping finishes the take first: what was captured before the dropout is kept.
       this.host.stop();
       this.onProblem("The microphone disconnected. Everything up to that point was kept.");
-    } else this.closeMicrophone();
+    } else {
+      this.closeMicrophone();
+      this.host.changed();
+    }
   }
 
   closeMicrophone(): void {
@@ -395,9 +409,34 @@ export class AudioDeck {
 
   /** Hear the microphone through the speakers. The microphone stays open while this is on. */
   async setMonitor(on: boolean, device = ""): Promise<void> {
-    this.monitoring = on;
-    if (on) (await this.openMicrophone(device)).monitor(true);
-    else { this.input?.handle.monitor(false); this.closeMicrophone(); }
+    const seq = ++this.monitorSeq;
+    if (!on) {
+      this.monitoring = false;
+      this.input?.handle.monitor(false);
+      this.closeMicrophone();
+      this.host.changed();
+      return;
+    }
+    this.monitoring = true;
+    this.host.changed();
+    let handle: Input;
+    try {
+      handle = await this.openMicrophone(device);
+    } catch (error) {
+      if (this.monitorSeq === seq) {
+        this.monitoring = false;
+        this.host.changed();
+      }
+      throw error;
+    }
+    if (!this.monitoring) {
+      handle.monitor(false);
+      if (this.input?.handle === handle) this.closeMicrophone();
+      return;
+    }
+    if (this.monitorSeq !== seq) return;
+    handle.monitor(true);
+    this.host.changed();
   }
 
   level(): number { return this.input?.handle.level() ?? 0; }

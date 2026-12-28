@@ -15,6 +15,9 @@ import { redactSecrets } from "../shared/redact.ts";
 import { sanitizeCliBlock, sanitizeCliText } from "../shared/sanitize.ts";
 
 export const MCP_SERVER = "omnisynth";
+/** Fail-closed OpenCode policy: deny all built-in tools (bash/read/write/edit/webfetch) and allow only OmniSynth MCP tools. */
+export const OPENCODE_PERMISSION_POLICY = JSON.stringify({ "*": "deny", [`${MCP_SERVER}_*`]: "allow" });
+export const OPENCODE_CONFIG_LOCKDOWN = JSON.stringify({ permission: { "*": "deny", [`${MCP_SERVER}_*`]: "allow" } });
 const TOKEN_ENV = "OMNISYNTH_AGENT_TOKEN";
 const MAX_LINE_CHARS = 32 * 1024 * 1024;
 const MAX_REPLY_CHARS = 200_000;
@@ -52,7 +55,9 @@ const record = (value: unknown): Json => value && typeof value === "object" && !
 const string = (value: unknown): string => typeof value === "string" ? value : "";
 
 /** Markers of a parent agent session, unrelated OmniSynth/Ditto/OpenRouter credentials, and loader/TLS/agent-config hijack hooks. */
-const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION|SHELL|SHELL_PREFIX)|CLAUDE_SETTINGS_PATH|OPENCODE_PERMISSION|OPENCODE_CONFIG(?:_CONTENT|_DIR)?|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|BASHOPTS|BASH_FUNC_.*|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|XDG_(?:CONFIG_HOME|DATA_HOME|CONFIG_DIRS|DATA_DIRS|STATE_HOME|CACHE_HOME))$/i;
+const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION|SHELL|SHELL_PREFIX|TMPDIR|EXTRA_BODY)|CLAUDE_SETTINGS_PATH|CLAUDE_ENV_FILE|ANTHROPIC_CUSTOM_HEADERS|CODEX_SQLITE_HOME|OPENCODE_PERMISSION|OPENCODE_CONFIG(?:_CONTENT|_DIR)?|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|BASHOPTS|BASH_FUNC_.*|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|XDG_(?:CONFIG_HOME|DATA_HOME|CONFIG_DIRS|DATA_DIRS|STATE_HOME|CACHE_HOME))$/i;
+
+const AGENT_SECRET_ENV_RE = /(?:^|_)(?:API_?KEYS?|AUTH_?TOKENS?|ACCESS_?TOKENS?|SECRETS?|PASS(?:WD|WORD)?S?|PASSPHRASES?|CREDENTIALS?|PRIVATE_?KEYS?|PRIV_?KEYS?|TOKENS?|KEYS?|PAT|JWT|COOKIES?|BEARER|AUTHORIZATION)(?:_|$)/i;
 
 const PROXY_ENV_KEY_RE = /^(?:HTTP|HTTPS|ALL)_PROXY$/i;
 const LOOPBACK_NO_PROXY_ENTRIES = ["127.0.0.1", "localhost", "::1"] as const;
@@ -91,6 +96,12 @@ export function agentEnvironment(base: NodeJS.ProcessEnv, instance: AgentInstanc
   }
   const home = DRIVER_INFO[instance.driver].homeEnv;
   if (home && instance.config.homePath) env[home] = instance.config.homePath;
+  if (instance.driver === "opencode") {
+    // Lock down OpenCode v1 (OPENCODE_PERMISSION) and v2 (OPENCODE_CONFIG_CONTENT) so built-in
+    // shell/file/web tools cannot auto-execute outside OmniSynth's MCP server.
+    env.OPENCODE_PERMISSION = OPENCODE_PERMISSION_POLICY;
+    env.OPENCODE_CONFIG_CONTENT = OPENCODE_CONFIG_LOCKDOWN;
+  }
   if (Object.keys(env).some((name) => PROXY_ENV_KEY_RE.test(name) && Boolean(env[name]?.trim()))) {
     const merged = appendLoopbackNoProxy(env.NO_PROXY || env.no_proxy);
     env.NO_PROXY = merged;
@@ -98,6 +109,21 @@ export function agentEnvironment(base: NodeJS.ProcessEnv, instance: AgentInstanc
   }
   if (token) env[TOKEN_ENV] = token;
   return env;
+}
+
+/** Collect runtime and inherited provider credential values so diagnostics never leak opaque keys across IPC. */
+export function collectAgentSecrets(launch: Pick<AgentLaunch, "instance" | "env" | "token">): string[] {
+  const secrets: string[] = [];
+  if (launch.token) secrets.push(launch.token);
+  const allowed = DRIVER_ENV_ALLOW[launch.instance.driver];
+  if (allowed) {
+    for (const [name, value] of Object.entries(launch.env)) {
+      if (!value || value.length < 6) continue;
+      if (INHERITED.test(name)) continue;
+      if (allowed.test(name) && AGENT_SECRET_ENV_RE.test(name)) secrets.push(value);
+    }
+  }
+  return secrets;
 }
 
 function validatedModel(model: string | undefined): string | undefined {
@@ -465,7 +491,7 @@ function streamTurn(
   return new Promise((resolve, reject) => {
     let last = "";
     let errors = "";
-    const fail = (detail: string) => reject(new Error(explainFailure(launch.instance, detail, [launch.token])));
+    const fail = (detail: string) => reject(new Error(explainFailure(launch.instance, detail, collectAgentSecrets(launch))));
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => { errors = (errors + chunk).slice(-4000); });
     child.on("error", (error) => fail(error.message));
@@ -521,6 +547,11 @@ function runCodex(launch: AgentLaunch, dir: string, start: Start): Promise<strin
 /** Agent Client Protocol over stdio: https://agentclientprotocol.com */
 async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<string> {
   const { instance } = launch;
+  if (instance.driver === "opencode") {
+    // Also write project-local opencode.json in the ephemeral cwd so daemon-mode OpenCode sessions
+    // evaluate the same fail-closed permission lockdown even when the server predates our child env.
+    writeFileSync(join(dir, "opencode.json"), OPENCODE_CONFIG_LOCKDOWN, { mode: 0o600 });
+  }
   const child = start(instance.driver === "acp" ? instance.config.commandArgs ?? [] : ["acp"]);
   const waiting = new Map<number, { resolve: (value: Json) => void; reject: (error: Error) => void }>();
   const calls = new Map<string, Json>();
@@ -544,7 +575,7 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
     if (child.stdin.destroyed || child.stdin.writableEnded) return;
     child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`);
   };
-  const failAll = (detail: string) => { for (const { reject } of waiting.values()) reject(new Error(explainFailure(instance, detail, [launch.token]))); waiting.clear(); };
+  const failAll = (detail: string) => { for (const { reject } of waiting.values()) reject(new Error(explainFailure(instance, detail, collectAgentSecrets(launch)))); waiting.clear(); };
   const call = (method: string, params: Json, timeoutMs?: number) => new Promise<Json>((resolve, reject) => {
     const id = ++nextId;
     waiting.set(id, { resolve, reject });
@@ -602,7 +633,7 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
     if (typeof rpc.id === "number" && rpc.method === undefined) {
       const pending = waiting.get(rpc.id);
       waiting.delete(rpc.id);
-      if (rpc.error) pending?.reject(new Error(explainFailure(instance, string(record(rpc.error).message) || JSON.stringify(rpc.error), [launch.token])));
+      if (rpc.error) pending?.reject(new Error(explainFailure(instance, string(record(rpc.error).message) || JSON.stringify(rpc.error), collectAgentSecrets(launch))));
       else pending?.resolve(record(rpc.result));
       return;
     }

@@ -23642,6 +23642,104 @@ test("Pass 176: mergeLoginEnv cross-provider isolation, packaged env/BASH_FUNC/s
   assert.match(secretsSrc, /err instanceof FileTooLargeError/);
 });
 
+test("Pass 178: CSS blob:#fragment guards block space-before-# bypasses and SCRUBBED_PACKAGED_ENV_VARS covers new agent hook/header/db vars", async () => {
+  const { assertSafeCssDataImages } = await import("../../shared/graphics-budget.ts");
+  // Space-before-# variants in quoted, single-quoted, leading-space, and escaped-space unquoted CSS blob: URLs must throw.
+  for (const bad of [
+    'background-image: url("blob:http://127.0.0.1:8080/11111111-1111-1111-1111-111111111111 #svgView(transform(scale(100)))")',
+    "background-image: url('blob:http://127.0.0.1:8080/11111111-1111-1111-1111-111111111111   #f')",
+    'filter: url("  blob:http://127.0.0.1:8080/11111111-1111-1111-1111-111111111111 #blur")',
+    'background-image: url(blob:http://127.0.0.1:8080/11111111-1111-1111-1111-111111111111\\20 #svgView(transform(scale(100))))',
+    'background-image: url("blob:http://127.0.0.1:8080/11111111-1111-1111-1111-111111111111)#f")',
+  ]) {
+    assert.throws(() => assertSafeCssDataImages(bad), /#fragment/i, `expected rejection for: ${bad}`);
+  }
+  // Benign CSS with a hex color after a closed blob: URL must remain allowed.
+  for (const good of [
+    'background: url("blob:http://127.0.0.1:8080/11111111-1111-1111-1111-111111111111") #fff;',
+    "background: url('blob:http://127.0.0.1:8080/11111111-1111-1111-1111-111111111111') #112233;",
+    "background: url(blob:http://127.0.0.1:8080/11111111-1111-1111-1111-111111111111) #fff;",
+    'background-image: image-set("blob:http://127.0.0.1:8080/11111111-1111-1111-1111-111111111111" 1x), linear-gradient(#000, #fff);',
+  ]) {
+    assert.doesNotThrow(() => assertSafeCssDataImages(good), `expected benign CSS to pass: ${good}`);
+  }
+
+  // CLI render-host initScript() must reject space-before-# blob: URLs inside <style> while allowing benign hex colors.
+  const initJs = initScript(1);
+  let textContentVal = "";
+  class FakeNode {
+    get textContent() { return textContentVal; }
+    set textContent(v: string) { textContentVal = v; }
+    get parentElement() { return null; }
+    get parentNode() { return null; }
+    get firstChild() { return null; }
+    get nextSibling() { return null; }
+    get nodeType() { return 1; }
+  }
+  class FakeElement extends FakeNode {
+    get tagName() { return "STYLE"; }
+    get localName() { return "style"; }
+  }
+  class FakeHtmlElement extends FakeElement {}
+  class FakeStyleElement extends FakeHtmlElement {}
+  const sandboxGlobal: Record<string, unknown> = {
+    Node: FakeNode,
+    Element: FakeElement,
+    HTMLElement: FakeHtmlElement,
+    HTMLStyleElement: FakeStyleElement,
+    Math,
+    Object,
+    Array,
+    String,
+    Number,
+    Reflect,
+    Error,
+    TypeError,
+    RegExp,
+    Set,
+    Map,
+    WeakSet,
+    WeakMap,
+    Promise,
+    Symbol,
+  };
+  sandboxGlobal.globalThis = sandboxGlobal;
+  sandboxGlobal.window = sandboxGlobal;
+  sandboxGlobal.self = sandboxGlobal;
+  vm.runInNewContext(initJs, sandboxGlobal);
+  const styleEl = new FakeStyleElement();
+  assert.throws(
+    () => { styleEl.textContent = 'div { background: url("blob:http://127.0.0.1/x #svgView(transform(scale(100)))"); }'; },
+    /#fragment/i,
+  );
+  assert.throws(
+    () => { styleEl.textContent = "div { filter: url('blob:http://127.0.0.1/x   #f'); }"; },
+    /#fragment/i,
+  );
+  assert.throws(
+    () => { styleEl.textContent = "div { background: url(blob:http://127.0.0.1/x #svgView(transform(scale(100)))); }"; },
+    /#fragment/i,
+  );
+  assert.doesNotThrow(() => {
+    styleEl.textContent = 'div { background: url("blob:http://127.0.0.1/x") #fff; }';
+  });
+  assert.doesNotThrow(() => {
+    styleEl.textContent = "div { background: url(blob:http://127.0.0.1/x) #fff; }";
+  });
+
+  // SCRUBBED_PACKAGED_ENV_VARS covers newly blocked agent hook/header/tmpdir/db-path vars.
+  const { SCRUBBED_PACKAGED_ENV_VARS } = await import("../../electron/ipc-guard.ts");
+  for (const key of [
+    "CLAUDE_ENV_FILE",
+    "CLAUDE_CODE_TMPDIR",
+    "CLAUDE_CODE_EXTRA_BODY",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "CODEX_SQLITE_HOME",
+  ]) {
+    assert.ok(SCRUBBED_PACKAGED_ENV_VARS.includes(key), `SCRUBBED_PACKAGED_ENV_VARS must include ${key}`);
+  }
+});
+
 
 
 

@@ -10,6 +10,7 @@ import { parseTuning, retuneSong, type TuningChange } from "../shared/tuning.ts"
 import { registerLibraryPatches } from "../src/library/register.ts";
 import { INSTRUMENT_PRESETS, SYNTH_TYPES } from "../src/engine/presets.ts";
 import { fetchChannels, invokeRender, openRenderHost, type RenderHost } from "./browser.ts";
+import { mixNotes, readPartLevels, type MixNotes, type PartLevel } from "./mix-notes.ts";
 import { applyFades, clampFiniteSample, integratedLoudness, round, samplePeak, toDb } from "./dsp.ts";
 import { isPackagedBundledCli } from "./env.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
@@ -485,6 +486,8 @@ export interface RenderOptions {
   maxPolyphony?: number;
   /** Wall-clock limit for one render in ms (default 5 min + 6× the audio length). */
   timeoutMs?: number;
+  /** Also say what a producer should fix in the mix (see mix-notes.ts). */
+  mixNotes?: boolean;
   host?: RenderHost;
   log?: (m: string) => void;
 }
@@ -583,6 +586,7 @@ export interface RenderReport {
   output?: FileReport;
   stems?: Array<FileReport & { orbit: number; events: number }>;
   /** What the mix chain did, per orbit and on the master. */
+  mixNotes?: MixNotes;
   mix?: { source: "--mix" | "@mix" | "--mono-below"; orbits: Record<string, string[]>; master: string[] };
   cache: { hits: number; misses: number; failures: string[]; cacheWarnings: string[] };
   logs?: string[];
@@ -782,7 +786,14 @@ export function validateStrudelResult(raw: unknown, sampleRate: number): Strudel
   };
 }
 
-export function validateToneResult(raw: unknown, sampleRate: number): { ok: boolean; error: string | null; frames: number; totalBars?: number; logs: string[] } {
+export interface LostNotes { id: string; count: number }
+
+function readLostNotes(raw: unknown): LostNotes[] {
+  return (Array.isArray(raw) ? raw : []).slice(0, MAX_TRACKS).flatMap((item: Partial<LostNotes> | null) =>
+    item && typeof item.id === "string" && Number.isSafeInteger(item.count) && item.count! > 0 ? [{ id: sanitizeCliText(item.id, 128), count: item.count! }] : []);
+}
+
+export function validateToneResult(raw: unknown, sampleRate: number): { ok: boolean; error: string | null; frames: number; totalBars?: number; parts?: PartLevel[]; lost?: LostNotes[]; logs: string[] } {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("render page returned an invalid Tone result object");
   }
@@ -803,7 +814,7 @@ export function validateToneResult(raw: unknown, sampleRate: number): { ok: bool
     throw new Error(`render page returned invalid Tone frame count ${JSON.stringify(r.frames)} (expected 1..${maxFrames})`);
   }
   const totalBars = typeof r.totalBars === "number" && Number.isFinite(r.totalBars) && r.totalBars >= 0 ? r.totalBars : undefined;
-  return { ok: true, error: null, frames: r.frames, totalBars, logs };
+  return { ok: true, error: null, frames: r.frames, totalBars, ...(r.parts === undefined ? {} : { parts: readPartLevels(r.parts) }), ...(r.lost === undefined ? {} : { lost: readLostNotes(r.lost) }), logs };
 }
 
 export function stemPath(out: string, orbit: number): string {
@@ -1125,6 +1136,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
         monoBelow(mix, sampleRate, opts.monoBelow);
         mixDone.master.push(`mono below ${opts.monoBelow} Hz (--mono-below)`);
       }
+      const notes = opts.mixNotes ? mixNotes(mix, sampleRate, [], "strudel") : undefined;
       const finished = finish(mix, sampleRate, opts.out, opts);
       const output = finished.report;
       const stems: RenderReport["stems"] = [];
@@ -1170,6 +1182,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
         output,
         ...(opts.stems ? { stems } : {}),
         ...(mixConfig || opts.monoBelow ? { mix: mixDone } : {}),
+        ...(notes ? { mixNotes: notes } : {}),
         cache: cache(),
         logs,
         renderMs: Date.now() - started,
@@ -1180,7 +1193,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
     const toneOpts = { ...opts, seconds: total };
     const toneDeadlineMs = Date.now() + watchdogBudgetMs(toneOpts);
     const rawTone = await withWatchdog(
-      invokeRender(host.page, "renderTone", { id: "tone", song, seconds: total, sampleRate, seed }),
+      invokeRender(host.page, "renderTone", { id: "tone", song, seconds: total, sampleRate, seed, ...(opts.mixNotes ? { parts: true } : {}) }),
       toneOpts,
       "Tone render",
       host,
@@ -1199,8 +1212,11 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
       monoBelow(mix, sampleRate, opts.monoBelow);
       toneMix!.master.push(`mono below ${opts.monoBelow} Hz (--mono-below)`);
     }
+    const notes = opts.mixNotes ? mixNotes(mix, sampleRate, r.parts) : undefined;
     const output = finish(mix, sampleRate, opts.out, opts).report;
-    return { ok: true, engine: "tone", input: input.source, seed, bpm: song.bpm, ...(start ? { start } : {}), sections: length.sections, output, ...(toneMix ? { mix: toneMix } : {}), cache: cache(), logs: r.logs, renderMs: Date.now() - started };
+    return { ok: true, engine: "tone", input: input.source, seed, bpm: song.bpm, ...(start ? { start } : {}), sections: length.sections, output, ...(toneMix ? { mix: toneMix } : {}), ...(notes ? { mixNotes: notes } : {}),
+      ...(r.lost?.length ? { skippedVoices: r.lost.reduce((sum, part) => sum + part.count, 0), dropped: r.lost.map((part) => ({ sound: part.id, count: part.count, reason: "the song is over an audio limit for one render" })) } : {}),
+      cache: cache(), logs: r.logs, renderMs: Date.now() - started };
   } finally {
     if (!opts.host) await host.close();
   }

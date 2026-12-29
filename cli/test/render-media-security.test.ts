@@ -3333,6 +3333,12 @@ test("Pass 92: SVG inspector blocks CSS `all` shorthand declarations in style at
   }
 });
 
+
+test("a Tone result reports the notes a render had no room for, and ignores malformed counts", () => {
+  const result = validateToneResult({ ok: true, frames: 10, logs: [], lost: [{ id: "piano", count: 3 }, { id: "x", count: -1 }, null, { id: 4, count: 1 }] }, 48000);
+  assert.deepEqual(result.lost, [{ id: "piano", count: 3 }]);
+});
+
 test("Pass 190: validateSong blocks non-array patchFx budget bypass & prototype keys, renderInput pre-validates Tone songs, and CLI sanitizers strip BiDi/forged lines", async () => {
   // 1. Non-array patchFx (false / {} / 0) must not bypass custom/builtin preset effect & worklet budgets in validateSong().
   for (const badPatchFx of [false, {}, 0, "[]"]) {

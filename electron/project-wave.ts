@@ -5,6 +5,8 @@ import { app, dialog, type BrowserWindow } from "electron";
 import { resolveTrustedWindowsSystemRoot } from "../cli/env";
 import { writeOutputFileAtomic } from "../cli/fs-safe";
 import { normalizeLoudness } from "../cli/dsp";
+import { formatMixNotes, type MixNotes } from "../cli/mix-notes";
+import type { MixCheckResult } from "../shared/ipc";
 import {
   EXPORT_RATE,
   MAX_EXPORT_PARTS,
@@ -113,29 +115,122 @@ function rendererEnv(dir: string): NodeJS.ProcessEnv {
 }
 
 /** Render in a separate process with no access to the network or the person's environment. */
-async function runRenderer(args: string[], dir: string, stopped: () => boolean, timeoutMs = MAX_RENDER_STEP_MS): Promise<void> {
+async function runRenderer(args: string[], dir: string, stopped: () => boolean, timeoutMs = MAX_RENDER_STEP_MS): Promise<string> {
   if (!(timeoutMs > 0)) throw Error("Export timed out.");
   const env = rendererEnv(dir);
   args.forEach((arg, i) => { env["OMNISYNTH_CLI_ARG_" + i] = arg; });
   env.OMNISYNTH_CLI_ARGC = String(args.length);
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<string>((resolve, reject) => {
     if (stopped()) { reject(Error("Export cancelled.")); return; }
     const child = execFile(
       process.execPath,
       [...(app.isPackaged ? [] : [app.getAppPath()]), "--omnisynth-cli"],
       { env, cwd: dir, timeout: Math.max(1, Math.min(MAX_RENDER_STEP_MS, Math.floor(timeoutMs))), maxBuffer: 4 * 1024 * 1024 },
-      (err, _stdout, stderr) => {
+      (err, stdout, stderr) => {
         if (activeChild === child) activeChild = null;
         // The command line says nothing useful; the renderer's last word does.
         if (err) {
           const reason = String(stderr).split("\n").filter((line) => /^omnisynth: (?!rendering |page error: Render host)/.test(line)).at(-1)?.slice(11, 211).trim();
           reject(Error(reason || (err.killed ? "It took too long." : `The renderer stopped (${err.signal ?? err.code ?? "unknown"}).`)));
         }
-        else resolve();
+        else resolve(String(stdout));
       },
     );
     activeChild = child;
   });
+}
+
+interface LossyReport { skippedVoices?: number; dropped?: Array<{ sound?: unknown }>; cache?: { failures?: unknown[] } }
+
+/** An export with notes missing is not the song. Say which parts, rather than saving it. */
+export function assertNothingLost(report: LossyReport, song: unknown): void {
+  if (report.cache?.failures?.length) throw Error("Some sounds in this song could not be loaded, so they would be missing. Nothing was saved. Check your connection, then try again.");
+  if (!report.skippedVoices) return;
+  const tracks = (song as { tracks?: Array<{ id?: unknown; name?: unknown }> } | null)?.tracks;
+  const names = (report.dropped ?? []).map(({ sound }) => {
+    const track = Array.isArray(tracks) ? tracks.find((item) => item?.id === sound) : undefined;
+    return String(track?.name ?? sound).slice(0, 40);
+  });
+  const shown = names.slice(0, 3).join(", ") + (names.length > 3 ? ` and ${names.length - 3} more` : "");
+  throw Error(`This song is too big to export in one go: ${report.skippedVoices} notes would be missing${shown ? ` (${shown})` : ""}. Nothing was saved. Remove a reverb or a busy part, or shorten the song, then try again.`);
+}
+
+/** A mix with a silent part measures and sounds different, so it is not judged. */
+export const soundsMissing = (report: LossyReport): boolean => !!(report.skippedVoices || report.dropped?.length || report.cache?.failures?.length);
+
+const MAX_CHECK_SECONDS = 60;
+const MAX_CHECK_MS = 60_000;
+const CLIP_SECONDS = 16;
+/** The mix check in progress, so an export the artist asks for waits a moment instead of failing. */
+let checking: Promise<unknown> = Promise.resolve();
+
+/**
+ * Render part of the song where nobody hears it and say how the mix measures.
+ * Nothing is written outside a private folder that is removed again.
+ */
+export async function checkMix(parent: BrowserWindow, raw: unknown): Promise<MixCheckResult> {
+  const { song, engine, seconds } = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  if (typeof song !== "string" || Buffer.byteLength(song) > MAX_SONG_JSON_BYTES) throw Error("Expected a project up to 16 MiB.");
+  if (engine !== "tone" && engine !== "strudel") throw Error("Choose tone or strudel.");
+  if (typeof seconds !== "number" || !(seconds >= 1) || seconds > MAX_CHECK_SECONDS) throw Error(`Check 1–${MAX_CHECK_SECONDS} seconds.`);
+  const parsed = JSON.parse(song) as { version?: unknown; tracks?: unknown };
+  if (parsed?.version !== 3 || !Array.isArray(parsed.tracks)) throw Error("Expected a version 3 project.");
+  if (rendering) throw Error("Another export is running.");
+  rendering = true;
+  const run = (async () => {
+    // Without a folder there is nothing to clean up, but later exports must not stay blocked.
+    const dir = await createPrivateWaveWorkDir().catch((error: unknown) => { rendering = false; throw error; });
+    activeTempDir = dir;
+    let aborted = false;
+    const stopped = () => aborted || parent.isDestroyed();
+    const onParentClosed = () => { aborted = true; void terminateChildAndWait(activeChild); };
+    parent.once("closed", onParentClosed);
+    activeAbort = () => { aborted = true; };
+    try {
+      const input = join(dir, "check.omnisynth.json"), output = join(dir, "check.wav");
+      await writeFile(input, song, { mode: 0o600 });
+      const report = JSON.parse(await runRenderer(["render", input, "--engine", engine, "--out", output, "--offline", "--seed", "11", "--bit-depth", "32",
+        "--seconds", seconds.toFixed(3), "--mix-notes", "--json", "--quiet"], dir, stopped, MAX_CHECK_MS)) as LossyReport & { mixNotes?: MixNotes };
+      if (!report.mixNotes) throw Error("The mix could not be measured.");
+      if (soundsMissing(report)) throw Error("Some sounds in this song did not play, so the mix was not checked.");
+      const { channels, sampleRate } = decodeWav(readRegularFileBounded(output, 256 * 1024 * 1024, { noFollow: true, noFollowAncestors: true }));
+      return {
+        notes: formatMixNotes(report.mixNotes),
+        issues: report.mixNotes.issues.length,
+        lufs: report.mixNotes.lufs,
+        clip: Buffer.from(encodeWav([loudestStretch(channels, sampleRate, CLIP_SECONDS)], sampleRate, 16)).toString("base64"),
+      };
+    } finally {
+      parent.removeListener("closed", onParentClosed);
+      activeAbort = null;
+      const leftover = activeChild;
+      activeChild = null;
+      await terminateChildAndWait(leftover);
+      if (activeTempDir === dir) activeTempDir = null;
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      rendering = false;
+    }
+  })();
+  checking = run.catch(() => undefined);
+  return run;
+}
+
+/** The loudest `seconds` of the mix in mono, brought up to a level a listening model expects. */
+export function loudestStretch(channels: Float32Array[], sampleRate: number, seconds: number): Float32Array {
+  const left = channels[0], right = channels[1] ?? channels[0];
+  const mono = Float32Array.from(left, (value, i) => (value + right[i]) / 2);
+  const size = Math.min(mono.length, Math.round(seconds * sampleRate));
+  let from = 0, best = -1;
+  for (let start = 0; start + size <= mono.length; start += sampleRate) {
+    let energy = 0;
+    for (let i = start; i < start + size; i += 7) energy += mono[i] ** 2;
+    if (energy > best) { best = energy; from = start; }
+  }
+  const clip = mono.slice(from, from + size);
+  let peak = 0;
+  for (const value of clip) peak = Math.max(peak, Math.abs(value));
+  if (peak > 0) for (let i = 0; i < clip.length; i++) clip[i] *= 0.9 / peak;
+  return clip;
 }
 
 /**
@@ -144,6 +239,7 @@ async function runRenderer(args: string[], dir: string, stopped: () => boolean, 
  * song's timeline and are added to it here.
  */
 export async function exportSong(parent: BrowserWindow, request: SongExport): Promise<string | null> {
+  await checking;
   if (rendering) throw Error("Another export is running.");
   rendering = true;
   try {
@@ -167,8 +263,9 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
         const remainingMs = assertExportBudget(deadline);
         const input = join(dir, `part-${id}.omnisynth.json`), output = join(dir, `part-${id}.wav`);
         await writeFile(input, JSON.stringify(song), { mode: 0o600 });
-        await runRenderer(["render", input, "--engine", "tone", "--out", output, "--offline", "--seed", "11", "--bit-depth", "32",
-          "--sample-rate", String(EXPORT_RATE), "--start", (PLAY_DELAY_SECONDS + masterLatency(song)).toFixed(6), "--seconds", request.seconds.toFixed(4)], dir, stopped, remainingMs);
+        const report = JSON.parse(await runRenderer(["render", input, "--engine", "tone", "--out", output, "--offline", "--seed", "11", "--bit-depth", "32",
+          "--sample-rate", String(EXPORT_RATE), "--start", (PLAY_DELAY_SECONDS + masterLatency(song)).toFixed(6), "--seconds", request.seconds.toFixed(4), "--json", "--quiet"], dir, stopped, remainingMs)) as LossyReport;
+        assertNothingLost(report, song);
         assertExportBudget(deadline);
         const { channels } = decodeWav(readRegularFileBounded(output, 1024 * 1024 * 1024, { noFollow: true, noFollowAncestors: true }));
         await rm(output, { force: true });
@@ -362,6 +459,7 @@ interface SongExport {
 // Use the bundled renderer with fixed arguments. Neither project data nor the
 // chosen destination belongs on a Chromium command line.
 export async function exportProjectWave(parent: BrowserWindow, json: string, cycles: number) {
+  await checking;
   if (rendering) throw Error("Another web export is running.");
   if (typeof json !== "string" || Buffer.byteLength(json) > 16 * 1024 * 1024) throw Error("Expected a project up to 16 MiB.");
   if (!Number.isInteger(cycles) || cycles < 1 || cycles > 256) throw Error("Choose 1–256 cycles.");
@@ -398,15 +496,17 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
       const output = join(dir, "song.wav");
       await writeFile(input, json, { mode: 0o600 });
       const args = ["render", input, "--engine", useCode ? "strudel" : "tone", "--out", output,
-        "--embed-project", "--offline", "--normalize", "-16", "--seed", "11"];
+        "--embed-project", "--offline", "--normalize", "-16", "--seed", "11", "--json", "--quiet"];
       if (useCode) args.push("--cycles", String(cycles));
+      let report: LossyReport;
       try {
-        await runRenderer(args, dir, () => aborted || parent.isDestroyed());
+        report = JSON.parse(await runRenderer(args, dir, () => aborted || parent.isDestroyed())) as LossyReport;
       } catch {
         if (aborted || parent.isDestroyed()) return false;
         throw Error("Offline render failed. Check the selected engine and local sounds, or try fewer cycles.");
       }
       if (aborted || parent.isDestroyed()) return false;
+      if (!useCode) assertNothingLost(report, JSON.parse(json));
       const wavBytes = readRegularFileBounded(output, 256 * 1024 * 1024, { noFollow: true, noFollowAncestors: true });
       writeOutputFileAtomic(dest.filePath, wavBytes, { mode: 0o600 });
       return true;

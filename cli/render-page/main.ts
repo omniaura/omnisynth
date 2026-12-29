@@ -1761,7 +1761,7 @@ function flushEnded(): void {
   }
 }
 
-async function renderDeterministically<T>(context: OfflineAudioContext, start: () => Promise<T>): Promise<T> {
+async function renderDeterministically<T>(context: OfflineAudioContext, start: () => Promise<T>, onPause?: () => void): Promise<T> {
   const quantum = 128 / context.sampleRate;
   const step = _MathMax(quantum, _MathRound(SUSPEND_EVERY_SECONDS / quantum) * quantum);
   const settle = async () => {
@@ -1776,6 +1776,7 @@ async function renderDeterministically<T>(context: OfflineAudioContext, start: (
         // Let already-posted `ended` events reach the queue, then apply them here.
         await settle();
         flushEnded();
+        onPause?.();
       } finally {
         if (_oacResume) {
           await (_ReflectApply(_oacResume, context, []) as Promise<void>);
@@ -2226,11 +2227,44 @@ async function renderStrudel(opts: {
 }
 
 // --- Tone (real OmniSynth engine on an offline context) ---
-async function renderTone(opts: { id: string; song: SongFile; seconds: number; sampleRate: number; seed: number }): Promise<{
+/** Edges of the part bands in Hz; the order matches PartLevel.power in cli/mix-notes.ts. */
+const PART_BANDS = [0, 20, 250, 2000, 5000, 20000];
+
+/** Listen to every part on its way to the master, so one render also says how loud and how bright each part is. */
+function tapParts(engine: AudioEngine, context: OfflineAudioContext) {
+  const taps = [...engine.tracks.values()].map((track) => {
+    const node = context.createAnalyser();
+    node.fftSize = 4096;
+    node.smoothingTimeConstant = 0;
+    Tone.connect(track.channel, node);
+    return { id: track.config.id, node, power: [0, 0, 0, 0, 0], peak: 0 };
+  });
+  const bins = new Float32Array(2048);
+  const wave = new Float32Array(4096);
+  const hz = context.sampleRate / 4096;
+  return {
+    sample() {
+      for (const tap of taps) {
+        tap.node.getFloatFrequencyData(bins);
+        tap.node.getFloatTimeDomainData(wave);
+        for (let i = 0; i < wave.length; i++) tap.peak = _MathMax(tap.peak, wave[i], -wave[i]);
+        for (let i = 0, band = 0; i < bins.length && i * hz < PART_BANDS[5]; i++) {
+          while (i * hz >= PART_BANDS[band + 1]) band++;
+          if (bins[i] > -200) tap.power[band] += 10 ** (bins[i] / 10);
+        }
+      }
+    },
+    levels: () => taps.map(({ id, power, peak }) => nullProto({ id, power, peak })),
+  };
+}
+
+async function renderTone(opts: { id: string; song: SongFile; seconds: number; sampleRate: number; seed: number; parts?: boolean }): Promise<{
   ok: boolean;
   error: string | null;
   frames?: number;
   totalBars?: number;
+  parts?: Array<{ id: string; power: number[]; peak: number }>;
+  lost?: Array<{ id: string; count: number }>;
   logs: string[];
 }> {
   logs.length = 0;
@@ -2265,12 +2299,13 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
     engine = new AudioEngine();
     await engine.importSong(opts.song);
     await _PromiseAll(reverbReady);
+    const taps = opts.parts ? tapParts(engine, raw) : null;
     await engine.play();
-    const buffer = await renderDeterministically(raw, () => context.render());
+    const buffer = await renderDeterministically(raw, () => context.render(), taps?.sample);
     const errors = engine.getState().tracks.length ? [] : ["song has no tracks"];
     const channels = [buffer.getChannelData(0), buffer.getChannelData(1)];
     storeResult(opts.id, { channels, sampleRate: opts.sampleRate });
-    return nullProto({ ok: errors.length === 0, error: errors[0] ?? null, frames: channels[0].length, totalBars: engine.totalBars, logs: _ReflectApply(_arraySlice, logs, []) as string[] });
+    return nullProto({ ok: errors.length === 0, error: errors[0] ?? null, frames: channels[0].length, totalBars: engine.totalBars, ...(taps ? { parts: taps.levels() } : {}), ...(engine.lostNotes.size ? { lost: [...engine.lostNotes].map(([id, count]) => ({ id, count })) } : {}), logs: _ReflectApply(_arraySlice, logs, []) as string[] });
   } catch (error) {
     return nullProto({ ok: false, error: error instanceof _Error ? error.message : _String(error), logs: _ReflectApply(_arraySlice, logs, []) as string[] });
   } finally {

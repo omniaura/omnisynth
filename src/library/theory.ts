@@ -139,6 +139,38 @@ export interface ArrangementTemplate {
 
 export const ARRANGEMENTS: ArrangementTemplate[] = [
   {
+    id: "hook-first",
+    genres: ["electronic", "melodic", "house", "deep-house", "pop", "edm", "progressive", "indie", "any"],
+    bpm: [90, 135],
+    notes: "The default for a finished song of about two minutes. Seven parts at most; sections differ by what is missing.",
+    sections: [
+      { id: "intro", name: "Intro", bars: 4, energy: 0.2, recipe: "Chords and one hat. Nothing else." },
+      { id: "groove", name: "Groove", bars: 8, energy: 0.55, recipe: "Kick, backbeat, hat, bass, chords. No hook yet; bass leaves the kick alone." },
+      { id: "lift", name: "Lift", bars: 4, energy: 0.35, recipe: "Drums and bass out. Chords, pad and a thinned hint of the hook; open a filter over the four bars." },
+      { id: "drop", name: "Drop", bars: 8, energy: 0.9, recipe: "The groove plus the whole hook, up front. One crash on bar 1." },
+      { id: "strip", name: "Strip", bars: 8, energy: 0.5, recipe: "Hook out, backbeat out. Kick, hat, bass, chords." },
+      { id: "bare", name: "Bare", bars: 4, energy: 0.2, recipe: "Bass and hook alone, or chords and hook. The emptiest moment, right before the biggest." },
+      { id: "drop2", name: "Drop 2", bars: 8, energy: 1, recipe: "Everything, with the hook changed (an octave up or a few steps late) and a quiet answer in its gaps." },
+      { id: "outro", name: "Outro", bars: 4, energy: 0.2, recipe: "Chords and pad, ringing out." },
+    ],
+    arrangement: ["intro", "groove", "lift", "drop", "strip", "bare", "drop2", "outro"],
+  },
+  {
+    id: "trap-song",
+    genres: ["trap", "rap", "hip-hop", "rage", "plugg", "drill", "melodic-trap"],
+    bpm: [130, 165],
+    notes: "Four to six parts with room for a voice. The hook comes early and the verses are emptier than the hook.",
+    sections: [
+      { id: "intro", name: "Intro", bars: 4, energy: 0.3, recipe: "The melody alone, or filtered with a pad. Silence on the last beat." },
+      { id: "hook", name: "Hook", bars: 8, energy: 1, recipe: "Melody, 808, tight kick with the 808, snare on beat 3, hats with one or two rolls. An end-of-phrase 808 slide in bars 4 and 8." },
+      { id: "verse", name: "Verse", bars: 16, energy: 0.6, recipe: "Take the melody's top layer or half its notes away. Same 808 idea with fewer notes; drums stop for the last bar of each 8." },
+      { id: "hook2", name: "Hook 2", bars: 8, energy: 1, recipe: "The hook with a quiet counter-melody in the gaps, or the melody an octave up." },
+      { id: "bridge", name: "Bridge", bars: 8, energy: 0.35, recipe: "No drums for four bars: melody and pad, then 808 and hats creep back." },
+      { id: "outro", name: "Outro", bars: 4, energy: 0.3, recipe: "Melody and pad." },
+    ],
+    arrangement: ["intro", "hook", "verse", "hook2", "bridge", "hook2", "outro"],
+  },
+  {
     id: "club-abab",
     genres: ["house", "techno", "tech-house", "trance"],
     bpm: [120, 140],
@@ -170,7 +202,7 @@ export const ARRANGEMENTS: ArrangementTemplate[] = [
   },
   {
     id: "bass-140",
-    genres: ["dubstep", "riddim", "halftime", "trap"],
+    genres: ["dubstep", "riddim", "halftime"],
     bpm: [136, 150],
     notes: "Drop at bar 32 (~0:55 @140). Drops are three 8-bar statements of the bass idea, each developing.",
     sections: [

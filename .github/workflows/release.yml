@@ -45,7 +45,8 @@ jobs:
   package:
     needs: plan
     if: needs.plan.outputs.version != ''
-    runs-on: macos-15
+    # Set the repository variable to macos-15-xlarge for GitHub's paid Apple silicon Macs.
+    runs-on: ${{ vars.OMNISYNTH_RELEASE_MAC || 'macos-15' }}
     environment: omnisynth-release
     timeout-minutes: 60
     permissions:

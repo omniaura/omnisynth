@@ -194,6 +194,8 @@ export interface MixCheckResult {
   notes: string;
   /** How many measurable problems the notes list. */
   issues: number;
+  /** Integrated loudness, or null for silence. */
+  lufs: number | null;
   /** The loudest stretch as a base64 mono WAV, for a model that can listen. */
   clip: string;
 }

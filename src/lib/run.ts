@@ -1,7 +1,7 @@
 import { createRunHandle, orchestrate, DEFAULT_ORCHESTRATE_MODEL, type RunEvent, type RunHandle } from "../agent/orchestrate";
 import { attachmentsForProducer, audioIsSendable, hearsAudio, isAudioRejected, perceive, DEFAULT_PERCEIVE_MODEL } from "../agent/perceive";
 import { produceWithAgent } from "../agent/agent-run";
-import { MixCheck, type Listener } from "../agent/mix-check";
+import { MixCheck, raiseMaster, type Listener } from "../agent/mix-check";
 import { isAgentProviderId } from "../../shared/agents";
 import { bridge, detectProviders } from "../agent/client";
 import { engine } from "../engine/engine";
@@ -11,6 +11,7 @@ import { chooseStarter } from "../library/starters";
 import { checkableSong, playStarter } from "../agent/tools";
 import { toolContext } from "./songs";
 import { projectHistory } from "./history";
+import { editTone } from "./tone-history";
 import { autoTitle, TITLE_NOTE } from "./song-title";
 import { chats } from "./chats";
 import { conversation } from "./conversation";
@@ -293,6 +294,7 @@ export async function runGenerate(input?: {
       onStatus: (text) => onEvent({ type: "status", text }),
       onRequest: (id) => { handle.requestId = id; },
       cancelled: () => handle.cancelled,
+      raise: (db) => editTone(() => engine.setMasterFx(raiseMaster(engine.exportSong("").masterFx ?? [], db))),
     });
     const shared = { mixCheck, provider: provider as ProviderId, model, prompt, ctx: toolContext, onEvent, handle, history, allowHistory: !input, onMessages: conversation.messages };
     if (agent) summary = await produceWithAgent({ ...shared, note: turnNote(), brief, attachments });

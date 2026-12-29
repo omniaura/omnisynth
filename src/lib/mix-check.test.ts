@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ChatRequest, MixCheckRequest, MixCheckResult } from "../../shared/ipc";
 import type { SongFile } from "../engine/engine";
-import { fullestSection, MixCheck, mixCheckRequest } from "../agent/mix-check";
+import { fullestSection, MixCheck, mixCheckRequest, raiseMaster } from "../agent/mix-check";
 import { writingIssues } from "../agent/writing-check";
 import { isPassingFault } from "../agent/orchestrate";
 import { executeTool } from "../agent/tools";
@@ -29,7 +29,7 @@ async function withDesktop(answers: Array<Partial<MixCheckResult> | Error>, hear
       seen.checks.push(request);
       const answer = answers.shift() ?? { issues: 0 };
       if (answer instanceof Error) throw answer;
-      return { notes: "notes", issues: 0, clip: "AAAA", ...answer };
+      return { notes: "notes", issues: 0, lufs: -15, clip: "AAAA", ...answer };
     } },
     inference: { chat: async (request: ChatRequest) => { seen.chats.push(request); return { message: { role: "assistant", content: heard } }; } },
   } };
@@ -141,4 +141,17 @@ test("one call says which parts play where, keeps written variations, and change
 test("only a service that is briefly away is asked again", () => {
   assert.ok(isPassingFault(new Error("ditto some-model: HTTP 503 - server is draining for deploy; retry shortly")));
   for (const text of ["ditto some-model: HTTP 402 - no credits", "ditto some-model: HTTP 400 - said HTTP 503", "cancelled"]) assert.ok(!isPassingFault(new Error(text)), text);
+});
+
+test("a song that ends up too quiet is raised into its limiter, and a loud one is left alone", async () => {
+  for (const [lufs, expected] of [[-20, [5]], [-15, []]] as const) await withDesktop([{ issues: 0, lufs }], "FINISHED", async () => {
+    const raised: number[] = [];
+    const check = new MixCheck({ song, newSong: true, prompt: "", raise: (db) => raised.push(db) });
+    check.edited();
+    assert.equal(await check.beforeDone(), null);
+    assert.deepEqual(raised, expected);
+  });
+  const chain = [{ type: "eq" }, { type: "limiter", threshold: -2 }] as never;
+  assert.deepEqual(raiseMaster(chain, 4), [{ type: "eq" }, { type: "gain", gain: 1.58 }, { type: "limiter", threshold: -2 }]);
+  assert.deepEqual(raiseMaster([], 30), [{ type: "gain", gain: 2 }, { type: "limiter", threshold: -1 }]);
 });

@@ -3,6 +3,8 @@ import { errorMessage } from "../../shared/errors";
 import { layout } from "../../shared/audio-track";
 import { songShape } from "../../shared/midi";
 import type { SongFile } from "../engine/engine";
+import { MAX_FX_PER_CHAIN } from "../engine/fx";
+import type { EffectConfig } from "../engine/presets";
 import { bridge, chat, newRequestId } from "./client";
 import { writingIssues } from "./writing-check";
 
@@ -78,7 +80,22 @@ export async function listenToMix(listener: Listener, clip: string, notes: strin
   return text.trim().slice(0, 1500);
 }
 
+/** Below this a finished song sounds weak beside any other. Producers often lose level while fixing balance. */
+const QUIET_LUFS = -17.5;
+const TARGET_LUFS = -15;
+
+/** The same master with more level into its final limiter, at most twice as much. */
+export function raiseMaster(chain: EffectConfig[], db: number): EffectConfig[] {
+  const gain = Math.round(Math.min(2, 10 ** (db / 20)) * 100) / 100;
+  const last = chain.at(-1)?.type === "limiter" ? chain.at(-1)! : { type: "limiter", threshold: -1 } as EffectConfig;
+  const rest = chain.at(-1)?.type === "limiter" ? chain.slice(0, -1) : chain;
+  // A full chain would lose its limiter, which matters more than the level.
+  return rest.length + 2 > MAX_FX_PER_CHAIN ? chain : [...rest, { type: "gain", gain } as EffectConfig, last];
+}
+
 export interface MixCheckOptions {
+  /** Raise a finished song that came out too quiet by this many dB. */
+  raise?: (db: number) => void;
   /** Read at each check, so it hears the song as it is then. */
   song: () => SongFile & { strudel?: { selected?: boolean } };
   /** The run is making a new song, so it is checked before it may finish. */
@@ -96,6 +113,7 @@ export class MixCheck {
   private listens = 0;
   private checks = 0;
   private issues = Infinity;
+  private lufs: number | null = null;
   constructor(private readonly opts: MixCheckOptions) {}
 
   /** A tool changed the song since the last check. */
@@ -114,6 +132,7 @@ export class MixCheck {
     const result = await desktop.files.checkMix(request);
     if (!result) throw new Error("the mix check is unavailable here");
     this.changed = false;
+    this.lufs = request.engine === "tone" ? result.lufs : null;
     let heard = "";
     if (listen && this.opts.listener && this.listens < MAX_LISTENS && !this.opts.cancelled?.()) {
       this.listens++;
@@ -144,7 +163,11 @@ export class MixCheck {
       this.issues = issues;
       const enough = good || (this.held > 0 && !worse);
       this.held = enough ? MAX_HELD_PASSES : this.held + 1;
-      if (enough || this.opts.cancelled?.()) return null;
+      if (this.opts.cancelled?.()) return null;
+      if (enough) {
+        if (this.lufs !== null && this.lufs < QUIET_LUFS) this.opts.raise?.(TARGET_LUFS - this.lufs);
+        return null;
+      }
       return `Not finished yet. The song was rendered and checked:\n\n${text}\n\nFix what matters with small edits, all in one turn and together with the next done call, keeping everything the artist asked for (skip a point that would undo a lo-fi, dark, mono or sparse sound they wanted).`;
     } catch (error) {
       if (this.opts.cancelled?.()) throw error;

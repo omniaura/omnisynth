@@ -192,6 +192,7 @@ export async function checkMix(parent: BrowserWindow, raw: unknown): Promise<Mix
       return {
         notes: formatMixNotes(report.mixNotes),
         issues: report.mixNotes.issues.length,
+        lufs: report.mixNotes.lufs,
         clip: Buffer.from(encodeWav([loudestStretch(channels, sampleRate, CLIP_SECONDS)], sampleRate, 16)).toString("base64"),
       };
     } finally {

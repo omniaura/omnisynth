@@ -198,7 +198,7 @@ On desktop, a project saves itself. The first sound creates a `.omnisynth` file 
 - **Save a copy** writes the song somewhere else. The open project stays where it is. ⌘S saves right away.
 - Recordings stay in OmniSynth on this computer, not in the project file.
 
-A shared song, library song or Ditto file gets a project file once you change it. The web studio does not save by itself. Use **Download project** there.
+A shared song, library song or Ditto file gets a project file once you change it. The web studio saves to your Ditto account instead. The public pages for shared songs keep nothing, so use **Download project** there.
 
 Use Publish to put a song on share.omnisynth.music under your Ditto name. Publishing again after a change updates that page and keeps its link, even if you rename the song. A saved copy is a separate song and gets its own page. If you published a song before OmniSynth kept track of its page, or on another computer, Publish lists your pages with the same title and asks which to update. **Get a link without publishing** copies a compressed snapshot instead (Share on the web). Open it on the web or paste it into File → Import Share Link (⇧⌘O). Play starts the selected engine. Check the source before running a stranger’s project. Open Visuals and press Run to start imported Hydra. Edits stay local until you publish or share again. Links include inactive code, comments and muted material. They cannot be revoked. Large projects need a file. Some messengers truncate long links. External samples are unavailable on the web.
 
@@ -221,7 +221,13 @@ omnisynth call import_project_link --args '{"confirm":true,"link":"https://share
 omnisynth call new_project --args '{"confirm":true}'
 ```
 
-Build the browser editor and both isolated frames with `bun run build:web`. Serve dist-web at /workstation/ with /project/** and /p/* mapped to its index on share.omnisynth.music. Provide the corresponding source archive at /workstation/source.tar.gz. Safari starts a Strudel song only after a tap inside its frame, so the page shows the frame's own button when the sound stays suspended. Frame assets require anonymous CORS, CSP `default-src 'none'`, `sandbox allow-scripts`, `frame-ancestors 'self'`, `connect-src 'none'` (Hydra) or `connect-src blob: data:` (web Strudel), and script permission for the frame bundle and evaluation. Keep the parent script policy restricted to self.
+### The studio in a browser
+
+The studio at app.omnisynth.music needs a Ditto sign-in and nothing else. Songs save to your Ditto account, and Producer uses your Ditto credits up to a daily amount you choose when you sign in. Open a shared song at the same address there to get a copy you can change. The browser studio has no installed agents, API keys, local bridge, picture attachments, earlier versions or WAV export. Producer gets measurements of attached audio rather than the sound. Voice recordings stay in the browser that made them.
+
+One build serves two addresses. share.omnisynth.music plays shared songs for anyone and keeps nothing. app.omnisynth.music is the studio, and nothing else may run on that origin because the account's tokens are there. `src/lib/site.ts` tells them apart. Set `VITE_WEB_STUDIO=on` when building the public pages to link them to the studio.
+
+Build the browser editor and both isolated frames with `bun run build:web`. Serve dist-web at /workstation/ with /project/** and /p/* mapped to its index, and on the studio's address / and /callback too. Check both with `node scripts/share-smoke.mjs` and, after a build with the variable set, `node scripts/studio-smoke.mjs`, which also lists the headers each address must send. Provide the corresponding source archive at /workstation/source.tar.gz. Safari starts a Strudel song only after a tap inside its frame, so the page shows the frame's own button when the sound stays suspended. Frame assets require anonymous CORS, CSP `default-src 'none'`, `sandbox allow-scripts`, `frame-ancestors 'self'`, `connect-src 'none'` (Hydra) or `connect-src blob: data:` (web Strudel), and script permission for the frame bundle and evaluation. Keep the parent script policy restricted to self.
 
 ## Make a beat in Studio
 
@@ -247,7 +253,7 @@ keys 16 and hook 32. A silent section is 0 and the full ensemble is 63.
 
 On desktop, reopening OmniSynth opens the last project with playback stopped.
 Imported visuals remain in the editor until you run them. A crash can cost
-about the last half second of edits. Web share links open their own projects.
+about the last half second of edits. The web studio also keeps the last project, and saves it to your Ditto account a second or two after a change. Web share links open their own projects.
 
 ## Shape a Studio sound
 

@@ -5,6 +5,8 @@ import { bridge, isDesktop, listModels, setBrowserKey } from "../agent/client";
 import { refreshProviders } from "../lib/run";
 import { isAgentProviderId } from "../../shared/agents";
 import Agents from "./Agents";
+import AccountSettings from "../web/AccountSettings";
+import { studio } from "../lib/site";
 
 /**
  * Inference settings: Sign in with Ditto (device flow) and endpoint
@@ -334,6 +336,7 @@ export default function Settings() {
             </button>
           </div>
           <div class="modal-body">
+            <Show when={!studio} fallback={<AccountSettings />}>
             <Show when={isDesktop()}><Agents /></Show>
             <section>
               <h3 class="section-title">Other ways to connect</h3>
@@ -362,6 +365,7 @@ export default function Settings() {
                 </ul>
               </div>
             </section>
+            </Show>
             <details class="advanced">
               <summary>Advanced: choose a model for each step</summary>
               <Show when={!isAgentProviderId(store.settings.orchestrateProvider)}><StagePicker stage="perceive" /></Show>

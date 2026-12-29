@@ -265,7 +265,8 @@ export interface OmniSynthBridge {
     subscribe: (listener: (label: string) => void) => () => void;
     check: () => void;
   };
-  platform: NodeJS.Platform;
+  /** "web" is the signed-in studio in a browser, which has no files, agents or keys of its own. */
+  platform: NodeJS.Platform | "web";
   version: string;
   /** Isolated QA profile only (OMNISYNTH_QA_USER_DATA_DIR): external generate requests are pre-approved. */
   qaAutoConsent: boolean;

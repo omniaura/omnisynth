@@ -527,6 +527,13 @@ body.no-traffic-lights .transport, body.no-traffic-lights .play-bar { padding-le
   .web .transport-center { grid-row: 2; grid-column: 1 / -1; }
   .web .panel-head { flex-wrap:wrap; height:auto; }
 }
+/* There is no room for both on a phone, so Producer takes the place of the song while it is open. */
+@media(max-width:899px) {
+  .web .workspace:not(.composer-hidden) { grid-template-columns: minmax(0, 1fr); }
+  .web .workspace:not(.composer-hidden) .center { display: none; }
+}
+.web-notice button { color: inherit; font-size: inherit; text-decoration: underline; }
+.session-ended { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 0 10px 10px; padding: 10px 14px; border-radius: var(--radius-sm); background: #3a2a18; color: #ffe3bd; font-size: 13px; }
 
 .chat-picker { display: flex; align-items: center; gap: 4px; padding: 8px 8px 4px; }
 .chat-picker select { flex: 0 1 auto; min-width: 0; margin-right: auto; height: 30px; padding-inline: 8px 4px; font-weight: 600; text-overflow: ellipsis; background: none; border-color: transparent; }

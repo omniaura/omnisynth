@@ -10,7 +10,7 @@ import { keys } from "../lib/keys";
 import DittoFiles from "./DittoFiles";
 import Icon from "./Icon";
 import Menu, { MenuItem } from "./Menu";
-import { maxBytes, readProject, site } from "../../shared/project";
+import { isSongPath, maxBytes, readProject, site } from "../../shared/project";
 import { store } from "../stores/app";
 import { producerUrl } from "../../shared/producer";
 import { projectHistory } from "../lib/history";
@@ -19,15 +19,15 @@ import { exportStems } from "../lib/export-song";
 import { mastering } from "../lib/mastering";
 import Master from "./Master";
 import { errorMessage } from "../../shared/errors";
+import { player, studio, studioLink, webBuild as web } from "../lib/site";
 
-const web = import.meta.env.MODE === "web";
 // Retain an interrupted import in the dialog, never in a share field.
 // Drop the fragment so pasting the same URL fires hashchange again.
 let pendingImport = "";
 function clearCredit() {
   store.setEditionProducer("");
   if (!web) return;
-  history.replaceState(null, "", "/project/");
+  history.replaceState(null, "", studio ? "/" : "/project/");
   document.title = store.songName() + " · OmniSynth";
 }
 /** The mounted project controls; lets a button elsewhere in the bar start one of their actions. */
@@ -36,19 +36,31 @@ export const projectAction = (name: string) => act?.(name);
 
 /** Credits, license and source links the browser studio has to keep in view. */
 export function WebNotice() {
-  return <div class="web-notice">
+  return <Show when={!studio} fallback={
+    <Show when={store.editionProducer()}><div class="web-notice"><span>Your copy of a song by <a href={producerUrl(store.editionProducer())} target="_blank" rel="noopener">@{store.editionProducer()}</a></span></div></Show>
+  }><div class="web-notice">
     <Show when={store.editionProducer()}><span>Original by <a href={producerUrl(store.editionProducer())}>@{store.editionProducer()}</a></span></Show>
     <span>Play runs project code. Only run music you trust.</span>
+    <Show when={studioLink("/")}><button onClick={() => void openInStudio()}>Open in the studio</button></Show>
     <a href="/workstation/NOTICES.txt">Licenses</a>
     <a href="/workstation/source.tar.gz" download="omnisynth-source.tar.gz">Source · AGPLv3</a>
-  </div>;
+  </div></Show>;
+}
+
+/** Carry this song to the signed-in studio, with any changes made here. */
+export async function openInStudio(): Promise<void> {
+  try {
+    // An untouched song keeps its own address, and with it the credit to whoever made it.
+    const link = studioLink(projectHistory.canUndo() || !isSongPath(location.pathname) ? await share() : location.href);
+    if (link) location.assign(link);
+  } catch (error) { store.showToast(errorMessage(error)); }
 }
 
 /** Whether the open project is safely in its file. */
 export function SaveStatus() {
   const project = () => autosave.current();
   const text = () => ({ new: "", off: "", saving: "Saving…", saved: "Saved", failed: "Not saved" })[project().state];
-  return <Show when={!web && text()}>
+  return <Show when={!player && text()}>
     <span class="save-status" classList={{ failed: project().state === "failed" }} role="status" data-testid="save-status" data-state={project().state}
       title={project().state === "failed" ? project().error : project().path ?? undefined}>{text()}</span>
   </Show>;
@@ -77,7 +89,7 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
   const [busy, setBusy] = createSignal(false);
   const [message, setMessage] = createSignal("");
   const [error, setError] = createSignal("");
-  const replace = () => web ? confirm("Replace this project? You can undo to return to it.") : mayReplaceProject();
+  const replace = () => player ? confirm("Replace this project? You can undo to return to it.") : mayReplaceProject();
   async function run(task: () => Promise<unknown>) {
     if (busy() || projectHistory.busy()) return;
     setBusy(true);
@@ -96,16 +108,16 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
       }
       if (name === "new" && await replace()) { await fresh(); clearCredit(); }
       if (name === "open") {
-        if (web) picker.click();
+        if (player) picker.click();
         else setFiles("open");
       }
-      if (name === "save" && !web) {
+      if (name === "save" && !player) {
         const file = await saveProjectNow();
         store.showToast(file ? `Saved to “${file}”` : "Nothing to save yet");
       }
       if (name === "copy") await exportSongFile();
       if (name === "versions") setFiles("versions");
-      if (name === "share" && !web) setPublishing(true);
+      if (name === "share" && !player) setPublishing(true);
       else if (name === "share" || name === "import") {
         setSharing(name === "share");
         setMessage("");
@@ -127,11 +139,11 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
     // Opening a portable URL while already at /project/ is a same-document
     // navigation. Don't leave the old project under the newly pasted link.
     const onPortable = () => {
-      if (location.pathname !== "/project/" || !location.hash.startsWith("#p=")) return;
-      const link = site + location.pathname + location.hash;
+      if (location.pathname !== (studio ? "/" : "/project/") || !location.hash.startsWith("#p=")) return;
+      const link = site + "/project/" + location.hash;
       pendingImport = link;
       dialog.close();
-      history.replaceState(null, "", "/project/");
+      history.replaceState(null, "", location.pathname);
       if (busy() || projectHistory.busy()) {
         setError("Wait for the current project change to finish, then choose Import link to retry.");
         return;
@@ -141,16 +153,16 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
     };
     window.addEventListener("hashchange", onPortable);
     onCleanup(() => window.removeEventListener("hashchange", onPortable));
-    void run(() => openLanding(() => !(projectHistory.canUndo() || store.songName() !== "Untitled") || confirm("Replace this project? You can undo to return to it.")));
+    void run(() => openLanding(() => studio ? mayReplaceProject() : !(projectHistory.canUndo() || store.songName() !== "Untitled") || confirm("Replace this project? You can undo to return to it.")));
   });
   return <div class="projects">
     <Show when={props.simple} fallback={
       <Menu label="Project menu" testid="project-menu" trigger={<Icon name="chevron" size={16} />}>
         <MenuItem keys={web ? undefined : keys("N")} onClick={() => action("new")}>New</MenuItem>
-        <MenuItem keys={web ? undefined : keys("O")} onClick={() => action("open")}>{web ? "Open" : "Open…"}</MenuItem>
+        <MenuItem keys={web ? undefined : keys("O")} onClick={() => action("open")}>{player ? "Open" : "Open…"}</MenuItem>
         <MenuItem keys={web ? undefined : keys("Shift+O")} onClick={() => action("import")}>Import link</MenuItem>
         <hr />
-        <Show when={!web} fallback={<MenuItem onClick={() => action("copy")}>Download project</MenuItem>}>
+        <Show when={!web} fallback={<MenuItem disabled={projectHistory.busy()} onClick={() => action("copy")}>Download project</MenuItem>}>
           <MenuItem onClick={() => action("versions")} testid="versions">Earlier versions…</MenuItem>
           <MenuItem disabled={projectHistory.busy()} onClick={() => action("copy")}>Save a copy…</MenuItem>
         </Show>
@@ -164,7 +176,7 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
       <button onClick={() => action("new")}>New</button>
       <button onClick={() => action("open")}>Open</button>
       <Show when={!web && !props.empty}><button disabled={projectHistory.busy()} onClick={openExport} data-testid="export">Export</button></Show>
-      <Show when={!props.empty}><button class="btn-primary" onClick={() => action("share")}>{web ? "Share" : "Publish"}</button></Show>
+      <Show when={!props.empty}><button class="btn-primary" onClick={() => action("share")}>{player ? "Share" : "Publish"}</button></Show>
     </Show>
     <Show when={busy()}><span class="projects-busy">Working…</span></Show>
     <Show when={error()}><button class="error" title="Dismiss" onClick={() => setError("")}>{error()} ×</button></Show>
@@ -177,7 +189,7 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
         clearCredit();
       });
     }} />
-    <Show when={!web}>
+    <Show when={!player}>
       <ProjectFiles view={files()} close={() => setFiles(null)} />
       <Publish open={publishing()} close={() => setPublishing(false)} />
       <Master open={mastering.open()} close={() => mastering.setOpen(false)} />

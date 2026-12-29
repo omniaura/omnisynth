@@ -8,6 +8,7 @@ import type { RunEvent } from "../agent/orchestrate";
 import { projectHistory } from "../lib/history";
 import { chats } from "../lib/chats";
 import { conversation } from "../lib/conversation";
+import { player, webBuild } from "../lib/site";
 
 /** Renderer-wide reactive state. Engine state is mirrored here via engine.onChange. */
 
@@ -107,7 +108,7 @@ function defaultSettings(): Settings {
 export const store = createRoot(() => {
   const [song, setSong] = createStore<SongState>(engine.getState());
   const [currentStep, setCurrentStep] = createStore<Record<string, number>>({});
-  const savedVisuals = import.meta.env?.MODE === "web" ? null : storageGet("omnisynth.visuals");
+  const savedVisuals = player ? null : storageGet("omnisynth.visuals");
   const [visuals, setVisualsSignal] = createSignal(savedVisuals !== null && savedVisuals.length <= 32_000 ? savedVisuals : DEFAULT_VISUALS);
   const [visualsDraft, setVisualsDraftSignal] = createSignal<string | null>(null);
   const [visualsSyncVersion, setVisualsSyncVersion] = createSignal(0);
@@ -132,7 +133,7 @@ export const store = createRoot(() => {
   // New installs open on the simple view. Someone already using the studio keeps it.
   const savedMode = storageGet("omnisynth.mode");
   const [mode, writeMode] = createSignal<"simple" | "studio">(
-    import.meta.env?.MODE === "web" ? "studio" : savedMode === "simple" || savedMode === "studio" ? savedMode : storageGet("omnisynth.settings") ? "studio" : "simple");
+    webBuild ? "studio" : savedMode === "simple" || savedMode === "studio" ? savedMode : storageGet("omnisynth.settings") ? "studio" : "simple");
   function setMode(value: "simple" | "studio") { writeMode(value); storageSet("omnisynth.mode", value); }
   const [credits, setCredits] = createSignal<CreditSnapshot | null>(null);
   let logId = 0;
@@ -178,7 +179,7 @@ export const store = createRoot(() => {
     if (code.length > 32_000) throw new Error("Visuals code exceeds 32,000 characters.");
     setVisualsDraftSignal(null);
     setVisualsSignal(code);
-    if (import.meta.env?.MODE !== "web") storageSet("omnisynth.visuals", code);
+    if (!player) storageSet("omnisynth.visuals", code);
     if (record) projectHistory.record(before, code, (value) => setVisuals(value, false));
   }
 
@@ -196,7 +197,7 @@ export const store = createRoot(() => {
       setVisualsDraftSignal(draftCode);
       setVisualsSignal(activeCode);
     });
-    if (import.meta.env?.MODE !== "web") storageSet("omnisynth.visuals", activeCode);
+    if (!player) storageSet("omnisynth.visuals", activeCode);
   }
 
   function updateSettings(patch: Partial<Settings>): void {

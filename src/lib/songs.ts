@@ -1,4 +1,5 @@
 import type { OpenedProject } from "../../shared/ipc";
+import { webBuild } from "./site";
 import { autosave, contentOf } from "./autosave";
 import { chats } from "./chats";
 import { isSongPath, readProject } from "../../shared/project";
@@ -56,7 +57,7 @@ function captureProject(opts: { noAutoResume?: boolean } = {}): string {
 
 function clearWebEditionAttribution(songTitle?: string): void {
   store.setEditionProducer("");
-  if (import.meta.env?.MODE !== "web") return;
+  if (!webBuild) return;
   try {
     if (typeof location !== "undefined" && typeof history !== "undefined" && (location.pathname.startsWith("/project/") || isSongPath(location.pathname))) {
       history.replaceState(null, "", "/project/");
@@ -363,7 +364,10 @@ export async function importSongFile(): Promise<boolean> {
     // OmniSynth knows its own files by their chats. Anything else may come from a stranger.
     if (!picked.chat && projectContainsUntrustedCode(file) && typeof confirm === "function" &&
         !confirm("This file contains code. Playback and visuals will stay stopped until you run them. Open it?")) return false;
-    store.showToast(`Opened “${await openProjectFile(picked)}”`);
+    // The browser reads a file but cannot save back to it, so the song is a new one.
+    const name = picked.path ? await openProjectFile(picked)
+      : await importProject({ ...file, visuals: file.visuals ?? DEFAULT_VISUALS, strudel: file.strudel ?? { code: "", selected: false } }, "Imported", { deferVisuals: true, noAutoResume: true });
+    store.showToast(`Opened “${name}”`);
     return true;
   } catch (err) {
     store.showToast(`Could not open the project: ${err instanceof Error ? err.message : String(err)}`);

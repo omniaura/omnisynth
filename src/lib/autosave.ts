@@ -1,6 +1,7 @@
 import { createSignal } from "solid-js";
 import type { ProjectSaveRequest, SavedProject } from "../../shared/ipc";
 import { errorMessage } from "../../shared/errors";
+import { studio } from "./site";
 
 /** The open project as text, leaving out the time so equal songs compare equal. */
 export const contentOf = (project: object) => JSON.stringify({ ...project, timestamp: 0 });
@@ -152,4 +153,5 @@ export function createAutosave(timing: { quiet?: number; longest?: number; retry
   };
 }
 
-export const autosave = createAutosave();
+/** Over the network a save is a whole song, so it waits for a longer pause. The recovery slot covers the gap. */
+export const autosave = createAutosave(studio ? { quiet: 1500, longest: 10_000 } : {});

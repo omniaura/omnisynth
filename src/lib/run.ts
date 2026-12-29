@@ -16,6 +16,7 @@ import { autoTitle, TITLE_NOTE } from "./song-title";
 import { chats } from "./chats";
 import { conversation } from "./conversation";
 import { errorMessage } from "../../shared/errors";
+import { studio } from "./site";
 import type { ProviderId, ProviderInfo } from "../../shared/ipc";
 
 /**
@@ -93,10 +94,12 @@ export function resolveModel(stage: "perceive" | "orchestrate", tier: Tier = sto
   const table = stage === "perceive" ? DEFAULT_PERCEIVE_MODEL : DEFAULT_ORCHESTRATE_MODEL;
   const tierRecord = TIERS[safeTier] as Record<string, { perceive: string; orchestrate: string } | number>;
   const tiered = Object.hasOwn(tierRecord, providerId) ? tierRecord[providerId] : undefined;
-  const tierModel = tiered && typeof tiered === "object" ? tiered[stage] : "";
+  // The studio spends credits as an app, which needs a model with a set price. A router has none.
+  const tierModel = !tiered || typeof tiered !== "object" ? "" : studio && tiered[stage] === "typesafe/jev-router" ? "anthropic/claude-sonnet-5.5" : tiered[stage];
   const tableModel = Object.hasOwn(table, providerId) ? table[providerId] : "";
   // OmniSynth provisions passthrough endpoints (electron/ditto.ts). The request model overrides the endpoint default.
-  if (stage === "perceive" && providerId === "ditto" && !explicit && attachments.some(a => a.kind === "audio")) {
+  // The studio never sends the sound itself, so any text model can read what it measured.
+  if (!studio && stage === "perceive" && providerId === "ditto" && !explicit && attachments.some(a => a.kind === "audio")) {
     return { provider: providerId, model: "google/gemini-3.5-flash-lite", maxTurns: TIERS[safeTier].maxTurns };
   }
   const fallback = tierModel || tableModel || info?.defaultModel || (providerId === "ditto" ? "default" : "");
@@ -218,7 +221,9 @@ export async function runGenerate(input?: {
     assertApprovedProvider();
     const connected = isConnected();
     if (!connected && !input) {
-      summary = note
+      summary = studio
+        ? "Producer needs your permission to use Ditto credits. Open Settings to allow it. Everything else in the studio works without it."
+        : note
         ? `Here’s ${chooseStarter(prompt).starter.mood}. Tap a part to take it out or bring it back, and tap the squares to change its rhythm. To shape the song by describing it, choose your AI.`
         : starterError
           ? `${starterError} To change this song by describing it, choose your AI: the Claude, ChatGPT, Gemini or Cursor plan you already have works.`

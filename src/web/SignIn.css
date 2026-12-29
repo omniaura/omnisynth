@@ -1,0 +1,16 @@
+.signin-page {
+  min-height: 100vh; min-height: 100dvh; box-sizing: border-box; padding: 32px 24px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center;
+  background: #0f0f13; color: #f2f1f5; font-family: var(--font-sans);
+}
+.signin-page .brand-mark { width: 52px; height: 52px; border-radius: 50%; margin-bottom: 28px; box-shadow: none; }
+.signin-page h1 { margin: 0; font-size: clamp(28px, 6vw, 42px); line-height: 1.1; letter-spacing: -0.02em; text-wrap: balance; }
+.signin-page p { margin: 16px 0 0; max-width: 42ch; font-size: 17px; line-height: 1.5; color: #b9b8c4; text-wrap: pretty; }
+.signin-go { margin-top: 32px; min-height: 52px; padding: 0 28px; border-radius: 26px; background: #fff; color: #141417; font-size: 17px; font-weight: 600; }
+.signin-go:hover { background: #e8e8ee; }
+.signin-go:disabled { opacity: 0.6; }
+.signin-go:focus-visible, .signin-page a:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+.signin-page .signin-problem { color: #ffb0b0; }
+.signin-page .signin-small { margin-top: 28px; font-size: 13px; color: #93929f; }
+.signin-page .signin-small + .signin-small { margin-top: 12px; }
+.signin-page a { color: inherit; }

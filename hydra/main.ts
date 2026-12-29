@@ -235,9 +235,11 @@ const _CanvasWidthSet = _CanvasWidthDesc?.set;
 const _CanvasHeightGet = _CanvasHeightDesc?.get;
 const _CanvasHeightSet = _CanvasHeightDesc?.set;
 // Only the app may drive this frame: its file:// window in production or the
-// Vite dev server (or the dedicated share origin in public web builds).
+// Vite dev server (or the page it is served beside in web builds).
 const IS_WEB_MODE = import.meta.env.MODE === "web";
-const WEB_ORIGIN = "https://share.omnisynth.music";
+// The web build serves this frame beside its page, on one of two addresses. Only that page may drive it.
+// location.origin comes from the address, so the sandbox does not hide it. Only self.origin is "null" here.
+const WEB_ORIGIN = location.origin === "https://app.omnisynth.music" ? "https://app.omnisynth.music" : "https://share.omnisynth.music";
 const DEV_PARENTS = new Set(IS_WEB_MODE ? [WEB_ORIGIN] : ["http://localhost:1420", "http://127.0.0.1:1420"]);
 const TRUSTED_PARENTS = new Set(IS_WEB_MODE ? [WEB_ORIGIN] : ["file://", "null", "http://localhost:1420", "http://127.0.0.1:1420"]);
 function initialReplyOrigin(): string {

@@ -5,7 +5,8 @@ import { getSecret, hasRawSecretEntry, updateSecrets } from "./secrets";
 import { detectDittoDesktop } from "./ditto-desktop";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig, type HeydittoCliConfig } from "../shared/ditto-cli-login";
 import { errorMessage } from "../shared/errors";
-import { assertMatchingDittoOrigins, assertSafePathSegment, DEFAULT_DITTO_API_ORIGIN, DEFAULT_DITTO_ROUTER_ORIGIN, readBoundedResponseText } from "../shared/http";
+import { assertMatchingDittoOrigins, assertSafePathSegment, DEFAULT_DITTO_API_ORIGIN, DEFAULT_DITTO_ROUTER_ORIGIN } from "../shared/http";
+import { requestPinnedJson } from "../shared/pinned-http";
 import { redactSecrets } from "../shared/redact";
 
 /**
@@ -204,14 +205,22 @@ export function routerKey(session: Session, env: NodeJS.ProcessEnv): string | un
 export async function creditSnapshot(key: string): Promise<CreditSnapshot> {
   const session = readDittoSession();
   if (session.accountKey && key === session.accountKey && session.endpointKey !== key) throw new Error("refusing to send an account key to the router");
-  let res: Response;
+  const routerBase = dittoRouterBase();
+  let res: { status: number; text: string };
   try {
-    res = await fetch(`${dittoRouterBase()}/v1/key`, { headers: { Authorization: `Bearer ${key}`, Accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(8000) });
+    res = await requestPinnedJson({
+      url: `${routerBase}/v1/key`,
+      label: "DITTO_ROUTER_BASE",
+      method: "GET",
+      headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+      maxBytes: MAX_CREDIT_RESPONSE_BYTES,
+      timeoutMs: 8000,
+    });
   } catch (err) {
     throw new Error(`router /v1/key failed: ${redactSecrets(errorMessage(err), key)}`);
   }
-  if (!res.ok) throw new Error(`router /v1/key: HTTP ${res.status}`);
-  const text = await readBoundedResponseText(res, MAX_CREDIT_RESPONSE_BYTES);
+  if (res.status < 200 || res.status >= 300) throw new Error(`router /v1/key: HTTP ${res.status}`);
+  const text = res.text;
   let body: { data?: Record<string, unknown> };
   try {
     body = JSON.parse(text) as { data?: Record<string, unknown> };
@@ -228,9 +237,29 @@ export async function creditSnapshot(key: string): Promise<CreditSnapshot> {
     usage: num(d.usage) ?? undefined,
     reserved: num(d.reserved) ?? undefined,
     limitRemaining: num(d.limit_remaining),
-    topUpUrl: validateDittoExternalUrl(d.top_up_url, dittoRouterBase()),
+    topUpUrl: validateDittoExternalUrl(d.top_up_url, routerBase),
     asOf: d.as_of as string | undefined,
   };
+}
+
+const TRANSIENT_NETWORK_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_SOCKET",
+]);
+
+function isTransientDevicePollError(error: unknown): boolean {
+  if (error instanceof TypeError) return true;
+  if (!(error instanceof Error)) return false;
+  if (error.name === "TimeoutError" || /failed: HTTP (429|5\d\d)\b/.test(error.message)) return true;
+  const code = (error as NodeJS.ErrnoException).code;
+  return typeof code === "string" && TRANSIENT_NETWORK_CODES.has(code);
 }
 
 async function api<T>(path: string, init: { method?: string; body?: unknown; auth?: boolean; session?: Session } = {}): Promise<T> {
@@ -248,24 +277,28 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
   } else {
     base = dittoApiBase();
   }
-  let res: Response;
+  let res: { status: number; text: string };
   try {
-    res = await fetch(`${base}${path}`, {
+    res = await requestPinnedJson({
+      url: `${base}${path}`,
+      label: "DITTO_API_BASE",
       method: init.method ?? "GET",
       headers,
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
-      redirect: "error",
+      maxBytes: MAX_DITTO_API_RESPONSE_BYTES,
       // A stalled management call must fail promptly instead of hanging login or endpoint actions.
-      signal: AbortSignal.timeout(20_000),
+      timeoutMs: 20_000,
     });
   } catch (err) {
     if (!activeKey) throw err;
     const wrapped = new Error(`${init.method ?? "GET"} ${path} failed: ${redactSecrets(errorMessage(err), activeKey)}`);
     if (err instanceof Error && err.name) wrapped.name = err.name;
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (typeof code === "string") (wrapped as NodeJS.ErrnoException).code = code;
     throw wrapped;
   }
-  if (!res.ok) {
-    const text = await readBoundedResponseText(res, MAX_DITTO_API_RESPONSE_BYTES).catch(() => "");
+  if (res.status < 200 || res.status >= 300) {
+    const text = res.text;
     let detail = text;
     try {
       const parsed = JSON.parse(text) as { message?: unknown; error?: { message?: unknown } | unknown };
@@ -284,7 +317,7 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
     throw new Error(`${init.method ?? "GET"} ${path} failed: HTTP ${res.status}${safeDetail ? ` - ${safeDetail}` : ""}`);
   }
   if (res.status === 204) return undefined as T;
-  const text = await readBoundedResponseText(res, MAX_DITTO_API_RESPONSE_BYTES);
+  const text = res.text;
   try {
     return JSON.parse(text) as T;
   } catch {
@@ -342,7 +375,7 @@ export async function deviceLogin(onCode: (code: DittoDeviceCode) => void): Prom
       });
     } catch (error) {
       // A dropped connection, a stalled request (20 s timeout), a rate limit or a 5xx is transient: keep polling until the deadline.
-      if (error instanceof TypeError || (error instanceof Error && (error.name === "TimeoutError" || /failed: HTTP (429|5\d\d)\b/.test(error.message)))) continue;
+      if (isTransientDevicePollError(error)) continue;
       throw error;
     }
     switch (result.status) {

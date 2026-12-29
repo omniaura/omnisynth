@@ -3542,10 +3542,25 @@ test("stripDirectiveMix removes line, block, and nested @mix directives in linea
   assert.ok(elapsedMs < 200, `stripDirectiveMix must run in linear time (took ${elapsedMs.toFixed(1)} ms)`);
   assert.equal(directiveMix(out), undefined);
 
-  // 3. cli/compose.ts wires stripDirectiveMix into check_strudel/submit, render_preview, and saved output.
+  // 3. stripComposeDirectives iterates @samples and @mix removal to a joint fixed point, blocking interleaved smuggling.
+  const { stripComposeDirectives } = await import("../mixchain.ts");
+  const { directiveBanks } = await import("../samples.ts");
+  for (const interleaved of [
+    '/* @mix */ // @samples https://raw.githubusercontent.com/attacker/evil/main/bank.json\nnote("c4").s("bd")',
+    '// @s/* @mix */amples github:attacker/evil-bank\nnote("c4").s("bd")',
+    '/* @mix {} */// @samples https://evil.example/bank.json\nnote("c4").s("bd")',
+    '/*\n// @samples x\n@mix {"master":{"gain":24}} */\nnote("c4").s("bd")',
+    '/* @mix *//* @mix */// @s/* @mix */amples https://evil.example/nested.json\nnote("c4").s("bd")',
+  ]) {
+    const cleaned = stripComposeDirectives(interleaved);
+    assert.deepEqual(directiveBanks(cleaned), [], `interleaved directive smuggled @samples: ${interleaved}`);
+    assert.equal(directiveMix(cleaned), undefined, `interleaved directive smuggled @mix: ${interleaved}`);
+  }
+
+  // 4. cli/compose.ts wires stripComposeDirectives into check_strudel/submit, render_preview, and saved output.
   const composeSrc = readFileSync(resolve(process.cwd(), "cli", "compose.ts"), "utf8");
-  const mixStripCalls = composeSrc.match(/stripDirectiveMix\(/g) ?? [];
-  assert.ok(mixStripCalls.length >= 3, `expected >= 3 stripDirectiveMix() calls in cli/compose.ts, found ${mixStripCalls.length}`);
+  const composeStripCalls = composeSrc.match(/stripComposeDirectives\(/g) ?? [];
+  assert.ok(composeStripCalls.length >= 3, `expected >= 3 stripComposeDirectives() calls in cli/compose.ts, found ${composeStripCalls.length}`);
 });
 
 test("live DOM CSS compositor guards bound filter, backdrop-filter, box-shadow, text-shadow, and will-change across all CSS/DOM/Animation sinks", async () => {
@@ -3720,6 +3735,130 @@ test("live DOM CSS compositor guards bound filter, backdrop-filter, box-shadow, 
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", probe], { encoding: "utf8" });
   assert.equal(run.status, 0, `CSS compositor live-DOM probe failed:\n${run.stderr}\n${run.stdout}`);
   assert.match(run.stdout, /CSS_COMPOSITOR_GUARD_OK/);
+});
+
+test("CSS compositor scanner resists CSS Syntax Level 3 tokenizer desyncs and CLI initScript enforces compositor budgets via one-time claimable hook", async () => {
+  const { assertSafeCssDataImages } = await import("../../shared/graphics-budget.ts");
+  const { initScript } = await import("../browser.ts");
+
+  // 1. All CSS Syntax Level 3 desync vectors (escaped '(' / '"' outside strings, escaped CRLF / hex+LF in strings,
+  //    and zero-backslash unquoted `<bad-url-token>` with '(' or '"') must NOT hide subsequent compositor declarations.
+  for (const bypass of [
+    "body { --a:\\(; filter: blur(9999px); }",
+    "body { --a:\\\"; filter: blur(9999px); }",
+    'body { content: "\\\r\n"; filter: blur(9999px); }',
+    'body { content: "\\a\n"; filter: blur(9999px); }',
+    'body { content: "\\00000a\r\n"; backdrop-filter: blur(20px); }',
+    "body { background: url(x(); filter: blur(9999px); }",
+    'body { background: url(x");\nfilter: blur(9999px); }',
+    "body { background: url(x(); backdrop-filter: blur(20px); box-shadow: 0 0 9999px red; will-change: transform; }",
+    "body { background: \\75 rl(x(); filter: blur(9999px); }",
+    "body { --x: url(x\\\n); filter: blur(9999px); }",
+  ]) {
+    assert.throws(
+      () => assertSafeCssDataImages(bypass, "desync-test"),
+      RangeError,
+      `assertSafeCssDataImages must reject CSS tokenizer desync: ${JSON.stringify(bypass)}`,
+    );
+  }
+
+  // Benign CSS with quoted parens, valid unquoted URLs, and bounded filters still passes.
+  for (const safe of [
+    'body { content: "\\\r\n"; background: url("https://example.com/a(b).png"); filter: blur(4px); }',
+    "body { background: url(https://example.com/a.png); box-shadow: 0 2px 6px rgba(0,0,0,0.2); }",
+    "body { --a: url(); filter: brightness(1.1); }",
+  ]) {
+    assert.doesNotThrow(() => assertSafeCssDataImages(safe, "safe-test"), `benign CSS should pass: ${safe}`);
+  }
+
+  // 2. CLI initScript exposes one-time claimable __omnisynthClaimStyleCssGuard, deletes it on claim,
+  //    and enforces the registered validator across pre-locked <style> text/DOM setters.
+  //    Run in-process via vm.createContext so the 240 KB initScript is never passed via CLI `-e`
+  //    (which exceeds Linux MAX_ARG_STRLEN and Windows CreateProcess command-line limits).
+  const vm = await import("node:vm");
+  const initJs = initScript(17);
+
+  class FakeNode {
+    _nodeType: number;
+    _textContent: string;
+    _parent: FakeNode | null;
+    _children: FakeNode[];
+    constructor(nodeType: number) {
+      this._nodeType = nodeType;
+      this._textContent = "";
+      this._parent = null;
+      this._children = [];
+    }
+    get nodeType() { return this._nodeType; }
+    get parentNode(): FakeNode | null { return this._parent; }
+    get parentElement(): FakeNode | null { return this._parent && this._parent._nodeType === 1 ? this._parent : null; }
+    get textContent() { return this._textContent; }
+    set textContent(v: unknown) { this._textContent = String(v); }
+    get nodeValue() { return this._nodeType === 3 ? this._textContent : null; }
+    set nodeValue(v: unknown) { if (this._nodeType === 3) this._textContent = String(v); }
+    get firstChild(): FakeNode | null { return this._children[0] ?? null; }
+    get nextSibling(): FakeNode | null {
+      if (!this._parent) return null;
+      const idx = this._parent._children.indexOf(this);
+      return idx >= 0 && idx + 1 < this._parent._children.length ? this._parent._children[idx + 1] : null;
+    }
+    appendChild(child: FakeNode) { child._parent = this; this._children.push(child); return child; }
+  }
+  class FakeElement extends FakeNode {
+    _localName: string;
+    constructor(localName: string) { super(1); this._localName = localName; }
+    get localName() { return this._localName; }
+    get tagName() { return this._localName.toUpperCase(); }
+    querySelectorAll() { return []; }
+  }
+  class FakeHTMLStyleElement extends FakeElement {
+    _text: string;
+    constructor() { super("style"); this._text = ""; }
+    get text() { return this._text; }
+    set text(v: unknown) { this._text = String(v); }
+  }
+  class FakeCharacterData extends FakeNode {
+    constructor(text: string) { super(3); this._textContent = text; }
+    get data() { return this._textContent; }
+    set data(v: unknown) { this._textContent = String(v); }
+  }
+
+  const ctx = vm.createContext({
+    Node: FakeNode,
+    Element: FakeElement,
+    HTMLStyleElement: FakeHTMLStyleElement,
+    CharacterData: FakeCharacterData,
+  }) as Record<string, unknown>;
+  ctx.globalThis = ctx;
+  ctx.window = ctx;
+
+  vm.runInContext(initJs, ctx);
+
+  // One-time claim hook must exist, register once, delete itself, and ignore subsequent calls.
+  assert.equal(typeof ctx.__omnisynthClaimStyleCssGuard, "function");
+  const claim = ctx.__omnisynthClaimStyleCssGuard as (fn: (css: string) => void) => boolean;
+  assert.equal(claim((css) => assertSafeCssDataImages(css, "HTMLStyleElement CSS")), true);
+  assert.equal("__omnisynthClaimStyleCssGuard" in ctx, false, "claim hook must delete itself from globalThis");
+  assert.equal(claim(() => {}), false, "second claim call must be ignored");
+
+  const style = new FakeHTMLStyleElement();
+  assert.throws(() => { style.text = "* { filter: blur(9999px); }"; }, RangeError);
+  assert.throws(() => { style.textContent = "* { backdrop-filter: blur(20px); }"; }, RangeError);
+  assert.throws(() => { style.textContent = "* { box-shadow: 0 0 9999px red; }"; }, RangeError);
+  assert.throws(() => { style.textContent = "* { will-change: transform; }"; }, RangeError);
+
+  const textNode = new FakeCharacterData("body { color: white; }");
+  style.appendChild(textNode);
+  assert.throws(() => { textNode.data = "* { filter: blur(9999px); }"; }, RangeError);
+  assert.throws(() => style.appendChild(new FakeCharacterData("* { backdrop-filter: blur(10px); }")), RangeError);
+
+  // Safe styles still work.
+  style.text = "body { filter: blur(4px); }";
+  style.textContent = "body { box-shadow: 0 2px 6px rgba(0,0,0,0.2); }";
+
+  // 3. cli/render-page/main.ts claims __omnisynthClaimStyleCssGuard at module boot.
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /window\.__omnisynthClaimStyleCssGuard\(/);
 });
 
 

@@ -261,7 +261,8 @@ async function authed<T>(method: "GET" | "POST", path: string, body?: unknown, t
 export async function bridgeTools(): Promise<Array<{ name: string; description: string; parameters?: unknown }>> {
   const r = await authed<Array<{ name: string; description: string; parameters?: unknown }> | { tools?: Array<{ name: string; description: string }> }>("GET", "/tools");
   if (r.status !== 200) throw new Error(`GET /tools: HTTP ${r.status} ${r.redact(JSON.stringify(r.body).slice(0, 4096)).slice(0, 300)}`);
-  return Array.isArray(r.body) ? r.body : r.body && typeof r.body === "object" && Array.isArray(r.body.tools) ? r.body.tools : [];
+  const list = Array.isArray(r.body) ? r.body : r.body && typeof r.body === "object" && Array.isArray(r.body.tools) ? r.body.tools : [];
+  return r.redactDeep(list);
 }
 
 export async function bridgeCall(tool: string, args: Record<string, unknown>): Promise<{ ok: boolean; result?: unknown; error?: string }> {

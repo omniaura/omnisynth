@@ -18,7 +18,7 @@ export function redactSecrets(text: string, ...keys: Array<string | undefined>):
       /(["']?)\b(x-goog-api-key|x-api-key|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|api[-_]?secret)\1\s*([:=])\s*(["']?)[A-Za-z0-9._~+/=-]{8,}\4/gi,
       "$1$2$1$3 $4[redacted]$4",
     )
-    .replace(/(https?:\/\/)([^/\s@"'<>]+):([^/\s@"'<>]+)@/gi, "$1[redacted]@")
+    .replace(/(https?:\/\/)([^/\s@"'<>:]+):([^/\s@"'<>]+)@/gi, "$1[redacted]@")
     .replace(/([?&](?:api[-_]?key|access_token|refresh_token|auth_token|token|client_secret|secret)=)[^&#\s"'<>]{8,}/gi, "$1[redacted]")
     // For bare `key=` query params, avoid corrupting musical keys like `?key=Am` or `?key=F-sharp-minor`:
     // redact only credential-shaped values (known key prefixes, >=8 chars containing a digit, or >=24 unbroken token chars, including percent escapes).
@@ -43,7 +43,18 @@ const SECRET_OBJECT_KEY_RE =
 export function redactSecretsDeep<T>(value: T, ...keys: Array<string | undefined>): T {
   const MAX_DEPTH = 32;
   const seen = new WeakSet<object>();
-  const walk = (v: unknown, depth: number): unknown => {
+  const setSafeProp = (obj: Record<string, unknown>, key: string, val: unknown): void => {
+    if (key === "__proto__") {
+      Object.defineProperty(obj, key, { value: val, writable: true, enumerable: true, configurable: true });
+    } else {
+      obj[key] = val;
+    }
+  };
+  const walk = (v: unknown, depth: number, insideSecret: boolean): unknown => {
+    if (insideSecret) {
+      if (typeof v === "string") return v.length > 0 ? "[redacted]" : "";
+      if (typeof v === "number" || typeof v === "boolean") return "[redacted]";
+    }
     if (typeof v === "string") return redactSecrets(v, ...keys);
     if (v === null || typeof v !== "object") return v;
     if (depth >= MAX_DEPTH) return "[truncated]";
@@ -51,26 +62,18 @@ export function redactSecretsDeep<T>(value: T, ...keys: Array<string | undefined
     seen.add(v);
     try {
       if (Array.isArray(v)) {
-        return v.map((item) => walk(item, depth + 1));
+        return v.map((item) => walk(item, depth + 1, insideSecret));
       }
       const out: Record<string, unknown> = {};
       for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
-        if (SECRET_OBJECT_KEY_RE.test(k) && val !== null && val !== undefined) {
-          if (typeof val === "string") {
-            out[k] = val.length > 0 ? "[redacted]" : "";
-            continue;
-          }
-          if (typeof val === "number" || typeof val === "boolean") {
-            out[k] = "[redacted]";
-            continue;
-          }
-        }
-        out[k] = walk(val, depth + 1);
+        const safeKey = redactSecrets(k, ...keys);
+        const secretChild = insideSecret || SECRET_OBJECT_KEY_RE.test(k);
+        setSafeProp(out, safeKey, walk(val, depth + 1, secretChild));
       }
       return out;
     } finally {
       seen.delete(v);
     }
   };
-  return walk(value, 0) as T;
+  return walk(value, 0, false) as T;
 }

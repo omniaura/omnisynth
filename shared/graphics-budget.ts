@@ -7405,26 +7405,188 @@ function assertSafeCssCompositorDeclarations(cssText: string, label: string): vo
   if (!cssText) return;
   const decommented = stripCssComments(cssText);
   const len = decommented.length;
+  const isCssWs = (code: number): boolean =>
+    code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d;
+  const isHexDigit = (code: number): boolean =>
+    (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x46) || (code >= 0x61 && code <= 0x66);
+  const isIdentChar = (code: number): boolean =>
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    code === 0x5f ||
+    code === 0x2d ||
+    // CSS Syntax Level 3 §3.3 replaces U+0000 with U+FFFD (non-ASCII ident code point) before tokenization.
+    code === 0x00 ||
+    code >= 0x80;
+  const readCssEscape = (idx: number): { next: number; ch: string; valid: boolean } => {
+    let p = idx + 1;
+    if (p >= len) return { next: p, ch: "\ufffd", valid: true };
+    const c1 = _ReflectApply(_StringCharCodeAt, decommented, [p]) as number;
+    if (c1 === 0x0a || c1 === 0x0c || c1 === 0x0d) {
+      return { next: idx + 1, ch: "\\", valid: false };
+    }
+    if (c1 === 0x00) {
+      return { next: p + 1, ch: "\ufffd", valid: true };
+    }
+    if (isHexDigit(c1)) {
+      const hexStart = p;
+      let count = 0;
+      while (p < len && count < 6 && isHexDigit(_ReflectApply(_StringCharCodeAt, decommented, [p]) as number)) {
+        p++;
+        count++;
+      }
+      const cp = _parseInt(_ReflectApply(_StringSlice, decommented, [hexStart, p]) as string, 16);
+      if (p < len) {
+        const ws = _ReflectApply(_StringCharCodeAt, decommented, [p]) as number;
+        if (ws === 0x0d) {
+          p++;
+          if (p < len && (_ReflectApply(_StringCharCodeAt, decommented, [p]) as number) === 0x0a) p++;
+        } else if (isCssWs(ws)) {
+          p++;
+        }
+      }
+      const ch =
+        !_isNaN(cp) && cp > 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)
+          ? _StringFromCodePoint(cp)
+          : "\ufffd";
+      return { next: p, ch, valid: true };
+    }
+    return { next: p + 1, ch: _StringFromCharCode(c1), valid: true };
+  };
+  const consumeQuotedString = (startIdx: number): number => {
+    const quote = _ReflectApply(_StringCharCodeAt, decommented, [startIdx]) as number;
+    let p = startIdx + 1;
+    while (p < len) {
+      const sc = _ReflectApply(_StringCharCodeAt, decommented, [p]) as number;
+      if (sc === 0x5c) {
+        if (p + 1 >= len) {
+          p++;
+          break;
+        }
+        const nextCh = _ReflectApply(_StringCharCodeAt, decommented, [p + 1]) as number;
+        if (nextCh === 0x0d) {
+          p += 2;
+          if (p < len && (_ReflectApply(_StringCharCodeAt, decommented, [p]) as number) === 0x0a) p++;
+        } else if (nextCh === 0x0a || nextCh === 0x0c) {
+          p += 2;
+        } else {
+          p = readCssEscape(p).next;
+        }
+        continue;
+      }
+      p++;
+      if (sc === quote || sc === 0x0a || sc === 0x0c || sc === 0x0d) break;
+    }
+    return p;
+  };
+  // Consume one CSS Syntax Level 3 non-delimiter token (quoted string, hash, at-keyword,
+  // CDO/CDC, ident/escape, or unquoted `<url-token>` / `<bad-url-token>`). Returns the new index
+  // when a token was consumed, or `-1` for structural punctuation handled by the caller.
+  const consumeCssToken = (startIdx: number): number => {
+    const ch = _ReflectApply(_StringCharCodeAt, decommented, [startIdx]) as number;
+    if (ch === 0x22 || ch === 0x27) {
+      return consumeQuotedString(startIdx);
+    }
+    if (ch === 0x23 || ch === 0x40) {
+      let p = startIdx + 1;
+      while (p < len) {
+        const ic = _ReflectApply(_StringCharCodeAt, decommented, [p]) as number;
+        if (isIdentChar(ic)) {
+          p++;
+        } else if (ic === 0x5c) {
+          const esc = readCssEscape(p);
+          if (!esc.valid) break;
+          p = esc.next;
+        } else {
+          break;
+        }
+      }
+      return p;
+    }
+    if (
+      ch === 0x3c &&
+      startIdx + 3 < len &&
+      (_ReflectApply(_StringCharCodeAt, decommented, [startIdx + 1]) as number) === 0x21 &&
+      (_ReflectApply(_StringCharCodeAt, decommented, [startIdx + 2]) as number) === 0x2d &&
+      (_ReflectApply(_StringCharCodeAt, decommented, [startIdx + 3]) as number) === 0x2d
+    ) {
+      return startIdx + 4;
+    }
+    if (
+      ch === 0x2d &&
+      startIdx + 2 < len &&
+      (_ReflectApply(_StringCharCodeAt, decommented, [startIdx + 1]) as number) === 0x2d &&
+      (_ReflectApply(_StringCharCodeAt, decommented, [startIdx + 2]) as number) === 0x3e
+    ) {
+      return startIdx + 3;
+    }
+    if (isIdentChar(ch) || ch === 0x5c) {
+      if (ch === 0x5c && !readCssEscape(startIdx).valid) {
+        return startIdx + 1;
+      }
+      let ident = "";
+      let p = startIdx;
+      while (p < len) {
+        const ic = _ReflectApply(_StringCharCodeAt, decommented, [p]) as number;
+        if (isIdentChar(ic)) {
+          if (ident.length < 4) ident += _StringFromCharCode(ic);
+          p++;
+        } else if (ic === 0x5c) {
+          const esc = readCssEscape(p);
+          if (!esc.valid) break;
+          if (ident.length < 4) ident += esc.ch;
+          p = esc.next;
+        } else {
+          break;
+        }
+      }
+      if (
+        p < len &&
+        (_ReflectApply(_StringCharCodeAt, decommented, [p]) as number) === 0x28 &&
+        (_ReflectApply(_StringToLowerCase, ident, []) as string) === "url"
+      ) {
+        let j = p + 1;
+        while (j < len && isCssWs(_ReflectApply(_StringCharCodeAt, decommented, [j]) as number)) j++;
+        if (j >= len) return len;
+        const nextCh = _ReflectApply(_StringCharCodeAt, decommented, [j]) as number;
+        if (nextCh !== 0x22 && nextCh !== 0x27) {
+          // CSS Syntax Level 3 §4.3.6 & §4.3.14: unquoted `<url-token>` and `<bad-url-token>`
+          // consume until the first unescaped `)` (or EOF) without nesting `(` or opening quotes.
+          while (j < len) {
+            const uc = _ReflectApply(_StringCharCodeAt, decommented, [j]) as number;
+            if (uc === 0x5c) {
+              if (j + 1 >= len) {
+                j++;
+                break;
+              }
+              const escNext = _ReflectApply(_StringCharCodeAt, decommented, [j + 1]) as number;
+              if (escNext === 0x0a || escNext === 0x0c || escNext === 0x0d) {
+                j++;
+              } else {
+                j = readCssEscape(j).next;
+              }
+              continue;
+            }
+            j++;
+            if (uc === 0x29) break;
+          }
+          return j;
+        }
+      }
+      return p;
+    }
+    return -1;
+  };
   let i = 0;
   let declStart = 0;
   let parenDepth = 0;
-  let quote = 0;
   while (i < len) {
+    const nextTok = consumeCssToken(i);
+    if (nextTok > i) {
+      i = nextTok;
+      continue;
+    }
     const ch = _ReflectApply(_StringCharCodeAt, decommented, [i]) as number;
-    if (quote !== 0) {
-      if (ch === 0x5c) {
-        i += 2;
-        continue;
-      }
-      if (ch === quote || ch === 0x0a || ch === 0x0c || ch === 0x0d) quote = 0;
-      i++;
-      continue;
-    }
-    if (ch === 0x22 || ch === 0x27) {
-      quote = ch;
-      i++;
-      continue;
-    }
     if (ch === 0x28) {
       parenDepth++;
       i++;
@@ -7447,23 +7609,13 @@ function assertSafeCssCompositorDeclarations(cssText: string, label: string): vo
         const valStart = i + 1;
         let j = valStart;
         let vDepth = 0;
-        let vQuote = 0;
         while (j < len) {
+          const vNext = consumeCssToken(j);
+          if (vNext > j) {
+            j = vNext;
+            continue;
+          }
           const vc = _ReflectApply(_StringCharCodeAt, decommented, [j]) as number;
-          if (vQuote !== 0) {
-            if (vc === 0x5c) {
-              j += 2;
-              continue;
-            }
-            if (vc === vQuote || vc === 0x0a || vc === 0x0c || vc === 0x0d) vQuote = 0;
-            j++;
-            continue;
-          }
-          if (vc === 0x22 || vc === 0x27) {
-            vQuote = vc;
-            j++;
-            continue;
-          }
           if (vc === 0x28) {
             vDepth++;
             j++;

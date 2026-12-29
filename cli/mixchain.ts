@@ -19,6 +19,7 @@
 import { applyGain, clampFiniteSample, round } from "./dsp.ts";
 import { compress } from "./phone.ts";
 import { applyEq, type EqBand, exciter, type ExciterOptions, MAX_BUTTERWORTH_ORDER, MAX_EQ_BANDS, monoBelow, saturate } from "./master.ts";
+import { stripDirectiveBanks } from "./samples.ts";
 import { sanitizeCliText } from "../shared/sanitize.ts";
 
 export interface FxSettings {
@@ -186,6 +187,22 @@ export function stripDirectiveMix(code: string): string {
   let cur = code;
   for (;;) {
     const next = stripOnce(cur);
+    if (next === cur) break;
+    cur = next;
+  }
+  return cur;
+}
+
+/**
+ * Strip both `// @samples ...` and `// @mix ...` / `/* @mix ... *\/` directives
+ * together to a joint fixed point so interleaved directives (such as
+ * `/* @mix *\/ // @samples https://...` or `/*\n// @samples x\n@mix {} *\/`)
+ * cannot reconstruct one directive after the other is removed.
+ */
+export function stripComposeDirectives(code: string): string {
+  let cur = code;
+  for (;;) {
+    const next = stripDirectiveMix(stripDirectiveBanks(cur));
     if (next === cur) break;
     cur = next;
   }

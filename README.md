@@ -205,7 +205,7 @@ omnisynth call import_project_link --args '{"confirm":true,"link":"https://share
 omnisynth call new_project --args '{"confirm":true}'
 ```
 
-Build the browser editor and both isolated frames with `bun run build:web`. Serve dist-web at /workstation/ with /project/** and /p/* mapped to its index on share.omnisynth.music. Provide the corresponding source archive at /workstation/source.tar.gz. Frame assets require anonymous CORS, CSP `default-src 'none'`, `sandbox allow-scripts`, `frame-ancestors 'self'`, `connect-src 'none'` (Hydra) or `connect-src blob: data:` (web Strudel), and script permission for the frame bundle and evaluation. Keep the parent script policy restricted to self.
+Build the browser editor and both isolated frames with `bun run build:web`. Serve dist-web at /workstation/ with /project/** and /p/* mapped to its index on share.omnisynth.music. Provide the corresponding source archive at /workstation/source.tar.gz. Safari starts a Strudel song only after a tap inside its frame, so the page shows the frame's own button when the sound stays suspended. Frame assets require anonymous CORS, CSP `default-src 'none'`, `sandbox allow-scripts`, `frame-ancestors 'self'`, `connect-src 'none'` (Hydra) or `connect-src blob: data:` (web Strudel), and script permission for the frame bundle and evaluation. Keep the parent script policy restricted to self.
 
 ## Make a beat in Studio
 

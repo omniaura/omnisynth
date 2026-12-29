@@ -990,6 +990,22 @@ test("guardSuperdoughAdjustLength brand-checks AudioBuffer and clamps duration, 
   assert.ok(desc && desc.configurable === false && desc.writable === false);
 });
 
+test("lockSandboxBuiltins starts where the browser refuses to define anything on WindowProperties, and nowhere else", () => {
+  const refusing = (tag: string) => {
+    const refuse = () => { throw new TypeError(`Defining a property on a ${tag} object is not allowed.`); };
+    const proto = new Proxy(Object.defineProperty({}, Symbol.toStringTag, { value: tag, configurable: true }), {
+      defineProperty: refuse,
+      preventExtensions: refuse,
+    });
+    return Object.create(Object.create(proto)) as Record<string, unknown>;
+  };
+  // Safari: untrusted code cannot define anything there either.
+  const safari = refusing("WindowProperties");
+  lockSandboxBuiltins({ target: safari, includeIterators: false });
+  assert.equal(Object.isExtensible(Object.getPrototypeOf(safari)), false, "the rest of the chain is still sealed");
+  assert.throws(() => lockSandboxBuiltins({ target: refusing("Window"), includeIterators: false }), /not allowed/);
+});
+
 test("lockSandboxBuiltins terminates when a mock prototype Proxy reports a cyclic prototype", () => {
   const backing = {};
   const cyclicProto: object = new Proxy(backing, {

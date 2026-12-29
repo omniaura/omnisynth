@@ -323,15 +323,15 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     openPath,
     open: (id: unknown): OpenedProject => openPath(recordFor(id).path),
 
-    /** A copy was written to a chosen file. Reopening it brings the same chats back. */
-    noteCopy(picked: string, chat: unknown) {
+    /** A copy of the open project was written to a chosen file. Reopening it brings the same chats back. */
+    noteCopy(picked: string, chat: unknown, open: unknown) {
       const path = realpathSync.native(picked);
       const replaced = [...records.values()].find((item) => item.path === path);
       const own = typeof chat === "string" && CHAT.test(chat) ? chat : undefined;
       const opened = openPath(picked);
       remember({ ...recordFor(opened.id), chat: own });
       // Written over another project's file: that project's page must not pass to this song.
-      if (replaced && (replaced.chat !== own || replaced.hash !== recordFor(opened.id).hash) && pages.delete(replaced.id)) writePages();
+      if (replaced && replaced.id !== open && pages.delete(replaced.id)) writePages();
     },
 
     /** Projects in the projects folder and any opened from elsewhere, newest first. */

@@ -278,7 +278,7 @@ export interface OmniSynthBridge {
     /** Asks where to save, then writes a finished song or a folder of stems and MIDI. Resolves to the path, or null when cancelled. */
     exportSong(request: SongExportRequest): Promise<string | null>;
     /** Asks where to put a copy of the project. The open project stays where it is. */
-    saveJson(suggestedName: string, json: string, chat?: string): Promise<string | null>;
+    saveJson(suggestedName: string, json: string, chat?: string, project?: string): Promise<string | null>;
     openJson(): Promise<OpenedProject | null>;
   };
   /** Project files on this computer. Every call resolves to null where OmniSynth may not touch files. */

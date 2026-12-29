@@ -533,6 +533,8 @@ export class AudioDeck {
       // The microphone may have disconnected while the song was starting.
       if (this.pass !== pass) return;
       pass.musicStart = musicStart;
+      // Without this the pieces kept so far could not be placed.
+      this.keepPieces(pass, true);
     } catch (error) {
       if (this.pass !== pass) return;
       clearInterval(pass.timer);
@@ -555,10 +557,10 @@ export class AudioDeck {
   keeper: RecordingKeeper | null = null;
 
   /** Send what was captured since the last time. Small and off the audio thread, so the music never waits for it. */
-  private keepPieces(pass: Pass): void {
+  private keepPieces(pass: Pass, moved = false): void {
     if (!this.keeper || !this.input || pass.keeping === "off") return;
     const { blocks, sampleRate, inputLatency } = this.input.handle.drain();
-    if (!blocks.length) return;
+    if (!blocks.length && !moved) return;
     const { generation: _generation, timer: _timer, keeping: _keeping, ...about } = pass;
     this.keeper.write({ ...about, sampleRate, inputLatency, outputLatency: outputLatency() }, blocks).catch(() => {
       // The recording itself carries on; without every piece the stored copy is no use.
@@ -658,7 +660,9 @@ export class AudioDeck {
         // Read the track again: it may have been edited while the take was being saved.
         let track = this.tracks.find((item) => item.id === pass.track);
         if (!track && recovered) track = this.add(pass.trackName, pass.track);
-        if (track) this.update(track.id, { clips: placeClip(track.clips, clip, this.tempo()) });
+        // Deleted meanwhile. The stored copy brings the track back with the take.
+        if (!track) return;
+        this.update(track.id, { clips: placeClip(track.clips, clip, this.tempo()) });
         added = true;
       });
     }

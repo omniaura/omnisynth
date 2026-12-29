@@ -985,7 +985,7 @@ function registerIpc(): void {
       console.error("[omnisynth] could not save the open project:", errorMessage(error));
     } finally { e.returnValue = null; }
   });
-  ipcMain.handle(IPC.filesSaveJson, async (e, suggestedName: string, json: string, chat: unknown) => {
+  ipcMain.handle(IPC.filesSaveJson, async (e, suggestedName: string, json: string, chat: unknown, project: unknown) => {
     assertMainFrame(e);
     if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return null;
     if (typeof json !== "string") throw new Error("song JSON must be a string");
@@ -997,7 +997,7 @@ function registerIpc(): void {
     const result = await dialog.showSaveDialog(win!, { defaultPath: directory ? join(directory, safeName) : safeName, filters: [{ name: "OmniSynth project", extensions: ["omnisynth"] }] });
     if (result.canceled || !result.filePath) return null;
     writeOutputFileAtomic(result.filePath, json, { mode: 0o600 });
-    projectStore().noteCopy(result.filePath, chat);
+    projectStore().noteCopy(result.filePath, chat, project);
     return result.filePath;
   });
   ipcMain.handle(IPC.filesOpenJson, async (e) => {

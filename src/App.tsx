@@ -186,7 +186,7 @@ export default function App() {
           // Autosave retries a failed save by itself. Until one works, the song on disk may lack the take.
           const project = autosave.id();
           const settled = () => {
-            if (autosave.id() !== project) resolve(false);
+            if (autosave.id() !== project || autosave.current().state === "off") resolve(false);
             else if (autosave.current().state === "failed") setTimeout(settled, 2000);
             else resolve(true);
           };

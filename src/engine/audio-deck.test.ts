@@ -353,3 +353,30 @@ test("a finished take that cannot be placed says so and stays stored", () => wit
   assert.match(problems.join(), /could not be added.*next time the song opens.*no room/);
   assert.deepEqual(log.forgotten, []);
 }));
+
+test("a crash right after the count-in still leaves a take that can be placed", async () => {
+  const mic = createFakeInput();
+  mic.handle.drain = () => ({ sampleRate: 48_000, inputLatency: 0, blocks: [] });
+  const { keeper, log } = createFakeKeeper();
+  const host = createFakeHost();
+  host.play = async () => 3;
+  const deck = new AudioDeck(host, { openInput: async () => mic.handle });
+  deck.keeper = keeper;
+  await deck.record(deck.add("Voice").id, { countIn: 1 });
+  assert.equal(log.written.at(-1)?.pass.musicStart, 3);
+  deck.onStop();
+});
+
+test("deleting the track while its take is being saved keeps the stored recording", () => withBuffers(async () => {
+  const mic = createFakeInput();
+  mic.handle.finish = () => ({ sampleRate: 48_000, start: 0, inputLatency: 0, samples: new Int16Array(48_000).fill(8192), truncated: false });
+  const { keeper, log } = createFakeKeeper();
+  const deck = new AudioDeck(createFakeHost(), { openInput: async () => mic.handle });
+  deck.keeper = keeper;
+  const track = deck.add("Voice");
+  deck.onRecorded = async (_id, apply) => { deck.remove(track.id); apply(); return true; };
+  await deck.record(track.id, { countIn: 0 });
+  deck.onStop();
+  for (let n = 0; n < 50 && !log.interrupted; n++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual([log.forgotten, log.interrupted], [[], 1]);
+}));

@@ -5,6 +5,7 @@
  */
 
 import type { AgentProviderId, AgentRunEvent, AgentRunRequest, AgentRunResult, AgentStatus } from "./agents";
+import type { MasterSettings } from "./mastering";
 
 /** Providers OmniSynth calls over HTTP. */
 export type InferenceProviderId = "ditto" | "openrouter" | "ollama" | "claude-code" | "codex" | "opencode" | "custom";
@@ -182,6 +183,19 @@ export interface BridgeGenerateArgs {
   source?: string;
 }
 
+export interface SongMasterRequest extends Pick<SongExportRequest, "name" | "seconds" | "fade" | "song" | "voices"> {
+  settings: MasterSettings;
+  /** Also return the song unmastered, equally loud, to compare with. */
+  before: boolean;
+}
+
+export interface MasteredSong {
+  /** WAV files to listen to. */
+  audio: Uint8Array;
+  before?: Uint8Array;
+  report: { lufs: number; truePeakDb: number; changes: string[]; warnings: string[]; vocalBalanceDb?: number; details: string[] };
+}
+
 export interface SongExportRequest {
   kind: "mix" | "stems";
   name: string;
@@ -277,6 +291,11 @@ export interface OmniSynthBridge {
     exportWave(json: string, cycles: number): Promise<boolean>;
     /** Asks where to save, then writes a finished song or a folder of stems and MIDI. Resolves to the path, or null when cancelled. */
     exportSong(request: SongExportRequest): Promise<string | null>;
+    /** Masters the song out of earshot. Null when cancelled or when this build may not. */
+    masterSong(request: SongMasterRequest): Promise<MasteredSong | null>;
+    cancelMaster(): Promise<void>;
+    /** Asks where to save the last master. Resolves to the path, or null when cancelled. */
+    saveMaster(name: string): Promise<string | null>;
     /** Asks where to put a copy of the project. The open project stays where it is. */
     saveJson(suggestedName: string, json: string, chat?: string, project?: string): Promise<string | null>;
     openJson(): Promise<OpenedProject | null>;
@@ -337,6 +356,9 @@ export const IPC = {
   filesPick: "files:pick",
   filesExportWave: "files:exportWave",
   filesExportSong: "files:exportSong",
+  filesMasterSong: "files:masterSong",
+  filesCancelMaster: "files:cancelMaster",
+  filesSaveMaster: "files:saveMaster",
   filesSaveJson: "files:saveJson",
   filesOpenJson: "files:openJson",
   projectsSave: "projects:save",

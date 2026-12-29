@@ -90,9 +90,9 @@ test("renderer export pre-validates duration/voice limits, avoids 64x mix JSON d
   await assert.rejects(() => deckStub.render("v1", Number.NaN, 48_000), /15 minutes/);
   await assert.rejects(() => deckStub.render("v1", 10, 500_000), /sample rate/);
 
-  // exportSongAs must render voices sequentially instead of Promise.all(voices.map(...)).
+  // prepareExport must render voices sequentially instead of Promise.all(voices.map(...)).
   const exportSrc = readFileSync(join(process.cwd(), "src", "lib", "export-song.ts"), "utf8");
-  assert.equal(exportSrc.includes("Promise.all(voices.map"), false, "exportSongAs must not concurrently render all voices with Promise.all");
+  assert.equal(exportSrc.includes("Promise.all(voices.map"), false, "prepareExport must not concurrently render all voices with Promise.all");
 });
 
 test("withEnding bounds malformed timeSignature, extreme BPM, and prototype subdivision keys", () => {

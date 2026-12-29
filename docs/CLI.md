@@ -76,7 +76,7 @@ render page (`dist-cli/pkg`, what the app bundles); `--tarball` also writes
 | `normalize <audio> --out x.wav` | Loudness-normalize an existing file (BS.1770 LUFS target + limiter) |
 | `mixcheck <mix.wav>` | Mix analysis as text: band energy per bar, stem masking, flams, kick/bass, loudness/LRA/true peak, stereo/mono, harshness/mud, phone translation, prioritized Strudel fixes, optional spectrogram PNG ([Agentic mixing](#agentic-mixing)) |
 | `phone <audio> --out p.wav` | Render a phone/laptop speaker simulation |
-| `master <audio> --out m.wav` | Deterministic mastering for phones and headphones, with mixcheck before/after and optional mastered stems |
+| `master <song\|audio> --out m.wav` | Master a whole song, with changes asked in plain words ([mastering a song](#mastering-a-song)), or deterministic mastering for phones and headphones, with mixcheck before/after and optional mastered stems |
 | `listen <audio>` | A listening model's timestamped critique and scores (on Ditto Router credits; Gemini API key as a fallback) |
 | `describe <audio>` | Tempo, key, sections and instrument families per section, no model |
 | `scales` | Every scale and tuning, with intervals and cents ([Scales and tuning](#scales-and-tuning)) |
@@ -677,6 +677,33 @@ and limiter gain, and the exciter's harmonics on the stem with the most
 Unless `--no-check`, master runs mixcheck on the input and the output and
 prints both scores, the tonal and dynamic numbers, the bass harmonics and the
 findings before and after.
+
+#### Mastering a song
+
+```
+omnisynth master song.omnisynth --out final.wav [--prompt "vocals up front"]... [--settings JSON|FILE]
+                 [--voice FILE]... [--before FILE] [--plan] [--save-settings] [--model ID] [--json]
+```
+
+A song file is rendered from its parts, so a request can reach one of them. This is the
+same master the app makes under **Export → Finished song**, sample for sample apart from
+rounding between browsers.
+
+- `--prompt` says how it should sound. Repeat it for feedback; each builds on the last and
+  on the settings saved in the song. Words are read on this computer. `--model` lets a
+  Ditto Router model read them instead and uses your credits.
+- `--settings` sets it exactly: `lufs` (-24 to -8), `low` and `high` (dB), `width` (1 is
+  unchanged), `dynamics` (`balanced` or `open`) and `parts`, a list of `part` (`vocals`,
+  `drums`, `bass`, `music` or a part id) with `gain`, `bright` (dB) and `punch` (0 to 1).
+- `--plan` shows the settings a request leads to without rendering. `--save-settings`
+  keeps them in the song file, as the app does.
+- `--voice` adds a 48 kHz recording from bar 1. Name it with `--voice "Lead=take.wav"`.
+- `--before` also writes the unmastered song, equally loud, for a fair comparison.
+
+`--json` reports the loudness, peak, changes, warnings, how loud the vocals are against the
+music, and any words that were not understood. Finished audio takes `--prompt` too, for the
+whole song only. Without `--prompt`, `--settings`, `--model` or `--plan`, finished audio
+goes through the chain above exactly as before.
 
 ### listen
 

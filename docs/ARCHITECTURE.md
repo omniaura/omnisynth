@@ -66,6 +66,7 @@ Transport/song: `set_song_title`, `set_bpm`, `set_key`, `set_tuning`, `inspect_t
 Tracks: `add_track`, `update_track`, `remove_track`, `mute_track`
 Sound design: `create_patch`, `set_track_fx`, `set_master_fx`
 Effects chains: `get_fx`, `edit_fx` (add, remove, move, bypass, set, replace, clear, reset)
+Mastering: `master_song`, `mastering_status` (`shared/mastering.ts` reads requests, `cli/song-master.ts` makes the audio for the app and the CLI)
 Parameter graph: `list_params`, `set_param`, `automate_param`
 Modulation: `add_modulation`, `remove_modulation`, `set_macro`
 Structure: `create_section` (optional per-section meter/tempo), `update_section`, `set_section_pattern`, `set_arrangement`, `jump_to_section`

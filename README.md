@@ -38,7 +38,7 @@ get a complete groove to play with.
 - Tap its squares to change the rhythm. Drag to change the volume.
 - Type what should change, or hum it.
 - Choose **Sing or rap over it** to record yourself. See [recording](docs/RECORDING.md).
-- **Export** saves a finished WAV, or stems and MIDI for Logic, Ableton and other
+- **Export** masters a finished song from plain-words requests, or saves stems and MIDI for Logic, Ableton and other
   apps. See [exporting](docs/EXPORT.md).
 - **Studio** opens every track, sound and setting. **Simple** brings you back.
 

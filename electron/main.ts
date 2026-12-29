@@ -1,4 +1,4 @@
-import { cleanupProjectWaveExports, exportProjectWave, exportSong, parseSongExport, hasActiveProjectWaveExport } from "./project-wave";
+import { cancelMaster, cleanupProjectWaveExports, exportProjectWave, exportSong, masterSongFile, parseSongExport, saveMaster, hasActiveProjectWaveExport } from "./project-wave";
 import { createProjectStore } from "./project-store";
 import { createDownloadUpdates, createUpdates, readWindowsUpdateFeed, RELEASE_DOWNLOADS } from "./updates";
 import { app, autoUpdater, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
@@ -980,6 +980,20 @@ function registerIpc(): void {
     if (!win || isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return null;
     return exportSong(win, parseSongExport(request));
   });
+  ipcMain.handle(IPC.filesMasterSong, (e, request: unknown) => {
+    assertMainFrame(e);
+    if (!win || isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return null;
+    return masterSongFile(win, request);
+  });
+  ipcMain.handle(IPC.filesCancelMaster, (e) => {
+    assertMainFrame(e);
+    return cancelMaster();
+  });
+  ipcMain.handle(IPC.filesSaveMaster, (e, name: unknown) => {
+    assertMainFrame(e);
+    if (!win || isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return null;
+    return saveMaster(win, name);
+  });
   const projectFilesBlocked = isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed });
   let openStore: ReturnType<typeof createProjectStore> | undefined;
   const projectStore = () => openStore ??= createProjectStore({ dataDir: app.getPath("userData"), projectsDir: projectsDirectory });
@@ -1334,7 +1348,8 @@ app.whenReady().then(async () => {
 });
 
 app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") app.quit();
+  // The CLI swaps its hidden window between renders, and exits by itself when it is done.
+  if (process.platform !== "darwin" && !cliMode) app.quit();
 });
 let quittingAfterWaveCleanup = false;
 app.on("before-quit", (event) => {

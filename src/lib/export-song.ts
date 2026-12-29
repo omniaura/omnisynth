@@ -10,11 +10,14 @@ import {
   tempoOf,
 } from "../../shared/audio-track";
 import { songBeats, songShape, songToMidi } from "../../shared/midi";
+import { RING_SECONDS, withEnding } from "../../shared/song-ending";
 import { bridge } from "../agent/client";
 import { engine, type SongFile } from "../engine/engine";
 import { strudel } from "../engine/strudel";
 import { store } from "../stores/app";
 import { exportProject } from "./songs";
+
+export { withEnding };
 
 /** Turns the open song into a finished WAV, or stems and MIDI for another DAW. */
 
@@ -34,47 +37,6 @@ function only(song: SongFile, ids: string[], stem: boolean): string {
     ...(stem ? { masterFx: [] } : {}),
     tracks: song.tracks.map((track) => ({ ...track, solo: false, muted: !ids.includes(track.id) })),
   });
-}
-
-const RING_SECONDS = 3;
-const MAX_ENDING_ARRANGEMENT = 256;
-
-/**
- * Lands once more on the song's first beat, which is what follows when it loops,
- * then lets it ring. A song that is one short loop has no ending.
- */
-export function withEnding(song: SongFile, beats: number): SongFile {
-  const { length } = layout(songShape(song));
-  const last = song.sections.find((section) => section.id === song.arrangement.at(-1));
-  if (!last || !length || song.arrangement.length >= MAX_ENDING_ARRANGEMENT) return song;
-  const usedIds = new Set(song.sections.map((section) => section.id));
-  let id = "omnisynth-ending";
-  for (let n = 2; usedIds.has(id); n++) id = `omnisynth-ending-${n}`;
-  const rawMeter = last.timeSignature ?? song.timeSignature;
-  const meterBeats = Array.isArray(rawMeter) && Number.isFinite(rawMeter[0]) && rawMeter[0] > 0 ? Math.max(1, Math.min(32, Math.round(rawMeter[0]))) : 4;
-  const rawUnit = Array.isArray(rawMeter) && Number.isFinite(rawMeter[1]) && rawMeter[1] > 0 ? Math.max(1, Math.min(32, Math.round(rawMeter[1]))) : 4;
-  const meter: [number, number] = [meterBeats, 2 ** Math.max(0, Math.min(5, Math.round(Math.log2(rawUnit))))];
-  const rawBpm = last.bpm ?? song.bpm;
-  const bpm = typeof rawBpm === "number" && Number.isFinite(rawBpm) ? Math.max(20, Math.min(300, rawBpm)) : 120;
-  const bars = Math.max(1, Math.min(32, Math.ceil((RING_SECONDS + 1) / ((60 / bpm) * meter[0] * (4 / meter[1])))));
-  const first = song.sections.find((section) => section.id === song.arrangement[0]);
-  const steps = { "4n": 1, "8n": 2, "16n": 4, "32n": 8 };
-  const landing = (track: SongFile["tracks"][number]) => {
-    const firstPattern = first?.trackPatterns && Object.hasOwn(first.trackPatterns, track.id) ? first.trackPatterns[track.id] : undefined;
-    const step = (firstPattern ?? track.pattern.notes)[0] ?? { rest: true };
-    // It always sounds, whatever chance, repeat or roll that step has.
-    const { prob: _prob, cond: _cond, ratchet: _ratchet, ...plain } = step;
-    const perBeat = Object.hasOwn(steps, track.pattern.subdivision ?? "16n") ? steps[track.pattern.subdivision ?? "16n"] : 4;
-    const count = Math.max(1, Math.min(4096, Math.round(bars * meter[0] * (4 / meter[1]) * perBeat)));
-    return Array.from({ length: count }, (_, i) => i ? { rest: true } : plain.note === undefined ? plain : { ...plain, duration: "1m" });
-  };
-  const maxRepeats = Math.max(1, Math.floor((MAX_ENDING_ARRANGEMENT - 1) / song.arrangement.length));
-  const repeats = Math.min(maxRepeats, Math.max(1, Math.round(beats / length)));
-  return {
-    ...song,
-    arrangement: [...Array.from({ length: repeats }, () => song.arrangement).flat(), id],
-    sections: [...song.sections, { id, name: "Ending", bars, timeSignature: meter, bpm, trackPatterns: Object.fromEntries(song.tracks.map((track) => [track.id, landing(track)])) }],
-  };
 }
 
 /**
@@ -139,9 +101,8 @@ export function buildExportParts(
     .map((track) => ({ name: track.name, song: only(ending, [track.id], true) }));
 }
 
-export async function exportSongAs(kind: "mix" | "stems"): Promise<string | null> {
-  const desktop = bridge();
-  if (!desktop) throw new Error("Export needs the OmniSynth desktop app.");
+/** The open song with its ending, checked and ready to render, and every recording placed on its timeline. */
+export async function prepareExport(kind: "mix" | "stems") {
   if (strudel.selected() === "strudel") throw new Error("Songs written in Strudel export from Ditto Files → Export an audio mix.");
   if (engine.deck.state().recording) throw new Error("Stop recording first.");
   const song = exportProject(store.songName());
@@ -176,10 +137,13 @@ export async function exportSongAs(kind: "mix" | "stems"): Promise<string | null
     if (totalVoiceSamples > MAX_TOTAL_VOICE_SAMPLES) throw new Error("Recorded voices exceed the export size limit.");
     renderedVoices.push({ name: track.name, ...rendered });
   }
-  return desktop.files.exportSong({
-    kind, name: store.songName(), seconds, fade: ending === song ? 0.05 : 1, song: songJson,
-    parts: exportParts,
-    voices: renderedVoices,
-    midi: kind === "stems" ? songToMidi(song) : new Uint8Array(),
-  });
+  return { source: song, name: store.songName(), seconds, fade: ending === song ? 0.05 : 1, song: songJson, parts: exportParts, voices: renderedVoices };
+}
+
+/** A folder of stems and MIDI for another music app. */
+export async function exportStems(): Promise<string | null> {
+  const desktop = bridge();
+  if (!desktop) throw new Error("Export needs the OmniSynth desktop app.");
+  const { source, ...request } = await prepareExport("stems");
+  return desktop.files.exportSong({ kind: "stems", ...request, midi: songToMidi(source) });
 }

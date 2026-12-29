@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { app, dialog, type BrowserWindow } from "electron";
 import { resolveTrustedWindowsSystemRoot } from "../cli/env";
 import { writeOutputFileAtomic } from "../cli/fs-safe";
-import { normalizeLoudness } from "../cli/dsp";
+import { normalizeForExport } from "../cli/master";
 import {
   EXPORT_RATE,
   MAX_EXPORT_PARTS,
@@ -15,6 +15,10 @@ import {
   MAX_TOTAL_VOICE_SAMPLES,
   PLAY_DELAY_SECONDS,
 } from "../shared/audio-track";
+import type { SongMasterReport } from "../cli/song-master";
+import type { MasteredSong } from "../shared/ipc";
+import { parseMaster } from "../shared/mastering";
+import { masterLatency } from "../shared/song-ending";
 import { decodeWav, encodeWav } from "../cli/wav";
 import {
   ensurePrivateDirNoFollow,
@@ -73,7 +77,7 @@ function terminateChildAndWait(child: ChildProcess | null, waitMs = 3000): Promi
 }
 
 export function hasActiveProjectWaveExport(): boolean {
-  return activeChild !== null || activeTempDir !== null;
+  return activeChild !== null || activeTempDir !== null || heldMaster !== null;
 }
 
 /** Abort any in-flight project WAV export, wait for the child to exit, and remove its temp directory. */
@@ -90,6 +94,7 @@ export async function cleanupProjectWaveExports(): Promise<void> {
   const child = activeChild;
   activeChild = null;
   await terminateChildAndWait(child);
+  await dropMaster();
   const dir = activeTempDir;
   activeTempDir = null;
   if (dir) {
@@ -101,9 +106,23 @@ export async function cleanupProjectWaveExports(): Promise<void> {
   }
 }
 
+/** The last master, kept until it is saved over, replaced or the app quits. */
+let heldMaster: { dir: string; file: string } | null = null;
+
+async function dropMaster(): Promise<void> {
+  const held = heldMaster;
+  heldMaster = null;
+  if (held) await rm(held.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => undefined);
+}
+
 /** Only what the system needs to start the renderer; nothing from the person's own environment. */
 function rendererEnv(dir: string): NodeJS.ProcessEnv {
-  if (process.platform !== "win32") return { PATH: "/usr/bin:/bin", HOME: resolveTrustedUserHome(), TMPDIR: dir };
+  if (process.platform !== "win32") {
+    const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", HOME: resolveTrustedUserHome(), TMPDIR: dir };
+    // Linux only: a hidden window still needs to know which display to open on.
+    if (process.platform === "linux") for (const name of ["DISPLAY", "XAUTHORITY"]) if (process.env[name]) env[name] = process.env[name];
+    return env;
+  }
   const home = resolveTrustedUserHome();
   const root = resolveTrustedWindowsSystemRoot();
   return {
@@ -113,25 +132,25 @@ function rendererEnv(dir: string): NodeJS.ProcessEnv {
 }
 
 /** Render in a separate process with no access to the network or the person's environment. */
-async function runRenderer(args: string[], dir: string, stopped: () => boolean, timeoutMs = MAX_RENDER_STEP_MS): Promise<void> {
+async function runRenderer(args: string[], dir: string, stopped: () => boolean, timeoutMs = MAX_RENDER_STEP_MS): Promise<string> {
   if (!(timeoutMs > 0)) throw Error("Export timed out.");
   const env = rendererEnv(dir);
   args.forEach((arg, i) => { env["OMNISYNTH_CLI_ARG_" + i] = arg; });
   env.OMNISYNTH_CLI_ARGC = String(args.length);
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<string>((resolve, reject) => {
     if (stopped()) { reject(Error("Export cancelled.")); return; }
     const child = execFile(
       process.execPath,
       [...(app.isPackaged ? [] : [app.getAppPath()]), "--omnisynth-cli"],
       { env, cwd: dir, timeout: Math.max(1, Math.min(MAX_RENDER_STEP_MS, Math.floor(timeoutMs))), maxBuffer: 4 * 1024 * 1024 },
-      (err, _stdout, stderr) => {
+      (err, stdout, stderr) => {
         if (activeChild === child) activeChild = null;
         // The command line says nothing useful; the renderer's last word does.
         if (err) {
           const reason = String(stderr).split("\n").filter((line) => /^omnisynth: (?!rendering |page error: Render host)/.test(line)).at(-1)?.slice(11, 211).trim();
           reject(Error(reason || (err.killed ? "It took too long." : `The renderer stopped (${err.signal ?? err.code ?? "unknown"}).`)));
         }
-        else resolve();
+        else resolve(String(stdout));
       },
     );
     activeChild = child;
@@ -139,7 +158,7 @@ async function runRenderer(args: string[], dir: string, stopped: () => boolean, 
 }
 
 /**
- * Finished song, or separate files for another DAW. The beat is rendered by
+ * Separate files for another DAW, with the mix for reference. The beat is rendered by
  * the same engine that plays it; recorded voices arrive already placed on the
  * song's timeline and are added to it here.
  */
@@ -148,9 +167,7 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
   rendering = true;
   try {
     const name = sanitizeSuggestedFilename(request.name, "Song", 80);
-    const chosen = request.kind === "mix"
-      ? (await dialog.showSaveDialog(parent, { defaultPath: `${name}.wav`, filters: [{ name: "WAV audio", extensions: ["wav"] }] })).filePath
-      : (await dialog.showOpenDialog(parent, { properties: ["openDirectory", "createDirectory"], buttonLabel: "Export here", message: "Choose where to put the folder of stems and MIDI" })).filePaths[0];
+    const chosen = (await dialog.showOpenDialog(parent, { properties: ["openDirectory", "createDirectory"], buttonLabel: "Export here", message: "Choose where to put the folder of stems and MIDI" })).filePaths[0];
     if (!chosen || parent.isDestroyed()) return null;
     const dir = await createPrivateWaveWorkDir();
     activeTempDir = dir;
@@ -188,15 +205,8 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
         }
       }
       assertExportBudget(deadline);
-      normalizeLoudness(mix, EXPORT_RATE, -14, -1);
+      normalizeForExport(mix, EXPORT_RATE, -14, -1);
       assertExportBudget(deadline);
-      if (request.kind === "mix") {
-        if (stopped()) return null;
-        const wav = encodeWav(mix, EXPORT_RATE, 24);
-        assertExportBudget(deadline);
-        writeOutputFileAtomic(chosen, wav, { mode: 0o600 });
-        return chosen;
-      }
       let folder = join(chosen, `${name} stems`);
       for (let n = 2; ; n++) {
         try { await mkdir(folder, { mode: 0o700 }); break; }
@@ -246,21 +256,87 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
   } finally { rendering = false; }
 }
 
-const MAX_MASTER_FX_ITEMS = 32;
+/** Past this, only the master itself is sent back to listen to. */
+const MAX_COMPARE_SECONDS = 6 * 60;
+
+/**
+ * Master the song where nobody hears it and hand it back to listen to. The
+ * work happens in `omnisynth master`, the same command anyone can run, and
+ * nothing is saved outside a private folder until the artist chooses where.
+ */
+export async function masterSongFile(parent: BrowserWindow, raw: unknown): Promise<MasteredSong | null> {
+  const value = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const request = parseSongExport({ ...value, kind: "mix", parts: [], midi: new Uint8Array() });
+  const settings = parseMaster(value.settings);
+  if (rendering) throw Error("Another export is running.");
+  rendering = true;
+  let aborted = false;
+  const stopped = () => aborted || parent.isDestroyed();
+  const onParentClosed = () => { aborted = true; void terminateChildAndWait(activeChild); };
+  parent.once("closed", onParentClosed);
+  activeAbort = () => { aborted = true; };
+  let dir: string | null = null;
+  let kept = false;
+  try {
+    dir = await createPrivateWaveWorkDir();
+    activeTempDir = dir;
+    const input = join(dir, "song.omnisynth.json"), wish = join(dir, "settings.json"), output = join(dir, "master.wav"), plain = join(dir, "before.wav");
+    await writeFile(input, JSON.stringify(request.song), { mode: 0o600 });
+    await writeFile(wish, JSON.stringify(settings), { mode: 0o600 });
+    const args = ["master", input, "--settings", wish, "--out", output, "--seconds", request.seconds.toFixed(9), "--fade-out", String(request.fade), "--offline", "--json", "--quiet"];
+    const compare = value.before === true && request.seconds <= MAX_COMPARE_SECONDS;
+    if (compare) args.push("--before", plain);
+    for (const [index, voice] of request.voices.entries()) {
+      const file = join(dir, `voice-${index}.wav`);
+      const channels = [voice.left, voice.right].map((side) => Float32Array.from(side, (sample) => sample / 32768));
+      await writeFile(file, encodeWav(channels, EXPORT_RATE, 32), { mode: 0o600 });
+      args.push("--voice", `${voice.name}=${file}`);
+    }
+    const { report } = JSON.parse(await runRenderer(args, dir, stopped, MAX_TOTAL_EXPORT_MS)) as { report: SongMasterReport };
+    if (stopped()) return null;
+    const read = (file: string) => new Uint8Array(readRegularFileBounded(file, 512 * 1024 * 1024, { noFollow: true, noFollowAncestors: true }));
+    const made: MasteredSong = { audio: read(output), ...(compare ? { before: read(plain) } : {}), report };
+    await dropMaster();
+    heldMaster = { dir, file: output };
+    kept = true;
+    return made;
+  } catch (error) {
+    if (stopped()) return null;
+    throw Error(`Mastering failed. ${(error as Error).message.split("\n")[0].slice(0, 300)}`);
+  } finally {
+    parent.removeListener("closed", onParentClosed);
+    activeAbort = null;
+    const leftover = activeChild;
+    activeChild = null;
+    await terminateChildAndWait(leftover);
+    if (activeTempDir === dir) activeTempDir = null;
+    if (dir && !kept) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    rendering = false;
+  }
+}
+
+/** Stop the master being made. The one before it stays. */
+export async function cancelMaster(): Promise<void> {
+  activeAbort?.();
+  await terminateChildAndWait(activeChild);
+}
+
+/** Ask where to put the master that was just listened to. */
+export async function saveMaster(parent: BrowserWindow, name: unknown): Promise<string | null> {
+  const held = heldMaster;
+  if (!held) throw Error("Master the song first.");
+  const suggested = sanitizeSuggestedFilename(typeof name === "string" ? name : "", "Song").slice(0, 80);
+  const { filePath } = await dialog.showSaveDialog(parent, { defaultPath: `${suggested}.wav`, filters: [{ name: "WAV audio", extensions: ["wav"] }] });
+  if (!filePath || parent.isDestroyed()) return null;
+  if (heldMaster !== held) throw Error("A newer master is ready. Save that one instead.");
+  writeOutputFileAtomic(filePath, readRegularFileBounded(held.file, 512 * 1024 * 1024, { noFollow: true, noFollowAncestors: true }), { mode: 0o600 });
+  return filePath;
+}
+
 const MAX_RENDER_STEP_MS = 15 * 60_000;
 const MAX_TOTAL_EXPORT_MS = 20 * 60_000;
 
-/**
- * How late the renderer's output is. Web Audio compressors look 6 ms ahead, and
- * the engine always ends in one (its limiter). Live, voices pass through the
- * same chain; here they are added afterwards, so the beat has to line up first.
- */
-export function masterLatency(song: { masterFx?: unknown }): number {
-  const chain = Array.isArray(song.masterFx)
-    ? (song.masterFx as Array<{ type?: unknown; bypass?: unknown } | null>).slice(0, MAX_MASTER_FX_ITEMS)
-    : [];
-  return 0.006 * (1 + chain.filter((fx) => fx?.bypass !== true && (fx?.type === "compressor" || fx?.type === "limiter")).length);
-}
+export { masterLatency };
 
 export function assertExportBudget(deadline: number, now = Date.now()): number {
   const remainingMs = deadline - now;

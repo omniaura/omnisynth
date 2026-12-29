@@ -15,7 +15,9 @@ import { store } from "../stores/app";
 import { producerUrl } from "../../shared/producer";
 import { projectHistory } from "../lib/history";
 import { openLanding } from "../lib/landing";
-import { exportSongAs } from "../lib/export-song";
+import { exportStems } from "../lib/export-song";
+import { mastering } from "../lib/mastering";
+import Master from "./Master";
 import { errorMessage } from "../../shared/errors";
 
 const web = import.meta.env.MODE === "web";
@@ -58,11 +60,12 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
   let field!: HTMLTextAreaElement;
   let exporter!: HTMLDialogElement;
   const [exporting, setExporting] = createSignal("");
-  async function exportAs(kind: "mix" | "stems") {
+  async function stems() {
     if (exporting()) return;
-    setExporting(kind === "mix" ? "Making your song… this can take a minute." : "Making each part… this can take a few minutes.");
+    setExportError("");
+    setExporting("Making each part… this can take a few minutes.");
     try {
-      const path = await exportSongAs(kind);
+      const path = await exportStems();
       if (path) { exporter.close(); store.showToast(`Saved to ${path}`); }
     } catch (error) { setExportError(errorMessage(error)); }
     finally { setExporting(""); }
@@ -177,12 +180,13 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
     <Show when={!web}>
       <ProjectFiles view={files()} close={() => setFiles(null)} />
       <Publish open={publishing()} close={() => setPublishing(false)} />
+      <Master open={mastering.open()} close={() => mastering.setOpen(false)} />
     </Show>
     <dialog ref={exporter} onKeyDown={(event) => event.stopPropagation()} onCancel={(event) => { if (exporting()) event.preventDefault(); }}>
       <h2>Export</h2>
       <div class="export-choices">
-        <button disabled={Boolean(exporting())} onClick={() => void exportAs("mix")} data-testid="export-mix"><strong>Finished song</strong><span>One audio file (WAV) with everything you hear, your voice included.</span></button>
-        <button disabled={Boolean(exporting())} onClick={() => void exportAs("stems")} data-testid="export-stems"><strong>For another music app</strong><span>A folder with every part as its own WAV, plus MIDI. For Logic, Ableton, Studio One and others.</span></button>
+        <button disabled={Boolean(exporting())} onClick={() => { exporter.close(); mastering.setOpen(true); }} data-testid="export-mix"><strong>Finished song</strong><span>Mastered and ready to release, your voice included. Listen first, and say what you would change.</span></button>
+        <button disabled={Boolean(exporting())} onClick={() => void stems()} data-testid="export-stems"><strong>For another music app</strong><span>A folder with every part as its own WAV, plus MIDI. For Logic, Ableton, Studio One and others.</span></button>
       </div>
       <p role="status">{exporting()}</p>
       <Show when={exportError()}><p class="error" role="alert">{exportError()}</p></Show>

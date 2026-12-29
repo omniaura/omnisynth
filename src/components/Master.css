@@ -1,0 +1,12 @@
+.master audio { width: 100%; margin: 4px 0 10px; }
+.master ul { margin: 10px 0; padding-left: 18px; line-height: 1.5; }
+.master-compare { display: inline-flex; border: 1px solid #ffffff26; border-radius: 9px; padding: 2px; }
+.projects dialog .master-compare button { border: 0; background: none; color: #c0c0d0; }
+.projects dialog .master-compare button[aria-pressed="true"] { background: #ffffff24; color: #fff; }
+.master-note { color: #c0c0d0; }
+.master details { color: #c0c0d0; margin: 10px 0; }
+.master details li { font-size: 12px; }
+.master form { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0; }
+.master label { flex-basis: 100%; }
+.master textarea { flex-basis: 100%; box-sizing: border-box; resize: vertical; }
+.master-actions { display: flex; justify-content: flex-end; gap: 8px; }

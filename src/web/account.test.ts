@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { request } from "./account";
+import { DittoError, refused, request } from "./account";
 
 test("the account's token is only ever sent to Ditto", async () => {
   const real = globalThis.fetch;
@@ -11,4 +11,9 @@ test("the account's token is only ever sent to Ditto", async () => {
       await assert.rejects(request(url), /Only Ditto/);
     assert.equal(calls, 0);
   } finally { globalThis.fetch = real; }
+});
+
+test("a Ditto outage is not taken for an ended sign-in", () => {
+  assert.deepEqual([400, 401, 429, 500, 503].map((status) => refused(new DittoError(status))), [true, true, false, false, false]);
+  assert.equal(refused(new TypeError("offline")), false);
 });

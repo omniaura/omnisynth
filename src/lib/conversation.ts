@@ -41,7 +41,11 @@ function db(): Promise<IDBDatabase> {
         };
       }
     };
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      // Someone is signing out, here or in another tab. An open connection would hold up the deletion.
+      request.result.onversionchange = () => { request.result.close(); database = undefined; };
+      resolve(request.result);
+    };
     request.onerror = () => { database = undefined; reject(request.error); };
   });
 }

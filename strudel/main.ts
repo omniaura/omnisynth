@@ -523,6 +523,7 @@ document.getElementById("start-sound")?.addEventListener("click", (event) => {
 });
 
 // The web build serves this frame beside its page, on one of two addresses. Only that page may drive it.
+// location.origin comes from the address, so the sandbox does not hide it. Only self.origin is "null" here.
 const WEB_ORIGIN = location.origin === "https://app.omnisynth.music" ? "https://app.omnisynth.music" : "https://share.omnisynth.music";
 const DEV_PARENTS = new Set(IS_WEB_MODE ? [WEB_ORIGIN] : ["http://localhost:1420", "http://127.0.0.1:1420"]);
 function initialReplyOrigin(): string {

@@ -138,7 +138,8 @@ export async function attachmentsForProducer(attachments: Attachment[]): Promise
 }
 
 export async function perceive(opts: { provider: ProviderId; model: string; prompt: string; attachments: Attachment[]; signal?: { cancelled: boolean; requestId?: string } }): Promise<Brief> {
-  const sendAudio = opts.provider === "ditto" ? /^google\/gemini-/i.test(opts.model)
+  // The studio measures audio and sends the numbers, whichever model is chosen.
+  const sendAudio = studio ? false : opts.provider === "ditto" ? /^google\/gemini-/i.test(opts.model)
     : AUDIO_CAPABLE_PROVIDERS.has(opts.provider) && /gemini|jev|omni|audio/i.test(opts.model);
   const { parts, textNotes } = await attachmentParts(opts.attachments, sendAudio);
   const text = [opts.prompt.trim() || "(no prompt — infer everything from the attachments)", ...textNotes].join("\n\n");

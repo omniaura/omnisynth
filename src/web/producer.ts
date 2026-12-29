@@ -33,7 +33,8 @@ export function dittoProblem(status: number, body: string): string | null {
   } catch { /* Not the usual shape. The status says enough. */ }
   if (status === 403 && /scope/.test(code + message)) return "Producer needs your permission to use Ditto credits. Open Settings to allow it.";
   if (status !== 402) return null;
-  return code === "app_spend_not_authorized"
-    ? "This would go over the daily amount you let OmniSynth spend. The limit starts again at midnight UTC. Open Settings to raise it, or choose the Frugal budget."
-    : "Your Ditto credits have run out. Add more at heyditto.ai, then send this again.";
+  if (code === "app_spend_not_authorized") return "This would go over the daily amount you let OmniSynth spend. The limit starts again at midnight UTC. Open Settings to raise it, or choose the Frugal budget.";
+  if (code === "insufficient_balance") return "Your Ditto credits have run out. Add more at heyditto.ai, then send this again.";
+  // Ditto explains these itself. Anything else is not about credits, so the caller gets it as it is.
+  return /^(?:resource_allowance_exhausted|org_funding_restricted)$/.test(code) && message ? message : null;
 }

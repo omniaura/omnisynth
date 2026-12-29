@@ -128,6 +128,17 @@ test("a page that closes during a save never races it, and catches up if it live
   assert.equal(server.files.size, 1);
 });
 
+test("a closing save keeps the chat the song has now", async () => {
+  const server = ditto(), { projects } = createFiles(server.send, memory());
+  await projects.save(request("a", "Song", 90, "chat-1"));
+  projects.saveNow(request("a", "Song", 91, "chat-2"));
+  await projects.save(request("a", "Song", 92, "chat-2"));
+  projects.saveNow(request("a", "Song", 93, "chat-3"));
+  for (let i = 0; i < 400 && [...server.files.values()][0]!.revision < 4; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal((await projects.open("a"))?.chat, "chat-3");
+});
+
 test("two tabs keep their own songs, and agree on the id of one from the list", async () => {
   const server = ditto(), storage = memory();
   server.files.set("old", { title: "Old", data: { bpm: 80 }, revision: 1 });

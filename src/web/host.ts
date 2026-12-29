@@ -3,6 +3,7 @@ import type { OmniSynthBridge, ProviderInfo } from "../../shared/ipc";
 import { cancelChat, chat, listModels } from "../agent/client";
 import { account, request, signOut } from "./account";
 import { createFiles } from "./files";
+import { webAddress } from "./address";
 
 /**
  * What the desktop app gives the studio, given here by the browser and the
@@ -37,8 +38,12 @@ function pickFile(accept: string): Promise<File | null> {
     const input = document.createElement("input");
     input.type = "file";
     input.accept = accept;
-    input.onchange = () => resolve(input.files?.[0] ?? null);
-    input.oncancel = () => resolve(null);
+    const waiting = new AbortController();
+    const settle = () => { waiting.abort(); resolve(input.files?.[0] ?? null); };
+    input.onchange = input.oncancel = settle;
+    // Older browsers never say that the chooser was closed. Someone using the page again has closed it.
+    // Focus alone is no sign of that: on a phone it can come back while they are still choosing.
+    for (const type of ["pointerdown", "keydown"]) window.addEventListener(type, settle, { capture: true, signal: waiting.signal });
     input.click();
   });
 }
@@ -79,6 +84,11 @@ export const host: OmniSynthBridge = {
     },
   },
   projects: files.projects,
-  shell: { async openExternal(url) { window.open(url, "_blank", "noopener,noreferrer"); } },
+  shell: {
+    async openExternal(url) {
+      const safe = webAddress(url);
+      if (safe) window.open(safe, "_blank", "noopener,noreferrer");
+    },
+  },
   bridge: { info: async () => null, readGenerateAttachments: async () => [], onCall: nothing, onGenerateRequest: nothing },
 };

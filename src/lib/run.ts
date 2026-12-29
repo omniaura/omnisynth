@@ -98,6 +98,7 @@ export function resolveModel(stage: "perceive" | "orchestrate", tier: Tier = sto
   const tierModel = !tiered || typeof tiered !== "object" ? "" : studio && tiered[stage] === "typesafe/jev-router" ? "anthropic/claude-sonnet-5.5" : tiered[stage];
   const tableModel = Object.hasOwn(table, providerId) ? table[providerId] : "";
   // OmniSynth provisions passthrough endpoints (electron/ditto.ts). The request model overrides the endpoint default.
+  // The studio never sends the sound itself, so any text model can read what it measured.
   if (!studio && stage === "perceive" && providerId === "ditto" && !explicit && attachments.some(a => a.kind === "audio")) {
     return { provider: providerId, model: "google/gemini-3.5-flash-lite", maxTurns: TIERS[safeTier].maxTurns };
   }

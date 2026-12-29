@@ -18,6 +18,8 @@ test("spending refusals say what to do", () => {
   const body = (code: string) => JSON.stringify({ error: { code, message: "x" } });
   assert.ok(dittoProblem(402, body("app_spend_not_authorized"))?.includes("daily amount"));
   assert.ok(dittoProblem(402, body("insufficient_balance"))?.includes("run out"));
+  assert.equal(dittoProblem(402, body("resource_allowance_exhausted")), "x");
+  assert.equal(dittoProblem(402, body("managed_media_unavailable")), null, "the caller falls back on this code");
   assert.ok(dittoProblem(403, body("insufficient_scope"))?.includes("permission"));
   assert.equal(dittoProblem(500, "<html>"), null);
 });

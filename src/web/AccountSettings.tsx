@@ -30,7 +30,9 @@ export default function AccountSettings() {
     setLeaving(true);
     try {
       if (!(await mayReplaceProject())) return;
-      if (autosave.current().state === "new" && projectHistory.canUndo() && !confirm("This song isn’t in your Ditto account yet. Sign out and lose it?")) return;
+      // One that failed to save may hold edits from before a reload, which leave nothing to undo.
+      const { state } = autosave.current();
+      if ((state === "failed" || (state !== "saved" && projectHistory.canUndo())) && !confirm("This song isn’t in your Ditto account yet. Sign out and lose it?")) return;
       if (!confirm("Sign out? Your saved songs stay in Ditto. Chats with Producer are removed from this browser.")) return;
       await signOut();
       location.assign("/");

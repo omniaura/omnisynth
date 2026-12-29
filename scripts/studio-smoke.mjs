@@ -38,8 +38,8 @@ function host(route) {
 }
 
 // ---- Ditto
-const ditto = { files: new Map(), access: new Set(), refresh: new Set(), codes: new Map(), spend: true, who: "alice", tokens: 0, grants: [], prompts: [], limit: false };
-const mint = (scope) => { const n = ++ditto.tokens; ditto.access.add(`access-${n}`); ditto.refresh.add(`refresh-${n}`); return { access_token: `access-${n}`, refresh_token: `refresh-${n}`, token_type: "Bearer", expires_in: 3600, scope }; };
+const ditto = { files: new Map(), access: new Set(), refresh: new Map(), asked: 0, codes: new Map(), spend: true, who: "alice", tokens: 0, grants: [], prompts: [], limit: false };
+const mint = (scope) => { const n = ++ditto.tokens; ditto.access.add(`access-${n}`); ditto.refresh.set(`refresh-${n}`, scope); return { access_token: `access-${n}`, refresh_token: `refresh-${n}`, token_type: "Bearer", expires_in: 3600, scope }; };
 const summary = (id, data) => { const file = ditto.files.get(id); return { id, title: file.title, format: file.format, revision: file.revision, updatedAt: new Date(1767225600000 + 1000 * file.revision).toISOString(), ...(file.shareId ? { shareId: file.shareId, handle: ditto.who } : {}), ...(data ? { data: file.data } : {}) }; };
 async function api(route) {
   const request = route.request(), url = new URL(request.url()), method = request.method();
@@ -50,7 +50,7 @@ async function api(route) {
     const get = (name) => url.searchParams.get(name);
     assert.equal(get("redirect_uri"), APP + "/callback");
     assert.equal(get("code_challenge_method"), "S256");
-    const code = `code-${ditto.codes.size}`;
+    const code = `code-${++ditto.asked}`;
     ditto.codes.set(code, { challenge: get("code_challenge"), scope: get("scope").split(" ").filter((scope) => ditto.spend || scope !== "credits:spend").join(" ") });
     const back = `${get("redirect_uri")}?${new URLSearchParams({ code, state: get("state"), iss: "https://api.heyditto.ai" })}`;
     // Someone saying yes at once. A plain redirect would leave the stand-ins and go to the network.
@@ -59,8 +59,15 @@ async function api(route) {
   if (url.pathname === "/token") {
     const form = new URLSearchParams(request.postData());
     ditto.grants.push(form.get("grant_type"));
-    if (form.get("grant_type") === "refresh_token") return ditto.refresh.delete(form.get("refresh_token")) ? answer(mint("openid profile artifacts:app credits:spend offline_access")) : answer({ error: "invalid_grant" }, 400);
+    // Codes and refresh tokens work once, and a renewal never allows more than the sign-in did.
+    if (form.get("grant_type") === "refresh_token") {
+      const scope = ditto.refresh.get(form.get("refresh_token"));
+      ditto.refresh.delete(form.get("refresh_token"));
+      return scope ? answer(mint(scope)) : answer({ error: "invalid_grant" }, 400);
+    }
     const code = ditto.codes.get(form.get("code"));
+    ditto.codes.delete(form.get("code"));
+    if (!code) return answer({ error: "invalid_grant" }, 400);
     assert.equal(createHash("sha256").update(form.get("code_verifier")).digest("base64url"), code.challenge, "the verifier belongs to the request");
     return answer(mint(code.scope));
   }
@@ -241,6 +248,17 @@ try {
   await page.getByTestId("session-ended").getByRole("button").click();
   await page.waitForFunction(() => localStorage.getItem("omnisynth.owner") === "user-bob" && document.querySelector('[data-testid="song-name"]')?.value === "Untitled");
   assert.equal(await page.getByText("Make it faster").count(), 0, "no chat of the person before");
+  const chatsKept = () => page.evaluate(() => new Promise((resolve, reject) => {
+    const open = indexedDB.open("omnisynth-conversation");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const stores = [...open.result.objectStoreNames];
+      if (!stores.length) { open.result.close(); return resolve(0); }
+      const count = open.result.transaction(stores).objectStore(stores[0]).count();
+      count.onsuccess = () => { open.result.close(); resolve(count.result); };
+    };
+  }));
+  assert.equal(await chatsKept(), 0, "nor in the browser's storage");
   console.log("PASS another account finds none of the last one's work");
 
   // ---- leaving

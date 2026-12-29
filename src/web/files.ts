@@ -124,7 +124,7 @@ export function createFiles(send: Send, storage: Store) {
         if (new TextEncoder().encode(JSON.stringify(json)).length > MAX_CLOSING_BYTES) return;
         // If the page lives on, the next save needs this revision.
         void queue(request, call("/files/" + known.file, { method: "PUT", json, keepalive: true }).then((value) => {
-          keep(request.id, known.file, summary(value).revision ?? known.revision, known.chat);
+          keep(request.id, known.file, summary(value).revision ?? known.revision, request.chat ?? known.chat);
         })).catch(() => {});
       } catch { /* The recovery slot has it. */ }
     },

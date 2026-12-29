@@ -103,7 +103,7 @@ export async function arrive(): Promise<boolean> {
   if (!pending || !code || params.getAll("code").length !== 1 || params.getAll("state").length !== 1 || params.get("state") !== pending.state ||
       (params.has("iss") && params.get("iss") !== API) || age < 0 || age > 600_000) throw new Error("That sign-in expired. Try again.");
   const grant = await tokens({ grant_type: "authorization_code", code, redirect_uri: CALLBACK, code_verifier: pending.verifier })
-    .catch((error) => { throw error instanceof DittoError ? new Error("That sign-in expired. Try again.") : error; });
+    .catch((error) => { throw refused(error) ? new Error("That sign-in expired. Try again.") : error instanceof DittoError ? new Error(AWAY) : error; });
   const response = await fetch(API + "/userinfo", {
     headers: { Authorization: "Bearer " + grant.token }, credentials: "omit", redirect: "error", cache: "no-store",
     referrerPolicy: "no-referrer", signal: AbortSignal.timeout(30_000),
@@ -111,16 +111,21 @@ export async function arrive(): Promise<boolean> {
   if (!response.ok) throw new DittoError(response.status);
   const claims = await response.json() as { sub?: unknown };
   if (typeof claims.sub !== "string" || !claims.sub) throw new Error("Unexpected answer from Ditto.");
-  keep({ ...grant, id: claims.sub, handle: DittoProfiles.fromUserInfo(claims) });
-  if (localStorage.getItem(ownerKey) !== claims.sub) {
-    const stranger = localStorage.getItem(ownerKey) !== null;
+  const owner = localStorage.getItem(ownerKey);
+  // Nobody is signed in until the last person's work is gone.
+  if (owner !== claims.sub) {
     await forgetWork();
     localStorage.setItem(ownerKey, claims.sub);
-    // The app has already read the last person's settings and draft. Start again without them.
-    if (stranger) { location.reload(); await new Promise(() => {}); }
   }
+  keep({ ...grant, id: claims.sub, handle: DittoProfiles.fromUserInfo(claims) });
+  // The app has already read the last person's settings and draft. Start again without them.
+  if (owner !== null && owner !== claims.sub) { location.reload(); await new Promise(() => {}); }
   return true;
 }
+
+const AWAY = "Ditto can’t be reached right now. Try again shortly.";
+/** Ditto said no, as opposed to being down or busy. */
+export const refused = (error: unknown) => error instanceof DittoError && error.status < 500 && error.status !== 429;
 
 let refreshing: Promise<Session | null> | undefined;
 /** Trade the refresh token once, however many requests are waiting. A failed network keeps the session. */
@@ -133,8 +138,8 @@ function renew(old: Session): Promise<Session | null> {
       keep(next);
       return next;
     } catch (error) {
-      if (error instanceof DittoError && error.status < 500 && error.status !== 429) return null;
-      throw new Error("Ditto can’t be reached right now.");
+      if (refused(error)) return null;
+      throw new Error(AWAY);
     }
   })().finally(() => { refreshing = undefined; });
 }
@@ -177,12 +182,16 @@ export async function request(url: string, init: RequestInit = {}): Promise<Resp
 
 /** Remove songs, chats and settings kept in this browser. Voice recordings stay: they exist nowhere else. */
 async function forgetWork(): Promise<void> {
-  for (const key of Object.keys(localStorage)) if (key.startsWith("omnisynth.")) localStorage.removeItem(key);
-  await new Promise<void>((resolve) => {
+  await new Promise<void>((resolve, reject) => {
+    const failed = () => reject(new Error("The chats in this browser could not be removed. Close other OmniSynth tabs and try again."));
+    // Every open connection closes when it is asked to. One that does not must not pass for done.
+    const late = setTimeout(failed, 5000);
     const gone = indexedDB.deleteDatabase("omnisynth-conversation");
-    // An open connection only delays the deletion until this page is left.
-    gone.onsuccess = gone.onerror = gone.onblocked = () => resolve();
+    gone.onsuccess = () => { clearTimeout(late); resolve(); };
+    gone.onerror = () => { clearTimeout(late); failed(); };
   });
+  // Last, because this is also how the next sign-in knows whose work was here.
+  for (const key of Object.keys(localStorage)) if (key.startsWith("omnisynth.")) localStorage.removeItem(key);
 }
 
 export async function signOut(): Promise<void> {

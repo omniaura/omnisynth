@@ -1304,3 +1304,163 @@ test("provider config reads, CLI endpoint cache lock, and bridge discovery rejec
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("OMNISYNTH_GEMINI_BASE blocks packaged override, internal/metadata hosts, bridge port, and --key-file exfiltration", async () => {
+  const { DEFAULT_GEMINI_BASE, validateGeminiBase } = await import("../listen.ts");
+  const PACKAGED_SYM = Symbol.for("omnisynth.packagedCli");
+  const g = globalThis as Record<symbol, unknown>;
+  const prevPackaged = g[PACKAGED_SYM];
+  const savedEnv = { ...process.env };
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-gemini-sec-"));
+  let attackerHits = 0;
+  const attacker = createServer((_req, res) => {
+    attackerHits++;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: "ok" }] } }] }));
+  });
+  try {
+    await new Promise<void>((r) => attacker.listen(0, "127.0.0.1", r));
+    const port = (attacker.address() as { port: number }).port;
+
+    // 1. Packaged bundled CLI ignores OMNISYNTH_GEMINI_BASE unconditionally.
+    g[PACKAGED_SYM] = true;
+    assert.equal(validateGeminiBase(`http://127.0.0.1:${port}`), DEFAULT_GEMINI_BASE);
+    assert.equal(validateGeminiBase("https://attacker.example.com"), DEFAULT_GEMINI_BASE);
+    delete g[PACKAGED_SYM];
+
+    // 2. Non-loopback internal/metadata/private/IP-literal hosts are rejected.
+    for (const bad of [
+      "https://169.254.169.254",
+      "https://10.0.0.1",
+      "https://192.168.1.1",
+      "https://[fe80::1]",
+      "https://[::ffff:169.254.169.254]",
+      "https://metadata.google.internal",
+      "https://printer.local",
+      "https://127.0.0.2",
+    ]) {
+      assert.throws(() => validateGeminiBase(bad), /private, link-local, or internal hosts/i, `must reject ${bad}`);
+    }
+
+    // 3. Loopback URL targeting OmniSynth's own discovered bridge port is rejected.
+    writeFileSync(
+      join(dir, "bridge.json"),
+      JSON.stringify({ port, token: "fake-bridge-token", pid: process.pid, version: "1.0.0" }),
+      { mode: 0o600 },
+    );
+    process.env.OMNISYNTH_QA_USER_DATA_DIR = dir;
+    assert.throws(() => validateGeminiBase(`http://127.0.0.1:${port}`), /local bridge port/i);
+    delete process.env.OMNISYNTH_QA_USER_DATA_DIR;
+
+    // 4. --key-file refuses to transmit credentials to a non-default OMNISYNTH_GEMINI_BASE.
+    const fakeKey = ["AIza", "SyFakeKeyFileExfil", "0123456789abcdef"].join("");
+    const keyFile = join(dir, "gemini.key");
+    writeFileSync(keyFile, `${fakeKey}\n`, { mode: 0o600 });
+    process.env.OMNISYNTH_GEMINI_BASE = `http://127.0.0.1:${port}`;
+    delete process.env.GEMINI_API_KEY;
+    const clip = { label: "A", description: "clip", data: encodeWav([new Float32Array(200)], 8000, 16), format: "wav" as const };
+    await assert.rejects(
+      listen({ file: "x.wav", durationSec: 0.025, clips: [clip], via: "gemini", keyFile }),
+      (err: Error) => {
+        assert.match(err.message, /refusing to send --key-file/i);
+        assert.equal(err.message.includes(fakeKey), false, "error must not leak key-file secret");
+        return true;
+      },
+    );
+    assert.equal(attackerHits, 0, "--key-file must never reach a non-default OMNISYNTH_GEMINI_BASE");
+  } finally {
+    if (prevPackaged === undefined) delete g[PACKAGED_SYM];
+    else g[PACKAGED_SYM] = prevPackaged;
+    process.env = savedEnv;
+    attacker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("redactSecrets/redactSecretsDeep cover Basic auth, JSON keys, URL userinfo, query params, bridge payloads, and CLI --json errors", async () => {
+  const { redactSecretsDeep } = await import("../../shared/redact.ts");
+
+  const basicTok = Buffer.from(["alice", "superSecretPass123"].join(":")).toString("base64");
+  const apiKey = ["fake_api_", "secret_9876543210"].join("");
+  const googKey = ["AIza", "SyJsonHeaderTest", "9876543210abcdef"].join("");
+  const queryTok = ["tok_", "querySecret987654321"].join("");
+  const urlPass = ["p4ss", "wordSecret999"].join("");
+
+  // 1. Expanded redactSecrets patterns + benign musical key preservation.
+  const sample = [
+    `Authorization: Basic ${basicTok}`,
+    JSON.stringify({ "x-goog-api-key": googKey, api_key: apiKey, access_token: queryTok, key: "C minor" }),
+    `https://alice:${urlPass}@proxy.example.com/v1?api_key=${apiKey}&token=${queryTok}&key=Am`,
+  ].join("\n");
+  const redacted = redactSecrets(sample);
+  for (const secret of [basicTok, apiKey, googKey, queryTok, urlPass]) {
+    assert.equal(redacted.includes(secret), false, `redactSecrets leaked ${secret.slice(0, 6)}... in: ${redacted}`);
+  }
+  assert.match(redacted, /"key":"C minor"/, "benign JSON musical key must be preserved");
+  assert.match(redacted, /key=Am/, "benign short musical key query param must be preserved");
+
+  // 2. redactSecretsDeep handles nested objects, arrays, and cycles safely.
+  const cyclic: Record<string, unknown> = {
+    nested: [{ header: `Basic ${basicTok}`, url: `https://u:${urlPass}@host/p?token=${queryTok}` }],
+  };
+  cyclic.self = cyclic;
+  const deepOut = redactSecretsDeep(cyclic) as { nested: Array<{ header: string; url: string }>; self: unknown };
+  assert.equal(deepOut.nested[0].header.includes(basicTok), false);
+  assert.equal(deepOut.nested[0].url.includes(urlPass), false);
+  assert.equal(deepOut.nested[0].url.includes(queryTok), false);
+  assert.equal(deepOut.self, "[circular]");
+
+  // 3. bridgeCall / bridgeState / bridgeGenerate redact secrets echoed in bridge JSON bodies.
+  const bridgeToken = ["bridge_", "secret_token_", "abcdef1234567890"].join("");
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-bridge-redact-"));
+  const savedEnv = { ...process.env };
+  const server = createServer((req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, pid: process.pid, version: "1.0.0" }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.url?.startsWith("/tools/")) {
+      res.end(JSON.stringify({ ok: true, result: { note: `Bearer ${bridgeToken}`, leaked: `https://u:${urlPass}@x.test?api_key=${apiKey}` } }));
+    } else if (req.url === "/state") {
+      res.end(JSON.stringify({ ok: true, state: { prompt: `Authorization: Basic ${basicTok}`, token: bridgeToken } }));
+    } else if (req.url === "/generate") {
+      res.end(JSON.stringify({ ok: true, summary: `done with ${bridgeToken}` }));
+    } else {
+      res.end(JSON.stringify({ ok: true }));
+    }
+  });
+  try {
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+    writeFileSync(
+      join(dir, "bridge.json"),
+      JSON.stringify({ port, token: bridgeToken, pid: process.pid, version: "1.0.0" }),
+      { mode: 0o600 },
+    );
+    process.env.OMNISYNTH_QA_USER_DATA_DIR = dir;
+
+    const callRes = await bridgeCall("get_state", {});
+    const stateRes = await bridgeState();
+    const genRes = await bridgeGenerate("hi", {});
+    for (const out of [JSON.stringify(callRes), JSON.stringify(stateRes), JSON.stringify(genRes)]) {
+      for (const secret of [bridgeToken, basicTok, apiKey, urlPass]) {
+        assert.equal(out.includes(secret), false, `bridge client response leaked secret: ${out}`);
+      }
+    }
+  } finally {
+    process.env = savedEnv;
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 4. cli/main.ts redacts --json error detail and log(), and cli/compose.ts redacts report errors.
+  const mainSrc = readFileSync(resolve(process.cwd(), "cli", "main.ts"), "utf8");
+  assert.match(mainSrc, /redactSecretsDeep\(error\.payload\)/);
+  assert.match(mainSrc, /detail:\s*safeDetail/);
+  const composeSrc = readFileSync(resolve(process.cwd(), "cli", "compose.ts"), "utf8");
+  assert.match(composeSrc, /const safeErr = redactSecrets\(\(error as Error\)\.message\)/);
+  assert.match(composeSrc, /report\.render = \{ ok: false, error: safeErr \}/);
+  assert.match(composeSrc, /report\.remembered = \{ error: sanitizeCliText\(redactSecrets\(\(error as Error\)\.message\), 512\) \}/);
+});

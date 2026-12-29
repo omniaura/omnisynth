@@ -17188,7 +17188,7 @@ test("Pass 58: WebGL double-delete & generateMipmap base-level, ImageBitmap/CSSS
     assert.equal(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(formatted), false, "formatMixcheck must strip all C0/C1 control sequences");
 
     const cliMainSrc = readFileSync(join(process.cwd(), "cli", "main.ts"), "utf8");
-    assert.match(cliMainSrc, /process\.stderr\.write\(`omnisynth: \$\{sanitizeCliText\(m\)\}\\n`\)/);
+    assert.match(cliMainSrc, /process\.stderr\.write\(`omnisynth: \$\{sanitizeCliText\(redactSecrets\(m\)\)\}\\n`\)/);
     assert.match(cliMainSrc, /sanitizeCliBlock\(text\(\)\)/);
     const cliListenSrc = readFileSync(join(process.cwd(), "cli", "listen.ts"), "utf8");
     assert.match(cliListenSrc, /sanitizeListenInline\(fallbackReason\)\.slice\(0, 160\)/);

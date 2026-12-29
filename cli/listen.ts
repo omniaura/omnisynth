@@ -15,9 +15,11 @@ import { closeSync, constants, fstatSync, mkdtempSync, openSync, readSync, rmSyn
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { validateServiceBaseUrl } from "../shared/http.ts";
+import { isInternalHost } from "../shared/net.ts";
+import { readDiscovery } from "./bridge-client.ts";
 import { round } from "./dsp.ts";
 import { redact, redactSnippet, resolveRouterCredential } from "./ditto.ts";
-import { resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
+import { isPackagedBundledCli, resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
 import { simulatePhone } from "./phone.ts";
 import { applyFilters, butterworth } from "./spectrum.ts";
 import { MAX_WAV_SAMPLE_RATE, MIN_WAV_SAMPLE_RATE, encodeWav } from "./wav.ts";
@@ -327,9 +329,26 @@ async function readBoundedText(res: Response, maxBytes = MAX_API_RESPONSE_BYTES)
   return Buffer.concat(chunks, total).toString("utf8");
 }
 
-/** Validate OMNISYNTH_GEMINI_BASE: https anywhere, or http only on loopback, with no credentials, query, or fragment. */
+export const DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com";
+
+/** Validate OMNISYNTH_GEMINI_BASE: https on public hosts (or http/https on non-bridge loopback), ignored in packaged CLI mode. */
 export function validateGeminiBase(raw: string | undefined): string {
-  return validateServiceBaseUrl(raw || "https://generativelanguage.googleapis.com", "OMNISYNTH_GEMINI_BASE");
+  if (isPackagedBundledCli()) return DEFAULT_GEMINI_BASE;
+  const normalized = validateServiceBaseUrl(raw || DEFAULT_GEMINI_BASE, "OMNISYNTH_GEMINI_BASE");
+  const u = new URL(normalized);
+  const host = u.hostname.toLowerCase();
+  const isExplicitLoopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  if (!isExplicitLoopback && isInternalHost(host)) {
+    throw new Error("OMNISYNTH_GEMINI_BASE must not target private, link-local, or internal hosts");
+  }
+  if (isExplicitLoopback) {
+    const effectivePort = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
+    const bridgePort = readDiscovery()?.port;
+    if (bridgePort !== undefined && effectivePort === bridgePort) {
+      throw new Error("OMNISYNTH_GEMINI_BASE must not target OmniSynth's local bridge port");
+    }
+  }
+  return normalized;
 }
 
 function b64(data: Uint8Array): string {
@@ -425,7 +444,13 @@ export function readGeminiKey(keyFile?: string): string | undefined {
   return process.env.GEMINI_API_KEY?.trim() || undefined;
 }
 
-async function viaGemini(key: string, model: string, prompt: string, clips: Clip[]): Promise<{ text: string; usage?: unknown; model: string }> {
+async function viaGemini(
+  key: string,
+  model: string,
+  prompt: string,
+  clips: Clip[],
+  opts: { fromKeyFile?: boolean } = {},
+): Promise<{ text: string; usage?: unknown; model: string }> {
   let estimatedBytes = Buffer.byteLength(prompt, "utf8") + 1024;
   for (const c of clips) {
     estimatedBytes += Math.ceil(c.data.byteLength / 3) * 4 + Buffer.byteLength(c.description, "utf8") + 256;
@@ -440,7 +465,10 @@ async function viaGemini(key: string, model: string, prompt: string, clips: Clip
   const bodyJson = JSON.stringify(body);
   // The Gemini API caps inline requests at 20 MB; fail clearly instead of with an opaque 400.
   if (Buffer.byteLength(bodyJson, "utf8") > 19_000_000) throw new Error(`the clips are ${(Buffer.byteLength(bodyJson, "utf8") / 1e6).toFixed(1)} MB inline, over the Gemini API's ~20 MB request limit; use --max-seconds, or drop --compare/--with-phone`);
-  const base = validateGeminiBase(process.env.OMNISYNTH_GEMINI_BASE);
+  const base = isPackagedBundledCli() ? DEFAULT_GEMINI_BASE : validateGeminiBase(process.env.OMNISYNTH_GEMINI_BASE);
+  if (opts.fromKeyFile && base !== DEFAULT_GEMINI_BASE) {
+    throw new Error("Refusing to send --key-file credential to a non-default OMNISYNTH_GEMINI_BASE. Unset OMNISYNTH_GEMINI_BASE to use the default Gemini API.");
+  }
   let res: Response;
   try {
     res = await fetch(`${base}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
@@ -511,7 +539,7 @@ export async function listen(o: ListenOptions): Promise<ListenReport> {
     const key = readGeminiKey(o.keyFile);
     if (!key) throw new Error(`${fallbackReason ? `Ditto Router could not take the audio (${fallbackReason}). ` : ""}Set GEMINI_API_KEY or pass --key-file to use the Gemini API directly.`);
     log(`listening with ${geminiModel} on the Gemini API…`);
-    reply = await viaGemini(key, geminiModel, prompt, o.clips);
+    reply = await viaGemini(key, geminiModel, prompt, o.clips, { fromKeyFile: Boolean(o.keyFile) });
     used = "gemini";
   }
   const parsed = parseCritique(reply.text);

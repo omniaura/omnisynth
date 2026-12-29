@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { analyzeChannels } from "../src/lib/audio-analysis.ts";
 import { clampFiniteSample, integratedLoudness, rmsDb, round, samplePeak, toDb } from "./dsp.ts";
-import { directCommand, resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
+import { directCommand, isPackagedBundledCli, resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
 import { estimateKey, estimateTempo } from "./music-features.ts";
 import { decodeWav, MAX_WAV_CHANNELS, MAX_WAV_SAMPLE_RATE, MIN_WAV_SAMPLE_RATE, type DecodedWav } from "./wav.ts";
 
@@ -135,16 +135,22 @@ export function analyzePcm(channels: Float32Array[], sampleRate: number, opts: {
   };
 }
 
-/** Longest stretch analyze decodes; override with OMNISYNTH_ANALYZE_MAX_SECONDS. */
+const DEFAULT_MAX_ANALYZE_SECONDS = 3600;
+const MAX_ANALYZE_SECONDS_CEILING = 4 * 3600;
+const DEFAULT_MAX_DECODED_BYTES = 1.5 * 1024 ** 3;
+
+/** Longest stretch analyze decodes; override with OMNISYNTH_ANALYZE_MAX_SECONDS (ignored in packaged CLI mode, capped at 4h). */
 export function maxAnalyzeSeconds(): number {
+  if (isPackagedBundledCli()) return DEFAULT_MAX_ANALYZE_SECONDS;
   const v = Number(process.env.OMNISYNTH_ANALYZE_MAX_SECONDS);
-  // At least one second, so a tiny setting cannot yield an empty analysis.
-  return Number.isFinite(v) && v > 0 ? Math.max(1, v) : 3600;
+  // At least one second, so a tiny setting cannot yield an empty analysis, and never unbounded.
+  return Number.isFinite(v) && v > 0 ? Math.min(MAX_ANALYZE_SECONDS_CEILING, Math.max(1, v)) : DEFAULT_MAX_ANALYZE_SECONDS;
 }
-/** Decoded float32 audio held in memory at most (OMNISYNTH_MAX_DECODED_BYTES overrides, for tests). */
+/** Decoded float32 audio held in memory at most (OMNISYNTH_MAX_DECODED_BYTES can tighten for tests; ignored in packaged CLI mode). */
 export function maxDecodedBytes(): number {
+  if (isPackagedBundledCli()) return DEFAULT_MAX_DECODED_BYTES;
   const v = Number(process.env.OMNISYNTH_MAX_DECODED_BYTES);
-  return Number.isFinite(v) && v > 0 ? v : 1.5 * 1024 ** 3;
+  return Number.isFinite(v) && v > 0 ? Math.min(DEFAULT_MAX_DECODED_BYTES, v) : DEFAULT_MAX_DECODED_BYTES;
 }
 
 /** Byte size of decoded float32 channel buffers currently held in memory. */
@@ -280,6 +286,7 @@ const MIN_FFMPEG_TIMEOUT_MS = 1_000;
 const MAX_FFMPEG_TIMEOUT_MS = 600_000;
 
 function ffmpegTimeoutMs(): number {
+  if (isPackagedBundledCli()) return DEFAULT_FFMPEG_TIMEOUT_MS;
   const raw = process.env.OMNISYNTH_FFMPEG_TIMEOUT_MS;
   if (!raw) return DEFAULT_FFMPEG_TIMEOUT_MS;
   const n = Number(raw);

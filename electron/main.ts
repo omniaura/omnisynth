@@ -207,10 +207,17 @@ if (cliMode) {
       configurable: false,
       enumerable: false,
     });
-    // Prevent env-controlled binary overrides from executing arbitrary binaries under signed OmniSynth.app.
+    // Prevent env-controlled binary, cache, endpoint, and budget overrides under signed OmniSynth.app.
     delete process.env.OMNISYNTH_FFMPEG;
     delete process.env.HEYDITTO_BIN;
     delete process.env.OMNISYNTH_CHROMIUM;
+    delete process.env.OMNISYNTH_CACHE_DIR;
+    delete process.env.OMNISYNTH_GEMINI_BASE;
+    delete process.env.OMNISYNTH_ANALYZE_MAX_SECONDS;
+    delete process.env.OMNISYNTH_MAX_DECODED_BYTES;
+    delete process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES;
+    delete process.env.OMNISYNTH_FFMPEG_TIMEOUT_MS;
+    delete process.env.OMNISYNTH_NEGATIVE_CACHE_SECONDS;
   }
   app.dock?.hide();
   app.commandLine.appendSwitch("log-level", "3");

@@ -24,7 +24,7 @@ import { compose } from "./compose.ts";
 import { saveMemory } from "./ditto.ts";
 import { checkStrudel, loadInput, renderInput, sanitizeCliText, songLength, validateSong, withSongMeter, withSongTempo, withWatchdog } from "./render.ts";
 import { sanitizeCliBlock } from "../shared/sanitize.ts";
-import { redactSecrets } from "../shared/redact.ts";
+import { redactSecrets, redactSecretsDeep } from "../shared/redact.ts";
 import { BANK_PRESETS, cacheDir, renderUrlPolicy, resolveBanks } from "./samples.ts";
 import type { BitDepth } from "./wav.ts";
 import { formatMixcheck, MAX_STEMS, mixcheck, parseLabels, parseRoles, stemPaths, type Target } from "./mixcheck.ts";
@@ -410,7 +410,7 @@ async function run(argv: string[]): Promise<number> {
   const json = bool(flags, "json");
   const quiet = bool(flags, "quiet");
   const log = (m: string) => {
-    if (!quiet) process.stderr.write(`omnisynth: ${sanitizeCliText(m)}\n`);
+    if (!quiet) process.stderr.write(`omnisynth: ${sanitizeCliText(redactSecrets(m))}\n`);
   };
   const meter = str(flags, "meter") ? parseMeter(str(flags, "meter")!) : undefined;
   const seed = num(flags, "seed");
@@ -1183,7 +1183,13 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         .replace(/\r\n?|[\u2028\u2029]/g, "\n")
         .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
     const safeStderrLine = (v: unknown) => sanitizeCliText(redactSecrets(String(v ?? "")));
-    if (json) process.stdout.write(safeJsonStringify({ ok: false, error: message, ...(error instanceof Fail && error.payload && typeof error.payload === "object" ? { detail: error.payload } : {}) }) + "\n");
+    if (json) {
+      const safeDetail =
+        error instanceof Fail && error.payload && typeof error.payload === "object"
+          ? redactSecretsDeep(error.payload)
+          : undefined;
+      process.stdout.write(safeJsonStringify({ ok: false, error: message, ...(safeDetail !== undefined ? { detail: safeDetail } : {}) }) + "\n");
+    }
     process.stderr.write(`omnisynth: ${safeStderr(message)}\n${usage ? "Run `omnisynth --help` or `omnisynth <command> --help`.\n" : ""}`);
     const detail = error instanceof Fail ? (error.payload as { errors?: unknown; logs?: unknown } | undefined) : undefined;
     if (!json && detail) {

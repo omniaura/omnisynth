@@ -11,6 +11,7 @@ import { registerLibraryPatches } from "../src/library/register.ts";
 import { INSTRUMENT_PRESETS, SYNTH_TYPES } from "../src/engine/presets.ts";
 import { fetchChannels, invokeRender, openRenderHost, type RenderHost } from "./browser.ts";
 import { applyFades, clampFiniteSample, integratedLoudness, round, samplePeak, toDb } from "./dsp.ts";
+import { isPackagedBundledCli } from "./env.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { directiveBanks, renderUrlPolicy, resolveBanks } from "./samples.ts";
 import { projectWave } from "./project-wave.ts";
@@ -29,10 +30,11 @@ export const MAX_RENDER_TAIL_SECONDS = 120;
 export const MAX_ORBIT_INDEX = 255;
 export const MAX_RENDER_ORBITS = 64;
 const MAX_RENDER_STEREO_BYTES = 1.5 * 1024 ** 3;
-/** Maximum stereo float32 PCM held in host memory across mix + retained stems (OMNISYNTH_MAX_RENDER_STEREO_BYTES overrides, for tests). */
+/** Maximum stereo float32 PCM held in host memory across mix + retained stems (OMNISYNTH_MAX_RENDER_STEREO_BYTES can tighten for tests; ignored in packaged CLI mode). */
 export function maxRenderStereoBytes(): number {
+  if (isPackagedBundledCli()) return MAX_RENDER_STEREO_BYTES;
   const v = Number(process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES);
-  return Number.isFinite(v) && v > 0 ? v : MAX_RENDER_STEREO_BYTES;
+  return Number.isFinite(v) && v > 0 ? Math.min(MAX_RENDER_STEREO_BYTES, v) : MAX_RENDER_STEREO_BYTES;
 }
 const MAX_ARRANGEMENT_SECTIONS = 256;
 const MAX_SECTION_BARS = 256;

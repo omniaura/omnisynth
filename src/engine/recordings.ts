@@ -62,6 +62,13 @@ const DAMP = 0.22;
 /** Studio sounds nobody is playing are forgotten beyond this, oldest first. They take a moment to make again. */
 export const MAX_STUDIO_BYTES = 256 * 1024 * 1024;
 
+export class StudioExportBudgetError extends Error {
+  constructor(message = "This song uses too many studio instrument notes to render; simplify the pattern or split the export.") {
+    super(message);
+    this.name = "StudioExportBudgetError";
+  }
+}
+
 interface RecordingVoice {
   source: AudioBufferSourceNode;
   gain: GainNode;
@@ -159,13 +166,18 @@ function forgetOldStudioSounds(): void {
 
 /** Studio notes made for an export, which may stop where the song stops using them. Kept for each export, so live playing never gets a short one and one export leaves nothing behind for the next. */
 const exportCuts = new WeakMap<object, Map<string, { buffer: AudioBuffer; whole: boolean }>>();
+/** Total PCM bytes allocated in `exportCuts` per offline export context (bounded by `MAX_STUDIO_BYTES`). */
+const exportCutBytes = new WeakMap<object, number>();
+export const getExportStudioBytes = (context: object): number => exportCutBytes.get(context) ?? 0;
 
 /** The first `seconds` of a rendered note, or all of it. A sound with no width needs only one channel. */
 function toBuffer(rendered: Rendered, seconds = Infinity): AudioBuffer {
-  const context = Tone.getContext(), end = Math.min(rendered.left.length, Math.ceil(seconds * context.sampleRate));
+  const context = Tone.getContext();
+  const safeRate = Number.isFinite(context.sampleRate) ? Math.max(8_000, Math.min(192_000, Math.round(context.sampleRate))) : 48_000;
+  const end = Math.max(1, Math.min(rendered.left.length, Math.ceil(seconds * safeRate)));
   const left = rendered.left.subarray(0, end), right = rendered.right.subarray(0, end);
   const centred = left.every((value, i) => value === right[i]);
-  const buffer = context.createBuffer(centred ? 1 : 2, left.length, context.sampleRate) as unknown as AudioBuffer;
+  const buffer = context.createBuffer(centred ? 1 : 2, left.length, safeRate) as unknown as AudioBuffer;
   buffer.getChannelData(0).set(left);
   if (!centred) buffer.getChannelData(1).set(right);
   return buffer;
@@ -188,18 +200,40 @@ const reach = (sound: RecordedSound, seconds: number, speed: number): number =>
   (Math.max(LAP, seconds) + (mannerOf(sound).release ?? DAMP) * 2) * speed + LAP;
 
 /** A studio note for an export, at least `seconds` long. */
-function cut(sound: StudioName, take: Take, seconds: number): AudioBuffer {
+function cut(sound: StudioName, take: Take, seconds: number, maxBytes = MAX_STUDIO_BYTES): AudioBuffer {
   const context = Tone.getContext(), key = take.file;
+  const budget = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.min(MAX_STUDIO_BYTES, Math.floor(maxBytes)) : MAX_STUDIO_BYTES;
+  const safeSeconds = seconds === Infinity
+    ? Infinity
+    : Number.isFinite(seconds) && seconds > 0
+      ? Math.min(MAX_NOTE_LENGTH_SECONDS * MAX_PLAYBACK_RATE, seconds)
+      : 0.25;
   const cuts = exportCuts.get(context) ?? new Map<string, { buffer: AudioBuffer; whole: boolean }>();
   exportCuts.set(context, cuts);
   const had = cuts.get(key);
-  if (had && (had.whole || had.buffer.duration >= seconds)) return had.buffer;
-  const rendered = renderStudio(sound, take.studio!, context.sampleRate);
+  if (had && (had.whole || had.buffer.duration >= safeSeconds)) return had.buffer;
+  const currentTotal = exportCutBytes.get(context) ?? 0;
+  const prevBytes = had ? had.buffer.length * had.buffer.numberOfChannels * 4 : 0;
+  if (currentTotal - prevBytes >= budget) {
+    throw new StudioExportBudgetError();
+  }
+  const safeRate = Number.isFinite(context.sampleRate) ? Math.max(8_000, Math.min(192_000, Math.round(context.sampleRate))) : 48_000;
+  const rendered = renderStudio(sound, take.studio!, safeRate);
   take.loop = rendered.loop;
   // A note that reaches the part that repeats needs everything up to the end of it.
-  const whole = seconds >= (rendered.loop?.[1] ?? rendered.left.length / context.sampleRate);
-  const buffer = toBuffer(rendered, whole ? Infinity : seconds);
+  const whole = safeSeconds >= (rendered.loop?.[1] ?? rendered.left.length / safeRate);
+  const targetSeconds = whole ? Infinity : safeSeconds;
+  const end = Math.max(1, Math.min(rendered.left.length, Math.ceil(targetSeconds * safeRate)));
+  const left = rendered.left.subarray(0, end), right = rendered.right.subarray(0, end);
+  const channels = left.every((value, i) => value === right[i]) ? 1 : 2;
+  const nextBytes = end * channels * 4;
+  const updatedTotal = currentTotal - prevBytes + nextBytes;
+  if (updatedTotal > budget) {
+    throw new StudioExportBudgetError();
+  }
+  const buffer = toBuffer(rendered, targetSeconds);
   cuts.set(key, { buffer, whole });
+  exportCutBytes.set(context, updatedTotal);
   return buffer;
 }
 
@@ -207,17 +241,22 @@ function cut(sound: StudioName, take: Take, seconds: number): AudioBuffer {
  * Only what a song plays, for an export: every note of every instrument at every
  * strength, to its very end, would use up the memory an export is allowed.
  */
-export async function loadPlayed(sound: RecordedSound, notes: Iterable<PlayedNote>): Promise<void> {
+export async function loadPlayed(sound: RecordedSound, notes: Iterable<PlayedNote>, maxBytes = MAX_STUDIO_BYTES): Promise<void> {
   const needed = new Map<Take, number>();
   const pitched = takes[sound][0].note !== undefined;
   for (const { note, velocity, seconds } of notes) {
-    const midi = pitched ? midiOf(note) : undefined;
+    let midi: number | undefined;
+    if (pitched) {
+      try { midi = midiOf(note); } catch { continue; }
+      if (!Number.isFinite(midi) || midi < 0 || midi > 127) continue;
+    }
+    const safeSeconds = Number.isFinite(seconds) && seconds > 0 ? Math.min(MAX_NOTE_LENGTH_SECONDS, seconds) : 0.25;
     for (const take of fitting(sound, velocity, midi)) {
-      needed.set(take, Math.max(needed.get(take) ?? 0, midi === undefined ? Infinity : reach(sound, seconds, speedOf(take, midi))));
+      needed.set(take, Math.max(needed.get(take) ?? 0, midi === undefined ? Infinity : reach(sound, safeSeconds, speedOf(take, midi))));
     }
   }
   for (const [take, seconds] of needed) {
-    if (take.studio) cut(sound as StudioName, take, seconds);
+    if (take.studio) cut(sound as StudioName, take, seconds, maxBytes);
     else await decode(take.file);
   }
 }

@@ -9,6 +9,7 @@ import { writeOutputFileAtomic } from "../cli/fs-safe";
 import { addToWindowsPath, applyCliLink, planCliLink } from "./cli-link";
 import { dittoApiBase, dittoRouterBase } from "../shared/ditto-cli-login";
 import { validateDeviceVerificationUrl } from "../shared/http";
+import { readProject } from "../shared/project";
 import { errorMessage } from "../shared/errors";
 import type { Attachment, ChatRequest, ProviderId } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
@@ -992,6 +993,7 @@ function registerIpc(): void {
     if (Buffer.byteLength(json, "utf-8") > MAX_SONG_JSON_BYTES) {
       throw new Error(`song file exceeds maximum size of ${MAX_SONG_JSON_BYTES / 1024 / 1024} MB`);
     }
+    readProject(json);
     const safeName = sanitizeSuggestedFilename(suggestedName);
     const directory = projectsDirectory();
     const result = await dialog.showSaveDialog(win!, { defaultPath: directory ? join(directory, safeName) : safeName, filters: [{ name: "OmniSynth project", extensions: ["omnisynth"] }] });

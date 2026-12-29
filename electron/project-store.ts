@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, existsSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { open as openFileHandle } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { errorMessage } from "../shared/errors.ts";
 import type { OpenedProject, ProjectListing, ProjectPage, ProjectSaveRequest, ProjectVersion, SavedProject } from "../shared/ipc.ts";
 import { EDITION_HANDLE_RE, MAX_EDITION_TITLE_CHARS, maxBytes, readProject } from "../shared/project.ts";
@@ -43,7 +43,10 @@ const MAX_VERSIONS = 60;
 const MAX_RECORDS = 1000;
 const MAX_LISTED = 500;
 const MAX_PAGES = 5000;
+const MAX_FREE_PATH_ATTEMPTS = 10_000;
+const MAX_PROJECT_NAME_CHARS = 4096;
 const SHARE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const WINDOWS_RESERVED_BASE_RE = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9\u00b2\u00b3\u00b9]|lpt[0-9\u00b2\u00b3\u00b9])(?:\.|$)/i;
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 const withoutTime = (json: string) => { const { timestamp: _saved, ...project } = JSON.parse(json); return JSON.stringify(project); };
@@ -51,22 +54,63 @@ const trackCount = (json: string) => { const project = readProject(json); return
 
 /** A song title as a file name that macOS, Windows and Linux all accept. */
 export function projectFileBase(title: unknown): string {
-  const clean = (typeof title === "string" ? title : "")
+  const clean = (typeof title === "string" ? title.slice(0, MAX_PROJECT_NAME_CHARS) : "")
     .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u061c\u2028-\u202e\u2066-\u2069]/g, "")
     .replace(/[\\/:*?"<>|]+/g, "-")
     .trim().replace(/^[.\s]+/, "");
   const base = Array.from(clean).slice(0, 80).join("").replace(/[.\s]+$/, "") || "Untitled";
-  return /^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(base) ? `${base} song` : base;
+  return WINDOWS_RESERVED_BASE_RE.test(base) ? base.replace(/^([^.]+)/, "$1 song") : base;
 }
 
 function checkPage(value: unknown): ProjectPage {
   const page = value as ProjectPage;
   if (!page || typeof page.shareId !== "string" || !SHARE_ID.test(page.shareId) || typeof page.handle !== "string" || !EDITION_HANDLE_RE.test(page.handle) ||
       typeof page.title !== "string" || page.title.length > MAX_EDITION_TITLE_CHARS || !Number.isFinite(page.at) || typeof page.content !== "string" || page.content.length > 128 ||
-      (page.revision !== undefined && !Number.isSafeInteger(page.revision))) {
+      (page.revision !== undefined && (!Number.isSafeInteger(page.revision) || page.revision < 1))) {
     throw new Error("Unknown published page.");
   }
   return { shareId: page.shareId, handle: page.handle, title: page.title, at: page.at, content: page.content, ...(page.revision === undefined ? {} : { revision: page.revision }) };
+}
+
+function pathExistsNoFollow(target: string): boolean {
+  try {
+    lstatSync(target);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
+
+function assertNotSymlinkTarget(target: string): void {
+  let st;
+  try {
+    st = lstatSync(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (st.isSymbolicLink()) throw new Error(`${basename(target)}: symlinks are not allowed`);
+  if (!st.isFile()) throw new Error(`${basename(target)}: not a regular file`);
+}
+
+function assertCanonicalRegularFile(picked: string): string {
+  const pre = lstatSync(picked);
+  if (pre.isSymbolicLink()) throw new Error(`${basename(picked)}: symlinks are not allowed`);
+  if (!pre.isFile()) throw new Error(`${basename(picked)}: not a regular file`);
+  const realParent = realpathSync.native(dirname(picked));
+  const candidate = join(realParent, basename(picked));
+  const mid = lstatSync(candidate);
+  if (mid.isSymbolicLink()) throw new Error(`${basename(candidate)}: symlinks are not allowed`);
+  if (!mid.isFile()) throw new Error(`${basename(candidate)}: not a regular file`);
+  const resolved = realpathSync.native(candidate);
+  const fold = process.platform === "win32" || process.platform === "darwin";
+  const normParent = fold ? realParent.toLowerCase() : realParent;
+  const normResolvedParent = fold ? dirname(resolved).toLowerCase() : dirname(resolved);
+  if (normResolvedParent !== normParent) throw new Error(`${basename(picked)}: symlinks are not allowed`);
+  const post = lstatSync(resolved);
+  if (post.isSymbolicLink()) throw new Error(`${basename(resolved)}: symlinks are not allowed`);
+  if (!post.isFile()) throw new Error(`${basename(resolved)}: not a regular file`);
+  return resolved;
 }
 
 export function createProjectStore(options: { dataDir: string; projectsDir: () => string | undefined; now?: () => number }) {
@@ -78,9 +122,25 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
   let queue: Promise<unknown> = Promise.resolve();
 
   try {
-    const saved = JSON.parse(readRegularFileBounded(registry, 4 * 1024 * 1024).toString("utf8")) as FileRecord[];
-    for (const item of saved) {
-      if (ID.test(item?.id) && typeof item.path === "string" && typeof item.hash === "string") records.set(item.id, { ...item, keptAt: 0 });
+    const saved: unknown = JSON.parse(readRegularFileBounded(registry, 4 * 1024 * 1024, { noFollow: true }).toString("utf8"));
+    if (Array.isArray(saved)) {
+      for (const raw of saved) {
+        if (records.size >= MAX_RECORDS) break;
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+        const item = raw as Partial<FileRecord>;
+        if (typeof item.id !== "string" || !ID.test(item.id) || typeof item.path !== "string" || !item.path || typeof item.hash !== "string") continue;
+        records.set(item.id, {
+          id: item.id,
+          path: item.path,
+          auto: item.auto === true,
+          chat: typeof item.chat === "string" && CHAT.test(item.chat) ? item.chat : undefined,
+          hash: item.hash,
+          mtimeMs: typeof item.mtimeMs === "number" && Number.isFinite(item.mtimeMs) && item.mtimeMs >= 0 ? item.mtimeMs : 0,
+          size: typeof item.size === "number" && Number.isFinite(item.size) && item.size >= 0 ? item.size : 0,
+          tracks: typeof item.tracks === "number" && Number.isSafeInteger(item.tracks) && item.tracks >= 0 ? item.tracks : 0,
+          keptAt: 0,
+        });
+      }
     }
   } catch { /* First launch, or an unreadable list: files are found again when they are opened. */ }
 
@@ -88,12 +148,20 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
   const pagesFile = join(options.dataDir, "project-pages.json");
   const pages = new Map<string, ProjectPage>();
   try {
-    const saved = JSON.parse(readRegularFileBounded(pagesFile, 8 * 1024 * 1024).toString("utf8")) as Array<[string, unknown]>;
-    for (const [id, page] of saved) if (ID.test(id)) pages.set(id, checkPage(page));
+    const saved: unknown = JSON.parse(readRegularFileBounded(pagesFile, 8 * 1024 * 1024, { noFollow: true }).toString("utf8"));
+    if (Array.isArray(saved)) {
+      for (const entry of saved) {
+        if (pages.size >= MAX_PAGES) break;
+        if (!Array.isArray(entry) || entry.length < 2) continue;
+        const [id, page] = entry;
+        if (typeof id !== "string" || !ID.test(id)) continue;
+        try { pages.set(id, checkPage(page)); } catch { /* Skip corrupted entry without dropping valid pages. */ }
+      }
+    }
   } catch { /* Nothing published from this computer yet, or an unreadable list. Ditto Files still has every page. */ }
   function writePages() {
     for (const id of [...pages.keys()].slice(0, Math.max(0, pages.size - MAX_PAGES))) pages.delete(id);
-    writeOutputFileAtomic(pagesFile, JSON.stringify([...pages]), { mode: 0o600 });
+    writeOutputFileAtomic(pagesFile, JSON.stringify([...pages]), { mode: 0o600, baseDir: options.dataDir });
   }
 
   function remember(record: FileRecord) {
@@ -103,20 +171,68 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     // Files that were only listed (no hash) go first: they are found again by listing.
     const oldest = [...records.values()].sort((a, b) => Number(a.hash !== "") - Number(b.hash !== ""));
     for (const { id } of oldest.slice(0, Math.max(0, records.size - MAX_RECORDS))) if (id !== record.id) records.delete(id);
-    writeOutputFileAtomic(registry, JSON.stringify([...records.values()]), { mode: 0o600 });
+    writeOutputFileAtomic(registry, JSON.stringify([...records.values()]), { mode: 0o600, baseDir: options.dataDir });
   }
 
-  const versionsDir = (id: string) => join(options.dataDir, "project-versions", id);
+  const versionsRoot = () => join(options.dataDir, "project-versions");
+  const versionsDir = (id: string) => join(versionsRoot(), id);
+  function assertSafeVersionsDir(id: string, create = false): string {
+    if (!ID.test(id)) throw new Error("Unknown project.");
+    const absData = resolve(options.dataDir);
+    const rootDir = versionsRoot();
+    const dir = versionsDir(id);
+    for (const segment of [rootDir, dir]) {
+      const rel = relative(absData, resolve(segment));
+      if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`)) {
+        throw new Error("Project versions directory is outside dataDir.");
+      }
+      let st;
+      try {
+        st = lstatSync(segment);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          if (!create) throw error;
+          mkdirSync(segment, { mode: 0o700 });
+          st = lstatSync(segment);
+        } else {
+          throw error;
+        }
+      }
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error("Project versions directory is invalid.");
+      }
+    }
+    const realData = realpathSync.native(absData);
+    const realDir = realpathSync.native(dir);
+    const fold = process.platform === "win32" || process.platform === "darwin";
+    const normData = fold ? realData.toLowerCase() : realData;
+    const normDir = fold ? realDir.toLowerCase() : realDir;
+    const prefix = normData.endsWith(sep) ? normData : `${normData}${sep}`;
+    if (!normDir.startsWith(prefix)) throw new Error("Project versions directory escaped dataDir.");
+    return dir;
+  }
+  function removeVersionFileSafe(id: string, name: string): void {
+    try {
+      const dir = assertSafeVersionsDir(id, false);
+      const target = join(dir, name + EXTENSION);
+      const st = lstatSync(target);
+      if (st.isFile() && !st.isSymbolicLink()) rmSync(target, { force: true });
+    } catch { /* Missing or unsafe: never unlink through a symlink. */ }
+  }
   function versionNames(id: string): string[] {
     try {
-      return readdirSync(versionsDir(id)).filter((name) => name.endsWith(EXTENSION)).map((name) => name.slice(0, -EXTENSION.length))
+      const dir = assertSafeVersionsDir(id, false);
+      return readdirSync(dir).filter((name) => name.endsWith(EXTENSION)).map((name) => name.slice(0, -EXTENSION.length))
         .filter((name) => VERSION.test(name)).sort((a, b) => Number(b) - Number(a));
     } catch { return []; }
   }
-  const readVersionFile = (id: string, version: string) => readRegularFileBounded(join(versionsDir(id), version + EXTENSION), maxBytes, { noFollow: true }).toString("utf8");
+  const readVersionFile = (id: string, version: string) => {
+    const dir = assertSafeVersionsDir(id, false);
+    return readRegularFileBounded(join(dir, version + EXTENSION), maxBytes, { noFollow: true }).toString("utf8");
+  };
   function writeVersionFile(id: string, version: string, json: string) {
-    mkdirSync(versionsDir(id), { recursive: true, mode: 0o700 });
-    writeOutputFileAtomic(join(versionsDir(id), version + EXTENSION), json, { mode: 0o600 });
+    const dir = assertSafeVersionsDir(id, true);
+    writeOutputFileAtomic(join(dir, version + EXTENSION), json, { mode: 0o600, baseDir: options.dataDir });
   }
 
   function keepVersion(id: string, json: string) {
@@ -131,7 +247,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     for (const [index, name] of versionNames(id).entries()) {
       const day = new Date(Number(name)).toDateString();
       if (index < RECENT_VERSIONS || (!days.has(day) && kept < MAX_VERSIONS)) kept++;
-      else rmSync(join(versionsDir(id), name + EXTENSION), { force: true });
+      else removeVersionFileSafe(id, name);
       days.add(day);
     }
   }
@@ -151,11 +267,19 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
   }
 
   function freePath(directory: string, base: string, own?: string): string {
-    for (let n = 1; ; n++) {
+    const fold = process.platform === "win32" || process.platform === "darwin";
+    for (let n = 1; n <= MAX_FREE_PATH_ATTEMPTS; n++) {
       const path = join(directory, (n === 1 ? base : `${base} ${n}`) + EXTENSION);
       // Changing only the capitals of a name finds the project's own file on macOS and Windows.
-      if (!existsSync(path) || path.toLowerCase() === own?.toLowerCase()) return path;
+      const isOwn = own !== undefined && (fold ? path.toLowerCase() === own.toLowerCase() : path === own);
+      if (!pathExistsNoFollow(path)) return path;
+      if (isOwn) {
+        try {
+          if (lstatSync(path).isFile()) return path;
+        } catch { /* Treat as occupied. */ }
+      }
     }
+    throw new Error("Could not find a free file name for this project.");
   }
 
   /** Under its real name. A linked folder or a Windows short name would make each song look like two. */
@@ -190,7 +314,9 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
       record = { path: newPath(request.name, request.json), auto: true, keptAt: 0 };
     } else {
       record = { path: known.path, auto: known.auto, keptAt: known.keptAt };
-      if (!existsSync(dirname(record.path))) throw new Error(`The folder with “${basename(record.path)}” is not available.`);
+      let parentAvailable = false;
+      try { parentAvailable = statSync(dirname(record.path)).isDirectory(); } catch { parentAvailable = false; }
+      if (!parentAvailable) throw new Error(`The folder with “${basename(record.path)}” is not available.`);
       if (state === "ours") {
         if (now() - record.keptAt >= VERSION_EVERY_MS || tracks < known.tracks) {
           keepVersion(request.id, readRegularFileBounded(record.path, maxBytes, { noFollow: true }).toString("utf8"));
@@ -199,6 +325,8 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
         const base = basename(record.path, EXTENSION), wanted = projectFileBase(request.name);
         if (record.auto && base !== wanted && base.replace(/ \d+$/, "") !== wanted) {
           const next = freePath(dirname(record.path), wanted, record.path);
+          assertNotSymlinkTarget(record.path);
+          assertNotSymlinkTarget(next);
           renameSync(record.path, next);
           record.path = next;
           remember({ ...known, ...record });
@@ -210,15 +338,23 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
 
   function finish(request: ProjectSaveRequest, tracks: number, prepared: ReturnType<typeof prepare>, temporary: string): SavedProject {
     const { record, forked } = prepared;
+    assertNotSymlinkTarget(record.path);
     renameSync(temporary, record.path);
-    const { mtimeMs, size } = statSync(record.path);
+    const stat = lstatSync(record.path);
+    if (!stat.isFile()) throw new Error(`${basename(record.path)}: not a regular file`);
+    const { mtimeMs, size } = stat;
     remember({ ...record, id: request.id, chat: request.chat, hash: digest(request.json), mtimeMs, size, tracks });
-    rmSync(join(versionsDir(request.id), UNSAVED + EXTENSION), { force: true });
+    removeVersionFileSafe(request.id, UNSAVED);
     return { path: record.path, fileName: basename(record.path), savedAt: now(), ...(forked ? { forked } : {}) };
   }
 
   const CREATE = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
-  const mode = (path: string) => { try { return statSync(path).mode & 0o777; } catch { return 0o600; } };
+  const mode = (path: string) => {
+    try {
+      const st = lstatSync(path);
+      return st.isFile() ? (st.mode & 0o666) : 0o600;
+    } catch { return 0o600; }
+  };
   // Beside the project, because a rename is only atomic on one disk. One fixed name, so a crash leaves at most one behind.
   const temporaryFor = (path: string, id: string, now = false) => {
     const temporary = join(dirname(path), `.${id}${now ? ".now" : ""}.omnisynth-saving`);
@@ -236,6 +372,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     const request = value as ProjectSaveRequest;
     if (!request || typeof request.id !== "string" || !ID.test(request.id)) throw new Error("Unknown project.");
     if (typeof request.name !== "string" || typeof request.json !== "string") throw new Error("A project needs a name and its song.");
+    if (request.name.length > MAX_PROJECT_NAME_CHARS) throw new Error("Project name is too long.");
     if (Buffer.byteLength(request.json) > maxBytes) throw new Error("This song is larger than 16 MB, the most a project file can hold.");
     return { id: request.id, name: request.name, json: request.json, chat: typeof request.chat === "string" && CHAT.test(request.chat) ? request.chat : undefined };
   }
@@ -248,9 +385,10 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     const work = async (): Promise<SavedProject | null> => {
       const replaced = () => latest.get(request.id) !== turn;
       if (replaced()) return null;
+      // Validate before entering rescue() so malformed or non-project payloads are never persisted as unsaved versions.
+      const tracks = trackCount(request.json);
       let temporary: string | undefined;
       try {
-        const tracks = trackCount(request.json);
         let prepared = prepare(request, tracks);
         for (;;) {
           temporary = temporaryFor(prepared.record.path, request.id);
@@ -279,10 +417,10 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
   /** Save before the window closes. Any save still in the background gives way to this one. */
   function saveNow(value: unknown): SavedProject {
     const request = check(value);
+    const tracks = trackCount(request.json);
     latest.set(request.id, ++sequence);
     let temporary: string | undefined;
     try {
-      const tracks = trackCount(request.json);
       const prepared = prepare(request, tracks);
       temporary = temporaryFor(prepared.record.path, request.id, true);
       const file = openSync(temporary, CREATE, 0o600);
@@ -296,10 +434,12 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
 
   /** Open a file the person picked. Its id and chats return only if it is still what OmniSynth last saw. */
   function openPath(picked: string): OpenedProject {
-    const path = realpathSync.native(picked);
-    const json = readRegularFileBounded(path, maxBytes).toString("utf8");
+    const path = assertCanonicalRegularFile(picked);
+    const json = readRegularFileBounded(path, maxBytes, { noFollow: true }).toString("utf8");
     const tracks = trackCount(json);
-    const { mtimeMs, size } = statSync(path);
+    const stat = lstatSync(path);
+    if (!stat.isFile()) throw new Error(`${basename(path)}: not a regular file`);
+    const { mtimeMs, size } = stat;
     const known = [...records.values()].find((item) => item.path === path);
     const hash = digest(json);
     const same = known?.hash === hash;
@@ -325,7 +465,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
 
     /** A copy of the open project was written to a chosen file. Reopening it brings the same chats back. */
     noteCopy(picked: string, chat: unknown, open: unknown) {
-      const path = realpathSync.native(picked);
+      const path = assertCanonicalRegularFile(picked);
       const replaced = [...records.values()].find((item) => item.path === path);
       const own = typeof chat === "string" && CHAT.test(chat) ? chat : undefined;
       const opened = openPath(picked);
@@ -389,9 +529,15 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
           found.push({ version, savedAt, name: typeof project.name === "string" ? project.name.slice(0, 200) : "Untitled", tracks: project.tracks.length + (project.audioTracks?.length ?? 0) });
         } catch { /* Skip a version that can't be read. */ }
       };
-      const unsaved = join(versionsDir(id), UNSAVED + EXTENSION);
-      if (existsSync(unsaved)) add(UNSAVED, statSync(unsaved).mtimeMs);
-      for (const version of versionNames(id)) add(version, Number(version));
+      try {
+        const dir = assertSafeVersionsDir(id, false);
+        const unsaved = join(dir, UNSAVED + EXTENSION);
+        try {
+          const st = lstatSync(unsaved);
+          if (st.isFile()) add(UNSAVED, st.mtimeMs);
+        } catch { /* No unsaved rescue file. */ }
+        for (const version of versionNames(id)) add(version, Number(version));
+      } catch { /* No valid versions directory yet. */ }
       return found;
     },
 
@@ -400,6 +546,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
       if (typeof id !== "string" || !ID.test(id)) throw new Error("Unknown project.");
       if (typeof version !== "string" || (version !== UNSAVED && !VERSION.test(version))) throw new Error("Unknown version.");
       const json = readVersionFile(id, version);
+      readProject(json);
       const record = records.get(id);
       if (record && onDisk(record) === "ours") keepVersion(id, readRegularFileBounded(record.path, maxBytes, { noFollow: true }).toString("utf8"));
       return json;

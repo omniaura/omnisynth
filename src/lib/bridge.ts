@@ -8,6 +8,7 @@ import { compactState, confirmProjectTool, executeTool, toolDefinitions } from "
 import { engine } from "../engine/engine";
 import { DEFAULT_STRUDEL, strudel } from "../engine/strudel";
 import { DEFAULT_VISUALS, store } from "../stores/app";
+import { describeTarget } from "./project-files";
 import { fresh } from "./projects";
 import { refreshProviders, runGenerate } from "./run";
 import { findSavedSongKeyByName, toolContext } from "./songs";
@@ -270,17 +271,20 @@ export function installBridgeHandlers(): () => void {
           if (externalGeneratePending > 0 || store.running() !== "idle") {
             throw new Error("OmniSynth is generating; tool calls are accepted when the current run finishes.");
           }
-          const toolName = call.name ?? "";
-          const toolArgs = (call.args as Record<string, unknown>) ?? {};
-          // Name the file or version in the prompt, not only its id.
-          const chosen = toolName === "open_project" ? toolArgs.id : toolName === "restore_project_version" ? toolArgs.version : undefined;
-          const target = toolArgs.confirm === true && typeof chosen === "string" && chosen.trim()
-            ? await (await import("./project-files")).describeTarget(toolName, chosen) : undefined;
           await engine.init();
           // Re-check after awaiting `engine.init()` so a concurrent `generate()` that started
           // during initialization is never overlapped by an unserialized `evaluate_strudel`.
           if (externalGeneratePending > 0 || store.running() !== "idle") {
             throw new Error("OmniSynth is generating; tool calls are accepted when the current run finishes.");
+          }
+          const toolName = call.name ?? "";
+          const toolArgs = (call.args as Record<string, unknown>) ?? {};
+          let target: string | undefined;
+          if ((toolName === "open_project" || toolName === "restore_project_version") && toolArgs.confirm === true) {
+            const keyField = toolName === "open_project" ? "id" : "version";
+            if (typeof toolArgs[keyField] === "string" && toolArgs[keyField].trim()) {
+              target = await describeTarget(toolName, toolArgs[keyField]);
+            }
           }
           let bridgeProjectActionApproved = false;
           confirmBridgeToolCall(toolName, toolArgs, (prompt) => {

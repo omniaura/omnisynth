@@ -68,8 +68,13 @@ export async function restoreVersion(version: string, fromProducer = false): Pro
   });
 }
 
+const MAX_PROJECT_TARGET_ID_CHARS = 128;
+
 /** What a caller is about to put in place of the current song, in the words a person knows it by. */
 export async function describeTarget(tool: string, id: string): Promise<string> {
+  if (typeof id !== "string" || !id.trim() || id.length > MAX_PROJECT_TARGET_ID_CHARS) {
+    throw new Error(tool === "open_project" ? "That project is no longer in the list." : "That version is no longer in the list.");
+  }
   if (tool === "open_project") {
     const found = (await listProjects()).find((item) => item.id === id);
     if (!found) throw new Error("That project is no longer in the list.");

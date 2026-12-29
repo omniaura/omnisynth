@@ -18,7 +18,8 @@ export type ParsedProjectLink =
 export function parseProjectLink(input: string): ParsedProjectLink {
   const link = input.trim();
   if (link.length > maxLink) throw Error("Link too long.");
-  const edition = /^https:\/\/share\.omnisynth\.music\/project\/@[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\/[a-z0-9-]{1,80}\/([A-Za-z0-9_-]{1,128})\/?$/.exec(link);
+  // Older links also carry a handle and title. They keep working.
+  const edition = /^https:\/\/share\.omnisynth\.music\/(?:p|project\/@[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\/[a-z0-9-]{1,80})\/([A-Za-z0-9_-]{1,128})\/?$/.exec(link);
   if (edition) return { kind: "edition", id: edition[1], url: link };
   const hosted = /^https:\/\/share\.omnisynth\.music\/project\/([a-z0-9-]{1,80})\/?$/.exec(link);
   if (hosted) return { kind: "hosted", id: hosted[1], url: link };
@@ -70,13 +71,14 @@ export async function projectLink(project: Project) {
   return link;
 }
 
-export function editionLink(handle: string, title: string, id: string) {
-  const safeTitle = typeof title === "string" ? title : "";
-  const slug = safeTitle.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 80).replace(/^-+|-+$/g, "") || "track";
-  const label = typeof handle === "string" && EDITION_HANDLE_RE.test(handle) ? handle : "producer";
+/** A published song's link. Only the ID finds the song, so nothing else is in it. */
+export function editionLink(id: string) {
   if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw Error("Invalid share ID.");
-  return site + "/project/@" + label + "/" + slug + "/" + id;
+  return site + "/p/" + id;
 }
+
+/** Whether a web address belongs to one song, by share ID or name. */
+export const isSongPath = (path: string) => /^\/(?:p|project)\/[^/]/.test(path);
 
 /** Recordings stay on the computer that made them, so inbound share links must never reference local takes. */
 function stripRemoteAudioTracks(project: Project): Project {
@@ -116,7 +118,7 @@ export async function fromLink(input: string, onEdition?: (info: Attribution) =>
     if (measured === "too-complex") throw Error("Project edition exceeds maximum JSON complexity.");
     if (measured === "unsupported") throw Error("Expected an OmniSynth project edition.");
     const project = stripRemoteAudioTracks(readProject(JSON.stringify(item.data)));
-    onEdition?.({handle:item.handle, title:item.title, url:editionLink(item.handle, item.title, parsed.id)});
+    onEdition?.({handle:item.handle, title:item.title, url:editionLink(parsed.id)});
     return project;
   }
   if (parsed.kind === "hosted") {

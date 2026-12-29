@@ -23,10 +23,10 @@ test("refuse unrelated hosts, query redirects, malformed or oversized projects",
 
 test("same-title editions route by ID and only credit the issuing service", async () => {
   const { editionLink, parseProjectLink } = await import("../../shared/project");
-  const first = editionLink("alice","Night Relay","take-A");
-  const second = editionLink("bob","Night Relay","take-B");
+  const first = editionLink("take-A");
+  const second = editionLink("take-B");
   assert.notEqual(first,second);
-  assert.notEqual(first,editionLink("alice","Night Relay","take-C"));
+  assert.notEqual(first,editionLink("take-C"));
   assert.throws(()=>parseProjectLink(first+"?x=1"));
   assert.throws(()=>parseProjectLink(first+"/more"));
   const original = globalThis.fetch;
@@ -38,24 +38,31 @@ test("same-title editions route by ID and only credit the issuing service", asyn
   };
   try {
     let url = "";
-    assert.deepEqual(await fromLink(first.replace("@alice","@bob"), info=>{url=info.url}),song);
-    assert.equal(url,editionLink("newalice","Night Relay","take-A"));
+    assert.deepEqual(await fromLink(site + "/project/@bob/night-relay/take-A", info=>{url=info.url}),song);
+    assert.equal(url,editionLink("take-A"));
     issuer="other";
     await assert.rejects(fromLink(first),/edition/);
   } finally { globalThis.fetch=original; }
 });
 
-test("Pass 84: editionLink guards non-string handle/title and fromLink rejects malformed/bidi edition handles", async () => {
+test("published links are short, and links that carry a handle and title still open the same song", async () => {
+  const { editionLink, isSongPath, parseProjectLink } = await import("../../shared/project");
+  assert.equal(editionLink("K7QX2MNP4TRB"), site + "/p/K7QX2MNP4TRB");
+  for (const link of [site + "/p/take-A", site + "/p/take-A/", site + "/project/@alice/night-relay/take-A"]) {
+    const parsed = parseProjectLink(link);
+    assert.equal(parsed.kind === "edition" && parsed.id, "take-A", link);
+    assert.ok(isSongPath(new URL(link).pathname), link);
+  }
+  for (const link of ["/p/", "/p/a/b", "/p/a?x=1", "/p/a#p=b", "/p/" + "a".repeat(129), "/p/a%2Fb"]) {
+    assert.throws(() => parseProjectLink(site + link), /OmniSynth project link/, link);
+  }
+  for (const path of ["/project/", "/p/", "/@alice", "/play/x"]) assert.ok(!isSongPath(path), path);
+});
+
+test("Pass 84: editionLink refuses malformed IDs and fromLink rejects malformed/bidi edition handles", async () => {
   const { editionLink } = await import("../../shared/project");
-  assert.equal(
-    editionLink(undefined as unknown as string, undefined as unknown as string, "take-A"),
-    site + "/project/@producer/track/take-A",
-  );
-  assert.equal(
-    editionLink("bad handle\u202e", "Night Relay", "take-A"),
-    site + "/project/@producer/night-relay/take-A",
-  );
-  const first = editionLink("alice", "Night Relay", "take-A");
+  for (const bad of [undefined, "", "a/b", "a\u202e", "a".repeat(129)]) assert.throws(() => editionLink(bad as string), /Invalid share ID/);
+  const first = editionLink("take-A");
   const original = globalThis.fetch;
   try {
     for (const badHandle of ["alice\u202e", "alice\nfake", "alice bob", "a".repeat(129), ""]) {
@@ -79,7 +86,7 @@ test("producer pages only credit verified public links and never list private fi
   const { editionLink } = await import("../../shared/project");
   const original = globalThis.fetch;
   const urls: string[] = [];
-  const link = (id:string) => editionLink("alice","Typed title",id);
+  const link = (id:string) => editionLink(id);
   globalThis.fetch = async (input, init) => {
     const url = String(input);
     urls.push(url);
@@ -96,7 +103,7 @@ test("producer pages only credit verified public links and never list private fi
     assert.equal(producerUrl("@Alice"), site+"/@alice");
     assert.throws(() => producerUrl("../alice"));
     const result = await producer("@Alice");
-    assert.deepEqual(result?.tracks,[{title:"Actual title",bpm:127,url:editionLink("alice","Actual title","one")}]);
+    assert.deepEqual(result?.tracks,[{title:"Actual title",bpm:127,url:editionLink("one")}]);
     assert.equal(result?.unavailable,2);
     assert.deepEqual(urls,["profiles/alice","shares/one","shares/other","shares/gone"].map(path=>"https://api.heyditto.ai/app-artifacts/v1/"+path));
   } finally { globalThis.fetch=original; }
@@ -147,7 +154,7 @@ test("Pass 88: parseProjectLink rejects leading dot/dash handles and producer/re
     // Featured editions must be fetched sequentially (max in-flight = 1) to bound peak memory.
     let inFlight = 0;
     let maxInFlight = 0;
-    const links = ["a1", "a2", "a3"].map((id) => ({ title: id, url: editionLink("alice", id, id) }));
+    const links = ["a1", "a2", "a3"].map((id) => ({ title: id, url: editionLink(id) }));
     globalThis.fetch = async (input) => {
       const url = String(input);
       if (url.endsWith("/profiles/alice")) {
@@ -193,7 +200,7 @@ test("fromLink strips inbound audioTracks references and audio-deck generates CS
         format: "music.omnisynth.project",
         data: withAudio,
       });
-    const parsedEdition = await fromLink(editionLink("alice", "Track", "ed1"));
+    const parsedEdition = await fromLink(editionLink("ed1"));
     assert.equal("audioTracks" in parsedEdition, false, "edition link must strip inbound audioTracks");
   } finally {
     globalThis.fetch = original;

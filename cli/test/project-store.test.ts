@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -213,5 +213,85 @@ test("titles become names every system accepts", () => {
   assert.equal(projectFileBase("../../etc"), "-..-etc");
   assert.equal(projectFileBase("  "), "Untitled");
   assert.equal(projectFileBase("con"), "con song");
+  assert.equal(projectFileBase("con.foo"), "con song.foo");
+  assert.equal(projectFileBase("NUL.tar.gz"), "NUL song.tar.gz");
+  assert.equal(projectFileBase("CONIN$"), "CONIN$ song");
+  assert.equal(projectFileBase("COM¹.mix"), "COM¹ song.mix");
   assert.equal(projectFileBase("night."), "night");
+});
+
+test("security: open/openPath/noteCopy refuse symlinked project files and never retarget saves outside", { skip: process.platform === "win32" }, async () => {
+  const { store, root, folder } = setup();
+  await store.save(save("Song", ["kick"]));
+  const victim = join(root, "victim.omnisynth");
+  const original = song("Victim", ["secret"]);
+  writeFileSync(victim, original);
+
+  rmSync(join(folder, "Song.omnisynth"));
+  symlinkSync(victim, join(folder, "Song.omnisynth"));
+
+  assert.throws(() => store.open(A), /symlinks are not allowed/i);
+  assert.throws(() => store.openPath(join(folder, "Song.omnisynth")), /symlinks are not allowed/i);
+  assert.throws(() => store.noteCopy(join(folder, "Song.omnisynth"), CHAT), /symlinks are not allowed/i);
+  assert.equal(readFileSync(victim, "utf8"), original, "victim file outside projects folder must remain untouched");
+});
+
+test("security: dangling symlinks in the projects folder are treated as occupied and never clobbered", { skip: process.platform === "win32" }, async () => {
+  const { store, root, folder } = setup();
+  const outsideTarget = join(root, "does-not-exist.omnisynth");
+  const danglingLink = join(folder, "Dangling.omnisynth");
+  symlinkSync(outsideTarget, danglingLink);
+
+  const saved = await store.save(save("Dangling", ["kick"]));
+  assert.equal(saved?.fileName, "Dangling 2.omnisynth");
+  assert.equal(lstatSync(danglingLink).isSymbolicLink(), true, "dangling symlink must not be replaced");
+  assert.equal(existsSync(outsideTarget), false, "symlink target outside folder must not be created");
+});
+
+test("security: symlinked dataDir registry, pages, and project-versions cannot escape dataDir", { skip: process.platform === "win32" }, async () => {
+  const { root, folder, dataDir } = setup();
+  const escapedDir = join(root, "escaped-versions");
+  mkdirSync(escapedDir);
+  symlinkSync(escapedDir, join(dataDir, "project-versions"));
+
+  const escapedRegistry = join(root, "escaped-registry.json");
+  writeFileSync(escapedRegistry, JSON.stringify([{ id: A, path: join(folder, "x.omnisynth"), hash: "abc", auto: false, mtimeMs: 1, size: 1, tracks: 1 }]));
+  symlinkSync(escapedRegistry, join(dataDir, "project-files.json"));
+
+  const store = createProjectStore({ dataDir, projectsDir: () => folder });
+  // Startup must ignore symlinked project-files.json.
+  assert.throws(() => store.open(A), /no longer in the list/);
+  // Saving must refuse to write through symlinked project-files.json or project-versions.
+  await assert.rejects(store.save(save("Esc", ["kick"])), /symbolic link|invalid/i);
+  assert.deepEqual(readdirSync(escapedDir), [], "rescue/version writes must not escape dataDir via symlink");
+});
+
+test("security: invalid payloads never write unsaved rescue files, version() validates projects, mode strips exec bits, and checkPage rejects non-positive revisions", async () => {
+  const { store, folder, dataDir } = setup();
+  const C = "55555555-5555-4555-8555-555555555555";
+  await assert.rejects(store.save({ id: C, name: "Bad", json: "NOT_EVEN_JSON" }));
+  assert.throws(() => store.saveNow({ id: C, name: "Bad", json: "{}" }));
+  assert.equal(existsSync(join(dataDir, "project-versions", C, "unsaved.omnisynth")), false, "invalid payload must not be rescued to disk");
+  assert.throws(() => store.save({ id: C, name: "x".repeat(5000), json: song("x", []) }), /too long/i);
+
+  // Non-positive page revision is rejected.
+  const page = { shareId: "abc", handle: "ghost", title: "Song", at: 5, content: "f", revision: 0 };
+  assert.throws(() => store.setPage(A, page), /Unknown published page/);
+  assert.throws(() => store.setPage(A, { ...page, revision: -3 }), /Unknown published page/);
+
+  // Saving over an existing file with execute bits strips execute bits on POSIX.
+  if (process.platform !== "win32") {
+    const manual = join(folder, "exec.omnisynth");
+    writeFileSync(manual, song("exec", ["kick"]));
+    chmodSync(manual, 0o755);
+    const opened = store.openPath(manual);
+    await store.save(save("exec", ["kick", "snare"], opened.id));
+    assert.equal(lstatSync(manual).mode & 0o111, 0, "execute bits must never be preserved on saved projects");
+  }
+
+  // Corrupted version file is rejected by version().
+  const versionDir = join(dataDir, "project-versions", C);
+  mkdirSync(versionDir, { recursive: true });
+  writeFileSync(join(versionDir, "unsaved.omnisynth"), "CORRUPT_RAW");
+  assert.throws(() => store.version(C, "unsaved"));
 });

@@ -10,6 +10,7 @@ import { DRUM_INSTRUMENTS } from "./presets";
 import {
   claimRecordingVoiceSlot,
   fitting,
+  getExportStudioBytes,
   getRecordingContextVoiceCount,
   isRecordedSound,
   loadPlayed,
@@ -17,6 +18,7 @@ import {
   MAX_GLOBAL_OFFLINE_VOICES,
   RecordingSynth,
   releaseRecordingVoiceSlot,
+  StudioExportBudgetError,
   type RecordedSound,
 } from "./recordings";
 import kit from "./recordings/kit.json";
@@ -220,6 +222,44 @@ test("an export makes only the studio notes a song plays, only as far as it play
     assert.ok(made[1].length > short, "a longer note is made again, up to the end of the part that repeats");
     await loadPlayed("studio-kick-punch", [{ note: "C2", velocity: 1, seconds: 0.1 }]);
     assert.equal(made.at(-1)!.numberOfChannels, 1, "a sound with no width takes one channel");
+  } finally {
+    Tone.setContext(prevContext);
+  }
+});
+
+test("security: offline studio export cuts enforce per-context byte budget and tolerate invalid notes/sample rates", async () => {
+  const prevContext = Tone.getContext();
+  const fakeCtx = {
+    sampleRate: 48_000,
+    isOffline: true,
+    transport: { bpm: { value: 120 }, timeSignature: 4 },
+    createBuffer(numberOfChannels: number, length: number, rate: number) {
+      const data = Array.from({ length: numberOfChannels }, () => new Float32Array(length));
+      return { numberOfChannels, length, duration: length / rate, getChannelData: (i: number) => data[i] };
+    },
+  };
+  Tone.setContext(fakeCtx as unknown as Tone.BaseContext);
+  try {
+    // Invalid notes/velocities are skipped without aborting valid notes in the same batch.
+    await loadPlayed("studio-pad-warm", [
+      { note: "NOT_A_NOTE", velocity: 0.8, seconds: 0.2 },
+      { note: "C999", velocity: Number.NaN, seconds: -5 },
+      { note: "C4", velocity: 0.8, seconds: 0.1 },
+    ]);
+    assert.ok(getExportStudioBytes(fakeCtx) > 0);
+
+    // Exceeding the per-context offline studio byte budget throws StudioExportBudgetError.
+    await assert.rejects(
+      loadPlayed(
+        "studio-pad-glass",
+        [
+          { note: "C3", velocity: 1, seconds: 20 },
+          { note: "C5", velocity: 1, seconds: 20 },
+        ],
+        128 * 1024,
+      ),
+      (err) => err instanceof StudioExportBudgetError,
+    );
   } finally {
     Tone.setContext(prevContext);
   }

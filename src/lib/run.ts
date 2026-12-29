@@ -205,10 +205,11 @@ export async function runGenerate(input?: {
     let starterError = "";
     // Sound first: something fitting plays straight away, with or without an AI.
     if (starting) {
+      // Named before the sounds load, so an early export or save already has its title.
+      if (store.needsTitle()) store.setSongName(titleFrom(prompt), true, true);
       const started = await playStarter(prompt, toolContext.setVisuals, !isConnected());
       if (!started.startsWith("Error")) note = STARTER_NOTE;
       else starterError = started.replace(/^Error:\s*(.)/, (_, first: string) => first.toUpperCase());
-      if (store.needsTitle()) store.setSongName(titleFrom(prompt), true, true);
       if (handle.cancelled) throw new Error("cancelled");
     }
     await found;

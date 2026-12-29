@@ -1,0 +1,41 @@
+name: Rerun lost Macs
+
+# GitHub cancels a macOS job when it can't find a machine within about 15
+# minutes. Start those runs again. See docs/MACOS_RELEASE.md, Recovery.
+on:
+  workflow_run:
+    workflows: [Release, OmniSynth Package QA]
+    types: [completed]
+  # Also catches a run that this workflow restarted and that lost its Mac again.
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: rerun-lost-macs
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Always main's copy, never the code of the run that finished.
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22.23.4
+      - name: Start runs again that never got a Mac
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/rerun-lost-macs.mjs

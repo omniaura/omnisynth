@@ -225,6 +225,13 @@ dependency notices and any additional asset terms before public distribution.
 1. Inspect `gh run list -w Release` and `gh run view RUN_ID --log-failed`.
    Confirm the failed commit is still on main and check whether a newer
    release already includes it. Never re-publish a superseded build.
+   If the Mac job says "not acquired by Runner of type hosted", GitHub had no
+   free Mac and nothing was built. The 15-minute wait is GitHub's and can't be
+   raised here. **Rerun lost Macs** starts such a run again, up to 16 attempts
+   within 24 hours, while it is the newest run and its commit is still current.
+   It leaves every other failure alone. To use GitHub's paid Macs for releases,
+   set the repository variable `OMNISYNTH_RELEASE_MAC` to `macos-15-xlarge`;
+   remove it to go back.
 2. If the latest release is missing, malformed or outside main history,
    stop and investigate the repository and tag history. Never guess a
    baseline. If it changed during packaging, start a fresh run on main.

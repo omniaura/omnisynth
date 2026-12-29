@@ -464,7 +464,10 @@ test("hardenPackagedWindowsEnv pins Windows PATH/profile/shell vars and sanitize
   // Packaged main.ts invokes hardenPackagedWindowsEnv on win32, pins HOME on POSIX, and providers.ts ignores raw PATHEXT.
   const mainSrc = readFileSync(new URL("../../electron/main.ts", import.meta.url), "utf8");
   assert.match(mainSrc, /hardenPackagedWindowsEnv\(process\.env\)/);
-  assert.match(mainSrc, /const trustedHome = resolveTrustedUserHome\(\);\s*if \(trustedHome\) process\.env\.HOME = trustedHome;/);
+  assert.match(
+    mainSrc,
+    /delete process\.env\.HOME;\s*const trustedHome = resolveTrustedUserHome\(\{\s*fallbackHome:\s*""\s*\}\);\s*if \(trustedHome\) process\.env\.HOME = trustedHome;/,
+  );
   const providersSrc = readFileSync(new URL("../../electron/providers.ts", import.meta.url), "utf8");
   assert.equal(providersSrc.includes("process.env.PATHEXT"), false, "which() must not read untrusted process.env.PATHEXT");
 

@@ -23544,7 +23544,7 @@ test("Pass 172: formatGenerateConsent discloses local agent execution, SCRUBBED_
   assert.match(agentsSrc, /mkdtempSync\(join\(privateAgentWorkDirBase\(\),\s*"omnisynth-agent-check-"\)\)/);
   assert.match(agentsSrc, /execFile\(program\.file,\s*program\.args,\s*\{\s*cwd:\s*dir,\s*env:\s*withPrivateTemp\(agentEnvironment\(env,\s*instance\),\s*dir\)/);
   const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
-  assert.match(mainSrc, /if \(app\.isPackaged && !cliMode && !qaConsentAllowed && process\.platform !== "win32"\)\s*\{\s*process\.env\.PATH = "\/usr\/bin:\/bin:\/usr\/sbin:\/sbin";[\s\S]*?process\.env\.HOME = trustedHome;\s*\}/);
+  assert.match(mainSrc, /if \(app\.isPackaged && !cliMode && !qaConsentAllowed && process\.platform !== "win32"\)\s*\{\s*process\.env\.PATH = "\/usr\/bin:\/bin:\/usr\/sbin:\/sbin";\s*delete process\.env\.HOME;\s*const trustedHome = resolveTrustedUserHome\(\{\s*fallbackHome:\s*""\s*\}\);\s*if \(trustedHome\) process\.env\.HOME = trustedHome;\s*\}/);
 
   // Bridge external generation refreshes providers before showing consent and pins the approved provider through runGenerate.
   const bridgeSrc = readFileSync(join(process.cwd(), "src", "lib", "bridge.ts"), "utf8");

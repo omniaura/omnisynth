@@ -91,6 +91,8 @@ export function isSafeAgentConfigPath(raw: string, platform?: string): boolean {
   const isPosixAbs = raw.startsWith("/");
   if (platform === "win32") {
     if (!isWindowsDrive) return false;
+  } else if (platform) {
+    if (!isPosixAbs) return false;
   } else if (!isPosixAbs && !isWindowsDrive) {
     return false;
   }

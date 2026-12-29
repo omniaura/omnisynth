@@ -144,6 +144,22 @@ body:has(.menu:popover-open) .transport { -webkit-app-region: no-drag; }
 }
 .btn-play:hover { background: #dcdce2; }
 
+.transport-center .btn-icon.small { width: 28px; height: 28px; flex: none; }
+.transport-center .btn-icon.small + .btn-icon.small { margin-left: -4px; }
+.transport .btn-record, .transport .btn-record:hover:not(:disabled) { color: #ff5a5a; }
+.transport .btn-record.active { background: #ff4b4b; color: #fff; }
+.transport-center .btn-icon:is([data-testid="loop"], [data-testid="metronome"]).active { background: #ffffff2e; }
+.position { display: flex; align-items: baseline; gap: 8px; min-width: 88px; padding: 3px 9px; border-radius: 8px; background: #ffffff0f; font-variant-numeric: tabular-nums; }
+.position strong { font-size: 14px; font-weight: 500; min-width: 32px; }
+.position span { font-size: 12px; color: var(--text-muted); margin-left: auto; }
+.master-volume { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-secondary); }
+/* A narrow window keeps the controls and drops what is shown elsewhere. */
+@media (max-width: 1240px) {
+  .step-bars, .position span { display: none; }
+  .position { min-width: 0; }
+  .song-setup > span { max-width: 110px; overflow: hidden; text-overflow: ellipsis; }
+}
+
 .field { display: flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 12px; }
 .tempo-field { -webkit-app-region: no-drag; cursor: ew-resize; touch-action: none; user-select: none; gap: 4px; margin-left: 6px; }
 .tempo-field .tempo-drag { order: 1; }

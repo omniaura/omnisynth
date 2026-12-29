@@ -63,7 +63,8 @@ audio-reactive visuals.
 ## Tool surface
 
 Transport/song: `set_song_title`, `set_bpm`, `set_key`, `set_tuning`, `inspect_tuning`, `list_scales`, `set_time_signature`
-Tracks: `add_track`, `update_track`, `remove_track`, `mute_track`
+Transport: `play`, `pause`, `stop`, `seek`, `set_loop`, `set_metronome`
+Tracks: `add_track`, `update_track`, `remove_track`, `duplicate_track`, `mute_track`, `set_master_volume`
 Sound design: `create_patch`, `set_track_fx`, `set_master_fx`
 Effects chains: `get_fx`, `edit_fx` (add, remove, move, bypass, set, replace, clear, reset)
 Parameter graph: `list_params`, `set_param`, `automate_param`
@@ -71,7 +72,7 @@ Modulation: `add_modulation`, `remove_modulation`, `set_macro`
 Structure: `create_section` (optional per-section meter/tempo), `update_section`, `set_section_pattern`, `set_arrangement`, `jump_to_section`
 Generative: `generate_pattern`, `mutate_pattern`, `set_evolution`, `evolve_now`, `clear_evolution`
 Visuals/view: `set_visuals`, `set_view`
-Persistence: `play`, `stop`, `project_status`, `save_project`, `list_projects`, `open_project`, `list_project_versions`, `restore_project_version`, `save_song`, `list_songs`, `load_song`, `get_state`, `done`
+Persistence: `project_status`, `save_project`, `list_projects`, `open_project`, `list_project_versions`, `restore_project_version`, `save_song`, `list_songs`, `load_song`, `get_state`, `done`
 
 Patches created mid-run are added to the instrument enum for the next turn.
 
@@ -195,12 +196,24 @@ pattern copies. The first track's loop advances the bar clock using the
 active meter; at a section boundary the transport switches meter/tempo and
 patterns swap.
 
+## Playhead and loop
+
+`shared/transport.ts` maps beats to bars across sections and meters. The bar the
+playhead is in starts at transport tick 0, so every part begins on its own grid
+wherever playback starts. When the loop ends, `AudioEngine.advanceBarClock` marks
+the tick. The first part or beat to reach it moves all of them back together
+(`arrive`), which keeps the loop gapless. The loop and the playhead belong to the
+session: they are never saved, exported or applied to a take. Undo keeps both.
+`src/lib/transport.ts` holds the actions the buttons, keys and tools share.
+Strudel code has no playhead, so only play and stop apply there. Check it with
+`node scripts/transport-smoke.mjs` after a build.
+
 ## Views
 
 `studio` (transport, arrangement, tracks, modulation panel, composer) and
 `visualizer` (Hydra full-window; `F` toggles, Esc returns, cursor
-auto-hides). The agent can switch with `set_view`. The studio bar keeps play,
-tempo, undo and Publish in reach. Everything else sits in a `Menu.tsx` popover:
+auto-hides). The agent can switch with `set_view`. The studio bar keeps the
+transport, tempo, undo and Publish in reach. Everything else sits in a `Menu.tsx` popover:
 project, key/time/engine, view and settings, and one per track.
 
 

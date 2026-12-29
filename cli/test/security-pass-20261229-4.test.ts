@@ -464,7 +464,21 @@ test("Secrets: redactSecrets closes quoted/escaped/scheme/URL/JWT bypasses witho
   assert.equal(redactSecrets("?key=F-sharp-minor"), "?key=F-sharp-minor");
   assert.equal(redactSecrets("Token expired please sign in again"), "Token expired please sign in again");
 
-  // 8. cli/main.ts out() redacts both JSON and text outputs
+  // 8. Linear O(N) performance on long non-matching inputs (no ReDoS in scheme/Token/key patterns)
+  for (const adversarial of [
+    "a".repeat(50_000),
+    `Token ${"a".repeat(50_000)}`,
+    `token=${"a".repeat(50_000)}`,
+    `?key=${"a-".repeat(25_000)}`,
+  ]) {
+    const t0 = performance.now();
+    const out = redactSecrets(adversarial);
+    const elapsedMs = performance.now() - t0;
+    assert.equal(out, adversarial);
+    assert.ok(elapsedMs < 250, `redactSecrets took ${elapsedMs.toFixed(1)}ms on 50k input (expected linear O(N))`);
+  }
+
+  // 9. cli/main.ts out() redacts both JSON and text outputs
   const cliMainSrc = readFileSync(join(ROOT, "cli/main.ts"), "utf8");
   assert.match(cliMainSrc, /safeJsonStringify\(redactSecretsDeep\(value\)\)/);
   assert.match(cliMainSrc, /redactSecrets\(sanitizeCliBlock\(text\(\)\)\)/);

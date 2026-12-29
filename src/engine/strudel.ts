@@ -82,7 +82,7 @@ let frameToken: string | null = null;
 let nextID = 0;
 let revision = 0;
 let removeListener = () => {};
-const pending = new Map<number, { operation: number; resolve: (state: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+const pending = new Map<number, { operation: number; resolve: (state: unknown) => void; reject: (error: Error) => void; expire: () => void; limit: number; timer: ReturnType<typeof setTimeout> }>();
 
 const MIN_FRAME_TOKEN_LEN = 16;
 const ALLOWED_AUDIO_CONTEXT_STATES = new Set(["uninitialized", "suspended", "running", "closed"]);
@@ -159,6 +159,32 @@ function update(value: Record<string, unknown>): void {
   }));
 }
 
+const FRAME_HIDDEN = "position:fixed;width:1px;height:1px;left:-10000px;border:0";
+const FRAME_TAP = "position:fixed;z-index:60;left:50%;top:50%;transform:translate(-50%,-50%);width:min(320px,86vw);height:120px;border:0;border-radius:14px;box-shadow:0 0 0 100vmax rgb(0 0 0 / 55%)";
+const TAP_AFTER_MS = 700;
+let suspendedSince: number | null = null;
+/** A frame that has played needs no tap, so a song cannot bring it into view by suspending its own sound. */
+let heard: HTMLIFrameElement | null = null;
+
+/** Safari keeps the frame silent until a tap inside it, so bring its button into view while it waits. */
+export function needsTap(audioContext: unknown, waiting: boolean, since: number | null, now: number): { since: number | null; show: boolean } {
+  if (audioContext !== "suspended" || !waiting) return { since: null, show: false };
+  const start = since ?? now;
+  return { since: start, show: now - start >= TAP_AFTER_MS };
+}
+
+function showTap(show: boolean): void {
+  if (!frame || show === !frame.hasAttribute("aria-hidden")) return;
+  frame.style.cssText = show ? FRAME_TAP : FRAME_HIDDEN;
+  if (show) frame.removeAttribute("aria-hidden");
+  else frame.setAttribute("aria-hidden", "true");
+  // Waiting for a person is not a stuck engine, so the time limit starts again after the tap.
+  for (const call of pending.values()) {
+    clearTimeout(call.timer);
+    if (!show) call.timer = setTimeout(call.expire, call.limit);
+  }
+}
+
 async function initialize(): Promise<void> {
   if (ready) return ready;
   ready = (async () => {
@@ -172,7 +198,7 @@ async function initialize(): Promise<void> {
     frame.sandbox.add("allow-scripts");
     if (!web) frame.sandbox.add("allow-same-origin");
     frame.allow = "autoplay";
-    frame.style.cssText = "position:fixed;width:1px;height:1px;left:-10000px;border:0";
+    frame.style.cssText = FRAME_HIDDEN;
     frame.setAttribute("aria-hidden", "true");
     const iframe = frame;
     await new Promise<void>((resolve, reject) => {
@@ -203,7 +229,13 @@ async function initialize(): Promise<void> {
           reject(new Error(`Strudel engine failed to initialize: ${errMsg}`));
         },
         onMeter: (data) => {
-          if (data.operation === revision) update(data);
+          if (data.operation !== revision) return;
+          update(data);
+          if (!web) return;
+          if (data.audioContext === "running") heard = iframe;
+          const tap = needsTap(data.audioContext, evaluating() && pending.size > 0 && heard !== iframe, suspendedSince, Date.now());
+          suspendedSince = tap.since;
+          showTap(tap.show);
         },
         onReply: (data) => {
           const call = typeof data.id === "number" ? pending.get(data.id) : undefined;
@@ -315,15 +347,16 @@ async function request(
   const id = ++nextID;
   const ownedFrame = frame!;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
+    const limit = action === "stop" ? 2000 : 15000;
+    const expire = () => {
       pending.delete(id);
       const error = new Error("Strudel command timed out.");
       // Destroy the current frame's pending queue as well as its audio context.
       // A timed-out older request must not reset a newer operation's frame.
       resetFrame(ownedFrame, operation, error);
       reject(error);
-    }, action === "stop" ? 2000 : 15000);
-    pending.set(id, { operation, resolve, reject, timer });
+    };
+    pending.set(id, { operation, resolve, reject, expire, limit, timer: setTimeout(expire, limit) });
     ownedFrame.contentWindow!.postMessage(
       { channel: "omnisynth-strudel", id, operation, action, code: source, cps, allowBudgetReset, mix },
       origin === "null" ? "*" : origin,
@@ -429,6 +462,8 @@ export async function setStrudelTempo(bpm: number): Promise<void> {
 export async function stopStrudel(): Promise<void> {
   const ticket = ++revision;
   setEvaluating(false);
+  suspendedSince = null;
+  showTap(false);
   const ownedFrame = frame;
   if (frame) {
     try { await request("stop", undefined, ticket); }

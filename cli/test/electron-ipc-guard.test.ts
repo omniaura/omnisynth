@@ -22091,7 +22091,7 @@ test("Pass 80: buildBoundedChatBody rejects TypedArray/non-plain objects without
   assert.match(projectWaveSrc, /HOME: resolveTrustedUserHome\(\)/);
   assert.match(mainSrc, /hasActiveProjectWaveExport\(\)/);
   assert.match(mainSrc, /cleanupProjectWaveExports\(\)/);
-  assert.match(mainSrc, /writeOutputFileAtomic\(result\.filePath, json, \{ mode: 0o600 \}\)/);
+  assert.match(mainSrc, /ipcMain\.handle\(IPC\.filesSaveJson,[\s\S]*?readProject\(json\);[\s\S]*?writeOutputFileAtomic\(result\.filePath, json, \{ mode: 0o600 \}\)/);
 });
 
 test("Pass 81: fetchPinnedPublicHttps honors request.redirect='error'|'manual' and vite.web.config.ts preserves a strict web CSP fallback", async () => {

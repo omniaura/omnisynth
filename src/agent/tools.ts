@@ -59,15 +59,22 @@ export function formatProjectToolConfirm(
   actor = "Producer",
   target?: string,
 ): string | null {
+  const cleanTarget = (raw: string) => raw.slice(0, 256).replace(CONFIRM_CONTROL_AND_BIDI_RE, "");
   // The full id or version stands in when there is no better name for it.
-  const chosen = (key: string) => (target ?? `"${String(args[key] ?? "")}"`).replace(CONFIRM_CONTROL_AND_BIDI_RE, "");
+  const chosen = (key: string) => {
+    if (typeof target === "string" && target.trim()) return cleanTarget(target.trim());
+    const raw = typeof args[key] === "string" ? args[key].trim() : "";
+    return `"${cleanTarget(raw)}"`;
+  };
   if (name === "new_project" && args.confirm === true) {
     return `${actor} wants to start a new empty project and replace the current project. Continue? You can undo to return to it.`;
   }
   if (name === "open_project" && args.confirm === true) {
+    if (typeof args.id !== "string" || !args.id.trim()) return null;
     return `${actor} wants to open ${chosen("id")} in place of the current project. Continue? You can undo to return to it.`;
   }
   if (name === "restore_project_version" && args.confirm === true) {
+    if (typeof args.version !== "string" || !args.version.trim()) return null;
     return `${actor} wants to replace the current song with ${chosen("version")}. Continue? You can undo to return to it.`;
   }
   if (name === "load_song" && args.confirm === true) {

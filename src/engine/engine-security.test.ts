@@ -1793,4 +1793,53 @@ describe("importSong validation", () => {
       delete INSTRUMENT_PRESETS[pid];
     }
   });
+
+  test("notesPlayed caps chord width and total notes, survives bad durations, and clear() resets delaysStay", () => {
+    const prevContext = Tone.getContext();
+    const fakeCtx = {
+      isOffline: true,
+      sampleRate: 48_000,
+      transport: { bpm: { value: 120 }, timeSignature: 4 },
+    };
+    Tone.setContext(fakeCtx as unknown as Tone.BaseContext);
+    try {
+      const eng = new AudioEngine();
+      const hugeChord = Array.from({ length: 100 }, (_, i) => `C${(i % 6) + 2}`);
+      const fakeTrack = {
+        config: {
+          id: "pad",
+          name: "Pad",
+          instrument: "studio-pad-warm",
+          volume: -6,
+          pattern: {
+            subdivision: "16n" as const,
+            notes: [
+              { note: "C4", duration: "NOT_A_VALID_TONE_DURATION" as never, velocity: 0.8 },
+              { note: hugeChord, duration: "8n", velocity: 0.9 },
+            ],
+          },
+        },
+        current: {
+          subdivision: "16n" as const,
+          notes: [
+            { note: "C4", duration: "NOT_A_VALID_TONE_DURATION" as never, velocity: 0.8 },
+            { note: hugeChord, duration: "8n", velocity: 0.9 },
+          ],
+        },
+        isDrum: false,
+      };
+      const played = [...(eng as unknown as { notesPlayed: (t: unknown) => Iterable<{ note: unknown; velocity: number; seconds: number }> }).notesPlayed(fakeTrack)];
+      assert.equal(played.length, 17, "bad duration falls back and 100-note chord is capped at 16 notes");
+      assert.ok(played.every((n) => Number.isFinite(n.seconds) && n.seconds > 0));
+
+      // delaysStay must reset on clear() and longestDelay must return 2 outside offline contexts.
+      (eng as unknown as { delaysStay: boolean }).delaysStay = true;
+      fakeCtx.isOffline = false;
+      assert.equal((eng as unknown as { longestDelay: (fx: { type: string; delayTime: string }) => number }).longestDelay({ type: "delay", delayTime: "16n" }), 2);
+      eng.clear();
+      assert.equal((eng as unknown as { delaysStay: boolean }).delaysStay, false);
+    } finally {
+      Tone.setContext(prevContext);
+    }
+  });
 });

@@ -981,10 +981,16 @@ export function studioTakes(name: StudioName): StudioTake[] {
   return (zones ?? [undefined]).flatMap((note) => Array.from({ length: layers }, (_, layer) => Array.from({ length: takes }, (_, take) => ({ note, layer, take })))).flat();
 }
 
+const MIN_STUDIO_SAMPLE_RATE = 8_000;
+const MAX_STUDIO_SAMPLE_RATE = 192_000;
+
 export function renderStudio(name: StudioName, { note, layer, take }: StudioTake, rate: number): Rendered {
+  const safeRate = Number.isFinite(rate)
+    ? Math.max(MIN_STUDIO_SAMPLE_RATE, Math.min(MAX_STUDIO_SAMPLE_RATE, Math.round(rate)))
+    : 48_000;
   const sound = STUDIO_SOUNDS[name] as StudioSound;
   const strength = (layer + 1) / sound.layers;
   let seed = 7 + layer * 101 + take * 977 + (note ?? 0) * 13;
   for (const letter of name) seed = (Math.imul(seed, 31) + letter.charCodeAt(0)) >>> 0;
-  return settle(sound.render(rate, note ?? 60, strength, seeded(seed)), rate, sound.level, strength, note !== undefined);
+  return settle(sound.render(safeRate, note ?? 60, strength, seeded(seed)), safeRate, sound.level, strength, note !== undefined);
 }

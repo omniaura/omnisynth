@@ -1575,4 +1575,45 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       engine.init = origInit;
     }
   });
+
+  test("Pass 96: open_project and restore_project_version confirmation bounds targets, rejects empty ids, and bridge resolves targets before prompting", async () => {
+    const { formatProjectToolConfirm } = await import("../agent/tools");
+    const { confirmBridgeToolCall } = await import("../lib/bridge");
+    const { describeTarget } = await import("../lib/project-files");
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+
+    // Empty or non-string id/version must not produce a confirmation dialog prompt.
+    assert.equal(formatProjectToolConfirm("open_project", { id: "", confirm: true }), null);
+    assert.equal(formatProjectToolConfirm("open_project", { id: "   ", confirm: true }), null);
+    assert.equal(formatProjectToolConfirm("restore_project_version", { version: "", confirm: true }), null);
+
+    // Oversized id/target and BiDi/control characters are bounded and stripped.
+    const hugePrompt = formatProjectToolConfirm("open_project", { id: `\u202e${"A".repeat(10_000)}`, confirm: true }, "An external bridge client");
+    assert.ok(hugePrompt && hugePrompt.length < 400, `expected bounded prompt, got ${hugePrompt?.length}`);
+    assert.ok(!hugePrompt.includes("\u202e"), "BiDi control chars must be stripped");
+
+    const resolvedTarget = "“Track.omnisynth” from /Users/artist/Music/OmniSynth/Projects";
+    let shown = "";
+    confirmBridgeToolCall(
+      "open_project",
+      { id: "11111111-1111-4111-8111-111111111111", confirm: true },
+      (msg) => {
+        shown = msg;
+        return true;
+      },
+      resolvedTarget,
+    );
+    assert.ok(shown.includes(resolvedTarget), "confirmBridgeToolCall must display the resolved human-readable target");
+
+    // describeTarget rejects empty and oversized ids without invoking desktop IPC.
+    await assert.rejects(describeTarget("open_project", ""), /no longer in the list/);
+    await assert.rejects(describeTarget("open_project", "x".repeat(200)), /no longer in the list/);
+    await assert.rejects(describeTarget("restore_project_version", "9".repeat(200)), /no longer in the list/);
+
+    // Static check: bridge.ts resolves describeTarget before calling confirmBridgeToolCall for open_project / restore_project_version.
+    const bridgeSrc = readFileSync(resolve(process.cwd(), "src", "lib", "bridge.ts"), "utf8");
+    assert.match(bridgeSrc, /describeTarget\(toolName, toolArgs\[keyField\]\)/);
+    assert.match(bridgeSrc, /confirmBridgeToolCall\(toolName, toolArgs,[\s\S]*?target\)/);
+  });
 });

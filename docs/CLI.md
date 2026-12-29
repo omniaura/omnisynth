@@ -124,6 +124,7 @@ omnisynth render <file.strudel|.js|.omnisynth.json> --out track.wav [flags]
 | `--seed N` | Seed for `Math.random` (noise, reverb impulses, Tone/OmniSynth randomness). Default 0 |
 | `--offline` | Never touch the network; only cached assets |
 | `--analyze` | Append the `analyze` report of the output |
+| `--mix-notes` | List what to fix in the mix (loudness, top end, width, mud, sub-audio rumble) and, for Tone songs, how each part sits. With `--json` they are under `mixNotes`. The app's producer runs the same check before it finishes a new song |
 
 Inputs:
 

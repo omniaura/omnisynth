@@ -8,6 +8,7 @@ import { KNOWLEDGE } from "../library/knowledge";
 import { strudel } from "../engine/strudel";
 import { STRUDEL_SYSTEM, SYSTEM } from "./instructions";
 import { errorMessage } from "../../shared/errors";
+import type { MixCheck } from "./mix-check";
 
 /**
  * Stage 2 — Orchestrate. A tool-calling agent loop that turns the brief into
@@ -142,6 +143,13 @@ export function createRunHandle(): RunHandle {
 const READ_ONLY_TOOL = /^(get|list|read|search)_/;
 /** Transport controls change playback, not the song. Looking at or saving the project changes neither. */
 const TRANSPORT_TOOL = new Set(["play", "pause", "stop", "seek", "set_loop", "set_metronome", "project_status", "save_project"]);
+/** Tools that leave the sound as it is, so a checked mix stays checked. */
+const SILENT_TOOL = new Set(["check_mix", "done", "set_visuals", "set_view", "set_song_title", "save_song"]);
+export const editsMusic = (name: string): boolean => !READ_ONLY_TOOL.test(name) && !TRANSPORT_TOOL.has(name) && !SILENT_TOOL.has(name);
+
+const RETRY_MS = [3000, 12000];
+/** The service refused before answering, and said it will be back. */
+export const isPassingFault = (error: unknown): boolean => /^\S+(?: \S+)?: HTTP (?:502|503|529)\b/.test(errorMessage(error));
 
 /**
  * Tools withheld from external jobs (`omnisynth://generate` deep links and bridge `/generate`)
@@ -194,6 +202,8 @@ export async function orchestrate(opts: {
   /** Attachments for a producer that hears audio itself, in place of a brief. */
   attached?: ChatMessageContent[];
   onMessages?: (messages: ChatMessage[]) => void;
+  /** Renders and judges the song; a new song is held until it has been checked. */
+  mixCheck?: MixCheck;
   confirmProjectTool?: (message: string) => boolean;
 }): Promise<string> {
   const { onEvent, handle } = opts;
@@ -215,10 +225,18 @@ export async function orchestrate(opts: {
     const requestId = newRequestId();
     handle.requestId = requestId;
     // Patch ids created mid-run must appear in the instrument enum for the next call.
-    const res = await chat({ provider: opts.provider, model: opts.model, messages, tools: availableTools(), tool_choice: "auto", requestId, max_tokens: 16000 }).catch((err: unknown) => {
-      if (handle.cancelled) throw new Error("cancelled");
-      throw err;
-    });
+    const ask = () => chat({ provider: opts.provider, model: opts.model, messages, tools: availableTools(), tool_choice: "auto", requestId, max_tokens: 16000 });
+    let res: Awaited<ReturnType<typeof chat>>;
+    for (let attempt = 0; ; attempt++) {
+      try { res = await ask(); break; } catch (err) {
+        if (handle.cancelled) throw new Error("cancelled");
+        // A restarting server must not cost the artist a half-built song.
+        if (attempt >= RETRY_MS.length || !isPassingFault(err)) throw err;
+        onEvent({ type: "status", text: "The AI service is busy. Trying again…" });
+        await new Promise((resolve) => setTimeout(resolve, RETRY_MS[attempt]));
+        if (handle.cancelled) throw new Error("cancelled");
+      }
+    }
     if (handle.cancelled) throw new Error("cancelled");
     const msg = res.message;
     const { calls, droppedMalformed, truncated: truncatedCalls, totalCount: rawCallCount } = sanitizeToolCalls(msg.tool_calls);
@@ -288,8 +306,15 @@ export async function orchestrate(opts: {
       onEvent({ type: "tool_call", text: describeCall(name, args), tool: name, label: partLabel(args) });
       let result: string;
       let ok = true;
+      let held = false;
       try {
-        if ("__parse_error" in args) {
+        // Leave room to act on the notes; the last turns only finish.
+        const notes = name === "done" && !("__parse_error" in args) && !batchFailed && turn < maxTurns - 3 ? await opts.mixCheck?.beforeDone() : null;
+        if (handle.cancelled) throw new Error("cancelled");
+        if (notes) {
+          result = notes;
+          held = true;
+        } else if ("__parse_error" in args) {
           result = `Error: arguments were not valid JSON: ${String(args.__parse_error).slice(0, 200)}`;
         } else if (name === feedback.definition.function.name) {
           if (feedbackOpenedThisRun) {
@@ -303,6 +328,7 @@ export async function orchestrate(opts: {
             ...opts.ctx,
             confirmProjectTool: opts.confirmProjectTool ?? opts.ctx.confirmProjectTool,
             projectToolActor: "Producer",
+            mixCheck: opts.mixCheck,
           });
         }
         ok = !result.startsWith("Error");
@@ -314,8 +340,9 @@ export async function orchestrate(opts: {
       messages.push({ role: "tool", tool_call_id: call.id, name, content: result.length > 4000 ? `${result.slice(0, 4000)}\n[Truncated; full result retained in local history.]` : result });
       checkpoint();
       if (!ok) batchFailed = true;
-      else if (name !== feedback.definition.function.name && !READ_ONLY_TOOL.test(name) && !TRANSPORT_TOOL.has(name)) changedSong = true;
-      if (name === "done" && !batchFailed) {
+      else if (name !== feedback.definition.function.name && !READ_ONLY_TOOL.test(name) && !TRANSPORT_TOOL.has(name) && name !== "check_mix") changedSong = true;
+      if (ok && editsMusic(name)) opts.mixCheck?.edited();
+      if (name === "done" && !batchFailed && !held) {
         onEvent({ type: "done", text: result });
         return result;
       }
@@ -360,6 +387,8 @@ export function describeCall(name: string, args: Record<string, unknown>): strin
         return `create_section ${args.id} · ${args.bars} bars`;
       case "set_section_pattern":
         return `set_section_pattern ${args.section_id}/${args.track_id}`;
+      case "arrange_parts":
+        return `arrange_parts ${(typeof args.sections === "string" ? args.sections : JSON.stringify(args.sections) ?? "").slice(0, MAX_DESCRIBE_CALL_CHARS)}`;
       case "set_arrangement":
         return `set_arrangement ${typeof args.sections === "string" ? args.sections.slice(0, MAX_DESCRIBE_CALL_CHARS) : JSON.stringify(args.sections)?.slice(0, MAX_DESCRIBE_CALL_CHARS)}`;
       case "mutate_pattern":

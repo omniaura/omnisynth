@@ -4,7 +4,8 @@ import { errorMessage } from "../../shared/errors";
 import { feedback } from "../lib/feedback";
 import { attachmentNotes, type Brief } from "./perceive";
 import { bridge, newRequestId } from "./client";
-import { buildOrchestrateMessages, describeCall, EXTERNAL_JOB_BLOCKED_TOOLS, orchestrateToolsForSession, partLabel, type RunEvent, type RunHandle } from "./orchestrate";
+import { buildOrchestrateMessages, describeCall, editsMusic, EXTERNAL_JOB_BLOCKED_TOOLS, orchestrateToolsForSession, partLabel, type RunEvent, type RunHandle } from "./orchestrate";
+import type { MixCheck } from "./mix-check";
 import { executeTool, type ToolContext } from "./tools";
 
 /**
@@ -22,6 +23,7 @@ interface ActiveRun {
   toolCalls: number;
   handle: RunHandle;
   ctx: ToolContext;
+  mixCheck?: MixCheck;
   onEvent: (event: RunEvent) => void;
 }
 
@@ -52,6 +54,7 @@ export function agentPrompt(messages: ChatMessage[], notes: string[] = []): { sy
 const AGENT_RULES = `
 You are running inside the OmniSynth app. The omnisynth MCP tools are the studio, and the only way to change or hear anything. Do not use files, a shell or the web.
 Let the artist hear it early: on a new song, add the drums first, call play straight away, then add the other parts while it plays. Never leave them waiting in silence.
+When a new song is complete, always call done before you reply. It renders and checks your mix; if it answers "Not finished yet", fix what it lists and call done again.
 The artist may never have made music before. Reply in one or two short, plain sentences: say what they will hear and offer one next step. No code, tool names or jargon unless they use it first.`;
 
 export async function produceWithAgent(opts: {
@@ -67,6 +70,7 @@ export async function produceWithAgent(opts: {
   handle: RunHandle;
   onEvent: (event: RunEvent) => void;
   onMessages?: (messages: ChatMessage[]) => void;
+  mixCheck?: MixCheck;
 }): Promise<string> {
   const desktop = bridge();
   if (!desktop || !isAgentProviderId(opts.provider)) throw new Error("Installed agents need the OmniSynth desktop app.");
@@ -74,7 +78,7 @@ export async function produceWithAgent(opts: {
   const { system, prompt } = agentPrompt(messages, await attachmentNotes(opts.attachments));
   if (opts.handle.cancelled) throw new Error("cancelled");
   const runId = newRequestId();
-  const run: ActiveRun = { runId, allowHistory: opts.allowHistory, feedbackOpened: false, toolCalls: 0, handle: opts.handle, ctx: opts.ctx, onEvent: opts.onEvent };
+  const run: ActiveRun = { runId, allowHistory: opts.allowHistory, feedbackOpened: false, toolCalls: 0, handle: opts.handle, ctx: opts.ctx, mixCheck: opts.mixCheck, onEvent: opts.onEvent };
   active = run;
   const cancel = opts.handle.cancel;
   opts.handle.cancel = () => {
@@ -142,12 +146,15 @@ export async function executeAgentTool(runId: string, name: string, args: Record
         run.feedbackOpened = true;
       }
     } else {
-      result = await executeTool(name, args, { ...run.ctx, projectToolActor: "Producer" });
+      const notes = name === "done" ? await run.mixCheck?.beforeDone() : null;
+      if (run.handle.cancelled) throw new Error("This session has ended. Stop here.");
+      result = notes ?? await executeTool(name, args, { ...run.ctx, projectToolActor: "Producer", mixCheck: run.mixCheck });
     }
   } catch (error) {
     result = `Error: ${errorMessage(error)}`;
   }
   const ok = !result.startsWith("Error");
+  if (ok && editsMusic(name)) run.mixCheck?.edited();
   if (active === run) run.onEvent({ type: "tool_result", text: result.length > 400 ? `${result.slice(0, 400)}…` : result, tool: name, ok });
   if (!ok) throw new Error(result.replace(/^Error:?\s*/, ""));
   return result;

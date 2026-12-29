@@ -6168,8 +6168,11 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     const scalarBudgetSamples = (count: number): number =>
       count <= 0
         ? 0
-        : _MathCeil(count / AUDIOPARAM_SCALAR_EVENT_BLOCK) *
-          AUDIOPARAM_SCALAR_EVENT_BLOCK *
+        : // Most params are one note's envelope with a few events. Charging each a full block
+          // used up the budget of a finished song and dropped its later notes.
+          (count <= AUDIOPARAM_SCALAR_EVENT_BLOCK
+            ? _MathCeil(count / 4) * 4
+            : _MathCeil(count / AUDIOPARAM_SCALAR_EVENT_BLOCK) * AUDIOPARAM_SCALAR_EVENT_BLOCK) *
           AUDIOPARAM_SCALAR_EVENT_SAMPLES;
 
     const svcDesc = _ObjectGetOwnPropertyDescriptor(AudioParam.prototype, "setValueCurveAtTime");

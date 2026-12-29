@@ -13,6 +13,7 @@ import { analyzeFile, decodeAudioFile, decodedPcmBytes, formatAnalyze, maxDecode
 import { applyFades, clampFiniteSample, integratedLoudness, round, samplePeak, toDb } from "./dsp.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { songToMidi } from "../shared/midi.ts";
+import { formatMixNotes } from "./mix-notes.ts";
 import { encodeWav } from "./wav.ts";
 import { ArgError, bool, bpmToCps, formatHelp, list, num, parseArgs, parseMeter, str, type FlagSpecs } from "./args.ts";
 import { bridgeCall, bridgeGenerate, bridgeState, bridgeStatus, bridgeTools } from "./bridge-client.ts";
@@ -114,6 +115,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
       engine: { type: "string", value: "tone|strudel", description: "for song files: which engine to render (default: the song's selected engine)" },
       ...retune,
       analyze: { type: "boolean", description: "include analyze output for the rendered file" },
+      "mix-notes": { type: "boolean", description: "also measure the mix and list what to fix: loudness, top end, width, mud, rumble, and each part of a Tone song" },
       strict: { type: "boolean", description: "exit 1 when any note was dropped or any sample failed to load (the WAV is still written)" },
       ...assets,
       ...common,
@@ -536,6 +538,7 @@ async function run(argv: string[]): Promise<number> {
         monoBelow: num(flags, "mono-below"),
         samples: list(flags, "samples"),
         offline: bool(flags, "offline"),
+        mixNotes: bool(flags, "mix-notes"),
         log,
       });
       const analysis = report.ok && bool(flags, "analyze") ? analyzeFile(report.output!.path) : undefined;
@@ -565,6 +568,7 @@ async function run(argv: string[]): Promise<number> {
         for (const l of (report.logs ?? []).filter((x) => !/^skipped an? /.test(x))) lines.push(`  log: ${sanitizeCliText(l, 512)}`);
         for (const d of report.dropped ?? []) lines.push(`  DROPPED ${d.count} × ${sanitizeCliText(d.sound, 128)}: ${sanitizeCliText(d.reason, 256)}`);
         for (const f of report.cache.failures) lines.push(`  sample failed: ${sanitizeCliText(f, 512)}`);
+        if (report.mixNotes) lines.push(formatMixNotes(report.mixNotes));
         if (analysis) lines.push(formatAnalyze(analysis));
         return lines.join("\n");
       });

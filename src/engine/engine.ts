@@ -721,6 +721,8 @@ export class AudioEngine {
   arrangement: string[] = [];
   currentSectionIndex = 0;
   currentBar = 0;
+  /** Notes an offline render refused for lack of audio memory, by track. The song file did nothing wrong, so an export must not hide them. */
+  readonly lostNotes = new Map<string, number>();
   totalBars = 0;
   isPlaying = false;
   bpm = 120;
@@ -2153,6 +2155,7 @@ export class AudioEngine {
         }
       } catch (err) {
         track.playbackError = (err as Error).message;
+        if (/exceeds maximum .*(?:budget|events)/.test(track.playbackError)) this.lostNotes.set(config.id, (this.lostNotes.get(config.id) ?? 0) + 1);
         console.warn(`Track ${config.id} playback error:`, (err as Error).message);
       }
     }, subdivision);

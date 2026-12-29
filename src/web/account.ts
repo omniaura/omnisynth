@@ -77,13 +77,14 @@ export async function signIn(back = location.pathname + location.hash): Promise<
   location.assign(url);
 }
 
-async function tokens(body: Record<string, string>): Promise<Pick<Session, "token" | "refresh" | "expires" | "scope">> {
+/** A renewal may leave the scope out, which means it is still `had`. */
+async function tokens(body: Record<string, string>, had?: string): Promise<Pick<Session, "token" | "refresh" | "expires" | "scope">> {
   const response = await fetch(API + "/token", {
     method: "POST", body: new URLSearchParams({ client_id: CLIENT, ...body }),
     credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(30_000),
   });
   if (!response.ok) throw new DittoError(response.status);
-  const grant = await response.json() as Record<string, unknown>;
+  const grant: Record<string, unknown> = { ...(had === undefined ? {} : { scope: had }), ...await response.json() as Record<string, unknown> };
   if (typeof grant.access_token !== "string" || !/^[!-~]+$/.test(grant.access_token) || !/^bearer$/i.test(String(grant.token_type)) ||
       typeof grant.expires_in !== "number" || !(grant.expires_in > 0) || typeof grant.scope !== "string") throw new Error("Unexpected answer from Ditto.");
   if (!grant.scope.split(" ").includes(NEEDED)) throw new Error("OmniSynth needs permission to keep your songs in Ditto. Sign in again and allow it.");
@@ -133,7 +134,7 @@ function renew(old: Session): Promise<Session | null> {
   return refreshing ??= (async () => {
     if (!old.refresh) return null;
     try {
-      const next = { ...old, ...await tokens({ grant_type: "refresh_token", refresh_token: old.refresh }) };
+      const next = { ...old, ...await tokens({ grant_type: "refresh_token", refresh_token: old.refresh }, old.scope) };
       if (session() !== old) return null;
       keep(next);
       return next;

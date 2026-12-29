@@ -43,7 +43,7 @@ const mint = (scope) => { const n = ++ditto.tokens; ditto.access.add(`access-${n
 const summary = (id, data) => { const file = ditto.files.get(id); return { id, title: file.title, format: file.format, revision: file.revision, updatedAt: new Date(1767225600000 + 1000 * file.revision).toISOString(), ...(file.shareId ? { shareId: file.shareId, handle: ditto.who } : {}), ...(data ? { data: file.data } : {}) }; };
 async function api(route) {
   const request = route.request(), url = new URL(request.url()), method = request.method();
-  const cors = { "access-control-allow-origin": APP, "access-control-allow-headers": "content-type, authorization", "access-control-allow-methods": "GET, POST, PUT, DELETE" };
+  const cors = { "access-control-allow-origin": request.headers().origin === SHARE ? SHARE : APP, "access-control-allow-headers": "content-type, authorization", "access-control-allow-methods": "GET, POST, PUT, DELETE" };
   const answer = (body, status = 200) => route.fulfill({ status, headers: cors, contentType: "application/json", body: status === 204 ? "" : JSON.stringify(body) });
   if (method === "OPTIONS") return route.fulfill({ status: 204, headers: cors });
   if (url.pathname === "/authorize") {
@@ -63,7 +63,8 @@ async function api(route) {
     if (form.get("grant_type") === "refresh_token") {
       const scope = ditto.refresh.get(form.get("refresh_token"));
       ditto.refresh.delete(form.get("refresh_token"));
-      return scope ? answer(mint(scope)) : answer({ error: "invalid_grant" }, 400);
+      // The scope is left out, as the standard allows when it has not changed.
+      return scope ? answer({ ...mint(scope), scope: undefined }) : answer({ error: "invalid_grant" }, 400);
     }
     const code = ditto.codes.get(form.get("code"));
     ditto.codes.delete(form.get("code"));
@@ -260,6 +261,17 @@ try {
   }));
   assert.equal(await chatsKept(), 0, "nor in the browser's storage");
   console.log("PASS another account finds none of the last one's work");
+
+  // ---- signed out from another tab while this one is still working
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const gone = indexedDB.deleteDatabase("omnisynth-conversation");
+    gone.onsuccess = resolve;
+    gone.onerror = reject;
+  }));
+  await page.getByTestId("prompt").fill("One more");
+  await page.getByTestId("generate").click();
+  await page.getByText("could not be saved").first().waitFor();
+  assert.ok(!(await page.evaluate(() => indexedDB.databases())).some((kept) => kept.name === "omnisynth-conversation"), "removed chats do not come back");
 
   // ---- leaving
   await page.getByTestId("more-menu").click();

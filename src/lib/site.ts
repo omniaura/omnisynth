@@ -14,6 +14,9 @@ export const player = webBuild && !studio;
 /** Set when building the public pages once the studio is up, so no link leads nowhere before that. */
 const studioLinks = player && import.meta.env.VITE_WEB_STUDIO === "on";
 
+/** Where the studio keeps which Ditto file a song is. Followed by the song's id. */
+export const fileKey = "omnisynth.file.";
+
 /** The same address in the studio, or null where there is no studio to open. */
 export function studioLink(link: string | URL): string | null {
   if (!studioLinks) return null;

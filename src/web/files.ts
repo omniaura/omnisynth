@@ -1,3 +1,4 @@
+import { fileKey } from "../lib/site";
 import type { ArtifactClient } from "../../electron/artifacts-controller";
 import type { OpenedProject, ProjectListing, ProjectPage, ProjectSaveRequest, SavedProject } from "../../shared/ipc";
 import { PROJECT, privateProjectData } from "../../shared/loops";
@@ -15,7 +16,7 @@ const MAX_LIST_BYTES = 2 * 1024 * 1024;
 /** Browsers let a closing page send this much. */
 const MAX_CLOSING_BYTES = 60_000;
 /** One entry for each song, so that two tabs never write over each other's. */
-const fileKey = "omnisynth.file.", pageKey = "omnisynth.page.";
+const pageKey = "omnisynth.page.";
 const FOLDER = "Ditto";
 
 /** A file in the account: its latest known revision, and the chats kept in this browser for it. */
@@ -88,7 +89,8 @@ export function createFiles(send: Send, storage: Store) {
       }
     }
     saved ??= summary(await call("/files", { method: "POST", json: body }));
-    keep(id, saved.id, saved.revision ?? 1, chat);
+    // Saving over a file raises its revision by one, should an answer ever leave it out.
+    keep(id, saved.id, saved.revision ?? (saved.id === known?.file ? known.revision + 1 : 1), chat);
     return { path: FOLDER, fileName: body.title, savedAt: Date.now(), ...(forked ? { forked: body.title } : {}) };
   }
 
@@ -124,7 +126,7 @@ export function createFiles(send: Send, storage: Store) {
         if (new TextEncoder().encode(JSON.stringify(json)).length > MAX_CLOSING_BYTES) return;
         // If the page lives on, the next save needs this revision.
         void queue(request, call("/files/" + known.file, { method: "PUT", json, keepalive: true }).then((value) => {
-          keep(request.id, known.file, summary(value).revision ?? known.revision, request.chat ?? known.chat);
+          keep(request.id, known.file, summary(value).revision ?? known.revision + 1, request.chat ?? known.chat);
         })).catch(() => {});
       } catch { /* The recovery slot has it. */ }
     },

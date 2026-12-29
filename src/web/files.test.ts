@@ -139,6 +139,16 @@ test("a closing save keeps the chat the song has now", async () => {
   assert.equal((await projects.open("a"))?.chat, "chat-3");
 });
 
+test("an answer without a revision does not fork the song", async () => {
+  const server = ditto();
+  const { projects } = createFiles(async (url, init) => {
+    const { revision: _left, ...rest } = await (await server.send(url, init)).json() as { revision: number };
+    return new Response(JSON.stringify(rest));
+  }, memory());
+  for (const bpm of [90, 91, 92, 93]) await projects.save(request("a", "Song", bpm));
+  assert.deepEqual([...server.files.values()].map((file) => [file.data.bpm, file.revision]), [[93, 4]]);
+});
+
 test("two tabs keep their own songs, and agree on the id of one from the list", async () => {
   const server = ditto(), storage = memory();
   server.files.set("old", { title: "Old", data: { bpm: 80 }, revision: 1 });

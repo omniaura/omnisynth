@@ -23,7 +23,10 @@ export interface ConversationTurn {
 }
 
 let database: Promise<IDBDatabase> | undefined;
+/** Someone signed out. A turn that is still running here must not bring its chat back. */
+let removed = false;
 function db(): Promise<IDBDatabase> {
+  if (removed) return Promise.reject(new Error("The chats in this browser were removed. Reload to go on."));
   return database ??= new Promise((resolve, reject) => {
     const request = indexedDB.open("omnisynth-conversation", 2);
     request.onupgradeneeded = (event) => {
@@ -43,7 +46,7 @@ function db(): Promise<IDBDatabase> {
     };
     request.onsuccess = () => {
       // Someone is signing out, here or in another tab. An open connection would hold up the deletion.
-      request.result.onversionchange = () => { request.result.close(); database = undefined; };
+      request.result.onversionchange = () => { removed = true; request.result.close(); };
       resolve(request.result);
     };
     request.onerror = () => { database = undefined; reject(request.error); };

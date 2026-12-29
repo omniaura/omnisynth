@@ -5,6 +5,7 @@ import { errorMessage } from "../../shared/errors";
 import { store } from "../stores/app";
 import { autosave } from "./autosave";
 import { projectHistory } from "./history";
+import { fileKey, studio } from "./site";
 
 /**
  * Keeps a recording safe while it is being made, and puts one that was cut
@@ -38,7 +39,8 @@ export function keepRecordings(): () => void {
         store.showToast(`Couldn’t bring back an unfinished recording. It is still kept. ${errorMessage(error)}`);
       }
     }
-    const elsewhere = waiting.filter((pass) => pass.project !== autosave.id()).at(-1);
+    // In a shared browser it can be from a song of the person before, whose names are not for this one.
+    const elsewhere = waiting.filter((pass) => pass.project !== autosave.id() && (!studio || localStorage.getItem(fileKey + pass.project) !== null)).at(-1);
     if (!launched && elsewhere) store.showToast(`A recording from “${elsewhere.projectName}” was cut short. Open that song to get it back.`);
     launched = true;
   }

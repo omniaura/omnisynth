@@ -2232,21 +2232,26 @@ const PART_BANDS = [0, 20, 250, 2000, 5000, 20000];
 
 /** Listen to every part on its way to the master, so one render also says how loud and how bright each part is. */
 function tapParts(engine: AudioEngine, context: OfflineAudioContext) {
+  const reach = 2 ** _MathCeil(Math.log2(SUSPEND_EVERY_SECONDS * context.sampleRate + 128));
   const taps = [...engine.tracks.values()].map((track) => {
     const node = context.createAnalyser();
     node.fftSize = 4096;
     node.smoothingTimeConstant = 0;
     Tone.connect(track.channel, node);
-    return { id: track.config.id, node, power: [0, 0, 0, 0, 0], peak: 0 };
+    // Long enough to reach back to the previous look, so no short hit falls between two of them.
+    const scope = context.createAnalyser();
+    scope.fftSize = reach;
+    Tone.connect(track.channel, scope);
+    return { id: track.config.id, node, scope, power: [0, 0, 0, 0, 0], peak: 0 };
   });
   const bins = new Float32Array(2048);
-  const wave = new Float32Array(4096);
+  const wave = new Float32Array(reach);
   const hz = context.sampleRate / 4096;
   return {
     sample() {
       for (const tap of taps) {
         tap.node.getFloatFrequencyData(bins);
-        tap.node.getFloatTimeDomainData(wave);
+        tap.scope.getFloatTimeDomainData(wave);
         for (let i = 0; i < wave.length; i++) tap.peak = _MathMax(tap.peak, wave[i], -wave[i]);
         for (let i = 0, band = 0; i < bins.length && i * hz < PART_BANDS[5]; i++) {
           while (i * hz >= PART_BANDS[band + 1]) band++;
@@ -2302,6 +2307,8 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
     const taps = opts.parts ? tapParts(engine, raw) : null;
     await engine.play();
     const buffer = await renderDeterministically(raw, () => context.render(), taps?.sample);
+    // What played after the last pause.
+    taps?.sample();
     const errors = engine.getState().tracks.length ? [] : ["song has no tracks"];
     const channels = [buffer.getChannelData(0), buffer.getChannelData(1)];
     storeResult(opts.id, { channels, sampleRate: opts.sampleRate });

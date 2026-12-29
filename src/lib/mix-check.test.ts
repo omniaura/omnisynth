@@ -135,6 +135,9 @@ test("one call says which parts play where, keeps written variations, and change
     assert.deepEqual([plays("drop"), plays("long0")], [["kick"], []], "too long a plan changes nothing");
     await ask({ drop: ["kick", "hook"] });
     assert.deepEqual(engine.sections.get("drop")!.trackPatterns.hook.map((step) => step.note), ["C4", "C4", "C4", "C4"], "a rested part comes back with its main pattern");
+    engine.sections.get("drop")!.trackPatterns.kick = [{ hit: true, prob: 0 }];
+    await ask({ drop: ["kick"] });
+    assert.ok(engine.sections.get("drop")!.trackPatterns.kick.some((step) => step.hit && step.prob !== 0), "steps that never sound count as rests");
     sections.clear();
     sections.set("full", { id: "full", name: "full", bars: 1, trackPatterns: { hook: [...own, ...own, ...own, ...own] } } as never);
     sections.set("filler", { id: "filler", name: "filler", bars: 1, trackPatterns: { kick: new Array(MAX_TOTAL_SECTION_STEPS - 4).fill({ rest: true }) } } as never);
@@ -151,6 +154,9 @@ test("one call says which parts play where, keeps written variations, and change
 test("only a service that is briefly away is asked again", () => {
   assert.ok(isPassingFault(new Error("ditto some-model: HTTP 503 - server is draining for deploy; retry shortly")));
   assert.ok(isPassingFault(new Error("openrouter: HTTP 529 overloaded")), "the browser client words it differently");
+  assert.ok(isPassingFault(new Error("ditto My Local Model: HTTP 502 - bad gateway")), "a model name may have spaces");
+  assert.ok(isPassingFault(new Error("openrouter some/model:free: HTTP 503 - busy")), "or a colon");
+  assert.ok(!isPassingFault(new Error("ditto some-model: HTTP 400 - upstream: HTTP 503")), "the first status counts");
   for (const text of ["ditto some-model: HTTP 402 - no credits", "ditto some-model: HTTP 400 - said HTTP 503", "cancelled"]) assert.ok(!isPassingFault(new Error(text)), text);
 });
 
@@ -178,4 +184,15 @@ test("imported Strudel code is never rendered for a check before the artist has 
       assert.equal(seen.checks.length, 0);
     });
   } finally { await strudel.restoreProject({ code: 's("bd")', selected: false, noAutoResume: false }); }
+});
+
+test("a check that could not run does not use up the checks", async () => {
+  const down = new Error("Another export is running.");
+  await withDesktop([down, down, down, { issues: 1, notes: "dull" }], "", async (seen) => {
+    const check = new MixCheck({ song, newSong: true, prompt: "" });
+    check.edited();
+    for (let i = 0; i < 3; i++) assert.equal(await check.beforeDone(), null);
+    assert.match((await check.beforeDone())!, /dull/);
+    assert.equal(seen.checks.length, 4);
+  });
 });

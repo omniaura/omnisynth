@@ -1043,3 +1043,73 @@ test("sample cache refuses symlinked cacheDir or ancestor directories before mkd
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("packaged bundled CLI ignores OMNISYNTH_CACHE_DIR and bounds memory/duration env overrides across launchers and runtime", async () => {
+  const { cacheDir } = await import("../samples.ts");
+  const { maxAnalyzeSeconds, maxDecodedBytes } = await import("../analyze.ts");
+  const { maxRenderStereoBytes } = await import("../render.ts");
+  const { SCRUBBED_PACKAGED_ENV_VARS } = await import("../../electron/ipc-guard.ts");
+
+  const PACKAGED_SYM = Symbol.for("omnisynth.packagedCli");
+  const g = globalThis as Record<symbol, unknown>;
+  const prevPackaged = g[PACKAGED_SYM];
+  const savedEnv = { ...process.env };
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-packaged-env-"));
+  try {
+    // 1. Standalone mode respects OMNISYNTH_CACHE_DIR and clamps memory/duration overrides upward.
+    delete g[PACKAGED_SYM];
+    process.env.OMNISYNTH_CACHE_DIR = dir;
+    assert.equal(cacheDir(), dir);
+
+    process.env.OMNISYNTH_MAX_DECODED_BYTES = String(999 * 1024 ** 3);
+    assert.equal(maxDecodedBytes(), 1.5 * 1024 ** 3, "standalone OMNISYNTH_MAX_DECODED_BYTES must not expand past 1.5 GiB");
+    process.env.OMNISYNTH_MAX_DECODED_BYTES = String(8 * 1024 * 1024);
+    assert.equal(maxDecodedBytes(), 8 * 1024 * 1024, "standalone OMNISYNTH_MAX_DECODED_BYTES may tighten downward");
+
+    process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES = String(999 * 1024 ** 3);
+    assert.equal(maxRenderStereoBytes(), 1.5 * 1024 ** 3, "standalone OMNISYNTH_MAX_RENDER_STEREO_BYTES must not expand past 1.5 GiB");
+    process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES = String(4 * 1024 * 1024);
+    assert.equal(maxRenderStereoBytes(), 4 * 1024 * 1024, "standalone OMNISYNTH_MAX_RENDER_STEREO_BYTES may tighten downward");
+
+    process.env.OMNISYNTH_ANALYZE_MAX_SECONDS = "9999999";
+    assert.equal(maxAnalyzeSeconds(), 4 * 3600, "standalone OMNISYNTH_ANALYZE_MAX_SECONDS must clamp at 4 hours");
+
+    // 2. Packaged bundled CLI mode ignores OMNISYNTH_CACHE_DIR and all memory/duration overrides.
+    g[PACKAGED_SYM] = true;
+    process.env.OMNISYNTH_CACHE_DIR = dir;
+    assert.notEqual(cacheDir(), dir, "packaged bundled CLI must ignore OMNISYNTH_CACHE_DIR");
+    process.env.OMNISYNTH_MAX_DECODED_BYTES = "1024";
+    assert.equal(maxDecodedBytes(), 1.5 * 1024 ** 3);
+    process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES = "1024";
+    assert.equal(maxRenderStereoBytes(), 1.5 * 1024 ** 3);
+    process.env.OMNISYNTH_ANALYZE_MAX_SECONDS = "10";
+    assert.equal(maxAnalyzeSeconds(), 3600);
+
+    // 3. Packaged launchers, SCRUBBED_PACKAGED_ENV_VARS, and electron/main.ts scrub all 7 env vars.
+    const requiredScrubbed = [
+      "OMNISYNTH_CACHE_DIR",
+      "OMNISYNTH_GEMINI_BASE",
+      "OMNISYNTH_ANALYZE_MAX_SECONDS",
+      "OMNISYNTH_MAX_DECODED_BYTES",
+      "OMNISYNTH_MAX_RENDER_STEREO_BYTES",
+      "OMNISYNTH_FFMPEG_TIMEOUT_MS",
+      "OMNISYNTH_NEGATIVE_CACHE_SECONDS",
+    ];
+    const macLauncher = readFileSync(new URL("../../build/bin/omnisynth", import.meta.url), "utf8");
+    const winShLauncher = readFileSync(new URL("../../build/win/omnisynth", import.meta.url), "utf8");
+    const winCmdLauncher = readFileSync(new URL("../../build/win/omnisynth.cmd", import.meta.url), "utf8");
+    const electronMain = readFileSync(new URL("../../electron/main.ts", import.meta.url), "utf8");
+    for (const v of requiredScrubbed) {
+      assert.ok(SCRUBBED_PACKAGED_ENV_VARS.includes(v), `SCRUBBED_PACKAGED_ENV_VARS must include ${v}`);
+      assert.match(macLauncher, new RegExp(`\\b${v}\\b`), `build/bin/omnisynth must scrub ${v}`);
+      assert.match(winShLauncher, new RegExp(`\\b${v}\\b`), `build/win/omnisynth must scrub ${v}`);
+      assert.match(winCmdLauncher, new RegExp(`\\b${v}\\b`), `build/win/omnisynth.cmd must scrub ${v}`);
+      assert.match(electronMain, new RegExp(`delete process\\.env\\.${v}\\b`), `electron/main.ts must scrub ${v}`);
+    }
+  } finally {
+    if (prevPackaged === undefined) delete g[PACKAGED_SYM];
+    else g[PACKAGED_SYM] = prevPackaged;
+    process.env = savedEnv;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

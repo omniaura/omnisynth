@@ -6947,6 +6947,549 @@ function hasBlockedCssBlobFragmentUrl(cssText: string): boolean {
   return false;
 }
 
+const MAX_CSS_FILTER_CHARS = 1024;
+const MAX_CSS_FILTER_FUNCTIONS = 8;
+const MAX_CSS_BLUR_PX = 64;
+const MAX_CSS_TOTAL_BLUR_PX = 128;
+const MAX_CSS_SHADOW_OFFSET_PX = 1024;
+const MAX_CSS_SHADOW_SPREAD_PX = 64;
+const MAX_CSS_SHADOW_LAYERS = 8;
+const MAX_CSS_SHADOW_CHARS = 1024;
+const ALLOWED_CSS_FILTERS = new _Set<string>([
+  "blur",
+  "brightness",
+  "contrast",
+  "drop-shadow",
+  "grayscale",
+  "hue-rotate",
+  "invert",
+  "opacity",
+  "saturate",
+  "sepia",
+]);
+const CSS_DYNAMIC_FN_RE =
+  /\b(?:var|calc|calc-size|min|max|clamp|env|attr|url|abs|sign|round|mod|rem|pow|sqrt|hypot|log|exp|sin|cos|tan|asin|acos|atan|atan2|if|progress|sibling-index|sibling-count|random)\s*\(/i;
+const ALLOWED_CSS_COLOR_FNS = new _Set<string>([
+  "rgb",
+  "rgba",
+  "hsl",
+  "hsla",
+  "hwb",
+  "lab",
+  "lch",
+  "oklab",
+  "oklch",
+  "color",
+]);
+const CSS_ABS_LEN_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|pt|pc|mm|cm|q|in)?$/i;
+const CSS_SIMPLE_COLOR_RE = /^(?:#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})|[a-z]+)$/i;
+const CSS_WIDE_NONE_KEYWORDS = new _Set<string>(["none", "initial", "inherit", "unset", "revert", "revert-layer"]);
+const CSS_WIDE_AUTO_KEYWORDS = new _Set<string>(["auto", "initial", "inherit", "unset", "revert", "revert-layer"]);
+
+function parseCssAbsLengthPx(token: string): number | null {
+  const m = _ReflectApply(_RegExpExec, CSS_ABS_LEN_RE, [token]) as RegExpExecArray | null;
+  if (!m) return null;
+  const num = _Number(m[1]);
+  if (!_isFinite(num)) return null;
+  const unit = m[2] ? (_ReflectApply(_StringToLowerCase, m[2], []) as string) : "";
+  if (!unit) return num === 0 ? 0 : null;
+  switch (unit) {
+    case "px":
+      return num;
+    case "pt":
+      return num * (96 / 72);
+    case "pc":
+      return num * 16;
+    case "mm":
+      return num * (96 / 25.4);
+    case "cm":
+      return num * (96 / 2.54);
+    case "q":
+      return num * (96 / 101.6);
+    case "in":
+      return num * 96;
+    default:
+      return null;
+  }
+}
+
+function stripTrailingCssImportant(raw: string): string {
+  const trimmed = _ReflectApply(_StringTrim, raw, []) as string;
+  const lower = _ReflectApply(_StringToLowerCase, trimmed, []) as string;
+  const idx = _ReflectApply(_StringLastIndexOf, lower, ["!"]) as number;
+  if (idx >= 0) {
+    const tail = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, lower, [idx + 1]), []) as string;
+    if (tail === "important") {
+      return _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, trimmed, [0, idx]), []) as string;
+    }
+  }
+  return trimmed;
+}
+
+function assertSafeCssFilterValue(raw: string, label: string, allowKeywords: boolean): void {
+  if (raw.length > MAX_CSS_FILTER_CHARS) {
+    throw new _RangeError(`${label} exceeds maximum length (${MAX_CSS_FILTER_CHARS} chars).`);
+  }
+  if ((_ReflectApply(_StringIndexOf, raw, ["\\"]) as number) >= 0) {
+    throw new _RangeError(`${label} must not contain CSS backslash escapes.`);
+  }
+  const stripped = stripCssComments(raw);
+  const trimmed = allowKeywords
+    ? stripTrailingCssImportant(stripped)
+    : (_ReflectApply(_StringTrim, stripped, []) as string);
+  if (!trimmed) return;
+  const lowerAll = _ReflectApply(_StringToLowerCase, trimmed, []) as string;
+  if (lowerAll === "none" || (allowKeywords && (_ReflectApply(_SetHas, CSS_WIDE_NONE_KEYWORDS, [lowerAll]) as boolean))) {
+    return;
+  }
+  let i = 0;
+  const len = trimmed.length;
+  let fnCount = 0;
+  let totalBlurPx = 0;
+  while (i < len) {
+    while (i < len && (_ReflectApply(_StringCharCodeAt, trimmed, [i]) as number) <= 0x20) i++;
+    if (i >= len) break;
+    const nameStart = i;
+    while (i < len) {
+      const ch = _ReflectApply(_StringCharCodeAt, trimmed, [i]) as number;
+      if ((ch >= 0x61 && ch <= 0x7a) || (ch >= 0x41 && ch <= 0x5a) || ch === 0x2d) {
+        i++;
+      } else {
+        break;
+      }
+    }
+    if (i === nameStart || i >= len || (_ReflectApply(_StringCharCodeAt, trimmed, [i]) as number) !== 0x28) {
+      throw new _RangeError(`${label} uses disallowed or malformed CSS filter syntax.`);
+    }
+    const fnName = _ReflectApply(
+      _StringToLowerCase,
+      _ReflectApply(_StringSlice, trimmed, [nameStart, i]),
+      [],
+    ) as string;
+    if (!(_ReflectApply(_SetHas, ALLOWED_CSS_FILTERS, [fnName]) as boolean)) {
+      throw new _RangeError(`${label} function '${fnName}' is not allowed.`);
+    }
+    if (++fnCount > MAX_CSS_FILTER_FUNCTIONS) {
+      throw new _RangeError(`${label} exceeds maximum function chain length (${MAX_CSS_FILTER_FUNCTIONS}).`);
+    }
+    i++; // skip '('
+    const argStart = i;
+    let depth = 1;
+    while (i < len && depth > 0) {
+      const ch = _ReflectApply(_StringCharCodeAt, trimmed, [i]) as number;
+      if (ch === 0x28) {
+        depth++;
+        if (depth > 2) throw new _RangeError(`${label} nested parentheses exceed limit.`);
+      } else if (ch === 0x29) {
+        depth--;
+        if (depth === 0) break;
+      }
+      i++;
+    }
+    if (depth !== 0) {
+      throw new _RangeError(`${label} has unbalanced parentheses.`);
+    }
+    const argRaw = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, trimmed, [argStart, i]), []) as string;
+    i++; // skip ')'
+    if (_ReflectApply(_RegExpExec, CSS_DYNAMIC_FN_RE, [argRaw]) !== null) {
+      throw new _RangeError(`${label} must not use dynamic CSS functions inside ${fnName}().`);
+    }
+    if (fnName === "blur") {
+      if (argRaw.length > 0) {
+        const px = parseCssAbsLengthPx(argRaw);
+        if (px === null || px < 0 || px > MAX_CSS_BLUR_PX) {
+          throw new _RangeError(`${label} blur() radius must be an absolute length <= ${MAX_CSS_BLUR_PX}px.`);
+        }
+        totalBlurPx += px;
+        if (totalBlurPx > MAX_CSS_TOTAL_BLUR_PX) {
+          throw new _RangeError(`${label} cumulative blur radius exceeds ${MAX_CSS_TOTAL_BLUR_PX}px.`);
+        }
+      }
+    } else if (fnName === "drop-shadow") {
+      let flat = "";
+      let pDepth = 0;
+      let inColorFn = false;
+      let colorFnCount = 0;
+      for (let k = 0; k < argRaw.length; k++) {
+        const ch = _ReflectApply(_StringCharCodeAt, argRaw, [k]) as number;
+        if (ch === 0x28) {
+          pDepth++;
+          if (pDepth === 1) {
+            let cut = flat.length;
+            while (cut > 0) {
+              const fc = _ReflectApply(_StringCharCodeAt, flat, [cut - 1]) as number;
+              if ((fc >= 0x61 && fc <= 0x7a) || (fc >= 0x41 && fc <= 0x5a) || (fc >= 0x30 && fc <= 0x39) || fc === 0x2d) cut--;
+              else break;
+            }
+            const nestedFn = _ReflectApply(
+              _StringToLowerCase,
+              _ReflectApply(_StringSlice, flat, [cut, flat.length]),
+              [],
+            ) as string;
+            if (!nestedFn || !(_ReflectApply(_SetHas, ALLOWED_CSS_COLOR_FNS, [nestedFn]) as boolean)) {
+              throw new _RangeError(`${label} drop-shadow() nested function '${nestedFn}' is not allowed.`);
+            }
+            flat = _ReflectApply(_StringSlice, flat, [0, cut]) as string;
+            inColorFn = true;
+            if (++colorFnCount > 1) {
+              throw new _RangeError(`${label} drop-shadow() accepts at most one color function.`);
+            }
+          }
+        } else if (ch === 0x29) {
+          if (pDepth > 0) pDepth--;
+          if (pDepth === 0) {
+            inColorFn = false;
+            flat += " ";
+          }
+        } else if (!inColorFn) {
+          flat += _StringFromCharCode(ch);
+        }
+      }
+      const lengths: number[] = [];
+      let nonLenTokens = 0;
+      let tPos = 0;
+      while (tPos < flat.length) {
+        while (tPos < flat.length && (_ReflectApply(_StringCharCodeAt, flat, [tPos]) as number) <= 0x20) tPos++;
+        if (tPos >= flat.length) break;
+        const tStart = tPos;
+        while (tPos < flat.length && (_ReflectApply(_StringCharCodeAt, flat, [tPos]) as number) > 0x20) tPos++;
+        const tok = _ReflectApply(_StringSlice, flat, [tStart, tPos]) as string;
+        const firstCh = _ReflectApply(_StringCharCodeAt, tok, [0]) as number;
+        const looksNumeric =
+          (firstCh >= 0x30 && firstCh <= 0x39) || firstCh === 0x2b || firstCh === 0x2d || firstCh === 0x2e;
+        if (looksNumeric) {
+          const px = parseCssAbsLengthPx(tok);
+          if (px === null) {
+            throw new _RangeError(`${label} drop-shadow() requires absolute length units.`);
+          }
+          pushArr(lengths, px);
+        } else {
+          if (_ReflectApply(_RegExpExec, CSS_SIMPLE_COLOR_RE, [tok]) === null) {
+            throw new _RangeError(`${label} drop-shadow() has invalid color or length token.`);
+          }
+          nonLenTokens++;
+        }
+      }
+      if (lengths.length < 2 || lengths.length > 3 || nonLenTokens + colorFnCount > 1) {
+        throw new _RangeError(`${label} drop-shadow() has invalid arguments.`);
+      }
+      if (
+        _MathAbs(lengths[0]) > MAX_CSS_SHADOW_OFFSET_PX ||
+        _MathAbs(lengths[1]) > MAX_CSS_SHADOW_OFFSET_PX
+      ) {
+        throw new _RangeError(`${label} drop-shadow() offset exceeds ${MAX_CSS_SHADOW_OFFSET_PX}px.`);
+      }
+      if (lengths.length === 3) {
+        if (lengths[2] < 0 || lengths[2] > MAX_CSS_BLUR_PX) {
+          throw new _RangeError(`${label} drop-shadow() blur radius must be <= ${MAX_CSS_BLUR_PX}px.`);
+        }
+        totalBlurPx += lengths[2];
+        if (totalBlurPx > MAX_CSS_TOTAL_BLUR_PX) {
+          throw new _RangeError(`${label} cumulative blur radius exceeds ${MAX_CSS_TOTAL_BLUR_PX}px.`);
+        }
+      }
+    }
+  }
+}
+
+function assertSafeCssShadowValue(raw: string, label: string, isBoxShadow: boolean): void {
+  if (raw.length > MAX_CSS_SHADOW_CHARS) {
+    throw new _RangeError(`${label} exceeds maximum length (${MAX_CSS_SHADOW_CHARS} chars).`);
+  }
+  if ((_ReflectApply(_StringIndexOf, raw, ["\\"]) as number) >= 0) {
+    throw new _RangeError(`${label} must not contain CSS backslash escapes.`);
+  }
+  const stripped = stripCssComments(raw);
+  const trimmed = stripTrailingCssImportant(stripped);
+  if (!trimmed) return;
+  const lowerAll = _ReflectApply(_StringToLowerCase, trimmed, []) as string;
+  if (_ReflectApply(_SetHas, CSS_WIDE_NONE_KEYWORDS, [lowerAll]) as boolean) return;
+  if (_ReflectApply(_RegExpExec, CSS_DYNAMIC_FN_RE, [trimmed]) !== null) {
+    throw new _RangeError(`${label} must not use dynamic CSS functions.`);
+  }
+  // Split comma-separated shadow layers outside parentheses.
+  const layers: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i <= trimmed.length; i++) {
+    const ch = i < trimmed.length ? (_ReflectApply(_StringCharCodeAt, trimmed, [i]) as number) : 0x2c;
+    if (ch === 0x28) {
+      depth++;
+      if (depth > 2) throw new _RangeError(`${label} nested parentheses exceed limit.`);
+    } else if (ch === 0x29) {
+      depth--;
+      if (depth < 0) throw new _RangeError(`${label} has unbalanced parentheses.`);
+    } else if (ch === 0x2c && depth === 0) {
+      const part = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, trimmed, [start, i]), []) as string;
+      if (!part) throw new _RangeError(`${label} has empty shadow layer.`);
+      pushArr(layers, part);
+      if (layers.length > MAX_CSS_SHADOW_LAYERS) {
+        throw new _RangeError(`${label} exceeds maximum of ${MAX_CSS_SHADOW_LAYERS} shadow layers.`);
+      }
+      start = i + 1;
+    }
+  }
+  if (depth !== 0) throw new _RangeError(`${label} has unbalanced parentheses.`);
+  let totalExtentPx = 0;
+  for (let li = 0; li < layers.length; li++) {
+    const layer = layers[li];
+    let flat = "";
+    let pDepth = 0;
+    let inColorFn = false;
+    let colorFnCount = 0;
+    for (let k = 0; k < layer.length; k++) {
+      const ch = _ReflectApply(_StringCharCodeAt, layer, [k]) as number;
+      if (ch === 0x28) {
+        pDepth++;
+        if (pDepth === 1) {
+          let cut = flat.length;
+          while (cut > 0) {
+            const fc = _ReflectApply(_StringCharCodeAt, flat, [cut - 1]) as number;
+            if ((fc >= 0x61 && fc <= 0x7a) || (fc >= 0x41 && fc <= 0x5a) || (fc >= 0x30 && fc <= 0x39) || fc === 0x2d) cut--;
+            else break;
+          }
+          const nestedFn = _ReflectApply(
+            _StringToLowerCase,
+            _ReflectApply(_StringSlice, flat, [cut, flat.length]),
+            [],
+          ) as string;
+          if (!nestedFn || !(_ReflectApply(_SetHas, ALLOWED_CSS_COLOR_FNS, [nestedFn]) as boolean)) {
+            throw new _RangeError(`${label} nested function '${nestedFn}' is not allowed.`);
+          }
+          flat = _ReflectApply(_StringSlice, flat, [0, cut]) as string;
+          inColorFn = true;
+          if (++colorFnCount > 1) {
+            throw new _RangeError(`${label} accepts at most one color function per layer.`);
+          }
+        }
+      } else if (ch === 0x29) {
+        if (pDepth > 0) pDepth--;
+        if (pDepth === 0) {
+          inColorFn = false;
+          flat += " ";
+        }
+      } else if (!inColorFn) {
+        flat += _StringFromCharCode(ch);
+      }
+    }
+    const lengths: number[] = [];
+    let colorTokens = 0;
+    let insetCount = 0;
+    let tPos = 0;
+    while (tPos < flat.length) {
+      while (tPos < flat.length && (_ReflectApply(_StringCharCodeAt, flat, [tPos]) as number) <= 0x20) tPos++;
+      if (tPos >= flat.length) break;
+      const tStart = tPos;
+      while (tPos < flat.length && (_ReflectApply(_StringCharCodeAt, flat, [tPos]) as number) > 0x20) tPos++;
+      const tok = _ReflectApply(_StringSlice, flat, [tStart, tPos]) as string;
+      const firstCh = _ReflectApply(_StringCharCodeAt, tok, [0]) as number;
+      const looksNumeric =
+        (firstCh >= 0x30 && firstCh <= 0x39) || firstCh === 0x2b || firstCh === 0x2d || firstCh === 0x2e;
+      if (looksNumeric) {
+        const px = parseCssAbsLengthPx(tok);
+        if (px === null) {
+          throw new _RangeError(`${label} requires absolute length units.`);
+        }
+        pushArr(lengths, px);
+      } else {
+        const lowerTok = _ReflectApply(_StringToLowerCase, tok, []) as string;
+        if (isBoxShadow && lowerTok === "inset") {
+          insetCount++;
+        } else if (_ReflectApply(_RegExpExec, CSS_SIMPLE_COLOR_RE, [tok]) !== null) {
+          colorTokens++;
+        } else {
+          throw new _RangeError(`${label} has invalid color or length token.`);
+        }
+      }
+    }
+    const maxLengths = isBoxShadow ? 4 : 3;
+    if (lengths.length < 2 || lengths.length > maxLengths || colorTokens + colorFnCount > 1 || insetCount > 1) {
+      throw new _RangeError(`${label} has invalid shadow arguments.`);
+    }
+    if (
+      _MathAbs(lengths[0]) > MAX_CSS_SHADOW_OFFSET_PX ||
+      _MathAbs(lengths[1]) > MAX_CSS_SHADOW_OFFSET_PX
+    ) {
+      throw new _RangeError(`${label} offset exceeds ${MAX_CSS_SHADOW_OFFSET_PX}px.`);
+    }
+    if (lengths.length >= 3) {
+      if (lengths[2] < 0 || lengths[2] > MAX_CSS_BLUR_PX) {
+        throw new _RangeError(`${label} blur radius must be <= ${MAX_CSS_BLUR_PX}px.`);
+      }
+      totalExtentPx += lengths[2];
+    }
+    if (isBoxShadow && lengths.length === 4) {
+      if (_MathAbs(lengths[3]) > MAX_CSS_SHADOW_SPREAD_PX) {
+        throw new _RangeError(`${label} spread radius must be <= ${MAX_CSS_SHADOW_SPREAD_PX}px.`);
+      }
+      totalExtentPx += _MathAbs(lengths[3]);
+    }
+    if (totalExtentPx > MAX_CSS_TOTAL_BLUR_PX) {
+      throw new _RangeError(`${label} cumulative blur/spread radius exceeds ${MAX_CSS_TOTAL_BLUR_PX}px.`);
+    }
+  }
+}
+
+function normalizeCssGuardedProp(rawProp: string): "filter" | "backdrop-filter" | "box-shadow" | "text-shadow" | "will-change" | null {
+  const unescaped = (_ReflectApply(_StringIndexOf, rawProp, ["\\"]) as number) >= 0 ? unescapeCssText(rawProp) : rawProp;
+  const trimmed = _ReflectApply(_StringTrim, unescaped, []) as string;
+  if (!trimmed) return null;
+  const lower = _ReflectApply(_StringToLowerCase, trimmed, []) as string;
+  switch (lower) {
+    case "filter":
+    case "-webkit-filter":
+    case "webkit-filter":
+    case "webkitfilter":
+    case "-webkitfilter":
+      return "filter";
+    case "backdrop-filter":
+    case "-webkit-backdrop-filter":
+    case "webkit-backdrop-filter":
+    case "backdropfilter":
+    case "webkitbackdropfilter":
+    case "-webkitbackdropfilter":
+      return "backdrop-filter";
+    case "box-shadow":
+    case "-webkit-box-shadow":
+    case "webkit-box-shadow":
+    case "boxshadow":
+    case "webkitboxshadow":
+    case "-webkitboxshadow":
+      return "box-shadow";
+    case "text-shadow":
+    case "textshadow":
+      return "text-shadow";
+    case "will-change":
+    case "willchange":
+      return "will-change";
+    default:
+      return null;
+  }
+}
+
+export function assertSafeCssPropertyValue(propName: string, rawValue: string, label = "CSS property"): void {
+  const canonical = normalizeCssGuardedProp(propName);
+  if (!canonical) return;
+  if (canonical === "backdrop-filter") {
+    if ((_ReflectApply(_StringIndexOf, rawValue, ["\\"]) as number) >= 0) {
+      throw new _RangeError(`${label} (${canonical}) must not contain CSS backslash escapes.`);
+    }
+    const stripped = stripTrailingCssImportant(stripCssComments(rawValue));
+    if (!stripped) return;
+    const lower = _ReflectApply(_StringToLowerCase, stripped, []) as string;
+    if (!(_ReflectApply(_SetHas, CSS_WIDE_NONE_KEYWORDS, [lower]) as boolean)) {
+      throw new _RangeError(`${label} rejected: backdrop-filter is disabled in untrusted frames.`);
+    }
+    return;
+  }
+  if (canonical === "will-change") {
+    if ((_ReflectApply(_StringIndexOf, rawValue, ["\\"]) as number) >= 0) {
+      throw new _RangeError(`${label} (will-change) must not contain CSS backslash escapes.`);
+    }
+    const stripped = stripTrailingCssImportant(stripCssComments(rawValue));
+    if (!stripped) return;
+    const lower = _ReflectApply(_StringToLowerCase, stripped, []) as string;
+    if (!(_ReflectApply(_SetHas, CSS_WIDE_AUTO_KEYWORDS, [lower]) as boolean)) {
+      throw new _RangeError(`${label} rejected: will-change is restricted to 'auto' in untrusted frames.`);
+    }
+    return;
+  }
+  if (canonical === "filter") {
+    assertSafeCssFilterValue(rawValue, `${label} (${canonical})`, true);
+    return;
+  }
+  assertSafeCssShadowValue(rawValue, `${label} (${canonical})`, canonical === "box-shadow");
+}
+
+function assertSafeCssCompositorDeclarations(cssText: string, label: string): void {
+  if (!cssText) return;
+  const decommented = stripCssComments(cssText);
+  const len = decommented.length;
+  let i = 0;
+  let declStart = 0;
+  let parenDepth = 0;
+  let quote = 0;
+  while (i < len) {
+    const ch = _ReflectApply(_StringCharCodeAt, decommented, [i]) as number;
+    if (quote !== 0) {
+      if (ch === 0x5c) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote || ch === 0x0a || ch === 0x0c || ch === 0x0d) quote = 0;
+      i++;
+      continue;
+    }
+    if (ch === 0x22 || ch === 0x27) {
+      quote = ch;
+      i++;
+      continue;
+    }
+    if (ch === 0x28) {
+      parenDepth++;
+      i++;
+      continue;
+    }
+    if (ch === 0x29) {
+      if (parenDepth > 0) parenDepth--;
+      i++;
+      continue;
+    }
+    if (parenDepth === 0 && (ch === 0x7b /* { */ || ch === 0x7d /* } */ || ch === 0x3b /* ; */)) {
+      declStart = i + 1;
+      i++;
+      continue;
+    }
+    if (parenDepth === 0 && ch === 0x3a /* : */) {
+      const propSlice = _ReflectApply(_StringSlice, decommented, [declStart, i]) as string;
+      const canonical = normalizeCssGuardedProp(propSlice);
+      if (canonical) {
+        const valStart = i + 1;
+        let j = valStart;
+        let vDepth = 0;
+        let vQuote = 0;
+        while (j < len) {
+          const vc = _ReflectApply(_StringCharCodeAt, decommented, [j]) as number;
+          if (vQuote !== 0) {
+            if (vc === 0x5c) {
+              j += 2;
+              continue;
+            }
+            if (vc === vQuote || vc === 0x0a || vc === 0x0c || vc === 0x0d) vQuote = 0;
+            j++;
+            continue;
+          }
+          if (vc === 0x22 || vc === 0x27) {
+            vQuote = vc;
+            j++;
+            continue;
+          }
+          if (vc === 0x28) {
+            vDepth++;
+            j++;
+            continue;
+          }
+          if (vc === 0x29) {
+            if (vDepth > 0) vDepth--;
+            j++;
+            continue;
+          }
+          if (vDepth === 0 && (vc === 0x3b /* ; */ || vc === 0x7d /* } */ || vc === 0x7b /* { */)) {
+            break;
+          }
+          j++;
+        }
+        const valSlice = _ReflectApply(_StringSlice, decommented, [valStart, j]) as string;
+        assertSafeCssPropertyValue(canonical, valSlice, label);
+        declStart = j < len ? j + 1 : len;
+        i = declStart;
+        continue;
+      }
+    }
+    i++;
+  }
+}
+
 export function assertSafeCssDataImages(cssText: string, label = "CSS image", maxDim = MAX_SURFACE_DIM): void {
   if (hasBlockedCssBlobImport(cssText)) {
     throw new _RangeError(`${label} rejected: @import with blob: URLs is not permitted.`);
@@ -6954,6 +7497,7 @@ export function assertSafeCssDataImages(cssText: string, label = "CSS image", ma
   if (hasBlockedCssBlobFragmentUrl(cssText)) {
     throw new _RangeError(`${label} rejected: blob: URLs with #fragment identifiers are not permitted.`);
   }
+  assertSafeCssCompositorDeclarations(cssText, label);
   const urls = extractCssDataUrls(cssText);
   if (urls.length === 0) return;
   const maxPixels = maxDim * maxDim;
@@ -12033,6 +12577,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     ) {
       const valStr = _String(rawVal);
       assertSafeCssDataImages(valStr, `Element ${lower} attribute`, maxDim);
+      if (localLower === "filter") {
+        assertSafeCssPropertyValue("filter", valStr, `Element ${lower} attribute`);
+      }
       return valStr;
     }
     if (localLower === "rel" && isNativeLinkElement(el)) {
@@ -12708,6 +13255,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const propStr = _String(prop);
           const valStr = value == null ? "" : _String(value);
           assertSafeCssDataImages(valStr, `CSSStyleDeclaration.setProperty(${propStr})`, maxDim);
+          assertSafeCssPropertyValue(propStr, valStr, `CSSStyleDeclaration.setProperty(${propStr})`);
           return arguments.length >= 3
             ? _ReflectApply(origSetProperty, this, [propStr, valStr, priority == null ? "" : _String(priority)])
             : _ReflectApply(origSetProperty, this, [propStr, valStr]);
@@ -12769,6 +13317,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         ["backdropFilter", "backdrop-filter"],
         ["webkitBackdropFilter", "-webkit-backdrop-filter"],
         ["WebkitBackdropFilter", "-webkit-backdrop-filter"],
+        ["boxShadow", "box-shadow"],
+        ["webkitBoxShadow", "-webkit-box-shadow"],
+        ["WebkitBoxShadow", "-webkit-box-shadow"],
+        ["textShadow", "text-shadow"],
+        ["willChange", "will-change"],
         ["clipPath", "clip-path"],
         ["offset", "offset"],
         ["offsetPath", "offset-path"],
@@ -12864,6 +13417,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               set(this: CSSStyleDeclaration, value: unknown) {
                 const valStr = value == null ? "" : _String(value);
                 assertSafeCssDataImages(valStr, `CSSStyleDeclaration.${propName}`, maxDim);
+                assertSafeCssPropertyValue(kebab, valStr, `CSSStyleDeclaration.${propName}`);
                 _ReflectApply(origSetProperty, this, [kebab, valStr]);
               },
             });
@@ -13086,6 +13640,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       if (val === undefined || val === null) return val;
       const s = _String(val);
       assertSafeCssDataImages(s, label, maxDim);
+      assertSafeCssPropertyValue(key, s, label);
       return s;
     };
     const sanitizeFrameObj = (frame: unknown): unknown => {
@@ -13251,6 +13806,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         enumerable: desc.enumerable ?? true,
         value(this: unknown, prop: unknown) {
           const propStr = _String(prop);
+          const guardedProp = normalizeCssGuardedProp(propStr);
+          if (method === "append" && guardedProp) {
+            throw new _RangeError(`StylePropertyMap.append(${propStr}) is disabled for compositor-effect properties.`);
+          }
+          if (guardedProp && arguments.length > 2) {
+            throw new _RangeError(`StylePropertyMap.${method}(${propStr}) does not accept multi-value lists for compositor-effect properties.`);
+          }
           const fwd: unknown[] = [propStr];
           const cssValueIndices: number[] = [];
           // Pass 1: coerce all non-CSSStyleValue arguments first so untrusted `toString`/`valueOf`
@@ -13263,6 +13825,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             } else {
               const s = _String(v);
               assertSafeCssDataImages(s, `StylePropertyMap.${method}(${propStr})`, maxDim);
+              assertSafeCssPropertyValue(propStr, s, `StylePropertyMap.${method}(${propStr})`);
               setArrElem(fwd, i, s);
             }
           }
@@ -13272,6 +13835,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             const v = fwd[cssValueIndices[j]];
             const s = _String(_ReflectApply(origCssStyleValToString!, v, []));
             assertSafeCssDataImages(s, `StylePropertyMap.${method}(${propStr})`, maxDim);
+            assertSafeCssPropertyValue(propStr, s, `StylePropertyMap.${method}(${propStr})`);
           }
           return _ReflectApply(orig, this, fwd);
         },
@@ -13292,6 +13856,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           const propStr = _String(prop);
           const cssStr = _String(cssText);
           assertSafeCssDataImages(cssStr, `CSSStyleValue.${method}(${propStr})`, maxDim);
+          assertSafeCssPropertyValue(propStr, cssStr, `CSSStyleValue.${method}(${propStr})`);
           return _ReflectApply(orig, this, [propStr, cssStr]);
         },
       });
@@ -13910,231 +14475,10 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       });
     }
   }
-  const MAX_CANVAS_FILTER_CHARS = 1024;
-  const MAX_CANVAS_FILTER_FUNCTIONS = 8;
-  const MAX_CANVAS_BLUR_PX = 64;
-  const MAX_CANVAS_TOTAL_BLUR_PX = 128;
-  const MAX_CANVAS_SHADOW_OFFSET_PX = 1024;
-  const ALLOWED_CANVAS_FILTERS = new _Set<string>([
-    "blur",
-    "brightness",
-    "contrast",
-    "drop-shadow",
-    "grayscale",
-    "hue-rotate",
-    "invert",
-    "opacity",
-    "saturate",
-    "sepia",
-  ]);
-  const CANVAS_DYNAMIC_CSS_FN_RE =
-    /\b(?:var|calc|calc-size|min|max|clamp|env|attr|url|abs|sign|round|mod|rem|pow|sqrt|hypot|log|exp|sin|cos|tan|asin|acos|atan|atan2|if|progress|sibling-index|sibling-count|random)\s*\(/i;
-  const ALLOWED_CANVAS_COLOR_FNS = new _Set<string>([
-    "rgb",
-    "rgba",
-    "hsl",
-    "hsla",
-    "hwb",
-    "lab",
-    "lch",
-    "oklab",
-    "oklch",
-    "color",
-  ]);
-  const CANVAS_ABS_LEN_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|pt|pc|mm|cm|q|in)?$/i;
-  const parseCanvasAbsLengthPx = (token: string): number | null => {
-    const m = _ReflectApply(_RegExpExec, CANVAS_ABS_LEN_RE, [token]) as RegExpExecArray | null;
-    if (!m) return null;
-    const num = _Number(m[1]);
-    if (!_isFinite(num)) return null;
-    const unit = m[2] ? (_ReflectApply(_StringToLowerCase, m[2], []) as string) : "";
-    if (!unit) return num === 0 ? 0 : null;
-    switch (unit) {
-      case "px":
-        return num;
-      case "pt":
-        return num * (96 / 72);
-      case "pc":
-        return num * 16;
-      case "mm":
-        return num * (96 / 25.4);
-      case "cm":
-        return num * (96 / 2.54);
-      case "q":
-        return num * (96 / 101.6);
-      case "in":
-        return num * 96;
-      default:
-        return null;
-    }
-  };
   const assertSafeCanvas2dFilterValue = (raw: string, label: string): void => {
-    if (raw.length > MAX_CANVAS_FILTER_CHARS) {
-      throw new _RangeError(`${label}.filter exceeds maximum length (${MAX_CANVAS_FILTER_CHARS} chars).`);
-    }
-    if (_ReflectApply(_StringIndexOf, raw, ["\\"]) >= 0) {
-      throw new _RangeError(`${label}.filter must not contain CSS backslash escapes.`);
-    }
-    const stripped = stripCssComments(raw);
-    const trimmed = _ReflectApply(_StringTrim, stripped, []) as string;
-    if (!trimmed) return;
-    const lowerAll = _ReflectApply(_StringToLowerCase, trimmed, []) as string;
-    if (lowerAll === "none") return;
-    let i = 0;
-    const len = trimmed.length;
-    let fnCount = 0;
-    let totalBlurPx = 0;
-    while (i < len) {
-      while (i < len && (_ReflectApply(_StringCharCodeAt, trimmed, [i]) as number) <= 0x20) i++;
-      if (i >= len) break;
-      const nameStart = i;
-      while (i < len) {
-        const ch = _ReflectApply(_StringCharCodeAt, trimmed, [i]) as number;
-        if ((ch >= 0x61 && ch <= 0x7a) || (ch >= 0x41 && ch <= 0x5a) || ch === 0x2d) {
-          i++;
-        } else {
-          break;
-        }
-      }
-      if (i === nameStart || i >= len || (_ReflectApply(_StringCharCodeAt, trimmed, [i]) as number) !== 0x28) {
-        throw new _RangeError(`${label}.filter uses disallowed or malformed CSS filter syntax.`);
-      }
-      const fnName = _ReflectApply(
-        _StringToLowerCase,
-        _ReflectApply(_StringSlice, trimmed, [nameStart, i]),
-        [],
-      ) as string;
-      if (!(_ReflectApply(_SetHas, ALLOWED_CANVAS_FILTERS, [fnName]) as boolean)) {
-        throw new _RangeError(`${label}.filter function '${fnName}' is not allowed.`);
-      }
-      if (++fnCount > MAX_CANVAS_FILTER_FUNCTIONS) {
-        throw new _RangeError(`${label}.filter exceeds maximum function chain length (${MAX_CANVAS_FILTER_FUNCTIONS}).`);
-      }
-      // Scan balanced parentheses for the filter function argument list.
-      i++; // skip '('
-      const argStart = i;
-      let depth = 1;
-      while (i < len && depth > 0) {
-        const ch = _ReflectApply(_StringCharCodeAt, trimmed, [i]) as number;
-        if (ch === 0x28) {
-          depth++;
-          if (depth > 2) throw new _RangeError(`${label}.filter nested parentheses exceed limit.`);
-        } else if (ch === 0x29) {
-          depth--;
-          if (depth === 0) break;
-        }
-        i++;
-      }
-      if (depth !== 0) {
-        throw new _RangeError(`${label}.filter has unbalanced parentheses.`);
-      }
-      const argRaw = _ReflectApply(_StringTrim, _ReflectApply(_StringSlice, trimmed, [argStart, i]), []) as string;
-      i++; // skip ')'
-      if (_ReflectApply(_RegExpExec, CANVAS_DYNAMIC_CSS_FN_RE, [argRaw]) !== null) {
-        throw new _RangeError(`${label}.filter must not use dynamic CSS functions inside ${fnName}().`);
-      }
-      if (fnName === "blur") {
-        if (argRaw.length > 0) {
-          const px = parseCanvasAbsLengthPx(argRaw);
-          if (px === null || px < 0 || px > MAX_CANVAS_BLUR_PX) {
-            throw new _RangeError(`${label}.filter blur() radius must be an absolute length <= ${MAX_CANVAS_BLUR_PX}px.`);
-          }
-          totalBlurPx += px;
-          if (totalBlurPx > MAX_CANVAS_TOTAL_BLUR_PX) {
-            throw new _RangeError(`${label}.filter cumulative blur radius exceeds ${MAX_CANVAS_TOTAL_BLUR_PX}px.`);
-          }
-        }
-      } else if (fnName === "drop-shadow") {
-        // Strip at most one nested color function (e.g. `rgba(0, 0, 0, 0.5)`) so length tokens can be validated cleanly.
-        let flat = "";
-        let pDepth = 0;
-        let inColorFn = false;
-        let colorFnCount = 0;
-        for (let k = 0; k < argRaw.length; k++) {
-          const ch = _ReflectApply(_StringCharCodeAt, argRaw, [k]) as number;
-          if (ch === 0x28) {
-            pDepth++;
-            if (pDepth === 1) {
-              // Backtrack over the nested function identifier we just appended and verify it is an allowlisted CSS color function.
-              let cut = flat.length;
-              while (cut > 0) {
-                const fc = _ReflectApply(_StringCharCodeAt, flat, [cut - 1]) as number;
-                if ((fc >= 0x61 && fc <= 0x7a) || (fc >= 0x41 && fc <= 0x5a) || (fc >= 0x30 && fc <= 0x39) || fc === 0x2d) cut--;
-                else break;
-              }
-              const nestedFn = _ReflectApply(
-                _StringToLowerCase,
-                _ReflectApply(_StringSlice, flat, [cut, flat.length]),
-                [],
-              ) as string;
-              if (!nestedFn || !(_ReflectApply(_SetHas, ALLOWED_CANVAS_COLOR_FNS, [nestedFn]) as boolean)) {
-                throw new _RangeError(`${label}.filter drop-shadow() nested function '${nestedFn}' is not allowed.`);
-              }
-              flat = _ReflectApply(_StringSlice, flat, [0, cut]) as string;
-              inColorFn = true;
-              if (++colorFnCount > 1) {
-                throw new _RangeError(`${label}.filter drop-shadow() accepts at most one color function.`);
-              }
-            }
-          } else if (ch === 0x29) {
-            if (pDepth > 0) pDepth--;
-            if (pDepth === 0) {
-              inColorFn = false;
-              flat += " ";
-            }
-          } else if (!inColorFn) {
-            flat += _StringFromCharCode(ch);
-          }
-        }
-        const CANVAS_SIMPLE_COLOR_RE = /^(?:#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})|[a-z]+)$/i;
-        const lengths: number[] = [];
-        let nonLenTokens = 0;
-        let tPos = 0;
-        while (tPos < flat.length) {
-          while (tPos < flat.length && (_ReflectApply(_StringCharCodeAt, flat, [tPos]) as number) <= 0x20) tPos++;
-          if (tPos >= flat.length) break;
-          const tStart = tPos;
-          while (tPos < flat.length && (_ReflectApply(_StringCharCodeAt, flat, [tPos]) as number) > 0x20) tPos++;
-          const tok = _ReflectApply(_StringSlice, flat, [tStart, tPos]) as string;
-          const firstCh = _ReflectApply(_StringCharCodeAt, tok, [0]) as number;
-          const looksNumeric =
-            (firstCh >= 0x30 && firstCh <= 0x39) || firstCh === 0x2b || firstCh === 0x2d || firstCh === 0x2e;
-          if (looksNumeric) {
-            const px = parseCanvasAbsLengthPx(tok);
-            if (px === null) {
-              throw new _RangeError(`${label}.filter drop-shadow() requires absolute length units.`);
-            }
-            pushArr(lengths, px);
-          } else {
-            // Reject compound tokens such as `red+9999999px`, `#000+9999999px`, or `red.5px`
-            // where CSS Syntax §4.3.1 splits `<ident>`/`<hash>` from a following `<dimension>`.
-            if (_ReflectApply(_RegExpExec, CANVAS_SIMPLE_COLOR_RE, [tok]) === null) {
-              throw new _RangeError(`${label}.filter drop-shadow() has invalid color or length token.`);
-            }
-            nonLenTokens++;
-          }
-        }
-        if (lengths.length < 2 || lengths.length > 3 || nonLenTokens + colorFnCount > 1) {
-          throw new _RangeError(`${label}.filter drop-shadow() has invalid arguments.`);
-        }
-        if (
-          _MathAbs(lengths[0]) > MAX_CANVAS_SHADOW_OFFSET_PX ||
-          _MathAbs(lengths[1]) > MAX_CANVAS_SHADOW_OFFSET_PX
-        ) {
-          throw new _RangeError(`${label}.filter drop-shadow() offset exceeds ${MAX_CANVAS_SHADOW_OFFSET_PX}px.`);
-        }
-        if (lengths.length === 3) {
-          if (lengths[2] < 0 || lengths[2] > MAX_CANVAS_BLUR_PX) {
-            throw new _RangeError(`${label}.filter drop-shadow() blur radius must be <= ${MAX_CANVAS_BLUR_PX}px.`);
-          }
-          totalBlurPx += lengths[2];
-          if (totalBlurPx > MAX_CANVAS_TOTAL_BLUR_PX) {
-            throw new _RangeError(`${label}.filter cumulative blur radius exceeds ${MAX_CANVAS_TOTAL_BLUR_PX}px.`);
-          }
-        }
-      }
-    }
+    assertSafeCssFilterValue(raw, `${label}.filter`, false);
   };
+  const MAX_CANVAS_BLUR_PX = MAX_CSS_BLUR_PX;
   const wrapCanvas2dFilter = (proto: object, label: string): void => {
     const desc = _ObjectGetOwnPropertyDescriptor(proto, "filter");
     if (desc && desc.configurable !== false && typeof desc.set === "function") {
@@ -14204,7 +14548,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     if (_ReflectApply(_StringIndexOf, raw, ["/*"]) >= 0) {
       throw new _RangeError(`${label}.font must not contain CSS comments.`);
     }
-    if (_ReflectApply(_RegExpExec, CANVAS_DYNAMIC_CSS_FN_RE, [raw]) !== null) {
+    if (_ReflectApply(_RegExpExec, CSS_DYNAMIC_FN_RE, [raw]) !== null) {
       throw new _RangeError(`${label}.font must not contain dynamic CSS math/var functions.`);
     }
     // Tokenize unquoted CSS preamble (font-style / weight / size [/ line-height]) per CSS Syntax §4.3
@@ -14335,7 +14679,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       if (!_isFinite(num) || num < 0) {
         throw new _RangeError(`${label}.font contains an invalid font size.`);
       }
-      const absPx = parseCanvasAbsLengthPx(sizePart);
+      const absPx = parseCssAbsLengthPx(sizePart);
       if (absPx !== null) {
         if (absPx > MAX_CANVAS_FONT_PX) {
           throw new _RangeError(`${label}.font size (${absPx}px) exceeds maximum ${MAX_CANVAS_FONT_PX}px.`);

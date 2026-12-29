@@ -11,13 +11,25 @@
  * in the x-goog-api-key header, and redacted from every error.
  */
 import { execFileSync } from "node:child_process";
+import type { LookupAddress } from "node:dns";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { closeSync, constants, fstatSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { validateServiceBaseUrl } from "../shared/http.ts";
+import {
+  isInternalHost,
+  isInternalIp,
+  maxWireBytesForEncoding,
+  parseResponseContentEncoding,
+  readBoundedIncomingBody,
+} from "../shared/net.ts";
+import { readDiscovery } from "./bridge-client.ts";
 import { round } from "./dsp.ts";
 import { redact, redactSnippet, resolveRouterCredential } from "./ditto.ts";
-import { resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
+import { isPackagedBundledCli, resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
 import { simulatePhone } from "./phone.ts";
 import { applyFilters, butterworth } from "./spectrum.ts";
 import { MAX_WAV_SAMPLE_RATE, MIN_WAV_SAMPLE_RATE, encodeWav } from "./wav.ts";
@@ -327,9 +339,26 @@ async function readBoundedText(res: Response, maxBytes = MAX_API_RESPONSE_BYTES)
   return Buffer.concat(chunks, total).toString("utf8");
 }
 
-/** Validate OMNISYNTH_GEMINI_BASE: https anywhere, or http only on loopback, with no credentials, query, or fragment. */
+export const DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com";
+
+/** Validate OMNISYNTH_GEMINI_BASE: https on public hosts (or http/https on non-bridge loopback), ignored in packaged CLI mode. */
 export function validateGeminiBase(raw: string | undefined): string {
-  return validateServiceBaseUrl(raw || "https://generativelanguage.googleapis.com", "OMNISYNTH_GEMINI_BASE");
+  if (isPackagedBundledCli()) return DEFAULT_GEMINI_BASE;
+  const normalized = validateServiceBaseUrl(raw || DEFAULT_GEMINI_BASE, "OMNISYNTH_GEMINI_BASE");
+  const u = new URL(normalized);
+  const host = u.hostname.toLowerCase();
+  const isExplicitLoopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  if (!isExplicitLoopback && isInternalHost(host)) {
+    throw new Error("OMNISYNTH_GEMINI_BASE must not target private, link-local, or internal hosts");
+  }
+  if (isExplicitLoopback) {
+    const effectivePort = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
+    const bridgePort = readDiscovery()?.port;
+    if (bridgePort !== undefined && effectivePort === bridgePort) {
+      throw new Error("OMNISYNTH_GEMINI_BASE must not target OmniSynth's local bridge port");
+    }
+  }
+  return normalized;
 }
 
 function b64(data: Uint8Array): string {
@@ -425,7 +454,151 @@ export function readGeminiKey(keyFile?: string): string | undefined {
   return process.env.GEMINI_API_KEY?.trim() || undefined;
 }
 
-async function viaGemini(key: string, model: string, prompt: string, clips: Clip[]): Promise<{ text: string; usage?: unknown; model: string }> {
+type GeminiLookupFn = (hostname: string, opts: { all: true }) => Promise<LookupAddress[]>;
+type GeminiRequestFn = typeof httpsRequest;
+
+function isLoopbackLiteralIp(ip: string): boolean {
+  const bare = ip.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  if (bare === "::1" || bare === "0:0:0:0:0:0:0:1") return true;
+  if (/^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(bare)) return true;
+  if (bare.startsWith("::ffff:127.")) return true;
+  return false;
+}
+
+/**
+ * Resolve and validate the Gemini endpoint address(es) once, returning the pinned
+ * addresses to pass directly into the socket lookup callback (preventing DNS rebinding
+ * and private/link-local/loopback SSRF via public-looking hostnames).
+ */
+async function resolvePinnedGeminiAddresses(url: URL, lookupFn: GeminiLookupFn = dnsLookup): Promise<LookupAddress[]> {
+  const host = url.hostname.toLowerCase();
+  const bare = host.replace(/^\[|\]$/g, "");
+  if (bare === "127.0.0.1") return [{ address: "127.0.0.1", family: 4 }];
+  if (bare === "::1") return [{ address: "::1", family: 6 }];
+  const addresses = await lookupFn(bare, { all: true });
+  if (!addresses.length) {
+    throw new Error(`OMNISYNTH_GEMINI_BASE failed to resolve host "${bare}"`);
+  }
+  if (bare === "localhost") {
+    if (addresses.some((a) => !isLoopbackLiteralIp(a.address))) {
+      throw new Error("OMNISYNTH_GEMINI_BASE localhost resolved to a non-loopback IP address");
+    }
+    return addresses;
+  }
+  if (addresses.some((a) => isInternalIp(a.address))) {
+    throw new Error("OMNISYNTH_GEMINI_BASE resolved to a private, link-local, or internal IP address");
+  }
+  return addresses;
+}
+
+async function postPinnedGeminiJson(
+  urlStr: string,
+  key: string,
+  bodyJson: string,
+  opts: { lookup?: GeminiLookupFn; requestFn?: GeminiRequestFn; timeoutMs?: number } = {},
+): Promise<{ status: number; text: string }> {
+  const url = new URL(urlStr);
+  const pinnedAddresses = await resolvePinnedGeminiAddresses(url, opts.lookup);
+  const reqFn = opts.requestFn ?? (url.protocol === "https:" ? httpsRequest : httpRequest);
+  const bodyBuf = Buffer.from(bodyJson, "utf8");
+  const timeoutMs = opts.timeoutMs ?? 600_000;
+  return await new Promise<{ status: number; text: string }>((resolveReq, rejectReq) => {
+    let settled = false;
+    let activeRes: { destroy: (err?: Error) => void } | undefined;
+    let cleanupBody: (() => void) | undefined;
+    const done = (err: Error | null, result?: { status: number; text: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) rejectReq(err);
+      else resolveReq(result!);
+    };
+
+    const req = reqFn(
+      url,
+      {
+        method: "POST",
+        agent: false,
+        servername: url.protocol === "https:" ? url.hostname.replace(/^\[|\]$/g, "") : undefined,
+        headers: {
+          "x-goog-api-key": key,
+          "Content-Type": "application/json",
+          "Content-Length": String(bodyBuf.byteLength),
+          "Accept-Encoding": "gzip, deflate, br",
+        },
+        lookup: (_hostname, options, callback) => {
+          const family = typeof options === "object" && options ? options.family : typeof options === "number" ? options : 0;
+          const filtered = family === 4 || family === 6 ? pinnedAddresses.filter((a) => a.family === family) : pinnedAddresses;
+          const chosen = filtered.length ? filtered : pinnedAddresses;
+          if (typeof options === "object" && options?.all) {
+            (callback as (err: NodeJS.ErrnoException | null, addresses: LookupAddress[]) => void)(null, chosen);
+          } else {
+            callback(null, chosen[0].address, chosen[0].family);
+          }
+        },
+      },
+      (res) => {
+        activeRes = res;
+        const status = res.statusCode ?? 0;
+        if ((status >= 300 && status < 400) || (status >= 300 && res.headers.location)) {
+          res.destroy();
+          done(new Error(`Gemini endpoint redirected (HTTP ${status}); redirects are not allowed`));
+          return;
+        }
+        const encoding = parseResponseContentEncoding(res.headers["content-encoding"]);
+        if (encoding === "unsupported") {
+          res.destroy();
+          done(new Error("Gemini endpoint returned unsupported or stacked Content-Encoding"));
+          return;
+        }
+        const declaredLength = Number(res.headers["content-length"]);
+        const maxWireBytes = maxWireBytesForEncoding(MAX_API_RESPONSE_BYTES, encoding);
+        if (Number.isFinite(declaredLength) && declaredLength > maxWireBytes) {
+          res.destroy();
+          done(new Error(`API response exceeds maximum size of ${MAX_API_RESPONSE_BYTES} bytes`));
+          return;
+        }
+        readBoundedIncomingBody(res, {
+          encoding,
+          maxBytes: MAX_API_RESPONSE_BYTES,
+          makeSizeError: () => new Error(`API response exceeds maximum size of ${MAX_API_RESPONSE_BYTES} bytes`),
+          makeBudgetError: (e) => (e instanceof Error ? e : new Error(String(e))),
+          makePrematureCloseError: () => new Error("Gemini response stream closed prematurely"),
+          onCleanupHandle: (fn) => {
+            cleanupBody = fn;
+          },
+          onDone: (err, body) => {
+            if (err) {
+              done(err);
+              return;
+            }
+            done(null, { status, text: body!.toString("utf8") });
+          },
+        });
+      },
+    );
+
+    const timer = setTimeout(() => {
+      const err = new Error(`Gemini request timed out after ${timeoutMs} ms`);
+      err.name = "TimeoutError";
+      req.destroy(err);
+      activeRes?.destroy(err);
+      cleanupBody?.();
+      done(err);
+    }, timeoutMs);
+
+    req.on("error", (err) => done(err));
+    req.end(bodyBuf);
+  });
+}
+
+async function viaGemini(
+  key: string,
+  model: string,
+  prompt: string,
+  clips: Clip[],
+  opts: { fromKeyFile?: boolean; lookup?: GeminiLookupFn; requestFn?: GeminiRequestFn } = {},
+): Promise<{ text: string; usage?: unknown; model: string }> {
   let estimatedBytes = Buffer.byteLength(prompt, "utf8") + 1024;
   for (const c of clips) {
     estimatedBytes += Math.ceil(c.data.byteLength / 3) * 4 + Buffer.byteLength(c.description, "utf8") + 256;
@@ -440,21 +613,23 @@ async function viaGemini(key: string, model: string, prompt: string, clips: Clip
   const bodyJson = JSON.stringify(body);
   // The Gemini API caps inline requests at 20 MB; fail clearly instead of with an opaque 400.
   if (Buffer.byteLength(bodyJson, "utf8") > 19_000_000) throw new Error(`the clips are ${(Buffer.byteLength(bodyJson, "utf8") / 1e6).toFixed(1)} MB inline, over the Gemini API's ~20 MB request limit; use --max-seconds, or drop --compare/--with-phone`);
-  const base = validateGeminiBase(process.env.OMNISYNTH_GEMINI_BASE);
-  let res: Response;
+  const base = isPackagedBundledCli() ? DEFAULT_GEMINI_BASE : validateGeminiBase(process.env.OMNISYNTH_GEMINI_BASE);
+  if (opts.fromKeyFile && base !== DEFAULT_GEMINI_BASE) {
+    throw new Error("Refusing to send --key-file credential to a non-default OMNISYNTH_GEMINI_BASE. Unset OMNISYNTH_GEMINI_BASE to use the default Gemini API.");
+  }
+  let res: { status: number; text: string };
   try {
-    res = await fetch(`${base}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-      method: "POST",
-      headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
-      body: bodyJson,
-      redirect: "error",
-      signal: AbortSignal.timeout(600_000),
-    });
+    res = await postPinnedGeminiJson(
+      `${base}/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+      key,
+      bodyJson,
+      { lookup: opts.lookup, requestFn: opts.requestFn },
+    );
   } catch (error) {
     throw new Error(`Gemini request failed: ${redact((error as Error).message, key)}`);
   }
-  const text = await readBoundedText(res);
-  if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${redactSnippet(text, 500, key)}`);
+  const text = res.text;
+  if (res.status < 200 || res.status >= 300) throw new Error(`Gemini HTTP ${res.status}: ${redactSnippet(text, 500, key)}`);
   let j: { candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> }; finishReason?: string }>; usageMetadata?: unknown; promptFeedback?: unknown };
   try {
     j = JSON.parse(text) as typeof j;
@@ -481,6 +656,10 @@ export interface ListenOptions {
   via?: "auto" | "router" | "gemini";
   keyFile?: string;
   log?: (m: string) => void;
+  /** Optional DNS lookup override for deterministic testing of pinned Gemini resolution. */
+  geminiLookup?: GeminiLookupFn;
+  /** Optional HTTP/HTTPS request override for deterministic testing of pinned Gemini calls. */
+  geminiRequestFn?: GeminiRequestFn;
 }
 
 export async function listen(o: ListenOptions): Promise<ListenReport> {
@@ -511,7 +690,11 @@ export async function listen(o: ListenOptions): Promise<ListenReport> {
     const key = readGeminiKey(o.keyFile);
     if (!key) throw new Error(`${fallbackReason ? `Ditto Router could not take the audio (${fallbackReason}). ` : ""}Set GEMINI_API_KEY or pass --key-file to use the Gemini API directly.`);
     log(`listening with ${geminiModel} on the Gemini API…`);
-    reply = await viaGemini(key, geminiModel, prompt, o.clips);
+    reply = await viaGemini(key, geminiModel, prompt, o.clips, {
+      fromKeyFile: Boolean(o.keyFile),
+      lookup: o.geminiLookup,
+      requestFn: o.geminiRequestFn,
+    });
     used = "gemini";
   }
   const parsed = parseCritique(reply.text);

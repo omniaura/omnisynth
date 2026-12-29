@@ -130,7 +130,7 @@ export function agentEnvironment(base: NodeJS.ProcessEnv, instance: AgentInstanc
     const existingNoProxy = Object.entries(env).find(([k]) => k.toLowerCase() === "no_proxy")?.[1];
     const merged = appendLoopbackNoProxy(existingNoProxy);
     setEnvCaseInsensitive(env, "NO_PROXY", merged);
-    if (process.platform !== "win32") env.no_proxy = merged;
+    env.no_proxy = merged;
   }
   if (token) setEnvCaseInsensitive(env, TOKEN_ENV, token);
   return env;

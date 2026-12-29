@@ -29,6 +29,14 @@ export interface DeckHost {
   shape(): SongShape;
   bpm(): number;
   output(): Tone.Gain;
+  /** The master fader as a plain gain, for exports. */
+  level(): number;
+  /** The beat a stopped song will start from. */
+  cue(): number;
+  /** Move a waiting playhead back to its bar line. */
+  align(): void;
+  /** Called on each beat before anything sounds, so a loop can go back first. */
+  arrive(tick: number, time: number): void;
   sectionIndex(): number;
   playing(): boolean;
   play(countInBars: number): Promise<number>;
@@ -133,7 +141,15 @@ export class AudioDeck {
   private pulse: number | null = null;
   /** Transport tick of beat 0 of the song. Jumping to a section moves it. */
   private origin = 0;
+  /** Where beat 0 was before the last loop back, which is scheduled slightly before it is heard. */
+  private before: { until: number; origin: number } | null = null;
+  /** A transport tick on which the metronome falls. */
+  private anchor = 0;
+  private entry: number | null = null;
   private catchUp = false;
+  private startBeat = 0;
+  /** The playhead has jumped since playback began. */
+  private moved = false;
   private monitoring = false;
   private monitorSeq = 0;
   private input: { device: string; handle: Input } | null = null;
@@ -297,7 +313,7 @@ export class AudioDeck {
     pan.pan.value = track.pan;
     const gain = context.createGain();
     // The song's own output level, so the balance matches what was heard.
-    gain.gain.value = 10 ** (track.volume / 20) * 0.8;
+    gain.gain.value = 10 ** (track.volume / 20) * this.host.level();
     gain.connect(pan).connect(context.destination);
     // Once only: an export is one pass of the song, and what follows it is the ending.
     for (const clip of track.clips) this.voice(context, gain, clip, tempo.seconds(0, clip.start), 0);
@@ -317,25 +333,58 @@ export class AudioDeck {
 
   /** Song position in beats, wrapped to where the song repeats. While recording it keeps counting. */
   position(): number {
-    if (!this.host.playing()) return this.sectionStart();
+    if (!this.host.playing()) return this.host.cue();
     const transport = Tone.getTransport();
-    if (transport.state !== "started") return this.sectionStart();
-    const heard = Tone.getContext().currentTime;
-    const beat = (transport.getTicksAtTime(heard) - this.origin) / transport.PPQ;
-    if (beat < 0) return this.sectionStart();
+    if (transport.state !== "started") return this.startBeat;
+    const ticks = transport.getTicksAtTime(Tone.getContext().currentTime);
+    if (this.before && ticks >= this.before.until) this.before = null;
+    const beat = (ticks - (this.before ? this.before.origin : this.origin)) / transport.PPQ;
+    // The count-in, or the moment before the first beat is heard.
+    if (!this.before && beat < this.startBeat && !this.moved) return this.startBeat;
+    if (beat < 0) return this.startBeat;
     return this.pass ? beat : beat % this.lap();
   }
 
-  onPlay(): void {
+  /** The song starts `from` ticks into the bar that begins on `bar` beats. */
+  onPlay(bar = 0, from = 0): void {
     const transport = Tone.getTransport();
-    this.origin = Math.round(-this.sectionStart() * transport.PPQ);
+    this.origin = Math.round(-bar * transport.PPQ);
+    this.startBeat = bar + from / transport.PPQ;
+    this.moved = false;
+    this.before = null;
     this.catchUp = true;
+    this.pulseFrom(0);
+    const into = from % transport.PPQ;
+    // Between two beats: pick up recordings now, not at the next beat.
+    if (into) this.entry = transport.scheduleOnce((time) => { this.entry = null; this.beat(time, 1 - into / transport.PPQ); }, `${from}i`);
+  }
+
+  private pulseFrom(tick: number): void {
+    const transport = Tone.getTransport();
     if (this.pulse !== null) transport.clear(this.pulse);
-    this.pulse = transport.scheduleRepeat((time) => this.beat(time), "4n", 0);
+    this.anchor = tick;
+    this.pulse = transport.scheduleRepeat((time) => this.beat(time), "4n", tick ? `${tick}i` : 0);
+  }
+
+  /** A loop went back to `beat` at `tick`, which is heard at `time`. */
+  onTurn(tick: number, time: number, beat: number): void {
+    const { PPQ } = Tone.getTransport();
+    this.before = { until: tick, origin: this.origin };
+    this.origin = Math.round(tick - beat * PPQ);
+    this.moved = true;
+    this.silence(time);
+    this.catchUp = true;
+    // A loop of an odd number of eighths ends between two beats. Count from its start again.
+    if ((tick - this.anchor) % PPQ) {
+      this.pulseFrom(tick + PPQ);
+      this.beat(time);
+    }
   }
 
   onJump(nextTick: number): void {
     if (!this.host.playing()) return;
+    this.moved = true;
+    this.before = null;
     this.origin = Math.round(nextTick - this.sectionStart() * Tone.getTransport().PPQ);
     this.reschedule();
   }
@@ -343,15 +392,16 @@ export class AudioDeck {
   onStop(): void {
     this.silence();
     if (this.pulse !== null) Tone.getTransport().clear(this.pulse);
-    this.pulse = null;
+    if (this.entry !== null) Tone.getTransport().clear(this.entry);
+    this.pulse = this.entry = null;
     if (this.pass) void this.finish();
     // Count-in clicks are already queued on the click itself.
     this.click?.dispose();
     this.click = null;
   }
 
-  private silence(): void {
-    for (const source of this.sources) { try { source.stop(); } catch { /* not started */ } }
+  private silence(time?: number): void {
+    for (const source of this.sources) { try { source.stop(time); } catch { /* not started */ } }
     this.sources.clear();
   }
 
@@ -361,21 +411,24 @@ export class AudioDeck {
     this.catchUp = true;
   }
 
-  private beat(time: number): void {
+  /** `span` is how much of a beat is left to schedule. */
+  private beat(time: number, span = 1): void {
     const transport = Tone.getTransport();
-    const absolute = (Math.round(transport.getTicksAtTime(time)) - this.origin) / transport.PPQ;
+    const tick = Math.round(transport.getTicksAtTime(time));
+    this.host.arrive(tick, time);
+    const absolute = (tick - this.origin) / transport.PPQ;
     if (absolute < 0) return;
     const lap = this.pass ? Infinity : this.lap();
     const beat = lap === Infinity ? absolute : absolute % lap;
     const seconds = 60 / transport.bpm.value;
     const tempo = this.catchUp ? this.tempo() : null;
-    if (this.metronome || this.pass) this.tick(time, absolute);
+    if (span === 1 && (this.metronome || this.pass)) this.tick(time, absolute);
     for (const track of this.tracks) {
       // The part being recorded over stays quiet so the performer hears only themselves.
       if (track.id === this.pass?.track) continue;
       for (const clip of track.clips) {
         const ahead = clip.start - beat;
-        if (ahead >= 0 && ahead < 1) this.start(track, clip, time + ahead * seconds, 0);
+        if (ahead >= 0 && ahead < span) this.start(track, clip, time + ahead * seconds, 0);
         else if (tempo && ahead < 0) {
           const skip = tempo.seconds(clip.start, beat);
           if (skip < clip.duration) this.start(track, clip, time, skip);
@@ -560,11 +613,13 @@ export class AudioDeck {
     }
     input.monitor(this.monitoring);
     if (this.host.playing()) this.host.stop();
+    // The count-in leads to a bar line.
+    this.host.align();
     input.record();
     const project = this.keeper?.project();
     const pass: Pass = {
       id: newId("take"), createdAt: Date.now(), project: project?.id ?? "", projectName: project?.name ?? "",
-      track: id, trackName: currentTrack.name, start: this.sectionStart(), musicStart: Infinity, generation,
+      track: id, trackName: currentTrack.name, start: this.host.cue(), musicStart: Infinity, generation,
     };
     this.pass = pass;
     this.handled.add(pass.id);

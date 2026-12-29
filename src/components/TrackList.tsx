@@ -1,6 +1,7 @@
 import FxChain from "./FxChain";
 import { editTone } from "../lib/tone-history";
 import { projectHistory } from "../lib/history";
+import { attempt } from "../lib/transport";
 import { For, Show, createEffect, createSignal, onCleanup, onMount } from "solid-js";
 import { engine, type TrackState } from "../engine/engine";
 import { store } from "../stores/app";
@@ -252,6 +253,7 @@ function TrackRow(props: { track: TrackState; index: number }) {
           <Menu label={`More for ${props.track.name}`} align="end" class="btn-icon small" trigger={<Icon name="more" size={16} />}>
             <div class="menu-note">{props.track.pattern.notes.length} steps of {props.track.pattern.subdivision}</div>
             <MenuItem disabled={projectHistory.busy()} onClick={openEditor}>Edit pattern as JSON</MenuItem>
+            <MenuItem disabled={projectHistory.busy()} onClick={() => attempt(() => editTone(() => engine.duplicateTrack(props.track.id)))} testid={`duplicate-${props.track.id}`}>Duplicate track</MenuItem>
             <MenuItem danger disabled={projectHistory.busy()} onClick={() => editTone(() => engine.removeTrack(props.track.id))}>Remove track</MenuItem>
           </Menu>
         </div>
@@ -294,6 +296,15 @@ export default function TrackList() {
   const song = store.song;
   const [showMaster, setShowMaster] = createSignal(false);
 
+  function setMaster(db: number, group?: object): void {
+    attempt(async () => {
+      projectHistory.check();
+      if (!engine.ready) await engine.init(false);
+      const before = engine.masterVolume();
+      projectHistory.record(before, engine.setMasterVolume(db), (value) => { engine.setMasterVolume(value); }, group);
+    });
+  }
+
   async function openMaster(): Promise<void> {
     await engine.init(false);
     setShowMaster(!showMaster());
@@ -313,6 +324,10 @@ export default function TrackList() {
         <h2>Tracks</h2>
         <span class="muted">{song.tracks.length}</span>
         <div class="spacer" />
+        <label class="master-volume" title={`Master volume: ${song.masterVolume.toFixed(1)} dB. Double-click for 0.`}><span>Master</span>
+          <input type="range" class="fader" min="-40" max="5" step="0.5" aria-label="Master volume" value={song.masterVolume} disabled={projectHistory.busy()}
+            onInput={(event) => setMaster(event.currentTarget.valueAsNumber, event.currentTarget)} onDblClick={() => setMaster(0)} data-testid="master-volume" />
+        </label>
         <button class="btn-ghost small" aria-expanded={showMaster()} onClick={() => void openMaster()} data-testid="fx-toggle-master">
           Master fx{song.masterFx.length ? ` ${song.masterFx.length}` : ""}
         </button>

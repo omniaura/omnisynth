@@ -1,7 +1,7 @@
 import { createSignal } from "solid-js";
-import { engine } from "../engine/engine";
 import { strudel } from "../engine/strudel";
 import { projectHistory } from "../lib/history";
+import { attempt, commitTempo, tap } from "../lib/transport";
 import { store } from "../stores/app";
 
 const MIN = 40;
@@ -18,13 +18,7 @@ export default function TempoControl() {
 
   function commit(value: number): void {
     if (disabled() || !Number.isFinite(value) || value < MIN || value > MAX) return;
-    if (strudel.selected() === "strudel") {
-      void strudel.setTempo(value).catch((error: Error) => store.showToast(error.message));
-    } else {
-      const previous = engine.bpm;
-      store.setToneBpm(value);
-      projectHistory.record(previous, engine.bpm, store.setToneBpm);
-    }
+    attempt(() => commitTempo(value));
   }
 
   function finish(event: PointerEvent, apply: boolean): void {
@@ -32,6 +26,7 @@ export default function TempoControl() {
     const value = preview();
     drag = undefined;
     if (apply && value !== undefined) commit(value);
+    else if (apply) tap();
     setPreview(undefined);
   }
 
@@ -45,7 +40,7 @@ export default function TempoControl() {
 
   return (
     <label class="field tempo-field"
-      title="Type a tempo or drag the BPM label. Right or up increases BPM."
+      title="Type a tempo, drag the BPM label, or tap it in time (T). Right or up increases BPM."
       onPointerDown={(event) => {
         if (disabled() || event.button !== 0 || event.target instanceof HTMLInputElement) return;
         event.preventDefault();

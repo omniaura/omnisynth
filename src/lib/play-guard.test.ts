@@ -11,7 +11,7 @@ test("shouldRevealUntrustedStrudel blocks hidden untrusted Strudel playback in S
   assert.equal(shouldRevealUntrustedStrudel({ selected: "tone", isUntrustedDraft: true, mode: "simple" }), false);
 
   const playSrc = readFileSync(join(process.cwd(), "src", "components", "Play.tsx"), "utf8");
-  const appSrc = readFileSync(join(process.cwd(), "src", "App.tsx"), "utf8");
+  const transportSrc = readFileSync(join(process.cwd(), "src", "lib", "transport.ts"), "utf8");
   assert.ok(playSrc.includes("shouldRevealUntrustedStrudel("), "Play.tsx must guard untrusted Strudel playback");
-  assert.ok(appSrc.includes("shouldRevealUntrustedStrudel("), "App.tsx Spacebar handler must guard untrusted Strudel playback");
+  assert.ok(transportSrc.includes("shouldRevealUntrustedStrudel("), "the shared play action (Space and the Play button) must guard untrusted Strudel playback");
 });

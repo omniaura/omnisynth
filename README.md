@@ -140,6 +140,22 @@ Transcripts and drafts live in local app storage. They stay out of project
 files, links and Ditto Files. Sending a prompt still sends context from that
 conversation to your chosen model provider. Chat sync is off.
 
+## Studio transport
+
+The top bar has back to start, one bar back and forward, stop, play or pause,
+record, loop and metronome, then the playhead as bar, beat and time. Click the
+ruler above the tracks to move the playhead, or drag across it to loop those bars.
+Tap the BPM label in time to set the tempo.
+
+| Key | Action | Key | Action |
+| --- | --- | --- | --- |
+| Space | Play or pause | R | Record |
+| Enter | Back to start | L | Loop |
+| , and . | One bar back or forward | K | Metronome |
+| F | Full-screen visuals | T | Tap tempo |
+
+The Producer and `omnisynth call` can do the same: see [the CLI](docs/CLI.md).
+
 ## Producer shortcuts
 
 Enter or Cmd/Ctrl+Enter sends. Shift+Enter adds a line. Paste text or a

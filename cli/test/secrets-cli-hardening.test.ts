@@ -1461,15 +1461,19 @@ test("redactSecrets/redactSecretsDeep cover Basic auth, JSON keys, URL userinfo,
 
   // 1. Expanded redactSecrets patterns + benign musical key preservation (short and longer names).
   const queryCredKey = ["credKey", "9876543210"].join("");
+  const queryShortDigitKey = ["abc", "123", "xy"].join("");
+  const queryPctKey = ["dG9r", "%2B", "ZW4xMjM0NTY3OA"].join("");
   const sample = [
     `Authorization: Basic ${basicTok}`,
     JSON.stringify({ "x-goog-api-key": googKey, api_key: apiKey, access_token: queryTok, key: "C minor" }),
     `https://alice:${urlPass}@proxy.example.com/v1?api_key=${apiKey}&token=${queryTok}&key=Am`,
     `https://docs.example.com/scales?key=F-sharp-minor&alt=1`,
     `https://api.example.com/v1?key=${queryCredKey}`,
+    `https://api.example.com/v1?key=${queryShortDigitKey}`,
+    `https://api.example.com/v1?key=${queryPctKey}`,
   ].join("\n");
   const redacted = redactSecrets(sample);
-  for (const secret of [basicTok, apiKey, googKey, queryTok, urlPass, queryCredKey]) {
+  for (const secret of [basicTok, apiKey, googKey, queryTok, urlPass, queryCredKey, queryShortDigitKey, queryPctKey]) {
     assert.equal(redacted.includes(secret), false, `redactSecrets leaked ${secret.slice(0, 6)}... in: ${redacted}`);
   }
   assert.match(redacted, /"key":"C minor"/, "benign JSON musical key must be preserved");

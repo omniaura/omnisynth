@@ -21,9 +21,9 @@ export function redactSecrets(text: string, ...keys: Array<string | undefined>):
     .replace(/(https?:\/\/)([^/\s@"'<>]+):([^/\s@"'<>]+)@/gi, "$1[redacted]@")
     .replace(/([?&](?:api[-_]?key|access_token|refresh_token|auth_token|token|client_secret|secret)=)[^&#\s"'<>]{8,}/gi, "$1[redacted]")
     // For bare `key=` query params, avoid corrupting musical keys like `?key=Am` or `?key=F-sharp-minor`:
-    // redact only credential-shaped values (known key prefixes, >=12 chars containing a digit, or >=24 unbroken alphanumeric/token chars).
+    // redact only credential-shaped values (known key prefixes, >=8 chars containing a digit, or >=24 unbroken token chars, including percent escapes).
     .replace(
-      /([?&]key=)(?:AIza[0-9A-Za-z_-]{16,}|(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{12,}|[A-Za-z0-9+/=]{24,})/g,
+      /([?&]key=)(?:AIza[0-9A-Za-z_-]{16,}|(?=[A-Za-z0-9._~+/=%-]*\d)[A-Za-z0-9._~+/=%-]{8,}|[A-Za-z0-9+/=%]{24,})/g,
       "$1[redacted]",
     )
     .replace(/\b(?:ditto|sk|or|dk|ek|rk|pk)[-_][A-Za-z0-9_-]{12,}\b/g, "[redacted]")

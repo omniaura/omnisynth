@@ -1368,6 +1368,79 @@ test("OMNISYNTH_GEMINI_BASE blocks packaged override, internal/metadata hosts, b
       },
     );
     assert.equal(attackerHits, 0, "--key-file must never reach a non-default OMNISYNTH_GEMINI_BASE");
+
+    // 5. Public-looking hostname resolving to any internal/private/loopback IP is rejected before any socket/request opens,
+    //    and a public IP resolution is pinned into the request's lookup callback without a second DNS lookup.
+    const envFakeKey = ["AIza", "SyDnsPinTest", "0123456789abcdef"].join("");
+    process.env.OMNISYNTH_GEMINI_BASE = "https://rebind.example.com";
+    process.env.GEMINI_API_KEY = envFakeKey;
+    for (const badAddrs of [
+      [{ address: "169.254.169.254", family: 4 as const }],
+      [{ address: "127.0.0.1", family: 4 as const }],
+      [{ address: "93.184.216.34", family: 4 as const }, { address: "10.0.0.5", family: 4 as const }],
+      [{ address: "fe80::1", family: 6 as const }],
+    ]) {
+      let reqCalls = 0;
+      await assert.rejects(
+        listen({
+          file: "x.wav",
+          durationSec: 0.025,
+          clips: [clip],
+          via: "gemini",
+          geminiLookup: async () => badAddrs,
+          geminiRequestFn: (() => {
+            reqCalls++;
+            throw new Error("should never be called");
+          }) as never,
+        }),
+        (err: Error) => {
+          assert.match(err.message, /private, link-local, or internal IP/i);
+          assert.equal(err.message.includes(envFakeKey), false, "error must not leak GEMINI_API_KEY");
+          return true;
+        },
+      );
+      assert.equal(reqCalls, 0, `no request may be issued when DNS returns ${JSON.stringify(badAddrs)}`);
+    }
+
+    const { EventEmitter } = await import("node:events");
+    let lookupCalls = 0;
+    let pinnedIpSeen = "";
+    const okReply = await listen({
+      file: "x.wav",
+      durationSec: 0.025,
+      clips: [clip],
+      via: "gemini",
+      geminiLookup: async () => {
+        lookupCalls++;
+        return [{ address: "93.184.216.34", family: 4 }];
+      },
+      geminiRequestFn: ((_url: unknown, reqOpts: { lookup?: (h: string, o: unknown, cb: (e: null, a: string, f: number) => void) => void }, onRes: (res: unknown) => void) => {
+        reqOpts.lookup?.("rebind.example.com", { family: 4 }, (_err, addr) => {
+          pinnedIpSeen = addr;
+        });
+        const req = Object.assign(new EventEmitter(), {
+          destroy() {},
+          end() {
+            const body = Buffer.from(JSON.stringify({ candidates: [{ content: { parts: [{ text: "ok" }] } }] }));
+            const res = Object.assign(new EventEmitter(), {
+              statusCode: 200,
+              headers: { "content-type": "application/json", "content-length": String(body.length) },
+              destroyed: false,
+              pause() {},
+              resume() {},
+              destroy() { this.destroyed = true; },
+            });
+            onRes(res);
+            res.emit("data", body);
+            res.emit("end");
+          },
+        });
+        return req;
+      }) as never,
+    });
+    assert.equal(okReply.ok, true);
+    assert.equal(lookupCalls, 1, "DNS lookup must run exactly once (pinned, no second lookup)");
+    assert.equal(pinnedIpSeen, "93.184.216.34", "request must connect using the pre-validated pinned IP");
   } finally {
     if (prevPackaged === undefined) delete g[PACKAGED_SYM];
     else g[PACKAGED_SYM] = prevPackaged;
@@ -1386,28 +1459,45 @@ test("redactSecrets/redactSecretsDeep cover Basic auth, JSON keys, URL userinfo,
   const queryTok = ["tok_", "querySecret987654321"].join("");
   const urlPass = ["p4ss", "wordSecret999"].join("");
 
-  // 1. Expanded redactSecrets patterns + benign musical key preservation.
+  // 1. Expanded redactSecrets patterns + benign musical key preservation (short and longer names).
+  const queryCredKey = ["credKey", "9876543210"].join("");
   const sample = [
     `Authorization: Basic ${basicTok}`,
     JSON.stringify({ "x-goog-api-key": googKey, api_key: apiKey, access_token: queryTok, key: "C minor" }),
     `https://alice:${urlPass}@proxy.example.com/v1?api_key=${apiKey}&token=${queryTok}&key=Am`,
+    `https://docs.example.com/scales?key=F-sharp-minor&alt=1`,
+    `https://api.example.com/v1?key=${queryCredKey}`,
   ].join("\n");
   const redacted = redactSecrets(sample);
-  for (const secret of [basicTok, apiKey, googKey, queryTok, urlPass]) {
+  for (const secret of [basicTok, apiKey, googKey, queryTok, urlPass, queryCredKey]) {
     assert.equal(redacted.includes(secret), false, `redactSecrets leaked ${secret.slice(0, 6)}... in: ${redacted}`);
   }
   assert.match(redacted, /"key":"C minor"/, "benign JSON musical key must be preserved");
   assert.match(redacted, /key=Am/, "benign short musical key query param must be preserved");
+  assert.match(redacted, /key=F-sharp-minor/, "benign longer musical key query param must be preserved");
 
-  // 2. redactSecretsDeep handles nested objects, arrays, and cycles safely.
+  // 2. redactSecretsDeep handles nested objects, secret-named keys with non-pattern values, arrays, and cycles safely.
   const cyclic: Record<string, unknown> = {
-    nested: [{ header: `Basic ${basicTok}`, url: `https://u:${urlPass}@host/p?token=${queryTok}` }],
+    client_secret: "short-tok",
+    access_token: "opaque123",
+    key: "F-sharp-minor",
+    nested: [{ header: `Basic ${basicTok}`, url: `https://u:${urlPass}@host/p?token=${queryTok}`, password: "pw" }],
   };
   cyclic.self = cyclic;
-  const deepOut = redactSecretsDeep(cyclic) as { nested: Array<{ header: string; url: string }>; self: unknown };
+  const deepOut = redactSecretsDeep(cyclic) as {
+    client_secret: string;
+    access_token: string;
+    key: string;
+    nested: Array<{ header: string; url: string; password: string }>;
+    self: unknown;
+  };
+  assert.equal(deepOut.client_secret, "[redacted]");
+  assert.equal(deepOut.access_token, "[redacted]");
+  assert.equal(deepOut.key, "F-sharp-minor", "musical key property must not be redacted");
   assert.equal(deepOut.nested[0].header.includes(basicTok), false);
   assert.equal(deepOut.nested[0].url.includes(urlPass), false);
   assert.equal(deepOut.nested[0].url.includes(queryTok), false);
+  assert.equal(deepOut.nested[0].password, "[redacted]");
   assert.equal(deepOut.self, "[circular]");
 
   // 3. bridgeCall / bridgeState / bridgeGenerate redact secrets echoed in bridge JSON bodies.
@@ -1460,6 +1550,8 @@ test("redactSecrets/redactSecretsDeep cover Basic auth, JSON keys, URL userinfo,
   assert.match(mainSrc, /redactSecretsDeep\(error\.payload\)/);
   assert.match(mainSrc, /detail:\s*safeDetail/);
   const composeSrc = readFileSync(resolve(process.cwd(), "cli", "compose.ts"), "utf8");
+  assert.match(composeSrc, /const safeRenderErr = redactSecrets\(String\(rendered\.error \?\? "unknown error"\)\)/);
+  assert.match(composeSrc, /report\.render = \{\s*\.\.\.rendered,\s*error: safeRenderErr,/);
   assert.match(composeSrc, /const safeErr = redactSecrets\(\(error as Error\)\.message\)/);
   assert.match(composeSrc, /report\.render = \{ ok: false, error: safeErr \}/);
   assert.match(composeSrc, /report\.remembered = \{ error: sanitizeCliText\(redactSecrets\(\(error as Error\)\.message\), 512\) \}/);

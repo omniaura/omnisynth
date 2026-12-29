@@ -184,7 +184,7 @@ export function stripDirectiveMix(code: string): string {
     return out.replace(/(?:^|[ \t])\/\/[ \t]*@mix[ \t]+[^\r\n]*/gm, "");
   };
   let cur = code;
-  for (let pass = 0; pass < 8; pass++) {
+  for (;;) {
     const next = stripOnce(cur);
     if (next === cur) break;
     cur = next;

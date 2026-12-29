@@ -3518,13 +3518,15 @@ test("safeJsonStringify escapes BiDi/LS/PS controls, listen --save sanitizes hea
 test("stripDirectiveMix removes line, block, and nested @mix directives in linear time and compose strips @mix before checks/renders/saves", async () => {
   const { stripDirectiveMix } = await import("../mixchain.ts");
 
-  // 1. Line, trailing, multiline block, and nested comment reconstruction attempts are all stripped.
+  // 1. Line, trailing, multiline block, and deeply nested (>8 passes) reconstruction attempts are all stripped.
+  const deepNestedBlock = `${"/* @mi".repeat(16)}/* @mix {"master":{"monoBelow":120}} */${'x {"master":{"monoBelow":120}} */'.repeat(16)}\ns("bd")`;
   const samples = [
     '// @mix {"orbits":{"0":{"gain":2},"1":{"gain":2}}}\ns("bd sd")',
     's("bd sd") // @mix {"master":{"monoBelow":150}}',
     '/* @mix {\n  "orbits": {"0": {"gain": 1}, "1": {"gain": 1}}\n} */\ns("bd")',
     '/* /* @mix {"master":{"monoBelow":120}} */ */\ns("hh")',
     '//@mix {"master":{"hpf":40}}\n/*@mix {"master":{"lpf":12000}}*/\ns("cp")',
+    deepNestedBlock,
   ];
   for (const code of samples) {
     const stripped = stripDirectiveMix(code);

@@ -430,11 +430,18 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
       try {
         const input = isStrudel ? { kind: "strudel" as const, code: written, source: opts.out } : { kind: "tone" as const, song: JSON.parse(written) as SongFile, source: opts.out };
         const rendered = await renderInput(input, { out: opts.render, seconds: opts.seconds, seed: opts.seed, host, samples: banksFor(written), normalize: opts.normalize ?? -14, fadeOut: Math.min(4, opts.seconds / 10) });
-        report.render = rendered;
-        if (rendered.ok) report.analyze = analyzeFile(opts.render, 2);
-        else {
+        if (rendered.ok) {
+          report.render = rendered;
+          report.analyze = analyzeFile(opts.render, 2);
+        } else {
+          const safeRenderErr = redactSecrets(String(rendered.error ?? "unknown error"));
+          report.render = {
+            ...rendered,
+            error: safeRenderErr,
+            ...(rendered.logs ? { logs: rendered.logs.map((l) => redactSecrets(l)) } : {}),
+          };
           report.ok = false;
-          report.error = `render failed: ${redactSecrets(String(rendered.error ?? "unknown error"))}`;
+          report.error = `render failed: ${safeRenderErr}`;
         }
       } catch (error) {
         // The composed file is already written; return the report with the failure instead of throwing.

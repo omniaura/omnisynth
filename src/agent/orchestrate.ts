@@ -149,7 +149,7 @@ export const editsMusic = (name: string): boolean => !READ_ONLY_TOOL.test(name) 
 
 const RETRY_MS = [3000, 12000];
 /** The service refused before answering, and said it will be back. */
-export const isPassingFault = (error: unknown): boolean => /^\S+(?: \S+)?: HTTP (?:502|503|529)\b/.test(errorMessage(error));
+export const isPassingFault = (error: unknown): boolean => ["502", "503", "529"].includes(/: HTTP (\d{3})\b/.exec(errorMessage(error))?.[1] ?? "");
 
 /**
  * Tools withheld from external jobs (`omnisynth://generate` deep links and bridge `/generate`)

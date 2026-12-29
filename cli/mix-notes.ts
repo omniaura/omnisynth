@@ -4,6 +4,7 @@
  * for a person or a careful agent; this is short enough to hand back to the
  * producer in the middle of a run. Same input, same notes.
  */
+import { sanitizeCliText } from "../shared/sanitize.ts";
 import { round } from "./dsp.ts";
 import { loudnessStats, spectralFrames, thirdOctaveLtas, tilt } from "./spectrum.ts";
 
@@ -76,8 +77,8 @@ export function mixNotes(channels: Float32Array[], sampleRate: number, parts: Pa
   };
   const whole = between(0, 20_000) || 1e-12;
   const body = between(250, 2000) || 1e-12;
-  // A low sample rate has no top band to measure, which is not the same as a silent one.
-  const topDb = sampleRate > 10_000 ? round(db(between(5000, 20_000) / body), 1) : null;
+  // A low sample rate has only part of the top band, or none, which is not the same as a silent one.
+  const topDb = sampleRate >= 40_000 ? round(db(between(5000, 20_000) / body), 1) : null;
   const presenceDb = round(db(between(2000, 5000) / body), 1);
   const rumble = between(0, 20) / whole;
   const shape = tilt(thirdOctaveLtas(frames));
@@ -192,6 +193,6 @@ export function readPartLevels(raw: unknown): PartLevel[] {
     const part = item as Partial<PartLevel> | null;
     if (!part || typeof part.id !== "string" || !Array.isArray(part.power) || part.power.length !== 5) return [];
     const power = part.power.map((value) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0)) as PartLevel["power"];
-    return [{ id: part.id.slice(0, 64), power, peak: typeof part.peak === "number" && Number.isFinite(part.peak) ? Math.max(0, part.peak) : 0 }];
+    return [{ id: sanitizeCliText(part.id, 64), power, peak: typeof part.peak === "number" && Number.isFinite(part.peak) ? Math.max(0, part.peak) : 0 }];
   });
 }

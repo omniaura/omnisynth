@@ -64,6 +64,15 @@ test("part levels from the render page are checked before use", () => {
   assert.deepEqual(readPartLevels([{ id: "a", power: [1, NaN, -3, 2, 1], peak: Infinity }]), [{ id: "a", power: [1, 0, 0, 2, 1], peak: 0 }]);
 });
 
+test("a part name cannot carry terminal codes", () => {
+  assert.equal(readPartLevels([{ id: "a\u001b[2Jb", power: [0, 0, 0, 0, 0], peak: 0 }])[0].id.includes("\u001b"), false);
+});
+
+test("a sample rate with only part of the top band does not judge it", () => {
+  assert.equal(mixNotes([body, body], 11_025).topDb, null);
+  assert.notEqual(mixNotes([body, body], 44_100).topDb, null);
+});
+
 test("a sample rate with no top band says so instead of calling the mix dull", () => {
   const notes = mixNotes([body, body], 8000);
   assert.equal(notes.topDb, null);

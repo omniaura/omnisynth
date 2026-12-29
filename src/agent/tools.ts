@@ -833,7 +833,7 @@ function arrangeParts(plan: Record<string, unknown>): string {
     const playing = new Set((parts as unknown[]).map(String));
     for (const track of tracks) {
       const own = section.trackPatterns[track];
-      const silent = own?.every((step) => step.rest || (!step.hit && !step.note));
+      const silent = own?.every((step) => step.rest || step.prob === 0 || (!step.hit && !step.note));
       let steps: Step[];
       if (!playing.has(track)) {
         if (silent) continue;

@@ -6282,6 +6282,134 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
   const guardedDynamicCollections = new _WeakSet<object>();
   const activeDynamicCollections = new _Set<object>();
   const MAX_DYNAMIC_HOST_COLLECTIONS = 512;
+  // Guard WebIDL/Blink platform object instances (especially `CSSStyleDeclaration` and its
+  // Chromium sub-interfaces such as `CSSStyleProperties` / `CSSFontFaceDescriptors`, plus DOM,
+  // Canvas, WebGL, and Web Audio objects) against prototype-chain reparenting via
+  // `Object.setPrototypeOf`, `Reflect.setPrototypeOf`, or `Object.prototype.__proto__`.
+  // Stripping `el.style`'s prototype removes the non-configurable JS accessor guards installed
+  // by `installGraphicsAllocationGuards()` and falls through directly to Blink's instance-level
+  // `NamedPropertySetter` C++ interceptor. Also track Proxies wrapping guarded platform objects
+  // so a forged `getPrototypeOf` trap cannot forward `[[SetPrototypeOf]]` to the target.
+  const guardedPlatformProtos = new _Set<object>();
+  const proxiedGuardedPlatformInstances = new _WeakSet<object>();
+  const cssDeclCtor = target.CSSStyleDeclaration as (({ prototype?: object } & Record<string, unknown>) | undefined);
+  const cssDeclProto =
+    cssDeclCtor && (typeof cssDeclCtor === "function" || typeof cssDeclCtor === "object")
+      ? (cssDeclCtor as { prototype?: object }).prototype
+      : undefined;
+  const cssDeclCssTextGet =
+    cssDeclProto && typeof cssDeclProto === "object"
+      ? _ObjectGetOwnPropertyDescriptor(cssDeclProto, "cssText")?.get
+      : undefined;
+  const nodeCtor = target.Node as (({ prototype?: object } & Record<string, unknown>) | undefined);
+  const nodeProto =
+    nodeCtor && (typeof nodeCtor === "function" || typeof nodeCtor === "object")
+      ? (nodeCtor as { prototype?: object }).prototype
+      : undefined;
+  const nodeTypeGet =
+    nodeProto && typeof nodeProto === "object"
+      ? _ObjectGetOwnPropertyDescriptor(nodeProto, "nodeType")?.get
+      : undefined;
+  const recordGuardedPlatformProto = (proto: unknown): void => {
+    if (!isNonNullObject(proto)) return;
+    if (proto === targetObjectProto || proto === _ObjectProto) return;
+    _ReflectApply(_SetAdd, guardedPlatformProtos, [proto]);
+  };
+  const GUARDED_PLATFORM_CTOR_NAMES = [
+    "CSSStyleDeclaration",
+    "CSSStyleProperties",
+    "CSSFontFaceDescriptors",
+    "CSSPositionTryDescriptors",
+    "CSSPageDescriptors",
+    "CSSMarginDescriptors",
+    "CSSFunctionDescriptors",
+    "Node",
+    "Element",
+    "HTMLElement",
+    "SVGElement",
+    "CharacterData",
+    "Text",
+    "CDATASection",
+    "HTMLStyleElement",
+    "HTMLImageElement",
+    "HTMLCanvasElement",
+    "Document",
+    "DocumentFragment",
+    "ShadowRoot",
+    "CSSStyleSheet",
+    "CSSRule",
+    "StylePropertyMapReadOnly",
+    "StylePropertyMap",
+    "Range",
+    "Selection",
+    "Animation",
+    "KeyframeEffect",
+    "OffscreenCanvas",
+    "CanvasRenderingContext2D",
+    "OffscreenCanvasRenderingContext2D",
+    "WebGLRenderingContext",
+    "WebGL2RenderingContext",
+    "ImageData",
+    "ImageBitmap",
+    "Path2D",
+    "BaseAudioContext",
+    "AudioContext",
+    "OfflineAudioContext",
+    "AudioNode",
+    "AudioParam",
+    "AudioBuffer",
+    "AudioWorklet",
+    "AudioWorkletNode",
+    "Worklet",
+    "XMLHttpRequest",
+    "DOMParser",
+    "Location",
+    "History",
+    "Navigator",
+    "Performance",
+    "Storage",
+    "MessagePort",
+  ] as const;
+  const snapshotGuardedPlatformProtos = (): void => {
+    for (let i = 0; i < GUARDED_PLATFORM_CTOR_NAMES.length; i++) {
+      try {
+        const ctor = target[GUARDED_PLATFORM_CTOR_NAMES[i]] as { prototype?: unknown } | undefined;
+        if (ctor && (typeof ctor === "function" || typeof ctor === "object")) {
+          recordGuardedPlatformProto(ctor.prototype);
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    if (cssDeclProto && typeof cssDeclProto === "object") {
+      try {
+        const targetNames = _ObjectGetOwnPropertyNames(target);
+        for (let i = 0; i < targetNames.length; i++) {
+          const name = targetNames[i];
+          if (!_ReflectApply(_StringStartsWith, name, ["CSS"])) continue;
+          try {
+            const desc = _ObjectGetOwnPropertyDescriptor(target, name);
+            const ctor = desc && "value" in desc ? (desc.value as { prototype?: unknown } | undefined) : undefined;
+            const proto = ctor && (typeof ctor === "function" || typeof ctor === "object") ? ctor.prototype : undefined;
+            if (!isNonNullObject(proto)) continue;
+            let walk: object | null = proto;
+            let depth = 0;
+            while (walk && walk !== targetObjectProto && walk !== _ObjectProto && depth++ < 16) {
+              if (walk === cssDeclProto) {
+                recordGuardedPlatformProto(proto);
+                break;
+              }
+              walk = _ObjectGetPrototypeOf(walk) as object | null;
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  };
   const _SetClear = Set.prototype.clear;
   const _SetSizeGet = _ObjectGetOwnPropertyDescriptor(Set.prototype, "size")?.get;
   // Detect any non-null JS object, including `[[IsHTMLDDA]]` exotic objects like `document.all`
@@ -6597,6 +6725,7 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
       curProto = _ObjectGetPrototypeOf(curProto) as object | null;
     }
     snapshotGuardedHostCollections();
+    snapshotGuardedPlatformProtos();
   };
   snapshotBlockedProtos();
 
@@ -6653,6 +6782,39 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
         (_ReflectApply(_SetHas, guardedHostCollections, [obj]) ||
           _ReflectApply(_WeakSetHas, guardedDynamicCollections, [obj])),
     );
+
+  const isGuardedPlatformInstance = (obj: unknown): boolean => {
+    if (!isNonNullObject(obj)) return false;
+    if (_ReflectApply(_WeakSetHas, proxiedGuardedPlatformInstances, [obj])) return true;
+    if (_ReflectApply(_SetHas, guardedPlatformProtos, [obj])) return true;
+    try {
+      let cur = _ObjectGetPrototypeOf(obj) as object | null;
+      let depth = 0;
+      while (cur && cur !== targetObjectProto && cur !== _ObjectProto && depth++ < 32) {
+        if (_ReflectApply(_SetHas, guardedPlatformProtos, [cur])) return true;
+        cur = _ObjectGetPrototypeOf(cur) as object | null;
+      }
+    } catch {
+      return true;
+    }
+    if (typeof cssDeclCssTextGet === "function") {
+      try {
+        _ReflectApply(cssDeclCssTextGet, obj, []);
+        return true;
+      } catch {
+        /* not a CSSStyleDeclaration */
+      }
+    }
+    if (typeof nodeTypeGet === "function") {
+      try {
+        _ReflectApply(nodeTypeGet, obj, []);
+        return true;
+      } catch {
+        /* not a Node */
+      }
+    }
+    return false;
+  };
 
   const isBlockedProtoTarget = (obj: unknown): boolean => {
     if (!isNonNullObject(obj) && typeof obj !== "function") return false;
@@ -6835,14 +6997,24 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
   });
 
   wrapMethod(targetObject, "setPrototypeOf", function setPrototypeOf(obj: unknown, proto: object | null) {
-    if (enabled && (obj === target || isBlockedProtoTarget(obj) || isGuardedHostCollection(obj))) {
-      throw new _TypeError(`Changing the prototype of globalThis, its prototypes, or host singletons is disabled in ${label}.`);
+    if (
+      enabled &&
+      (obj === target || isBlockedProtoTarget(obj) || isGuardedHostCollection(obj) || isGuardedPlatformInstance(obj))
+    ) {
+      throw new _TypeError(
+        `Changing the prototype of globalThis, its prototypes, host singletons, or platform objects is disabled in ${label}.`,
+      );
     }
     return _ReflectApply(origSetPrototypeOf, targetObject, [obj, proto]);
   });
 
   wrapMethod(targetReflect, "setPrototypeOf", function setPrototypeOf(obj: object, proto: object | null) {
-    if (enabled && (obj === target || isBlockedProtoTarget(obj) || isGuardedHostCollection(obj))) return false;
+    if (
+      enabled &&
+      (obj === target || isBlockedProtoTarget(obj) || isGuardedHostCollection(obj) || isGuardedPlatformInstance(obj))
+    ) {
+      return false;
+    }
     return _ReflectApply(origReflectSetPrototypeOf, targetReflect, [obj, proto]);
   });
 
@@ -6855,9 +7027,15 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
       enumerable: protoAccessorDesc.enumerable ?? false,
       get: origProtoGet,
       set(this: unknown, proto: object | null) {
-        if (enabled && (this === target || isBlockedProtoTarget(this) || isGuardedHostCollection(this))) {
+        if (
+          enabled &&
+          (this === target ||
+            isBlockedProtoTarget(this) ||
+            isGuardedHostCollection(this) ||
+            isGuardedPlatformInstance(this))
+        ) {
           throw new _TypeError(
-            `Changing the prototype of globalThis, its prototypes, or host singletons is disabled in ${label}.`,
+            `Changing the prototype of globalThis, its prototypes, host singletons, or platform objects is disabled in ${label}.`,
           );
         }
         return _ReflectApply(origProtoSet, this, [proto]);
@@ -6916,7 +7094,15 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
         if (enabled && (pTarget === target || isBlockedProtoTarget(pTarget) || isGuardedHostCollection(pTarget))) {
           throw new _TypeError(`Creating a Proxy around globalThis or its prototypes is disabled in ${label}.`);
         }
-        return _ReflectApply(origRevocable, targetProxy, [pTarget, handler]);
+        const trackPlatform = isGuardedPlatformInstance(pTarget);
+        const res = _ReflectApply(origRevocable, targetProxy, [pTarget, handler]) as {
+          proxy?: unknown;
+          revoke?: unknown;
+        };
+        if (trackPlatform && isNonNullObject(res?.proxy)) {
+          _ReflectApply(_WeakSetAdd, proxiedGuardedPlatformInstances, [res.proxy]);
+        }
+        return res;
       });
     }
     const guardedProxy: typeof Proxy = new _Proxy(targetProxy, {
@@ -6925,7 +7111,12 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
         if (enabled && (pTarget === target || isBlockedProtoTarget(pTarget) || isGuardedHostCollection(pTarget))) {
           throw new _TypeError(`Creating a Proxy around globalThis or its prototypes is disabled in ${label}.`);
         }
-        return _ReflectConstruct(ctor, argArray, newTarget === guardedProxy ? ctor : newTarget) as object;
+        const trackPlatform = isGuardedPlatformInstance(pTarget);
+        const res = _ReflectConstruct(ctor, argArray, newTarget === guardedProxy ? ctor : newTarget) as object;
+        if (trackPlatform && isNonNullObject(res)) {
+          _ReflectApply(_WeakSetAdd, proxiedGuardedPlatformInstances, [res]);
+        }
+        return res;
       },
     });
     _ObjectDefineProperty(target, "Proxy", {

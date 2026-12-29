@@ -150,63 +150,101 @@ function findBlockMixDirective(code: string): string | undefined {
   return undefined;
 }
 
+const MAX_DIRECTIVE_STRIP_PASSES = 64;
+
+function isAsciiWsCode(c: number): boolean {
+  return c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0b || c === 0x0c;
+}
+
+function isMixBlockPrefix(chars: number[], start: number): boolean {
+  let i = start + 2;
+  while (i < chars.length && (isAsciiWsCode(chars[i]) || (chars[i] > 0x7f && /\s/.test(String.fromCharCode(chars[i]))))) {
+    i++;
+  }
+  if (
+    i + 4 < chars.length &&
+    chars[i] === 0x40 /* @ */ &&
+    chars[i + 1] === 0x6d /* m */ &&
+    chars[i + 2] === 0x69 /* i */ &&
+    chars[i + 3] === 0x78 /* x */
+  ) {
+    const sep = chars[i + 4];
+    return isAsciiWsCode(sep) || (sep > 0x7f && /\s/.test(String.fromCharCode(sep)));
+  }
+  return false;
+}
+
 /**
- * Remove all `/* @mix ... *\/` block directives and `// @mix ...` line directives
- * from untrusted Strudel code in linear time per pass (iterated until fixed point so
- * nested comments cannot reconstruct a directive).
+ * Strip all `/* @mix ... *\/` block directives (including arbitrarily nested or
+ * split-token forms like `/* @mix /* @mix {} *\/ {} *\/` or `/* @m/* @mix {} *\/ix {} *\/`)
+ * in strictly linear O(N) time using an explicit stack of open `/*` offsets.
  */
-export function stripDirectiveMix(code: string): string {
-  const stripOnce = (src: string): string => {
-    let out = "";
-    let pos = 0;
-    while (pos < src.length) {
-      const start = src.indexOf("/*", pos);
-      if (start < 0) {
-        out += src.slice(pos);
-        break;
-      }
-      let i = start + 2;
-      while (i < src.length && /\s/.test(src[i])) i++;
-      if (src.startsWith("@mix", i)) {
-        const afterTag = i + 4;
-        const sep = src[afterTag];
-        if (sep !== undefined && /\s/.test(sep)) {
-          const end = src.indexOf("*/", afterTag + 1);
-          if (end >= 0) {
-            out += src.slice(pos, start);
-            pos = end + 2;
-            continue;
-          }
+function stripBlockMixLinear(src: string): string {
+  const out: number[] = [];
+  const openStarts: number[] = [];
+  for (let i = 0; i < src.length; i++) {
+    const c = src.charCodeAt(i);
+    if (c === 0x2a /* * */ && out.length > 0 && out[out.length - 1] === 0x2f /* / */) {
+      openStarts.push(out.length - 1);
+      out.push(c);
+      continue;
+    }
+    if (c === 0x2f /* / */ && out.length > 0 && out[out.length - 1] === 0x2a /* * */) {
+      let stripped = false;
+      while (openStarts.length > 0) {
+        const top = openStarts[openStarts.length - 1];
+        // Do not treat `/*/` as a self-closing comment (start + 2 would be out.length).
+        if (out.length - 1 < top + 2) break;
+        openStarts.pop();
+        if (isMixBlockPrefix(out, top)) {
+          out.length = top;
+          stripped = true;
+          break;
         }
       }
-      out += src.slice(pos, start + 2);
-      pos = start + 2;
+      if (stripped) continue;
     }
-    return out.replace(/(?:^|[ \t])\/\/[ \t]*@mix[ \t]+[^\r\n]*/gm, "");
-  };
+    out.push(c);
+  }
+  if (out.length === src.length) return src;
+  let result = "";
+  const CHUNK = 32768;
+  for (let i = 0; i < out.length; i += CHUNK) {
+    result += String.fromCharCode(...out.slice(i, i + CHUNK));
+  }
+  return result;
+}
+
+/**
+ * Remove all `/* @mix ... *\/` block directives and `// @mix ...` line directives
+ * from untrusted Strudel code in strictly O(N) time per pass (bounded fixed point so
+ * nested comments or line/block interactions cannot cause quadratic blowup or
+ * reconstruct a directive).
+ */
+export function stripDirectiveMix(code: string): string {
   let cur = code;
-  for (;;) {
-    const next = stripOnce(cur);
-    if (next === cur) break;
+  for (let pass = 0; pass < MAX_DIRECTIVE_STRIP_PASSES; pass++) {
+    const next = stripBlockMixLinear(cur).replace(/(?:^|[ \t])\/\/[ \t]*@mix[ \t]+[^\r\n]*/gm, "");
+    if (next === cur) return cur;
     cur = next;
   }
-  return cur;
+  throw new Error("@mix directive nesting exceeds maximum allowed depth");
 }
 
 /**
  * Strip both `// @samples ...` and `// @mix ...` / `/* @mix ... *\/` directives
- * together to a joint fixed point so interleaved directives (such as
+ * together to a bounded joint fixed point so interleaved directives (such as
  * `/* @mix *\/ // @samples https://...` or `/*\n// @samples x\n@mix {} *\/`)
  * cannot reconstruct one directive after the other is removed.
  */
 export function stripComposeDirectives(code: string): string {
   let cur = code;
-  for (;;) {
+  for (let pass = 0; pass < MAX_DIRECTIVE_STRIP_PASSES; pass++) {
     const next = stripDirectiveMix(stripDirectiveBanks(cur));
-    if (next === cur) break;
+    if (next === cur) return cur;
     cur = next;
   }
-  return cur;
+  throw new Error("directive nesting exceeds maximum allowed depth");
 }
 
 /** `// @mix {json}` on one line, or a `/* @mix {json} *\/` block. */

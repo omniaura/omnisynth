@@ -349,7 +349,9 @@ export function safeJsonStringify(value: unknown): string {
 }
 
 function out(json: boolean, value: unknown, text: () => string): void {
-  process.stdout.write(json ? safeJsonStringify(value) + "\n" : sanitizeCliBlock(text()) + "\n");
+  process.stdout.write(
+    json ? safeJsonStringify(redactSecretsDeep(value)) + "\n" : redactSecrets(sanitizeCliBlock(text())) + "\n",
+  );
 }
 
 function needFile(path: string | undefined, what: string): string {
@@ -418,8 +420,21 @@ async function run(argv: string[]): Promise<number> {
   switch (command) {
     case "producer": {
       if (positionals.length !== 1) throw new ArgError("Expected one Ditto handle.");
-      const { producer } = await import("../shared/producer.ts");
-      const info = await producer(positionals[0]);
+      const [{ producer }, { requestPinnedJson }] = await Promise.all([
+        import("../shared/producer.ts"),
+        import("./pinned-http.ts"),
+      ]);
+      const info = await producer(positionals[0], {
+        fetchResponse: (url, opts) =>
+          requestPinnedJson({
+            url,
+            label: opts.label,
+            method: "GET",
+            headers: { Accept: "application/json" },
+            maxBytes: opts.maxBytes,
+            timeoutMs: opts.timeoutMs,
+          }),
+      });
       if (!info) throw Error("Producer not found.");
       out(json, info, () => [info.url, typeof info.bio === "string" ? sanitizeCliText(info.bio) : "", ...info.tracks.map(t => sanitizeCliText(t.title) + " · " + t.url)].join("\n"));
       return 0;

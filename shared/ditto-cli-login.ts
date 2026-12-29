@@ -49,7 +49,16 @@ export function hasUnsafeSymlinkAncestor(filePath: string, opts: { allowMissing?
   return false;
 }
 
+const PACKAGED_CLI_SYMBOL = Symbol.for("omnisynth.packagedCli");
+
+function isPackagedBundledCli(): boolean {
+  return Boolean((globalThis as Record<PropertyKey, unknown>)[PACKAGED_CLI_SYMBOL]);
+}
+
 export function heydittoConfigDir(): string {
+  if (isPackagedBundledCli()) {
+    return join(resolveTrustedHomeDir(), ".config", "heyditto", "cli");
+  }
   return process.env.DITTO_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(resolveTrustedHomeDir(), ".config"), "heyditto", "cli");
 }
 
@@ -116,9 +125,11 @@ function validateDittoServiceBase(raw: string, label: string): string {
 }
 
 export function dittoRouterBase(): string {
-  return validateDittoServiceBase(process.env.DITTO_ROUTER_BASE || "https://router.heyditto.ai", "DITTO_ROUTER_BASE");
+  const raw = isPackagedBundledCli() ? "https://router.heyditto.ai" : process.env.DITTO_ROUTER_BASE || "https://router.heyditto.ai";
+  return validateDittoServiceBase(raw, "DITTO_ROUTER_BASE");
 }
 
 export function dittoApiBase(): string {
-  return validateDittoServiceBase(process.env.DITTO_API_BASE || "https://api.heyditto.ai", "DITTO_API_BASE");
+  const raw = isPackagedBundledCli() ? "https://api.heyditto.ai" : process.env.DITTO_API_BASE || "https://api.heyditto.ai";
+  return validateDittoServiceBase(raw, "DITTO_API_BASE");
 }

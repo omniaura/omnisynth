@@ -30,6 +30,42 @@ function toPinnedResponse(res: { status: number; text: string }): Response {
   return new Response(nullBody ? null : res.text, { status: res.status });
 }
 
+function createPinnedFetchTransport(
+  label: string,
+  maxBytes: number,
+  timeoutMs: number,
+  blockedPorts?: ReadonlyArray<number | null | undefined>,
+): typeof fetch {
+  return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const rawHeaders = init?.headers;
+    const headers: Record<string, string> = {};
+    if (rawHeaders instanceof Headers) {
+      rawHeaders.forEach((value, key) => {
+        headers[key] = value;
+      });
+    } else if (Array.isArray(rawHeaders)) {
+      for (const [key, value] of rawHeaders) headers[key] = value;
+    } else if (rawHeaders && typeof rawHeaders === "object") {
+      for (const [key, value] of Object.entries(rawHeaders)) {
+        if (typeof value === "string") headers[key] = value;
+      }
+    }
+    const pinned = await requestPinnedJson({
+      url,
+      label,
+      method: init?.method ?? "GET",
+      headers,
+      body: typeof init?.body === "string" ? init.body : undefined,
+      maxBytes,
+      timeoutMs,
+      signal: init?.signal ?? undefined,
+      blockedLoopbackPorts: blockedPorts,
+    });
+    return toPinnedResponse(pinned);
+  }) as typeof fetch;
+}
+
 async function post(
   id: ProviderId,
   provider: Awaited<ReturnType<typeof resolveProvider>>,
@@ -40,7 +76,13 @@ async function post(
   const timeoutSignal = AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]);
   try {
     if (id === "ditto" && provider.baseUrl === ROUTER_BASE) {
-      return await createRouter(provider.apiKey ?? "").postSerialized(serializedBody, timeoutSignal);
+      const pinnedTransport = createPinnedFetchTransport(
+        "DITTO_ROUTER_BASE",
+        MAX_CHAT_RESPONSE_BYTES,
+        10 * 60 * 1000,
+        blockedPorts,
+      );
+      return await createRouter(provider.apiKey ?? "", pinnedTransport).postSerialized(serializedBody, timeoutSignal);
     }
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -48,27 +90,20 @@ async function post(
       ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
       ...(provider.headers ?? {}),
     };
-    if (id === "ditto") {
-      const pinned = await requestPinnedJson({
-        url: `${provider.baseUrl}/chat/completions`,
-        label: "DITTO_ROUTER_BASE",
-        method: "POST",
-        headers,
-        body: serializedBody,
-        maxBytes: MAX_CHAT_RESPONSE_BYTES,
-        timeoutMs: 10 * 60 * 1000,
-        signal: timeoutSignal,
-        blockedLoopbackPorts: blockedPorts,
-      });
-      return toPinnedResponse(pinned);
-    }
-    return await fetch(`${provider.baseUrl}/chat/completions`, {
+    let label = `${id} provider base URL`;
+    if (id === "ditto") label = "DITTO_ROUTER_BASE";
+    const pinned = await requestPinnedJson({
+      url: `${provider.baseUrl}/chat/completions`,
+      label,
       method: "POST",
       headers,
       body: serializedBody,
-      redirect: "error",
+      maxBytes: MAX_CHAT_RESPONSE_BYTES,
+      timeoutMs: 10 * 60 * 1000,
       signal: timeoutSignal,
+      blockedLoopbackPorts: blockedPorts,
     });
+    return toPinnedResponse(pinned);
   } catch (err) {
     const wrapped = new Error(redactSecrets(errorMessage(err), provider.apiKey));
     if (err instanceof Error && err.name) wrapped.name = err.name;
@@ -167,24 +202,18 @@ export async function listModels(providerId: ProviderId, opts?: InferenceRequest
       ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
       ...(provider.headers ?? {}),
     };
-    if (providerId === "ditto") {
-      const pinned = await requestPinnedJson({
-        url: `${provider.baseUrl}/models`,
-        label: "DITTO_ROUTER_BASE",
-        method: "GET",
-        headers,
-        maxBytes: MAX_MODELS_RESPONSE_BYTES,
-        timeoutMs: 10_000,
-        blockedLoopbackPorts: opts?.blockedPorts,
-      });
-      res = toPinnedResponse(pinned);
-    } else {
-      res = await fetch(`${provider.baseUrl}/models`, {
-        headers,
-        redirect: "error",
-        signal: AbortSignal.timeout(10000),
-      });
-    }
+    let label = `${providerId} provider base URL`;
+    if (providerId === "ditto") label = "DITTO_ROUTER_BASE";
+    const pinned = await requestPinnedJson({
+      url: `${provider.baseUrl}/models`,
+      label,
+      method: "GET",
+      headers,
+      maxBytes: MAX_MODELS_RESPONSE_BYTES,
+      timeoutMs: 10_000,
+      blockedLoopbackPorts: opts?.blockedPorts,
+    });
+    res = toPinnedResponse(pinned);
   } catch (err) {
     throw new Error(`${providerId} /models failed: ${redactSecrets(errorMessage(err), provider.apiKey)}`);
   }

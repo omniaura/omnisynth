@@ -159,7 +159,7 @@ try {
 
   // ---- both song engines run in their own frames here
   await page.getByTestId("play").click();
-  await page.getByRole("button", { name: "Stop", exact: true }).first().click();
+  await page.getByRole("button", { name: /^(Stop|Pause)$/ }).first().click();
   await page.getByTestId("song-setup").click();
   await page.getByTestId("music-engine").selectOption("strudel");
   await page.keyboard.press("Escape");

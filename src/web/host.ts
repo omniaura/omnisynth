@@ -67,6 +67,8 @@ export const host: OmniSynthBridge = {
     pick: desktopOnly,
     exportWave: desktopOnly,
     exportSong: desktopOnly,
+    // Null means no check: a browser cannot render the song to measure it. Spread, as only newer builds ask.
+    ...{ checkMix: async () => null },
     async saveJson(name, json) { download(name, json); return "your downloads"; },
     async openJson() {
       const file = await pickFile(".omnisynth,.json");

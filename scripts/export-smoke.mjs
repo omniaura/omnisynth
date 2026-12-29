@@ -82,10 +82,11 @@ try {
   await page.waitForFunction(() => document.querySelector('[data-testid="master-player"]').duration > 30, undefined, { timeout: 10000 });
   if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-ready.png` });
   const song = await save("song.wav");
-  const energy = (file, from, to) => { let sum = 0; for (let i = Math.round(from * 48000); i < to * 48000; i++) sum += file.channels[0][i] ** 2; return sum; };
   assert.equal(song.channels[0].length, [...frames][0]);
-  const voiceShare = (file) => energy(file, 4 * beat, 4 * beat + 0.008) / energy(file, 8 * beat, 8 * beat + 0.008);
-  assert.ok(voiceShare(song) > 1.5, `the voice is in the finished song (${voiceShare(song)})`);
+  // The recording is a constant level, so it moves the average of the beat it is on. Drums play the same on both beats and cancel out.
+  const average = ({ channels: [data] }, at) => { const from = Math.round(at * 48000) + 50; return data.subarray(from, from + 300).reduce((sum, value) => sum + value, 0) / 300; };
+  const voiceLevel = (file) => average(file, 4 * beat) - average(file, 8 * beat);
+  assert.ok(voiceLevel(song) > 0.02, `the voice is in the finished song (${voiceLevel(song)})`);
   const loud = loudnessStats(song.channels, 48000);
   assert.ok(loud.integratedLufs > -16 && loud.integratedLufs < -13 && loud.truePeakDb <= -1, JSON.stringify(loud.integratedLufs) + " " + loud.truePeakDb);
 
@@ -114,7 +115,7 @@ try {
   await page.getByTestId("master-original").click();
   if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-feedback.png` });
   const quieter = await save("quieter.wav");
-  assert.ok(voiceShare(quieter) < voiceShare(song) * 0.7, `the voice went down (${voiceShare(song)} to ${voiceShare(quieter)})`);
+  assert.ok(voiceLevel(quieter) < voiceLevel(song) * 0.7, `the voice went down (${voiceLevel(song)} to ${voiceLevel(quieter)})`);
   assert.equal(await mix(), untouched, "the song keeps its own mix");
   assert.equal(await page.evaluate(() => window.__omnisynth.engine.exportSong("x").mastering.parts.length), 2, "the request is saved with the song");
 

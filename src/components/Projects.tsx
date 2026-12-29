@@ -1,7 +1,11 @@
 import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import { bridge } from "../agent/client";
-import { fresh, openProject, paste, publish, share } from "../lib/projects";
-import { exportSongFile, importSongFile, saveSong } from "../lib/songs";
+import { fresh, openProject, paste, share } from "../lib/projects";
+import { exportSongFile, mayReplaceProject } from "../lib/songs";
+import { saveProjectNow } from "../lib/project-files";
+import { autosave } from "../lib/autosave";
+import ProjectFiles from "./ProjectFiles";
+import Publish from "./Publish";
 import { keys } from "../lib/keys";
 import DittoFiles from "./DittoFiles";
 import Icon from "./Icon";
@@ -38,6 +42,16 @@ export function WebNotice() {
   </div>;
 }
 
+/** Whether the open project is safely in its file. */
+export function SaveStatus() {
+  const project = () => autosave.current();
+  const text = () => ({ new: "", off: "", saving: "Saving…", saved: "Saved", failed: "Not saved" })[project().state];
+  return <Show when={!web && text()}>
+    <span class="save-status" classList={{ failed: project().state === "failed" }} role="status" data-testid="save-status" data-state={project().state}
+      title={project().state === "failed" ? project().error : project().path ?? undefined}>{text()}</span>
+  </Show>;
+}
+
 export default function Projects(props: { simple?: boolean; empty?: boolean }) {
   let picker!: HTMLInputElement;
   let dialog!: HTMLDialogElement;
@@ -55,10 +69,12 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
   }
   const [exportError, setExportError] = createSignal("");
   const [sharing, setSharing] = createSignal(false);
+  const [files, setFiles] = createSignal<"open" | "versions" | null>(null);
+  const [publishing, setPublishing] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [message, setMessage] = createSignal("");
   const [error, setError] = createSignal("");
-  const replace = () => confirm("Replace this project? You can undo to return to it.");
+  const replace = () => web ? confirm("Replace this project? You can undo to return to it.") : mayReplaceProject();
   async function run(task: () => Promise<unknown>) {
     if (busy() || projectHistory.busy()) return;
     setBusy(true);
@@ -75,23 +91,23 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
       if (name === "new" && store.running() !== "idle") {
         throw Error("Stop Producer or wait for the current turn before switching projects.");
       }
-      if (name === "new" && replace()) { await fresh(); clearCredit(); }
+      if (name === "new" && await replace()) { await fresh(); clearCredit(); }
       if (name === "open") {
         if (web) picker.click();
-        else await importSongFile();
+        else setFiles("open");
       }
-      if (name === "save") await exportSongFile();
-      if (name === "share" || name === "import") {
+      if (name === "save" && !web) {
+        const file = await saveProjectNow();
+        store.showToast(file ? `Saved to “${file}”` : "Nothing to save yet");
+      }
+      if (name === "copy") await exportSongFile();
+      if (name === "versions") setFiles("versions");
+      if (name === "share" && !web) setPublishing(true);
+      else if (name === "share" || name === "import") {
         setSharing(name === "share");
         setMessage("");
         field.value = sharing() ? "" : pendingImport;
-        if (sharing()) {
-          try { field.value = await share(); }
-          catch (error) {
-            if (web) throw error;
-            setMessage(error instanceof Error ? error.message : String(error));
-          }
-        }
+        if (sharing()) field.value = await share();
         dialog.showModal();
         field.focus();
         field.select();
@@ -99,11 +115,6 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
     });
   }
   function openExport() { setExportError(""); exporter.showModal(); }
-  function saveToLibrary() {
-    const name = store.songName() || "Untitled";
-    try { saveSong(name); store.showToast(`Saved “${name}” to your library`); }
-    catch { store.showToast("Could not save song (storage unavailable or full)"); }
-  }
   onMount(() => {
     act = action;
     onCleanup(() => { if (act === action) act = undefined; });
@@ -122,22 +133,24 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
         setError("Wait for the current project change to finish, then choose Import link to retry.");
         return;
       }
-      if (!replace()) return;
+      if (!confirm("Replace this project? You can undo to return to it.")) return;
       void run(async () => { await paste(link); if (pendingImport === link) pendingImport = ""; clearCredit(); });
     };
     window.addEventListener("hashchange", onPortable);
     onCleanup(() => window.removeEventListener("hashchange", onPortable));
-    void run(() => openLanding(() => !(projectHistory.canUndo() || store.songName() !== "Untitled") || replace()));
+    void run(() => openLanding(() => !(projectHistory.canUndo() || store.songName() !== "Untitled") || confirm("Replace this project? You can undo to return to it.")));
   });
   return <div class="projects">
     <Show when={props.simple} fallback={
       <Menu label="Project menu" testid="project-menu" trigger={<Icon name="chevron" size={16} />}>
         <MenuItem keys={web ? undefined : keys("N")} onClick={() => action("new")}>New</MenuItem>
-        <MenuItem keys={web ? undefined : keys("O")} onClick={() => action("open")}>Open</MenuItem>
+        <MenuItem keys={web ? undefined : keys("O")} onClick={() => action("open")}>{web ? "Open" : "Open…"}</MenuItem>
         <MenuItem keys={web ? undefined : keys("Shift+O")} onClick={() => action("import")}>Import link</MenuItem>
         <hr />
-        <MenuItem keys={web ? undefined : keys("S")} onClick={() => action("save")}>Save project</MenuItem>
-        <MenuItem disabled={projectHistory.busy()} onClick={saveToLibrary}>Save to library</MenuItem>
+        <Show when={!web} fallback={<MenuItem onClick={() => action("copy")}>Download project</MenuItem>}>
+          <MenuItem onClick={() => action("versions")} testid="versions">Earlier versions…</MenuItem>
+          <MenuItem disabled={projectHistory.busy()} onClick={() => action("copy")}>Save a copy…</MenuItem>
+        </Show>
         <Show when={window.omnisynth?.artifacts}><DittoFiles /></Show>
         <Show when={!web}>
           <hr />
@@ -148,19 +161,23 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
       <button onClick={() => action("new")}>New</button>
       <button onClick={() => action("open")}>Open</button>
       <Show when={!web && !props.empty}><button disabled={projectHistory.busy()} onClick={openExport} data-testid="export">Export</button></Show>
-      <Show when={!props.empty}><button class="btn-primary" onClick={() => action("share")}>Share</button></Show>
+      <Show when={!props.empty}><button class="btn-primary" onClick={() => action("share")}>{web ? "Share" : "Publish"}</button></Show>
     </Show>
     <Show when={busy()}><span class="projects-busy">Working…</span></Show>
     <Show when={error()}><button class="error" title="Dismiss" onClick={() => setError("")}>{error()} ×</button></Show>
     <input hidden ref={picker} type="file" accept=".omnisynth,.json" onChange={() => {
       const file = picker.files?.[0];
       picker.value = "";
-      if (file && replace()) void run(async () => {
+      if (file && confirm("Replace this project? You can undo to return to it.")) void run(async () => {
         if (file.size > maxBytes) throw Error("Project exceeds 16 MB.");
         await openProject(readProject(await file.text()));
         clearCredit();
       });
     }} />
+    <Show when={!web}>
+      <ProjectFiles view={files()} close={() => setFiles(null)} />
+      <Publish open={publishing()} close={() => setPublishing(false)} />
+    </Show>
     <dialog ref={exporter} onKeyDown={(event) => event.stopPropagation()} onCancel={(event) => { if (exporting()) event.preventDefault(); }}>
       <h2>Export</h2>
       <div class="export-choices">
@@ -178,28 +195,20 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
       <textarea aria-label="Project link" ref={field} readOnly={sharing()} placeholder="https://share.omnisynth.music/project/…" />
       <Show when={sharing() && store.song.audioTracks.some((track) => track.clips.length)}><p>Your recorded voice stays on this computer. The link has the beat without it.</p></Show>
       <p role="status">{message()}</p>
-      <Show when={sharing() && !web}>
-        <button disabled={busy()} onClick={() => void run(async () => {
-          field.value = await publish();
-          field.select();
-          setMessage("Unlisted link created. Add it to your public Ditto profile to feature this project. Revoke in Ditto Files.");
-        })}>Publish with Ditto</button>
-      </Show>
       <button onClick={() => dialog.close()}>Close</button>
       <button class="btn-primary" disabled={busy()} onClick={() => void run(async () => {
         if (sharing()) {
           if (!field.value) return;
-          // Electron denies async clipboard writes. Copy the selection during the click.
           field.focus();
           field.select();
           try {
-            if (web && navigator.clipboard?.writeText) await navigator.clipboard.writeText(field.value);
+            if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(field.value);
             else if (!document.execCommand("copy")) throw new Error("Copy unavailable");
             setMessage("Copied link");
           } catch {
             setMessage("Link selected. Press ⌘C or Ctrl+C to copy it.");
           }
-        } else if (replace()) {
+        } else if (await replace()) {
           const link = field.value;
           await paste(link);
           if (pendingImport === link) pendingImport = "";

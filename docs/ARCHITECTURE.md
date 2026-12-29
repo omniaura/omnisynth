@@ -71,7 +71,7 @@ Modulation: `add_modulation`, `remove_modulation`, `set_macro`
 Structure: `create_section` (optional per-section meter/tempo), `update_section`, `set_section_pattern`, `set_arrangement`, `jump_to_section`
 Generative: `generate_pattern`, `mutate_pattern`, `set_evolution`, `evolve_now`, `clear_evolution`
 Visuals/view: `set_visuals`, `set_view`
-Persistence: `play`, `stop`, `save_song`, `list_songs`, `load_song`, `get_state`, `done`
+Persistence: `play`, `stop`, `project_status`, `save_project`, `list_projects`, `open_project`, `list_project_versions`, `restore_project_version`, `save_song`, `list_songs`, `load_song`, `get_state`, `done`
 
 Patches created mid-run are added to the instrument enum for the next turn.
 
@@ -117,6 +117,34 @@ applies the plan to the running graph. The producer (`edit_fx`), the CLI
 
 Effects that are on still use CPU. The two reverbs and the phaser cost the most.
 Recorded audio tracks have no effects chain yet.
+
+## The open project (`lib/autosave.ts`, `electron/project-store.ts`)
+
+Every project has an id. It travels in project-wide undo steps, so undoing New
+or Open also returns to the right file. The renderer only ever names a project
+by id. `project-store.ts` in the main process maps ids to paths, which come
+from a native file dialog or from the projects folder.
+
+- `projectHistory.onEdit` starts a save 400 ms after the last edit, at most 2
+  seconds after the first. The song is captured on the renderer thread (about
+  a millisecond for 500 KB) and written in the main process: a temporary file,
+  a sync, then a rename.
+- A closing window sends its last edit synchronously. That save replaces any
+  still in the background.
+- A file that no longer matches what the store last wrote was changed by
+  another program. The store moves on to a new file and says so.
+- Earlier versions and the id list live in the app's data folder.
+  `omnisynth.lastSession` in browser storage remains for songs without a file.
+  On launch it wins only with edits that are newer than the file.
+- `project-pages.json` in the data folder maps project ids to their published
+  pages. It is never written into a project, so a copied or shared file has no
+  page. An update sends the last known revision: a newer one on the server, or a
+  page that is gone, is reported and never overwritten or recreated unasked.
+- Packaged QA runs may not write project files, so autosave is off there. QA
+  profiles of a checkout save inside the profile, never in Music.
+
+`node scripts/autosave-smoke.mjs` runs all of this in the built app, including
+a killed process.
 
 ## Mod matrix (`engine/modulation.ts`)
 
@@ -164,7 +192,7 @@ patterns swap.
 `studio` (transport, arrangement, tracks, modulation panel, composer) and
 `visualizer` (Hydra full-window; `F` toggles, Esc returns, cursor
 auto-hides). The agent can switch with `set_view`. The studio bar keeps play,
-tempo, undo and Share in reach. Everything else sits in a `Menu.tsx` popover:
+tempo, undo and Publish in reach. Everything else sits in a `Menu.tsx` popover:
 project, key/time/engine, view and settings, and one per track.
 
 

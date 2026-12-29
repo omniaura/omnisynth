@@ -189,17 +189,19 @@ try {
     const rendererInfo = await page.evaluate(() => window.omnisynth.bridge.info());
     assert.equal(resolve(rendererInfo.appPath), executablePath);
   }
-  await page.getByRole("button", { name: "Share", exact: true }).click();
+  await page.getByRole("button", { name: "Publish", exact: true }).click();
   const shareDialog = page.locator(".projects dialog[open]");
+  await shareDialog.getByText("Get a link without publishing").click();
   await shareDialog.locator("h2").waitFor({ state: "visible" });
   const projectLink = shareDialog.getByLabel("Project link");
+  await projectLink.waitFor();
   const link = await projectLink.inputValue();
   assert.ok(link.startsWith("https://share.omnisynth.music/project/#p="));
   await projectLink.evaluate(field => field.setSelectionRange(0, 0));
-  await shareDialog.getByText("Copy link").click();
+  await shareDialog.getByRole("button", { name: "Copy link" }).click();
   await shareDialog.getByText("Copied link").waitFor({ timeout: 4000 });
   assert.equal(readClipboardText(), link);
-  await shareDialog.getByText("Close").click();
+  await shareDialog.getByRole("button", { name: "Close" }).click();
 
   // Configure the custom loopback provider so all inference traffic hits our deterministic mock server.
   await page.evaluate(async (baseUrl) => {
@@ -552,10 +554,13 @@ try {
   page.off("dialog", handleDialog);
   assert.equal(await picker.inputValue(), firstChat);
   await removeImage.click();
-  page.once("dialog", dialog => dialog.accept());
+  // Only a copy that may not write project files asks before New.
+  const acceptDialog = dialog => dialog.accept();
+  page.on("dialog", acceptDialog);
   await openMenu(page, "project-menu");
   await page.getByRole("button", { name:"New", exact:true }).click();
   await page.waitForFunction(id => document.querySelector('[aria-label="Project chats"]')?.value !== id, firstChat);
+  page.off("dialog", acceptDialog);
   assert.equal(await picker.locator("option").count(), 1);
   assert.equal(await page.getByTestId("prompt").inputValue(), "");
   assert.match(await localTool("read_conversation_turn", {id:"archive-17"}), /No conversation turn/);
@@ -577,6 +582,8 @@ try {
     const fixture = "qa-conversation-v1";
     const session = JSON.parse(localStorage.getItem("omnisynth.lastSession"));
     delete session.localChatProject;
+    delete session.projectId;
+    localStorage.removeItem("omnisynth.openProject");
     localStorage.setItem("omnisynth.lastSession", JSON.stringify(session));
     if (sessionStorage.getItem("seeded")) return;
     sessionStorage.setItem("seeded", "1");

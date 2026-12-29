@@ -44,6 +44,8 @@ export function confirmBridgeToolCall(
     name !== "new_project" &&
     name !== "import_project_link" &&
     name !== "load_song" &&
+    name !== "open_project" &&
+    name !== "restore_project_version" &&
     !(name === "project_link" && args.managed === true)
   ) {
     return;

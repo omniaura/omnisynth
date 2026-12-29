@@ -292,7 +292,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
     usage: "omnisynth call <tool> --args '{\"bpm\":112}' [--json]",
     summary: "run a DAW tool, e.g. omnisynth call project_link or omnisynth call get_project > song.omnisynth",
     flags: { args: { type: "string", value: "JSON", description: "tool arguments as a JSON object (default {})" }, ...common },
-    notes: "Title an untitled song with omnisynth call set_song_title --args '{\"title\":\"Laminate Cathedral\"}'. Add \"replace\":true to rename one. omnisynth state shows the title.",
+    notes: "Title an untitled song with omnisynth call set_song_title --args '{\"title\":\"Laminate Cathedral\"}'. Add \"replace\":true to rename one. omnisynth state shows the title. The open project saves itself: omnisynth call project_status shows its file, list_projects and open_project --args '{\"id\":\"<id>\",\"confirm\":true}' switch projects, and list_project_versions and restore_project_version --args '{\"version\":\"<version>\",\"confirm\":true}' go back.",
   },
   fx: {
     usage: FX_USAGE,

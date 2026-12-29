@@ -1,7 +1,7 @@
 import type { PendingSignIn } from "@heyditto/sdk/artifacts";
 import { LOOP, PROJECT, loopSchema, measureJsonBounds, privateProjectData } from "../shared/loops.ts";
 import { EDITION_HANDLE_RE, MAX_EDITION_TITLE_CHARS, maxBytes as MAX_EDITION_BYTES } from "../shared/project.ts";
-import type { ArtifactRequest } from "../shared/ipc.ts";
+import type { ArtifactRequest, PageKept } from "../shared/ipc.ts";
 
 export const DITTO_FILES_ORIGIN = "https://share.omnisynth.music";
 const AUTH_ORIGIN = "https://api.heyditto.ai";
@@ -21,6 +21,8 @@ export interface ArtifactDialogOptions {
   detail: string;
 }
 
+export type ArtifactUpdate = (shareId: string, input: { format: string; title: string; data: unknown; ifRevision?: number }) => Promise<unknown>;
+
 export interface ArtifactClient {
   readonly signedIn: boolean;
   beginSignIn(): Promise<PendingSignIn>;
@@ -31,6 +33,7 @@ export interface ArtifactClient {
   open(id: string): Promise<unknown>;
   save(input: { format: string; title: string; data: unknown }): Promise<unknown>;
   share(input: { format: string; title: string; data: unknown }): Promise<unknown>;
+  updateShare?: ArtifactUpdate;
   readEdition?(id: string): Promise<unknown>;
   revoke(shareId: string): Promise<void>;
 }
@@ -67,6 +70,15 @@ export function validateArtifactTitle(raw: unknown): string {
     throw Error(`Title must be between 1 and ${MAX_TITLE_CHARS} characters.`);
   }
   return cleaned;
+}
+
+function validateArtifactUpdate(raw: unknown): { shareId: string; revision?: number } {
+  const update = raw as { shareId?: unknown; revision?: unknown } | null;
+  const shareId = validateArtifactId(update?.shareId);
+  const revision = update?.revision;
+  if (revision === undefined) return { shareId };
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) throw Error("Invalid Ditto Files revision.");
+  return { shareId, revision };
 }
 
 function parseAuthorizedArtifactCallback(
@@ -261,20 +273,36 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
         if (publish && !deps.files.signedIn) throw Error("Connect Ditto Files before publishing.");
         const title = validateArtifactTitle(r.title);
         const data = privateProjectData(r.data);
+        const update = publish && r.update !== undefined ? validateArtifactUpdate(r.update) : undefined;
+        if (update && !deps.files.updateShare) throw Error("This version of OmniSynth can’t update a published page yet.");
         const approved = await confirmWithSessionGuard(
           {
             type: "question",
-            buttons: ["Cancel", publish ? "Publish project" : "Save privately"],
+            buttons: ["Cancel", update ? "Update page" : publish ? "Publish project" : "Save privately"],
             cancelId: 0,
             defaultId: 0,
-            message: publish ? `Share "${title}" under your Ditto handle?` : `Save "${title}" in Ditto Files?`,
-            detail: publish
+            message: update ? `Replace what your published page shows with "${title}"?` : publish ? `Share "${title}" under your Ditto handle?` : `Save "${title}" in Ditto Files?`,
+            detail: update
+              ? `The page keeps its link, ending in ${update.shareId}. Everyone who opens it from now on gets this version, and can play and copy the whole project, including both engines, inactive tracks, samples, Strudel and visuals code. Copies people already made remain.`
+              : publish
               ? "Anyone with the link can play and copy the whole project, including both engines, inactive tracks, samples, Strudel and visuals code. Your Ditto username will be visible. Revoke in Ditto Files to stop future reads. Copies remain."
               : "Includes your tracks, settings, Strudel and visuals code. Producer chats and API keys stay on this computer.",
           },
           opts.parentWindow,
         );
         if (!approved) return;
+        if (update) {
+          const { shareId, revision } = update;
+          try {
+            return await deps.files.updateShare!(shareId, { format: PROJECT, title, data, ...(revision === undefined ? {} : { ifRevision: revision }) });
+          } catch (error) {
+            // Errors lose their status on the way to the window, and these two have a next step there.
+            const status = (error as { status?: unknown } | null)?.status;
+            if (status === 409) return { kept: "changed" } satisfies PageKept;
+            if (status === 404) return { kept: "gone" } satisfies PageKept;
+            throw error;
+          }
+        }
         if (publish) return deps.files.share({ format: PROJECT, title, data });
         return deps.files.save({ format: PROJECT, title, data });
       }

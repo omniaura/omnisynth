@@ -1577,16 +1577,28 @@ describe("renderer settings, model resolution, song persistence, and tool guards
   });
 
   test("Pass 96: open_project and restore_project_version confirmation bounds targets, rejects empty ids, and bridge resolves targets before prompting", async () => {
-    const { formatProjectToolConfirm } = await import("../agent/tools");
+    const { confirmProjectTool, formatProjectToolConfirm } = await import("../agent/tools");
     const { confirmBridgeToolCall } = await import("../lib/bridge");
     const { describeTarget } = await import("../lib/project-files");
     const { readFileSync } = await import("node:fs");
     const { resolve } = await import("node:path");
 
-    // Empty or non-string id/version must not produce a confirmation dialog prompt.
-    assert.equal(formatProjectToolConfirm("open_project", { id: "", confirm: true }), null);
-    assert.equal(formatProjectToolConfirm("open_project", { id: "   ", confirm: true }), null);
-    assert.equal(formatProjectToolConfirm("restore_project_version", { version: "", confirm: true }), null);
+    // Empty or non-string id/version must fail closed (throw) without prompting or approving.
+    let promptedMalformed = 0;
+    const failConfirm = () => {
+      promptedMalformed++;
+      return true;
+    };
+    assert.throws(() => formatProjectToolConfirm("open_project", { id: "", confirm: true }), /non-empty id/);
+    assert.throws(() => formatProjectToolConfirm("open_project", { id: "   ", confirm: true }), /non-empty id/);
+    assert.throws(() => formatProjectToolConfirm("open_project", { id: 123, confirm: true }), /non-empty id/);
+    assert.throws(() => formatProjectToolConfirm("restore_project_version", { version: "", confirm: true }), /non-empty version/);
+    assert.throws(() => formatProjectToolConfirm("restore_project_version", { version: 42, confirm: true }), /non-empty version/);
+    assert.throws(() => confirmProjectTool("open_project", { id: "", confirm: true }, failConfirm), /non-empty id/);
+    assert.throws(() => confirmProjectTool("restore_project_version", { version: "", confirm: true }, failConfirm), /non-empty version/);
+    assert.throws(() => confirmBridgeToolCall("open_project", { id: "", confirm: true }, failConfirm), /non-empty id/);
+    assert.throws(() => confirmBridgeToolCall("restore_project_version", { version: "", confirm: true }, failConfirm), /non-empty version/);
+    assert.equal(promptedMalformed, 0, "malformed id/version must reject before invoking confirmFn");
 
     // Oversized id/target and BiDi/control characters are bounded and stripped.
     const hugePrompt = formatProjectToolConfirm("open_project", { id: `\u202e${"A".repeat(10_000)}`, confirm: true }, "An external bridge client");

@@ -70,11 +70,15 @@ export function formatProjectToolConfirm(
     return `${actor} wants to start a new empty project and replace the current project. Continue? You can undo to return to it.`;
   }
   if (name === "open_project" && args.confirm === true) {
-    if (typeof args.id !== "string" || !args.id.trim()) return null;
+    if (typeof args.id !== "string" || !args.id.trim()) {
+      throw new Error("open_project requires a non-empty id.");
+    }
     return `${actor} wants to open ${chosen("id")} in place of the current project. Continue? You can undo to return to it.`;
   }
   if (name === "restore_project_version" && args.confirm === true) {
-    if (typeof args.version !== "string" || !args.version.trim()) return null;
+    if (typeof args.version !== "string" || !args.version.trim()) {
+      throw new Error("restore_project_version requires a non-empty version.");
+    }
     return `${actor} wants to replace the current song with ${chosen("version")}. Continue? You can undo to return to it.`;
   }
   if (name === "load_song" && args.confirm === true) {

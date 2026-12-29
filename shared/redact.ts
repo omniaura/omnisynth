@@ -45,7 +45,7 @@ export function redactSecrets(text: string, ...keys: Array<string | undefined>):
     // For bare `key=` query params, avoid corrupting musical keys like `?key=Am` or `?key=F-sharp-minor`:
     // redact only credential-shaped values (known key prefixes, >=8 chars containing a digit, or >=24 unbroken token chars, including percent escapes).
     .replace(/([?&]key=)([A-Za-z0-9._~+/=%-]{8,})/g, (m, prefix: string, val: string) =>
-      /^(?:AIza[0-9A-Za-z_-]{16,}|[A-Za-z0-9+/=%]{24,})$/.test(val) || /\d/.test(val)
+      /(?:AIza[0-9A-Za-z_-]{16,}|[A-Za-z0-9+/=%]{24,})/.test(val) || /\d/.test(val)
         ? `${prefix}[redacted]`
         : m,
     )

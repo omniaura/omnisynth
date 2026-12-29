@@ -457,11 +457,13 @@ test("Secrets: redactSecrets closes quoted/escaped/scheme/URL/JWT bypasses witho
   // 6. JWTs
   assert.equal(redactSecrets(`Failed auth with ${synthJwt}`), "Failed auth with [redacted]");
 
-  // 7. No false positives on OmniSynth share URLs, musical keys, or normal prose
+  // 7. No false positives on OmniSynth share URLs, musical keys, or normal prose;
+  //    credential-shaped ?key= prefixes with suffixes are still redacted
   const shareUrl = "https://share.omnisynth.music/project/@producer/midnight-jam/abc_123";
   assert.equal(redactSecrets(shareUrl), shareUrl);
   assert.equal(redactSecrets("?key=Am&scale=minor"), "?key=Am&scale=minor");
   assert.equal(redactSecrets("?key=F-sharp-minor"), "?key=F-sharp-minor");
+  assert.equal(redactSecrets("?key=abcdefghijklmnopqrstuvwx-zz"), "?key=[redacted]");
   assert.equal(redactSecrets("Token expired please sign in again"), "Token expired please sign in again");
 
   // 8. Linear O(N) performance on long non-matching inputs (no ReDoS in scheme/Token/key patterns)

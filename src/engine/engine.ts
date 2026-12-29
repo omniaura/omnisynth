@@ -738,8 +738,8 @@ export class AudioEngine {
   /** Times the arrangement has come round, for recordings longer than it. */
   private lap = 0;
   private loopRange: Loop | null = null;
-  /** The loop's end has been reached: the first part to play at or after `tick` goes back to `bar`. */
-  private turn: { tick: number; bar: number } | null = null;
+  /** A section or the loop is about to end: the first part to play at or after `tick` moves every part to `bar`, or to the next section. */
+  private turn: { tick: number; bar?: number } | null = null;
   private masterGain = MASTER_GAIN;
 
   private started = false;
@@ -1092,19 +1092,26 @@ export class AudioEngine {
     return this.loopRange;
   }
 
-  /** Every part asks this before it plays, so they all go back together whichever comes first. */
+  /** Every part asks this before it plays, so they all change section or go back together, whichever comes first. */
   private arrive(tick: number, time: number): void {
     if (!this.turn || tick < this.turn.tick) return;
     const { tick: at, bar } = this.turn;
     this.turn = null;
-    const beat = barStart(this.shape(), bar);
-    this.moveTo(beat);
+    const beat = bar === undefined ? null : barStart(this.shape(), bar);
+    if (beat !== null) this.moveTo(beat);
+    else {
+      this.currentBar = 0;
+      if (this.currentSectionIndex + 1 >= this.arrangement.length) this.lap = (this.lap + 1) % Math.max(1, Math.round(this.deck.lap() / this.deck.length()));
+      this.currentSectionIndex = (this.currentSectionIndex + 1) % Math.max(1, this.arrangement.length);
+    }
     const [beats, unit] = this.activeTimeSignature();
     this.tracks.forEach((t) => { t.stepIndex = this.currentBar * stepsPerBar(t.config.pattern.subdivision ?? "16n", beats, unit); });
     this.applySectionPatterns();
-    this.deck.onTurn(at, time, beat);
+    // Already scheduled a step ago, unless an edit since then dropped it.
+    this.applySectionTransport(time);
+    if (beat !== null) this.deck.onTurn(at, time, beat);
     this.notifySection();
-    this.emitChange();
+    if (!Tone.getContext().isOffline) this.emitChange();
   }
 
   // --- Master volume ---
@@ -2096,11 +2103,9 @@ export class AudioEngine {
       // Tone looks ahead, so a tick from before a quick stop can arrive after the
       // restart. Counting it would put this part a step early for the whole song.
       if (!Tone.getContext().isOffline && (!this.isPlaying || time < this.startedAt - 0.005)) return;
-      if (!Tone.getContext().isOffline) {
-        const tick = Math.round(Tone.getTransport().getTicksAtTime(time));
-        this.arrive(tick, time);
-        track.nextTick = tick + subdivisionTicks(subdivision);
-      }
+      const tick = Math.round(Tone.getTransport().getTicksAtTime(time));
+      this.arrive(tick, time);
+      track.nextTick = tick + subdivisionTicks(subdivision);
       const steps = track.current.notes;
       if (!steps || steps.length === 0) {
         this.advanceBarClock(track, subdivision, time);
@@ -2211,7 +2216,9 @@ export class AudioEngine {
     }
     // A loop cannot start in the past; step over anything already due so it stays in phase.
     while (at <= now) {
+      this.arrive(at, Tone.now());
       at += step;
+      track.nextTick = at;
       track.stepIndex++;
       if (ownsClock) this.advanceBarClock(track, subdivision);
     }
@@ -2242,7 +2249,7 @@ export class AudioEngine {
     this.currentBar++;
     const section = this.getCurrentSection();
     const loop = Tone.getContext().isOffline || time === undefined || this.deck.state().recording ? null : this.activeLoop();
-    const back = loop && track.nextTick !== undefined && ((this.songBar() - 1) % this.totalSongBars()) + 1 === loop.end ? placeAt(this.shape(), barStart(this.shape(), loop.start)) : null;
+    const back = loop && ((this.songBar() - 1) % this.totalSongBars()) + 1 === loop.end ? placeAt(this.shape(), barStart(this.shape(), loop.start)) : null;
     const nextSection = back ? this.sections.get(this.arrangement[back.index]) ?? null : section && this.currentBar >= section.bars ? this.sections.get(this.arrangement[(this.currentSectionIndex + 1) % this.arrangement.length]) : section;
     const [nextBeats, nextUnit] = nextSection?.timeSignature ?? this.timeSignature;
     const curSecondsPerBar = (60 / (section?.bpm ?? this.bpm)) * beats * (4 / unit);
@@ -2250,17 +2257,11 @@ export class AudioEngine {
     this.mods.onBar(this.totalBars, secondsPerBar);
     this.mods.setPositions(section ? this.currentBar / section.bars : (this.currentBar % 8) / 8, this.arrangement.length ? this.currentSectionIndex / this.arrangement.length : 0);
     this.runEvolution(curSecondsPerBar);
-    if (back) {
-      this.turn = { tick: track.nextTick!, bar: back.bar };
-      this.applySectionTransport(time! + Tone.Time(subdivision).toSeconds(), nextSection);
-    } else if (section && this.currentBar >= section.bars) {
-      this.currentBar = 0;
-      if (this.currentSectionIndex + 1 >= this.arrangement.length) this.lap = (this.lap + 1) % Math.max(1, Math.round(this.deck.lap() / this.deck.length()));
-      this.currentSectionIndex = (this.currentSectionIndex + 1) % this.arrangement.length;
-      this.tracks.forEach((t) => (t.stepIndex = 0));
-      this.applySectionPatterns();
-      this.applySectionTransport(time === undefined ? undefined : time + Tone.Time(subdivision).toSeconds());
-      this.notifySection();
+    // Finer parts still have steps to play before the bar line: `arrive` moves every part there.
+    if (back || (section && this.currentBar >= section.bars)) {
+      this.turn = { tick: track.nextTick!, bar: back?.bar };
+      this.barSteps = 0;
+      if (time !== undefined) this.applySectionTransport(time + Tone.Time(subdivision).toSeconds(), nextSection);
     }
     if (!Tone.getContext().isOffline) this.emitChange();
   }
@@ -2545,6 +2546,7 @@ export class AudioEngine {
       this.currentSectionIndex = this.arrangement.length
         ? Math.min(removedIndex, this.arrangement.length - 1)
         : 0;
+      this.turn = null;
       this.currentBar = 0;
       this.barSteps = 0;
       this.applySectionPatterns();
@@ -2583,6 +2585,7 @@ export class AudioEngine {
       this.currentSectionIndex = kept;
     } else {
       this.currentSectionIndex = 0;
+      this.turn = null;
       this.currentBar = 0;
       this.barSteps = 0;
       this.lap = 0;
@@ -2850,7 +2853,8 @@ export class AudioEngine {
       arrangement: [...this.arrangement],
       currentSectionIndex: this.currentSectionIndex,
       currentSection: this.getCurrentSection()?.id ?? null,
-      currentBar: this.currentBar,
+      // The count reaches the end of a section a step before the section changes.
+      currentBar: Math.min(this.currentBar, (this.getCurrentSection()?.bars ?? Infinity) - 1),
       totalBars: this.totalBars,
       customPatches,
       masterFx: this.masterFxConfig.map((fx) => ({ ...fx })),

@@ -6,7 +6,16 @@
  */
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, relative, resolve, sep } from "node:path";
+import { basename, dirname, relative, resolve, sep } from "node:path";
+
+const WINDOWS_RESERVED_LEAF_RE = /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$)(?:\.|$)/i;
+
+function assertSafeWindowsLeaf(absTarget: string, displayPath: string): void {
+  const leaf = basename(absTarget);
+  if (!leaf || leaf.includes(":") || /[.\s]$/.test(leaf) || WINDOWS_RESERVED_LEAF_RE.test(leaf)) {
+    throw new Error(`refusing to write unsafe Windows filename: ${displayPath}`);
+  }
+}
 
 function assertNotSymlinkOrSpecial(targetPath: string, displayPath: string): number | undefined {
   let st: ReturnType<typeof lstatSync> | undefined;
@@ -51,12 +60,15 @@ function assertInsideBaseDir(absTarget: string, baseDir: string, displayPath: st
 export function writeOutputFileAtomic(
   targetPath: string,
   data: Uint8Array | string,
-  opts: { mode?: number; baseDir?: string } = {},
+  opts: { mode?: number; baseDir?: string; windowsSafety?: boolean } = {},
 ): void {
   const abs = resolve(targetPath);
   const parent = dirname(abs);
   if (opts.baseDir !== undefined) {
     assertInsideBaseDir(abs, opts.baseDir, targetPath);
+    if (process.platform === "win32" || opts.windowsSafety) {
+      assertSafeWindowsLeaf(abs, targetPath);
+    }
   }
   mkdirSync(parent, { recursive: true });
   if (opts.baseDir !== undefined) {

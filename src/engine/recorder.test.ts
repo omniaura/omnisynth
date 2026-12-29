@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { assemble, pack, type CapturedBlock } from "./recorder";
+import { assemble, firstValidFrame, pack, type CapturedBlock } from "./recorder";
 
 const block = (frame: number, ...levels: number[]): CapturedBlock => ({ frame, channels: levels.map((level) => new Float32Array(128).fill(level)) });
 
@@ -17,4 +17,19 @@ test("packing skips empty blocks and stores 16-bit samples", () => {
   assert.deepEqual(pack([]), []);
   assert.deepEqual(pack([{ frame: 0, channels: [] }]), []);
   assert.ok(pack([block(0, 0.5)])[0].channels[0] instanceof Int16Array);
+});
+
+test("security: assemble and firstValidFrame ignore malformed blocks and null secondary channels without throwing", () => {
+  const malformed = [
+    null,
+    { frame: Number.NaN, channels: [new Float32Array(128)] },
+    { frame: 100, channels: null },
+    { frame: 200, channels: [null] },
+    { frame: 512, channels: [new Float32Array(128).fill(0.5), null] },
+  ] as unknown as CapturedBlock[];
+  assert.equal(firstValidFrame(malformed), 512);
+  const assembled = assemble(malformed);
+  assert.equal(assembled.length, 128);
+  assert.ok(assembled[0] > 16_000);
+  assert.equal(firstValidFrame([null, { frame: Infinity, channels: [] }]), null);
 });

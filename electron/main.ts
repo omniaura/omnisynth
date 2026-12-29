@@ -34,6 +34,7 @@ import {
   FileTooLargeError,
   findFatalPackagedChromiumSwitches,
   findFatalPackagedEnvVars,
+  hardenPackagedWindowsEnv,
   isAllowedDesktopFrameNavigation,
   isAllowedDesktopWindowOpen,
   isAllowedSecretProvider,
@@ -67,6 +68,7 @@ import {
   sanitizeSuggestedFilename,
   SCRUBBED_PACKAGED_DESKTOP_ENV_VARS,
   SCRUBBED_PACKAGED_ENV_VARS,
+  scrubEnvCaseInsensitive,
   setQaCredentialsIsolated,
   shouldExposeQaDebugHandle,
   validateCustomBaseUrl,
@@ -114,10 +116,12 @@ if (app.isPackaged || cliMode) {
   for (const key of SCRUBBED_PACKAGED_ENV_VARS) {
     delete process.env[key];
   }
+  scrubEnvCaseInsensitive(process.env, SCRUBBED_PACKAGED_ENV_VARS);
   if (app.isPackaged && !cliMode) {
     for (const key of SCRUBBED_PACKAGED_DESKTOP_ENV_VARS) {
       delete process.env[key];
     }
+    scrubEnvCaseInsensitive(process.env, SCRUBBED_PACKAGED_DESKTOP_ENV_VARS);
   }
   for (const key of Object.keys(process.env)) {
     if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/i.test(key) || /^BASH_FUNC_/i.test(key) || /^OTEL_/i.test(key)) {
@@ -175,9 +179,12 @@ if (qaConsentAllowed) {
 if (qaConsentAllowed) app.commandLine.appendSwitch("use-mock-keychain");
 if (app.isPackaged) app.commandLine.removeSwitch("user-data-dir");
 // On packaged desktop launches, never let a caller-supplied PATH survive into loginEnv() fallback
-// or startup agent probes; warmLoginEnv() restores the user's real login-shell PATH asynchronously.
+// or startup agent probes; warmLoginEnv() restores the user's real login-shell PATH asynchronously
+// on POSIX, while Windows pins PATH/SystemRoot/ComSpec/USERPROFILE/APPDATA/PATHEXT to trusted roots.
 if (app.isPackaged && !cliMode && !qaConsentAllowed && process.platform !== "win32") {
   process.env.PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
+} else if (app.isPackaged && !cliMode && !qaConsentAllowed && process.platform === "win32") {
+  hardenPackagedWindowsEnv(process.env);
 }
 if (qaUserData) app.setPath("userData", qaUserData);
 else if (app.isPackaged) app.setPath("userData", defaultUserData);

@@ -1,4 +1,8 @@
-import type { CapturedBlock } from "./recorder";
+import { MAX_ASSEMBLED_SAMPLES, type CapturedBlock } from "./recorder";
+
+const MAX_UNFINISHED_PASSES = 32;
+const MAX_UNFINISHED_AGE_MS = 30 * 24 * 60 * 60_000;
+const MAX_READ_PIECE_SAMPLES = MAX_ASSEMBLED_SAMPLES * 2;
 
 /**
  * Recordings that have not become a take yet, written piece by piece while the
@@ -63,13 +67,36 @@ const answer = <T>(request: IDBRequest<T>) => new Promise<T>((resolve, reject) =
 });
 
 export async function unfinishedPasses(): Promise<UnfinishedPass[]> {
-  const passes = await answer<UnfinishedPass[]>((await open()).transaction("passes").objectStore("passes").getAll());
-  return passes.sort((a, b) => a.createdAt - b.createdAt);
+  const raw = await answer<UnfinishedPass[]>((await open()).transaction("passes").objectStore("passes").getAll());
+  const sorted = raw.filter((pass) => pass && typeof pass === "object" && typeof pass.id === "string")
+    .sort((a, b) => (Number.isFinite(a.createdAt) ? a.createdAt : 0) - (Number.isFinite(b.createdAt) ? b.createdAt : 0));
+  const cutoff = Date.now() - MAX_UNFINISHED_AGE_MS;
+  const expired = sorted.filter((pass) => !Number.isFinite(pass.createdAt) || pass.createdAt < cutoff);
+  const kept = sorted.filter((pass) => Number.isFinite(pass.createdAt) && pass.createdAt >= cutoff);
+  const overflow = kept.length > MAX_UNFINISHED_PASSES ? kept.slice(0, kept.length - MAX_UNFINISHED_PASSES) : [];
+  for (const stale of [...expired, ...overflow]) {
+    void forgetPass(stale.id).catch(() => {});
+  }
+  return overflow.length ? kept.slice(kept.length - MAX_UNFINISHED_PASSES) : kept;
 }
 
 export async function readPieces(id: string): Promise<CapturedBlock[]> {
-  const pieces = await answer<Array<{ blocks: CapturedBlock[] }>>((await open()).transaction("pieces").objectStore("pieces").index("pass").getAll(id));
-  return pieces.flatMap((piece) => piece.blocks);
+  const pieces = await answer<Array<{ blocks?: CapturedBlock[] }>>((await open()).transaction("pieces").objectStore("pieces").index("pass").getAll(id));
+  const out: CapturedBlock[] = [];
+  let totalSamples = 0;
+  for (const piece of pieces) {
+    if (!piece || !Array.isArray(piece.blocks)) continue;
+    for (const block of piece.blocks) {
+      const len = block && Array.isArray(block.channels) && (block.channels[0] instanceof Float32Array || block.channels[0] instanceof Int16Array)
+        ? block.channels[0].length
+        : 0;
+      if (!len) continue;
+      if (totalSamples + len > MAX_READ_PIECE_SAMPLES) return out;
+      totalSamples += len;
+      out.push(block);
+    }
+  }
+  return out;
 }
 
 export async function forgetPass(id: string): Promise<void> {

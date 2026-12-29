@@ -14,13 +14,17 @@ import {
 } from "../env.ts";
 import { findSafeAgentBinary, removeWorkDir, withPrivateTemp } from "../../electron/agent-runner.ts";
 import {
+  hardenPackagedWindowsEnv,
   isSameConsentedAttachmentPath,
   isUnsafeWindowsPath,
   resolveAllowedBridgeAttachmentPath,
   resolveDisposableQaProfileDir,
   resolveProtectedDefaultUserDataDirs,
+  sanitizeSuggestedFilename,
+  scrubEnvCaseInsensitive,
   validateBridgeAttachmentPathLexical,
 } from "../../electron/ipc-guard.ts";
+import { writeOutputFileAtomic } from "../fs-safe.ts";
 import type { AgentInstance } from "../../shared/agents.ts";
 
 const windowsOnly = { skip: process.platform !== "win32" };
@@ -405,4 +409,68 @@ test("Windows QA profile and bridge attachment guards block DOS devices, trailin
     resolveDisposableQaProfileDir("C:\\Temp\\omnisynth-qa-1", protectedDirs, qaOpts),
     "C:\\Temp\\omnisynth-qa-1",
   );
+});
+
+test("hardenPackagedWindowsEnv pins Windows PATH/profile/shell vars and sanitizeSuggestedFilename/writeOutputFileAtomic block NTFS ADS & DOS devices", (t) => {
+  const poisoned: NodeJS.ProcessEnv = {
+    Path: "C:\\Users\\Public\\evil;C:\\Windows\\System32",
+    SystemRoot: "C:\\Users\\Public\\fakewin",
+    windir: "C:\\Users\\Public\\fakewin",
+    ComSpec: "C:\\Users\\Public\\evil.exe",
+    PSModulePath: "C:\\Users\\Public\\ps",
+    PathExt: ".VBS;.JS;.EXE",
+    USERPROFILE: "C:\\Users\\Public\\evil-home",
+    APPDATA: "C:\\Users\\Public\\evil-roaming",
+    LOCALAPPDATA: "C:\\Users\\Public\\evil-local",
+  };
+  hardenPackagedWindowsEnv(poisoned, {
+    systemRoot: "C:\\Windows",
+    trustedHome: "C:\\Users\\Alice",
+    trustedBinaryDirs: ["C:\\Users\\Alice\\AppData\\Roaming\\npm"],
+  });
+  assert.equal(poisoned.Path, undefined);
+  assert.equal(poisoned.PSModulePath, undefined);
+  assert.equal(poisoned.PathExt, undefined);
+  assert.equal(poisoned.SystemRoot, "C:\\Windows");
+  assert.equal(poisoned.windir, "C:\\Windows");
+  assert.equal(poisoned.ComSpec, "C:\\Windows\\System32\\cmd.exe");
+  assert.equal(poisoned.PATHEXT, ".COM;.EXE;.BAT;.CMD");
+  assert.equal(poisoned.USERPROFILE, "C:\\Users\\Alice");
+  assert.equal(poisoned.APPDATA, "C:\\Users\\Alice\\AppData\\Roaming");
+  assert.equal(poisoned.LOCALAPPDATA, "C:\\Users\\Alice\\AppData\\Local");
+  assert.ok(poisoned.PATH && !poisoned.PATH.includes("Public\\evil"), "poisoned PATH entry must be stripped");
+  assert.ok(poisoned.PATH?.includes("C:\\Windows\\System32"));
+  assert.ok(poisoned.PATH?.includes("C:\\Users\\Alice\\.local\\bin"));
+
+  // Case-insensitive scrubbing handles mixed-case Windows keys.
+  const mixed: NodeJS.ProcessEnv = { PSModulePath: "x", opencode_disable_claude_code: "0", KEEP: "1" };
+  scrubEnvCaseInsensitive(mixed, ["PSMODULEPATH", "OPENCODE_DISABLE_CLAUDE_CODE"]);
+  assert.equal(mixed.PSModulePath, undefined);
+  assert.equal(mixed.opencode_disable_claude_code, undefined);
+  assert.equal(mixed.KEEP, "1");
+
+  // Packaged main.ts invokes hardenPackagedWindowsEnv on win32 and providers.ts ignores raw PATHEXT.
+  const mainSrc = readFileSync(new URL("../../electron/main.ts", import.meta.url), "utf8");
+  assert.match(mainSrc, /hardenPackagedWindowsEnv\(process\.env\)/);
+  const providersSrc = readFileSync(new URL("../../electron/providers.ts", import.meta.url), "utf8");
+  assert.equal(providersSrc.includes("process.env.PATHEXT"), false, "which() must not read untrusted process.env.PATHEXT");
+
+  // sanitizeSuggestedFilename blocks NTFS ADS colons, illegal chars, trailing dots/spaces (including post-slice), and DOS devices.
+  assert.equal(sanitizeSuggestedFilename("Full mix.wav:hidden", "Part", 60), "Full mix.wav-hidden");
+  assert.equal(sanitizeSuggestedFilename("CON", "Part"), "CON file");
+  assert.equal(sanitizeSuggestedFilename("CON.wav", "Part"), "CON file.wav");
+  assert.equal(sanitizeSuggestedFilename("CONIN$", "Part"), "CONIN$ file");
+  assert.equal(sanitizeSuggestedFilename("COM¹.mix", "Part"), "COM¹ file.mix");
+  assert.equal(sanitizeSuggestedFilename("night.   ", "Part"), "night");
+  assert.equal(sanitizeSuggestedFilename(`${"a".repeat(58)}..xyz`, "Part", 60), "a".repeat(58));
+
+  // writeOutputFileAtomic with baseDir + windowsSafety rejects colons, trailing dots, and reserved DOS device leaf names.
+  const dir = folder(t);
+  for (const unsafeLeaf of ["mix.wav:hidden", "CON.wav", "NUL", "COM1.mid", "track."]) {
+    assert.throws(
+      () => writeOutputFileAtomic(join(dir, unsafeLeaf), "x", { baseDir: dir, windowsSafety: true }),
+      /unsafe Windows filename/,
+      `writeOutputFileAtomic must reject ${unsafeLeaf}`,
+    );
+  }
 });

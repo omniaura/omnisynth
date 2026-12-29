@@ -177,20 +177,51 @@ export default function App() {
 
   onMount(() => {
     registerLibraryPatches();
+    const pendingRecordTimers = new Set<ReturnType<typeof setTimeout>>();
+    const pendingRecordResolvers = new Set<() => void>();
+    onCleanup(() => {
+      for (const timer of pendingRecordTimers) clearTimeout(timer);
+      pendingRecordTimers.clear();
+      for (const cancel of pendingRecordResolvers) cancel();
+      pendingRecordResolvers.clear();
+    });
     engine.deck.onRecorded = (_id, apply) => {
       // Undo or a project change may still be running; the take waits its turn.
       return new Promise<boolean>((resolve, reject) => {
+        let done = false;
+        const finish = (value: boolean) => {
+          if (done) return;
+          done = true;
+          pendingRecordResolvers.delete(cancel);
+          resolve(value);
+        };
+        const cancel = () => finish(false);
+        pendingRecordResolvers.add(cancel);
         const place = () => {
-          if (projectHistory.busy()) { setTimeout(place, 50); return; }
-          try { editTone(apply); } catch (error) { reject(error); return; }
-          // Autosave retries a failed save by itself. Until one works, the song on disk may lack the take.
+          if (done) return;
+          if (projectHistory.busy()) {
+            const timer = setTimeout(() => {
+              pendingRecordTimers.delete(timer);
+              place();
+            }, 50);
+            pendingRecordTimers.add(timer);
+            return;
+          }
+          try { editTone(apply); } catch (error) {
+            if (!done) {
+              done = true;
+              pendingRecordResolvers.delete(cancel);
+              reject(error);
+            }
+            return;
+          }
+          // If autosave is off, switched projects, or failed, resolve false immediately so the
+          // recovery queue never deadlocks and the unfinished safety copy stays in IndexedDB.
           const project = autosave.id();
-          const settled = () => {
-            if (autosave.id() !== project || autosave.current().state === "off") resolve(false);
-            else if (autosave.current().state === "failed") setTimeout(settled, 2000);
-            else resolve(true);
-          };
-          void autosave.flush().then(settled);
+          void autosave.flush().then(() => {
+            const state = autosave.current().state;
+            finish(autosave.id() === project && state !== "off" && state !== "failed");
+          }, () => finish(false));
         };
         place();
       });

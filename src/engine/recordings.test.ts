@@ -12,8 +12,10 @@ import {
   fitting,
   getExportStudioBytes,
   getRecordingContextVoiceCount,
+  getStudioBytes,
   isRecordedSound,
   loadPlayed,
+  loadRecording,
   MAX_GLOBAL_LIVE_VOICES,
   MAX_GLOBAL_OFFLINE_VOICES,
   RecordingSynth,
@@ -260,6 +262,34 @@ test("security: offline studio export cuts enforce per-context byte budget and t
       ),
       (err) => err instanceof StudioExportBudgetError,
     );
+  } finally {
+    Tone.setContext(prevContext);
+  }
+});
+
+test("security: live loadRecording enforces studio byte budget and aborts immediately when unheld", async () => {
+  const prevContext = Tone.getContext();
+  const fakeCtx = {
+    sampleRate: 48_000,
+    isOffline: false,
+    transport: { bpm: { value: 120 }, timeSignature: 4 },
+    createBuffer(numberOfChannels: number, length: number, rate: number) {
+      const data = Array.from({ length: numberOfChannels }, () => new Float32Array(length));
+      return { numberOfChannels, length, duration: length / rate, getChannelData: (i: number) => data[i] };
+    },
+  };
+  Tone.setContext(fakeCtx as unknown as Tone.BaseContext);
+  try {
+    // Loading with requireHolder when nobody holds the sound aborts immediately without consuming memory.
+    const before = getStudioBytes();
+    await loadRecording("studio-bell-dark", { requireHolder: true, maxBytes: 1024 * 1024 });
+    assert.equal(getStudioBytes(), before, "unheld studio sound must abort rendering immediately");
+
+    // Incremental live budget prevents exceeding the specified ceiling even across multiple studio sounds.
+    const cap = 512 * 1024;
+    await loadRecording("studio-kick-punch", { maxBytes: cap });
+    await loadRecording("studio-pad-warm", { maxBytes: cap });
+    assert.ok(getStudioBytes() <= cap, `live studio bytes (${getStudioBytes()}) must not exceed cap (${cap})`);
   } finally {
     Tone.setContext(prevContext);
   }

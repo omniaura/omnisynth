@@ -30,7 +30,7 @@ import { isIP } from "node:net";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, sep, win32 as win32Path, posix as posixPath } from "node:path";
 import type { ChatRequest, InferenceProviderId, ProviderId } from "../shared/ipc";
-import { resolveTrustedWindowsSystemRoot } from "../cli/env.ts";
+import { resolveTrustedWindowsSystemRoot, windowsTrustedBinaryDirs } from "../cli/env.ts";
 import { assertSafePathSegment, isLoopbackServiceUrl, validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
 import {
   buildBudgetedResponse,
@@ -1730,15 +1730,22 @@ export function isSafeExternalUrl(raw: unknown): raw is string {
   return normalizeSafeExternalUrl(raw) !== null;
 }
 
-/** Strip directory separators, traversal, ASCII/C1 controls, and bidi overrides from a suggested Save As filename. */
-export function sanitizeSuggestedFilename(raw: unknown, fallback = "song.omnisynth.json"): string {
+/** Strip directory separators, traversal, ASCII/C1/bidi controls, Windows-illegal chars, trailing dots/spaces, and reserved DOS device names from a suggested Save As or export filename. */
+export function sanitizeSuggestedFilename(raw: unknown, fallback = "song.omnisynth.json", maxLength?: number): string {
   if (typeof raw !== "string") return fallback;
-  const base = basename(raw.replaceAll("\\", "/"))
+  let base = basename(raw.replaceAll("\\", "/"))
     .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u061c\u2028-\u202e\u2066-\u2069]/g, "")
+    .replace(/[:*?"<>|]+/g, "-")
     .trim()
-    .replace(/^[.\s]+/, "")
-    .trim();
+    .replace(/^[.\s]+/, "");
+  if (maxLength !== undefined && Number.isSafeInteger(maxLength) && maxLength > 0) {
+    base = Array.from(base).slice(0, maxLength).join("");
+  }
+  base = base.replace(/[.\s]+$/, "").trim();
   if (!base || base === "." || base === "..") return fallback;
+  if (WINDOWS_RESERVED_DEVICE_RE.test(base)) {
+    base = base.replace(/^([^.]+)/, "$1 file");
+  }
   return base;
 }
 
@@ -1884,7 +1891,7 @@ function realPath(p: string): string {
   return process.platform === "win32" && typeof realpathSync.native === "function" ? realpathSync.native(p) : realpathSync(p);
 }
 
-const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]|conin\$|conout\$)(?:\.|$)/i;
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$)(?:\.|$)/i;
 
 /**
  * Windows paths that must never be opened:
@@ -3138,6 +3145,11 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "OPENCODE_PERMISSION",
   "OPENCODE_DB",
   "OPENCODE_FLAGS",
+  "OPENCODE_DISABLE_CLAUDE_CODE",
+  "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS",
+  "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT",
+  "PSMODULEPATH",
+  "PATHEXT",
   "ANTHROPIC_BASE_URL",
   "OPENAI_BASE_URL",
   "OPENAI_API_BASE",
@@ -3199,6 +3211,75 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "ENV",
   "ZDOTDIR",
 ];
+
+/**
+ * Remove any key matching `names` case-insensitively from `env` so mixed-case Windows
+ * variables (`PSModulePath`, `PathExt`, `opencode_disable_claude_code`) are scrubbed reliably.
+ */
+export function scrubEnvCaseInsensitive(env: NodeJS.ProcessEnv, names: Iterable<string>): void {
+  const blocked = new Set<string>();
+  for (const name of names) blocked.add(name.toLowerCase());
+  for (const key of Object.keys(env)) {
+    if (blocked.has(key.toLowerCase())) delete env[key];
+  }
+}
+
+function setEnvKeyCaseInsensitive(env: NodeJS.ProcessEnv, key: string, value: string): void {
+  const lower = key.toLowerCase();
+  for (const existing of Object.keys(env)) {
+    if (existing.toLowerCase() === lower && existing !== key) delete env[existing];
+  }
+  env[key] = value;
+}
+
+/**
+ * Harden `env` on packaged Windows desktop launches so caller-supplied `PATH`, `USERPROFILE`,
+ * `APPDATA`, `LOCALAPPDATA`, `ComSpec`, `SystemRoot`, `windir`, `PATHEXT`, and `PSModulePath`
+ * cannot hijack startup agent probes (`claude`/`codex`/`cursor-agent`) or child tools.
+ */
+export function hardenPackagedWindowsEnv(
+  env: NodeJS.ProcessEnv,
+  opts: {
+    systemRoot?: string;
+    trustedHome?: string;
+    trustedBinaryDirs?: string[];
+  } = {},
+): void {
+  const rawSystemRoot =
+    opts.systemRoot ??
+    Object.entries(env).find(([k]) => k.toLowerCase() === "systemroot")?.[1];
+  const systemRoot = opts.systemRoot
+    ? resolveTrustedWindowsSystemRoot(opts.systemRoot, { platform: "darwin" })
+    : resolveTrustedWindowsSystemRoot(rawSystemRoot);
+  const home = opts.trustedHome ?? resolveTrustedUserHome();
+  const sys32 = win32Path.join(systemRoot, "System32");
+  const psDir = win32Path.join(sys32, "WindowsPowerShell", "v1.0");
+  const trustedBins = opts.trustedBinaryDirs ?? (home ? windowsTrustedBinaryDirs(home).dirs : []);
+  const userBins = home
+    ? [win32Path.join(home, ".local", "bin"), win32Path.join(home, ".bun", "bin")]
+    : [];
+  const seen = new Set<string>();
+  const pathEntries: string[] = [];
+  for (const dir of [sys32, psDir, systemRoot, ...trustedBins, ...userBins]) {
+    if (!dir) continue;
+    const norm = dir.toLowerCase();
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    pathEntries.push(dir);
+  }
+  scrubEnvCaseInsensitive(env, ["PSModulePath", "PATHEXT", "PATH", "SystemRoot", "windir", "SystemDrive", "ComSpec", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]);
+  setEnvKeyCaseInsensitive(env, "SystemRoot", systemRoot);
+  setEnvKeyCaseInsensitive(env, "windir", systemRoot);
+  setEnvKeyCaseInsensitive(env, "SystemDrive", systemRoot.slice(0, 2));
+  setEnvKeyCaseInsensitive(env, "ComSpec", win32Path.join(sys32, "cmd.exe"));
+  setEnvKeyCaseInsensitive(env, "PATHEXT", ".COM;.EXE;.BAT;.CMD");
+  setEnvKeyCaseInsensitive(env, "PATH", pathEntries.join(";"));
+  if (home) {
+    setEnvKeyCaseInsensitive(env, "USERPROFILE", home);
+    setEnvKeyCaseInsensitive(env, "APPDATA", win32Path.join(home, "AppData", "Roaming"));
+    setEnvKeyCaseInsensitive(env, "LOCALAPPDATA", win32Path.join(home, "AppData", "Local"));
+  }
+}
 
 /**
  * Ditto service/credential and local bridge port environment overrides scrubbed on packaged

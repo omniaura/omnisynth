@@ -3,6 +3,7 @@ import { errorMessage } from "../../shared/errors";
 import { bridge } from "../agent/client";
 import { PAGE_CHANGED, PAGE_GONE, publish, published, share, type FoundPage } from "../lib/projects";
 import { store } from "../stores/app";
+import { studio } from "../lib/site";
 import "./ProjectFiles.css";
 
 const HOST = "share.omnisynth.music";
@@ -95,7 +96,7 @@ export default function Publish(props: { open: boolean; close: () => void }) {
       : last() && !last()!.changed ? "This song is published. Anyone with the link can play it and make their own version."
       : last() ? "You’ve changed this song since you published it. Updating the page keeps its link, and everyone who opens it hears the new version."
       : `Puts the song on ${HOST} under your Ditto name. Anyone with the link can play it and make their own version.`}</p>
-    <Show when={hasVoice()}><p>Your recorded voice stays on this computer. The published song has the beat without it.</p></Show>
+    <Show when={hasVoice()}><p>Your recorded voice stays {studio ? "in this browser" : "on this computer"}. The published song has the beat without it.</p></Show>
     <Show when={choices().length}>
       <ul class="publish-choices">
         <For each={choices()}>{(page) => <li>

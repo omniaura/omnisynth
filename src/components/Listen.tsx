@@ -8,6 +8,8 @@ import { share } from "../lib/projects";
 import { beatCount, canChangeBeat, canChangeTune, changeBeat, changeTune, until, type Remix, type RemixSong } from "../lib/remix";
 import { editTone } from "../lib/tone-history";
 import { store } from "../stores/app";
+import { studioLink } from "../lib/site";
+import { openInStudio } from "./Projects";
 import { Part } from "./Play";
 import "./Listen.css";
 
@@ -127,7 +129,7 @@ export default function Listen() {
           <Show when={remix()}>
             <button class="listen-hand" aria-expanded={byHand()} onClick={() => setByHand(!byHand())}>{byHand() ? "Hide the squares" : "Change it by hand"}</button>
             <p class="listen-more">Want to sing over it? <a href="https://omnisynth.music/" target="_blank" rel="noopener">Get the free desktop app</a>
-              {" "}or <button onClick={() => setListening(false)}>open the full studio here</button>.</p>
+              {" "}or <button onClick={() => studioLink("/") ? void openInStudio() : setListening(false)} data-testid="open-studio">{studioLink("/") ? "open it in the studio" : "open the full studio here"}</button>.</p>
           </Show>
         </Show>
         <p class="listen-legal" classList={{ alone: !heard() && !remix() }}>Made with <a href="https://omnisynth.music/" target="_blank" rel="noopener">OmniSynth</a><br />

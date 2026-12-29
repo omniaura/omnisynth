@@ -4,6 +4,7 @@ import { sanitizeImageMime } from "../../shared/sanitize";
 import { SCALE_NAMES } from "../../shared/tuning";
 import { chat, listModels, newRequestId } from "./client";
 import { analyzeAudio, describeFeatures } from "../lib/audio-analysis";
+import { studio } from "../lib/site";
 
 /**
  * Stage 1 — Perceive. A cheap multimodal model turns the artist's prompt plus
@@ -42,6 +43,8 @@ const AUDIO_CAPABLE_PROVIDERS = new Set<string>(["openrouter", "opencode"]);
  * Gemini chat models all listen. For the rest, believe the provider's model list, then the name.
  */
 export async function hearsAudio(provider: ProviderId, model: string): Promise<boolean> {
+  // An app that spends someone's Ditto credits may only send text, so the studio measures audio itself.
+  if (studio) return false;
   if (/^(?:[\w.-]+\/)?gemini-/i.test(model)) return true;
   if (!model) return false;
   const listed = (await listModels(provider).catch(() => [])).find((item) => item.id === model);

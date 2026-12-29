@@ -2,27 +2,29 @@ import { createSignal } from "solid-js";
 import { fromLink, isSongPath, site } from "../../shared/project";
 import { strudel } from "../engine/strudel";
 import { store } from "../stores/app";
+import { studio, webBuild as web } from "./site";
 import { openProject } from "./projects";
 
 /** A song someone opened from a link. It is read once per page load, wherever it ends up showing. */
-const web = import.meta.env.MODE === "web";
 const arrived = web && (location.hash.startsWith("#p=") || isSongPath(location.pathname));
 let handled = !arrived;
 
 /** Showing the page made for listening instead of the studio. */
-export const [listening, setListening] = createSignal(arrived);
+export const [listening, setListening] = createSignal(arrived && !studio);
 
-export async function openLanding(mayReplace: () => boolean): Promise<void> {
+export async function openLanding(mayReplace: () => boolean | Promise<boolean>): Promise<void> {
   if (handled) return;
   handled = true;
   let edition: { handle: string; url: string } | undefined;
   const file = await fromLink(site + location.pathname + location.hash, (info) => { edition = info; });
-  if (!mayReplace()) return;
+  if (!(await mayReplace())) return;
   await openProject(file);
   if (edition) {
     store.setEditionProducer(edition.handle);
-    history.replaceState(null, "", new URL(edition.url).pathname);
+    if (!studio) history.replaceState(null, "", new URL(edition.url).pathname);
   }
+  // This is their own copy now. The song's address would bring the original back over it on a reload.
+  if (studio) history.replaceState(null, "", "/");
   document.title = store.songName() + " · OmniSynth";
   // A song written as code runs that code when played, so it opens where the code can be read first.
   if (strudel.selected() === "strudel") setListening(false);

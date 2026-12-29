@@ -3,6 +3,8 @@ import { errorMessage } from "../../shared/errors";
 import { readBoundedResponseJson, readBoundedResponseText } from "../../shared/http";
 import type { ChatRequest, ChatResponse, ModelInfo, OmniSynthBridge, ProviderId, ProviderInfo } from "../../shared/ipc";
 import { redactSecrets } from "../../shared/redact";
+import { studio } from "../lib/site";
+import { dittoProblem, fitMessages } from "../web/producer";
 
 /**
  * Thin wrapper over the desktop bridge. In Electron every call goes through
@@ -14,8 +16,13 @@ export function bridge(): OmniSynthBridge | undefined {
   return window.omnisynth;
 }
 
+/** The desktop app's own bridge. In the browser studio, models are called from here. */
+function desktop(): OmniSynthBridge | undefined {
+  return window.omnisynth?.platform === "web" ? undefined : window.omnisynth;
+}
+
 export function isDesktop(): boolean {
-  return Boolean(window.omnisynth);
+  return Boolean(desktop());
 }
 
 const BROWSER_BASES: Partial<Record<ProviderId, string>> = {
@@ -35,6 +42,10 @@ try {
 } catch {
   /* storage unavailable */
 }
+
+/** The browser studio calls Ditto with the signed-in account, which replaces a token when it runs out. */
+let send: (url: string, init: RequestInit) => Promise<Response> = (url, init) => fetch(url, init);
+export function signedInFetch(request: typeof send): void { send = request; }
 
 function browserKey(provider: ProviderId): string {
   return browserKeys.get(provider) ?? "";
@@ -72,7 +83,7 @@ export async function detectProviders(): Promise<ProviderInfo[]> {
 const browserInflight = new Map<string, AbortController>();
 
 export async function chat(req: ChatRequest): Promise<ChatResponse> {
-  const b = bridge();
+  const b = desktop();
   if (b) return b.inference.chat(req);
   const base = Object.hasOwn(BROWSER_BASES, req.provider) ? BROWSER_BASES[req.provider] : undefined;
   if (!base) throw new Error(`provider ${req.provider} unavailable in browser mode`);
@@ -80,16 +91,19 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
   if (req.requestId) browserInflight.set(req.requestId, controller);
   try {
     const key = browserKey(req.provider);
-    if (req.provider !== "ollama" && !key) throw new Error(`${req.provider} is not configured: add a key in Settings`);
-    const res = await fetch(`${base}/chat/completions`, {
+    if (req.provider !== "ollama" && !key && !studio) throw new Error(`${req.provider} is not configured: add a key in Settings`);
+    const messages = studio ? fitMessages(req.messages, req.tools) : req.messages;
+    const res = await send(`${base}/chat/completions`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key || "ollama"}` },
-      body: JSON.stringify({ model: req.model, messages: req.messages, tools: req.tools, tool_choice: req.tools ? (req.tool_choice ?? "auto") : undefined, temperature: req.temperature, max_tokens: req.max_tokens, response_format: req.response_format }),
+      headers: { "Content-Type": "application/json", ...(studio ? {} : { Authorization: `Bearer ${key || "ollama"}` }) },
+      body: JSON.stringify({ model: req.model, messages, tools: req.tools, tool_choice: req.tools ? (req.tool_choice ?? "auto") : undefined, temperature: req.temperature, max_tokens: req.max_tokens, response_format: req.response_format }),
       redirect: "error",
       // Same 10-minute bound as the desktop path, still cancellable.
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10 * 60 * 1000)]),
     });
     const text = await readBoundedResponseText(res);
+    const problem = studio && !res.ok ? dittoProblem(res.status, text) : null;
+    if (problem) throw new Error(problem);
     if (!res.ok) throw new Error(`${req.provider}: HTTP ${res.status} ${redactSecrets(text, key).slice(0, 500)}`);
     const data = JSON.parse(text) as { choices?: Array<{ message: ChatResponse["message"]; finish_reason?: string }> };
     const choice = data.choices?.[0];
@@ -109,7 +123,7 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
 }
 
 export async function cancelChat(requestId: string): Promise<void> {
-  const b = bridge();
+  const b = desktop();
   if (b) {
     await b.inference.cancel(requestId);
     return;
@@ -120,14 +134,14 @@ export async function cancelChat(requestId: string): Promise<void> {
 export async function listModels(provider: ProviderId): Promise<ModelInfo[]> {
   // An installed agent picks its own default; a name can be typed in Settings.
   if (isAgentProviderId(provider)) return [];
-  const b = bridge();
+  const b = desktop();
   if (b) return b.inference.models(provider);
   const base = Object.hasOwn(BROWSER_BASES, provider) ? BROWSER_BASES[provider] : undefined;
   if (!base) return [];
   const key = browserKey(provider);
   let res: Response;
   try {
-    res = await fetch(`${base}/models`, { headers: { Accept: "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) }, redirect: "error", signal: AbortSignal.timeout(10000) });
+    res = await send(`${base}/models`, { headers: { Accept: "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) }, redirect: "error", signal: AbortSignal.timeout(10000) });
   } catch (err) {
     throw new Error(`${provider} /models failed: ${redactSecrets(errorMessage(err), key)}`);
   }

@@ -33,6 +33,8 @@ import { editTone } from "./lib/tone-history";
 import { errorMessage } from "../shared/errors";
 import { autosave } from "./lib/autosave";
 import { keepRecordings } from "./lib/recordings";
+import { player, studio, webBuild } from "./lib/site";
+import { SessionNotice } from "./web/AccountSettings";
 
 export default function App() {
   const [visualError, setVisualError] = createSignal<string | null>(null);
@@ -238,10 +240,10 @@ export default function App() {
     document.addEventListener("keydown", onKeyDown);
     document.addEventListener("pointermove", onPointerMove);
     if (bridge() && bridge()?.platform !== "darwin") document.body.classList.add("no-traffic-lights");
-    if (import.meta.env.MODE === "web") {
-      document.body.classList.add("web");
-      store.setComposerOpen(false);
-    } else void refreshProviders().catch((error) => store.showToast(errorMessage(error)));
+    if (webBuild) document.body.classList.add("web");
+    // A phone starts on the song. Producer is one button away there.
+    if (player || (studio && innerWidth < 900)) store.setComposerOpen(false);
+    if (!player) void refreshProviders().catch((error) => store.showToast(errorMessage(error)));
     // Resume the audio context on first interaction so Play is instant.
     const resume = () => void engine.init().catch((error) => store.showToast(errorMessage(error)));
     window.addEventListener("pointerdown", resume, { once: true });
@@ -265,7 +267,8 @@ export default function App() {
         <Show when={store.mode() === "studio"} fallback={<Play />}>
         <div class="chrome" classList={{ "visuals-open": store.visualsOpen() }}>
           <Transport onToggleView={toggleView} />
-          <Show when={import.meta.env.MODE === "web"}><WebNotice /></Show>
+          <Show when={webBuild}><WebNotice /></Show>
+          <Show when={studio}><SessionNotice /></Show>
           <main class={`workspace ${store.composerOpen() ? "" : "composer-hidden"}`}>
             <div class="center">
               <Show when={showSketches()}><Studio /></Show>

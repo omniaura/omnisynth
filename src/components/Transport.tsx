@@ -13,8 +13,8 @@ import TempoControl from "./TempoControl";
 import TuningControl, { ScaleOptions, tuningSummary } from "./TuningControl";
 import { projectHistory } from "../lib/history";
 import { editTone } from "../lib/tone-history";
+import { player, studio, webBuild as web } from "../lib/site";
 
-const web = import.meta.env.MODE === "web";
 const METERS = ["4/4", "3/4", "6/8", "7/8", "5/4"];
 
 export default function Transport(props: { onToggleView: () => void }) {
@@ -104,7 +104,7 @@ export default function Transport(props: { onToggleView: () => void }) {
         </Show>
         <button class="btn-icon" disabled={!projectHistory.canUndo()} onClick={() => void projectHistory.undo().catch((error) => store.showToast(error.message))} aria-label="Undo" title="Undo" data-testid="undo"><Icon name="undo" /></button>
         <button class="btn-icon" disabled={!projectHistory.canRedo()} onClick={() => void projectHistory.redo().catch((error) => store.showToast(error.message))} aria-label="Redo" title="Redo" data-testid="redo"><Icon name="redo" /></button>
-        <button class="btn-share" onClick={() => projectAction("share")}>{web ? "Share" : "Publish"}</button>
+        <button class="btn-share" onClick={() => projectAction("share")}>{player ? "Share" : "Publish"}</button>
         <Menu label="View and settings" testid="more-menu" align="end" trigger={<Icon name="more" />}>
           <MenuItem checked={store.visualsOpen()} onClick={() => store.setVisualsOpen(!store.visualsOpen())}>Visuals code</MenuItem>
           <Show when={canHideSketches()}><MenuItem checked={store.sketchesOpen()} onClick={() => store.setSketchesOpen(!store.sketchesOpen())}>Sketches</MenuItem></Show>
@@ -112,9 +112,13 @@ export default function Transport(props: { onToggleView: () => void }) {
           <Show when={!web}><MenuItem title="Just the song and your message" onClick={() => store.setMode("simple")} testid="mode-simple">Simple view</MenuItem></Show>
           <hr />
           <MenuItem onClick={() => setShowFeedback(true)}>Feedback</MenuItem>
-          <Show when={!web}><MenuItem keys={keys(",")} onClick={() => store.setSettingsOpen(true)} testid="settings">Settings</MenuItem></Show>
+          <Show when={studio}>
+            <MenuItem onClick={() => window.open("/workstation/NOTICES.txt", "_blank", "noopener")}>Licenses</MenuItem>
+            <MenuItem onClick={() => window.open("/workstation/source.tar.gz", "_blank", "noopener")}>Source code (AGPLv3)</MenuItem>
+          </Show>
+          <Show when={!player}><MenuItem keys={keys(",")} onClick={() => store.setSettingsOpen(true)} testid="settings">Settings</MenuItem></Show>
         </Menu>
-        <Show when={!web}>
+        <Show when={!player}>
           <button class="btn-icon" classList={{ active: store.composerOpen() }} aria-pressed={store.composerOpen()} onClick={() => store.setComposerOpen(!store.composerOpen())} aria-label="Producer panel" title={store.composerOpen() ? "Hide Producer" : "Show Producer"} data-testid="toggle-composer"><Icon name="panel" /></button>
         </Show>
       </div>

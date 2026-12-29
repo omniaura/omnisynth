@@ -2,7 +2,8 @@ import { For, Show, createResource, createSignal } from "solid-js";
 import type { Attachment, ProviderId } from "../../shared/ipc";
 import { isSafeCssColor, sanitizeAttachmentMime, sanitizeImageMime } from "../../shared/sanitize";
 import { store } from "../stores/app";
-import { bridge } from "../agent/client";
+import { bridge, isDesktop } from "../agent/client";
+import { studio } from "../lib/site";
 import { cancelRun, effectiveTier, runGenerate, resolveModel } from "../lib/run";
 import { audioIsSendable, hearsAudio, type Brief } from "../agent/perceive";
 import Microphone from "./Microphone";
@@ -135,7 +136,7 @@ export default function Composer() {
     const thread = chats.selected();
     try {
       const b = bridge();
-      if (b) {
+      if (b && isDesktop()) {
         const picked = await b.files.pick(["image", "audio", "text"]);
         if (thread !== chats.selected()) return;
         const existing = store.attachments();
@@ -162,14 +163,18 @@ export default function Composer() {
       const existing = store.attachments();
       let remaining = Math.max(0, MAX_TOTAL_ATTACHMENT_BYTES - existing.reduce((sum, a) => sum + a.size, 0));
       const added: Attachment[] = [];
+      let pictures = false;
       for (const file of list) {
         const attachment = await fileToAttachment(file, remaining);
+        // An app that spends Ditto credits can only send text.
+        if (studio && attachment?.kind === "image") { pictures = true; continue; }
         if (attachment) {
           remaining = Math.max(0, remaining - attachment.size);
           added.push(attachment);
         }
       }
-      if (added.length < list.length) store.showToast("Some files were skipped (unsupported type, over the 50MB limit, or unreadable)");
+      if (pictures) store.showToast("Producer can’t look at pictures in the browser yet. Describe the picture instead, or use the desktop app.");
+      else if (added.length < list.length) store.showToast("Some files were skipped (unsupported type, over the 50MB limit, or unreadable)");
       if (thread === chats.selected()) store.setAttachments([...existing, ...added]);
     } catch (err) {
       store.showToast(`Could not attach files: ${String(err)}`);
@@ -231,7 +236,7 @@ export default function Composer() {
     } catch { store.showToast("Could not save this chat. Check local storage and try again."); }
   }
   const producer = () => store.providers().find((p) => p.id === store.settings.orchestrateProvider);
-  const producerLabel = () => producer()?.authenticated ? producer()!.label : "Choose your AI";
+  const producerLabel = () => producer()?.authenticated ? producer()!.label : studio ? "Allow Producer" : "Choose your AI";
   const perceiver = () => resolveModel("perceive");
 
   return (
@@ -276,7 +281,7 @@ export default function Composer() {
           data-testid="prompt"
         />
         <div class="run-row">
-          <button class="btn-icon" onClick={() => void pick()} aria-label="Attach" title="Attach images, audio or text" data-testid="attach"><Icon name="plus" /></button>
+          <button class="btn-icon" onClick={() => void pick()} aria-label="Attach" title={studio ? "Attach audio or text" : "Attach images, audio or text"} data-testid="attach"><Icon name="plus" /></button>
           <Microphone active={active => {
             if (active) recordingThread = chats.selected();
             setRecording(active);
@@ -289,7 +294,7 @@ export default function Composer() {
             store.setAttachments([...existing, attachment]);
             prompt?.focus();
           }} />
-          <input ref={fileInput} type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif,audio/*,.txt,.md,.json,.lrc" style={{ display: "none" }} onChange={(e) => e.currentTarget.files && void onFiles(e.currentTarget.files)} />
+          <input ref={fileInput} type="file" multiple accept={studio ? "audio/*,.txt,.md,.json,.lrc" : "image/png,image/jpeg,image/webp,image/gif,audio/*,.txt,.md,.json,.lrc"} style={{ display: "none" }} onChange={(e) => e.currentTarget.files && void onFiles(e.currentTarget.files)} />
           <button class="run-models" title="Change which AI makes the music" onClick={() => store.setSettingsOpen(true)} data-testid="producer-pick">{producerLabel()}</button>
           <Show when={!busy()} fallback={
             <button class="btn-send" onClick={cancelRun} aria-label="Stop" title="Stop" data-testid="cancel"><Icon name="stop" /></button>
@@ -302,7 +307,7 @@ export default function Composer() {
         <Show when={agent() || direct() || !store.settings.skipPerceive} fallback={
           <button class="btn-ghost small" onClick={() => store.updateSettings({ skipPerceive: false })}>Enable perception to send audio</button>
         }>
-          <span class="muted tiny audio-note">{direct() ? `Send shares audio directly with ${direct()}.` : `Send shares audio or its analysis with ${agent() ? producerLabel() : perceiver().model || perceiver().provider}.`}</span>
+          <span class="muted tiny audio-note">{studio ? "Producer gets the tempo, pitch and loudness measured from your audio, not the sound itself." : direct() ? `Send shares audio directly with ${direct()}.` : `Send shares audio or its analysis with ${agent() ? producerLabel() : perceiver().model || perceiver().provider}.`}</span>
         </Show>
       </Show>
     </aside>

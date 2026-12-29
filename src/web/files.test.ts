@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { ProjectSaveRequest } from "../../shared/ipc";
+import { PROJECT } from "../../shared/loops";
+import { safeBack } from "./account";
+import { createFiles } from "./files";
+
+const song = (bpm: number) => JSON.stringify({ version: 3, bpm, tracks: [] });
+const request = (id: string, name: string, bpm: number, chat?: string): ProjectSaveRequest => ({ id, name, json: song(bpm), ...(chat ? { chat } : {}) });
+
+/** Ditto Files as the server keeps them, with every request noted. */
+function ditto() {
+  const files = new Map<string, { title: string; data: { bpm: number }; revision: number; shareId?: string }>();
+  const calls: string[] = [];
+  let count = 0, hold: Promise<void> | undefined;
+  const answer = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  const show = (id: string, data = false) => {
+    const file = files.get(id)!;
+    return { id, title: file.title, format: PROJECT, revision: file.revision, updatedAt: new Date(1000 * file.revision).toISOString(), ...(file.shareId ? { shareId: file.shareId } : {}), ...(data ? { data: file.data } : {}) };
+  };
+  async function send(url: string, init: RequestInit = {}) {
+    const method = init.method ?? "GET", id = url.split("/files/")[1];
+    calls.push(`${method}${id ? " " + id : ""}`);
+    await hold;
+    if (method === "GET") return id ? files.has(id) ? answer(show(id, true)) : answer({}, 404) : answer({ items: [...files.keys()].map((key) => show(key)) });
+    const body = JSON.parse(String(init.body));
+    if (method === "POST") {
+      const made = `file-${++count}`;
+      files.set(made, { title: body.title, data: body.data, revision: 1 });
+      return answer(show(made));
+    }
+    const file = files.get(id);
+    if (!file) return answer({}, 404);
+    if (body.ifRevision !== file.revision) return answer({}, 409);
+    files.set(id, { ...file, title: body.title, data: body.data, revision: file.revision + 1 });
+    return answer(show(id));
+  }
+  return { files, calls, send, wait: (until?: Promise<void>) => { hold = until; } };
+}
+function memory() {
+  const values = new Map<string, string>();
+  return { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); } };
+}
+
+test("a song keeps one file however often it is saved, even after a reload", async () => {
+  const server = ditto(), storage = memory();
+  const { projects } = createFiles(server.send, storage);
+  assert.partialDeepStrictEqual(await projects.save(request("a", "First", 90, "chat-1")), { fileName: "First" });
+  await projects.save(request("a", "Renamed", 91, "chat-1"));
+  const later = createFiles(server.send, storage).projects;
+  await later.save(request("a", "Renamed", 92, "chat-1"));
+  assert.deepEqual(server.calls, ["POST", "PUT file-1", "PUT file-1"]);
+  assert.partialDeepStrictEqual(server.files.get("file-1"), { title: "Renamed", data: { bpm: 92 }, revision: 3 });
+  assert.partialDeepStrictEqual(await later.open("a"), { id: "a", fileName: "Renamed", chat: "chat-1", json: song(92) });
+});
+
+test("a song changed somewhere else is kept, and this one moves to a file of its own", async () => {
+  const server = ditto(), { projects } = createFiles(server.send, memory());
+  await projects.save(request("a", "Song", 90));
+  server.files.set("file-1", { title: "Song", data: { bpm: 140 }, revision: 2 });
+  assert.partialDeepStrictEqual(await projects.save(request("a", "Song", 91)), { forked: "Song" });
+  assert.equal(server.files.get("file-1")!.data.bpm, 140);
+  assert.equal(server.files.get("file-2")!.data.bpm, 91);
+  await projects.save(request("a", "Song", 92));
+  assert.partialDeepStrictEqual(server.files.get("file-2"), { data: { bpm: 92 }, revision: 2 });
+});
+
+test("a deleted file is made again without calling it a conflict", async () => {
+  const server = ditto(), { projects } = createFiles(server.send, memory());
+  await projects.save(request("a", "Song", 90));
+  server.files.clear();
+  const saved = await projects.save(request("a", "Song", 91));
+  assert.equal(saved!.forked, undefined);
+  assert.equal(server.files.get("file-2")!.data.bpm, 91);
+});
+
+test("saves that pile up behind a slow one send only the newest", async () => {
+  const server = ditto(), { projects } = createFiles(server.send, memory());
+  let release!: () => void;
+  server.wait(new Promise((resolve) => { release = resolve; }));
+  const all = [90, 91, 92].map((bpm) => projects.save(request("a", "Song", bpm)));
+  await Promise.resolve();
+  release();
+  const done = await Promise.all(all);
+  assert.deepEqual(done.map((item) => item !== null), [false, false, true]);
+  assert.deepEqual([...server.files.values()].map((file) => file.data.bpm), [92]);
+});
+
+test("a failed save is reported, and the next one still goes to the same file", async () => {
+  const server = ditto(), storage = memory();
+  let down = false;
+  const { projects } = createFiles(async (url, init) => down ? new Response("{}", { status: 503 }) : server.send(url, init), storage);
+  await projects.save(request("a", "Song", 90));
+  down = true;
+  await assert.rejects(projects.save(request("a", "Song", 91)), /503/);
+  down = false;
+  await projects.save(request("a", "Song", 91));
+  assert.equal(server.files.size, 1);
+});
+
+test("a page that closes and comes back saves on from its last request", async () => {
+  const server = ditto(), { projects } = createFiles(server.send, memory());
+  await projects.save(request("a", "Song", 90));
+  projects.saveNow(request("a", "Song", 91));
+  assert.equal((await projects.save(request("a", "Song", 92)))!.forked, undefined);
+  assert.equal(server.files.size, 1);
+  assert.equal(server.files.get("file-1")!.data.bpm, 92);
+  // Without a file yet there is nothing small and safe to send.
+  projects.saveNow(request("b", "New", 100));
+  assert.equal(server.files.size, 1);
+});
+
+test("the list shows songs and not published pages, and keeps their ids", async () => {
+  const server = ditto(), { projects } = createFiles(server.send, memory());
+  server.files.set("old", { title: "Old", data: { bpm: 80 }, revision: 1 });
+  server.files.set("new", { title: "New", data: { bpm: 81 }, revision: 5 });
+  server.files.set("page", { title: "Page", data: { bpm: 82 }, revision: 1, shareId: "s1" });
+  const list = await projects.list();
+  assert.deepEqual(list.map((item) => item.fileName), ["New", "Old"]);
+  assert.deepEqual((await projects.list()).map((item) => item.id), list.map((item) => item.id));
+  // Ditto Files knows a song by its own id. Both lead to one project.
+  assert.equal((await projects.open("new"))!.id, list[0].id);
+  await assert.rejects(projects.open("missing"), /no longer in your Ditto account/);
+});
+
+test("a sign-in only ever returns to a page of this site", () => {
+  assert.equal(safeBack("/project/#p=abc"), "/project/#p=abc");
+  for (const bad of ["//evil.example", "/\\evil.example", "https://evil.example", "/callback?code=1", "", null, 7]) assert.equal(safeBack(bad), "/");
+});

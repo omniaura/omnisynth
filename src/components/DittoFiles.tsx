@@ -9,6 +9,9 @@ import { projectHistory } from "../lib/history";
 import { LOOP, PROJECT, names, loopSong, projectLoop, type Loop } from "../../shared/loops";
 import { editionLink, readProject } from "../../shared/project";
 import { producerUrl } from "../../shared/producer";
+import { studio } from "../lib/site";
+import { mayReplaceProject } from "../lib/songs";
+import { openListedProject } from "../lib/project-files";
 import "./DittoFiles.css";
 
 export default function DittoFiles() {
@@ -117,6 +120,13 @@ export default function DittoFiles() {
     }
   }
   async function open(id: string) {
+    if (studio && items().some((item) => item.id === id && item.format === PROJECT && !item.shareId)) {
+      // The studio keeps saving to this file, so it opens as itself and not as a copy.
+      if (!(await mayReplaceProject())) return;
+      await openListedProject(id);
+      dialog.close();
+      return;
+    }
     if (!confirm("Replace the current song with a file from Ditto? You can undo this edit.")) return;
     const file = (await app.artifacts({ action: "open", id })) as Artifact;
     if (file.format !== PROJECT && file.format !== LOOP) throw Error("Unsupported file.");
@@ -224,7 +234,7 @@ export default function DittoFiles() {
               </Show>
               <section>
                 <h3>{title()}</h3>
-                <button class="primary" onClick={() => void run(save)}>Save private copy</button>
+                <Show when={!studio}><button class="primary" onClick={() => void run(save)}>Save private copy</button></Show>
                 <button onClick={() => void run(async () => {
                   setPreview(projectLoop(exportProject(title())));
                   setLink("");
@@ -301,7 +311,7 @@ export default function DittoFiles() {
                   );
                 }}
               </For>
-              <button
+              <Show when={!studio}><button
                 onClick={() =>
                   void run(async () => {
                     await app.artifacts({ action: "logout" });
@@ -312,10 +322,10 @@ export default function DittoFiles() {
                 }
               >
                 Sign out of Files
-              </button>
+              </button></Show>
             </Show>
             </Show>
-            <details class="mix">
+            <Show when={!studio}><details class="mix">
               <summary>Export an audio mix</summary>
               <p>For editable web playback, use Publish in the studio. This WAV contains an audio mix and embedded source. Offline export includes muted parts and code. No upload or sign-in.</p>
               <Show when={strudel.selected() === "strudel"}>
@@ -327,7 +337,7 @@ export default function DittoFiles() {
                 const saved = await app.files.exportWave(JSON.stringify(exportProject(title())), strudel.selected() === "strudel" ? cycles() : 8);
                 setMessage(!saved ? "Export cancelled." : store.song.audioTracks.some((track) => track.clips.length) ? "Project WAV saved without your recorded voice. Use Export at the top to include it." : "Project WAV saved. Send the original file to keep the source intact.");
               })}>Export project WAV</button>
-            </details>
+            </details></Show>
           </fieldset>
 
         </dialog>

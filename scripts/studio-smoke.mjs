@@ -13,7 +13,7 @@ mkdirSync(out, { recursive: true });
 const APP = "https://app.omnisynth.music", SHARE = "https://share.omnisynth.music";
 const beat = (marks) => [...marks].map((mark) => mark === "x" ? { hit: true, velocity: 0.8 } : { rest: true });
 const song = {
-  version: 3, name: "Rainy day", timestamp: 0, bpm: 78, timeSignature: [4, 4], key: "D", scale: "dorian", customPatches: [], masterFx: [], modulations: [], sections: [], arrangement: [],
+  version: 3, visuals: "osc(7, 0.1).out()", name: "Rainy day", timestamp: 0, bpm: 78, timeSignature: [4, 4], key: "D", scale: "dorian", customPatches: [], masterFx: [], modulations: [], sections: [], arrangement: [],
   tracks: [["kick", "Soft drum", "real-kick", "x.......x.x....."], ["snare", "Snappy drum", "real-snare", "....x.......x..."]].map(([id, name, instrument, marks]) =>
     ({ id, name, instrument, volume: -8, pan: 0, muted: false, solo: false, rules: [], seed: beat(marks), pattern: { subdivision: "16n", notes: beat(marks) } })),
 };

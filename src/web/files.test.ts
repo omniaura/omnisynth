@@ -122,7 +122,7 @@ test("a page that closes during a save never races it, and catches up if it live
   assert.deepEqual(server.calls, ["POST", "PUT file-1"], "nothing overtakes the save on its way");
   release();
   assert.equal((await slow)!.forked, undefined);
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  for (let i = 0; i < 400 && [...server.files.values()][0]!.revision < 3; i++) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.partialDeepStrictEqual([...server.files.values()], [{ data: { bpm: 92 }, revision: 3 }]);
   assert.equal((await projects.save(request("a", "Song", 93)))!.forked, undefined);
   assert.equal(server.files.size, 1);

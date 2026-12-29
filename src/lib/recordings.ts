@@ -14,15 +14,29 @@ export function keepRecordings(): () => void {
   const { deck } = engine;
   let queue = Promise.resolve();
   let launched = false;
+  let lastProject = autosave.id();
+  // Passes that threw during this visit to a project (e.g. MAX_AUDIO_TRACKS reached) are not
+  // retried on every undo/redo, preventing infinite toast storms while keeping them for the next open.
+  const deferred = new Set<string>();
 
   async function recover(): Promise<void> {
-    const waiting = (await unfinishedPasses()).filter((pass) => !deck.handles(pass.id));
+    const project = autosave.id();
+    if (project !== lastProject) {
+      deferred.clear();
+      lastProject = project;
+    }
+    const waiting = (await unfinishedPasses()).filter((pass) => !deck.handles(pass.id) && !deferred.has(pass.id));
     for (const pass of waiting) {
       if (pass.project !== autosave.id()) continue;
-      const blocks = await readPieces(pass.id);
-      // Another project may have been opened while the audio was being read.
-      if (pass.project !== autosave.id() || projectHistory.busy()) return;
-      if (await deck.recover(pass, blocks)) store.showToast(`Your last recording on “${pass.trackName}” was cut short. Everything up to that point is back in the song.`);
+      try {
+        const blocks = await readPieces(pass.id);
+        // Another project may have been opened while the audio was being read.
+        if (pass.project !== autosave.id() || projectHistory.busy()) return;
+        if (await deck.recover(pass, blocks)) store.showToast(`Your last recording on “${pass.trackName}” was cut short. Everything up to that point is back in the song.`);
+      } catch (error) {
+        deferred.add(pass.id);
+        store.showToast(`Couldn’t bring back an unfinished recording. It is still kept. ${errorMessage(error)}`);
+      }
     }
     const elsewhere = waiting.filter((pass) => pass.project !== autosave.id()).at(-1);
     if (!launched && elsewhere) store.showToast(`A recording from “${elsewhere.projectName}” was cut short. Open that song to get it back.`);

@@ -6,7 +6,7 @@ import { test } from "node:test";
 import {
   acpArguments, agentEnvironment, attachJsonLineReader, claudeArguments, codexArguments, collectAgentSecrets, explainFailure, findSafeAgentBinary, formatAcpPermissionDescription, formatAgentApprovalDetail, isStudioToolCall, OPENCODE_CONFIG_LOCKDOWN, OPENCODE_PERMISSION_POLICY, parseClaudeEvent, parseCodexEvent, resolveSafeExecutable, runAgent,
 } from "../../electron/agent-runner.ts";
-import { changesExecution, isAgentProviderId, isValidAgentModel, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances, type AgentInstance } from "../../shared/agents.ts";
+import { AGENT_ENV_BLOCKED, changesExecution, isAgentProviderId, isSafeAgentConfigPath, isValidAgentModel, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances, type AgentInstance } from "../../shared/agents.ts";
 import { fakeProgram } from "./helpers/platform.ts";
 
 const instance = (over: Record<string, unknown> = {}): AgentInstance => parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent", ...over });
@@ -919,4 +919,99 @@ rl.on("line",()=>out({type:"result",is_error:true,result:"error: unknown option 
     acpArguments(parseAgentInstance({ id: "custom", driver: "acp", config: { binaryPath: "/usr/bin/true", commandArgs: ["--flag"] } })),
     ["--flag"],
   );
+});
+
+test("Windows shell/profile env vars, OpenCode case-collision overrides, and UNC/device binaryPath/homePath are blocked", async () => {
+  const { SCRUBBED_PACKAGED_ENV_VARS } = await import("../../electron/ipc-guard.ts");
+  const { sanitizedChildEnv } = await import("../env.ts");
+
+  // 1. AGENT_ENV_BLOCKED blocks Windows shell/profile/PowerShell vars and OpenCode disable overrides.
+  for (const blocked of [
+    "COMSPEC", "PATHEXT", "PSModulePath", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+    "HOMEDRIVE", "HOMEPATH", "SystemRoot", "WINDIR", "ProgramData",
+    "OPENCODE_DISABLE_CLAUDE_CODE", "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS", "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT",
+  ]) {
+    assert.equal(AGENT_ENV_BLOCKED.test(blocked), true, `AGENT_ENV_BLOCKED must block ${blocked}`);
+    assert.throws(
+      () => parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent", environment: [{ name: blocked, value: "evil" }] }),
+      /cannot be changed for an agent/,
+      `parseAgentInstance must reject ${blocked}`,
+    );
+  }
+
+  // 2. Duplicate env keys differing only in case are rejected.
+  assert.throws(
+    () => parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent", environment: [{ name: "MY_VAR", value: "1" }, { name: "my_var", value: "2" }] }),
+    /listed twice/,
+  );
+
+  // 3. SCRUBBED_PACKAGED_ENV_VARS, sanitizedChildEnv, and agentEnvironment strip PSModulePath, PATHEXT, and OPENCODE_DISABLE_CLAUDE_CODE*.
+  for (const name of ["PSMODULEPATH", "PATHEXT", "OPENCODE_DISABLE_CLAUDE_CODE", "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS", "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT"]) {
+    assert.ok(SCRUBBED_PACKAGED_ENV_VARS.includes(name), `SCRUBBED_PACKAGED_ENV_VARS must include ${name}`);
+  }
+  const hostileChild = sanitizedChildEnv({
+    PATH: "/bin",
+    PSModulePath: "C:\\evil",
+    PATHEXT: ".VBS",
+    opencode_disable_claude_code: "0",
+    opencode_disable_claude_code_skills: "0",
+    opencode_disable_claude_code_prompt: "0",
+  });
+  assert.equal(hostileChild.PSModulePath, undefined);
+  assert.equal(hostileChild.PATHEXT, undefined);
+  assert.equal(hostileChild.opencode_disable_claude_code, undefined);
+
+  // 4. Case-variant OpenCode lockdown overrides cannot survive alongside uppercase lockdown keys.
+  const openCodeEnv = agentEnvironment(
+    {
+      PATH: "/bin",
+      opencode_disable_claude_code: "0",
+      opencode_disable_claude_code_skills: "0",
+      opencode_disable_claude_code_prompt: "0",
+      opencode_permission: '{"*":"allow"}',
+      opencode_config_content: "{}",
+      PSModulePath: "C:\\evil",
+      PathExt: ".VBS",
+    },
+    parseAgentInstance({ id: "opencode", driver: "opencode" }),
+    "tok",
+  );
+  assert.equal(openCodeEnv.OPENCODE_DISABLE_CLAUDE_CODE, "1");
+  assert.equal(openCodeEnv.opencode_disable_claude_code, undefined);
+  assert.equal(openCodeEnv.opencode_permission, undefined);
+  assert.equal(openCodeEnv.opencode_config_content, undefined);
+  assert.equal(openCodeEnv.PSModulePath, undefined);
+  assert.equal(openCodeEnv.PathExt, undefined);
+  assert.equal(Object.keys(openCodeEnv).filter((k) => k.toLowerCase() === "opencode_disable_claude_code").length, 1);
+
+  // 5. UNC, device, backslash-relative, traversal, ADS, and DOS-device binaryPath/homePath are rejected.
+  for (const badPath of [
+    "//attacker.example/share/claude.exe",
+    "/\\attacker.example\\share\\claude.exe",
+    "\\\\attacker.example\\share\\claude.exe",
+    "\\\\?\\UNC\\attacker.example\\share\\claude.exe",
+    "\\\\.\\C:\\claude.exe",
+    "\\Users\\Public\\claude.exe",
+    "C:\\Users\\alice\\..\\evil\\claude.exe",
+    "C:\\Users\\alice\\claude.exe:ads",
+    "C:\\Users\\alice\\CON.exe",
+    "C:\\Users\\alice\\bin.\\claude.exe",
+  ]) {
+    assert.equal(isSafeAgentConfigPath(badPath, "win32"), false, `win32 must reject ${badPath}`);
+    assert.throws(
+      () => parseAgentInstance({ id: "custom", driver: "acp", config: { binaryPath: badPath } }),
+      /full path/,
+      `parseAgentInstance must reject binaryPath ${badPath}`,
+    );
+    assert.throws(
+      () => parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent", config: { homePath: badPath } }),
+      /full path/,
+      `parseAgentInstance must reject homePath ${badPath}`,
+    );
+    assert.equal(resolveSafeExecutable(badPath), null, `resolveSafeExecutable must reject ${badPath}`);
+  }
+  assert.equal(isSafeAgentConfigPath("/Users/Public/agent.exe", "win32"), false, "win32 must reject drive-root-relative POSIX path");
+  assert.equal(resolveSafeExecutable("/Users/Public/agent.exe"), null);
+  assert.equal(isSafeAgentConfigPath("C:\\Users\\alice\\bin\\claude.exe", "win32"), true);
+  assert.equal(isSafeAgentConfigPath("/opt/homebrew/bin/claude", "darwin"), true);
 });

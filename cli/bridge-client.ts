@@ -9,6 +9,7 @@ import { request as httpRequest } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { discoveryPath } from "../shared/bridge-discovery.ts";
+import { hasUnsafeSymlinkAncestor } from "../shared/ditto-cli-login.ts";
 import { assertSafePathSegment } from "../shared/http.ts";
 import { redactSecrets } from "../shared/redact.ts";
 
@@ -135,6 +136,7 @@ export function readDiscovery(): Discovery | null {
   const path = discoveryPath();
   let fd: number | undefined;
   try {
+    if (hasUnsafeSymlinkAncestor(path)) return null;
     const pre = lstatSync(path);
     if (pre.isSymbolicLink() || !pre.isFile() || pre.size > MAX_DISCOVERY_BYTES) return null;
     const flags =
@@ -144,6 +146,7 @@ export function readDiscovery(): Discovery | null {
     fd = openSync(path, flags);
     const st = fstatSync(fd);
     if (!st.isFile() || st.size > MAX_DISCOVERY_BYTES) return null;
+    if (hasUnsafeSymlinkAncestor(path)) return null;
     const buf = Buffer.allocUnsafe(MAX_DISCOVERY_BYTES + 1);
     let total = 0;
     while (total < buf.length) {

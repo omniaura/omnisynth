@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import * as Tone from "tone";
-import { AudioDeck, type DeckHost, type RecordingKeeper } from "./audio-deck";
+import { AudioDeck, isValidStoredTake, type DeckHost, type RecordingKeeper } from "./audio-deck";
 import type { CapturedBlock, Input } from "./recorder";
 import type { UnfinishedPass } from "./unfinished";
 
@@ -379,4 +379,41 @@ test("deleting the track while its take is being saved keeps the stored recordin
   deck.onStop();
   for (let n = 0; n < 50 && !log.interrupted; n++) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual([log.forgotten, log.interrupted], [[], 1]);
+}));
+
+test("security: corrupt UnfinishedPass records are forgotten without throwing and leading bad blocks do not discard valid audio", () => withBuffers(async () => {
+  const { keeper, log } = createFakeKeeper();
+  const deck = new AudioDeck(createFakeHost());
+  deck.keeper = keeper;
+
+  // Invalid sampleRate, track id, and take id are rejected cleanly and forgotten instead of causing an infinite retry loop.
+  for (const bad of [
+    { ...cutShort, id: "take-bad-sr", sampleRate: Number.NaN },
+    { ...cutShort, id: "take-low-sr", sampleRate: 100 },
+    { ...cutShort, id: "take-high-sr", sampleRate: 999_999 },
+    { ...cutShort, id: "take-bad-track", track: "../evil" },
+    { ...cutShort, id: "bad id with spaces" },
+  ]) {
+    assert.equal(await deck.recover(bad, pieces), false);
+    assert.ok(log.forgotten.includes(bad.id), `corrupt pass ${bad.id} must be forgotten`);
+  }
+
+  // Leading malformed block must not prevent recovering valid subsequent blocks.
+  const mixed = [
+    { frame: Number.NaN, channels: [new Int16Array(128)] },
+    ...pieces,
+  ];
+  assert.equal(await deck.recover({ ...cutShort, id: "take-mixed" }, mixed), true);
+  assert.equal(deck.tracks[0].clips.length, 1);
+
+  // Oversized stored takes (> MAX_TAKE_SECONDS * sampleRate) must be rejected before keep()/AudioBuffer allocation.
+  assert.equal(isValidStoredTake({ id: "take-ok", createdAt: 1, sampleRate: 8_000, samples: new Int16Array(8_000) }), true);
+  assert.equal(isValidStoredTake({ id: "take-huge", createdAt: 1, sampleRate: 8_000, samples: new Int16Array(900 * 8_000 + 1) }), false);
+  assert.equal(isValidStoredTake({ id: "take-empty", createdAt: 1, sampleRate: 48_000, samples: new Int16Array(0) }), false);
+
+  // Verify App.tsx does not spin an unbounded retry timer on failed autosave and recordings.ts isolates per-pass failures.
+  const appSrc = readFileSync(join(process.cwd(), "src", "App.tsx"), "utf8");
+  assert.equal(/setTimeout\(settled,\s*2000\)/.test(appSrc), false, "onRecorded must not spin an infinite 2s timer when autosave fails");
+  const recLibSrc = readFileSync(join(process.cwd(), "src", "lib", "recordings.ts"), "utf8");
+  assert.match(recLibSrc, /deferred\.add\(pass\.id\)/, "keepRecordings must isolate failing passes so other passes still recover");
 }));

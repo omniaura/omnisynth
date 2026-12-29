@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { open as openFileHandle } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { errorMessage } from "../shared/errors.ts";
@@ -91,6 +91,20 @@ function assertNotSymlinkTarget(target: string): void {
   }
   if (st.isSymbolicLink()) throw new Error(`${basename(target)}: symlinks are not allowed`);
   if (!st.isFile()) throw new Error(`${basename(target)}: not a regular file`);
+}
+
+function assertCanonicalParentDir(target: string): void {
+  const parent = dirname(target);
+  const st = lstatSync(parent);
+  if (st.isSymbolicLink()) throw new Error(`${basename(target)}: symlinked ancestor directory is not allowed`);
+  if (!st.isDirectory()) throw new Error(`The folder with “${basename(target)}” is not available.`);
+  const realParent = realpathSync.native(parent);
+  const fold = process.platform === "win32" || process.platform === "darwin";
+  const normParent = fold ? parent.toLowerCase() : parent;
+  const normReal = fold ? realParent.toLowerCase() : realParent;
+  if (normReal !== normParent) {
+    throw new Error(`${basename(target)}: symlinked ancestor directory is not allowed`);
+  }
 }
 
 function assertCanonicalRegularFile(picked: string): string {
@@ -254,6 +268,12 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
 
   /** What is on disk where we last left the project: nothing, our own file, or someone else's change. */
   function onDisk(record: FileRecord): "missing" | "ours" | "changed" {
+    try {
+      assertCanonicalParentDir(record.path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing";
+      throw error;
+    }
     let stat;
     try { stat = lstatSync(record.path); }
     catch (error) {
@@ -262,7 +282,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     }
     if (!stat.isFile()) return "changed";
     if (stat.mtimeMs === record.mtimeMs && stat.size === record.size) return "ours";
-    try { return digest(readRegularFileBounded(record.path, maxBytes, { noFollow: true }).toString("utf8")) === record.hash ? "ours" : "changed"; }
+    try { return digest(readRegularFileBounded(record.path, maxBytes, { noFollow: true, noFollowAncestors: true }).toString("utf8")) === record.hash ? "ours" : "changed"; }
     catch { return "changed"; }
   }
 
@@ -314,17 +334,23 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
       record = { path: newPath(request.name, request.json), auto: true, keptAt: 0 };
     } else {
       record = { path: known.path, auto: known.auto, keptAt: known.keptAt };
-      let parentAvailable = false;
-      try { parentAvailable = statSync(dirname(record.path)).isDirectory(); } catch { parentAvailable = false; }
-      if (!parentAvailable) throw new Error(`The folder with “${basename(record.path)}” is not available.`);
+      try {
+        assertCanonicalParentDir(record.path);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          throw new Error(`The folder with “${basename(record.path)}” is not available.`);
+        }
+        throw error;
+      }
       if (state === "ours") {
         if (now() - record.keptAt >= VERSION_EVERY_MS || tracks < known.tracks) {
-          keepVersion(request.id, readRegularFileBounded(record.path, maxBytes, { noFollow: true }).toString("utf8"));
+          keepVersion(request.id, readRegularFileBounded(record.path, maxBytes, { noFollow: true, noFollowAncestors: true }).toString("utf8"));
           record.keptAt = now();
         }
         const base = basename(record.path, EXTENSION), wanted = projectFileBase(request.name);
         if (record.auto && base !== wanted && base.replace(/ \d+$/, "") !== wanted) {
           const next = freePath(dirname(record.path), wanted, record.path);
+          assertCanonicalParentDir(record.path);
           assertNotSymlinkTarget(record.path);
           assertNotSymlinkTarget(next);
           renameSync(record.path, next);
@@ -338,6 +364,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
 
   function finish(request: ProjectSaveRequest, tracks: number, prepared: ReturnType<typeof prepare>, temporary: string): SavedProject {
     const { record, forked } = prepared;
+    assertCanonicalParentDir(record.path);
     assertNotSymlinkTarget(record.path);
     renameSync(temporary, record.path);
     const stat = lstatSync(record.path);
@@ -357,6 +384,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
   };
   // Beside the project, because a rename is only atomic on one disk. One fixed name, so a crash leaves at most one behind.
   const temporaryFor = (path: string, id: string, now = false) => {
+    assertCanonicalParentDir(path);
     const temporary = join(dirname(path), `.${id}${now ? ".now" : ""}.omnisynth-saving`);
     rmSync(temporary, { force: true });
     return temporary;
@@ -548,7 +576,13 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
       const json = readVersionFile(id, version);
       readProject(json);
       const record = records.get(id);
-      if (record && onDisk(record) === "ours") keepVersion(id, readRegularFileBounded(record.path, maxBytes, { noFollow: true }).toString("utf8"));
+      if (record) {
+        try {
+          if (onDisk(record) === "ours") {
+            keepVersion(id, readRegularFileBounded(record.path, maxBytes, { noFollow: true, noFollowAncestors: true }).toString("utf8"));
+          }
+        } catch { /* Skip snapshotting when disk parent is unavailable or symlinked. */ }
+      }
       return json;
     },
   };

@@ -307,3 +307,38 @@ test("security: invalid payloads never write unsaved rescue files, version() val
   writeFileSync(join(versionDir, "unsaved.omnisynth"), "CORRUPT_RAW");
   assert.throws(() => store.version(C, "unsaved"));
 });
+
+test("security: post-open ancestor symlink swap blocks saves, temp creation, and version reads from escaping into symlink target", { skip: process.platform === "win32" }, async () => {
+  const { store, root, folder, dataDir } = setup();
+  const shared = join(root, "Shared");
+  const victimDir = join(root, "VictimTarget");
+  mkdirSync(shared, { mode: 0o700 });
+  mkdirSync(victimDir, { mode: 0o700 });
+  const projectFile = join(shared, "song.omnisynth");
+  writeFileSync(projectFile, song("SharedSong", ["kick"]));
+  const victimDecoy = join(victimDir, "song.omnisynth");
+  writeFileSync(victimDecoy, "DO_NOT_OVERWRITE");
+
+  const opened = store.openPath(projectFile);
+  // Also seed a valid version so version() restore can be tested after the swap.
+  await store.save(save("SharedSong", ["kick", "snare"], opened.id));
+  await store.save(save("SharedSong", ["kick"], opened.id));
+  const versionsBefore = store.versions(opened.id);
+  assert.ok(versionsBefore.length >= 1);
+
+  // Swap the parent directory with a symlink pointing to VictimTarget.
+  rmSync(shared, { recursive: true, force: true });
+  symlinkSync(victimDir, shared);
+
+  await assert.rejects(store.save(save("SharedSong", ["kick", "bass"], opened.id)), /symlinked ancestor/i);
+  assert.throws(() => store.saveNow(save("SharedSong", ["kick", "lead"], opened.id)), /symlinked ancestor/i);
+  assert.equal(readFileSync(victimDecoy, "utf8"), "DO_NOT_OVERWRITE", "victim file must remain untouched");
+  assert.deepEqual(readdirSync(victimDir), ["song.omnisynth"], "no temp or renamed files may be created in symlink target");
+  assert.ok(existsSync(join(dataDir, "project-versions", opened.id, "unsaved.omnisynth")), "work is safely rescued in dataDir");
+
+  // Restoring an earlier version from dataDir still succeeds without reading through the swapped parent symlink.
+  const restored = store.version(opened.id, versionsBefore[0].version);
+  assert.equal(JSON.parse(restored).name, "SharedSong");
+  assert.equal(readFileSync(victimDecoy, "utf8"), "DO_NOT_OVERWRITE");
+  void folder;
+});

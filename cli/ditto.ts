@@ -5,12 +5,12 @@
  * --remember). Keys are never printed.
  */
 import { execFile } from "node:child_process";
-import { directCommand, resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
+import { directCommand, isPackagedBundledCli, resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { hostname } from "node:os";
 import { dirname, join } from "node:path";
-import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../shared/ditto-cli-login.ts";
+import { dittoApiBase, dittoRouterBase, hasUnsafeSymlinkAncestor, readHeydittoCliConfig, resolveTrustedHomeDir } from "../shared/ditto-cli-login.ts";
 import { assertMatchingDittoOrigins, assertSafePathSegment, DEFAULT_DITTO_API_ORIGIN, DEFAULT_DITTO_ROUTER_ORIGIN, readBoundedResponseJson, readBoundedResponseText, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
 import { redactSecrets } from "../shared/redact.ts";
 import { sanitizeCliText } from "../shared/sanitize.ts";
@@ -47,7 +47,48 @@ interface EndpointCacheFile {
 }
 
 function endpointCachePath(): string {
-  return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "omnisynth", "cli-endpoint.json");
+  const configBase = !isPackagedBundledCli() && process.env.XDG_CONFIG_HOME
+    ? process.env.XDG_CONFIG_HOME
+    : join(resolveTrustedHomeDir(), ".config");
+  return join(configBase, "omnisynth", "cli-endpoint.json");
+}
+
+function assertSafeEndpointCacheAncestors(filePath: string, opts: { createDir?: boolean } = {}): void {
+  if (hasUnsafeSymlinkAncestor(filePath, { allowMissing: opts.createDir })) {
+    throw new Error("refusing to access OmniSynth CLI endpoint cache through a symbolic link");
+  }
+  const dir = dirname(filePath);
+  if (opts.createDir) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (hasUnsafeSymlinkAncestor(filePath)) {
+      throw new Error("refusing to access OmniSynth CLI endpoint cache through a symbolic link");
+    }
+    if (process.platform !== "win32") {
+      let dirFd: number | undefined;
+      try {
+        const flags =
+          constants.O_RDONLY |
+          (typeof constants.O_DIRECTORY === "number" ? constants.O_DIRECTORY : 0) |
+          (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+        dirFd = openSync(dir, flags);
+        const st = fstatSync(dirFd);
+        if (!st.isDirectory()) {
+          throw new Error("refusing to access OmniSynth CLI endpoint cache through a symbolic link");
+        }
+        if ((st.mode & 0o077) !== 0) fchmodSync(dirFd, 0o700);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ELOOP" || code === "ENOTDIR" || (err as Error).message.includes("symbolic link")) {
+          throw new Error("refusing to access OmniSynth CLI endpoint cache through a symbolic link");
+        }
+        throw err;
+      } finally {
+        if (dirFd !== undefined) {
+          try { closeSync(dirFd); } catch { /* ignore */ }
+        }
+      }
+    }
+  }
 }
 
 /** A non-reversible SHA-256 tag so a cached endpoint key is dropped when the Ditto login changes. */
@@ -94,6 +135,7 @@ function emptyByModel(): Record<string, CachedEndpointKey> {
 
 function readBoundedNoFollowUtf8(path: string, maxBytes: number): string | null {
   try {
+    if (hasUnsafeSymlinkAncestor(path)) return null;
     if (lstatSync(path).isSymbolicLink()) return null;
   } catch {
     return null;
@@ -228,7 +270,7 @@ export function withEndpointCacheLock<T>(
 ): T {
   const staleMs = Math.max(opts.staleMs ?? CACHE_LOCK_STALE_MS, 100);
   const timeoutMs = opts.timeoutMs ?? CACHE_LOCK_TIMEOUT_MS;
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  assertSafeEndpointCacheAncestors(path, { createDir: true });
   const lockDir = `${path}.lock`;
   const reclaimDir = `${path}.lock.reclaim`;
   const ownerToken = `${process.pid}:${randomBytes(8).toString("hex")}`;
@@ -264,6 +306,7 @@ export function withEndpointCacheLock<T>(
             stillStale = false;
           }
           if (stillStale) {
+            assertSafeEndpointCacheAncestors(path);
             rmSync(lockDir, { recursive: true, force: true });
             if (tryCreateLockDir(lockDir, ownerToken)) {
               acquired = true;
@@ -277,6 +320,7 @@ export function withEndpointCacheLock<T>(
       } else {
         try {
           if (isStaleLockDir(reclaimDir, staleMs)) {
+            assertSafeEndpointCacheAncestors(path);
             rmSync(reclaimDir, { recursive: true, force: true });
           }
         } catch {
@@ -297,7 +341,7 @@ export function withEndpointCacheLock<T>(
 }
 
 function writeEndpointCacheAtomic(path: string, content: string): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  assertSafeEndpointCacheAncestors(path, { createDir: true });
   const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
     const createFlags =
@@ -312,6 +356,7 @@ function writeEndpointCacheAtomic(path: string, content: string): void {
     } finally {
       closeSync(fd);
     }
+    assertSafeEndpointCacheAncestors(path);
     renameSync(tmp, path);
   } catch (err) {
     try {

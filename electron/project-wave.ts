@@ -147,7 +147,7 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
   if (rendering) throw Error("Another export is running.");
   rendering = true;
   try {
-    const name = sanitizeSuggestedFilename(request.name, "Song").slice(0, 80);
+    const name = sanitizeSuggestedFilename(request.name, "Song", 80);
     const chosen = request.kind === "mix"
       ? (await dialog.showSaveDialog(parent, { defaultPath: `${name}.wav`, filters: [{ name: "WAV audio", extensions: ["wav"] }] })).filePath
       : (await dialog.showOpenDialog(parent, { properties: ["openDirectory", "createDirectory"], buttonLabel: "Export here", message: "Choose where to put the folder of stems and MIDI" })).filePaths[0];
@@ -206,7 +206,7 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
       const used = new Set<string>();
       const place = (label: string, bytes: Uint8Array, extension: string) => {
         assertExportBudget(deadline);
-        const base = sanitizeSuggestedFilename(label, "Part").slice(0, 60);
+        const base = sanitizeSuggestedFilename(label, "Part", 60);
         let file = base;
         for (let n = 2; used.has(`${file}.${extension}`.toLowerCase()); n++) file = `${base} ${n}`;
         used.add(`${file}.${extension}`.toLowerCase());

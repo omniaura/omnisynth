@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { chmodSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -1248,5 +1248,59 @@ test("cli/main top-level error output and cli/ditto AbortError paths redact secr
   } finally {
     globalThis.fetch = origFetch;
     process.env = savedEnv;
+  }
+});
+
+test("provider config reads, CLI endpoint cache lock, and bridge discovery reject symlinked ancestor directories and enforce 0700", { skip: process.platform === "win32" }, async () => {
+  // 1. electron/providers.ts enforces noFollowAncestors: true on readJson() and codexConfig().
+  const providersSrc = readFileSync(resolve(process.cwd(), "electron", "providers.ts"), "utf8");
+  const boundedCalls = [...providersSrc.matchAll(/readRegularFileBounded\([^)]+\)/g)].map((m) => m[0]);
+  assert.ok(boundedCalls.length >= 2);
+  for (const call of boundedCalls) {
+    assert.match(call, /noFollowAncestors:\s*true/, `providers.ts must set noFollowAncestors: true: ${call}`);
+  }
+
+  // 2. withEndpointCacheLock refuses symlinked ancestor directories and never deletes inside symlink targets, and tightens 0755 dir to 0700.
+  const root = mkdtempSync(join(tmpdir(), "omnisynth-ancestor-sec-"));
+  const savedEnv = { ...process.env };
+  try {
+    const victim = join(root, "victim");
+    mkdirSync(victim, { mode: 0o700 });
+    const decoyLock = join(victim, "cli-endpoint.json.lock");
+    mkdirSync(decoyLock, { mode: 0o700 });
+    const oldTime = new Date(Date.now() - 60_000);
+    utimesSync(decoyLock, oldTime, oldTime);
+
+    const linkedParent = join(root, "linked-omnisynth");
+    symlinkSync(victim, linkedParent);
+    assert.throws(
+      () => withEndpointCacheLock(join(linkedParent, "cli-endpoint.json"), () => {}, { staleMs: 100, timeoutMs: 200 }),
+      /symbolic link/,
+    );
+    assert.equal(existsSync(decoyLock), true, "stale lock dir inside symlink target must never be deleted");
+
+    const looseDir = join(root, "loose-omnisynth");
+    mkdirSync(looseDir, { mode: 0o755 });
+    chmodSync(looseDir, 0o755);
+    withEndpointCacheLock(join(looseDir, "cli-endpoint.json"), () => {}, { staleMs: 100, timeoutMs: 200 });
+    assertMode(looseDir, 0o700);
+
+    // 3. readDiscovery rejects bridge.json reached through a symlinked ancestor directory.
+    const realBridgeTarget = join(root, "real-bridge");
+    mkdirSync(realBridgeTarget, { mode: 0o700 });
+    writeFileSync(join(realBridgeTarget, "bridge.json"), JSON.stringify({ port: 44444, token: "t", pid: process.pid, version: "1.0.0" }), { mode: 0o600 });
+    const linkedBridgeDir = join(root, "linked-bridge");
+    symlinkSync(realBridgeTarget, linkedBridgeDir);
+    process.env.OMNISYNTH_QA_USER_DATA_DIR = linkedBridgeDir;
+    assert.equal(readDiscovery(), null, "readDiscovery must refuse symlinked ancestor directory");
+
+    // 4. bridgeDir ignores spoofed HOME when OMNISYNTH_QA_USER_DATA_DIR is unset.
+    delete process.env.OMNISYNTH_QA_USER_DATA_DIR;
+    process.env.HOME = join(root, "spoofed-home");
+    const { bridgeDir } = await import("../../shared/bridge-discovery.ts");
+    assert.equal(bridgeDir().includes("spoofed-home"), false, "bridgeDir must not trust spoofed HOME");
+  } finally {
+    process.env = savedEnv;
+    rmSync(root, { recursive: true, force: true });
   }
 });

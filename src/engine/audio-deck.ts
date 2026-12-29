@@ -19,7 +19,7 @@ import {
   type Tempo,
 } from "../../shared/audio-track";
 import { errorMessage } from "../../shared/errors";
-import { assemble, openInput, type Capture, type CapturedBlock, type Input } from "./recorder";
+import { assemble, firstValidFrame, openInput, type Capture, type CapturedBlock, type Input } from "./recorder";
 import { peaks, readTake, saveTake, type Take } from "./takes";
 import type { UnfinishedPass } from "./unfinished";
 
@@ -74,8 +74,40 @@ const newId = (prefix: string) => {
 };
 const FADE = 0.005;
 const MAX_UNSAVED_TAKES = 16;
+const MAX_UNSAVED_TAKE_BYTES = 128 * 1024 * 1024;
+const MIN_SAMPLE_RATE = 8_000;
+const MAX_SAMPLE_RATE = 192_000;
 /** The most of a take that a crash can cost. */
 const KEEP_EVERY_MS = 1000;
+
+const isValidSampleRate = (rate: unknown): rate is number =>
+  typeof rate === "number" && Number.isFinite(rate) && rate >= MIN_SAMPLE_RATE && rate <= MAX_SAMPLE_RATE;
+
+export function isValidStoredTake(take: unknown): take is Take {
+  if (!take || typeof take !== "object") return false;
+  const t = take as Partial<Take>;
+  return (
+    isValidSampleRate(t.sampleRate) &&
+    t.samples instanceof Int16Array &&
+    t.samples.length > 0 &&
+    t.samples.length <= MAX_TAKE_SECONDS * t.sampleRate
+  );
+}
+
+function isValidUnfinishedPass(pass: unknown): pass is UnfinishedPass {
+  if (!pass || typeof pass !== "object") return false;
+  const p = pass as Partial<UnfinishedPass>;
+  return (
+    isAudioId(p.id) &&
+    isAudioId(p.track) &&
+    typeof p.trackName === "string" &&
+    typeof p.start === "number" && Number.isFinite(p.start) && p.start >= 0 &&
+    typeof p.musicStart === "number" && (Number.isFinite(p.musicStart) || p.musicStart === Infinity) &&
+    isValidSampleRate(p.sampleRate) &&
+    typeof p.inputLatency === "number" && Number.isFinite(p.inputLatency) &&
+    typeof p.outputLatency === "number" && Number.isFinite(p.outputLatency)
+  );
+}
 
 /** Tone wraps the browser context and leaves out the speaker delay it reports. */
 export function nativeContext(): AudioContext {
@@ -217,7 +249,16 @@ export class AudioDeck {
     for (const id of wanted) {
       if (this.takes.has(id) || this.missing.has(id)) continue;
       const take = await readTake(id).catch(() => undefined);
-      if (take) { this.keep(take); loaded = true; } else this.missing.add(id);
+      if (isValidStoredTake(take)) {
+        try {
+          this.keep(take);
+          loaded = true;
+        } catch {
+          this.missing.add(id);
+        }
+      } else {
+        this.missing.add(id);
+      }
     }
     if (loaded && this.host.playing()) this.reschedule();
     this.host.changed();
@@ -578,6 +619,12 @@ export class AudioDeck {
 
   /** Turn a recording that was cut short into a take, where it would have been. False when it held nothing. */
   async recover(pass: UnfinishedPass, blocks: CapturedBlock[]): Promise<boolean> {
+    if (!isValidUnfinishedPass(pass)) {
+      if (pass && typeof pass === "object" && typeof (pass as { id?: unknown }).id === "string") {
+        this.keeper?.forget((pass as { id: string }).id);
+      }
+      return false;
+    }
     this.handled.add(pass.id);
     try { return await this.bringBack(pass, blocks); }
     catch (error) {
@@ -588,19 +635,29 @@ export class AudioDeck {
   }
 
   private async bringBack(pass: UnfinishedPass, blocks: CapturedBlock[]): Promise<boolean> {
-    const first = blocks[0];
-    const samples = assemble(blocks, MAX_TAKE_SECONDS * pass.sampleRate);
-    const capture = first && { start: first.frame / pass.sampleRate, sampleRate: pass.sampleRate, samples, inputLatency: pass.inputLatency, truncated: false };
+    const generation = this.generation;
+    const firstFrame = firstValidFrame(blocks);
+    const assembled = assemble(blocks, MAX_TAKE_SECONDS * pass.sampleRate);
+    const existing = await readTake(pass.id).catch(() => undefined);
+    const existingValid = isValidStoredTake(existing) ? existing : undefined;
+    // Never overwrite a longer complete take already persisted in omnisynth-takes with partial recovery pieces.
+    const preferExisting = Boolean(existingValid && existingValid.samples.length > assembled.length);
+    const samples = preferExisting ? existingValid!.samples : assembled;
+    const sampleRate = preferExisting ? existingValid!.sampleRate : pass.sampleRate;
+    const start = firstFrame !== null ? firstFrame / pass.sampleRate : (preferExisting ? pass.musicStart : NaN);
+    const capture = samples.length > 0 && Number.isFinite(start)
+      ? { start, sampleRate, samples, inputLatency: pass.inputLatency, truncated: false }
+      : undefined;
     if (this.tracks.some((track) => track.clips.some((clip) => clip.take === pass.id))) {
       // The song was saved with it, but closing may have come before the audio was.
-      if (capture && !(await readTake(pass.id))) await saveTake(takeOf(pass.id, capture));
+      if (capture && !existingValid) await saveTake(takeOf(pass.id, capture));
       this.missing.delete(pass.id);
       await this.prepare();
       this.keeper?.forget(pass.id);
       return false;
     }
     if (!capture) { this.keeper?.forget(pass.id); return false; }
-    return this.settle({ ...pass, generation: this.generation }, capture, pass.outputLatency, true);
+    return this.settle({ ...pass, generation }, capture, pass.outputLatency, true);
   }
 
   private async finish(): Promise<void> {
@@ -639,13 +696,21 @@ export class AudioDeck {
     try { await saveTake(take); }
     catch {
       stored = false;
-      if (this.unsaved.size >= MAX_UNSAVED_TAKES) {
-        const oldest = this.unsaved.values().next().value;
-        if (oldest !== undefined) {
-          this.unsaved.delete(oldest);
-          const referenced = this.tracks.some((t) => t.clips.some((c) => c.take === oldest));
-          if (!referenced) this.takes.delete(oldest);
+      const unsavedBytes = () => {
+        let total = 0;
+        for (const id of this.unsaved) {
+          const entry = this.takes.get(id);
+          if (entry) total += entry.samples.byteLength * 3; // Int16Array + decoded Float32 AudioBuffer
         }
+        return total;
+      };
+      const newBytes = take.samples.byteLength * 3;
+      while (this.unsaved.size >= MAX_UNSAVED_TAKES || (this.unsaved.size > 0 && unsavedBytes() + newBytes > MAX_UNSAVED_TAKE_BYTES)) {
+        const oldest = this.unsaved.values().next().value;
+        if (oldest === undefined) break;
+        this.unsaved.delete(oldest);
+        const referenced = this.tracks.some((t) => t.clips.some((c) => c.take === oldest));
+        if (!referenced) this.takes.delete(oldest);
       }
       this.unsaved.add(take.id);
       this.onProblem("This take could not be saved to disk. It will be lost when OmniSynth closes.");

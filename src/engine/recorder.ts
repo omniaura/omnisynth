@@ -48,6 +48,27 @@ export interface Drained { sampleRate: number; inputLatency: number; blocks: Cap
 const toSample = (channel: Float32Array | Int16Array, i: number) =>
   channel instanceof Int16Array ? channel[i] : Math.round(Math.max(-1, Math.min(1, channel[i])) * 32767);
 
+const isSampleBuffer = (channel: unknown): channel is Float32Array | Int16Array =>
+  (channel instanceof Float32Array || channel instanceof Int16Array) && channel.length > 0;
+
+function validBlocks(blocks: unknown): CapturedBlock[] {
+  if (!Array.isArray(blocks)) return [];
+  const out: CapturedBlock[] = [];
+  for (const item of blocks) {
+    if (!item || typeof item !== "object") continue;
+    const { frame, channels } = item as Partial<CapturedBlock>;
+    if (typeof frame !== "number" || !Number.isFinite(frame) || !Array.isArray(channels) || !isSampleBuffer(channels[0])) continue;
+    const cleanChannels = isSampleBuffer(channels[1]) ? [channels[0], channels[1]] : [channels[0]];
+    out.push({ frame, channels: cleanChannels });
+  }
+  return out;
+}
+
+export function firstValidFrame(blocks: unknown): number | null {
+  const valid = validBlocks(blocks);
+  return valid.length ? valid[0].frame : null;
+}
+
 export const MAX_ASSEMBLED_SAMPLES = MAX_TAKE_SECONDS * 192_000;
 
 /**
@@ -56,7 +77,7 @@ export const MAX_ASSEMBLED_SAMPLES = MAX_TAKE_SECONDS * 192_000;
  * joining them end to end would pull the rest of the performance early.
  */
 export function assemble(blocks: CapturedBlock[], maxSamples = MAX_ASSEMBLED_SAMPLES): Int16Array {
-  const valid = blocks.filter(({ frame, channels }) => Number.isFinite(frame) && Array.isArray(channels) && channels.length > 0 && channels[0].length > 0);
+  const valid = validBlocks(blocks);
   if (!valid.length) return new Int16Array(0);
   const limit = Number.isFinite(maxSamples) && maxSamples > 0 ? Math.min(MAX_ASSEMBLED_SAMPLES, Math.floor(maxSamples)) : MAX_ASSEMBLED_SAMPLES;
   const first = valid[0].frame;
@@ -160,6 +181,8 @@ export async function openInput(context: Tone.BaseContext, deviceId: string | un
       },
       drain() {
         const fresh = pack(blocks.slice(drained));
+        // Compact drained 128-sample Float32 chunks into packed 16-bit runs so long recordings do not retain hundreds of thousands of raw chunks in RAM.
+        blocks.splice(drained, blocks.length - drained, ...fresh);
         drained = blocks.length;
         return { sampleRate: context.sampleRate, inputLatency: inputLatency(), blocks: fresh };
       },

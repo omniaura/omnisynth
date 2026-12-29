@@ -151,16 +151,28 @@ const sources = files();
 /** How many instruments hold each studio sound right now, and what each one takes up. */
 const holders = new Map<string, number>();
 const studioBytes = new Map<string, number>();
+const studioLoadAborts = new Map<string, AbortController>();
 export const getStudioBytes = (): number => [...studioBytes.values()].reduce((sum, bytes) => sum + bytes, 0);
 
-function forgetOldStudioSounds(): void {
+function evictStudioSound(key: string): void {
+  const active = studioLoadAborts.get(key);
+  if (active) {
+    studioLoadAborts.delete(key);
+    active.abort();
+  }
+  const sepIdx = key.indexOf(":");
+  const sound = key.slice(sepIdx + 1) as RecordedSound;
+  const rate = key.slice(0, sepIdx);
+  for (const take of takes[sound]) buffers.delete(`${rate}:${take.file}`);
+  studioBytes.delete(key);
+  loading.delete(key);
+}
+
+function forgetOldStudioSounds(targetBytes = MAX_STUDIO_BYTES, skipKey?: string): void {
   for (const key of studioBytes.keys()) {
-    if (getStudioBytes() <= MAX_STUDIO_BYTES) return;
-    if (holders.get(key)) continue;
-    const sound = key.slice(key.indexOf(":") + 1) as RecordedSound, rate = key.slice(0, key.indexOf(":"));
-    for (const take of takes[sound]) buffers.delete(`${rate}:${take.file}`);
-    studioBytes.delete(key);
-    loading.delete(key);
+    if (getStudioBytes() <= targetBytes) return;
+    if (key === skipKey || holders.get(key)) continue;
+    evictStudioSound(key);
   }
 }
 
@@ -261,24 +273,58 @@ export async function loadPlayed(sound: RecordedSound, notes: Iterable<PlayedNot
   }
 }
 
-async function renderSound(sound: StudioName, key: string): Promise<void> {
-  const rate = Tone.getContext().sampleRate;
+async function renderSound(sound: StudioName, key: string, maxBytes = MAX_STUDIO_BYTES, requireHolder = false): Promise<void> {
+  const rawRate = Tone.getContext().sampleRate;
+  const rate = Number.isFinite(rawRate) && rawRate > 0 ? Math.max(8_000, Math.min(192_000, Math.round(rawRate))) : 48_000;
+  const budget = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.min(MAX_STUDIO_BYTES, Math.floor(maxBytes)) : MAX_STUDIO_BYTES;
+  const controller = new AbortController();
+  studioLoadAborts.set(key, controller);
+  const isCurrent = () => !controller.signal.aborted && studioLoadAborts.get(key) === controller;
   let bytes = 0;
   try {
-    // Loudest first: until the softer versions are ready, these stand in.
+    // Loudest first: until the softer versions are ready (or if the shared live budget is reached), these stand in.
     for (const take of [...takes[sound]].sort((a, b) => b.layer - a.layer)) {
-      const rendered = await renderAside(sound, take.studio!, rate), buffer = toBuffer(rendered);
+      if (!isCurrent()) return;
+      if (requireHolder && !(holders.get(key) ?? 0)) {
+        evictStudioSound(key);
+        return;
+      }
+      forgetOldStudioSounds(budget, key);
+      if (!isCurrent()) return;
+      if (getStudioBytes() >= budget) break;
+      const rendered = await renderAside(sound, take.studio!, rate, controller.signal);
+      if (!isCurrent()) return;
+      if (requireHolder && !(holders.get(key) ?? 0)) {
+        evictStudioSound(key);
+        return;
+      }
+      const buffer = toBuffer(rendered);
+      const nextBytes = buffer.length * buffer.numberOfChannels * 4;
+      forgetOldStudioSounds(Math.max(0, budget - nextBytes), key);
+      if (!isCurrent()) return;
+      if (getStudioBytes() + nextBytes > budget) break;
       take.loop = rendered.loop;
       buffers.set(`${rate}:${take.file}`, buffer);
-      bytes += buffer.length * buffer.numberOfChannels * 4;
+      bytes += nextBytes;
+      studioBytes.set(key, bytes);
+    }
+    if (!isCurrent()) return;
+    if (bytes > 0) {
+      studioBytes.set(key, bytes);
+      forgetOldStudioSounds(budget, key);
+    } else {
+      studioBytes.delete(key);
+      loading.delete(key);
     }
   } catch (error) {
-    // Nothing would ever clear a half-made sound away.
-    for (const take of takes[sound]) buffers.delete(`${rate}:${take.file}`);
+    // Nothing would ever clear a half-made sound away; never touch newer state if already evicted/superseded.
+    const wasAborted = controller.signal.aborted;
+    if (studioLoadAborts.get(key) === controller) evictStudioSound(key);
+    if (wasAborted) return;
     throw error;
+  } finally {
+    if (studioLoadAborts.get(key) === controller) studioLoadAborts.delete(key);
   }
-  studioBytes.set(key, bytes);
-  forgetOldStudioSounds();
 }
 
 async function decode(file: string): Promise<void> {
@@ -292,12 +338,12 @@ async function decode(file: string): Promise<void> {
   buffers.set(key, await Tone.getContext().rawContext.decodeAudioData(bytes.buffer) as unknown as AudioBuffer);
 }
 
-export function loadRecording(sound: RecordedSound): Promise<void> {
+export function loadRecording(sound: RecordedSound, opts?: { maxBytes?: number; requireHolder?: boolean }): Promise<void> {
   const key = bufferKey(sound);
   const started = loading.get(key);
   if (started) return started;
   const work = isStudioName(sound)
-    ? Promise.resolve().then(() => renderSound(sound, key))
+    ? Promise.resolve().then(() => renderSound(sound, key, opts?.maxBytes ?? MAX_STUDIO_BYTES, opts?.requireHolder ?? false))
     : Promise.all(takes[sound].map((take) => decode(take.file))).then(() => undefined);
   loading.set(key, work);
   // A failed load can be tried again the next time the sound is used.
@@ -334,7 +380,7 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     this.holding = bufferKey(sound);
     holders.set(this.holding, (holders.get(this.holding) ?? 0) + 1);
     // An export loads its notes once it knows them (see loadPlayed).
-    if (!Tone.getContext().isOffline) void loadRecording(sound).catch(() => undefined);
+    if (!Tone.getContext().isOffline) void loadRecording(sound, { requireHolder: true }).catch(() => undefined);
   }
 
   triggerAttackRelease(notes: string | number | Array<string | number>, duration: Tone.Unit.Time, time?: Tone.Unit.Time, velocity = 0.8): this {
@@ -351,7 +397,7 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     const pitched = takes[this.sound][0].note !== undefined;
     let midi: number | undefined;
     if (pitched) {
-      midi = midiOf(note);
+      try { midi = midiOf(note); } catch { return; }
       if (!Number.isFinite(midi) || midi < 0 || midi > 127) return;
     }
     const { mono, release = DAMP } = mannerOf(this.sound);
@@ -464,7 +510,10 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     this.allVoices.clear();
     const left = (holders.get(this.holding) ?? 0) - 1;
     if (left > 0) holders.set(this.holding, left);
-    else holders.delete(this.holding);
+    else {
+      holders.delete(this.holding);
+      studioLoadAborts.get(this.holding)?.abort();
+    }
     this.output.dispose();
     super.dispose();
     return this;

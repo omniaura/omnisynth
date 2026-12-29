@@ -11,7 +11,7 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { directCommand, isSafeAbsolutePathDir, resolveTrustedWindowsSystemRoot, sanitizedChildEnv, windowsSystemToolEnv } from "../cli/env.ts";
-import { AGENT_ENV_BLOCKED, DRIVER_INFO, isValidAgentModel, type AgentInstance, type AgentRunRequest } from "../shared/agents.ts";
+import { AGENT_ENV_BLOCKED, DRIVER_INFO, isSafeAgentConfigPath, isValidAgentModel, type AgentInstance, type AgentRunRequest } from "../shared/agents.ts";
 import { redactSecrets } from "../shared/redact.ts";
 import { sanitizeCliBlock, sanitizeCliText } from "../shared/sanitize.ts";
 
@@ -66,7 +66,7 @@ const record = (value: unknown): Json => value && typeof value === "object" && !
 const string = (value: unknown): string => typeof value === "string" ? value : "";
 
 /** Markers of a parent agent session, unrelated OmniSynth/Ditto/OpenRouter credentials, and loader/TLS/agent-config hijack hooks. */
-const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION|SHELL|SHELL_PREFIX|SHELL_LAUNCHER_SCRIPT|TMPDIR|EXTRA_BODY|MANAGED_SETTINGS_PATH|PLUGIN_DIRS|PLUGIN_SEED_DIR|REMOTE_MCP_CONFIG|REMOTE_SETTINGS_PATH|HOST_OWNED_CONFIG_DIR|DIAGNOSTICS_FILE|CLIENT_CERT|CLIENT_KEY|CERT_STORE|ENABLE_TELEMETRY|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY)|CLAUDE_SETTINGS_PATH|CLAUDE_ENV_FILE|ANTHROPIC_(?:CONFIG_DIR|CUSTOM_HEADERS|BEDROCK_BASE_URL|FOUNDRY_BASE_URL|AWS_BASE_URL)|CODEX_(?:SQLITE_HOME|CA_CERTIFICATE|REFRESH_TOKEN_URL_OVERRIDE|EXEC_SERVER_URL|OSS_BASE_URL|URL)|AGY_CA_CERT|ANTIGRAVITY_(?:PLUGIN_CLI_CONFIG_DIR|EXECUTABLE_DATA_DIR|SIDECAR_APP_DATA_DIR)|GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES|GOOGLE_APPLICATION_CREDENTIALS|OPENCODE_(?:PERMISSION|CONFIG(?:_CONTENT|_DIR)?|DB|FLAGS)|OTEL_.*|TMPDIR|TEMP|TMP|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|BASHOPTS|BASH_FUNC_.*|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|XDG_(?:CONFIG_HOME|DATA_HOME|CONFIG_DIRS|DATA_DIRS|STATE_HOME|CACHE_HOME))$/i;
+const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION|SHELL|SHELL_PREFIX|SHELL_LAUNCHER_SCRIPT|TMPDIR|EXTRA_BODY|MANAGED_SETTINGS_PATH|PLUGIN_DIRS|PLUGIN_SEED_DIR|REMOTE_MCP_CONFIG|REMOTE_SETTINGS_PATH|HOST_OWNED_CONFIG_DIR|DIAGNOSTICS_FILE|CLIENT_CERT|CLIENT_KEY|CERT_STORE|ENABLE_TELEMETRY|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY)|CLAUDE_SETTINGS_PATH|CLAUDE_ENV_FILE|ANTHROPIC_(?:CONFIG_DIR|CUSTOM_HEADERS|BEDROCK_BASE_URL|FOUNDRY_BASE_URL|AWS_BASE_URL)|CODEX_(?:SQLITE_HOME|CA_CERTIFICATE|REFRESH_TOKEN_URL_OVERRIDE|EXEC_SERVER_URL|OSS_BASE_URL|URL)|AGY_CA_CERT|ANTIGRAVITY_(?:PLUGIN_CLI_CONFIG_DIR|EXECUTABLE_DATA_DIR|SIDECAR_APP_DATA_DIR)|GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES|GOOGLE_APPLICATION_CREDENTIALS|OPENCODE_(?:PERMISSION|CONFIG(?:_CONTENT|_DIR)?|DB|FLAGS|DISABLE_CLAUDE_CODE(?:_SKILLS|_PROMPT)?)|OTEL_.*|PSMODULEPATH|PATHEXT|TMPDIR|TEMP|TMP|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|BASHOPTS|BASH_FUNC_.*|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|XDG_(?:CONFIG_HOME|DATA_HOME|CONFIG_DIRS|DATA_DIRS|STATE_HOME|CACHE_HOME))$/i;
 
 const AGENT_SECRET_ENV_RE = /(?:^|_)(?:API_?KEYS?|AUTH_?TOKENS?|ACCESS_?TOKENS?|SECRETS?|PASS(?:WD|WORD)?S?|PASSPHRASES?|CREDENTIALS?|PRIVATE_?KEYS?|PRIV_?KEYS?|TOKENS?|KEYS?|PAT|JWT|COOKIES?|BEARER|AUTHORIZATION)(?:_|$)/i;
 
@@ -97,31 +97,42 @@ const DRIVER_ENV_ALLOW: Partial<Record<AgentInstance["driver"], RegExp>> = {
   opencode: /^OPENCODE_/i,
 };
 
+function setEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string, value: string): void {
+  const lower = key.toLowerCase();
+  for (const existing of Object.keys(env)) {
+    if (existing.toLowerCase() === lower && existing !== key) delete env[existing];
+  }
+  env[key] = value;
+}
+
 export function agentEnvironment(base: NodeJS.ProcessEnv, instance: AgentInstance, token = ""): NodeJS.ProcessEnv {
   const scrubbed = sanitizedChildEnv(base, { allowNames: DRIVER_ENV_ALLOW[instance.driver] });
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(scrubbed)) if (!INHERITED.test(name)) env[name] = value;
   for (const { name, value } of instance.environment) {
     if (AGENT_ENV_BLOCKED.test(name)) continue;
-    env[name] = value;
+    setEnvCaseInsensitive(env, name, value);
   }
   const home = DRIVER_INFO[instance.driver].homeEnv;
-  if (home && instance.config.homePath) env[home] = instance.config.homePath;
+  if (home && instance.config.homePath && isSafeAgentConfigPath(instance.config.homePath)) {
+    setEnvCaseInsensitive(env, home, instance.config.homePath);
+  }
   if (instance.driver === "opencode") {
     // Lock down OpenCode v1 (OPENCODE_PERMISSION) and v2 (OPENCODE_CONFIG_CONTENT) so built-in
     // shell/file/web/plugin/skill/integration tools cannot auto-execute outside OmniSynth's MCP server.
-    env.OPENCODE_PERMISSION = OPENCODE_PERMISSION_POLICY;
-    env.OPENCODE_CONFIG_CONTENT = OPENCODE_CONFIG_LOCKDOWN;
-    env.OPENCODE_DISABLE_CLAUDE_CODE = "1";
-    env.OPENCODE_DISABLE_CLAUDE_CODE_SKILLS = "1";
-    env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT = "1";
+    setEnvCaseInsensitive(env, "OPENCODE_PERMISSION", OPENCODE_PERMISSION_POLICY);
+    setEnvCaseInsensitive(env, "OPENCODE_CONFIG_CONTENT", OPENCODE_CONFIG_LOCKDOWN);
+    setEnvCaseInsensitive(env, "OPENCODE_DISABLE_CLAUDE_CODE", "1");
+    setEnvCaseInsensitive(env, "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS", "1");
+    setEnvCaseInsensitive(env, "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT", "1");
   }
   if (Object.keys(env).some((name) => PROXY_ENV_KEY_RE.test(name) && Boolean(env[name]?.trim()))) {
-    const merged = appendLoopbackNoProxy(env.NO_PROXY || env.no_proxy);
-    env.NO_PROXY = merged;
+    const existingNoProxy = Object.entries(env).find(([k]) => k.toLowerCase() === "no_proxy")?.[1];
+    const merged = appendLoopbackNoProxy(existingNoProxy);
+    setEnvCaseInsensitive(env, "NO_PROXY", merged);
     env.no_proxy = merged;
   }
-  if (token) env[TOKEN_ENV] = token;
+  if (token) setEnvCaseInsensitive(env, TOKEN_ENV, token);
   return env;
 }
 
@@ -283,6 +294,10 @@ function safePathDir(dir: string): boolean {
  */
 export function resolveSafeExecutable(path: string): string | null {
   try {
+    // Reject UNC shares, device paths, traversal, and drive-relative paths before touching the filesystem
+    // (on Windows, even statSync/accessSync on a UNC path triggers outbound SMB/NTLMv2 auth).
+    if (!isSafeAgentConfigPath(path, process.platform)) return null;
+    if (!isSafeAbsolutePathDir(dirname(path), process.platform)) return null;
     // Reject symlinks planted inside writable directories (such as /tmp) before resolving.
     if (!safePathDir(dirname(path))) return null;
     accessSync(path, constants.X_OK);
@@ -290,6 +305,8 @@ export function resolveSafeExecutable(path: string): string | null {
     if (!st.isFile()) return null;
     if (process.platform !== "win32" && ((st.mode & 0o022) !== 0 || !isOwnedByCurrentOrRoot(st))) return null;
     const canonical = realpathSync(path);
+    if (!isSafeAgentConfigPath(canonical, process.platform)) return null;
+    if (!isSafeAbsolutePathDir(dirname(canonical), process.platform)) return null;
     const canonSt = canonical === path ? st : statSync(canonical);
     if (!canonSt.isFile()) return null;
     if (process.platform !== "win32" && ((canonSt.mode & 0o022) !== 0 || !isOwnedByCurrentOrRoot(canonSt))) return null;
@@ -530,6 +547,9 @@ export async function removeWorkDir(dir: string, child?: ChildProcessWithoutNull
 export async function runAgent(launch: AgentLaunch): Promise<string> {
   if (launch.signal.aborted) throw new Error("cancelled");
   validatedModel(launch.request.model);
+  if (launch.instance.config.homePath && !isSafeAgentConfigPath(launch.instance.config.homePath, process.platform)) {
+    throw new Error("Settings folder must be a full path.");
+  }
   const dir = mkdtempSync(join(launch.workDirBase || tmpdir(), "omnisynth-agent-"));
   if (process.platform !== "win32") chmodSync(dir, 0o700);
   let child: ChildProcessWithoutNullStreams | undefined;

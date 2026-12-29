@@ -1,5 +1,5 @@
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { resolveTrustedHomeDir } from "./ditto-cli-login.ts";
 
 /**
  * Where the running app writes its bridge discovery file (bridge.json). Shared
@@ -10,13 +10,14 @@ export function bridgeDir(overrideDir?: string): string {
   if (explicit) return explicit;
   const envDir = process.env.OMNISYNTH_QA_USER_DATA_DIR?.trim();
   if (envDir) return envDir;
+  const home = resolveTrustedHomeDir();
   switch (process.platform) {
     case "darwin":
-      return join(homedir(), "Library", "Application Support", "OmniSynth");
+      return join(home, "Library", "Application Support", "OmniSynth");
     case "win32":
-      return join(process.env.APPDATA || join(homedir(), "AppData", "Roaming"), "OmniSynth");
+      return join(home, "AppData", "Roaming", "OmniSynth");
     default:
-      return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "omnisynth");
+      return join(home, ".config", "omnisynth");
   }
 }
 

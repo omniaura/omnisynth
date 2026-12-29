@@ -14,7 +14,7 @@ export interface HeydittoCliConfig {
 
 const MAX_CLI_CONFIG_BYTES = 64 * 1024;
 
-function resolveTrustedHomeDir(): string {
+export function resolveTrustedHomeDir(): string {
   try {
     const osHome = userInfo().homedir;
     if (osHome && osHome.trim()) return osHome;
@@ -24,7 +24,7 @@ function resolveTrustedHomeDir(): string {
   return homedir();
 }
 
-function hasUnsafeSymlinkAncestor(filePath: string): boolean {
+export function hasUnsafeSymlinkAncestor(filePath: string, opts: { allowMissing?: boolean } = {}): boolean {
   const abs = resolve(filePath);
   const parts = abs.split(sep);
   let cur = abs.startsWith(sep) ? sep : parts[0] || "";
@@ -35,8 +35,15 @@ function hasUnsafeSymlinkAncestor(filePath: string): boolean {
     if (process.platform === "darwin" && (cur === "/tmp" || cur === "/var" || cur === "/etc")) {
       continue;
     }
-    const st = lstatSync(cur);
-    if (st.isSymbolicLink() || !st.isDirectory()) return true;
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return true;
+    } catch (err) {
+      if (opts.allowMissing && (err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        break;
+      }
+      return true;
+    }
   }
   return false;
 }

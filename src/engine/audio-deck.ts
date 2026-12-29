@@ -83,6 +83,17 @@ const KEEP_EVERY_MS = 1000;
 const isValidSampleRate = (rate: unknown): rate is number =>
   typeof rate === "number" && Number.isFinite(rate) && rate >= MIN_SAMPLE_RATE && rate <= MAX_SAMPLE_RATE;
 
+export function isValidStoredTake(take: unknown): take is Take {
+  if (!take || typeof take !== "object") return false;
+  const t = take as Partial<Take>;
+  return (
+    isValidSampleRate(t.sampleRate) &&
+    t.samples instanceof Int16Array &&
+    t.samples.length > 0 &&
+    t.samples.length <= MAX_TAKE_SECONDS * t.sampleRate
+  );
+}
+
 function isValidUnfinishedPass(pass: unknown): pass is UnfinishedPass {
   if (!pass || typeof pass !== "object") return false;
   const p = pass as Partial<UnfinishedPass>;
@@ -238,7 +249,7 @@ export class AudioDeck {
     for (const id of wanted) {
       if (this.takes.has(id) || this.missing.has(id)) continue;
       const take = await readTake(id).catch(() => undefined);
-      if (take && isValidSampleRate(take.sampleRate) && take.samples instanceof Int16Array && take.samples.length > 0) {
+      if (isValidStoredTake(take)) {
         try {
           this.keep(take);
           loaded = true;
@@ -628,7 +639,7 @@ export class AudioDeck {
     const firstFrame = firstValidFrame(blocks);
     const assembled = assemble(blocks, MAX_TAKE_SECONDS * pass.sampleRate);
     const existing = await readTake(pass.id).catch(() => undefined);
-    const existingValid = existing && isValidSampleRate(existing.sampleRate) && existing.samples instanceof Int16Array && existing.samples.length > 0 ? existing : undefined;
+    const existingValid = isValidStoredTake(existing) ? existing : undefined;
     // Never overwrite a longer complete take already persisted in omnisynth-takes with partial recovery pieces.
     const preferExisting = Boolean(existingValid && existingValid.samples.length > assembled.length);
     const samples = preferExisting ? existingValid!.samples : assembled;

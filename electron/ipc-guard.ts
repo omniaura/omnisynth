@@ -3243,14 +3243,22 @@ export function hardenPackagedWindowsEnv(
     systemRoot?: string;
     trustedHome?: string;
     trustedBinaryDirs?: string[];
+    resolveSystemRoot?: (raw: string | undefined) => string;
   } = {},
 ): void {
   const rawSystemRoot =
     opts.systemRoot ??
     Object.entries(env).find(([k]) => k.toLowerCase() === "systemroot")?.[1];
-  const systemRoot = opts.systemRoot
-    ? resolveTrustedWindowsSystemRoot(opts.systemRoot, { platform: "darwin" })
-    : resolveTrustedWindowsSystemRoot(rawSystemRoot);
+  let systemRoot: string;
+  try {
+    systemRoot = opts.resolveSystemRoot
+      ? opts.resolveSystemRoot(rawSystemRoot)
+      : opts.systemRoot
+        ? resolveTrustedWindowsSystemRoot(opts.systemRoot, { platform: "darwin" })
+        : resolveTrustedWindowsSystemRoot(rawSystemRoot);
+  } catch {
+    systemRoot = "C:\\Windows";
+  }
   const home = opts.trustedHome ?? resolveTrustedUserHome();
   const sys32 = win32Path.join(systemRoot, "System32");
   const psDir = win32Path.join(sys32, "WindowsPowerShell", "v1.0");

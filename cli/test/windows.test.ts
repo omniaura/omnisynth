@@ -464,13 +464,32 @@ test("hardenPackagedWindowsEnv pins Windows PATH/profile/shell vars and sanitize
   assert.equal(sanitizeSuggestedFilename("night.   ", "Part"), "night");
   assert.equal(sanitizeSuggestedFilename(`${"a".repeat(58)}..xyz`, "Part", 60), "a".repeat(58));
 
-  // writeOutputFileAtomic with baseDir + windowsSafety rejects colons, trailing dots, and reserved DOS device leaf names.
+  // Inaccessible SystemRoot (e.g. EPERM/EACCES) falls back to C:\Windows instead of crashing packaged startup.
+  const epermEnv: NodeJS.ProcessEnv = { SystemRoot: "D:\\Restricted\\Windows", Path: "C:\\evil" };
+  hardenPackagedWindowsEnv(epermEnv, {
+    trustedHome: "C:\\Users\\Alice",
+    trustedBinaryDirs: [],
+    resolveSystemRoot: () => {
+      const err = new Error("EPERM") as NodeJS.ErrnoException;
+      err.code = "EPERM";
+      throw err;
+    },
+  });
+  assert.equal(epermEnv.SystemRoot, "C:\\Windows");
+  assert.equal(epermEnv.ComSpec, "C:\\Windows\\System32\\cmd.exe");
+
+  // writeOutputFileAtomic rejects colons, trailing dots, and reserved DOS device leaf names both with and without baseDir.
   const dir = folder(t);
   for (const unsafeLeaf of ["mix.wav:hidden", "CON.wav", "NUL", "COM1.mid", "track."]) {
     assert.throws(
       () => writeOutputFileAtomic(join(dir, unsafeLeaf), "x", { baseDir: dir, windowsSafety: true }),
       /unsafe Windows filename/,
-      `writeOutputFileAtomic must reject ${unsafeLeaf}`,
+      `writeOutputFileAtomic with baseDir must reject ${unsafeLeaf}`,
+    );
+    assert.throws(
+      () => writeOutputFileAtomic(join(dir, unsafeLeaf), "x", { windowsSafety: true }),
+      /unsafe Windows filename/,
+      `writeOutputFileAtomic without baseDir must reject ${unsafeLeaf}`,
     );
   }
 });

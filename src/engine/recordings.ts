@@ -155,6 +155,11 @@ const studioLoadAborts = new Map<string, AbortController>();
 export const getStudioBytes = (): number => [...studioBytes.values()].reduce((sum, bytes) => sum + bytes, 0);
 
 function evictStudioSound(key: string): void {
+  const active = studioLoadAborts.get(key);
+  if (active) {
+    studioLoadAborts.delete(key);
+    active.abort();
+  }
   const sepIdx = key.indexOf(":");
   const sound = key.slice(sepIdx + 1) as RecordedSound;
   const rate = key.slice(0, sepIdx);
@@ -163,10 +168,10 @@ function evictStudioSound(key: string): void {
   loading.delete(key);
 }
 
-function forgetOldStudioSounds(targetBytes = MAX_STUDIO_BYTES): void {
+function forgetOldStudioSounds(targetBytes = MAX_STUDIO_BYTES, skipKey?: string): void {
   for (const key of studioBytes.keys()) {
     if (getStudioBytes() <= targetBytes) return;
-    if (holders.get(key)) continue;
+    if (key === skipKey || holders.get(key)) continue;
     evictStudioSound(key);
   }
 }
@@ -274,44 +279,50 @@ async function renderSound(sound: StudioName, key: string, maxBytes = MAX_STUDIO
   const budget = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.min(MAX_STUDIO_BYTES, Math.floor(maxBytes)) : MAX_STUDIO_BYTES;
   const controller = new AbortController();
   studioLoadAborts.set(key, controller);
+  const isCurrent = () => !controller.signal.aborted && studioLoadAborts.get(key) === controller;
   let bytes = 0;
   try {
     // Loudest first: until the softer versions are ready (or if the shared live budget is reached), these stand in.
     for (const take of [...takes[sound]].sort((a, b) => b.layer - a.layer)) {
-      if (controller.signal.aborted || (requireHolder && !(holders.get(key) ?? 0))) {
+      if (!isCurrent()) return;
+      if (requireHolder && !(holders.get(key) ?? 0)) {
         evictStudioSound(key);
         return;
       }
-      forgetOldStudioSounds(budget);
+      forgetOldStudioSounds(budget, key);
+      if (!isCurrent()) return;
       if (getStudioBytes() >= budget) break;
       const rendered = await renderAside(sound, take.studio!, rate, controller.signal);
-      if (controller.signal.aborted || (requireHolder && !(holders.get(key) ?? 0))) {
+      if (!isCurrent()) return;
+      if (requireHolder && !(holders.get(key) ?? 0)) {
         evictStudioSound(key);
         return;
       }
       const buffer = toBuffer(rendered);
       const nextBytes = buffer.length * buffer.numberOfChannels * 4;
-      forgetOldStudioSounds(Math.max(0, budget - nextBytes));
+      forgetOldStudioSounds(Math.max(0, budget - nextBytes), key);
+      if (!isCurrent()) return;
       if (getStudioBytes() + nextBytes > budget) break;
       take.loop = rendered.loop;
       buffers.set(`${rate}:${take.file}`, buffer);
       bytes += nextBytes;
       studioBytes.set(key, bytes);
     }
+    if (!isCurrent()) return;
+    if (bytes > 0) {
+      studioBytes.set(key, bytes);
+      forgetOldStudioSounds(budget, key);
+    } else {
+      studioBytes.delete(key);
+      loading.delete(key);
+    }
   } catch (error) {
-    // Nothing would ever clear a half-made sound away.
-    evictStudioSound(key);
+    // Nothing would ever clear a half-made sound away; never touch newer state if already evicted/superseded.
+    if (studioLoadAborts.get(key) === controller) evictStudioSound(key);
     if (controller.signal.aborted) return;
     throw error;
   } finally {
     if (studioLoadAborts.get(key) === controller) studioLoadAborts.delete(key);
-  }
-  if (bytes > 0) {
-    studioBytes.set(key, bytes);
-    forgetOldStudioSounds(budget);
-  } else {
-    studioBytes.delete(key);
-    loading.delete(key);
   }
 }
 

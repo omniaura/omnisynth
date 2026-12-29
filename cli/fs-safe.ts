@@ -66,9 +66,9 @@ export function writeOutputFileAtomic(
   const parent = dirname(abs);
   if (opts.baseDir !== undefined) {
     assertInsideBaseDir(abs, opts.baseDir, targetPath);
-    if (process.platform === "win32" || opts.windowsSafety) {
-      assertSafeWindowsLeaf(abs, targetPath);
-    }
+  }
+  if (process.platform === "win32" || opts.windowsSafety) {
+    assertSafeWindowsLeaf(abs, targetPath);
   }
   mkdirSync(parent, { recursive: true });
   if (opts.baseDir !== undefined) {

@@ -81,6 +81,7 @@ function assertSafeEndpointCacheAncestors(filePath: string, opts: { createDir?: 
         if (code === "ELOOP" || code === "ENOTDIR" || (err as Error).message.includes("symbolic link")) {
           throw new Error("refusing to access OmniSynth CLI endpoint cache through a symbolic link");
         }
+        throw err;
       } finally {
         if (dirFd !== undefined) {
           try { closeSync(dirFd); } catch { /* ignore */ }

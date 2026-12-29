@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import * as Tone from "tone";
-import { AudioDeck, type DeckHost, type RecordingKeeper } from "./audio-deck";
+import { AudioDeck, isValidStoredTake, type DeckHost, type RecordingKeeper } from "./audio-deck";
 import type { CapturedBlock, Input } from "./recorder";
 import type { UnfinishedPass } from "./unfinished";
 
@@ -405,6 +405,11 @@ test("security: corrupt UnfinishedPass records are forgotten without throwing an
   ];
   assert.equal(await deck.recover({ ...cutShort, id: "take-mixed" }, mixed), true);
   assert.equal(deck.tracks[0].clips.length, 1);
+
+  // Oversized stored takes (> MAX_TAKE_SECONDS * sampleRate) must be rejected before keep()/AudioBuffer allocation.
+  assert.equal(isValidStoredTake({ id: "take-ok", createdAt: 1, sampleRate: 8_000, samples: new Int16Array(8_000) }), true);
+  assert.equal(isValidStoredTake({ id: "take-huge", createdAt: 1, sampleRate: 8_000, samples: new Int16Array(900 * 8_000 + 1) }), false);
+  assert.equal(isValidStoredTake({ id: "take-empty", createdAt: 1, sampleRate: 48_000, samples: new Int16Array(0) }), false);
 
   // Verify App.tsx does not spin an unbounded retry timer on failed autosave and recordings.ts isolates per-pass failures.
   const appSrc = readFileSync(join(process.cwd(), "src", "App.tsx"), "utf8");

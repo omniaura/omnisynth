@@ -285,10 +285,14 @@ test("security: live loadRecording enforces studio byte budget and aborts immedi
     await loadRecording("studio-bell-dark", { requireHolder: true, maxBytes: 1024 * 1024 });
     assert.equal(getStudioBytes(), before, "unheld studio sound must abort rendering immediately");
 
-    // Incremental live budget prevents exceeding the specified ceiling even across multiple studio sounds.
+    // Incremental live budget prevents exceeding the specified ceiling even across multiple studio sounds,
+    // including concurrent unheld renders where one sound evicts another mid-flight.
     const cap = 512 * 1024;
-    await loadRecording("studio-kick-punch", { maxBytes: cap });
-    await loadRecording("studio-pad-warm", { maxBytes: cap });
+    await Promise.all([
+      loadRecording("studio-kick-punch", { maxBytes: cap }),
+      loadRecording("studio-pad-warm", { maxBytes: cap }),
+      loadRecording("studio-bell-dark", { maxBytes: cap }),
+    ]);
     assert.ok(getStudioBytes() <= cap, `live studio bytes (${getStudioBytes()}) must not exceed cap (${cap})`);
   } finally {
     Tone.setContext(prevContext);

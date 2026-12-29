@@ -10,6 +10,7 @@ import { prepareExport } from "./export-song";
 import { resolveModel } from "./run";
 import { exportProject } from "./songs";
 import { editTone } from "./tone-history";
+import { studio } from "./site";
 
 /**
  * Masters the open song. The export screen, the producer and `omnisynth call
@@ -81,7 +82,8 @@ export interface MasterWish {
 async function start(wish: MasterWish = {}): Promise<void> {
   if (busy()) throw new Error("Wait for the master that is being made.");
   const desktop = bridge();
-  if (!desktop?.files?.masterSong) throw new Error("Mastering needs the OmniSynth desktop app.");
+  // Said before anything is rendered, so Producer hears it at once and opens no export screen.
+  if (studio || !desktop?.files?.masterSong) throw new Error("Mastering needs the OmniSynth desktop app.");
   const mine = ++turn;
   const words = wish.words?.trim() ?? "";
   const old = state();

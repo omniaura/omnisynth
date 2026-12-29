@@ -144,6 +144,10 @@ const READ_ONLY_TOOL = /^(get|list|read|search)_/;
 /** Transport controls change playback, not the song. */
 const TRANSPORT_TOOL = new Set(["play", "stop"]);
 /** Tools that leave the sound as it is, so a checked mix stays checked. */
+const RETRY_MS = [3000, 12000];
+/** The service refused before answering, and said it will be back. */
+export const isPassingFault = (error: unknown): boolean => /^\S+ \S+: HTTP (?:502|503|529) - /.test(errorMessage(error));
+
 const SILENT_TOOL = new Set(["check_mix", "done", "set_visuals", "set_view", "set_song_title", "save_song"]);
 export const editsMusic = (name: string): boolean => !READ_ONLY_TOOL.test(name) && !TRANSPORT_TOOL.has(name) && !SILENT_TOOL.has(name);
 
@@ -215,10 +219,18 @@ export async function orchestrate(opts: {
     const requestId = newRequestId();
     handle.requestId = requestId;
     // Patch ids created mid-run must appear in the instrument enum for the next call.
-    const res = await chat({ provider: opts.provider, model: opts.model, messages, tools: availableTools(), tool_choice: "auto", requestId, max_tokens: 16000 }).catch((err: unknown) => {
-      if (handle.cancelled) throw new Error("cancelled");
-      throw err;
-    });
+    const ask = () => chat({ provider: opts.provider, model: opts.model, messages, tools: availableTools(), tool_choice: "auto", requestId, max_tokens: 16000 });
+    let res: Awaited<ReturnType<typeof chat>>;
+    for (let attempt = 0; ; attempt++) {
+      try { res = await ask(); break; } catch (err) {
+        if (handle.cancelled) throw new Error("cancelled");
+        // A restarting server must not cost the artist a half-built song.
+        if (attempt >= RETRY_MS.length || !isPassingFault(err)) throw err;
+        onEvent({ type: "status", text: "The AI service is busy. Trying again…" });
+        await new Promise((resolve) => setTimeout(resolve, RETRY_MS[attempt]));
+        if (handle.cancelled) throw new Error("cancelled");
+      }
+    }
     if (handle.cancelled) throw new Error("cancelled");
     const msg = res.message;
     const { calls, droppedMalformed, truncated: truncatedCalls, totalCount: rawCallCount } = sanitizeToolCalls(msg.tool_calls);
@@ -369,6 +381,8 @@ export function describeCall(name: string, args: Record<string, unknown>): strin
         return `create_section ${args.id} · ${args.bars} bars`;
       case "set_section_pattern":
         return `set_section_pattern ${args.section_id}/${args.track_id}`;
+      case "arrange_parts":
+        return `arrange_parts ${(typeof args.sections === "string" ? args.sections : JSON.stringify(args.sections) ?? "").slice(0, MAX_DESCRIBE_CALL_CHARS)}`;
       case "set_arrangement":
         return `set_arrangement ${typeof args.sections === "string" ? args.sections.slice(0, MAX_DESCRIBE_CALL_CHARS) : JSON.stringify(args.sections)?.slice(0, MAX_DESCRIBE_CALL_CHARS)}`;
       case "mutate_pattern":

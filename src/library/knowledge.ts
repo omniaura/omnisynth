@@ -17,7 +17,7 @@ export const KNOWLEDGE = `# OmniSynth producer knowledge (read this; don't reinv
 1. Pick an arrangement template (list_library kind=arrangement, then apply_template) for the genre/energy curve — it creates sections with bars, meters and a recipe per section.
 2. Pick a progression (use_progression) in the brief's key; it returns voiced chord notes per bar.
 3. Drums from the pattern library (use_pattern role=kick/snare/hat…); bass/leads from patterns + patches (use_patch) — then personalise with mutate_pattern / set_evolution.
-4. Take parts away per section (set_section_pattern), then a sidechain and one or two slow changes. Visuals last.
+4. Say who plays where (arrange_parts, one call for the whole song), then a sidechain and one or two slow changes. Visuals last.
 Prefer library material + small edits over hand-writing 64-step arrays.
 
 ## What makes it sound finished

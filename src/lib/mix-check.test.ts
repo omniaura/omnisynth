@@ -4,6 +4,9 @@ import type { ChatRequest, MixCheckRequest, MixCheckResult } from "../../shared/
 import type { SongFile } from "../engine/engine";
 import { fullestSection, MixCheck, mixCheckRequest } from "../agent/mix-check";
 import { writingIssues } from "../agent/writing-check";
+import { isPassingFault } from "../agent/orchestrate";
+import { executeTool } from "../agent/tools";
+import { engine } from "../engine/engine";
 
 const hit = [{ hit: true }], rest = [{ rest: true }];
 const song = (over: object = {}) => ({
@@ -103,7 +106,39 @@ test("the writing check names crowded, flat and copied arrangements, and leaves 
   const crowd = { ...good, arp: bar(1, "C5"), pluck: bar(1, "E5"), shaker: bar(1), hats2: bar(1), perc: bar(2) };
   const said = writingIssues(build(crowd, { intro: [], drop: [], drop2: [] })).join("\n");
   for (const fault of [/Crowded: 11/, /Too many notes: .*(arp|pluck) \(16 a bar\)/, /Busy drums/, /Little contrast/, /intro opens with everything/, /drop2 repeats intro note for note/]) assert.match(said, fault);
+  const thin = ["kick", "clap", "bass", "hook"];
+  assert.match(writingIssues(build(good, { intro: thin, drop: ["clap"], strip: ["clap"], bare: ["clap"], drop2: [], outro: thin })).join("\n"), /strip and bare/, "sections nobody thinned out");
   const short = Object.fromEntries(Object.entries({ ...good, arp: bar(1, "C5"), pluck: bar(1, "E5") }).map(([id, notes]) => [id, /arp|pluck/.test(id) ? notes.slice(0, 4) : notes]));
   assert.match(writingIssues(build(short, { a: [], b: [] })).join(), /arp \(16 a bar\)/, "a short pattern counts as often as it plays");
   assert.deepEqual(writingIssues(song({ arrangement: [] })), [], "a loop with no arrangement is not judged");
+});
+
+test("one call says which parts play where, keeps written variations, and changes nothing on a typo", async () => {
+  const before = { init: engine.init, tracks: new Map(engine.tracks), sections: new Map(engine.sections) };
+  const note = [{ note: "C4" }], own = [{ note: "C5" }], notes = { kick: hit, hook: note };
+  engine.init = async () => {};
+  engine.tracks.clear(); engine.sections.clear();
+  try {
+    for (const [id, steps] of Object.entries(notes)) engine.tracks.set(id, { config: { id, pattern: { notes: steps, subdivision: "4n" } } } as never);
+    for (const id of ["intro", "drop"]) engine.sections.set(id, { id, name: id, bars: 1, trackPatterns: { kick: hit, hook: own } } as never);
+    const ask = (sections: object) => executeTool("arrange_parts", { sections: JSON.stringify(sections) }, {} as never);
+    const plays = (id: string) => Object.entries(engine.sections.get(id)!.trackPatterns).filter(([, steps]) => steps.some((step) => !step.rest)).map(([track]) => track);
+    assert.match(await ask({ intro: ["hook"], drop: ["nobody"] }), /no track "nobody"/);
+    assert.deepEqual(plays("intro"), ["kick", "hook"]);
+    assert.match(await ask({ intro: ["hook"], drop: ["kick"] }), /intro 1, drop 1/);
+    assert.deepEqual([plays("intro"), plays("drop")], [["hook"], ["kick"]]);
+    assert.deepEqual(engine.sections.get("intro")!.trackPatterns.hook, own, "a written variation stays");
+    await ask({ drop: ["kick", "hook"] });
+    assert.deepEqual(engine.sections.get("drop")!.trackPatterns.hook.map((step) => step.note), ["C4", "C4", "C4", "C4"], "a rested part comes back with its main pattern");
+  } finally {
+    engine.init = before.init;
+    engine.tracks.clear(); engine.sections.clear();
+    for (const [id, track] of before.tracks) engine.tracks.set(id, track);
+    for (const [id, section] of before.sections) engine.sections.set(id, section);
+  }
+});
+
+test("only a service that is briefly away is asked again", () => {
+  assert.ok(isPassingFault(new Error("ditto some-model: HTTP 503 - server is draining for deploy; retry shortly")));
+  for (const text of ["ditto some-model: HTTP 402 - no credits", "ditto some-model: HTTP 400 - said HTTP 503", "cancelled"]) assert.ok(!isPassingFault(new Error(text)), text);
 });

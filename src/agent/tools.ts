@@ -7,7 +7,7 @@ import { inspectTuning, parseTuning, requireKey, requireScale, scaleCatalog, TUN
 import { AudioEngine, engine, type SongState } from "../engine/engine";
 import { FX_ACTIONS, FX_TYPES, describeChain, type FxEdit } from "../engine/fx";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS, OSCILLATOR_TYPES, SCALE_NAMES, SYNTH_TYPES, type EffectConfig, type Patch, type SynthType } from "../engine/presets";
-import { MAX_STEPS, Mutators, STEPS_PER_BAR, describeSteps, normalizeNote, parseSteps, type Subdivision } from "../engine/patterns";
+import { MAX_STEPS, Mutators, STEPS_PER_BAR, describeSteps, expandToBars, normalizeNote, parseSteps, type Subdivision } from "../engine/patterns";
 import { EVOLVE_OP_DOC, cellular as caStep, lsystem as lsys, parseRules } from "../engine/evolution";
 import { MOD_SOURCE_DOC, parseModSource, type Modulation } from "../engine/modulation";
 import { buildStarter, chooseStarter, STARTERS } from "../library/starters";
@@ -373,6 +373,12 @@ export function toolDefinitions(): ChatToolDefinition[] {
       { section_id: { type: "string" }, track_id: { type: "string" }, notes: { type: "string", description: NOTES_DOC } },
       ["section_id", "track_id", "notes"],
     ),
+    def(
+      "arrange_parts",
+      "Say which parts play in each section, all in one call. Every part you leave out rests there; every part you name plays its main pattern, or the one set_section_pattern gave it. Use it right after the parts exist, then set_section_pattern only where a part should change.",
+      { sections: { type: "string", description: 'JSON object of section id to track ids, e.g. {"intro":["chords","hats"],"drop":["kick","clap","hats","bass","chords","hook"],"bare":["bass","hook"]}' } },
+      ["sections"],
+    ),
     def("set_arrangement", 'Order sections into the song; it loops. e.g. ["intro","build","drop","break","drop","outro"]', { sections: { type: "string", description: "JSON array of section ids" } }, ["sections"]),
     def("jump_to_section", "Jump playback to a section now.", { section_id: { type: "string" } }, ["section_id"]),
 
@@ -483,7 +489,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
       { id: { type: "string" }, key: { type: "string" }, mode: { type: "string", enum: SCALE_NAMES }, voicing: { type: "string", enum: ["root", "spread", "rootless", "drop2", "stab"], description: "spread (default) for pads, stab/rootless over a sub, root for leads" }, octave: { type: "integer" }, bass_octave: { type: "integer" } },
       ["id"],
     ),
-    def("apply_template", "Create sections + arrangement from a genre arrangement template (bars, per-section meter/tempo, and a recipe describing what to do in each section). Then fill sections with set_section_pattern.", { id: { type: "string" }, scale: { type: "number", description: "shrink/stretch all section lengths (0.5 = half)" } }, ["id"]),
+    def("apply_template", "Create sections + arrangement from a genre arrangement template (bars, per-section meter/tempo, and a recipe describing what to do in each section). Until told otherwise every part plays in every section, so call arrange_parts once the parts exist.", { id: { type: "string" }, scale: { type: "number", description: "shrink/stretch all section lengths (0.5 = half)" } }, ["id"]),
     def("play_starter", "Start a complete, editable groove instantly, offline, from a mood in plain words. Use it for an empty project; it refuses to touch existing tracks.", { prompt: { type: "string", description: `Describe the mood, or name one: ${STARTERS.map((starter) => starter.id).join(", ")}` } }, ["prompt"]),
     def("add_audio_track", "Add a track for recording a voice or instrument from the microphone.", { name: { type: "string" }, id: { type: "string" } }, []),
     def("update_audio_track", "Mix a recorded track: volume in dB (-60..6), pan (-1..1), mute, solo, name.", { id: { type: "string" }, name: { type: "string" }, volume: { type: "number" }, pan: { type: "number" }, muted: { type: "boolean" }, solo: { type: "boolean" } }, ["id"]),
@@ -723,10 +729,37 @@ const TONE_EDITS = new Set([
   "set_bpm", "set_key", "set_tuning", "set_time_signature", "add_track", "update_track", "remove_track",
   "mute_track", "create_patch", "set_track_fx", "set_master_fx", "edit_fx", "set_param",
   "automate_param", "add_modulation", "remove_modulation", "set_macro", "create_section",
-  "update_section", "set_section_pattern", "set_arrangement", "mutate_pattern", "set_evolution",
+  "update_section", "set_section_pattern", "arrange_parts", "set_arrangement", "mutate_pattern", "set_evolution",
   "evolve_now", "clear_evolution", "use_patch", "apply_template",
   "add_audio_track", "update_audio_track", "remove_audio_track",
 ]);
+
+/** Check the whole plan before touching anything, so a typo cannot leave a song half arranged. */
+function arrangeParts(plan: Record<string, unknown>): string {
+  const entries = Object.entries(plan);
+  const tracks = [...engine.tracks.keys()];
+  for (const [id, parts] of entries) {
+    if (!engine.sections.has(id)) return `Error: no section "${id.slice(0, 64)}". Sections: ${[...engine.sections.keys()].join(", ")}`;
+    if (!Array.isArray(parts)) return `Error: "${id}" needs an array of track ids`;
+    const unknown = parts.find((part) => !engine.tracks.has(String(part)));
+    if (unknown !== undefined) return `Error: no track "${String(unknown).slice(0, 64)}" for "${id}". Tracks: ${tracks.join(", ")}`;
+  }
+  for (const [id, parts] of entries) {
+    const section = engine.sections.get(id)!;
+    const playing = new Set((parts as unknown[]).map(String));
+    for (const track of tracks) {
+      const own = section.trackPatterns[track];
+      const silent = own?.every((step) => step.rest || (!step.hit && !step.note));
+      if (!playing.has(track)) { if (!silent) engine.setSectionPattern(id, track, [{ rest: true }]); }
+      else if (!own || silent) {
+        const { notes, subdivision } = engine.tracks.get(track)!.config.pattern;
+        const [beats, unit] = section.timeSignature ?? engine.timeSignature;
+        engine.setSectionPattern(id, track, expandToBars(notes, subdivision, section.bars, beats, unit));
+      }
+    }
+  }
+  return `Parts per section: ${entries.map(([id, parts]) => `${id} ${(parts as unknown[]).length}`).join(", ")}.`;
+}
 
 function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext): string {
   switch (name) {
@@ -902,6 +935,11 @@ function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext
     case "set_section_pattern":
       engine.setSectionPattern(String(args.section_id), String(args.track_id), parseSteps(args.notes));
       return `Pattern set for ${args.track_id} in ${args.section_id}.`;
+    case "arrange_parts": {
+      const plan = typeof args.sections === "string" ? (JSON.parse(args.sections) as unknown) : args.sections;
+      if (!plan || typeof plan !== "object" || Array.isArray(plan)) return "Error: sections must be a JSON object of section id to track ids";
+      return arrangeParts(plan as Record<string, unknown>);
+    }
     case "set_arrangement": {
       const raw = typeof args.sections === "string" ? (JSON.parse(args.sections) as unknown) : args.sections;
       if (!Array.isArray(raw)) return "Error: sections must be a JSON array";

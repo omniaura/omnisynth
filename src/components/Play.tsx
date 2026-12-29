@@ -33,7 +33,7 @@ export function activity(event: RunEvent | undefined): string {
     case "add_track": return event.label ? `Adding ${event.label.toLowerCase()}…` : "Adding a new part…";
     case "remove_track": case "update_track": case "set_section_pattern": case "mutate_pattern": return "Reworking a part…";
     case "create_patch": case "use_patch": case "set_track_fx": case "edit_fx": case "set_param": return "Shaping a sound…";
-    case "create_section": case "update_section": case "set_arrangement": case "apply_template": return "Arranging the song…";
+    case "create_section": case "update_section": case "arrange_parts": case "set_arrangement": case "apply_template": return "Arranging the song…";
     case "set_visuals": return "Painting the visuals…";
     case "set_master_fx": case "add_modulation": case "automate_param": case "set_evolution": return "Adding movement and polish…";
     case "evaluate_strudel": return "Writing the music…";

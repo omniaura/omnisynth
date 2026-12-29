@@ -68,7 +68,7 @@ Sound design: `create_patch`, `set_track_fx`, `set_master_fx`
 Effects chains: `get_fx`, `edit_fx` (add, remove, move, bypass, set, replace, clear, reset)
 Parameter graph: `list_params`, `set_param`, `automate_param`
 Modulation: `add_modulation`, `remove_modulation`, `set_macro`
-Structure: `create_section` (optional per-section meter/tempo), `update_section`, `set_section_pattern`, `set_arrangement`, `jump_to_section`
+Structure: `create_section` (optional per-section meter/tempo), `update_section`, `set_section_pattern`, `arrange_parts` (which parts play in each section), `set_arrangement`, `jump_to_section`
 Generative: `generate_pattern`, `mutate_pattern`, `set_evolution`, `evolve_now`, `clear_evolution`
 Visuals/view: `set_visuals`, `set_view`
 Persistence: `play`, `stop`, `save_song`, `list_songs`, `load_song`, `get_state`, `done`

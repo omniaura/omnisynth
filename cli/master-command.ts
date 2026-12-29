@@ -1,7 +1,7 @@
 /** `omnisynth master` for song files, and for any audio when it comes with a request. */
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, extname, resolve } from "node:path";
-import { describeMaster, engineerMessages, masterParts, parseMaster, readEngineer, readWords, type MasterPart, type MasterSettings } from "../shared/mastering.ts";
+import { describeMaster, engineerMessages, LIMITS, masterParts, parseMaster, readEngineer, readWords, type MasterPart, type MasterSettings } from "../shared/mastering.ts";
 import { EXPORT_RATE } from "../shared/audio-track.ts";
 import { sanitizeCliText } from "../shared/sanitize.ts";
 import { decodeAudioFile } from "./analyze.ts";
@@ -13,6 +13,8 @@ import { encodeWav, type BitDepth } from "./wav.ts";
 
 /** Any of these on finished audio means: master it from a request. */
 export const MASTER_REQUEST_FLAGS = ["prompt", "settings", "plan", "model"] as const;
+/** Only a song file has these. Audio is sent the same way to be told so. */
+export const MASTER_SONG_FLAGS = ["voice", "before", "seconds", "fade-out", "save-settings"] as const;
 /** The measured chain's own switches, which a request replaces. */
 export const MASTER_CHAIN_FLAGS = ["target", "ceiling", "mono-below", "exciter", "preserve-dynamics", "loudness-first", "stems-in", "stems-out", "bpm", "cps", "meter", "no-check"] as const;
 
@@ -102,6 +104,7 @@ export async function runSongMaster(o: {
   const parts = song ? masterParts(song, voices.length ? voices : (song.audioTracks ?? []).map(({ name }) => ({ name }))) : [];
   const start = o.settings !== undefined ? readSettings(o.settings) : parseMaster(song?.mastering);
   const { settings, missed, reply } = await understand(o.prompts, start, parts, o.model, log);
+  if (o.lufs !== undefined && !(o.lufs >= LIMITS.lufs[0] && o.lufs <= LIMITS.lufs[1])) throw new ArgError(`--lufs must be between ${LIMITS.lufs.join(" and ")} here`);
   if (o.lufs !== undefined) Object.assign(settings, parseMaster({ ...settings, lufs: o.lufs }));
   if (!song && settings.parts.length) throw new ArgError(`finished audio has no separate ${settings.parts.map((move) => move.part).join(" or ")} to change. Master the song file instead`);
 

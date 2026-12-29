@@ -113,9 +113,8 @@ export function finishMix(channels: Float32Array[], sampleRate: number, settings
     ceilingDb: MASTER_CEILING_DB - 0.05, tone, recordPlan: false,
     preserveDynamics: settings.dynamics === "open",
     // Starter drums peak far above the music, so 2 dB leaves a song noticeably quieter than others on a playlist.
-    limitDb: settings.dynamics === "open" ? 2 : 6,
-    // Someone who asks for a louder song accepts less punch. Nobody else pays for it.
-    loudnessFirst: settings.lufs > -14 && settings.dynamics !== "open",
+    // Someone who asks for a louder song accepts less punch, so that has no budget. Nobody else pays for it.
+    ...(settings.dynamics === "open" ? { limitDb: 2 } : settings.lufs > -14 ? { loudnessFirst: true } : { limitDb: 6 }),
   });
   const warnings: string[] = [];
   if (settings.lufs - result.outputLufs > 1) warnings.push(`It stops at ${result.outputLufs} LUFS, short of ${settings.lufs}, because going louder would flatten the hits. Ask for “louder” to push it anyway.`);

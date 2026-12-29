@@ -179,7 +179,7 @@ function targetsOf(text: string, parts: MasterPart[]): string[] {
   for (const part of [...parts].sort((a, b) => b.name.length - a.name.length)) {
     for (const label of [part.name, part.id.replace(/[-_]/g, " ")]) {
       const name = label.toLowerCase().trim();
-      if (name.length < 3 || GROUPS.includes(name as Group) || /^(?:up|down|more|less|bright|dark|warm|loud|quiet|track|song|mix|master)$/.test(name)) continue;
+      if (name.length < 2 || GROUPS.includes(name as Group) || /^(?:an|as|at|be|by|do|go|if|in|is|it|me|my|no|of|on|or|so|to|we|up|down|more|less|bright|dark|warm|loud|quiet|track|song|mix|master)$/.test(name)) continue;
       const at = ` ${rest} `.indexOf(` ${name} `);
       if (at < 0) continue;
       found.push(part.id);
@@ -311,7 +311,7 @@ export function engineerMessages(ask: string, settings: MasterSettings, parts: M
   const { asks, ...current } = settings;
   return [
     { role: "system", content: ENGINEER },
-    { role: "user", content: JSON.stringify({ request: ask.slice(0, MAX_ASK_CHARS), current, earlierRequests: asks, parts: parts.slice(0, MAX_MOVES).map(({ id, name, group }) => ({ id: id.slice(0, 64), name: name.slice(0, 64), group })), ...(report ? { lastMaster: report.slice(0, 1500) } : {}) }) },
+    { role: "user", content: JSON.stringify({ request: ask.slice(0, MAX_ASK_CHARS), current, earlierRequests: asks, parts: parts.slice(0, MAX_MOVES).map(({ id, name, group }) => ({ id, name, group })), ...(report ? { lastMaster: report.slice(0, 1500) } : {}) }) },
   ];
 }
 

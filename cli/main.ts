@@ -29,7 +29,7 @@ import { BANK_PRESETS, cacheDir, renderUrlPolicy, resolveBanks } from "./samples
 import type { BitDepth } from "./wav.ts";
 import { formatMixcheck, MAX_STEMS, mixcheck, parseLabels, parseRoles, stemPaths, type Target } from "./mixcheck.ts";
 import { formatPhone, PHONE_PROFILES, phoneCommand } from "./phone.ts";
-import { formatSongMaster, isSongFile, MASTER_CHAIN_FLAGS, MASTER_REQUEST_FLAGS, runSongMaster } from "./master-command.ts";
+import { formatSongMaster, isSongFile, MASTER_CHAIN_FLAGS, MASTER_REQUEST_FLAGS, MASTER_SONG_FLAGS, runSongMaster } from "./master-command.ts";
 import { applyPlanToStems, master, normalizeForExport, type MasterTarget } from "./master.ts";
 import { parseMixConfig, type MixConfig } from "./mixchain.ts";
 import { type Clip, DEFAULT_LISTEN_MODEL, encodeClip, type Focus, formatListen, listen, MAX_LISTEN_SECONDS, phoneClip } from "./listen.ts";
@@ -787,7 +787,7 @@ async function run(argv: string[]): Promise<number> {
     case "master": {
       const file = needFile(positionals[0], "song or audio file");
       const outPath = str(flags, "out");
-      if (isSongFile(file) || MASTER_REQUEST_FLAGS.some((name) => flags[name] !== undefined)) {
+      if (isSongFile(file) || [...MASTER_REQUEST_FLAGS, ...MASTER_SONG_FLAGS].some((name) => flags[name] !== undefined)) {
         const clash = MASTER_CHAIN_FLAGS.find((name) => flags[name] !== undefined);
         if (clash) throw new ArgError(`--${clash} is for mastering finished audio without a request. Use --settings, for example --settings '{"lufs":-12}'`);
         const result = await runSongMaster({

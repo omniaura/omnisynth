@@ -48,8 +48,8 @@ function keep(settings: MasterSettings): void {
   if (!same) editTone(() => { engine.mastering = settings; });
 }
 
-/** Ask the connected model what the words mean. Null when there is none, or it does not answer with settings. */
-async function askEngineer(words: string, parts: MasterPart[]): Promise<{ settings: MasterSettings; reply: string } | null> {
+/** Ask the connected model what the words mean. Null when there is none, "failed" when it does not answer with settings. */
+async function askEngineer(words: string, parts: MasterPart[]): Promise<{ settings: MasterSettings; reply: string } | null | "failed"> {
   const { provider, model } = resolveModel("orchestrate");
   if (isAgentProviderId(provider) || !store.providers().some((item) => item.id === provider && item.authenticated)) return null;
   const { report } = state();
@@ -57,10 +57,10 @@ async function askEngineer(words: string, parts: MasterPart[]): Promise<{ settin
   try {
     const { message } = await chat({ provider: provider as ProviderId, model, messages: engineerMessages(words, current(), parts, heard), requestId: newRequestId(), max_tokens: 4000 });
     const text = typeof message.content === "string" ? message.content : (message.content ?? []).map((part) => part.type === "text" ? part.text : "").join("");
-    return readEngineer(text, words, current(), parts);
+    return readEngineer(text, words, current(), parts) ?? "failed";
   } catch (error) {
     console.warn("mastering request read without a model:", errorMessage(error));
-    return null;
+    return "failed";
   }
 }
 
@@ -91,8 +91,11 @@ async function start(wish: MasterWish = {}): Promise<void> {
     if (wish.settings !== undefined) keep(parseMaster(wish.settings));
     if (words) {
       const parts = songParts();
-      const read = (wish.local ? null : await askEngineer(words, parts)) ?? readHere(words, parts);
+      const answer = wish.local ? null : await askEngineer(words, parts);
       if (mine !== turn) return;
+      const read = answer && answer !== "failed" ? answer : readHere(words, parts);
+      // The artist should know when it was not their AI that read the request.
+      if (answer === "failed") read.reply = `Your AI didn’t answer, so OmniSynth read this itself. ${read.reply}`.trim();
       keep(read.settings);
       show({ reply: read.reply });
     }
@@ -108,6 +111,8 @@ async function start(wish: MasterWish = {}): Promise<void> {
     for (const gone of [old.after, old.before]) if (gone) URL.revokeObjectURL(gone);
     madeFrom = from;
   } catch (error) {
+    // Cancelled: whatever went wrong after that is not about the master on screen now.
+    if (mine !== turn) return;
     show({ phase: "failed", message: errorMessage(error) });
     throw error;
   }

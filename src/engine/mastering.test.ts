@@ -103,6 +103,29 @@ describe("the app, its agent tools and the CLI", () => {
     assert.equal(sent.length, before);
   });
 
+  test("an agent hears when a quick master is already done", async () => {
+    assert.match(await executeTool("master_song", {}, ctx), /^Mastered\. .*"upToDate":true/);
+  });
+
+  test("a cancelled master that fails late says nothing", async () => {
+    const files = (globalThis as unknown as { window: { omnisynth: { files: Record<string, unknown> } } }).window.omnisynth.files;
+    const real = files.masterSong;
+    let fail = (_: Error) => {};
+    files.masterSong = () => new Promise((_, reject) => { fail = reject; });
+    try {
+      const old = mastering.start({ settings: {} });
+      while (mastering.state().phase !== "rendering") await Promise.resolve();
+      await new Promise((done) => setTimeout(done, 20));
+      mastering.cancel();
+      files.masterSong = real;
+      await mastering.start({ settings: {} });
+      fail(new Error("too late"));
+      await old;
+      assert.equal(mastering.state().phase, "ready");
+      assert.equal(mastering.state().message, "");
+    } finally { files.masterSong = real; }
+  });
+
   test("offer mastering to agents", () => {
     const names = toolDefinitions().map((tool) => tool.function.name);
     assert.ok(names.includes("master_song") && names.includes("mastering_status"));

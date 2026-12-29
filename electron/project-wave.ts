@@ -119,8 +119,8 @@ async function dropMaster(): Promise<void> {
 function rendererEnv(dir: string): NodeJS.ProcessEnv {
   if (process.platform !== "win32") {
     const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", HOME: resolveTrustedUserHome(), TMPDIR: dir };
-    // Linux only: a hidden window still needs to know which display to open on.
-    if (process.platform === "linux") for (const name of ["DISPLAY", "XAUTHORITY"]) if (process.env[name]) env[name] = process.env[name];
+    // Development on Linux only: a hidden window needs a display to open on. A packaged app never hands over the person's session.
+    if (process.platform === "linux" && !app.isPackaged) for (const name of ["DISPLAY", "XAUTHORITY"]) if (process.env[name]) env[name] = process.env[name];
     return env;
   }
   const home = resolveTrustedUserHome();
@@ -297,6 +297,8 @@ export async function masterSongFile(parent: BrowserWindow, raw: unknown): Promi
     const read = (file: string) => new Uint8Array(readRegularFileBounded(file, 512 * 1024 * 1024, { noFollow: true, noFollowAncestors: true }));
     const made: MasteredSong = { audio: read(output), ...(compare ? { before: read(plain) } : {}), report };
     await dropMaster();
+    // Quitting or cancelling meanwhile removes this folder, so there is nothing to keep.
+    if (stopped()) return null;
     heldMaster = { dir, file: output };
     kept = true;
     return made;

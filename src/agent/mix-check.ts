@@ -129,10 +129,10 @@ export class MixCheck {
     if (!request) throw new Error("there is nothing to check yet");
     if (request.engine === "strudel" && strudel.isUntrustedDraft()) throw new Error("Imported Strudel code is not run automatically. Ask the artist to review and play it first.");
     if (this.checks >= MAX_CHECKS) return { good: true, issues: 0, text: "This song has been checked enough. Keep the best version and call done." };
-    this.checks++;
     this.opts.onStatus?.("Checking the mix…");
     const result = await desktop.files.checkMix(request);
     if (!result) throw new Error("the mix check is unavailable here");
+    this.checks++;
     this.changed = false;
     this.lufs = request.engine === "tone" ? result.lufs : null;
     let heard = "";

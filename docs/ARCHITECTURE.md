@@ -194,7 +194,9 @@ and `lock`, evaluated per pass in the track loop.
 Sections own `bars`, optional `timeSignature` and `bpm`, and per-track
 pattern copies. The first track's loop advances the bar clock using the
 active meter; at a section boundary the transport switches meter/tempo and
-patterns swap.
+patterns swap. The count finishes a step before the bar line, so the change
+waits in `turn` until the first part reaches the line (`arrive`). Parts with
+shorter steps than the first track play out their section.
 
 ## Playhead and loop
 

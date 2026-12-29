@@ -74,7 +74,7 @@ try {
   assert.equal((await look()).bar, 4);
   await t("back-bar").click();
   assert.equal((await look()).bar, 3);
-  assert.equal(await t("position").locator("strong").innerText(), "3.1");
+  await until(() => document.querySelector('[data-testid="position"] strong').textContent === "3.1");
   await page.keyboard.press("Enter");
   assert.equal((await look()).bar, 1);
   assert.match(await tool("seek", { bar: 5, beat: 2 }), /bar 5\.2 of 11/);
@@ -131,8 +131,7 @@ try {
   near(resumed.find((note) => note.id === "coarse").time, sixteenth % 2 ? 0.0625 : 0, "and is on time");
   // The section still changes exactly on its bar line after resuming in the middle of a bar.
   await tool("seek", { bar: 4, beat: 3.5 });
-  // The last step of a section is scheduled as the count moves on, so it reads as step -1 of the next.
-  const change = (await listen(1)).find((note) => note.section === "b" && note.step >= 0);
+  const change = (await listen(1)).find((note) => note.section === "b");
   assert.equal(change.step, 0);
   near(change.time, 1.5 * 60 / 240, "the next section starts on its bar line");
 
@@ -148,6 +147,30 @@ try {
   const next = shrunk.find((note) => note.section === "b" && note.step === 0);
   near(next.time, 3 * 60 / 240, "and the next section still starts on its bar line");
   await tool("update_section", { id: "a", bars: 4, beats: 4, unit: 4 });
+
+  // --- The part that counts the bars may have longer steps than the others ---
+  await page.evaluate(() => {
+    const { engine } = window.__omnisynth, fine = engine.tracks.get("fine");
+    engine.tracks.delete("fine");
+    engine.tracks.set("fine", fine);
+  });
+  await tool("seek", { bar: 4 });
+  const swapped = await listen(2.2);
+  for (const [id, steps, first] of [["fine", 16, 48], ["coarse", 8, 24]]) {
+    const mine = swapped.filter((note) => note.id === id);
+    assert.ok(mine.length > steps * 1.5, `${id} reaches the next section`);
+    mine.forEach((note, i) => {
+      const inside = i < steps;
+      assert.deepEqual([note.section, note.step], inside ? ["a", first + i] : ["b", i - steps], `${id} note ${i} is in its own section`);
+      near(note.time, inside ? i / steps : 1 + (i - steps) * (240 / 200 / steps), `${id} note ${i} is on time`);
+    });
+  }
+  // Back to the first order for the checks below.
+  await page.evaluate(() => {
+    const { engine } = window.__omnisynth, coarse = engine.tracks.get("coarse");
+    engine.tracks.delete("coarse");
+    engine.tracks.set("coarse", coarse);
+  });
 
   // --- Undo keeps the playhead; moving it while playing does not stop the song ---
   await tool("seek", { bar: 6 });

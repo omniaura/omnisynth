@@ -103,8 +103,8 @@ export async function runSongMaster(o: {
   const voices = o.plan ? [] : o.voices.map(readVoice);
   const parts = song ? masterParts(song, voices.length ? voices : (song.audioTracks ?? []).map(({ name }) => ({ name }))) : [];
   const start = o.settings !== undefined ? readSettings(o.settings) : parseMaster(song?.mastering);
-  const { settings, missed, reply } = await understand(o.prompts, start, parts, o.model, log);
   if (o.lufs !== undefined && !(o.lufs >= LIMITS.lufs[0] && o.lufs <= LIMITS.lufs[1])) throw new ArgError(`--lufs must be between ${LIMITS.lufs.join(" and ")} here`);
+  const { settings, missed, reply } = await understand(o.prompts, start, parts, o.model, log);
   if (o.lufs !== undefined) Object.assign(settings, parseMaster({ ...settings, lufs: o.lufs }));
   if (!song && settings.parts.length) throw new ArgError(`finished audio has no separate ${settings.parts.map((move) => move.part).join(" or ")} to change. Master the song file instead`);
 

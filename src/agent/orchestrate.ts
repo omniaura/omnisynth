@@ -142,7 +142,7 @@ export function createRunHandle(): RunHandle {
 /** Tools that only read state (get_state, list_library, search_conversation_history, …). */
 const READ_ONLY_TOOL = /^(get|list|read|search)_/;
 /** Transport controls change playback, not the song. Looking at or saving the project changes neither. */
-const TRANSPORT_TOOL = new Set(["play", "pause", "stop", "seek", "set_loop", "set_metronome", "project_status", "save_project"]);
+const TRANSPORT_TOOL = new Set(["play", "pause", "stop", "seek", "set_loop", "set_metronome", "project_status", "save_project", "master_song", "mastering_status"]);
 /** Tools that leave the sound as it is, so a checked mix stays checked. */
 const SILENT_TOOL = new Set(["check_mix", "done", "set_visuals", "set_view", "set_song_title", "save_song"]);
 export const editsMusic = (name: string): boolean => !READ_ONLY_TOOL.test(name) && !TRANSPORT_TOOL.has(name) && !SILENT_TOOL.has(name);

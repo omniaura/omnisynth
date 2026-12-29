@@ -21,6 +21,7 @@ import { MixCheck } from "./mix-check";
 import { DEFAULT_STRUDEL, mixStudio, strudel } from "../engine/strudel";
 import { conversation } from "../lib/conversation";
 import { findSavedSongKeyByName } from "../lib/songs";
+import { mastering } from "../lib/mastering";
 import { titleSong } from "../lib/song-title";
 import { store } from "../stores/app";
 import { maxLink, parseProjectLink } from "../../shared/project";
@@ -320,6 +321,12 @@ export function toolDefinitions(): ChatToolDefinition[] {
     ),
     def("set_master_fx", "Set the master bus chain (glue compressor, eq, saturation, reverb, limiter). Params addressable as master.fx.<index>.<param>.", { fx: { type: "string", description: FX_DOC } }, ["fx"]),
 
+    def("master_song", "Master the finished song for release, and open it on the export screen where the artist can listen and save it. The standard master needs no arguments. request changes it in plain words and builds on earlier requests: \"vocals should dominate\", \"quiet the vocals, drums snap brighter\", \"warmer and a bit louder\". settings sets it exactly instead. The song's own mix is not changed. It takes up to a few minutes; read mastering_status for the result.", {
+      request: { type: "string", maxLength: 500 },
+      settings: { type: "string", description: 'JSON: lufs (-24..-8, standard -14), low and high (dB, -6..6), width (0..1.6, 1 = unchanged), dynamics (balanced|open), parts [{"part":"vocals|drums|bass|music or a track id","gain":dB,"bright":dB,"punch":0..1}]. {} is the standard master.' },
+    }),
+    def("mastering_status", "Read the master: whether it is ready, its loudness and peak, what was changed, the settings in use and the parts that can be named.", {}),
+
     def("get_fx", "Read an effects chain: every effect in order with its index, settings, ranges, whether it is bypassed, whether it came with the instrument, and which modulations move it.", { target: { type: "string", description: "track id or master" } }, ["target"]),
     def(
       "edit_fx",
@@ -608,6 +615,26 @@ function isSubdivision(value: unknown): value is Subdivision {
   return typeof value === "string" && Object.hasOwn(STEPS_PER_BAR, value);
 }
 
+/** Start a master and answer at once: rendering a song takes longer than a tool call may. */
+async function masterFromTool(args: Record<string, unknown>): Promise<string> {
+  if (mastering.busy()) return "Error: a master is being made. Read mastering_status until it is ready.";
+  let settings: unknown;
+  if (args.settings != null) {
+    try { settings = typeof args.settings === "string" ? JSON.parse(args.settings) : args.settings; } catch { return "Error: settings is not valid JSON."; }
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) return "Error: settings must be a JSON object.";
+  }
+  const words = typeof args.request === "string" ? args.request : "";
+  const run = mastering.start({ words, settings, local: true });
+  // Words that make no sense and songs that cannot be exported fail before the render starts.
+  const early = await Promise.race([run.then(() => `Mastered. ${JSON.stringify(mastering.status())}`, (error: unknown) => `Error: ${errorMessage(error)}`), new Promise<null>((done) => setTimeout(() => done(null), 1500))]);
+  void run.catch(() => undefined);
+  if (early?.startsWith("Error")) return early;
+  mastering.setOpen(true);
+  if (early) return early;
+  const { plan } = mastering.status();
+  return `Mastering now${plan.length ? ` with ${plan.join("; ")}` : ", the standard way"}. Read mastering_status for the result. The artist can listen and save it on the export screen.`;
+}
+
 /** The open song as the mix check renders it. */
 export const checkableSong = () => ({ ...engine.exportSong(store.songName()), strudel: strudel.captureProject() });
 
@@ -656,6 +683,8 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     await strudel.setTempo(bpm);
     return `Strudel BPM ${Math.round(strudel.getTempo() * 100) / 100}.`;
   }
+  if (name === "mastering_status") return JSON.stringify(mastering.status());
+  if (name === "master_song") return masterFromTool(args);
   await engine.init();
   if (name === "play") {
     if (strudel.selected() === "strudel" && strudel.isUntrustedDraft()) {

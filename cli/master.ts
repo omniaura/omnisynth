@@ -599,6 +599,10 @@ export interface MasterOptions {
   preserveDynamics?: boolean;
   /** Reach the loudness target whatever the peak reduction costs (the old behavior). */
   loudnessFirst?: boolean;
+  /** Most limiting allowed for loudness, dB, in place of the 2 (or 1) above. */
+  limitDb?: number;
+  /** The artist's own tone, applied after the corrective EQ so that is not measured as a fault and undone. */
+  tone?: EqBand[];
   /** Record per-sample gain/harmonic buffers for `applyPlanToStems()` (default true). */
   recordPlan?: boolean;
 }
@@ -663,7 +667,7 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
   const inputLufs = integratedLoudness(channels, sampleRate);
   if (!Number.isFinite(inputLufs)) throw new Error("input is silent; nothing to master");
   const before = loudnessStats(channels, sampleRate);
-  const budget = o.loudnessFirst ? Infinity : o.preserveDynamics ? 1 : 2;
+  const budget = o.loudnessFirst ? Infinity : o.limitDb ?? (o.preserveDynamics ? 1 : 2);
 
   // 1. Clean-up high-pass and low end to mono.
   const sub = target === "phone" ? 35 : 25;
@@ -698,6 +702,10 @@ export function master(channels: Float32Array[], sampleRate: number, o: MasterOp
   if (target === "phone") {
     corrective.push({ type: "peak", hz: 2700, db: -1.5, q: 1.2 }, { type: "lowshelf", hz: 80, db: -3, q: 0.7 });
     changes.push("phone: -1.5 dB at 2.7 kHz (pre-compensates the speaker's resonance) and -3 dB low shelf at 80 Hz (a phone cannot play it; frees headroom)");
+  }
+  if (o.tone?.length) {
+    corrective.push(...o.tone);
+    changes.push(`tone: ${o.tone.map((band) => `${band.type} ${band.hz} Hz ${band.db ?? 0} dB`).join(", ")}`);
   }
   applyEq(channels, sampleRate, corrective);
   eq.push(...corrective);

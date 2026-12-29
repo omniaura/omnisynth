@@ -1,10 +1,13 @@
 // Exports a song with a recording and checks the files another music app would open.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { _electron as electron } from "playwright-core";
 import { decodeWav } from "../cli/wav.ts";
+import { loudnessStats } from "../cli/spectrum.ts";
 
 const home = mkdtempSync(join(tmpdir(), "omnisynth-export-"));
 const target = join(home, "out");
@@ -40,7 +43,11 @@ try {
 
   await page.getByTestId("export").click();
   await page.getByTestId("export-stems").click();
-  await page.getByTestId("toast").filter({ hasText: "Saved to" }).waitFor({ timeout: 100000 });
+  await page.waitForFunction(() => {
+    const failed = document.querySelector('p.error[role="alert"]');
+    if (failed) throw new Error(failed.textContent);
+    return document.querySelector('[data-testid="toast"]')?.textContent.includes("Saved to");
+  }, undefined, { timeout: 100000 });
   const folder = join(target, readdirSync(target).find((name) => name.endsWith("stems")));
   const files = readdirSync(folder).sort();
   assert.deepEqual(files, ["Bouncy bass.wav", "Claps.wav", "Cymbal crash.wav", "Dance floor.mid", "Deep drum.wav", "Full mix.wav", "My voice.wav", "Splashy cymbal.wav", "Ticking cymbal.wav"], "muted parts are left out");
@@ -61,15 +68,65 @@ try {
   assert.ok(peak(wav["Full mix.wav"]) <= 0.9, "the mix has headroom");
   assert.equal(readFileSync(join(folder, "Dance floor.mid")).subarray(0, 4).toString(), "MThd");
 
-  // The finished song contains the voice: it differs from the same song without it only where the voice is.
+  // The finished song is mastered without a question, contains the voice, and can be heard before it is saved.
+  const ready = () => page.waitForFunction(() => { const state = document.querySelector('[data-testid="master-status"]')?.dataset.state; if (state === "failed") throw new Error("mastering failed"); return state === "ready"; }, undefined, { timeout: 100000 });
+  const save = async (name) => {
+    await app.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }); }, join(target, name));
+    await page.getByTestId("master-save").click();
+    await page.waitForFunction((file) => document.querySelector('[data-testid="toast"]')?.textContent.includes(file), name, { timeout: 30000 });
+    return decodeWav(readFileSync(join(target, name)));
+  };
   await page.getByTestId("export").click();
   await page.getByTestId("export-mix").click();
-  await page.waitForFunction(() => document.querySelector('[data-testid="toast"]')?.textContent.includes("song.wav"), undefined, { timeout: 60000 });
-  const song = decodeWav(readFileSync(join(target, "song.wav")));
+  await ready();
+  await page.waitForFunction(() => document.querySelector('[data-testid="master-player"]').duration > 30, undefined, { timeout: 10000 });
+  if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-ready.png` });
+  const song = await save("song.wav");
   const energy = (file, from, to) => { let sum = 0; for (let i = Math.round(from * 48000); i < to * 48000; i++) sum += file.channels[0][i] ** 2; return sum; };
   assert.equal(song.channels[0].length, [...frames][0]);
-  assert.ok(energy(song, 4 * beat, 4 * beat + 0.008) > energy(song, 8 * beat, 8 * beat + 0.008) * 1.5, "the voice is in the finished song");
-  console.log("PASS export: stems, MIDI and a finished song with the recording in place");
+  const voiceShare = (file) => energy(file, 4 * beat, 4 * beat + 0.008) / energy(file, 8 * beat, 8 * beat + 0.008);
+  assert.ok(voiceShare(song) > 1.5, `the voice is in the finished song (${voiceShare(song)})`);
+  const loud = loudnessStats(song.channels, 48000);
+  assert.ok(loud.integratedLufs > -16 && loud.integratedLufs < -13 && loud.truePeakDb <= -1, JSON.stringify(loud.integratedLufs) + " " + loud.truePeakDb);
+
+  // The CLI makes the same master from the same song and recording.
+  const saved = join(home, "song.omnisynth");
+  writeFileSync(saved, await page.evaluate(() => JSON.stringify(window.__omnisynth.engine.exportSong("Dance floor"))));
+  const cli = JSON.parse((await promisify(execFile)("node", ["cli/omnisynth.mjs", "master", saved, "--voice", `My voice=${join(folder, "My voice.wav")}`, "--out", join(home, "cli.wav"), "--offline", "--json", "--quiet"], { maxBuffer: 1 << 24 })).stdout);
+  const fromCli = decodeWav(readFileSync(join(home, "cli.wav")));
+  assert.equal(fromCli.channels[0].length, song.channels[0].length, "same length");
+  let apart = 0, total = 0;
+  song.channels.forEach((channel, side) => channel.forEach((value, i) => { apart += (value - fromCli.channels[side][i]) ** 2; total += value ** 2; }));
+  console.log("app against CLI:", (10 * Math.log10(apart / total)).toFixed(1), "dB apart,", cli.report.lufs, "LUFS");
+  assert.ok(apart < total * 0.001, "the app and the CLI make the same master");
+
+  // Opening it again keeps the master. Feedback in plain words changes the balance, and only the export's.
+  const mix = () => page.evaluate(() => JSON.stringify(window.__omnisynth.engine.exportSong("x").tracks));
+  const untouched = await mix();
+  await page.getByTestId("export").click();
+  await page.getByTestId("export-mix").click();
+  assert.equal(await page.getByTestId("master-status").getAttribute("data-state"), "ready", "nothing changed, so it is not made twice");
+  await page.getByTestId("master-words").fill("quiet the vocals and the drums need to snap really bright");
+  await page.getByTestId("master-ask").click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="master-status"]').dataset.state === "rendering");
+  await ready();
+  assert.match(await page.getByTestId("master-changes").innerText(), /Vocals[\s\S]*Drums/);
+  await page.getByTestId("master-original").click();
+  if (process.env.SHOT) await page.screenshot({ path: `${process.env.SHOT}-feedback.png` });
+  const quieter = await save("quieter.wav");
+  assert.ok(voiceShare(quieter) < voiceShare(song) * 0.7, `the voice went down (${voiceShare(song)} to ${voiceShare(quieter)})`);
+  assert.equal(await mix(), untouched, "the song keeps its own mix");
+  assert.equal(await page.evaluate(() => window.__omnisynth.engine.exportSong("x").mastering.parts.length), 2, "the request is saved with the song");
+
+  // An agent uses the same master through its tools.
+  const tool = (name, args = {}) => page.evaluate(([name, args]) => window.__omnisynth.tools(name, args), [name, args]);
+  assert.match(await tool("master_song", { request: "make it taste purple tonight" }), /^Error: I couldn.t tell/);
+  assert.match(await tool("master_song", { settings: '{"lufs":-12}' }), /^Mastering now with Loudness target -12/);
+  await page.getByTestId("master").waitFor();
+  await ready();
+  const status = JSON.parse(await tool("mastering_status"));
+  assert.ok(status.upToDate && Math.abs(status.report.lufs + 12) < 1, JSON.stringify(status.report));
+  console.log("PASS export: stems, MIDI, a mastered song with the recording in place, feedback and agent tools");
 } catch (error) {
   await app.windows()[0]?.screenshot({ path: ".tmp/export-failure.png" }).catch(() => {});
   throw error;

@@ -30,6 +30,7 @@ import { BANK_PRESETS, cacheDir, renderUrlPolicy, resolveBanks } from "./samples
 import type { BitDepth } from "./wav.ts";
 import { formatMixcheck, MAX_STEMS, mixcheck, parseLabels, parseRoles, stemPaths, type Target } from "./mixcheck.ts";
 import { formatPhone, PHONE_PROFILES, phoneCommand } from "./phone.ts";
+import { formatSongMaster, isSongFile, MASTER_CHAIN_FLAGS, MASTER_REQUEST_FLAGS, MASTER_SONG_FLAGS, runSongMaster } from "./master-command.ts";
 import { applyPlanToStems, master, normalizeForExport, type MasterTarget } from "./master.ts";
 import { parseMixConfig, type MixConfig } from "./mixchain.ts";
 import { type Clip, DEFAULT_LISTEN_MODEL, encodeClip, type Focus, formatListen, listen, MAX_LISTEN_SECONDS, phoneClip } from "./listen.ts";
@@ -234,10 +235,20 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
     },
   },
   master: {
-    usage: "omnisynth master <audio> --out mastered.wav [--target balanced|phone|headphones] [--lufs -14] [--json]",
-    summary: "deterministic mastering: low-end mono, corrective EQ, bass exciter for phones, multiband + de-harsh, clipper, -1 dBTP limiter; reports mixcheck before/after",
+    usage: 'omnisynth master <song.omnisynth|audio> --out mastered.wav [--prompt "vocals up front"] [--target balanced|phone|headphones] [--lufs -14] [--json]',
+    summary: "master a song file or finished audio, optionally from a request in plain words. Measured chain: low-end mono, corrective EQ, bass exciter for phones, multiband + de-harsh, clipper, -1 dBTP limiter; reports mixcheck before/after",
     flags: {
-      out: { type: "string", value: "FILE", description: "output WAV (required)" },
+      out: { type: "string", value: "FILE", description: "output WAV (required unless --plan)" },
+      prompt: { type: "string", multiple: true, value: "TEXT", description: 'how it should sound, in plain words: "quiet the vocals and make the drums snap". Repeat it for follow-up feedback' },
+      settings: { type: "string", value: "JSON|FILE", description: "exact mastering settings; --prompt builds on them. A song file's saved settings are the starting point otherwise" },
+      model: { type: "string", value: "ID", description: "let a Ditto Router model read --prompt (uses your Ditto credits); without it, words are read on this computer" },
+      plan: { type: "boolean", description: "show the settings a request leads to, without rendering" },
+      "save-settings": { type: "boolean", description: "keep the settings in the song file, as the app does" },
+      voice: { type: "string", multiple: true, value: "FILE", description: "a recording to add to a song file, starting at bar 1; the file name is its name. Repeatable" },
+      before: { type: "string", value: "FILE", description: "also write the unmastered song at the same loudness, to compare with" },
+      seconds: { type: "number", value: "N", description: "song files: render exactly N seconds and add no ending" },
+      "fade-out": { type: "number", value: "S", description: "song files: fade the last S seconds (default 1 after an ending)" },
+      offline: { type: "boolean", description: "never use the network" },
       target: { type: "string", value: "T", description: "balanced (default: phones and headphones) | phone | headphones" },
       lufs: { type: "number", value: "LUFS", description: "integrated loudness target (default -14)" },
       ceiling: { type: "number", value: "dBTP", description: "true-peak ceiling (default -1)" },
@@ -252,6 +263,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
       "no-check": { type: "boolean", description: "skip the mixcheck before/after comparison" },
       ...common,
     },
+    notes: 'A song file is mastered from its parts, so a request can move the vocals or drums on their own:\n  omnisynth master song.omnisynth --prompt "I want the vocals to dominate" --out final.wav\n  omnisynth master song.omnisynth --prompt "quiet the vocals" --prompt "drums need to snap, really bright" --out final.wav\n  omnisynth master song.omnisynth --settings \'{"lufs":-12,"parts":[{"part":"drums","punch":0.8,"bright":4}]}\' --out final.wav\nsettings: lufs, low, high (dB), width (1 = unchanged), dynamics (balanced|open), parts [{part, gain dB, bright dB, punch 0-1}], where part is vocals, drums, bass, music or a part id.\nFinished audio has no separate parts, so only whole-song requests apply to it.',
   },
   listen: {
     usage: 'omnisynth listen <audio> [--brief "intent"] [--focus mix|arrangement|phone|all] [--compare other.wav] [--with-phone] [--model ID] [--key-file F] [--json]',
@@ -777,8 +789,19 @@ async function run(argv: string[]): Promise<number> {
       return 0;
     }
     case "master": {
-      const file = needFile(positionals[0], "audio file");
+      const file = needFile(positionals[0], "song or audio file");
       const outPath = str(flags, "out");
+      if (isSongFile(file) || [...MASTER_REQUEST_FLAGS, ...MASTER_SONG_FLAGS].some((name) => flags[name] !== undefined)) {
+        const clash = MASTER_CHAIN_FLAGS.find((name) => flags[name] !== undefined);
+        if (clash) throw new ArgError(`--${clash} is for mastering finished audio without a request. Use --settings, for example --settings '{"lufs":-12}'`);
+        const result = await runSongMaster({
+          file, out: outPath, prompts: list(flags, "prompt") ?? [], settings: str(flags, "settings"), model: str(flags, "model"), plan: bool(flags, "plan"),
+          saveSettings: bool(flags, "save-settings"), voices: list(flags, "voice") ?? [], before: str(flags, "before"), seconds: num(flags, "seconds"), fade: num(flags, "fade-out"),
+          bitDepth: num(flags, "bit-depth"), lufs: num(flags, "lufs"), offline: bool(flags, "offline"), log,
+        });
+        out(json, result, () => formatSongMaster(result));
+        return 0;
+      }
       if (!outPath) throw new ArgError("--out is required");
       const target = (str(flags, "target") ?? "balanced") as MasterTarget;
       if (!["balanced", "phone", "headphones"].includes(target)) throw new ArgError("--target must be balanced, phone or headphones");

@@ -2,6 +2,7 @@ import { AudioDeck, type DeckState } from "./audio-deck";
 import { beatsPerBar, layout, PLAY_DELAY_SECONDS, type AudioTrack, type SongShape } from "../../shared/audio-track";
 import { barsIn, barStart, fitLoop, placeAt, type Loop, type Place } from "../../shared/transport";
 import * as Tone from "tone";
+import { parseMaster, type MasterSettings } from "../../shared/mastering.ts";
 import { defaultTuning, isDefaultTuning, parseTuning, pitchResolver, type PitchResolver, type Tuning } from "../../shared/tuning.ts";
 import { createPeakLimiterNode, loadPeakLimiter } from "./limiter";
 import { isRecordedSound, loadPlayed, loadRecording, RecordingSynth, StudioExportBudgetError, type PlayedNote } from "./recordings";
@@ -153,6 +154,8 @@ export interface SongFile {
   visuals?: string;
   /** Recorded tracks. The audio itself stays on the computer that recorded it. */
   audioTracks?: AudioTrack[];
+  /** How the finished song should sound. Absent until someone asks for something. */
+  mastering?: MasterSettings;
 }
 
 /** One effect as a person or the producer sees it. */
@@ -719,6 +722,8 @@ export class AudioEngine {
   readonly tracks = new Map<string, Track>();
   readonly sections = new Map<string, Section>();
   arrangement: string[] = [];
+  /** Export only: playback does not use it. */
+  mastering: MasterSettings | null = null;
   currentSectionIndex = 0;
   currentBar = 0;
   /** Notes an offline render refused for lack of audio memory, by track. The song file did nothing wrong, so an export must not hide them. */
@@ -2887,6 +2892,7 @@ export class AudioEngine {
       visuals,
       automations: [...this.mods.automations.values()],
       ...(this.deck.tracks.length ? { audioTracks: this.deck.state().audioTracks } : {}),
+      ...(this.mastering ? { mastering: this.mastering } : {}),
     };
   }
 
@@ -3002,6 +3008,7 @@ export class AudioEngine {
     this.masterGain = Math.min(MAX_MASTER_GAIN, MASTER_GAIN * 10 ** (clampFinite(song.masterVolume, 0, -60, 6) / 20));
     if (this.master) this.master.gain.value = this.masterGain;
     this.deck.load(song.audioTracks);
+    this.mastering = song.mastering === undefined ? null : parseMaster(song.mastering);
     this.sections.clear();
     this.sectionSources.clear();
     this.parameterEdits.clear();
@@ -3157,6 +3164,7 @@ export class AudioEngine {
     this.masterGain = MASTER_GAIN;
     if (this.master) this.master.gain.value = MASTER_GAIN;
     this.deck.load([]);
+    this.mastering = null;
     this.mods.clear();
     this.mods.macros.clear();
     [...this.tracks.keys()].forEach((id) => this.removeTrack(id, false));

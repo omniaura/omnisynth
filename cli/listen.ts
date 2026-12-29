@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { round } from "./dsp.ts";
 import { redact, redactSnippet, resolveRouterCredential } from "./ditto.ts";
-import { isPackagedBundledCli, resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
+import { directCommand, isPackagedBundledCli, resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
 import { simulatePhone } from "./phone.ts";
 import { requestPinnedJson, validateCliServiceBaseUrl, type PinnedHttpOverrides, type PinnedLookupFn, type PinnedRequestFn } from "./pinned-http.ts";
 import { applyFilters, butterworth } from "./spectrum.ts";
@@ -70,7 +70,8 @@ function hasFfmpeg(): boolean {
   const ffmpegBin = resolveFfmpegBin();
   if (!ffmpegBin) return false;
   try {
-    execFileSync(ffmpegBin, ["-version"], { stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", env: sanitizedChildEnv() });
+    const cmd = directCommand(ffmpegBin, ["-version"]);
+    execFileSync(cmd.file, cmd.args, { stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", env: sanitizedChildEnv() });
     return true;
   } catch {
     return false;
@@ -155,11 +156,32 @@ export function encodeClip(channels: Float32Array[], sampleRate: number, maxSeco
     const mp3 = join(dir, "out.mp3");
     writeFileSync(wav, encodeWav(cut, sampleRate, 16));
     try {
-      execFileSync(
-        ffmpegBin,
-        ["-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-format_whitelist", "wav", "-f", "wav", "-i", wav, "-vn", "-ac", "2", "-b:a", "128k", mp3],
-        { stdio: ["ignore", "ignore", "pipe"], timeout: 120_000, killSignal: "SIGKILL", env: sanitizedChildEnv() },
-      );
+      const cmd = directCommand(ffmpegBin, [
+        "-v",
+        "error",
+        "-nostdin",
+        "-y",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        "wav",
+        "-f",
+        "wav",
+        "-i",
+        wav,
+        "-vn",
+        "-ac",
+        "2",
+        "-b:a",
+        "128k",
+        mp3,
+      ]);
+      execFileSync(cmd.file, cmd.args, {
+        stdio: ["ignore", "ignore", "pipe"],
+        timeout: 120_000,
+        killSignal: "SIGKILL",
+        env: sanitizedChildEnv(),
+      });
     } catch {
       return { data: smallWav(cut, sampleRate), format: "wav" };
     }

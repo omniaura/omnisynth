@@ -6,7 +6,7 @@ import { detectDittoDesktop } from "./ditto-desktop";
 import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig, type HeydittoCliConfig } from "../shared/ditto-cli-login";
 import { errorMessage } from "../shared/errors";
 import { assertMatchingDittoOrigins, assertSafePathSegment, DEFAULT_DITTO_API_ORIGIN, DEFAULT_DITTO_ROUTER_ORIGIN } from "../shared/http";
-import { requestPinnedJson } from "../shared/pinned-http";
+import { requestPinnedJson, validatePinnedServiceBaseUrl } from "../shared/pinned-http";
 import { redactSecrets } from "../shared/redact";
 
 /**
@@ -35,6 +35,26 @@ const SECRET_ENDPOINT_API_ORIGIN = "ditto.endpointApiOrigin";
 const SECRET_ENDPOINT_ROUTER_ORIGIN = "ditto.endpointRouterOrigin";
 /** Bumped by logout and by each new login, so a stale device-login poll can't store credentials. */
 let loginGeneration = 0;
+let blockedLoopbackPortsProvider: (() => ReadonlyArray<number | null | undefined>) | null = null;
+
+export interface DittoRequestOptions {
+  blockedPorts?: ReadonlyArray<number | null | undefined>;
+}
+
+/** Register live local ports (bridge + QA CDP) that Ditto HTTP requests must never target. */
+export function setDittoBlockedLoopbackPorts(
+  provider: (() => ReadonlyArray<number | null | undefined>) | null,
+): void {
+  blockedLoopbackPortsProvider = provider;
+}
+
+function resolveBlockedLoopbackPorts(
+  explicit?: ReadonlyArray<number | null | undefined>,
+): ReadonlyArray<number | null | undefined> | undefined {
+  const fromProvider = blockedLoopbackPortsProvider?.() ?? [];
+  if (!explicit?.length && !fromProvider.length) return undefined;
+  return [...fromProvider, ...(explicit ?? [])];
+}
 
 export function dittoRouterBaseUrl(): string {
   return `${dittoRouterBase()}/v1`;
@@ -66,11 +86,13 @@ function readBoundOriginSecret(key: string, legacyDefault: string): string | nul
   return legacyDefault;
 }
 
-/** A linked account's API host, accepted only over https (or http to loopback), with no credentials, query, or fragment. */
+/** A linked account's API host, accepted only over https (or http to explicit loopback), never private/internal hosts or blocked ports. */
 function trustedApiBase(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   try {
-    return validateCustomBaseUrl(raw);
+    return validatePinnedServiceBaseUrl(raw, "Ditto Desktop apiBaseUrl", {
+      blockedLoopbackPorts: resolveBlockedLoopbackPorts(),
+    });
   } catch {
     return undefined;
   }
@@ -202,7 +224,7 @@ export function routerKey(session: Session, env: NodeJS.ProcessEnv): string | un
 }
 
 /** GET /v1/key on the router: the credit snapshot for whichever key powers inference. */
-export async function creditSnapshot(key: string): Promise<CreditSnapshot> {
+export async function creditSnapshot(key: string, opts?: DittoRequestOptions): Promise<CreditSnapshot> {
   const session = readDittoSession();
   if (session.accountKey && key === session.accountKey && session.endpointKey !== key) throw new Error("refusing to send an account key to the router");
   const routerBase = dittoRouterBase();
@@ -215,6 +237,7 @@ export async function creditSnapshot(key: string): Promise<CreditSnapshot> {
       headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
       maxBytes: MAX_CREDIT_RESPONSE_BYTES,
       timeoutMs: 8000,
+      blockedLoopbackPorts: resolveBlockedLoopbackPorts(opts?.blockedPorts),
     });
   } catch (err) {
     throw new Error(`router /v1/key failed: ${redactSecrets(errorMessage(err), key)}`);
@@ -262,7 +285,16 @@ function isTransientDevicePollError(error: unknown): boolean {
   return typeof code === "string" && TRANSIENT_NETWORK_CODES.has(code);
 }
 
-async function api<T>(path: string, init: { method?: string; body?: unknown; auth?: boolean; session?: Session } = {}): Promise<T> {
+async function api<T>(
+  path: string,
+  init: {
+    method?: string;
+    body?: unknown;
+    auth?: boolean;
+    session?: Session;
+    blockedPorts?: ReadonlyArray<number | null | undefined>;
+  } = {},
+): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json", "User-Agent": "omnisynth-desktop" };
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
   let base: string;
@@ -288,6 +320,7 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
       maxBytes: MAX_DITTO_API_RESPONSE_BYTES,
       // A stalled management call must fail promptly instead of hanging login or endpoint actions.
       timeoutMs: 20_000,
+      blockedLoopbackPorts: resolveBlockedLoopbackPorts(init.blockedPorts),
     });
   } catch (err) {
     if (!activeKey) throw err;

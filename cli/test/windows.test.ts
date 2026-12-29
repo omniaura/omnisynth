@@ -66,9 +66,10 @@ test("both Windows launchers clear every setting the macOS launcher clears", () 
     assert.match(cmd, new RegExp(`for %%v in \\([^)]*\\b${name}\\b`), `omnisynth.cmd must clear ${name}`);
     assert.match(sh, new RegExp(`^unset .*\\b${name}\\b`, "m"), `omnisynth must clear ${name}`);
   }
-  // Without the terminator Chromium would read CLI arguments as browser switches.
+  // Without the terminator or env-var arg transport, Chromium would read CLI arguments as browser switches.
   assert.match(cmd, /"%OMNISYNTH_APP%" --omnisynth-cli -- %\*/);
-  assert.match(sh, /exec "\$app" --omnisynth-cli -- "\$@"/);
+  assert.match(sh, /export OMNISYNTH_CLI_ARGC="\$#"/);
+  assert.match(sh, /exec "\$app" --omnisynth-cli\s*$/);
 });
 
 test("CDPATH cannot divert the Git Bash launcher", { skip: process.platform === "win32" }, (t) => {
@@ -76,11 +77,15 @@ test("CDPATH cannot divert the Git Bash launcher", { skip: process.platform === 
   const launcher = readFileSync(new URL("../../build/win/omnisynth", import.meta.url), "utf8");
   for (const [name, says] of [["real", "REAL"], ["decoy", "DECOY"]]) {
     mkdirSync(join(dir, name, "resources/bin"), { recursive: true });
-    writeFileSync(join(dir, name, "OmniSynth.exe"), `#!/bin/sh\necho ${says} "$@"\n`, { mode: 0o755 });
+    writeFileSync(
+      join(dir, name, "OmniSynth.exe"),
+      `#!/bin/sh\necho ${says} "$@" argc="$OMNISYNTH_CLI_ARGC" arg0="$OMNISYNTH_CLI_ARG_0"\n`,
+      { mode: 0o755 },
+    );
     writeFileSync(join(dir, name, "resources/bin/omnisynth"), launcher, { mode: 0o755 });
   }
   const run = spawnSync("/bin/sh", ["resources/bin/omnisynth", "--version"], { cwd: join(dir, "real"), env: { PATH: "/usr/bin:/bin", CDPATH: join(dir, "decoy") }, encoding: "utf8" });
-  assert.equal(run.stdout, "REAL --omnisynth-cli -- --version\n", run.stderr);
+  assert.equal(run.stdout, "REAL --omnisynth-cli argc=1 arg0=--version\n", run.stderr);
 });
 
 test("finds agents and helpers in the places Windows installs them", windowsOnly, (t) => {
@@ -234,7 +239,11 @@ test("build/win/omnisynth does not invoke external dirname from PATH", { skip: p
   const marker = join(dir, "dirname-hijacked");
   mkdirSync(join(appDir, "resources", "bin"), { recursive: true });
   mkdirSync(evilBin, { recursive: true });
-  writeFileSync(join(appDir, "OmniSynth.exe"), "#!/bin/sh\necho OK \"$@\"\n", { mode: 0o755 });
+  writeFileSync(
+    join(appDir, "OmniSynth.exe"),
+    '#!/bin/sh\necho OK "$@" argc="$OMNISYNTH_CLI_ARGC" arg0="$OMNISYNTH_CLI_ARG_0"\n',
+    { mode: 0o755 },
+  );
   writeFileSync(join(appDir, "resources", "bin", "omnisynth"), launcher, { mode: 0o755 });
   writeFileSync(join(evilBin, "dirname"), `#!/bin/sh\necho PWNED > "${marker}"\n/usr/bin/dirname "$@"\n`, { mode: 0o755 });
   const run = spawnSync("/bin/sh", ["resources/bin/omnisynth", "--version"], {
@@ -243,7 +252,7 @@ test("build/win/omnisynth does not invoke external dirname from PATH", { skip: p
     encoding: "utf8",
   });
   assert.equal(run.status, 0, run.stderr);
-  assert.equal(run.stdout, "OK --omnisynth-cli -- --version\n");
+  assert.equal(run.stdout, "OK --omnisynth-cli argc=1 arg0=--version\n");
   assert.equal(existsSync(marker), false, "launcher must not execute PATH-controlled dirname");
 });
 

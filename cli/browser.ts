@@ -1382,6 +1382,8 @@ export function initScript(seed: number): string {
     };
     rejectBlobImports(decommented);
     rejectBlobImports(lower);
+    rejectBlobImports(normalized);
+    rejectBlobImports(rawNormalized);
     if (typeof extraStyleCssGuard === "function") {
       _reflectApply(extraStyleCssGuard, undefined, [cssText]);
     }
@@ -1648,6 +1650,23 @@ export function initScript(seed: number): string {
     }
   }
   if (typeof HTMLElement !== "undefined") {
+    // Blink innerText/outerText setter converts CR/LF into <br> elements,
+    // which HTMLStyleElement omits when concatenating direct Text/CDATASection children. Validate
+    // both verbatim text and newline-stripped text so newlines cannot split blocked CSS tokens.
+    const stripCliHtmlLineBreaks = (input) => {
+      let out = "";
+      let start = 0;
+      for (let i = 0; i < input.length; i++) {
+        const ch = _reflectApply(_charCodeAt, input, [i]);
+        if (ch === 0x0a || ch === 0x0d) {
+          if (i > start) out += _reflectApply(_slice, input, [start, i]);
+          start = i + 1;
+        }
+      }
+      if (start === 0) return input;
+      if (start < input.length) out += _reflectApply(_slice, input, [start]);
+      return out;
+    };
     for (const prop of ["innerText", "outerText"]) {
       const tDesc = _getOwnProp(HTMLElement.prototype, prop);
       if (tDesc && tDesc.get && tDesc.set && tDesc.configurable !== false) {
@@ -1661,9 +1680,13 @@ export function initScript(seed: number): string {
             const styles = collectCliContainingStyles(this, prop === "innerText");
             if (styles.length > 0) {
               const valStr = v == null ? "" : _String(v);
+              const collapsed = stripCliHtmlLineBreaks(valStr);
               const mode = prop === "outerText" ? "replaceElementWithText" : "replaceNode";
               for (let i = 0; i < styles.length; i++) {
                 assertSafeCliStyleCss(computeCliStyleText(styles[i], this, mode, null, [valStr]));
+                if (collapsed !== valStr) {
+                  assertSafeCliStyleCss(computeCliStyleText(styles[i], this, mode, null, [collapsed]));
+                }
               }
               _reflectApply(origSet, this, [valStr]);
               return;

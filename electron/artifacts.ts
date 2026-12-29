@@ -1,6 +1,7 @@
 import { clipboard, dialog, shell, type BrowserWindow } from "electron";
 import { DittoArtifacts } from "@heyditto/sdk/artifacts";
 import type { ArtifactRequest } from "../shared/ipc";
+import { requestPinnedJson } from "../shared/pinned-http";
 import { readPublicEdition } from "../shared/project";
 import { createArtifactController, DITTO_FILES_ORIGIN } from "./artifacts-controller";
 
@@ -20,7 +21,18 @@ const defaultController = createArtifactController<BrowserWindow>({
     save: (input) => sdkFiles.save(input),
     share: (input) => sdkFiles.share(input),
     updateShare: (shareId, input) => sdkFiles.updateShare(shareId, input),
-    readEdition: (id) => readPublicEdition(id),
+    readEdition: (id) =>
+      readPublicEdition(id, {
+        fetchResponse: (url, opts) =>
+          requestPinnedJson({
+            url,
+            label: opts.label,
+            method: "GET",
+            headers: { Accept: "application/json" },
+            maxBytes: opts.maxBytes,
+            timeoutMs: opts.timeoutMs,
+          }),
+      }),
     revoke: (shareId) => sdkFiles.revoke(shareId),
   },
   clipboard,

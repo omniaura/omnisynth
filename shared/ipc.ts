@@ -196,6 +196,24 @@ export interface MasteredSong {
   report: { lufs: number; truePeakDb: number; changes: string[]; warnings: string[]; vocalBalanceDb?: number; details: string[] };
 }
 
+export interface MixCheckRequest {
+  /** Project JSON: a Tone song cut to the section to hear, or a project with Strudel selected. */
+  song: string;
+  engine: "tone" | "strudel";
+  seconds: number;
+}
+
+export interface MixCheckResult {
+  /** Measurements and what to change, as text for the producer. */
+  notes: string;
+  /** How many measurable problems the notes list. */
+  issues: number;
+  /** Integrated loudness, or null for silence. */
+  lufs: number | null;
+  /** The loudest stretch as a base64 mono WAV, for a model that can listen. */
+  clip: string;
+}
+
 export interface SongExportRequest {
   kind: "mix" | "stems";
   name: string;
@@ -296,6 +314,8 @@ export interface OmniSynthBridge {
     cancelMaster(): Promise<void>;
     /** Asks where to save the last master. Resolves to the path, or null when cancelled. */
     saveMaster(name: string): Promise<string | null>;
+    /** Renders part of the song out of earshot and measures it. Null when this build cannot. */
+    checkMix(request: MixCheckRequest): Promise<MixCheckResult | null>;
     /** Asks where to put a copy of the project. The open project stays where it is. */
     saveJson(suggestedName: string, json: string, chat?: string, project?: string): Promise<string | null>;
     openJson(): Promise<OpenedProject | null>;
@@ -359,6 +379,7 @@ export const IPC = {
   filesMasterSong: "files:masterSong",
   filesCancelMaster: "files:cancelMaster",
   filesSaveMaster: "files:saveMaster",
+  filesCheckMix: "files:checkMix",
   filesSaveJson: "files:saveJson",
   filesOpenJson: "files:openJson",
   projectsSave: "projects:save",

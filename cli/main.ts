@@ -13,6 +13,7 @@ import { analyzeFile, decodeAudioFile, decodedPcmBytes, formatAnalyze, maxDecode
 import { applyFades, clampFiniteSample, integratedLoudness, round, samplePeak, toDb } from "./dsp.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { songToMidi } from "../shared/midi.ts";
+import { formatMixNotes } from "./mix-notes.ts";
 import { encodeWav } from "./wav.ts";
 import { ArgError, bool, bpmToCps, formatHelp, list, num, parseArgs, parseMeter, str, type FlagSpecs } from "./args.ts";
 import { bridgeCall, bridgeGenerate, bridgeState, bridgeStatus, bridgeTools } from "./bridge-client.ts";
@@ -115,6 +116,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
       engine: { type: "string", value: "tone|strudel", description: "for song files: which engine to render (default: the song's selected engine)" },
       ...retune,
       analyze: { type: "boolean", description: "include analyze output for the rendered file" },
+      "mix-notes": { type: "boolean", description: "also measure the mix and list what to fix: loudness, top end, width, mud, rumble, and each part of a Tone song" },
       strict: { type: "boolean", description: "exit 1 when any note was dropped or any sample failed to load (the WAV is still written)" },
       ...assets,
       ...common,
@@ -304,7 +306,7 @@ const SPECS: Record<string, { usage: string; summary: string; flags: FlagSpecs; 
     usage: "omnisynth call <tool> --args '{\"bpm\":112}' [--json]",
     summary: "run a DAW tool, e.g. omnisynth call project_link or omnisynth call get_project > song.omnisynth",
     flags: { args: { type: "string", value: "JSON", description: "tool arguments as a JSON object (default {})" }, ...common },
-    notes: "Title an untitled song with omnisynth call set_song_title --args '{\"title\":\"Laminate Cathedral\"}'. Add \"replace\":true to rename one. omnisynth state shows the title. The open project saves itself: omnisynth call project_status shows its file, list_projects and open_project --args '{\"id\":\"<id>\",\"confirm\":true}' switch projects, and list_project_versions and restore_project_version --args '{\"version\":\"<version>\",\"confirm\":true}' go back.",
+    notes: "Title an untitled song with omnisynth call set_song_title --args '{\"title\":\"Laminate Cathedral\"}'. Add \"replace\":true to rename one. omnisynth state shows the title. Move around a song with omnisynth call seek --args '{\"bar\":9}', omnisynth call pause and omnisynth call set_loop --args '{\"on\":true,\"start_bar\":5,\"end_bar\":8}'. Also omnisynth call set_master_volume --args '{\"db\":-3}' and omnisynth call duplicate_track --args '{\"id\":\"bass\"}'. The open project saves itself: omnisynth call project_status shows its file, list_projects and open_project --args '{\"id\":\"<id>\",\"confirm\":true}' switch projects, and list_project_versions and restore_project_version --args '{\"version\":\"<version>\",\"confirm\":true}' go back.",
   },
   fx: {
     usage: FX_USAGE,
@@ -548,6 +550,7 @@ async function run(argv: string[]): Promise<number> {
         monoBelow: num(flags, "mono-below"),
         samples: list(flags, "samples"),
         offline: bool(flags, "offline"),
+        mixNotes: bool(flags, "mix-notes"),
         log,
       });
       const analysis = report.ok && bool(flags, "analyze") ? analyzeFile(report.output!.path) : undefined;
@@ -577,6 +580,7 @@ async function run(argv: string[]): Promise<number> {
         for (const l of (report.logs ?? []).filter((x) => !/^skipped an? /.test(x))) lines.push(`  log: ${sanitizeCliText(l, 512)}`);
         for (const d of report.dropped ?? []) lines.push(`  DROPPED ${d.count} × ${sanitizeCliText(d.sound, 128)}: ${sanitizeCliText(d.reason, 256)}`);
         for (const f of report.cache.failures) lines.push(`  sample failed: ${sanitizeCliText(f, 512)}`);
+        if (report.mixNotes) lines.push(formatMixNotes(report.mixNotes));
         if (analysis) lines.push(formatAnalyze(analysis));
         return lines.join("\n");
       });

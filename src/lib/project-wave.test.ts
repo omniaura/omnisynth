@@ -6,20 +6,21 @@ import { join } from "node:path";
 const bun = (globalThis as unknown as {
   Bun: { plugin(options: { name: string; setup(build: { module(name: string, load: () => unknown): void }): void }): void };
 }).Bun;
+let userData = "/tmp";
 bun.plugin({
   name: "electron-stub-project-wave",
   setup: (build) =>
     build.module("electron", () => ({
       loader: "object",
       exports: {
-        app: { getVersion: () => "0", getPath: () => "/tmp", getAppPath: () => process.cwd(), isPackaged: false },
+        app: { getVersion: () => "0", getPath: () => userData, getAppPath: () => process.cwd(), isPackaged: false },
         dialog: {},
         BrowserWindow: class {},
       },
     })),
 });
 
-const { assertExportBudget, fitAudioFrames, masterLatency, parseSongExport } = await import("../../electron/project-wave");
+const { assertExportBudget, assertNothingLost, checkMix, soundsMissing, fitAudioFrames, masterLatency, parseSongExport } = await import("../../electron/project-wave");
 
 const VALID_SONG = JSON.stringify({ version: 3, tracks: [] });
 const VALID_MIDI = new Uint8Array([0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 1, 0, 1, 1, 0xe0]);
@@ -121,4 +122,29 @@ test("masterLatency clamps unbounded masterFx chains and exportSong enforces pri
   assert.match(src, /writeOutputFileAtomic\(join\(folder,\s*`\$\{file\}\.\$\{extension\}`\),\s*bytes,\s*\{\s*mode:\s*0o600,\s*baseDir:\s*folder\s*\}\)/);
   assert.match(src, /normalizeForExport\(mix,\s*EXPORT_RATE,\s*-14,\s*-1\);\s*assertExportBudget\(deadline\);/);
   assert.match(src, /writeOutputFileAtomic\(join\(folder,\s*`\$\{file\}\.\$\{extension\}`\),\s*bytes,\s*\{\s*mode:\s*0o600,\s*baseDir:\s*folder\s*\}\);\s*assertExportBudget\(deadline\);/);
+});
+
+test("an export with missing notes stops and names the parts", () => {
+  const song = { tracks: [{ id: "a", name: "Piano" }, { id: "b" }] };
+  assert.doesNotThrow(() => assertNothingLost({}, song));
+  assert.doesNotThrow(() => assertNothingLost({ cache: { failures: [] } }, song));
+  assert.throws(() => assertNothingLost({ cache: { failures: ["https://example.test/kick.wav"] } }, song), /could not be loaded.*Nothing was saved/);
+  assert.throws(() => assertNothingLost({ skippedVoices: 7, dropped: [{ sound: "a" }, { sound: "b" }] }, song), /7 notes would be missing \(Piano, b\)\. Nothing was saved/);
+});
+
+test("a mix with a silent sound is not judged", () => {
+  assert.equal(soundsMissing({}), false);
+  assert.equal(soundsMissing({ dropped: [], cache: { failures: [] } }), false);
+  for (const report of [{ skippedVoices: 1 }, { dropped: [{ sound: "bd" }] }, { cache: { failures: ["x"] } }]) assert.equal(soundsMissing(report), true);
+});
+
+test("a mix check that cannot make its folder leaves the next one free to run", async () => {
+  userData = join(process.cwd(), "package.json");
+  try {
+    const attempt = () => checkMix({} as never, { song: VALID_SONG, engine: "tone", seconds: 4 }).then(() => "", String);
+    const first = await attempt();
+    assert.notEqual(first, "");
+    assert.doesNotMatch(first, /Another export/);
+    assert.equal(await attempt(), first);
+  } finally { userData = "/tmp"; }
 });

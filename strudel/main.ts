@@ -516,6 +516,12 @@ const superdoughNodeLifecycle = installSuperdoughAudioNodeLifecycleGuards(global
 // wrappers (`installAudioAllocationGuards`, `createReverb`, `scopedListeners`, `superdoughNodeLifecycle`) are installed.
 lockWebAudioPrototypes();
 
+// Safari lets this sandboxed frame make sound only after a tap inside it. The page brings the button
+// into view when the sound is still suspended, and the waiting evaluation carries on after the tap.
+document.getElementById("start-sound")?.addEventListener("click", (event) => {
+  if (event.isTrusted && _AudioContextResume) void _ReflectApply(_AudioContextResume, getAudioContext(), []);
+});
+
 const WEB_ORIGIN = "https://share.omnisynth.music";
 const DEV_PARENTS = new Set(IS_WEB_MODE ? [WEB_ORIGIN] : ["http://localhost:1420", "http://127.0.0.1:1420"]);
 function initialReplyOrigin(): string {

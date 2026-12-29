@@ -86,6 +86,7 @@ const bridge: OmniSynthBridge = {
     masterSong: (request) => ipcRenderer.invoke(IPC.filesMasterSong, request),
     cancelMaster: () => ipcRenderer.invoke(IPC.filesCancelMaster),
     saveMaster: (name) => ipcRenderer.invoke(IPC.filesSaveMaster, name),
+    checkMix: (request) => ipcRenderer.invoke(IPC.filesCheckMix, request),
     saveJson: (name, json, chat, project) => ipcRenderer.invoke(IPC.filesSaveJson, name, json, chat, project),
     openJson: () => ipcRenderer.invoke(IPC.filesOpenJson),
   },

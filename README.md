@@ -140,6 +140,22 @@ Transcripts and drafts live in local app storage. They stay out of project
 files, links and Ditto Files. Sending a prompt still sends context from that
 conversation to your chosen model provider. Chat sync is off.
 
+## Studio transport
+
+The top bar has back to start, one bar back and forward, stop, play or pause,
+record, loop and metronome, then the playhead as bar, beat and time. Click the
+ruler above the tracks to move the playhead, or drag across it to loop those bars.
+Tap the BPM label in time to set the tempo.
+
+| Key | Action | Key | Action |
+| --- | --- | --- | --- |
+| Space | Play or pause | R | Record |
+| Enter | Back to start | L | Loop |
+| , and . | One bar back or forward | K | Metronome |
+| F | Full-screen visuals | T | Tap tempo |
+
+The Producer and `omnisynth call` can do the same: see [the CLI](docs/CLI.md).
+
 ## Producer shortcuts
 
 Enter or Cmd/Ctrl+Enter sends. Shift+Enter adds a line. Paste text or a
@@ -205,7 +221,7 @@ omnisynth call import_project_link --args '{"confirm":true,"link":"https://share
 omnisynth call new_project --args '{"confirm":true}'
 ```
 
-Build the browser editor and both isolated frames with `bun run build:web`. Serve dist-web at /workstation/ with /project/** and /p/* mapped to its index on share.omnisynth.music. Provide the corresponding source archive at /workstation/source.tar.gz. Frame assets require anonymous CORS, CSP `default-src 'none'`, `sandbox allow-scripts`, `frame-ancestors 'self'`, `connect-src 'none'` (Hydra) or `connect-src blob: data:` (web Strudel), and script permission for the frame bundle and evaluation. Keep the parent script policy restricted to self.
+Build the browser editor and both isolated frames with `bun run build:web`. Serve dist-web at /workstation/ with /project/** and /p/* mapped to its index on share.omnisynth.music. Provide the corresponding source archive at /workstation/source.tar.gz. Safari starts a Strudel song only after a tap inside its frame, so the page shows the frame's own button when the sound stays suspended. Frame assets require anonymous CORS, CSP `default-src 'none'`, `sandbox allow-scripts`, `frame-ancestors 'self'`, `connect-src 'none'` (Hydra) or `connect-src blob: data:` (web Strudel), and script permission for the frame bundle and evaluation. Keep the parent script policy restricted to self.
 
 ## Make a beat in Studio
 

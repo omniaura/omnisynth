@@ -154,7 +154,11 @@ export async function masterSong(source: SongFile, options: SongMasterOptions): 
     const made = await renderInput({ kind: "tone", song: what, source: name }, { host, out: file, seconds, start: PLAY_DELAY_SECONDS + masterLatency(what), sampleRate, bitDepth: 32, seed: 11, offline: options.offline });
     if (!made.ok) throw new Error(made.error ?? "The song could not be rendered.");
     // A master with notes missing is not the song.
-    if (made.logs?.some((line) => /playback error: .*exceeds maximum/.test(line))) throw new Error("This song is too big to master in one go, so some notes would be missing. Nothing was saved. Remove a reverb or a busy part, or shorten the song, then try again.");
+    if (made.skippedVoices) {
+      const lost = (made.dropped ?? []).map(({ sound }) => String(what.tracks.find((track) => track.id === sound)?.name ?? sound).slice(0, 40));
+      const shown = lost.slice(0, 3).join(", ") + (lost.length > 3 ? ` and ${lost.length - 3} more` : "");
+      throw new Error(`This song is too big to master in one go: ${made.skippedVoices} notes would be missing${shown ? ` (${shown})` : ""}. Nothing was saved. Remove a reverb or a busy part, or shorten the song, then try again.`);
+    }
     if (made.cache.failures.length) throw new Error("Some sounds in this song could not be loaded, so nothing was saved.");
     return fit(decodeAudioFile(file, { mode: "normalize" }).channels, frames);
   };

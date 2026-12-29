@@ -113,3 +113,15 @@ test("Tone accepts a structured song for check, preview and submission", async (
   for (const reply of replies) assert.equal(JSON.parse(reply.content!).ok, true);
   assert.deepEqual(JSON.parse(readFileSync(out, "utf8")).sections, song.sections);
 });
+
+test("a preview tells the producer which sounds did not play", async () => {
+  const { compose } = await import("../../compose.ts");
+  requests.length = 0;
+  script.splice(0, script.length,
+    () => ({ content: null, tool_calls: [call("a", "render_preview", { code: BROKEN, seconds: 2 })] }),
+    () => ({ content: null, tool_calls: [call("b", "submit", { code: FIXED, title: "Fixed" })] }),
+  );
+  await compose({ brief: "test groove", engine: "strudel", out: join(dir, "dropped.strudel"), seconds: 4, maxTurns: 2, log: () => {} });
+  const reply = JSON.parse(requests[1].body.messages.find((m) => m.role === "tool")!.content!);
+  assert.match(JSON.stringify(reply.dropped), /not_a_real_synth/);
+});

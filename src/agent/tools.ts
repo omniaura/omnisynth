@@ -4,10 +4,10 @@ import { parts, sections, styles, studioCode, readStudio, fromBrief } from "../.
 import { editTone } from "../lib/tone-history";
 import type { ChatToolDefinition } from "../../shared/ipc";
 import { inspectTuning, parseTuning, requireKey, requireScale, scaleCatalog, TUNING_NAMES, tuningLabel } from "../../shared/tuning";
-import { AudioEngine, engine, type SongState } from "../engine/engine";
+import { AudioEngine, engine, MAX_TOTAL_SECTION_STEPS, type SongState } from "../engine/engine";
 import { FX_ACTIONS, FX_TYPES, describeChain, type FxEdit } from "../engine/fx";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS, OSCILLATOR_TYPES, SCALE_NAMES, SYNTH_TYPES, type EffectConfig, type Patch, type SynthType } from "../engine/presets";
-import { MAX_STEPS, Mutators, STEPS_PER_BAR, describeSteps, normalizeNote, parseSteps, type Subdivision } from "../engine/patterns";
+import { MAX_STEPS, Mutators, STEPS_PER_BAR, describeSteps, expandToBars, normalizeNote, parseSteps, type Step, type Subdivision } from "../engine/patterns";
 import { EVOLVE_OP_DOC, cellular as caStep, lsystem as lsys, parseRules } from "../engine/evolution";
 import { MOD_SOURCE_DOC, parseModSource, type Modulation } from "../engine/modulation";
 import { buildStarter, chooseStarter, STARTERS } from "../library/starters";
@@ -16,6 +16,7 @@ import { PATCH_BY_ID } from "../library/patches";
 import { applyTemplate, listLibrary, usePatch, usePattern, useProgression } from "../library";
 import { KNOWLEDGE } from "../library/knowledge";
 import { listInputs } from "../engine/recorder";
+import { MixCheck } from "./mix-check";
 
 import { DEFAULT_STRUDEL, mixStudio, strudel } from "../engine/strudel";
 import { conversation } from "../lib/conversation";
@@ -25,6 +26,8 @@ import { titleSong } from "../lib/song-title";
 import { store } from "../stores/app";
 import { maxLink, parseProjectLink } from "../../shared/project";
 import { errorMessage } from "../../shared/errors";
+import { formatPlace } from "../../shared/transport";
+import { stopPlayback } from "../lib/transport";
 
 /** Key roots in the spelling normalizeNote produces. */
 const KEY_ROOTS = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
@@ -46,6 +49,8 @@ export interface ToolContext {
   confirmProjectTool?: (message: string) => boolean;
   /** Caller label shown in the confirmation prompt (e.g. "Producer" or "An external bridge client"). */
   projectToolActor?: string;
+  /** The current run's mix check, which also knows what was asked for and who can listen. */
+  mixCheck?: MixCheck;
 }
 
 const PROJECT_FILE_TOOLS = new Set(["project_status", "save_project", "list_projects", "open_project", "list_project_versions", "restore_project_version"]);
@@ -200,6 +205,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("search_conversation_history", "Search this local conversation for an earlier idea or constraint. Returns matches and nextBefore; if more history remains, pass nextBefore as before to continue. Each call scans at most 200 turns.", { query: { type: "string", maxLength: 200 }, before: { type: "number", minimum: 0 } }, ["query"]),
     def("read_conversation_turn", "Read a previous local conversation turn by id. Long turns return nextOffset; pass it as offset to continue reading.", { id: { type: "string" }, offset: { type: "integer", minimum: 0 } }, ["id"]),
     def("get_audio_status", "Inspect Tone audio-context state and measured per-track output, mute/solo, actual volume and last playback error. Use this to diagnose missing instruments; track presence alone does not prove audible output.", {}),
+    def("check_mix", "Hear your own work: renders the fullest section out of earshot, measures loudness, top end, width, mud and every part, and lists what to fix. Use it after the parts are in, when asked to improve the sound, and again after fixing. Takes about 10 seconds; does not change the song or playback.", {}),
     def("mix_studio", "Change the active studio mix without restarting. Omit fields to retain them. Returns the mix and transport.", {
       levels: { type: "array", description: parts.join(", ") + " percentages 0–150", items: { type: "number" } },
       mute: { type: "array", items: { type: "string", enum: parts } },
@@ -274,6 +280,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
       ["id"],
     ),
     def("remove_track", "Remove a track.", { id: { type: "string" } }, ["id"]),
+    def("duplicate_track", "Copy a track with its sound, effects, rules and what it plays in every section. The copy goes right below it.", { id: { type: "string" } }, ["id"]),
     def("mute_track", "Mute or unmute a track.", { id: { type: "string" }, muted: { type: "boolean" } }, ["id", "muted"]),
 
     // --- Sound design ---
@@ -402,6 +409,12 @@ export function toolDefinitions(): ChatToolDefinition[] {
       { section_id: { type: "string" }, track_id: { type: "string" }, notes: { type: "string", description: NOTES_DOC } },
       ["section_id", "track_id", "notes"],
     ),
+    def(
+      "arrange_parts",
+      "Say which parts play in each section, all in one call. Every part you leave out rests there; every part you name plays its main pattern, or the one set_section_pattern gave it. Use it right after the parts exist, then set_section_pattern only where a part should change.",
+      { sections: { type: "string", description: 'JSON object of section id to track ids, e.g. {"intro":["chords","hats"],"drop":["kick","clap","hats","bass","chords","hook"],"bare":["bass","hook"]}' } },
+      ["sections"],
+    ),
     def("set_arrangement", 'Order sections into the song; it loops. e.g. ["intro","build","drop","break","drop","outro"]', { sections: { type: "string", description: "JSON array of section ids" } }, ["sections"]),
     def("jump_to_section", "Jump playback to a section now.", { section_id: { type: "string" } }, ["section_id"]),
 
@@ -482,8 +495,12 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("set_view", "Switch between the studio UI and the full-screen visualizer (hides mixer/composer).", { view: { type: "string", enum: ["studio", "visualizer"] } }, ["view"]),
 
     // --- Transport / persistence ---
-    def("play", "Start playback.", {}),
-    def("stop", "Stop playback.", {}),
+    def("play", "Play from the playhead.", {}),
+    def("pause", "Stop playback and keep the playhead where it is, so play carries on from there. Tone songs only.", {}),
+    def("stop", "Stop playback, finish any take, and return to the start of the song (or of the loop when it is on).", {}),
+    def("seek", "Move the playhead of a Tone song, playing or not: to a bar, or by a number of bars.", { bar: { type: "number", description: "bar number counted from 1" }, beat: { type: "number", description: "quarter-note beat inside that bar, counted from 1 (default 1)" }, by_bars: { type: "integer", description: "instead of bar: bars to move, e.g. -1 or 4" } }),
+    def("set_loop", "Repeat a range of bars while a Tone song plays. It does not change the song or exports. Without bars it uses the last range, or the current section.", { on: { type: "boolean" }, start_bar: { type: "integer", description: "first bar, counted from 1" }, end_bar: { type: "integer", description: "last bar, included" } }, ["on"]),
+    def("set_master_volume", "Set the level of the whole song in dB: 0 is normal, -60 to 5.4. Saved with the song and used in exports.", { db: { type: "number" } }, ["db"]),
     def("new_project", "Start an empty project. The current one stays saved in its own file. Pass confirm=true; requires user approval in the desktop window.", { confirm: { type: "boolean" } }, ["confirm"]),
     def("get_project", "Return the editable .omnisynth project JSON.", {}),
     def("project_link", "Make an editable snapshot URL. Default is offline. Set managed=true and confirm=true only on explicit request to publish under the user’s Ditto handle; requires user approval in the desktop window. Publishing a song again updates its page and keeps the link.", { managed: { type: "boolean" }, confirm: { type: "boolean" }, page: { type: "string", maxLength: 128, description: "Only when a previous call asked for it: the id of the page to replace, or \"new\" for a new page and link" } }),
@@ -518,7 +535,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
       { id: { type: "string" }, key: { type: "string" }, mode: { type: "string", enum: SCALE_NAMES }, voicing: { type: "string", enum: ["root", "spread", "rootless", "drop2", "stab"], description: "spread (default) for pads, stab/rootless over a sub, root for leads" }, octave: { type: "integer" }, bass_octave: { type: "integer" } },
       ["id"],
     ),
-    def("apply_template", "Create sections + arrangement from a genre arrangement template (bars, per-section meter/tempo, and a recipe describing what to do in each section). Then fill sections with set_section_pattern.", { id: { type: "string" }, scale: { type: "number", description: "shrink/stretch all section lengths (0.5 = half)" } }, ["id"]),
+    def("apply_template", "Create sections + arrangement from a genre arrangement template (bars, per-section meter/tempo, and a recipe describing what to do in each section). Until told otherwise every part plays in every section, so call arrange_parts once the parts exist.", { id: { type: "string" }, scale: { type: "number", description: "shrink/stretch all section lengths (0.5 = half)" } }, ["id"]),
     def("play_starter", "Start a complete, editable groove instantly, offline, from a mood in plain words. Use it for an empty project; it refuses to touch existing tracks.", { prompt: { type: "string", description: `Describe the mood, or name one: ${STARTERS.map((starter) => starter.id).join(", ")}` } }, ["prompt"]),
     def("add_audio_track", "Add a track for recording a voice or instrument from the microphone.", { name: { type: "string" }, id: { type: "string" } }, []),
     def("update_audio_track", "Mix a recorded track: volume in dB (-60..6), pan (-1..1), mute, solo, name.", { id: { type: "string" }, name: { type: "string" }, volume: { type: "number" }, pan: { type: "number" }, muted: { type: "boolean" }, solo: { type: "boolean" } }, ["id"]),
@@ -618,6 +635,9 @@ async function masterFromTool(args: Record<string, unknown>): Promise<string> {
   return `Mastering now${plan.length ? ` with ${plan.join("; ")}` : ", the standard way"}. Read mastering_status for the result. The artist can listen and save it on the export screen.`;
 }
 
+/** The open song as the mix check renders it. */
+export const checkableSong = () => ({ ...engine.exportSong(store.songName()), strudel: strudel.captureProject() });
+
 export async function executeTool(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
   if (name === "search_conversation_history") {
     const before = args.before == null ? Infinity : Number(args.before);
@@ -649,6 +669,13 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     await strudel.select(args.engine);
     return `Selected ${args.engine}; playback stopped, both projects preserved.`;
   }
+  if (name === "check_mix") {
+    try {
+      return (await (ctx.mixCheck ?? new MixCheck({ song: checkableSong, newSong: false, prompt: "" })).run()).text;
+    } catch (error) {
+      return `Error: ${errorMessage(error)}`;
+    }
+  }
   if (name === "get_audio_status") return JSON.stringify({ selectedEngine: strudel.selected(), tone: engine.audioStatus(), strudel: strudel.status() });
   if (name === "set_bpm" && strudel.selected() === "strudel") {
     const bpm = argNum(args, "bpm");
@@ -667,8 +694,12 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     return "Playing.";
   }
   if (name === "stop") {
-    await strudel.stop();
+    await stopPlayback();
     return "Stopped.";
+  }
+  if (name === "pause" || name === "seek" || name === "set_loop") {
+    if (strudel.selected() === "strudel") return `Error: ${name} works on Tone songs. Strudel code always plays from its start; use play and stop.`;
+    return moveTransport(name, args);
   }
   if (["get_project", "new_project", "project_link", "import_project_link"].includes(name)) {
     const projects = await import("../lib/projects");
@@ -741,6 +772,32 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
   return TONE_EDITS.has(name) ? editTone(apply) : apply();
 }
 
+async function moveTransport(name: "pause" | "seek" | "set_loop", args: Record<string, unknown>): Promise<string> {
+  const total = engine.totalSongBars();
+  if (name === "pause") {
+    await strudel.pause();
+    return `Paused at bar ${formatPlace(engine.place())}.`;
+  }
+  if (name === "seek") {
+    const [bar, beat, by] = [argNum(args, "bar"), argNum(args, "beat") ?? 1, argNum(args, "by_bars")];
+    if ((bar === undefined) === (by === undefined)) return "Error: give bar or by_bars.";
+    if (by !== undefined) {
+      if (!Number.isInteger(by)) return "Error: by_bars must be a whole number.";
+      engine.locateBar(engine.place().bar + by);
+    } else {
+      if (!Number.isInteger(bar) || bar! < 1 || bar! > total) return `Error: bar must be a whole number from 1 to ${total}.`;
+      const { start, beats } = engine.barSpan(bar! - 1);
+      if (!(beat >= 1 && beat < beats + 1)) return `Error: beat must be at least 1 and less than ${beats + 1} in that bar.`;
+      engine.locate(start + beat - 1);
+    }
+    return `Playhead at bar ${formatPlace(engine.place())} of ${total}.`;
+  }
+  if (typeof args.on !== "boolean") return "Error: on must be true or false.";
+  const start = argNum(args, "start_bar"), end = argNum(args, "end_bar");
+  const loop = engine.setLoop(args.on, start === undefined ? undefined : start - 1, end);
+  return loop.on ? `Looping bars ${loop.start + 1} to ${loop.end}.` : "Loop off.";
+}
+
 async function recordAudio(args: Record<string, unknown>): Promise<string> {
   const wanted = typeof args.microphone === "string" ? args.microphone.trim().toLowerCase() : "";
   const inputs = wanted ? await listInputs() : [];
@@ -750,7 +807,7 @@ async function recordAudio(args: Record<string, unknown>): Promise<string> {
   if (wanted && !device) return "Error: no microphone with that name. Call list_microphones.";
   const requested = typeof args.track_id === "string" && args.track_id ? args.track_id : undefined;
   if (requested && !engine.deck.tracks.some((track) => track.id === requested)) return `Error: no recorded track "${requested}"`;
-  await strudel.select("tone");
+  if (strudel.selected() !== "tone") await strudel.select("tone");
   const id = requested ?? engine.deck.tracks[0]?.id ?? editTone(() => engine.deck.add()).id;
   const bars = Math.max(0, Math.min(4, argNum(args, "count_in_bars") ?? 1));
   await engine.init();
@@ -782,10 +839,51 @@ const TONE_EDITS = new Set([
   "set_bpm", "set_key", "set_tuning", "set_time_signature", "add_track", "update_track", "remove_track",
   "mute_track", "create_patch", "set_track_fx", "set_master_fx", "edit_fx", "set_param",
   "automate_param", "add_modulation", "remove_modulation", "set_macro", "create_section",
-  "update_section", "set_section_pattern", "set_arrangement", "mutate_pattern", "set_evolution",
+  "update_section", "set_section_pattern", "arrange_parts", "set_arrangement", "mutate_pattern", "set_evolution",
   "evolve_now", "clear_evolution", "use_patch", "apply_template",
-  "add_audio_track", "update_audio_track", "remove_audio_track",
+  "add_audio_track", "update_audio_track", "remove_audio_track", "duplicate_track", "set_master_volume",
 ]);
+
+/** Check the whole plan before touching anything, so a typo cannot leave a song half arranged. */
+function arrangeParts(plan: Record<string, unknown>): string {
+  const entries = Object.entries(plan);
+  const tracks = [...engine.tracks.keys()];
+  for (const [id, parts] of entries) {
+    if (!engine.sections.has(id)) return `Error: no section "${id.slice(0, 64)}". Sections: ${[...engine.sections.keys()].join(", ")}`;
+    if (!Array.isArray(parts)) return `Error: "${id}" needs an array of track ids`;
+    const unknown = parts.find((part) => !engine.tracks.has(String(part)));
+    if (unknown !== undefined) return `Error: no track "${String(unknown).slice(0, 64)}" for "${id}". Tracks: ${tracks.join(", ")}`;
+  }
+  const changes: Array<[section: string, track: string, steps: Step[], added: number]> = [];
+  let total = 0;
+  for (const section of engine.sections.values()) for (const steps of Object.values(section.trackPatterns)) total += steps.length;
+  for (const [id, parts] of entries) {
+    const section = engine.sections.get(id)!;
+    const playing = new Set((parts as unknown[]).map(String));
+    for (const track of tracks) {
+      const own = section.trackPatterns[track];
+      const silent = own?.every((step) => step.rest || (!step.hit && !step.note));
+      let steps: Step[];
+      if (!playing.has(track)) {
+        if (silent) continue;
+        steps = [{ rest: true }];
+      } else {
+        if (own && !silent) continue;
+        const { notes, subdivision } = engine.tracks.get(track)!.config.pattern;
+        const [beats, unit] = section.timeSignature ?? engine.timeSignature;
+        steps = expandToBars(notes, subdivision, section.bars, beats, unit);
+      }
+      const added = steps.length - (own?.length ?? 0);
+      total += added;
+      changes.push([id, track, steps, added]);
+    }
+  }
+  if (total > MAX_TOTAL_SECTION_STEPS) return `Error: this plan needs ${total} steps across all sections; the limit is ${MAX_TOTAL_SECTION_STEPS}. Nothing changed. Use shorter sections or fewer parts.`;
+  // Reductions first, so the engine's own running total never passes the limit on the way.
+  changes.sort((a, b) => a[3] - b[3]);
+  for (const [id, track, steps] of changes) engine.setSectionPattern(id, track, steps);
+  return `Parts per section: ${entries.map(([id, parts]) => `${id} ${(parts as unknown[]).length}`).join(", ")}.`;
+}
 
 function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext): string {
   switch (name) {
@@ -961,12 +1059,26 @@ function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext
     case "set_section_pattern":
       engine.setSectionPattern(String(args.section_id), String(args.track_id), parseSteps(args.notes));
       return `Pattern set for ${args.track_id} in ${args.section_id}.`;
+    case "arrange_parts": {
+      const plan = typeof args.sections === "string" ? (JSON.parse(args.sections) as unknown) : args.sections;
+      if (!plan || typeof plan !== "object" || Array.isArray(plan)) return "Error: sections must be a JSON object of section id to track ids";
+      return arrangeParts(plan as Record<string, unknown>);
+    }
     case "set_arrangement": {
       const raw = typeof args.sections === "string" ? (JSON.parse(args.sections) as unknown) : args.sections;
       if (!Array.isArray(raw)) return "Error: sections must be a JSON array";
       if (raw.length > 512) return "Error: arrangement exceeds maximum of 512 entries";
       engine.setArrangement(raw.map(String));
       return `Arrangement: ${engine.arrangement.join(" → ")}.`;
+    }
+    case "duplicate_track": {
+      const copy = engine.duplicateTrack(String(args.id));
+      return `Copied "${args.id}" to "${copy.id}".`;
+    }
+    case "set_master_volume": {
+      const db = argNum(args, "db");
+      if (db === undefined) return "Error: db must be a number.";
+      return `Master volume ${engine.setMasterVolume(db).toFixed(1)} dB.`;
     }
     case "jump_to_section":
       engine.jumpToSection(String(args.section_id));
@@ -1166,6 +1278,9 @@ export function compactState(state: SongState): Record<string, unknown> {
     tuning: tuningLabel(state.tuning),
     playing: state.isPlaying,
     bar: state.totalBars,
+    playhead: formatPlace(engine.place()),
+    loop: state.loop ? `bars ${state.loop.start + 1}-${state.loop.end} ${state.loop.on ? "on" : "off"}` : undefined,
+    masterVolume: state.masterVolume || undefined,
     tracks: state.tracks.map((t) => ({
       id: t.id,
       instrument: t.instrument,
@@ -1179,6 +1294,7 @@ export function compactState(state: SongState): Record<string, unknown> {
     })),
     recordedTracks: state.audioTracks.length ? state.audioTracks.map((t) => ({ id: t.id, name: t.name, volume: t.volume, muted: t.muted || undefined, solo: t.solo || undefined, takes: t.clips.map((c) => `beat ${c.start.toFixed(1)}, ${c.duration.toFixed(1)}s`) })) : undefined,
     recording: state.recording ?? undefined,
+    metronome: state.metronome || undefined,
     sections: state.sections.map((s) => `${s.id}(${s.bars}${s.timeSignature ? ` ${s.timeSignature.join("/")}` : ""}${s.bpm ? ` ${s.bpm}bpm` : ""})`),
     arrangement: state.arrangement,
     currentSection: state.currentSection,

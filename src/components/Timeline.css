@@ -34,3 +34,8 @@
 .playhead { position: absolute; inset: 0 0 0 250px; pointer-events: none; z-index: 3; }
 .playhead i { position: absolute; inset-block: 0; width: 2px; margin-left: -1px; background: #fff; box-shadow: 0 0 8px #fff; }
 .timeline.simple { border-radius: 18px; background: rgba(12, 12, 20, 0.66); backdrop-filter: blur(18px); border: 1px solid #ffffff24; overflow: hidden; }
+.ruler .lane-body { cursor: pointer; touch-action: none; user-select: none; }
+.ruler .lane-body.locked { cursor: default; }
+.loop-range { position: absolute; bottom: 0; height: 5px; border-radius: 3px; background: #ffffff59; pointer-events: none; }
+.loop-range.on { background: #edda81; }
+.playhead b { position: absolute; inset-block: 0; background: #edda8114; border-inline: 1px solid #edda8180; }

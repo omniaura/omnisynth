@@ -142,6 +142,8 @@ try {
   assert.equal(await name(page), "Sunny day");
   await saved(page);
   assert.equal(drafts().length, 1, "a reload makes no copy");
+  assert.notEqual(await page.evaluate(() => localStorage.getItem("omnisynth.visuals")), song.visuals, "someone else's visuals wait for Run after a reload");
+  assert.equal(drafts()[0].data.visuals, song.visuals, "but they stay in the song");
 
   // ---- Producer
   await page.getByTestId("prompt").fill("Make it faster");

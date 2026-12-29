@@ -145,10 +145,15 @@ function end(old: Session) {
   setEnded(true);
 }
 
+/** The only addresses that may see the account's token. */
+const DITTO = new Set([API, "https://router.heyditto.ai"]);
+
 /** Call Ditto as the signed-in person. Any status but 401 is the caller's to handle. */
 export async function request(url: string, init: RequestInit = {}): Promise<Response> {
+  if (!DITTO.has(new URL(url).origin)) throw new Error("Only Ditto may be called with this account.");
   let now = session();
-  if (now && now.expires - Date.now() < EARLY_MS) {
+  // Without a refresh token there is nothing to trade, so this one is used until Ditto refuses it.
+  if (now?.refresh && now.expires - Date.now() < EARLY_MS) {
     const next = await renew(now);
     if (!next) end(now);
     now = next;

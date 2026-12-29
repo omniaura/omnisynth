@@ -14,14 +14,15 @@ const BASE = "https://api.heyditto.ai/app-artifacts/v1";
 const MAX_LIST_BYTES = 2 * 1024 * 1024;
 /** Browsers let a closing page send this much. */
 const MAX_CLOSING_BYTES = 60_000;
-const mapKey = "omnisynth.files", pagesKey = "omnisynth.pages";
+/** One entry for each song, so that two tabs never write over each other's. */
+const fileKey = "omnisynth.file.", pageKey = "omnisynth.page.";
 const FOLDER = "Ditto";
 
 /** A file in the account: its latest known revision, and the chats kept in this browser for it. */
 interface Kept { file: string; revision: number; chat?: string }
 interface Summary { id: string; title: string; format: string; revision?: number; updatedAt?: string; shareId?: string; handle?: string; data?: unknown }
 export type Send = (url: string, init?: RequestInit) => Promise<Response>;
-type Store = Pick<Storage, "getItem" | "setItem">;
+type Store = Pick<Storage, "getItem" | "setItem" | "key" | "length">;
 
 const validId = (id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id);
 function summary(value: unknown): Summary {
@@ -33,18 +34,22 @@ function summary(value: unknown): Summary {
 const titled = (name: string) => name.replace(/[\0\r\n]+/g, " ").trim().slice(0, 80).trim() || "Untitled";
 
 export function createFiles(send: Send, storage: Store) {
-  const load = <T>(key: string): Record<string, T> => {
+  const read = <T extends object>(key: string): T | undefined => {
     try {
-      const value = JSON.parse(storage.getItem(key) ?? "{}");
-      return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-    } catch { return {}; }
+      const value = JSON.parse(storage.getItem(key) ?? "null");
+      return value && typeof value === "object" ? value : undefined;
+    } catch { return undefined; }
   };
-  const put = (key: string, id: string, value: unknown) => {
-    try { storage.setItem(key, JSON.stringify({ ...load(key), [id]: value })); } catch { /* A later listing finds the file again. */ }
+  const put = (key: string, value: unknown) => {
+    try { storage.setItem(key, JSON.stringify(value)); } catch { /* A later listing finds the file again. */ }
   };
-  const kept = (id: string): Kept | undefined => {
-    const all = load<Kept>(mapKey);
-    return Object.hasOwn(all, id) ? all[id] : undefined;
+  const ids = (prefix: string) => Array.from({ length: storage.length }, (_, i) => storage.key(i) ?? "")
+    .filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length));
+  const kept = (id: string) => read<Kept>(fileKey + id);
+  /** Answers can arrive out of order, so a file's revision only ever goes up. */
+  const keep = (id: string, file: string, revision: number, chat?: string) => {
+    const before = kept(id);
+    put(fileKey + id, { file, revision: before?.file === file ? Math.max(before.revision, revision) : revision, ...(chat ? { chat } : {}) } satisfies Kept);
   };
 
   async function call(path: string, init: RequestInit & { json?: unknown } = {}, limit = maxBytes): Promise<unknown> {
@@ -63,13 +68,11 @@ export function createFiles(send: Send, storage: Store) {
     return items.map(summary);
   }
 
-  /** The studio's id for a file, made when the file is first seen here. */
+  /** The studio's id for a file. One first seen here goes by its own, which is the same in every tab. */
   function localId(file: string, revision: number): string {
-    const found = Object.entries(load<Kept>(mapKey)).find(([, item]) => item.file === file);
-    if (found) return found[0];
-    const id = crypto.randomUUID();
-    put(mapKey, id, { file, revision } satisfies Kept);
-    return id;
+    const found = ids(fileKey).find((id) => kept(id)?.file === file);
+    if (!found) keep(file, file, revision);
+    return found ?? file;
   }
 
   async function write({ id, name, json, chat }: ProjectSaveRequest): Promise<SavedProject> {
@@ -85,39 +88,44 @@ export function createFiles(send: Send, storage: Store) {
       }
     }
     saved ??= summary(await call("/files", { method: "POST", json: body }));
-    put(mapKey, id, { file: saved.id, revision: saved.revision ?? 1, ...(chat ? { chat } : {}) } satisfies Kept);
+    keep(id, saved.id, saved.revision ?? 1, chat);
     return { path: FOLDER, fileName: body.title, savedAt: Date.now(), ...(forked ? { forked: body.title } : {}) };
   }
 
   /** One request at a time for each song, so a slow save never lands on top of a newer one. */
   const queues = new Map<string, { done: Promise<unknown>; latest: ProjectSaveRequest }>();
+  function queue<T>(latest: ProjectSaveRequest, done: Promise<T>): Promise<T> {
+    const entry = { done, latest };
+    queues.set(latest.id, entry);
+    const finish = () => { if (queues.get(latest.id) === entry) queues.delete(latest.id); };
+    done.then(finish, finish);
+    return done;
+  }
   function save(request: ProjectSaveRequest): Promise<SavedProject | null> {
     const before = queues.get(request.id)?.done;
-    const done = (async () => {
+    return queue(request, (async () => {
       await before?.catch(() => {});
       // A newer save of the same song took over while this one waited.
       return queues.get(request.id)?.latest === request ? write(request) : null;
-    })();
-    queues.set(request.id, { done, latest: request });
-    return done;
+    })());
   }
 
   const projects = {
     save,
-    /** A closing page gets one small request. Anything larger is in the recovery slot for next time. */
+    /** A closing page gets one small request. Anything else is in the recovery slot for next time. */
     saveNow(request: ProjectSaveRequest) {
       const known = kept(request.id);
+      // Racing a save already on its way would make two versions of the song. This one follows it if the
+      // page lives on, on a phone that only changed apps.
+      if (queues.has(request.id)) { void save(request).catch(() => {}); return; }
       if (!known) return;
       try {
         const json = { title: titled(request.name), format: PROJECT, data: privateProjectData(JSON.parse(request.json)), ifRevision: known.revision };
         if (new TextEncoder().encode(JSON.stringify(json)).length > MAX_CLOSING_BYTES) return;
-        // The page may live on, on a phone that only changed apps. Then the next save needs this revision.
-        const done = call("/files/" + known.file, { method: "PUT", json, keepalive: true }).then((value) => {
-          const saved = summary(value);
-          put(mapKey, request.id, { ...known, revision: saved.revision ?? known.revision });
-        });
-        queues.set(request.id, { done, latest: request });
-        void done.catch(() => {});
+        // If the page lives on, the next save needs this revision.
+        void queue(request, call("/files/" + known.file, { method: "PUT", json, keepalive: true }).then((value) => {
+          keep(request.id, known.file, summary(value).revision ?? known.revision, known.chat);
+        })).catch(() => {});
       } catch { /* The recovery slot has it. */ }
     },
     async list(): Promise<ProjectListing[]> {
@@ -134,17 +142,14 @@ export function createFiles(send: Send, storage: Store) {
       }));
       if (item.format !== PROJECT) throw new Error("Unsupported file.");
       const local = known ? id : localId(item.id, item.revision ?? 1), chat = kept(local)?.chat;
-      put(mapKey, local, { file: item.id, revision: item.revision ?? 1, ...(chat ? { chat } : {}) } satisfies Kept);
+      keep(local, item.id, item.revision ?? 1, chat);
       return { id: local, path: FOLDER, fileName: item.title, json: JSON.stringify(item.data), ...(chat ? { chat } : {}) };
     },
     versions: async () => [],
     version: async () => null,
-    async page(id: string): Promise<ProjectPage | null> {
-      const all = load<ProjectPage>(pagesKey);
-      return Object.hasOwn(all, id) ? all[id] : null;
-    },
-    async setPage(id: string, page: ProjectPage) { put(pagesKey, id, page); },
-    pageIds: async () => Object.values(load<ProjectPage>(pagesKey)).map((page) => page.shareId),
+    page: async (id: string): Promise<ProjectPage | null> => read<ProjectPage>(pageKey + id) ?? null,
+    async setPage(id: string, page: ProjectPage) { put(pageKey + id, page); },
+    pageIds: async () => ids(pageKey).flatMap((id) => read<ProjectPage>(pageKey + id)?.shareId ?? []),
   };
 
   /** The account's files and links, for publishing and for Ditto Files. */

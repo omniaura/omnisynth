@@ -24,7 +24,11 @@ export async function openLanding(mayReplace: () => boolean | Promise<boolean>):
     if (!studio) history.replaceState(null, "", new URL(edition.url).pathname);
   }
   // This is their own copy now. The song's address would bring the original back over it on a reload.
-  if (studio) history.replaceState(null, "", "/");
+  if (studio) {
+    history.replaceState(null, "", "/");
+    // Someone else's visuals wait for Run after a reload, like those in an opened file.
+    localStorage.removeItem("omnisynth.visuals");
+  }
   document.title = store.songName() + " · OmniSynth";
   // A song written as code runs that code when played, so it opens where the code can be read first.
   if (strudel.selected() === "strudel") setListening(false);

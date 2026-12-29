@@ -43,9 +43,10 @@ try {
   /* storage unavailable */
 }
 
-/** The browser studio calls Ditto with the signed-in account, which replaces a token when it runs out. */
-let send: (url: string, init: RequestInit) => Promise<Response> = (url, init) => fetch(url, init);
-export function signedInFetch(request: typeof send): void { send = request; }
+/** The browser studio calls Ditto, and only Ditto, with the signed-in account. That replaces a token when it runs out. */
+let sendToDitto: (url: string, init: RequestInit) => Promise<Response> = (url, init) => fetch(url, init);
+export function signedInFetch(request: typeof sendToDitto): void { sendToDitto = request; }
+const sender = (provider: ProviderId): typeof sendToDitto => studio && provider === "ditto" ? sendToDitto : (url, init) => fetch(url, init);
 
 function browserKey(provider: ProviderId): string {
   return browserKeys.get(provider) ?? "";
@@ -91,18 +92,19 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
   if (req.requestId) browserInflight.set(req.requestId, controller);
   try {
     const key = browserKey(req.provider);
-    if (req.provider !== "ollama" && !key && !studio) throw new Error(`${req.provider} is not configured: add a key in Settings`);
-    const messages = studio ? fitMessages(req.messages, req.tools) : req.messages;
-    const res = await send(`${base}/chat/completions`, {
+    const signedIn = studio && req.provider === "ditto";
+    if (req.provider !== "ollama" && !key && !signedIn) throw new Error(`${req.provider} is not configured: add a key in Settings`);
+    const messages = signedIn ? fitMessages(req.messages, req.tools) : req.messages;
+    const res = await sender(req.provider)(`${base}/chat/completions`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...(studio ? {} : { Authorization: `Bearer ${key || "ollama"}` }) },
+      headers: { "Content-Type": "application/json", ...(signedIn ? {} : { Authorization: `Bearer ${key || "ollama"}` }) },
       body: JSON.stringify({ model: req.model, messages, tools: req.tools, tool_choice: req.tools ? (req.tool_choice ?? "auto") : undefined, temperature: req.temperature, max_tokens: req.max_tokens, response_format: req.response_format }),
       redirect: "error",
       // Same 10-minute bound as the desktop path, still cancellable.
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10 * 60 * 1000)]),
     });
     const text = await readBoundedResponseText(res);
-    const problem = studio && !res.ok ? dittoProblem(res.status, text) : null;
+    const problem = signedIn && !res.ok ? dittoProblem(res.status, text) : null;
     if (problem) throw new Error(problem);
     if (!res.ok) throw new Error(`${req.provider}: HTTP ${res.status} ${redactSecrets(text, key).slice(0, 500)}`);
     const data = JSON.parse(text) as { choices?: Array<{ message: ChatResponse["message"]; finish_reason?: string }> };
@@ -141,7 +143,7 @@ export async function listModels(provider: ProviderId): Promise<ModelInfo[]> {
   const key = browserKey(provider);
   let res: Response;
   try {
-    res = await send(`${base}/models`, { headers: { Accept: "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) }, redirect: "error", signal: AbortSignal.timeout(10000) });
+    res = await sender(provider)(`${base}/models`, { headers: { Accept: "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) }, redirect: "error", signal: AbortSignal.timeout(10000) });
   } catch (err) {
     throw new Error(`${provider} /models failed: ${redactSecrets(errorMessage(err), key)}`);
   }

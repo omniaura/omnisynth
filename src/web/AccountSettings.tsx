@@ -40,7 +40,7 @@ export default function AccountSettings() {
   const handle = () => account.session()?.handle;
   return <>
     <section class="card" data-testid="account-card">
-      <div class="card-head"><h3>{handle() ? `@${handle()}` : "Your Ditto account"}</h3><span class="badge ok">signed in</span></div>
+      <div class="card-head"><h3>{handle() ? `@${handle()}` : "Your Ditto account"}</h3><span class={`badge ${account.session() ? "ok" : ""}`}>{account.session() ? "signed in" : "signed out"}</span></div>
       <p class="muted">Your songs save to this account. Recordings of your voice stay in this browser, even after you sign out.</p>
       <div class="row"><button class="btn-ghost small" disabled={leaving()} onClick={() => void leave()} data-testid="sign-out">Sign out</button></div>
     </section>

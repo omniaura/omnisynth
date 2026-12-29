@@ -13,12 +13,14 @@ export function fitMessages(messages: ChatMessage[], tools?: ChatRequest["tools"
   const size = (value: unknown) => new TextEncoder().encode(JSON.stringify(value) ?? "").length;
   let over = size(messages) + size(tools) - limit;
   if (over <= 0) return messages;
-  return messages.map((message) => {
+  const fitted = messages.map((message) => {
     if (over <= 0 || message.role !== "tool" || typeof message.content !== "string" || message.content.length <= DROPPED.length) return message;
     const short = { ...message, content: DROPPED };
     over -= size(message) - size(short);
     return short;
   });
+  if (over > 0) throw new Error("This chat is too long to send. Start a new chat, or attach less text.");
+  return fitted;
 }
 
 /** Ditto's refusals that someone can do something about, in their words. */

@@ -10,6 +10,7 @@ test("a long session loses its oldest tool results first, and nothing else", () 
   const fitted = fitMessages(messages, undefined, 3000);
   assert.ok(new TextEncoder().encode(JSON.stringify(fitted)).length <= 3000);
   assert.deepEqual(fitted.map((message, i) => message === messages[i]), [true, true, false, true, true]);
+  assert.throws(() => fitMessages([{ role: "user", content: "x".repeat(4000) }, tool("1")], undefined, 3000), /too long to send/);
   assert.partialDeepStrictEqual(fitted[2], { role: "tool", tool_call_id: "1" });
 });
 

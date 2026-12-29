@@ -163,18 +163,21 @@ export default function Composer() {
       const existing = store.attachments();
       let remaining = Math.max(0, MAX_TOTAL_ATTACHMENT_BYTES - existing.reduce((sum, a) => sum + a.size, 0));
       const added: Attachment[] = [];
-      let pictures = false;
+      let pictures = 0;
       for (const file of list) {
         const attachment = await fileToAttachment(file, remaining);
         // An app that spends Ditto credits can only send text.
-        if (studio && attachment?.kind === "image") { pictures = true; continue; }
+        if (studio && attachment?.kind === "image") { pictures++; continue; }
         if (attachment) {
           remaining = Math.max(0, remaining - attachment.size);
           added.push(attachment);
         }
       }
-      if (pictures) store.showToast("Producer can’t look at pictures in the browser yet. Describe the picture instead, or use the desktop app.");
-      else if (added.length < list.length) store.showToast("Some files were skipped (unsupported type, over the 50MB limit, or unreadable)");
+      const skipped = [
+        pictures ? "Producer can’t look at pictures in the browser yet. Describe the picture instead, or use the desktop app." : "",
+        added.length + pictures < list.length ? "Some files were skipped (unsupported type, over the 50MB limit, or unreadable)" : "",
+      ].filter(Boolean);
+      if (skipped.length) store.showToast(skipped.join(" "));
       if (thread === chats.selected()) store.setAttachments([...existing, ...added]);
     } catch (err) {
       store.showToast(`Could not attach files: ${String(err)}`);

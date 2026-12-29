@@ -39,7 +39,7 @@ function ditto() {
 }
 function memory() {
   const values = new Map<string, string>();
-  return { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); } };
+  return { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); }, key: (at: number) => [...values.keys()][at] ?? null, get length() { return values.size; } };
 }
 
 test("a song keeps one file however often it is saved, even after a reload", async () => {
@@ -108,6 +108,35 @@ test("a page that closes and comes back saves on from its last request", async (
   // Without a file yet there is nothing small and safe to send.
   projects.saveNow(request("b", "New", 100));
   assert.equal(server.files.size, 1);
+});
+
+test("a page that closes during a save never races it, and catches up if it lives on", async () => {
+  const server = ditto(), { projects } = createFiles(server.send, memory());
+  await projects.save(request("a", "Song", 90));
+  let release!: () => void;
+  server.wait(new Promise((resolve) => { release = resolve; }));
+  const slow = projects.save(request("a", "Song", 91));
+  await Promise.resolve();
+  projects.saveNow(request("a", "Song", 92));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(server.calls, ["POST", "PUT file-1"], "nothing overtakes the save on its way");
+  release();
+  assert.equal((await slow)!.forked, undefined);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.partialDeepStrictEqual([...server.files.values()], [{ data: { bpm: 92 }, revision: 3 }]);
+  assert.equal((await projects.save(request("a", "Song", 93)))!.forked, undefined);
+  assert.equal(server.files.size, 1);
+});
+
+test("two tabs keep their own songs, and agree on the id of one from the list", async () => {
+  const server = ditto(), storage = memory();
+  server.files.set("old", { title: "Old", data: { bpm: 80 }, revision: 1 });
+  const [one, two] = [createFiles(server.send, storage).projects, createFiles(server.send, storage).projects];
+  await Promise.all([one.save(request("a", "A", 90)), two.save(request("b", "B", 100))]);
+  await Promise.all([one.save(request("a", "A", 91)), two.save(request("b", "B", 101))]);
+  assert.equal(server.files.size, 3);
+  const [first, second] = await Promise.all([one.list(), two.list()]);
+  assert.deepEqual(first.map((item) => item.id).sort(), second.map((item) => item.id).sort());
 });
 
 test("the list shows songs and not published pages, and keeps their ids", async () => {

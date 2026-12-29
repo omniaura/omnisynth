@@ -1,3 +1,5 @@
+import type { OpenedProject } from "../../shared/ipc";
+import { autosave, contentOf } from "./autosave";
 import { chats } from "./chats";
 import { readProject } from "../../shared/project";
 import { engine, type SongFile } from "../engine/engine";
@@ -25,6 +27,12 @@ export interface ImportProjectOptions {
   /** Trusted local binding only. Never populated from the imported payload. */
   localChatProject?: string;
   fromProducer?: boolean;
+  /** Which project this is. Trusted local binding only; without one, the song becomes a new project. */
+  projectId?: string;
+  /** The file it was read from. */
+  file?: { path: string; fileName: string };
+  /** The song differs from what its file holds, so it still has to be saved. */
+  unsaved?: boolean;
   /** Stage non-default visuals in the editor draft instead of executing them immediately in HydraCanvas. */
   deferVisuals?: boolean;
   /** Prevent history undo/redo from auto-resuming Strudel playback for externally imported projects. */
@@ -36,6 +44,7 @@ export function exportProject(name: string): ProjectFile {
 function captureProject(opts: { noAutoResume?: boolean } = {}): string {
   return JSON.stringify({
     localChatProject: chats.project(),
+    projectId: autosave.id(),
     tone: engine.captureEditState(),
     name: store.songName(),
     visuals: store.visuals(),
@@ -84,6 +93,7 @@ async function restoreProject(snapshot: string): Promise<void> {
   store.syncProjectVisuals(value.visuals, typeof value.visualsDraft === "string" ? value.visualsDraft : null);
   store.setSongName(value.name, false);
   store.changeChat(() => chats.open(value.localChatProject));
+  autosave.setId(value.projectId);
   clearWebEditionAttribution(value.name);
   if (wasPlaying && !value.noAutoResume) await strudel.resumeAfterHistory().catch((error) => store.showToast(error.message));
 }
@@ -121,6 +131,7 @@ export async function importProject(file: ProjectFile, fallbackName: string, opt
     }
     store.setSongName(name, false);
     store.changeChat(() => chats.open(opts.localChatProject));
+    autosave.opened(opts.projectId ?? crypto.randomUUID(), opts.unsaved ? null : contentOf(exportProject(name)), opts.file);
     clearWebEditionAttribution(name);
     const after = captureProject({ noAutoResume });
     recordEdit(before, after, restoreProject);
@@ -294,19 +305,16 @@ async function fileChatKey(path: string, json: string) {
   return "omnisynth.fileChat." + Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
 }
 
+/** Save a copy wherever the person chooses. The open project keeps saving to its own file. */
 export async function exportSongFile(): Promise<void> {
   const file = exportProject(store.songName());
   const json = JSON.stringify(file, null, 2);
   const fileName = sanitizeSongFileName(store.songName()).slice(0, -5);
   const b = bridge();
   if (b) {
-    const project = chats.project();
-    const path = await b.files.saveJson(fileName, json);
+    const path = await b.files.saveJson(fileName, json, chats.project());
     if (path) {
-      try {
-        localStorage.setItem(await fileChatKey(path, json), project);
-        store.showToast(file.audioTracks?.some((track) => track.clips.length) ? "Saved. Your recordings stay in OmniSynth on this computer and are not in the file. Use Export to save them as audio." : `Exported to ${path}`);
-      } catch { store.showToast("Project saved. Could not remember its local chats."); }
+      store.showToast(file.audioTracks?.some((track) => track.clips.length) ? "Copy saved. Your recordings stay in OmniSynth on this computer and are not in the file. Use Export to save them as audio." : `Copy saved to ${path}`);
     }
     return;
   }
@@ -319,35 +327,47 @@ export async function exportSongFile(): Promise<void> {
   setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
-export async function importSongFile(): Promise<void> {
+/** Whether another project can take this one's place without losing work. */
+export async function mayReplaceProject(): Promise<boolean> {
+  await autosave.flush();
+  const { state } = autosave.current();
+  if (state === "new" || state === "saved") return true;
+  return typeof confirm === "function" && confirm(state === "failed"
+    ? "This song could not be saved to its file. Replace it anyway? You can undo to return to it."
+    : "Replace this project? You can undo to return to it.");
+}
+
+/** Open a project file the main process read, and keep saving to it. */
+export async function openProjectFile(opened: OpenedProject, fromProducer = false): Promise<string> {
+  const { json, path, fileName } = opened;
+  const file = readProject(json);
+  file.strudel ??= { code: "", selected: false };
+  file.visuals ??= DEFAULT_VISUALS;
+  // Files saved by earlier versions keep their chats in this list.
+  const localChatProject = opened.chat ?? localStorage.getItem(await fileChatKey(path, json)) ?? crypto.randomUUID();
+  return importProject(file, "Imported", { deferVisuals: true, noAutoResume: true, localChatProject, projectId: opened.id, file: { path, fileName }, fromProducer });
+}
+
+export async function importSongFile(): Promise<boolean> {
   const b = bridge();
   if (!b) {
     store.showToast("Song import is only available in the desktop app");
-    return;
+    return false;
   }
   try {
+    // Before the chooser reads anything, so opening the current file again shows its latest edits.
+    if (!(await mayReplaceProject())) return false;
     const picked = await b.files.openJson();
-    if (!picked) return;
-    const { path, json } = picked;
-    const file = readProject(json);
-    file.strudel ??= { code: "", selected: false };
-    file.visuals ??= DEFAULT_VISUALS;
-    if (
-      typeof confirm === "function" &&
-      !confirm(projectContainsUntrustedCode(file)
-        ? "Replace the current project? This file contains code. Playback and visuals will stay stopped until you run them."
-        : "Replace the current project? You can undo to return to it.")
-    ) {
-      return;
-    }
-    const binding = await fileChatKey(path, json);
-    const localChatProject = localStorage.getItem(binding) ?? crypto.randomUUID();
-    try { localStorage.setItem(binding, localChatProject); }
-    catch { store.showToast("Could not open project. Free some local storage for its chats."); return; }
-    const name = await importProject(file, "Imported", { deferVisuals: true, noAutoResume: true, localChatProject });
-    store.showToast(`Imported "${name}"`);
+    if (!picked) return false;
+    const file = readProject(picked.json);
+    // OmniSynth knows its own files by their chats. Anything else may come from a stranger.
+    if (!picked.chat && projectContainsUntrustedCode(file) && typeof confirm === "function" &&
+        !confirm("This file contains code. Playback and visuals will stay stopped until you run them. Open it?")) return false;
+    store.showToast(`Opened “${await openProjectFile(picked)}”`);
+    return true;
   } catch (err) {
-    store.showToast(`Could not import song file: ${err instanceof Error ? err.message : String(err)}`);
+    store.showToast(`Could not open the project: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
   }
 }
 

@@ -19,6 +19,7 @@ const defaultController = createArtifactController<BrowserWindow>({
     open: (id) => sdkFiles.open(id),
     save: (input) => sdkFiles.save(input),
     share: (input) => sdkFiles.share(input),
+    updateShare: (shareId, input) => sdkFiles.updateShare(shareId, input),
     readEdition: (id) => readPublicEdition(id),
     revoke: (shareId) => sdkFiles.revoke(shareId),
   },

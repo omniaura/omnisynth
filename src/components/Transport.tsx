@@ -8,7 +8,7 @@ import { keys } from "../lib/keys";
 import { setShowFeedback } from "../lib/feedback";
 import Icon from "./Icon";
 import Menu, { MenuItem } from "./Menu";
-import Projects, { projectAction } from "./Projects";
+import Projects, { projectAction, SaveStatus } from "./Projects";
 import TempoControl from "./TempoControl";
 import TuningControl, { ScaleOptions, tuningSummary } from "./TuningControl";
 import { projectHistory } from "../lib/history";
@@ -49,6 +49,7 @@ export default function Transport(props: { onToggleView: () => void }) {
           data-testid="song-name"
         />
         <Projects />
+        <SaveStatus />
       </div>
 
       <div class="transport-center">
@@ -103,7 +104,7 @@ export default function Transport(props: { onToggleView: () => void }) {
         </Show>
         <button class="btn-icon" disabled={!projectHistory.canUndo()} onClick={() => void projectHistory.undo().catch((error) => store.showToast(error.message))} aria-label="Undo" title="Undo" data-testid="undo"><Icon name="undo" /></button>
         <button class="btn-icon" disabled={!projectHistory.canRedo()} onClick={() => void projectHistory.redo().catch((error) => store.showToast(error.message))} aria-label="Redo" title="Redo" data-testid="redo"><Icon name="redo" /></button>
-        <button class="btn-share" onClick={() => projectAction("share")}>Share</button>
+        <button class="btn-share" onClick={() => projectAction("share")}>{web ? "Share" : "Publish"}</button>
         <Menu label="View and settings" testid="more-menu" align="end" trigger={<Icon name="more" />}>
           <MenuItem checked={store.visualsOpen()} onClick={() => store.setVisualsOpen(!store.visualsOpen())}>Visuals code</MenuItem>
           <Show when={canHideSketches()}><MenuItem checked={store.sketchesOpen()} onClick={() => store.setSketchesOpen(!store.sketchesOpen())}>Sketches</MenuItem></Show>

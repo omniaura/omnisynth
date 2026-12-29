@@ -21930,6 +21930,51 @@ test("Pass 78: Ditto Files / Artifacts IPC enforces packaged QA blocks, input va
   assert.equal(savedCalls.length, 0, "stale confirmation must never write into the new account");
 });
 
+test("publishing a song again replaces its own page after approval, and reports a stale or missing one", async () => {
+  const { createArtifactController } = await import("../../electron/artifacts-controller.ts");
+  const calls: Array<[string, unknown]> = [];
+  let status = 0, asked = { message: "", detail: "" }, response = 1;
+  const files = {
+    signedIn: true, beginSignIn: async () => { throw Error("unused"); }, finishSignIn: async () => {}, signOut() {}, list: async () => [], open: async () => null,
+    save: async () => { throw Error("unused"); }, revoke: async () => {},
+    share: async () => { throw Error("an update must never make a new page"); },
+    updateShare: async (shareId: string, input: unknown) => {
+      calls.push([shareId, input]);
+      if (status) throw Object.assign(new Error(`Ditto Files request failed (${status})`), { status });
+      return { id: "file-1", shareId, title: "Night Relay", revision: 4 };
+    },
+  };
+  const make = (client: typeof files | Omit<typeof files, "updateShare">) => createArtifactController({
+    files: client, clipboard: { readText: () => "", clear() {} }, openExternal: async () => {},
+    showMessageBox: async (options) => { asked = options; return { response }; },
+  });
+  const controller = make(files);
+  const data = { version: 3, tracks: [], sections: [], arrangement: [], bpm: 124 };
+  const request = (update: unknown) => controller({ action: "publish", title: "Night Relay", data, update });
+
+  assert.deepEqual(await request({ shareId: "s1", revision: 3 }), { id: "file-1", shareId: "s1", title: "Night Relay", revision: 4 });
+  assert.match(asked.message, /Replace what your published page shows with "Night Relay"/);
+  assert.match(asked.detail, /keeps its link, ending in s1/);
+  assert.deepEqual([calls[0][0], (calls[0][1] as { ifRevision: number }).ifRevision], ["s1", 3]);
+  await request({ shareId: "s1" });
+  assert.equal(Object.hasOwn(calls[1][1] as object, "ifRevision"), false);
+
+  response = 0;
+  assert.equal(await request({ shareId: "s1" }), undefined);
+  assert.equal(calls.length, 2, "nothing is sent without approval");
+  response = 1;
+
+  status = 409;
+  assert.deepEqual(await request({ shareId: "s1", revision: 1 }), { kept: "changed" });
+  status = 404;
+  assert.deepEqual(await request({ shareId: "s1" }), { kept: "gone" });
+  status = 403;
+  await assert.rejects(request({ shareId: "s1" }), /\(403\)/);
+  for (const bad of [{ shareId: "../x" }, {}, null, { shareId: "s1", revision: 0 }, { shareId: "s1", revision: "1" }]) await assert.rejects(request(bad), /Invalid Ditto Files/);
+  const { updateShare: _missing, ...older } = files;
+  await assert.rejects(make(older)({ action: "publish", title: "Night Relay", data, update: { shareId: "s1" } }), /can’t update a published page yet/);
+});
+
 test("Pass 80: Ditto Files begin/connect vs logout race cannot resurrect session or open stale auth URL", async () => {
   const { createArtifactController } = await import("../../electron/artifacts-controller.ts");
   let signedIn = false;

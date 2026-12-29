@@ -141,15 +141,15 @@ export function createRunHandle(): RunHandle {
 
 /** Tools that only read state (get_state, list_library, search_conversation_history, …). */
 const READ_ONLY_TOOL = /^(get|list|read|search)_/;
-/** Transport controls change playback, not the song. */
-const TRANSPORT_TOOL = new Set(["play", "stop"]);
+/** Transport controls change playback, not the song. Looking at or saving the project changes neither. */
+const TRANSPORT_TOOL = new Set(["play", "stop", "project_status", "save_project"]);
 /** Tools that leave the sound as it is, so a checked mix stays checked. */
+const SILENT_TOOL = new Set(["check_mix", "done", "set_visuals", "set_view", "set_song_title", "save_song"]);
+export const editsMusic = (name: string): boolean => !READ_ONLY_TOOL.test(name) && !TRANSPORT_TOOL.has(name) && !SILENT_TOOL.has(name);
+
 const RETRY_MS = [3000, 12000];
 /** The service refused before answering, and said it will be back. */
 export const isPassingFault = (error: unknown): boolean => /^\S+ \S+: HTTP (?:502|503|529) - /.test(errorMessage(error));
-
-const SILENT_TOOL = new Set(["check_mix", "done", "set_visuals", "set_view", "set_song_title", "save_song"]);
-export const editsMusic = (name: string): boolean => !READ_ONLY_TOOL.test(name) && !TRANSPORT_TOOL.has(name) && !SILENT_TOOL.has(name);
 
 /**
  * Tools withheld from external jobs (`omnisynth://generate` deep links and bridge `/generate`)
@@ -163,6 +163,12 @@ export const EXTERNAL_JOB_BLOCKED_TOOLS = new Set([
   "list_songs",
   "load_song",
   "save_song",
+  "project_status",
+  "save_project",
+  "list_projects",
+  "open_project",
+  "list_project_versions",
+  "restore_project_version",
   "new_project",
   "get_project",
   "project_link",

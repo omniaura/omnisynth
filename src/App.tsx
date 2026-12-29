@@ -28,11 +28,16 @@ import { registerLibraryPatches } from "./library";
 import { executeTool } from "./agent/tools";
 import { toolContext } from "./lib/songs";
 import { projectHistory } from "./lib/history";
-import { shouldRevealUntrustedStrudel } from "./lib/play-guard";
+import { attempt, hasPlayhead, moveBars, recorder, tap, toggleLoop, toggleMetronome, togglePlay, toStart } from "./lib/transport";
 import { editTone } from "./lib/tone-history";
 import { errorMessage } from "../shared/errors";
 import { autosave } from "./lib/autosave";
 import { keepRecordings } from "./lib/recordings";
+
+/** Single keys in the studio, shown in the tooltip of each button. */
+const SHORTCUTS: Record<string, () => unknown> = {
+  enter: toStart, ",": () => moveBars(-1), ".": () => moveBars(1), r: recorder.toggle, l: toggleLoop, k: toggleMetronome, t: tap,
+};
 
 export default function App() {
   const [visualError, setVisualError] = createSignal<string | null>(null);
@@ -137,13 +142,13 @@ export default function App() {
       // Space on a focused control activates it (keyboard access); elsewhere it toggles the transport.
       if (target.closest("button, a[href], summary, [role='button'], [role='checkbox'], [role='switch'], [role='tab'], [role='menuitem'], [role='option']")) return;
       e.preventDefault();
-      if (engine.isPlaying || strudel.status().playing) {
-        void strudel.stop().catch((error) => store.showToast(errorMessage(error)));
-      } else if (shouldRevealUntrustedStrudel({ selected: strudel.selected(), isUntrustedDraft: strudel.isUntrustedDraft(), mode: store.mode() })) {
-        store.setMode("studio");
-        store.showToast("Review the imported Strudel code in Studio before playing.");
-      } else {
-        void strudel.play().catch((error) => store.showToast(errorMessage(error)));
+      attempt(togglePlay);
+    }
+    if (store.mode() === "studio" && !store.settingsOpen() && !e.repeat && !e.metaKey && !e.ctrlKey && !e.altKey && !document.querySelector(":popover-open, dialog[open]")) {
+      const action = SHORTCUTS[e.key.toLowerCase()];
+      if (action && !(e.key === "Enter" && target.closest("button, a[href], summary, [role]")) && (action === tap || hasPlayhead())) {
+        e.preventDefault();
+        attempt(action);
       }
     }
     if ((e.key === "f" || e.key === "F") && !e.metaKey && !e.ctrlKey && !e.altKey) {

@@ -1,5 +1,6 @@
 import { AudioDeck, type DeckState } from "./audio-deck";
-import { PLAY_DELAY_SECONDS, type AudioTrack } from "../../shared/audio-track";
+import { layout, PLAY_DELAY_SECONDS, type AudioTrack, type SongShape } from "../../shared/audio-track";
+import { barsIn, barStart, fitLoop, placeAt, type Loop, type Place } from "../../shared/transport";
 import * as Tone from "tone";
 import { defaultTuning, isDefaultTuning, parseTuning, pitchResolver, type PitchResolver, type Tuning } from "../../shared/tuning.ts";
 import { createPeakLimiterNode, loadPeakLimiter } from "./limiter";
@@ -111,6 +112,10 @@ export interface SongState extends DeckState {
   scale: string;
   tuning: Tuning;
   isPlaying: boolean;
+  /** Bars that repeat while the song plays. Never part of an export. */
+  loop: Loop | null;
+  /** dB; 0 is the level every song starts at. */
+  masterVolume: number;
   tracks: TrackState[];
   sections: Array<{ id: string; name: string; bars: number; timeSignature?: [number, number]; bpm?: number; trackIds: string[] }>;
   arrangement: string[];
@@ -140,6 +145,8 @@ export interface SongFile {
   arrangement: string[];
   customPatches: Array<Patch & { id: string }>;
   masterFx?: EffectConfig[];
+  /** dB. Absent at 0, as in every song saved before the master fader existed. */
+  masterVolume?: number;
   modulations?: Modulation[];
   automations?: Automation[];
   macros?: Record<string, number>;
@@ -701,6 +708,10 @@ export function sanitizeFxList(input: unknown): EffectConfig[] {
 
 const subdivisionTicks = (subdivision: Subdivision): number => Math.round(Tone.Time(subdivision).toTicks());
 
+/** Output level of a new song. The master fader's 0 dB. */
+const MASTER_GAIN = 0.8;
+const MAX_MASTER_GAIN = 1.5;
+
 export class AudioEngine {
   /** Pre-shrink section patterns by `${sectionId}\u0000${trackId}`, restored on regrow. */
   private sectionSources = new Map<string, Step[]>();
@@ -719,6 +730,15 @@ export class AudioEngine {
   key = "C";
   scale = "minor";
   tuning: Tuning = defaultTuning();
+
+  /** Beats into the current bar at which playback starts; set by pausing. */
+  private cueOffset = 0;
+  /** Times the arrangement has come round, for recordings longer than it. */
+  private lap = 0;
+  private loopRange: Loop | null = null;
+  /** The loop's end has been reached: the first part to play at or after `tick` goes back to `bar`. */
+  private turn: { tick: number; bar: number } | null = null;
+  private masterGain = MASTER_GAIN;
 
   private started = false;
   private master!: Tone.Gain;
@@ -752,12 +772,13 @@ export class AudioEngine {
       (trackId) => this.tracks.get(trackId)?.channel ?? null,
     );
     this.deck = new AudioDeck({
-      shape: () => ({
-        timeSignature: this.timeSignature, arrangement: this.arrangement, sections: [...this.sections.values()],
-        loopBeats: Math.max(0, ...[...this.tracks.values()].map((t) => (t.config.pattern.notes.length * subdivisionTicks(t.config.pattern.subdivision ?? "16n")) / Tone.getTransport().PPQ)),
-      }),
+      shape: () => this.shape(),
       bpm: () => this.bpm,
       output: () => this.master,
+      level: () => this.masterGain,
+      cue: () => this.cue(),
+      align: () => { this.cueOffset = 0; },
+      arrive: (tick, time) => this.arrive(tick, time),
       sectionIndex: () => this.currentSectionIndex,
       playing: () => this.isPlaying,
       play: async (bars) => { await this.play(bars); return this.startedAt; },
@@ -765,6 +786,13 @@ export class AudioEngine {
       otherSolo: () => this.anySynthSolo(),
       changed: () => this.emitChange(),
     });
+  }
+
+  private shape(): SongShape {
+    return {
+      timeSignature: this.timeSignature, arrangement: this.arrangement, sections: [...this.sections.values()],
+      loopBeats: Math.max(0, ...[...this.tracks.values()].map((t) => (t.config.pattern.notes.length * subdivisionTicks(t.config.pattern.subdivision ?? "16n")) / Tone.getTransport().PPQ)),
+    };
   }
 
   async init(resume = true): Promise<void> {
@@ -803,7 +831,7 @@ export class AudioEngine {
       Tone.connect(this.limiter, peak);
       Tone.connect(peak, Tone.getDestination());
     } else this.limiter = wake(new Tone.Limiter(-1)).toDestination();
-    this.master = new Tone.Gain(0.8);
+    this.master = new Tone.Gain(this.masterGain);
     this.master.connect(this.limiter);
     this.analyser = new Tone.Analyser("fft", 256);
     this.master.connect(this.analyser);
@@ -928,13 +956,34 @@ export class AudioEngine {
     }
     // Asking a playing song to play must not jump back to the start.
     if (this.isPlaying) return;
+    this.begin(countInBars);
+  }
+
+  /** Start from the playhead. The transport's tick 0 is the start of the bar it is in. */
+  private begin(countInBars = 0): void {
+    const loop = this.deck.state().recording || Tone.getContext().isOffline ? null : this.activeLoop();
+    const bar = this.songBar();
+    if (loop && (bar < loop.start || bar >= loop.end)) this.moveTo(barStart(this.shape(), loop.start));
+    // The song may have changed under a waiting playhead.
+    const section = this.getCurrentSection();
+    if (section && this.currentBar >= section.bars) this.currentBar = this.cueOffset = 0;
+    const [beats, unit] = this.activeTimeSignature();
+    const clock = this.tracks.values().next().value;
+    const grid = clock ? subdivisionTicks(clock.config.pattern.subdivision ?? "16n") : 1;
+    // Start on a step of the part that counts the bars, so the count stays exact.
+    const from = Math.floor(Math.round(this.cueOffset * Tone.getTransport().PPQ) / grid) * grid;
+    const startBeat = barStart(this.shape(), this.songBar());
+    this.barSteps = 0;
     this.tracks.forEach((t) => {
-      t.stepIndex = 0;
-      t.nextTick = 0;
+      const subdivision = t.config.pattern.subdivision ?? "16n";
+      const step = subdivisionTicks(subdivision);
+      const passed = Math.ceil(from / step);
+      t.stepIndex = this.currentBar * stepsPerBar(subdivision, beats, unit) + passed;
+      t.nextTick = passed * step;
+      if (t === clock) this.barSteps = passed;
       t.loop.start(0);
     });
-    this.currentBar = 0;
-    this.barSteps = 0;
+    this.turn = null;
     this.evolutionStepTokens = MAX_EVOLUTION_STEP_BUDGET;
     this.offlineEvolutionRemaining = MAX_OFFLINE_EVOLUTION_STEP_BUDGET;
     this.applySectionPatterns();
@@ -942,11 +991,125 @@ export class AudioEngine {
     this.mods.start();
     const first = Tone.now() + PLAY_DELAY_SECONDS;
     this.startedAt = countInBars > 0 ? this.deck.countIn(first, countInBars) : first;
-    this.deck.onPlay();
-    Tone.getTransport().start(this.startedAt);
+    this.deck.onPlay(startBeat, from);
+    if (from > 0) Tone.getTransport().start(this.startedAt, `${from}i`);
+    else Tone.getTransport().start(this.startedAt);
     this.isPlaying = true;
     this.emitChange();
   }
+
+  // --- Playhead ---
+  /** Bars from the start of the song. */
+  private songBar(): number {
+    const { sections } = layout(this.shape());
+    if (!sections.length) return this.currentBar;
+    const before = sections.filter((section) => section.index < this.currentSectionIndex).reduce((total, section) => total + section.bars, 0);
+    return this.lap * barsIn(this.shape()) + before + this.currentBar;
+  }
+
+  /** The beat a stopped song will start from. */
+  private cue(): number {
+    return barStart(this.shape(), this.songBar()) + this.cueOffset;
+  }
+
+  private moveTo(beat: number): void {
+    const place = placeAt(this.shape(), beat);
+    this.currentSectionIndex = place.index;
+    this.currentBar = place.sectionBar;
+    this.lap = place.lap;
+    this.cueOffset = place.offset;
+    this.barSteps = 0;
+  }
+
+  /** Bars in the whole timeline, including a recording that outlasts the arrangement. */
+  totalSongBars(): number {
+    const shape = this.shape();
+    return barsIn(shape) * Math.max(1, Math.round(this.deck.lap() / layout(shape).length));
+  }
+
+  /** Where a bar starts and how long it is, in beats. */
+  barSpan(bar: number): { start: number; beats: number } {
+    const start = barStart(this.shape(), bar);
+    return { start, beats: barStart(this.shape(), bar + 1) - start };
+  }
+
+  /** Where the playhead is, as a bar and beat. */
+  place(): Place { return placeAt(this.shape(), this.deck.position()); }
+
+  /** Move the playhead. A playing song carries on from there. */
+  locate(beat: number): void {
+    if (!Number.isFinite(beat)) throw new Error("The position must be a number");
+    if (this.deck.state().recording) throw new Error("Stop recording first");
+    const playing = this.isPlaying;
+    this.stop();
+    this.moveTo(Math.min(Math.max(0, beat), barStart(this.shape(), this.totalSongBars()) - 0.001));
+    this.applySectionPatterns();
+    this.applySectionTransport();
+    if (playing) this.begin();
+    this.notifySection();
+    this.emitChange();
+  }
+
+  locateBar(bar: number): void {
+    if (!Number.isFinite(bar)) throw new Error("The bar must be a number");
+    this.locate(barStart(this.shape(), Math.max(0, Math.min(this.totalSongBars() - 1, Math.floor(bar)))));
+  }
+
+  /** Stop and keep the playhead. After a take it goes back to where the take began, ready to listen. */
+  pause(): void {
+    if (!this.isPlaying) return;
+    const beat = this.deck.state().recording?.start ?? this.deck.position();
+    this.stop();
+    this.locate(beat);
+  }
+
+  activeLoop(): Loop | null {
+    if (!this.loopRange?.on) return null;
+    const loop = fitLoop(this.loopRange, this.totalSongBars());
+    return loop?.on ? loop : null;
+  }
+
+  /** Repeat bars `start` up to `end` (from 0, `end` not included). Without a range, the last one or the current section. */
+  setLoop(on: boolean, start?: number, end?: number): Loop {
+    const total = this.totalSongBars();
+    let range = fitLoop(this.loopRange, total);
+    if (start !== undefined || end !== undefined) {
+      const from = start ?? range?.start ?? 0, to = end ?? Math.max(range?.end ?? total, from + 1);
+      if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to <= from || to > total) throw new Error(`A loop needs whole bars between 1 and ${total}, ending at or after its first bar`);
+      range = { start: from, end: to, on };
+    }
+    if (!range) {
+      const section = this.getCurrentSection();
+      const from = section ? this.songBar() - this.currentBar : 0;
+      range = { start: from, end: section ? from + section.bars : barsIn(this.shape()), on };
+    }
+    this.loopRange = { ...range, on };
+    this.emitChange();
+    return this.loopRange;
+  }
+
+  /** Every part asks this before it plays, so they all go back together whichever comes first. */
+  private arrive(tick: number, time: number): void {
+    if (!this.turn || tick < this.turn.tick) return;
+    const { tick: at, bar } = this.turn;
+    this.turn = null;
+    const beat = barStart(this.shape(), bar);
+    this.moveTo(beat);
+    const [beats, unit] = this.activeTimeSignature();
+    this.tracks.forEach((t) => { t.stepIndex = this.currentBar * stepsPerBar(t.config.pattern.subdivision ?? "16n", beats, unit); });
+    this.applySectionPatterns();
+    this.deck.onTurn(at, time, beat);
+    this.notifySection();
+    this.emitChange();
+  }
+
+  // --- Master volume ---
+  setMasterVolume(db: number): number {
+    this.setParam("master.volume", MASTER_GAIN * 10 ** (clampFinite(db, 0, -60, 6) / 20));
+    return this.masterVolume();
+  }
+
+  masterVolume(): number { return Math.round(Math.max(-60, 20 * Math.log10(this.masterGain / MASTER_GAIN)) * 1000) / 1000; }
 
   /** Every note a part has written down, in any section, as its instrument will be asked for it. */
   private *notesPlayed(track: Track): Generator<PlayedNote> {
@@ -1012,6 +1175,9 @@ export class AudioEngine {
     this.mods.stop();
     this.isPlaying = false;
     this.deck.onStop();
+    this.turn = null;
+    this.lap = 0;
+    this.cueOffset = 0;
     this.currentBar = 0;
     this.barSteps = 0;
     this.evolutionStepTokens = MAX_EVOLUTION_STEP_BUDGET;
@@ -1592,7 +1758,7 @@ export class AudioEngine {
     if (parts[0] === "master") {
       if (parts[1] === "volume") {
         if (!this.master) return null;
-        return this.signalHandle(path, this.master.gain as unknown as Tone.Signal<"number">, 0, 1.5);
+        return this.signalHandle(path, this.master.gain as unknown as Tone.Signal<"number">, 0, MAX_MASTER_GAIN);
       }
       if (parts[1] === "fx") {
         const idx = Number(parts[2]);
@@ -1776,7 +1942,7 @@ export class AudioEngine {
     h.set(c, ramp);
     // Volume, pan and BPM are already mirrored in the song configuration.
     const [target, section, index] = path.split(".");
-    if (target === "master" && section === "volume") this.parameterEdits.set("master.volume", c);
+    if (target === "master" && section === "volume") this.masterGain = c;
     else if (section === "synth") this.parameterEdits.set(path, c);
     else if (section === "fx") {
       // Index aliases address the same node. Store one key for each real parameter.
@@ -1926,7 +2092,11 @@ export class AudioEngine {
       // Tone looks ahead, so a tick from before a quick stop can arrive after the
       // restart. Counting it would put this part a step early for the whole song.
       if (!Tone.getContext().isOffline && (!this.isPlaying || time < this.startedAt - 0.005)) return;
-      if (!Tone.getContext().isOffline) track.nextTick = Math.round(Tone.getTransport().getTicksAtTime(time)) + subdivisionTicks(subdivision);
+      if (!Tone.getContext().isOffline) {
+        const tick = Math.round(Tone.getTransport().getTicksAtTime(time));
+        this.arrive(tick, time);
+        track.nextTick = tick + subdivisionTicks(subdivision);
+      }
       const steps = track.current.notes;
       if (!steps || steps.length === 0) {
         this.advanceBarClock(track, subdivision, time);
@@ -2066,15 +2236,21 @@ export class AudioEngine {
     this.totalBars++;
     this.currentBar++;
     const section = this.getCurrentSection();
-    const nextSection = section && this.currentBar >= section.bars ? this.sections.get(this.arrangement[(this.currentSectionIndex + 1) % this.arrangement.length]) : section;
+    const loop = Tone.getContext().isOffline || time === undefined || this.deck.state().recording ? null : this.activeLoop();
+    const back = loop && track.nextTick !== undefined && ((this.songBar() - 1) % this.totalSongBars()) + 1 === loop.end ? placeAt(this.shape(), barStart(this.shape(), loop.start)) : null;
+    const nextSection = back ? this.sections.get(this.arrangement[back.index]) ?? null : section && this.currentBar >= section.bars ? this.sections.get(this.arrangement[(this.currentSectionIndex + 1) % this.arrangement.length]) : section;
     const [nextBeats, nextUnit] = nextSection?.timeSignature ?? this.timeSignature;
     const curSecondsPerBar = (60 / (section?.bpm ?? this.bpm)) * beats * (4 / unit);
     const secondsPerBar = (60 / (nextSection?.bpm ?? this.bpm)) * nextBeats * (4 / nextUnit);
     this.mods.onBar(this.totalBars, secondsPerBar);
     this.mods.setPositions(section ? this.currentBar / section.bars : (this.currentBar % 8) / 8, this.arrangement.length ? this.currentSectionIndex / this.arrangement.length : 0);
     this.runEvolution(curSecondsPerBar);
-    if (section && this.currentBar >= section.bars) {
+    if (back) {
+      this.turn = { tick: track.nextTick!, bar: back.bar };
+      this.applySectionTransport(time! + Tone.Time(subdivision).toSeconds(), nextSection);
+    } else if (section && this.currentBar >= section.bars) {
       this.currentBar = 0;
+      if (this.currentSectionIndex + 1 >= this.arrangement.length) this.lap = (this.lap + 1) % Math.max(1, Math.round(this.deck.lap() / this.deck.length()));
       this.currentSectionIndex = (this.currentSectionIndex + 1) % this.arrangement.length;
       this.tracks.forEach((t) => (t.stepIndex = 0));
       this.applySectionPatterns();
@@ -2124,6 +2300,34 @@ export class AudioEngine {
       for (const key of [...this.sectionSources.keys()]) if (key.endsWith(`\u0000${id}`)) this.sectionSources.delete(key);
     }
     if (emit) this.emitChange();
+  }
+
+  /** A copy of a part right below it, with its effects, rules and what it plays in every section. */
+  duplicateTrack(id: string): TrackState {
+    const track = this.tracks.get(id);
+    if (!track) throw new Error(`no track "${id}"`);
+    const base = id.replace(/-copy(-\d+)?$/, "").slice(0, 48);
+    let copy = `${base}-copy`;
+    for (let n = 2; this.tracks.has(copy); n++) copy = `${base}-copy-${n}`;
+    const patterns = [...this.sections.values()].flatMap((section) => (section.trackPatterns[id] ? [[section, structuredClone(section.trackPatterns[id])] as const] : []));
+    this.assertSectionStepBudget(this.currentSectionSteps() + patterns.reduce((total, [, notes]) => total + notes.length, 0));
+    this.addTrack({ ...structuredClone(track.config), id: copy, name: `${track.config.name.slice(0, 120)} copy` });
+    for (const [section, notes] of patterns) section.trackPatterns[copy] = notes;
+    const added = this.tracks.get(copy)!;
+    added.seed = structuredClone(track.seed);
+    added.rules = track.rules.map((rule) => ({ ...structuredClone(rule), fired: 0 }));
+    added.muted = track.muted;
+    added.solo = track.solo;
+    // Synth settings changed since the part was made live here until it is saved.
+    for (const [path, value] of [...this.parameterEdits]) if (path.startsWith(`${id}.`) && this.resolveParam(copy + path.slice(id.length))) this.setParam(copy + path.slice(id.length), value, 0);
+    const order = [...this.tracks.keys()].filter((key) => key !== copy);
+    order.splice(order.indexOf(id) + 1, 0, copy);
+    const entries = order.map((key) => [key, this.tracks.get(key)!] as const);
+    this.tracks.clear();
+    for (const [key, value] of entries) this.tracks.set(key, value);
+    this.applySectionPatterns();
+    this.emitChange();
+    return this.trackState(added);
   }
 
   trackMixValue(id: string, parameter: "volume" | "pan"): number {
@@ -2376,6 +2580,8 @@ export class AudioEngine {
       this.currentSectionIndex = 0;
       this.currentBar = 0;
       this.barSteps = 0;
+      this.lap = 0;
+      this.cueOffset = 0;
       this.applySectionPatterns();
       this.applySectionTransport();
       this.notifySection();
@@ -2397,6 +2603,9 @@ export class AudioEngine {
       if (idx < 0) throw new Error(`section "${idOrIndex}" is not in the arrangement`);
       this.currentSectionIndex = idx;
     }
+    this.turn = null;
+    this.lap = 0;
+    this.cueOffset = 0;
     this.currentBar = 0;
     this.barSteps = 0;
     this.evolutionStepTokens = MAX_EVOLUTION_STEP_BUDGET;
@@ -2417,9 +2626,8 @@ export class AudioEngine {
   }
 
   /** Apply the current section's meter/tempo overrides (or the song defaults), at `at` (the next bar line) when known. */
-  private applySectionTransport(at?: number): void {
+  private applySectionTransport(at?: number, section = this.getCurrentSection()): void {
     if (!this.started) return;
-    const section = this.getCurrentSection();
     const ts = section?.timeSignature ?? this.timeSignature;
     const transport = Tone.getTransport();
     const cur = transport.timeSignature;
@@ -2630,6 +2838,8 @@ export class AudioEngine {
       scale: this.scale,
       tuning: this.tuning,
       isPlaying: this.isPlaying,
+      loop: this.loopRange && fitLoop(this.loopRange, this.totalSongBars()),
+      masterVolume: this.masterVolume(),
       tracks,
       sections,
       arrangement: [...this.arrangement],
@@ -2662,6 +2872,7 @@ export class AudioEngine {
         .filter(([, p]) => p.custom)
         .map(([id, p]) => ({ id, ...p })),
       masterFx: this.masterFxConfig,
+      ...(this.masterVolume() === 0 ? {} : { masterVolume: this.masterVolume() }),
       modulations: this.mods.list(),
       macros: Object.fromEntries(this.mods.macros),
       visuals,
@@ -2683,14 +2894,19 @@ export class AudioEngine {
     };
     const playing = this.isPlaying;
     const section = this.getCurrentSection()?.id;
+    const at = this.place();
+    const loop = this.loopRange;
     await this.importSong(song, true);
+    this.loopRange = loop;
     this.sectionSources = new Map(sectionSources);
-    if (this.master) this.master.gain.value = 0.8;
     for (const [path, value] of parameters) {
       if (this.resolveParam(path)) this.setParam(path, value, 0);
     }
+    // Undo keeps the playhead where it is, following its section if that moved.
+    const index = section === undefined || this.arrangement[at.index] === section ? at.index : this.arrangement.indexOf(section);
+    if (index === at.index) this.locate(barStart(this.shape(), at.bar) + at.offset);
+    else if (index >= 0) this.jumpToSection(index);
     if (playing) await this.play();
-    if (section && this.arrangement.includes(section)) this.jumpToSection(section);
   }
 
   async importSong(song: SongFile, restoreHistory = false): Promise<void> {
@@ -2773,6 +2989,9 @@ export class AudioEngine {
     this.mods.macros.clear();
     [...this.tracks.keys()].forEach((id) => this.removeTrack(id, false));
     this.setMasterFx([]);
+    this.loopRange = null;
+    this.masterGain = Math.min(MAX_MASTER_GAIN, MASTER_GAIN * 10 ** (clampFinite(song.masterVolume, 0, -60, 6) / 20));
+    if (this.master) this.master.gain.value = this.masterGain;
     this.deck.load(song.audioTracks);
     this.sections.clear();
     this.sectionSources.clear();
@@ -2925,6 +3144,9 @@ export class AudioEngine {
 
   clear(): void {
     this.stop();
+    this.loopRange = null;
+    this.masterGain = MASTER_GAIN;
+    if (this.master) this.master.gain.value = MASTER_GAIN;
     this.deck.load([]);
     this.mods.clear();
     this.mods.macros.clear();

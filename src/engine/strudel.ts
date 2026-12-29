@@ -560,6 +560,8 @@ async function resumeAfterHistory(): Promise<void> {
 }
 
 export async function stopAll(): Promise<void> { engine.stop(); await stopStrudel(); }
+/** Tone keeps its playhead. Strudel code has none, so it stops. */
+export async function pauseAll(): Promise<void> { engine.pause(); await stopStrudel(); }
 export async function resetStrudelDraft(): Promise<void> {
   projectHistory.check();
   await stopStrudel();
@@ -571,4 +573,4 @@ export async function resetStrudelDraft(): Promise<void> {
   setUntrustedDraft(false);
   recordProject(before);
 }
-export const strudel = { code, selected, status, captureProject, restoreProject, resumeAfterHistory, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, reset: resetStrudelDraft, play: playSelected, select: selectEngine, isUntrustedDraft: () => untrustedDraft };
+export const strudel = { code, selected, status, captureProject, restoreProject, resumeAfterHistory, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, pause: pauseAll, reset: resetStrudelDraft, play: playSelected, select: selectEngine, isUntrustedDraft: () => untrustedDraft };

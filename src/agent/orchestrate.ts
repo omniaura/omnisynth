@@ -141,7 +141,7 @@ export function createRunHandle(): RunHandle {
 /** Tools that only read state (get_state, list_library, search_conversation_history, …). */
 const READ_ONLY_TOOL = /^(get|list|read|search)_/;
 /** Transport controls change playback, not the song. Looking at or saving the project changes neither. */
-const TRANSPORT_TOOL = new Set(["play", "stop", "project_status", "save_project"]);
+const TRANSPORT_TOOL = new Set(["play", "pause", "stop", "seek", "set_loop", "set_metronome", "project_status", "save_project"]);
 
 /**
  * Tools withheld from external jobs (`omnisynth://generate` deep links and bridge `/generate`)

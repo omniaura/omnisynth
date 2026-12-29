@@ -1,22 +1,19 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
-import { layout, type AudioClip, type AudioTrack } from "../../shared/audio-track";
+import { layout, type AudioClip, type AudioTrack, type SongShape } from "../../shared/audio-track";
 import { errorMessage } from "../../shared/errors";
+import { barStart, placeAt } from "../../shared/transport";
 import { engine, type TrackState } from "../engine/engine";
 import { stepsPerBar } from "../engine/patterns";
-import { listInputs, type InputDevice } from "../engine/recorder";
-import { strudel } from "../engine/strudel";
 import { projectHistory } from "../lib/history";
 import { computePartPitchRange, notePitch } from "../lib/timeline-pitch";
 import { editTone } from "../lib/tone-history";
+import { attempt, recorder } from "../lib/transport";
 import { store } from "../stores/app";
 import "./Timeline.css";
 
 /** The whole song left to right: sections, recorded takes, and (in the studio) what each part plays. */
 
 const COLORS = ["#ff8768", "#ffbc72", "#edda81", "#53d8ae", "#68bafd", "#c89bff", "#ff8fc7", "#9be36d"];
-const deviceKey = "omnisynth.microphone";
-
-function remembered(): string { try { return localStorage.getItem(deviceKey) ?? ""; } catch { return ""; } }
 
 /** Redraw a canvas at the display's resolution whenever its inputs or size change. */
 function Drawing(props: { draw: (context: CanvasRenderingContext2D, width: number, height: number) => void; class?: string }) {
@@ -119,19 +116,16 @@ export default function Timeline(props: { simple?: boolean }) {
   const song = store.song;
   const [position, setPosition] = createSignal(0);
   const [level, setLevel] = createSignal(0);
-  const [inputs, setInputs] = createSignal<InputDevice[]>([]);
-  const [device, setDevice] = createSignal(remembered());
-  const [armed, setArmed] = createSignal("");
-  const [starting, setStarting] = createSignal(false);
+  const { inputs, device, starting, target } = recorder;
   const recording = () => song.recording !== null;
-  const shape = createMemo(() => { void song.tracks.length; return layout({ timeSignature: song.timeSignature, arrangement: song.arrangement, sections: song.sections, loopBeats: engine.deck.length() }); });
+  const songShape = createMemo((): SongShape => { void song.tracks.length; return { timeSignature: song.timeSignature, arrangement: song.arrangement, sections: song.sections, loopBeats: engine.deck.length() }; });
+  const shape = createMemo(() => layout(songShape()));
   const total = createMemo(() => {
     void song.audioTracks.map((track) => track.clips.length);
     const lap = Math.max(shape().length, engine.deck.lap());
     // While recording past the end, let the timeline grow a loop at a time.
     return recording() ? Math.max(lap, Math.ceil((position() + 1) / shape().length) * shape().length) : lap;
   });
-  const target = () => song.audioTracks.find((track) => track.id === armed()) ?? song.audioTracks[0];
 
   createEffect(() => {
     if (props.simple && song.monitoring) void engine.deck.setMonitor(false);
@@ -141,7 +135,7 @@ export default function Timeline(props: { simple?: boolean }) {
     let frame = 0;
     const follow = () => { setPosition(engine.deck.position()); setLevel(engine.deck.level()); frame = requestAnimationFrame(follow); };
     frame = requestAnimationFrame(follow);
-    const refresh = () => void listInputs().then(setInputs).catch(() => undefined);
+    const { refresh } = recorder;
     refresh();
     navigator.mediaDevices?.addEventListener("devicechange", refresh);
     onCleanup(() => {
@@ -151,45 +145,46 @@ export default function Timeline(props: { simple?: boolean }) {
     });
   });
 
-  async function record() {
-    if (recording()) { await strudel.stop(); return; }
-    if (starting()) return;
-    setStarting(true);
-    try {
-      await strudel.select("tone");
-      await engine.init();
-      const before = target()?.id;
-      const id = before ?? editTone(() => engine.deck.add()).id;
-      setArmed(id);
-      const known = inputs().some((input) => input.id === device());
-      try { await engine.deck.record(id, { device: known ? device() : "", countIn: 1 }); }
-      catch (error) {
-        // Do not leave an empty track behind when the microphone could not be used.
-        if (!before) await projectHistory.undo();
-        throw error;
-      }
-      // Names are only available once the microphone has been allowed.
-      setInputs(await listInputs());
-    } catch (error) {
-      const name = error instanceof DOMException ? error.name : "";
-      store.showToast(name === "NotAllowedError" ? "OmniSynth can’t use the microphone. Allow it in System Settings → Privacy & Security → Microphone."
-        : name === "NotFoundError" || name === "OverconstrainedError" ? "No microphone found. Connect one and try again." : errorMessage(error));
-    } finally { setStarting(false); }
+  /** A press on the ruler: a click moves the playhead, a drag chooses the bars to loop. */
+  const [picking, setPicking] = createSignal<{ id: number; x: number; from: number; to: number; moved: boolean }>();
+  function barUnder(event: PointerEvent & { currentTarget: HTMLElement }): number {
+    const box = event.currentTarget.getBoundingClientRect();
+    const beat = Math.max(0, Math.min(0.9999, (event.clientX - box.left) / box.width)) * total();
+    return Math.min(engine.totalSongBars() - 1, placeAt(songShape(), beat).bar);
   }
-  function choose(id: string) {
-    setDevice(id);
-    try { localStorage.setItem(deviceKey, id); } catch { /* remembered for this session only */ }
-    void engine.deck.setMonitor(false);
+  function press(event: PointerEvent & { currentTarget: HTMLElement }) {
+    if (event.button !== 0 || recording()) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const bar = barUnder(event);
+    setPicking({ id: event.pointerId, x: event.clientX, from: bar, to: bar, moved: false });
   }
+  function drag(event: PointerEvent & { currentTarget: HTMLElement }) {
+    const pick = picking();
+    if (pick?.id !== event.pointerId || (!pick.moved && Math.abs(event.clientX - pick.x) < 5)) return;
+    setPicking({ ...pick, to: barUnder(event), moved: true });
+  }
+  function release(event: PointerEvent, apply: boolean) {
+    const pick = picking();
+    if (pick?.id !== event.pointerId) return;
+    setPicking(undefined);
+    if (apply) attempt(() => { if (pick.moved) engine.setLoop(true, Math.min(pick.from, pick.to), Math.max(pick.from, pick.to) + 1); else engine.locateBar(pick.from); });
+  }
+  const loopSpan = createMemo(() => {
+    const pick = picking();
+    const loop = pick?.moved ? { start: Math.min(pick.from, pick.to), end: Math.max(pick.from, pick.to) + 1, on: true } : song.loop;
+    if (!loop) return null;
+    const left = barStart(songShape(), loop.start), right = barStart(songShape(), loop.end);
+    return { on: loop.on, left: (left / total()) * 100, width: ((right - left) / total()) * 100 };
+  });
   const lanes = () => props.simple ? [] : song.tracks;
   const bars = () => Math.round(total() / ((song.timeSignature[0] * 4) / song.timeSignature[1]));
 
   return <section class="timeline" classList={{ simple: props.simple, panel: !props.simple }} aria-label="Timeline" data-testid="timeline">
     <div class="timeline-bar">
-      <button class="record" classList={{ on: recording() }} disabled={starting() || projectHistory.busy()} onClick={() => void record()} data-testid="record-take"><i />{recording() ? "Stop recording" : starting() ? "Opening microphone…" : props.simple && !song.audioTracks.length ? "Sing or rap over it" : "Record"}</button>
+      <Show when={props.simple}><button class="record" classList={{ on: recording() }} disabled={starting() || projectHistory.busy()} onClick={() => void recorder.toggle()} data-testid="record-take"><i />{recording() ? "Stop recording" : starting() ? "Opening microphone…" : song.audioTracks.length ? "Record" : "Sing or rap over it"}</button></Show>
       <Show when={!props.simple || song.audioTracks.length}>
         <label class="mic"><span>Microphone</span>
-          <select value={device()} disabled={recording()} onChange={(event) => choose(event.currentTarget.value)}>
+          <select value={device()} disabled={recording()} onChange={(event) => recorder.choose(event.currentTarget.value)}>
             <option value="">System default</option>
             <For each={inputs()}>{(input) => <option value={input.id} selected={input.id === device()}>{input.label}</option>}</For>
           </select>
@@ -197,7 +192,6 @@ export default function Timeline(props: { simple?: boolean }) {
         <div class="input-level" role="meter" aria-label="Microphone level" aria-valuemin="0" aria-valuemax="1" aria-valuenow={Number(level().toFixed(2))}><i classList={{ hot: level() > 0.98 }} style={{ width: `${Math.sqrt(level()) * 100}%` }} /></div>
       </Show>
       <Show when={!props.simple}>
-        <button class="btn-ghost small" classList={{ active: song.metronome }} aria-pressed={song.metronome} onClick={() => engine.deck.setMetronome(!song.metronome)}>Metronome</button>
         <button class="btn-ghost small" classList={{ active: song.monitoring }} aria-pressed={song.monitoring} title="Use headphones, or it will feed back" disabled={recording()} onClick={() => { const on = !song.monitoring; void engine.init().then(() => engine.deck.setMonitor(on, device())).catch((error) => store.showToast(errorMessage(error))); }}>Hear myself</button>
         <span class="spacer" />
         <button class="btn-ghost small" disabled={projectHistory.busy()} onClick={() => { void engine.init().then(() => editTone(() => engine.deck.add())).catch((error) => store.showToast(errorMessage(error))); }}>+ Voice track</button>
@@ -206,12 +200,15 @@ export default function Timeline(props: { simple?: boolean }) {
     </div>
     <Show when={!props.simple || song.audioTracks.length}>
       <div class="timeline-lanes" style={{ "--bars": bars() }}>
-        <div class="lane ruler"><div class="lane-head">{bars()} bars</div><div class="lane-body">
-          <For each={shape().sections}>{(section) => <button style={{ left: `${(section.start / total()) * 100}%`, width: `${(section.beats / total()) * 100}%` }} disabled={recording()} onClick={() => engine.jumpToSection(section.index)}>{section.name}</button>}</For>
+        <div class="lane ruler"><div class="lane-head">{bars()} bars</div><div class="lane-body" classList={{ locked: recording() }} title="Click to move the playhead. Drag to loop a range." data-testid="ruler"
+          onPointerDown={press} onPointerMove={drag} onPointerUp={(event) => release(event, true)} onPointerCancel={(event) => release(event, false)}>
+          <For each={shape().sections}>{(section) => <button style={{ left: `${(section.start / total()) * 100}%`, width: `${(section.beats / total()) * 100}%` }} disabled={recording()}
+            onClick={(event) => { if (!event.detail) attempt(() => engine.locate(section.start)); }}>{section.name}</button>}</For>
+          <Show when={loopSpan()}>{(span) => <i class="loop-range" classList={{ on: span().on }} style={{ left: `${span().left}%`, width: `${span().width}%` }} data-testid="loop-range" />}</Show>
         </div></div>
-        <For each={song.audioTracks}>{(track) => <RecordedLane track={track} total={total()} armed={target()?.id === track.id} arm={() => setArmed(track.id)} position={position} />}</For>
+        <For each={song.audioTracks}>{(track) => <RecordedLane track={track} total={total()} armed={target()?.id === track.id} arm={() => recorder.arm(track.id)} position={position} />}</For>
         <For each={lanes()}>{(track, i) => <PartLane track={track} color={COLORS[i() % COLORS.length]} total={total()} sections={shape().sections} />}</For>
-        <div class="playhead"><i style={{ left: `${Math.min(100, (position() / total()) * 100)}%` }} /></div>
+        <div class="playhead"><Show when={loopSpan()?.on && loopSpan()}>{(span) => <b style={{ left: `${span().left}%`, width: `${span().width}%` }} />}</Show><i style={{ left: `${Math.min(100, (position() / total()) * 100)}%` }} /></div>
       </div>
     </Show>
   </section>;

@@ -294,6 +294,21 @@ test("security: live loadRecording enforces studio byte budget and aborts immedi
       loadRecording("studio-bell-dark", { maxBytes: cap }),
     ]);
     assert.ok(getStudioBytes() <= cap, `live studio bytes (${getStudioBytes()}) must not exceed cap (${cap})`);
+
+    // Non-abort render/buffer errors must propagate to callers instead of being swallowed by eviction abort.
+    const failingCtx = {
+      sampleRate: 44_100,
+      isOffline: false,
+      transport: { bpm: { value: 120 }, timeSignature: 4 },
+      createBuffer() {
+        throw new Error("simulated AudioBuffer allocation failure");
+      },
+    };
+    Tone.setContext(failingCtx as unknown as Tone.BaseContext);
+    await assert.rejects(
+      loadRecording("studio-kick-punch", { maxBytes: cap }),
+      /simulated AudioBuffer allocation failure/,
+    );
   } finally {
     Tone.setContext(prevContext);
   }

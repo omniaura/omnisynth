@@ -318,8 +318,9 @@ async function renderSound(sound: StudioName, key: string, maxBytes = MAX_STUDIO
     }
   } catch (error) {
     // Nothing would ever clear a half-made sound away; never touch newer state if already evicted/superseded.
+    const wasAborted = controller.signal.aborted;
     if (studioLoadAborts.get(key) === controller) evictStudioSound(key);
-    if (controller.signal.aborted) return;
+    if (wasAborted) return;
     throw error;
   } finally {
     if (studioLoadAborts.get(key) === controller) studioLoadAborts.delete(key);

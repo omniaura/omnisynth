@@ -949,3 +949,97 @@ test("Pass 75: createBoundedDecompressor/readBoundedIncomingBody/fetchPinnedPubl
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("sample cache refuses symlinked cacheDir or ancestor directories before mkdirSync and ignores spoofed HOME", { skip: process.platform === "win32" }, async () => {
+  const { EventEmitter } = await import("node:events");
+  const { cacheDir } = await import("../samples.ts");
+  const root = mkdtempSync(join(tmpdir(), "omnisynth-cache-symlink-"));
+  const victim = join(root, "victim");
+  mkdirSync(victim, { mode: 0o700 });
+  const linkedCacheRoot = join(root, "linked-samples");
+  symlinkSync(victim, linkedCacheRoot);
+
+  const prevCache = process.env.OMNISYNTH_CACHE_DIR;
+  const prevXdg = process.env.XDG_CACHE_HOME;
+  const prevHome = process.env.HOME;
+
+  const makeMockReq = (statusCode: number, body: Buffer) =>
+    ((_url: unknown, _opts: unknown, onRes: (res: unknown) => void) => {
+      const req = Object.assign(new EventEmitter(), {
+        destroy() {},
+        end() {
+          const res = Object.assign(new EventEmitter(), {
+            statusCode,
+            headers: { "content-type": "application/octet-stream", "content-length": String(body.length) },
+            destroyed: false,
+            pause() {},
+            resume() {},
+            destroy() { this.destroyed = true; },
+          });
+          onRes(res);
+          if (!res.destroyed && body.length > 0) res.emit("data", body);
+          if (!res.destroyed) res.emit("end");
+        },
+      });
+      return req;
+    }) as never;
+
+  try {
+    // 1. Symlinked cache root must not be traversed or written (neither mkdirSync nor file writes) by writeCache or writeNegative.
+    process.env.OMNISYNTH_CACHE_DIR = linkedCacheRoot;
+    const url = "https://example.com/kit/kick.wav";
+    const stats200: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    const fetched = await cachedFetch(url, false, stats200, {
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      requestFn: makeMockReq(200, Buffer.from("RIFFDATA")),
+    });
+    assert.equal(fetched?.status, 200);
+    assert.deepEqual(readdirSync(victim), [], "writeCache must not create host subdirs or files inside symlinked cacheDir");
+    assert.ok(stats200.cacheWarnings.some((w) => /symbolic link/i.test(w)), `expected symlink warning, got ${JSON.stringify(stats200.cacheWarnings)}`);
+
+    const missingUrl = "https://example.com/kit/missing.wav";
+    const stats404: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    const missed = await cachedFetch(missingUrl, false, stats404, {
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      requestFn: makeMockReq(404, Buffer.alloc(0)),
+    });
+    assert.equal(missed?.status, 404);
+    assert.deepEqual(readdirSync(victim), [], "writeNegative must not create host subdirs or files inside symlinked cacheDir");
+
+    // 2. Pre-seeded cache entries inside a symlinked cacheDir must never be served by readCache or readNegative.
+    const hostDir = join(victim, "example.com");
+    mkdirSync(hostDir, { mode: 0o700 });
+    const hash = createHash("sha256").update(url).digest("hex").slice(0, 32);
+    writeFileSync(join(hostDir, hash), Buffer.from("POISONED"));
+    writeFileSync(join(hostDir, `${hash}.json`), JSON.stringify({ status: 200, contentType: "audio/wav" }));
+    assert.equal(readCache(url), null, "readCache must refuse cache entries under symlinked cacheDir");
+
+    const missHash = createHash("sha256").update(missingUrl).digest("hex").slice(0, 32);
+    writeFileSync(join(hostDir, `${missHash}.missing.json`), JSON.stringify({ status: 404, at: new Date().toISOString() }));
+    assert.equal(readNegative(missingUrl), null, "readNegative must refuse negative entries under symlinked cacheDir");
+
+    // 3. Symlinked ancestor directory above cacheDir is also blocked.
+    const nestedCache = join(linkedCacheRoot, "nested", "samples");
+    process.env.OMNISYNTH_CACHE_DIR = nestedCache;
+    const statsNested: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    await cachedFetch(url, false, statsNested, {
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      requestFn: makeMockReq(200, Buffer.from("RIFFDATA")),
+    });
+    assert.equal(existsSync(join(victim, "nested")), false, "writeCache must not create dirs under symlinked ancestor");
+
+    // 4. Default cacheDir ignores spoofed HOME when OMNISYNTH_CACHE_DIR and XDG_CACHE_HOME are unset.
+    delete process.env.OMNISYNTH_CACHE_DIR;
+    delete process.env.XDG_CACHE_HOME;
+    process.env.HOME = join(root, "spoofed-home");
+    assert.equal(cacheDir().includes("spoofed-home"), false, "cacheDir must use resolveTrustedHomeDir() instead of spoofed HOME");
+  } finally {
+    if (prevCache === undefined) delete process.env.OMNISYNTH_CACHE_DIR;
+    else process.env.OMNISYNTH_CACHE_DIR = prevCache;
+    if (prevXdg === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = prevXdg;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

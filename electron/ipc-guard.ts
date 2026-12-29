@@ -3103,6 +3103,7 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "CLAUDE_CODE_SHELL",
   "CLAUDE_CODE_SHELL_PREFIX",
   "CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT",
+  "CLAUDE_CODE_GIT_BASH_PATH",
   "CLAUDE_CODE_TMPDIR",
   "CLAUDE_CODE_EXTRA_BODY",
   "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
@@ -3275,10 +3276,15 @@ export function hardenPackagedWindowsEnv(
     seen.add(norm);
     pathEntries.push(dir);
   }
-  scrubEnvCaseInsensitive(env, ["PSModulePath", "PATHEXT", "PATH", "SystemRoot", "windir", "SystemDrive", "ComSpec", "USERPROFILE", "APPDATA", "LOCALAPPDATA"]);
+  scrubEnvCaseInsensitive(env, [
+    "PSModulePath", "PATHEXT", "PATH", "SystemRoot", "windir", "SystemDrive", "ComSpec",
+    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOME", "HOMEDRIVE", "HOMEPATH", "ProgramData",
+  ]);
+  const systemDrive = systemRoot.slice(0, 2);
   setEnvKeyCaseInsensitive(env, "SystemRoot", systemRoot);
   setEnvKeyCaseInsensitive(env, "windir", systemRoot);
-  setEnvKeyCaseInsensitive(env, "SystemDrive", systemRoot.slice(0, 2));
+  setEnvKeyCaseInsensitive(env, "SystemDrive", systemDrive);
+  setEnvKeyCaseInsensitive(env, "ProgramData", `${systemDrive}\\ProgramData`);
   setEnvKeyCaseInsensitive(env, "ComSpec", win32Path.join(sys32, "cmd.exe"));
   setEnvKeyCaseInsensitive(env, "PATHEXT", ".COM;.EXE;.BAT;.CMD");
   setEnvKeyCaseInsensitive(env, "PATH", pathEntries.join(";"));
@@ -3286,6 +3292,10 @@ export function hardenPackagedWindowsEnv(
     setEnvKeyCaseInsensitive(env, "USERPROFILE", home);
     setEnvKeyCaseInsensitive(env, "APPDATA", win32Path.join(home, "AppData", "Roaming"));
     setEnvKeyCaseInsensitive(env, "LOCALAPPDATA", win32Path.join(home, "AppData", "Local"));
+    if (/^[A-Za-z]:[\\/]/.test(home)) {
+      setEnvKeyCaseInsensitive(env, "HOMEDRIVE", home.slice(0, 2));
+      setEnvKeyCaseInsensitive(env, "HOMEPATH", home.slice(2).replace(/\//g, "\\"));
+    }
   }
 }
 

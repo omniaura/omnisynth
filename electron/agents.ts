@@ -41,7 +41,7 @@ function load(): AgentInstance[] {
   try { parsed = JSON.parse(raw); } catch { return []; }
   if (!Array.isArray(parsed)) return [];
   // One damaged entry must not hide the others.
-  return parsed.slice(0, MAX_AGENT_INSTANCES).flatMap((item) => { try { return [parseAgentInstance(item)]; } catch { return []; } });
+  return parsed.slice(0, MAX_AGENT_INSTANCES).flatMap((item) => { try { return [parseAgentInstance(item, process.platform)]; } catch { return []; } });
 }
 
 const all = () => withDefaultInstances(load());
@@ -127,7 +127,7 @@ let saveQueue: Promise<void> = Promise.resolve();
 /** `approve` shows the exact program before OmniSynth will ever run something other than a built-in agent's own command. */
 export function saveAgent(raw: unknown, approve: (instance: AgentInstance) => Promise<boolean>): Promise<void> {
   const work = async () => {
-    const parsed = parseAgentInstance(raw);
+    const parsed = parseAgentInstance(raw, process.platform);
     const previous = all().find((instance) => instance.id === parsed.id);
     if (previous && previous.driver !== parsed.driver) throw new Error("That id belongs to another provider");
     const next = restoreRedacted(parsed, previous);

@@ -11,8 +11,8 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdi
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
-import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
+import { hasUnsafeSymlinkAncestor, resolveTrustedHomeDir } from "../shared/ditto-cli-login.ts";
 import {
   createFetchMemoryBudget,
   isInternalHost,
@@ -23,6 +23,7 @@ import {
   type FetchMemoryBudget,
 } from "../shared/net.ts";
 import { sanitizeCliText } from "../shared/sanitize.ts";
+import { isPackagedBundledCli } from "./env.ts";
 
 export { isInternalHost, isInternalIp };
 export type AssetFetchBudget = FetchMemoryBudget;
@@ -84,7 +85,11 @@ export function resolveBanks(names: string[]): string[] {
 }
 
 export function cacheDir(): string {
-  return process.env.OMNISYNTH_CACHE_DIR || join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "omnisynth", "samples");
+  if (process.env.OMNISYNTH_CACHE_DIR) return process.env.OMNISYNTH_CACHE_DIR;
+  const cacheBase = !isPackagedBundledCli() && process.env.XDG_CACHE_HOME
+    ? process.env.XDG_CACHE_HOME
+    : join(resolveTrustedHomeDir(), ".cache");
+  return join(cacheBase, "omnisynth", "samples");
 }
 
 export interface CacheEntry {
@@ -112,8 +117,13 @@ const MAX_CACHE_META_BYTES = 64 * 1024;
 
 function isSafeCacheDir(dir: string): boolean {
   try {
-    if (!lstatSync(dir).isDirectory()) return false;
-    const realRoot = realpathSync(resolve(cacheDir()));
+    if (hasUnsafeSymlinkAncestor(join(dir, "_"))) return false;
+    const root = resolve(cacheDir());
+    const rootSt = lstatSync(root);
+    if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) return false;
+    const dirSt = lstatSync(dir);
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) return false;
+    const realRoot = realpathSync(root);
     const realDir = realpathSync(dir);
     return realDir.startsWith(realRoot + sep);
   } catch {
@@ -205,6 +215,7 @@ export const MAX_DISK_CACHE_BYTES = 2 * 1024 * 1024 * 1024;
 const diskCacheBytesByRoot = new Map<string, number>();
 
 function measureDiskCacheBytes(root: string): number {
+  if (hasUnsafeSymlinkAncestor(join(root, "_"))) return 0;
   let total = 0;
   let hostDirs: string[];
   try {
@@ -255,6 +266,9 @@ function writeCache(url: string, entry: CacheEntry, maxDiskCacheBytes = MAX_DISK
       throw new PolicyError(`sample disk cache quota exceeded (${maxDiskCacheBytes} bytes); skipping cache write`);
     }
   }
+  if (hasUnsafeSymlinkAncestor(join(dir, "_"), { allowMissing: true })) {
+    throw new PolicyError("refusing to write sample cache through a symbolic link");
+  }
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (!isSafeCacheDir(dir)) throw new PolicyError("refusing to write sample cache outside cache directory");
   const suffix = `${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
@@ -284,6 +298,9 @@ function writeNegative(url: string, status: number, maxDiskCacheBytes = MAX_DISK
     currentDiskBytes = measureDiskCacheBytes(root);
     diskCacheBytesByRoot.set(root, currentDiskBytes);
     if (currentDiskBytes + writeBytes > maxDiskCacheBytes) return;
+  }
+  if (hasUnsafeSymlinkAncestor(join(dir, "_"), { allowMissing: true })) {
+    throw new PolicyError("refusing to write sample negative cache through a symbolic link");
   }
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (!isSafeCacheDir(dir)) throw new PolicyError("refusing to write sample negative cache outside cache directory");

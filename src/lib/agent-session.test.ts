@@ -134,8 +134,9 @@ test("findBinary rejects world-writable PATH directories and world-writable bina
 
 test("removeAgent requires approval when resetting a built-in agent with custom execution settings", async () => {
   let approvals = 0;
+  const customBinary = process.platform === "win32" ? "C:\\Windows\\System32\\cmd.exe" : "/usr/bin/true";
   await saveAgent(
-    { id: "claudeAgent", driver: "claudeAgent", config: { binaryPath: "/usr/bin/true" } },
+    { id: "claudeAgent", driver: "claudeAgent", config: { binaryPath: customBinary } },
     async () => { approvals++; return true; },
   );
   assert.equal(approvals, 1);

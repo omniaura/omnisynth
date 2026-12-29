@@ -18541,7 +18541,7 @@ test("Pass 61: Array.prototype/iterator bypasses, WebGL1 bufferData, Canvas2D dr
   {
     const cliMainSrc = readFileSync(resolve(process.cwd(), "cli/main.ts"), "utf8");
     assert.match(cliMainSrc, /function safeJsonStringify\(/);
-    assert.match(cliMainSrc, /\[\\u007f-\\u009f\]/);
+    assert.match(cliMainSrc, /\[\\u007f-\\u009f[^\]]*\]/);
     const cliRes = spawnSync(
       process.execPath,
       ["cli/omnisynth.mjs", "analyze", "nonexistent-\u009b31mINJECT.wav", "--json"],
@@ -23544,7 +23544,7 @@ test("Pass 172: formatGenerateConsent discloses local agent execution, SCRUBBED_
   assert.match(agentsSrc, /mkdtempSync\(join\(privateAgentWorkDirBase\(\),\s*"omnisynth-agent-check-"\)\)/);
   assert.match(agentsSrc, /execFile\(program\.file,\s*program\.args,\s*\{\s*cwd:\s*dir,\s*env:\s*withPrivateTemp\(agentEnvironment\(env,\s*instance\),\s*dir\)/);
   const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
-  assert.match(mainSrc, /if \(app\.isPackaged && !cliMode && !qaConsentAllowed && process\.platform !== "win32"\)\s*\{\s*process\.env\.PATH = "\/usr\/bin:\/bin:\/usr\/sbin:\/sbin";\s*\}/);
+  assert.match(mainSrc, /if \(app\.isPackaged && !cliMode && !qaConsentAllowed && process\.platform !== "win32"\)\s*\{\s*process\.env\.PATH = "\/usr\/bin:\/bin:\/usr\/sbin:\/sbin";[\s\S]*?process\.env\.HOME = trustedHome;\s*\}/);
 
   // Bridge external generation refreshes providers before showing consent and pins the approved provider through runGenerate.
   const bridgeSrc = readFileSync(join(process.cwd(), "src", "lib", "bridge.ts"), "utf8");

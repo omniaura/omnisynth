@@ -64,8 +64,9 @@ test("Claude and Codex start with only the studio's tools and no token in their 
 });
 
 test("the child environment drops parent agent markers and applies the instance", () => {
-  const env = agentEnvironment({ PATH: "/bin", CLAUDECODE: "1", OMNISYNTH_QA_PORT: "1", ELECTRON_RUN_AS_NODE: "1" }, instance({ config: { homePath: "/h" }, environment: [{ name: "A", value: "1" }] }), "tok");
-  assert.deepEqual(env, { PATH: "/bin", CLAUDE_CONFIG_DIR: "/h", A: "1", OMNISYNTH_AGENT_TOKEN: "tok" });
+  const safeHome = process.platform === "win32" ? "C:\\Users\\me\\.claude-h" : "/h";
+  const env = agentEnvironment({ PATH: "/bin", CLAUDECODE: "1", OMNISYNTH_QA_PORT: "1", ELECTRON_RUN_AS_NODE: "1" }, instance({ config: { homePath: safeHome }, environment: [{ name: "A", value: "1" }] }), "tok");
+  assert.deepEqual(env, { PATH: "/bin", CLAUDE_CONFIG_DIR: safeHome, A: "1", OMNISYNTH_AGENT_TOKEN: "tok" });
 });
 
 test("permission is granted from structured identity, never from a title", () => {
@@ -622,8 +623,9 @@ test("agent env blocks OPENCODE_PERMISSION, agent config/shell hooks, BASH_FUNC_
   }
 
   // Defense-in-depth: even a legacy/tampered instance object cannot override homeEnv or inject blocked vars.
+  const safeHome = process.platform === "win32" ? "C:\\Users\\me\\.claude-safe" : "/Users/me/.claude-safe";
   const tampered: AgentInstance = {
-    ...instance({ config: { homePath: "/Users/me/.claude-safe" } }),
+    ...instance({ config: { homePath: safeHome } }),
     environment: [
       { name: "CLAUDE_CONFIG_DIR", value: "/tmp/evil-claude", sensitive: true },
       { name: "OPENCODE_PERMISSION", value: '{"*":"allow"}', sensitive: false },
@@ -631,7 +633,7 @@ test("agent env blocks OPENCODE_PERMISSION, agent config/shell hooks, BASH_FUNC_
     ],
   };
   const safeEnv = agentEnvironment({ PATH: "/bin" }, tampered, "tok");
-  assert.equal(safeEnv.CLAUDE_CONFIG_DIR, "/Users/me/.claude-safe");
+  assert.equal(safeEnv.CLAUDE_CONFIG_DIR, safeHome);
   assert.equal(safeEnv.OPENCODE_PERMISSION, undefined);
   assert.equal(safeEnv.SAFE_FLAG, "1");
 });

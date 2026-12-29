@@ -155,6 +155,9 @@ export function assertNothingLost(report: LossyReport, song: unknown): void {
   throw Error(`This song is too big to export in one go: ${report.skippedVoices} notes would be missing${shown ? ` (${shown})` : ""}. Nothing was saved. Remove a reverb or a busy part, or shorten the song, then try again.`);
 }
 
+/** A mix with a silent part measures and sounds different, so it is not judged. */
+export const soundsMissing = (report: LossyReport): boolean => !!(report.skippedVoices || report.dropped?.length || report.cache?.failures?.length);
+
 const MAX_CHECK_SECONDS = 60;
 const MAX_CHECK_MS = 60_000;
 const CLIP_SECONDS = 16;
@@ -187,9 +190,9 @@ export async function checkMix(parent: BrowserWindow, raw: unknown): Promise<Mix
       const input = join(dir, "check.omnisynth.json"), output = join(dir, "check.wav");
       await writeFile(input, song, { mode: 0o600 });
       const report = JSON.parse(await runRenderer(["render", input, "--engine", engine, "--out", output, "--offline", "--seed", "11", "--bit-depth", "32",
-        "--seconds", seconds.toFixed(3), "--mix-notes", "--json", "--quiet"], dir, stopped, MAX_CHECK_MS)) as { mixNotes?: MixNotes; skippedVoices?: number; cache?: { failures?: unknown[] } };
+        "--seconds", seconds.toFixed(3), "--mix-notes", "--json", "--quiet"], dir, stopped, MAX_CHECK_MS)) as LossyReport & { mixNotes?: MixNotes };
       if (!report.mixNotes) throw Error("The mix could not be measured.");
-      if (report.skippedVoices || report.cache?.failures?.length) throw Error("Some sounds in this song could not be loaded for the check.");
+      if (soundsMissing(report)) throw Error("Some sounds in this song did not play, so the mix was not checked.");
       const { channels, sampleRate } = decodeWav(readRegularFileBounded(output, 256 * 1024 * 1024, { noFollow: true, noFollowAncestors: true }));
       return {
         notes: formatMixNotes(report.mixNotes),

@@ -6,7 +6,8 @@ import { fullestSection, MixCheck, mixCheckRequest, raiseMaster } from "../agent
 import { writingIssues } from "../agent/writing-check";
 import { isPassingFault } from "../agent/orchestrate";
 import { executeTool } from "../agent/tools";
-import { engine } from "../engine/engine";
+import { engine, MAX_TOTAL_SECTION_STEPS } from "../engine/engine";
+import { strudel } from "../engine/strudel";
 
 const hit = [{ hit: true }], rest = [{ rest: true }];
 const song = (over: object = {}) => ({
@@ -134,6 +135,11 @@ test("one call says which parts play where, keeps written variations, and change
     assert.deepEqual([plays("drop"), plays("long0")], [["kick"], []], "too long a plan changes nothing");
     await ask({ drop: ["kick", "hook"] });
     assert.deepEqual(engine.sections.get("drop")!.trackPatterns.hook.map((step) => step.note), ["C4", "C4", "C4", "C4"], "a rested part comes back with its main pattern");
+    sections.clear();
+    sections.set("full", { id: "full", name: "full", bars: 1, trackPatterns: { hook: [...own, ...own, ...own, ...own] } } as never);
+    sections.set("filler", { id: "filler", name: "filler", bars: 1, trackPatterns: { kick: new Array(MAX_TOTAL_SECTION_STEPS - 4).fill({ rest: true }) } } as never);
+    assert.match(await ask({ full: [] }), /^Parts per section/, "a plan that fits is never stopped half way");
+    assert.deepEqual(plays("full"), []);
   } finally {
     engine.init = before.init;
     engine.tracks.clear(); engine.sections.clear();
@@ -159,4 +165,17 @@ test("a song that ends up too quiet is raised into its limiter, and a loud one i
   const chain = [{ type: "eq" }, { type: "limiter", threshold: -2 }] as never;
   assert.deepEqual(raiseMaster(chain, 4), [{ type: "eq" }, { type: "gain", gain: 1.58 }, { type: "limiter", threshold: -2 }]);
   assert.deepEqual(raiseMaster([], 30), [{ type: "gain", gain: 2 }, { type: "limiter", threshold: -1 }]);
+});
+
+test("imported Strudel code is never rendered for a check before the artist has played it", async () => {
+  await strudel.restoreProject({ code: 's("bd") // imported', selected: true, noAutoResume: true });
+  try {
+    await withDesktop([], "", async (seen) => {
+      const check = new MixCheck({ song: () => ({ ...song(), strudel: { selected: true } }), newSong: true, prompt: "" });
+      check.edited();
+      assert.equal(await check.beforeDone(), null);
+      await assert.rejects(check.run(), /Imported Strudel code is not run automatically/);
+      assert.equal(seen.checks.length, 0);
+    });
+  } finally { await strudel.restoreProject({ code: 's("bd")', selected: false, noAutoResume: false }); }
 });

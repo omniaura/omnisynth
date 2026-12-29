@@ -381,7 +381,7 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
             if (!r.ok) return JSON.stringify({ ok: false, error: r.error, logs: r.logs });
             const a = analyzeFile(file, 1);
             opts.log(`preview: ${seconds}s, ${a.lufs} LUFS, peak ${a.peakDb} dBFS, energy ${a.energySparkline}`);
-            return JSON.stringify({ ok: true, seconds, lufs: a.lufs, peakDb: a.peakDb, silent: a.silent, estimatedBpm: a.bpm, brightnessHz: a.brightnessHz, bassShare: a.bassRatio, energyPerSecond: a.energySparkline, ...(r.mixNotes ? { mixNotes: formatMixNotes(r.mixNotes) } : {}), logs: (r.logs ?? []).slice(0, 8) });
+            return JSON.stringify({ ok: true, seconds, lufs: a.lufs, peakDb: a.peakDb, silent: a.silent, estimatedBpm: a.bpm, brightnessHz: a.brightnessHz, bassShare: a.bassRatio, energyPerSecond: a.energySparkline, ...(r.mixNotes ? { mixNotes: formatMixNotes(r.mixNotes) } : {}), ...(r.dropped?.length ? { dropped: r.dropped.slice(0, 20) } : {}), logs: (r.logs ?? []).slice(0, 8) });
           }
           return `Error: unknown tool ${name}.`;
         };

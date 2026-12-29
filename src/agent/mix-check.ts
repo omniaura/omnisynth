@@ -5,6 +5,7 @@ import { songShape } from "../../shared/midi";
 import type { SongFile } from "../engine/engine";
 import { MAX_FX_PER_CHAIN } from "../engine/fx";
 import type { EffectConfig } from "../engine/presets";
+import { strudel } from "../engine/strudel";
 import { bridge, chat, newRequestId } from "./client";
 import { writingIssues } from "./writing-check";
 
@@ -126,6 +127,7 @@ export class MixCheck {
     const request = mixCheckRequest(song);
     if (!desktop?.files?.checkMix) throw new Error("the mix check needs the OmniSynth desktop app");
     if (!request) throw new Error("there is nothing to check yet");
+    if (request.engine === "strudel" && strudel.isUntrustedDraft()) throw new Error("Imported Strudel code is not run automatically. Ask the artist to review and play it first.");
     if (this.checks >= MAX_CHECKS) return { good: true, issues: 0, text: "This song has been checked enough. Keep the best version and call done." };
     this.checks++;
     this.opts.onStatus?.("Checking the mix…");

@@ -636,7 +636,6 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     return `Selected ${args.engine}; playback stopped, both projects preserved.`;
   }
   if (name === "check_mix") {
-    if (strudel.selected() === "strudel" && strudel.isUntrustedDraft()) return "Error: Imported Strudel code is not run automatically. Ask the artist to review and play it first.";
     try {
       return (await (ctx.mixCheck ?? new MixCheck({ song: checkableSong, newSong: false, prompt: "" })).run()).text;
     } catch (error) {
@@ -789,7 +788,7 @@ function arrangeParts(plan: Record<string, unknown>): string {
     const unknown = parts.find((part) => !engine.tracks.has(String(part)));
     if (unknown !== undefined) return `Error: no track "${String(unknown).slice(0, 64)}" for "${id}". Tracks: ${tracks.join(", ")}`;
   }
-  const changes: Array<[section: string, track: string, steps: Step[]]> = [];
+  const changes: Array<[section: string, track: string, steps: Step[], added: number]> = [];
   let total = 0;
   for (const section of engine.sections.values()) for (const steps of Object.values(section.trackPatterns)) total += steps.length;
   for (const [id, parts] of entries) {
@@ -808,13 +807,14 @@ function arrangeParts(plan: Record<string, unknown>): string {
         const [beats, unit] = section.timeSignature ?? engine.timeSignature;
         steps = expandToBars(notes, subdivision, section.bars, beats, unit);
       }
-      total += steps.length - (own?.length ?? 0);
-      changes.push([id, track, steps]);
+      const added = steps.length - (own?.length ?? 0);
+      total += added;
+      changes.push([id, track, steps, added]);
     }
   }
   if (total > MAX_TOTAL_SECTION_STEPS) return `Error: this plan needs ${total} steps across all sections; the limit is ${MAX_TOTAL_SECTION_STEPS}. Nothing changed. Use shorter sections or fewer parts.`;
-  // Rests first, so the engine's own running total never passes the one checked here.
-  changes.sort((a, b) => a[2].length - b[2].length);
+  // Reductions first, so the engine's own running total never passes the limit on the way.
+  changes.sort((a, b) => a[3] - b[3]);
   for (const [id, track, steps] of changes) engine.setSectionPattern(id, track, steps);
   return `Parts per section: ${entries.map(([id, parts]) => `${id} ${(parts as unknown[]).length}`).join(", ")}.`;
 }

@@ -9,6 +9,7 @@ import { writeOutputFileAtomic } from "../cli/fs-safe";
 import { addToWindowsPath, applyCliLink, planCliLink } from "./cli-link";
 import { dittoApiBase, dittoRouterBase } from "../shared/ditto-cli-login";
 import { validateDeviceVerificationUrl } from "../shared/http";
+import { readProject } from "../shared/project";
 import { errorMessage } from "../shared/errors";
 import type { Attachment, ChatRequest, ProviderId } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
@@ -33,6 +34,7 @@ import {
   FileTooLargeError,
   findFatalPackagedChromiumSwitches,
   findFatalPackagedEnvVars,
+  hardenPackagedWindowsEnv,
   isAllowedDesktopFrameNavigation,
   isAllowedDesktopWindowOpen,
   isAllowedSecretProvider,
@@ -66,6 +68,7 @@ import {
   sanitizeSuggestedFilename,
   SCRUBBED_PACKAGED_DESKTOP_ENV_VARS,
   SCRUBBED_PACKAGED_ENV_VARS,
+  scrubEnvCaseInsensitive,
   setQaCredentialsIsolated,
   shouldExposeQaDebugHandle,
   validateCustomBaseUrl,
@@ -113,10 +116,12 @@ if (app.isPackaged || cliMode) {
   for (const key of SCRUBBED_PACKAGED_ENV_VARS) {
     delete process.env[key];
   }
+  scrubEnvCaseInsensitive(process.env, SCRUBBED_PACKAGED_ENV_VARS);
   if (app.isPackaged && !cliMode) {
     for (const key of SCRUBBED_PACKAGED_DESKTOP_ENV_VARS) {
       delete process.env[key];
     }
+    scrubEnvCaseInsensitive(process.env, SCRUBBED_PACKAGED_DESKTOP_ENV_VARS);
   }
   for (const key of Object.keys(process.env)) {
     if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/i.test(key) || /^BASH_FUNC_/i.test(key) || /^OTEL_/i.test(key)) {
@@ -174,9 +179,15 @@ if (qaConsentAllowed) {
 if (qaConsentAllowed) app.commandLine.appendSwitch("use-mock-keychain");
 if (app.isPackaged) app.commandLine.removeSwitch("user-data-dir");
 // On packaged desktop launches, never let a caller-supplied PATH survive into loginEnv() fallback
-// or startup agent probes; warmLoginEnv() restores the user's real login-shell PATH asynchronously.
+// or startup agent probes; warmLoginEnv() restores the user's real login-shell PATH asynchronously
+// on POSIX, while Windows pins PATH/SystemRoot/ComSpec/USERPROFILE/APPDATA/PATHEXT to trusted roots.
 if (app.isPackaged && !cliMode && !qaConsentAllowed && process.platform !== "win32") {
   process.env.PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
+  delete process.env.HOME;
+  const trustedHome = resolveTrustedUserHome({ fallbackHome: "" });
+  if (trustedHome) process.env.HOME = trustedHome;
+} else if (app.isPackaged && !cliMode && !qaConsentAllowed && process.platform === "win32") {
+  hardenPackagedWindowsEnv(process.env);
 }
 if (qaUserData) app.setPath("userData", qaUserData);
 else if (app.isPackaged) app.setPath("userData", defaultUserData);
@@ -196,10 +207,17 @@ if (cliMode) {
       configurable: false,
       enumerable: false,
     });
-    // Prevent env-controlled binary overrides from executing arbitrary binaries under signed OmniSynth.app.
+    // Prevent env-controlled binary, cache, endpoint, and budget overrides under signed OmniSynth.app.
     delete process.env.OMNISYNTH_FFMPEG;
     delete process.env.HEYDITTO_BIN;
     delete process.env.OMNISYNTH_CHROMIUM;
+    delete process.env.OMNISYNTH_CACHE_DIR;
+    delete process.env.OMNISYNTH_GEMINI_BASE;
+    delete process.env.OMNISYNTH_ANALYZE_MAX_SECONDS;
+    delete process.env.OMNISYNTH_MAX_DECODED_BYTES;
+    delete process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES;
+    delete process.env.OMNISYNTH_FFMPEG_TIMEOUT_MS;
+    delete process.env.OMNISYNTH_NEGATIVE_CACHE_SECONDS;
   }
   app.dock?.hide();
   app.commandLine.appendSwitch("log-level", "3");
@@ -990,19 +1008,20 @@ function registerIpc(): void {
       console.error("[omnisynth] could not save the open project:", errorMessage(error));
     } finally { e.returnValue = null; }
   });
-  ipcMain.handle(IPC.filesSaveJson, async (e, suggestedName: string, json: string, chat: unknown) => {
+  ipcMain.handle(IPC.filesSaveJson, async (e, suggestedName: string, json: string, chat: unknown, project: unknown) => {
     assertMainFrame(e);
     if (isPackagedQaCapabilityBlocked({ isPackaged: app.isPackaged, qaPort, qaConsentAllowed })) return null;
     if (typeof json !== "string") throw new Error("song JSON must be a string");
     if (Buffer.byteLength(json, "utf-8") > MAX_SONG_JSON_BYTES) {
       throw new Error(`song file exceeds maximum size of ${MAX_SONG_JSON_BYTES / 1024 / 1024} MB`);
     }
+    readProject(json);
     const safeName = sanitizeSuggestedFilename(suggestedName);
     const directory = projectsDirectory();
     const result = await dialog.showSaveDialog(win!, { defaultPath: directory ? join(directory, safeName) : safeName, filters: [{ name: "OmniSynth project", extensions: ["omnisynth"] }] });
     if (result.canceled || !result.filePath) return null;
     writeOutputFileAtomic(result.filePath, json, { mode: 0o600 });
-    projectStore().noteCopy(result.filePath, chat);
+    projectStore().noteCopy(result.filePath, chat, project);
     return result.filePath;
   });
   ipcMain.handle(IPC.filesOpenJson, async (e) => {

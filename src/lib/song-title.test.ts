@@ -177,3 +177,23 @@ test("model titles become one plain line", () => {
   assert.equal(cleanTitle('""Laminate'), "Laminate");
   for (const empty of ["Untitled", " untitled ", "", null, 4]) assert.equal(cleanTitle(empty), "");
 });
+
+test("a low Ditto balance picks the cheap model to listen to the finished mix", async () => {
+  const app = (g.window as { omnisynth: Record<string, unknown> }).omnisynth;
+  app.providers = { detect: async () => ["custom", "ditto"].map((id) => ({ id, label: id, baseUrl: "", authenticated: true })), models: async () => [] };
+  app.ditto = { credits: async () => ({ balance: 0.5 }) };
+  app.files = { checkMix: async () => ({ notes: "notes", issues: 0, lufs: -15, clip: "AAAA" }) };
+  store.updateSettings({ perceiveProvider: "ditto", perceiveModel: "", budget: "lavish" });
+  musicTool = true;
+  const { addTrack, exportSong } = engine;
+  const pattern = { notes: [{ note: "C3" }], subdivision: "16n" };
+  engine.addTrack = ((config: { id: string }) => {
+    engine.tracks.set(config.id, { config: { ...config, pattern } } as never);
+    engine.exportSong = () => ({ version: 3, name: "x", bpm: 120, timeSignature: [4, 4], tracks: [{ id: config.id, name: "Kick", pattern }], sections: [], arrangement: [] }) as never;
+    return { ...config, pattern, stepCount: 1, fx: [] };
+  }) as never;
+  try {
+    await generate("a slow track");
+    assert.deepEqual(requests.filter((request) => request.provider === "ditto").map((request) => request.model), ["google/gemini-3.5-flash-lite"]);
+  } finally { Object.assign(engine, { addTrack, exportSong }); engine.tracks.delete("title-qa"); }
+});

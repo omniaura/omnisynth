@@ -14,11 +14,11 @@ import { execFileSync } from "node:child_process";
 import { closeSync, constants, fstatSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { validateServiceBaseUrl } from "../shared/http.ts";
 import { round } from "./dsp.ts";
 import { redact, redactSnippet, resolveRouterCredential } from "./ditto.ts";
-import { resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
+import { isPackagedBundledCli, resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
 import { simulatePhone } from "./phone.ts";
+import { requestPinnedJson, validateCliServiceBaseUrl, type PinnedHttpOverrides, type PinnedLookupFn, type PinnedRequestFn } from "./pinned-http.ts";
 import { applyFilters, butterworth } from "./spectrum.ts";
 import { MAX_WAV_SAMPLE_RATE, MIN_WAV_SAMPLE_RATE, encodeWav } from "./wav.ts";
 
@@ -300,43 +300,25 @@ export class MediaUnavailable extends Error {}
 const MAX_API_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_KEY_FILE_BYTES = 4096;
 
-async function readBoundedText(res: Response, maxBytes = MAX_API_RESPONSE_BYTES): Promise<string> {
-  const declared = Number(res.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    await res.body?.cancel().catch(() => {});
-    throw new Error(`API response exceeds maximum size of ${maxBytes} bytes`);
-  }
-  if (!res.body) return "";
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`API response exceeds maximum size of ${maxBytes} bytes`);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, total).toString("utf8");
-}
+export const DEFAULT_GEMINI_BASE = "https://generativelanguage.googleapis.com";
 
-/** Validate OMNISYNTH_GEMINI_BASE: https anywhere, or http only on loopback, with no credentials, query, or fragment. */
+/** Validate OMNISYNTH_GEMINI_BASE: https on public hosts (or http/https on non-bridge loopback), ignored in packaged CLI mode. */
 export function validateGeminiBase(raw: string | undefined): string {
-  return validateServiceBaseUrl(raw || "https://generativelanguage.googleapis.com", "OMNISYNTH_GEMINI_BASE");
+  if (isPackagedBundledCli()) return DEFAULT_GEMINI_BASE;
+  return validateCliServiceBaseUrl(raw || DEFAULT_GEMINI_BASE, "OMNISYNTH_GEMINI_BASE");
 }
 
 function b64(data: Uint8Array): string {
   return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64");
 }
 
-async function viaRouter(model: string, prompt: string, clips: Clip[], log: (m: string) => void): Promise<{ text: string; usage?: unknown; model: string }> {
+async function viaRouter(
+  model: string,
+  prompt: string,
+  clips: Clip[],
+  log: (m: string) => void,
+  httpOverrides?: PinnedHttpOverrides,
+): Promise<{ text: string; usage?: unknown; model: string }> {
   // Bound aggregate inline audio payload BEFORE base64 encoding / JSON.stringify to avoid V8 OOM.
   let estimatedBytes = Buffer.byteLength(prompt, "utf8") + 1024;
   for (const c of clips) {
@@ -348,7 +330,7 @@ async function viaRouter(model: string, prompt: string, clips: Clip[], log: (m: 
     );
   }
   // The endpoint key must be for this model: endpoints are reused only for the same model.
-  const cred = await resolveRouterCredential(log, model);
+  const cred = await resolveRouterCredential(log, model, httpOverrides);
   const content: unknown[] = [{ type: "text", text: prompt }];
   for (const c of clips) content.push({ type: "text", text: `Clip ${c.label} (${c.description}):` }, { type: "input_audio", input_audio: { data: b64(c.data), format: c.format } });
   const bodyJson = JSON.stringify({ model, messages: [{ role: "user", content }], temperature: 0.4, max_tokens: 32768 });
@@ -357,20 +339,23 @@ async function viaRouter(model: string, prompt: string, clips: Clip[], log: (m: 
       `the clips are ${(Buffer.byteLength(bodyJson, "utf8") / 1e6).toFixed(1)} MB inline, over the ${(MAX_LISTEN_ROUTER_BODY_BYTES / 1e6).toFixed(0)} MB Router request limit; use --max-seconds, or drop --compare/--with-phone`,
     );
   }
-  let res: Response;
+  let res: { status: number; text: string };
   try {
-    res = await fetch(`${cred.baseUrl}/chat/completions`, {
+    res = await requestPinnedJson({
+      url: `${cred.baseUrl}/chat/completions`,
+      label: "DITTO_ROUTER_BASE",
       method: "POST",
       headers: { Authorization: `Bearer ${cred.apiKey}`, "Content-Type": "application/json", Accept: "application/json", "User-Agent": "omnisynth-cli", "X-Title": "OmniSynth CLI" },
       body: bodyJson,
-      redirect: "error",
-      signal: AbortSignal.timeout(600_000),
+      maxBytes: MAX_API_RESPONSE_BYTES,
+      timeoutMs: 600_000,
+      ...httpOverrides,
     });
   } catch (error) {
     throw new Error(`Ditto Router request failed: ${redact((error as Error).message, cred.apiKey)}`);
   }
-  const text = await readBoundedText(res);
-  if (!res.ok) {
+  const text = res.text;
+  if (res.status < 200 || res.status >= 300) {
     const msg = `Ditto Router HTTP ${res.status}: ${redactSnippet(text, 400, cred.apiKey)}`;
     // Audio is not available on this endpoint (e.g. Ditto-funded media) or the model rejects audio parts.
     const unsupportedStatus = [400, 404, 413, 415, 422].includes(res.status);
@@ -425,7 +410,38 @@ export function readGeminiKey(keyFile?: string): string | undefined {
   return process.env.GEMINI_API_KEY?.trim() || undefined;
 }
 
-async function viaGemini(key: string, model: string, prompt: string, clips: Clip[]): Promise<{ text: string; usage?: unknown; model: string }> {
+type GeminiLookupFn = PinnedLookupFn;
+type GeminiRequestFn = PinnedRequestFn;
+
+async function postPinnedGeminiJson(
+  urlStr: string,
+  key: string,
+  bodyJson: string,
+  opts: { lookup?: GeminiLookupFn; requestFn?: GeminiRequestFn; timeoutMs?: number } = {},
+): Promise<{ status: number; text: string }> {
+  return requestPinnedJson({
+    url: urlStr,
+    label: "OMNISYNTH_GEMINI_BASE",
+    method: "POST",
+    headers: {
+      "x-goog-api-key": key,
+      "Content-Type": "application/json",
+    },
+    body: bodyJson,
+    maxBytes: MAX_API_RESPONSE_BYTES,
+    timeoutMs: opts.timeoutMs ?? 600_000,
+    lookup: opts.lookup,
+    requestFn: opts.requestFn,
+  });
+}
+
+async function viaGemini(
+  key: string,
+  model: string,
+  prompt: string,
+  clips: Clip[],
+  opts: { fromKeyFile?: boolean; lookup?: GeminiLookupFn; requestFn?: GeminiRequestFn } = {},
+): Promise<{ text: string; usage?: unknown; model: string }> {
   let estimatedBytes = Buffer.byteLength(prompt, "utf8") + 1024;
   for (const c of clips) {
     estimatedBytes += Math.ceil(c.data.byteLength / 3) * 4 + Buffer.byteLength(c.description, "utf8") + 256;
@@ -440,21 +456,23 @@ async function viaGemini(key: string, model: string, prompt: string, clips: Clip
   const bodyJson = JSON.stringify(body);
   // The Gemini API caps inline requests at 20 MB; fail clearly instead of with an opaque 400.
   if (Buffer.byteLength(bodyJson, "utf8") > 19_000_000) throw new Error(`the clips are ${(Buffer.byteLength(bodyJson, "utf8") / 1e6).toFixed(1)} MB inline, over the Gemini API's ~20 MB request limit; use --max-seconds, or drop --compare/--with-phone`);
-  const base = validateGeminiBase(process.env.OMNISYNTH_GEMINI_BASE);
-  let res: Response;
+  const base = isPackagedBundledCli() ? DEFAULT_GEMINI_BASE : validateGeminiBase(process.env.OMNISYNTH_GEMINI_BASE);
+  if (opts.fromKeyFile && base !== DEFAULT_GEMINI_BASE) {
+    throw new Error("Refusing to send --key-file credential to a non-default OMNISYNTH_GEMINI_BASE. Unset OMNISYNTH_GEMINI_BASE to use the default Gemini API.");
+  }
+  let res: { status: number; text: string };
   try {
-    res = await fetch(`${base}/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-      method: "POST",
-      headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
-      body: bodyJson,
-      redirect: "error",
-      signal: AbortSignal.timeout(600_000),
-    });
+    res = await postPinnedGeminiJson(
+      `${base}/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+      key,
+      bodyJson,
+      { lookup: opts.lookup, requestFn: opts.requestFn },
+    );
   } catch (error) {
     throw new Error(`Gemini request failed: ${redact((error as Error).message, key)}`);
   }
-  const text = await readBoundedText(res);
-  if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${redactSnippet(text, 500, key)}`);
+  const text = res.text;
+  if (res.status < 200 || res.status >= 300) throw new Error(`Gemini HTTP ${res.status}: ${redactSnippet(text, 500, key)}`);
   let j: { candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> }; finishReason?: string }>; usageMetadata?: unknown; promptFeedback?: unknown };
   try {
     j = JSON.parse(text) as typeof j;
@@ -481,6 +499,14 @@ export interface ListenOptions {
   via?: "auto" | "router" | "gemini";
   keyFile?: string;
   log?: (m: string) => void;
+  /** Optional DNS lookup override for deterministic testing of pinned Router resolution. */
+  routerLookup?: PinnedLookupFn;
+  /** Optional HTTP/HTTPS request override for deterministic testing of pinned Router calls. */
+  routerRequestFn?: PinnedRequestFn;
+  /** Optional DNS lookup override for deterministic testing of pinned Gemini resolution. */
+  geminiLookup?: GeminiLookupFn;
+  /** Optional HTTP/HTTPS request override for deterministic testing of pinned Gemini calls. */
+  geminiRequestFn?: GeminiRequestFn;
 }
 
 export async function listen(o: ListenOptions): Promise<ListenReport> {
@@ -497,7 +523,10 @@ export async function listen(o: ListenOptions): Promise<ListenReport> {
   if (via !== "gemini") {
     try {
       log(`listening with ${routerModel} on Ditto Router…`);
-      reply = await viaRouter(routerModel, prompt, o.clips, log);
+      reply = await viaRouter(routerModel, prompt, o.clips, log, {
+        lookup: o.routerLookup,
+        requestFn: o.routerRequestFn,
+      });
     } catch (error) {
       // Fall back only when the Router cannot take audio, or there is no Ditto login at all;
       // authentication and other Router errors surface instead of silently going elsewhere.
@@ -511,7 +540,11 @@ export async function listen(o: ListenOptions): Promise<ListenReport> {
     const key = readGeminiKey(o.keyFile);
     if (!key) throw new Error(`${fallbackReason ? `Ditto Router could not take the audio (${fallbackReason}). ` : ""}Set GEMINI_API_KEY or pass --key-file to use the Gemini API directly.`);
     log(`listening with ${geminiModel} on the Gemini API…`);
-    reply = await viaGemini(key, geminiModel, prompt, o.clips);
+    reply = await viaGemini(key, geminiModel, prompt, o.clips, {
+      fromKeyFile: Boolean(o.keyFile),
+      lookup: o.geminiLookup,
+      requestFn: o.geminiRequestFn,
+    });
     used = "gemini";
   }
   const parsed = parseCritique(reply.text);

@@ -76,7 +76,8 @@ export function mixNotes(channels: Float32Array[], sampleRate: number, parts: Pa
   };
   const whole = between(0, 20_000) || 1e-12;
   const body = between(250, 2000) || 1e-12;
-  const topDb = round(db(between(5000, 20_000) / body), 1);
+  // A low sample rate has no top band to measure, which is not the same as a silent one.
+  const topDb = sampleRate > 10_000 ? round(db(between(5000, 20_000) / body), 1) : null;
   const presenceDb = round(db(between(2000, 5000) / body), 1);
   const rumble = between(0, 20) / whole;
   const shape = tilt(thirdOctaveLtas(frames));
@@ -123,7 +124,7 @@ export function mixNotes(channels: Float32Array[], sampleRate: number, parts: Pa
   }
 
   // The body-relative top and the tilt residual must agree, so a sparse or bass-only mix is not called dull.
-  if (topDb < -21 && shape.airDb < 1) {
+  if (topDb !== null && topDb < -21 && shape.airDb < 1) {
     const dull = measured.filter((part) => part.levelDb !== null && part.levelDb > -30 && part.topDb !== null && part.topDb < -30).slice(0, 4);
     const bright = measured.filter((part) => part.topDb !== null && part.topDb > -8).slice(0, 3);
     issues.push({
@@ -131,9 +132,9 @@ export function mixNotes(channels: Float32Array[], sampleRate: number, parts: Pa
       problem: `dull: 5 kHz and up is ${-topDb} dB under the mids (clear mixes are around 12 to 19)`,
       fix: `first remove low-pass filters that are there for tone rather than space, starting with hats, snare and claps. ${bright.length ? `Raise ${names(bright)} 2–4 dB. ` : "No part carries the top: add or brighten hats, a shaker or a ride. "}${dull.length ? `Darkest parts: ${names(dull)}; open one of them up. ` : ""}Only then add master eq high +1 to +2`,
     });
-  } else if (shape.harshDb > 3.5 && (topDb > -6 || (presenceDb !== null && presenceDb > -13))) {
+  } else if (shape.harshDb > 3.5 && ((topDb !== null && topDb > -6) || (presenceDb !== null && presenceDb > -13))) {
     issues.push({ id: "harsh", problem: `harsh: 2–5 kHz is ${shape.harshDb} dB over a balanced mix`, fix: `${strongest(3) ? `most of it is ${strongest(3)}: cut` : "on the brightest lead, cut"} its high eq by 2–3 dB. Keep its volume, so the hook stays in front, and do not cut the master` });
-  } else if (presenceDb !== null && presenceDb < -25 && topDb - presenceDb > 10) {
+  } else if (presenceDb !== null && presenceDb < -25 && topDb !== null && topDb - presenceDb > 10) {
     issues.push({ id: "hollow", problem: `hollow: 2–5 kHz is ${-presenceDb} dB under the mids (clear mixes are around 16 to 20), so the parts lose their detail`, fix: "undo part of the eq or low-pass cuts between 1.5 and 5 kHz on the lead, chords and master, 3 dB at a time" });
   }
   if (shape.mudDb > 4) {
@@ -178,7 +179,7 @@ function gainFor(lift: number): number {
 export function formatMixNotes(notes: MixNotes): string {
   if (notes.lufs === null) return notes.issues.map((issue) => `${issue.problem}: ${issue.fix}`).join("\n");
   return [
-    `${notes.lufs} LUFS · peak ${notes.truePeakDb} dBTP · hits ${notes.punchDb} dB over the body · top ${notes.topDb} dB · presence ${notes.presenceDb} dB · width ${notes.widthDb} dB`,
+    `${notes.lufs} LUFS · peak ${notes.truePeakDb} dBTP · hits ${notes.punchDb} dB over the body · top ${notes.topDb === null ? "not measured" : `${notes.topDb} dB`} · presence ${notes.presenceDb} dB · width ${notes.widthDb} dB`,
     ...(notes.parts ? [`Parts, loudest first (level / share above 5 kHz): ${notes.parts.map((part) => `${part.id} ${part.levelDb ?? "silent"} / ${part.topDb ?? "-"}`).join(", ")}`] : []),
     ...(notes.issues.length ? notes.issues.map((issue, i) => `${i + 1}. ${issue.problem}. Fix: ${issue.fix}.`) : ["Nothing measurable to fix."]),
   ].join("\n");

@@ -298,7 +298,7 @@ export interface OmniSynthBridge {
     /** Renders part of the song out of earshot and measures it. Null when this build cannot. */
     checkMix(request: MixCheckRequest): Promise<MixCheckResult | null>;
     /** Asks where to put a copy of the project. The open project stays where it is. */
-    saveJson(suggestedName: string, json: string, chat?: string): Promise<string | null>;
+    saveJson(suggestedName: string, json: string, chat?: string, project?: string): Promise<string | null>;
     openJson(): Promise<OpenedProject | null>;
   };
   /** Project files on this computer. Every call resolves to null where OmniSynth may not touch files. */

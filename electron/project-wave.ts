@@ -140,10 +140,11 @@ async function runRenderer(args: string[], dir: string, stopped: () => boolean, 
   });
 }
 
-interface LossyReport { skippedVoices?: number; dropped?: Array<{ sound?: unknown }> }
+interface LossyReport { skippedVoices?: number; dropped?: Array<{ sound?: unknown }>; cache?: { failures?: unknown[] } }
 
 /** An export with notes missing is not the song. Say which parts, rather than saving it. */
 export function assertNothingLost(report: LossyReport, song: unknown): void {
+  if (report.cache?.failures?.length) throw Error("Some sounds in this song could not be loaded, so they would be missing. Nothing was saved. Check your connection, then try again.");
   if (!report.skippedVoices) return;
   const tracks = (song as { tracks?: Array<{ id?: unknown; name?: unknown }> } | null)?.tracks;
   const names = (report.dropped ?? []).map(({ sound }) => {
@@ -174,7 +175,8 @@ export async function checkMix(parent: BrowserWindow, raw: unknown): Promise<Mix
   if (rendering) throw Error("Another export is running.");
   rendering = true;
   const run = (async () => {
-    const dir = await createPrivateWaveWorkDir();
+    // Without a folder there is nothing to clean up, but later exports must not stay blocked.
+    const dir = await createPrivateWaveWorkDir().catch((error: unknown) => { rendering = false; throw error; });
     activeTempDir = dir;
     let aborted = false;
     const stopped = () => aborted || parent.isDestroyed();
@@ -238,7 +240,7 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
   if (rendering) throw Error("Another export is running.");
   rendering = true;
   try {
-    const name = sanitizeSuggestedFilename(request.name, "Song").slice(0, 80);
+    const name = sanitizeSuggestedFilename(request.name, "Song", 80);
     const chosen = request.kind === "mix"
       ? (await dialog.showSaveDialog(parent, { defaultPath: `${name}.wav`, filters: [{ name: "WAV audio", extensions: ["wav"] }] })).filePath
       : (await dialog.showOpenDialog(parent, { properties: ["openDirectory", "createDirectory"], buttonLabel: "Export here", message: "Choose where to put the folder of stems and MIDI" })).filePaths[0];
@@ -298,7 +300,7 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
       const used = new Set<string>();
       const place = (label: string, bytes: Uint8Array, extension: string) => {
         assertExportBudget(deadline);
-        const base = sanitizeSuggestedFilename(label, "Part").slice(0, 60);
+        const base = sanitizeSuggestedFilename(label, "Part", 60);
         let file = base;
         for (let n = 2; used.has(`${file}.${extension}`.toLowerCase()); n++) file = `${base} ${n}`;
         used.add(`${file}.${extension}`.toLowerCase());

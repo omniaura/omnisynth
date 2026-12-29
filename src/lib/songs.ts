@@ -1,7 +1,7 @@
 import type { OpenedProject } from "../../shared/ipc";
 import { autosave, contentOf } from "./autosave";
 import { chats } from "./chats";
-import { readProject } from "../../shared/project";
+import { isSongPath, readProject } from "../../shared/project";
 import { engine, type SongFile } from "../engine/engine";
 import { DEFAULT_VISUALS, store } from "../stores/app";
 import { bridge } from "../agent/client";
@@ -58,7 +58,7 @@ function clearWebEditionAttribution(songTitle?: string): void {
   store.setEditionProducer("");
   if (import.meta.env?.MODE !== "web") return;
   try {
-    if (typeof location !== "undefined" && typeof history !== "undefined" && location.pathname.startsWith("/project/")) {
+    if (typeof location !== "undefined" && typeof history !== "undefined" && (location.pathname.startsWith("/project/") || isSongPath(location.pathname))) {
       history.replaceState(null, "", "/project/");
     }
     if (typeof document !== "undefined") {
@@ -312,7 +312,7 @@ export async function exportSongFile(): Promise<void> {
   const fileName = sanitizeSongFileName(store.songName()).slice(0, -5);
   const b = bridge();
   if (b) {
-    const path = await b.files.saveJson(fileName, json, chats.project());
+    const path = await b.files.saveJson(fileName, json, chats.project(), autosave.id());
     if (path) {
       store.showToast(file.audioTracks?.some((track) => track.clips.length) ? "Copy saved. Your recordings stay in OmniSynth on this computer and are not in the file. Use Export to save them as audio." : `Copy saved to ${path}`);
     }

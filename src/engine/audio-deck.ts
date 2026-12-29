@@ -8,6 +8,7 @@ import {
   MAX_AUDIO_TRACKS,
   MAX_CLIPS,
   MAX_EXPORT_SECONDS,
+  MAX_TAKE_SECONDS,
   MAX_TOTAL_VOICE_SAMPLES,
   parseAudioTracks,
   placeClip,
@@ -17,8 +18,10 @@ import {
   type SongShape,
   type Tempo,
 } from "../../shared/audio-track";
-import { openInput, type Input } from "./recorder";
+import { errorMessage } from "../../shared/errors";
+import { assemble, firstValidFrame, openInput, type Capture, type CapturedBlock, type Input } from "./recorder";
 import { peaks, readTake, saveTake, type Take } from "./takes";
+import type { UnfinishedPass } from "./unfinished";
 
 /** Voice and other recorded tracks: playback in time with the song, the metronome, and recording. */
 
@@ -41,6 +44,21 @@ export interface DeckState {
   recording: { track: string; start: number } | null;
 }
 
+export interface RecordingKeeper {
+  project(): { id: string; name: string };
+  write(pass: UnfinishedPass, blocks: CapturedBlock[]): Promise<void>;
+  /** The take is safe, or there was nothing in it. */
+  forget(id: string): void;
+  /** A finished recording could not go into the song that is open. */
+  interrupted(): void;
+}
+
+interface Pass extends Omit<UnfinishedPass, "sampleRate" | "inputLatency" | "outputLatency"> {
+  generation: number;
+  timer?: ReturnType<typeof setInterval>;
+  keeping?: "off";
+}
+
 interface Strip { gate: Tone.Gain; channel: Tone.Channel }
 
 const newId = (prefix: string) => {
@@ -56,12 +74,50 @@ const newId = (prefix: string) => {
 };
 const FADE = 0.005;
 const MAX_UNSAVED_TAKES = 16;
+const MAX_UNSAVED_TAKE_BYTES = 128 * 1024 * 1024;
+const MIN_SAMPLE_RATE = 8_000;
+const MAX_SAMPLE_RATE = 192_000;
+/** The most of a take that a crash can cost. */
+const KEEP_EVERY_MS = 1000;
+
+const isValidSampleRate = (rate: unknown): rate is number =>
+  typeof rate === "number" && Number.isFinite(rate) && rate >= MIN_SAMPLE_RATE && rate <= MAX_SAMPLE_RATE;
+
+export function isValidStoredTake(take: unknown): take is Take {
+  if (!take || typeof take !== "object") return false;
+  const t = take as Partial<Take>;
+  return (
+    isValidSampleRate(t.sampleRate) &&
+    t.samples instanceof Int16Array &&
+    t.samples.length > 0 &&
+    t.samples.length <= MAX_TAKE_SECONDS * t.sampleRate
+  );
+}
+
+function isValidUnfinishedPass(pass: unknown): pass is UnfinishedPass {
+  if (!pass || typeof pass !== "object") return false;
+  const p = pass as Partial<UnfinishedPass>;
+  return (
+    isAudioId(p.id) &&
+    isAudioId(p.track) &&
+    typeof p.trackName === "string" &&
+    typeof p.start === "number" && Number.isFinite(p.start) && p.start >= 0 &&
+    typeof p.musicStart === "number" && (Number.isFinite(p.musicStart) || p.musicStart === Infinity) &&
+    isValidSampleRate(p.sampleRate) &&
+    typeof p.inputLatency === "number" && Number.isFinite(p.inputLatency) &&
+    typeof p.outputLatency === "number" && Number.isFinite(p.outputLatency)
+  );
+}
 
 /** Tone wraps the browser context and leaves out the speaker delay it reports. */
 export function nativeContext(): AudioContext {
   const raw = Tone.getContext().rawContext as unknown as AudioContext & { _nativeAudioContext?: AudioContext; _nativeContext?: AudioContext };
   return raw._nativeAudioContext ?? raw._nativeContext ?? raw;
 }
+
+const outputLatency = () => { const context = nativeContext(); return (context.outputLatency || 0) + (context.baseLatency || 0); };
+
+const takeOf = (id: string, { sampleRate, samples }: Capture): Take => ({ id, createdAt: Date.now(), sampleRate, samples });
 
 export class AudioDeck {
   tracks: AudioTrack[] = [];
@@ -87,7 +143,8 @@ export class AudioDeck {
   private generation = 0;
   private startingTrack: string | null = null;
   private recordSeq = 0;
-  private pass: { track: string; start: number; musicStart: number; generation: number } | null = null;
+  private pass: Pass | null = null;
+  private handled = new Set<string>();
 
   constructor(host: DeckHost, options?: { openInput?: (device: string | undefined, onEnded: () => void) => Promise<Input> }) {
     this.host = host;
@@ -192,7 +249,16 @@ export class AudioDeck {
     for (const id of wanted) {
       if (this.takes.has(id) || this.missing.has(id)) continue;
       const take = await readTake(id).catch(() => undefined);
-      if (take) { this.keep(take); loaded = true; } else this.missing.add(id);
+      if (isValidStoredTake(take)) {
+        try {
+          this.keep(take);
+          loaded = true;
+        } catch {
+          this.missing.add(id);
+        }
+      } else {
+        this.missing.add(id);
+      }
     }
     if (loaded && this.host.playing()) this.reschedule();
     this.host.changed();
@@ -495,67 +561,182 @@ export class AudioDeck {
     input.monitor(this.monitoring);
     if (this.host.playing()) this.host.stop();
     input.record();
-    const pass = { track: id, start: this.sectionStart(), musicStart: Infinity, generation };
+    const project = this.keeper?.project();
+    const pass: Pass = {
+      id: newId("take"), createdAt: Date.now(), project: project?.id ?? "", projectName: project?.name ?? "",
+      track: id, trackName: currentTrack.name, start: this.sectionStart(), musicStart: Infinity, generation,
+    };
     this.pass = pass;
+    this.handled.add(pass.id);
+    if (this.keeper) pass.timer = setInterval(() => this.keepPieces(pass), KEEP_EVERY_MS);
     try {
       const musicStart = await this.host.play(options.countIn ?? 1);
       // The microphone may have disconnected while the song was starting.
       if (this.pass !== pass) return;
       pass.musicStart = musicStart;
+      // Without this the pieces kept so far could not be placed.
+      this.keepPieces(pass, true);
     } catch (error) {
       if (this.pass !== pass) return;
+      clearInterval(pass.timer);
       input.finish();
       this.pass = null;
+      this.keeper?.forget(pass.id);
       if (!this.monitoring) this.closeMicrophone();
       throw error;
     }
     this.host.changed();
   }
 
-  /** Called with the finished clip so the caller can make it one undo step. */
-  onRecorded: (id: string, apply: () => void) => void = (_id, apply) => apply();
+  /**
+   * Called with the finished clip so the caller can make it one undo step.
+   * Resolves once the song that holds it is saved, or with false if that failed.
+   */
+  onRecorded: (id: string, apply: () => void) => void | Promise<boolean> = (_id, apply) => apply();
   onProblem: (message: string) => void = () => {};
+  /** Stores the recording as it happens, so that quitting or a crash does not cost the take. */
+  keeper: RecordingKeeper | null = null;
+
+  /** Send what was captured since the last time. Small and off the audio thread, so the music never waits for it. */
+  private keepPieces(pass: Pass, moved = false): void {
+    if (!this.keeper || !this.input || pass.keeping === "off") return;
+    const { blocks, sampleRate, inputLatency } = this.input.handle.drain();
+    if (!blocks.length && !moved) return;
+    const { generation: _generation, timer: _timer, keeping: _keeping, ...about } = pass;
+    this.keeper.write({ ...about, sampleRate, inputLatency, outputLatency: outputLatency() }, blocks).catch(() => {
+      // The recording itself carries on; without every piece the stored copy is no use.
+      if (pass.keeping === "off") return;
+      pass.keeping = "off";
+      this.onProblem("Could not keep a safety copy of this recording. Stop it before you close OmniSynth.");
+    });
+  }
+
+  /** The window is closing, possibly in the middle of a take. */
+  closing(): void { if (this.pass) this.keepPieces(this.pass); }
+
+  /** Whether this session already took care of a stored recording, or still is. */
+  handles(id: string): boolean { return this.handled.has(id); }
+
+  /** Turn a recording that was cut short into a take, where it would have been. False when it held nothing. */
+  async recover(pass: UnfinishedPass, blocks: CapturedBlock[]): Promise<boolean> {
+    if (!isValidUnfinishedPass(pass)) {
+      if (pass && typeof pass === "object" && typeof (pass as { id?: unknown }).id === "string") {
+        this.keeper?.forget((pass as { id: string }).id);
+      }
+      return false;
+    }
+    this.handled.add(pass.id);
+    try { return await this.bringBack(pass, blocks); }
+    catch (error) {
+      // It is still stored, so the next time its song opens is another chance.
+      this.handled.delete(pass.id);
+      throw error;
+    }
+  }
+
+  private async bringBack(pass: UnfinishedPass, blocks: CapturedBlock[]): Promise<boolean> {
+    const generation = this.generation;
+    const firstFrame = firstValidFrame(blocks);
+    const assembled = assemble(blocks, MAX_TAKE_SECONDS * pass.sampleRate);
+    const existing = await readTake(pass.id).catch(() => undefined);
+    const existingValid = isValidStoredTake(existing) ? existing : undefined;
+    // Never overwrite a longer complete take already persisted in omnisynth-takes with partial recovery pieces.
+    const preferExisting = Boolean(existingValid && existingValid.samples.length > assembled.length);
+    const samples = preferExisting ? existingValid!.samples : assembled;
+    const sampleRate = preferExisting ? existingValid!.sampleRate : pass.sampleRate;
+    const start = firstFrame !== null ? firstFrame / pass.sampleRate : (preferExisting ? pass.musicStart : NaN);
+    const capture = samples.length > 0 && Number.isFinite(start)
+      ? { start, sampleRate, samples, inputLatency: pass.inputLatency, truncated: false }
+      : undefined;
+    if (this.tracks.some((track) => track.clips.some((clip) => clip.take === pass.id))) {
+      // The song was saved with it, but closing may have come before the audio was.
+      if (capture && !existingValid) await saveTake(takeOf(pass.id, capture));
+      this.missing.delete(pass.id);
+      await this.prepare();
+      this.keeper?.forget(pass.id);
+      return false;
+    }
+    if (!capture) { this.keeper?.forget(pass.id); return false; }
+    return this.settle({ ...pass, generation }, capture, pass.outputLatency, true);
+  }
 
   private async finish(): Promise<void> {
     const pass = this.pass;
+    if (pass) {
+      clearInterval(pass.timer);
+      this.keepPieces(pass);
+    }
     this.pass = null;
-    const generation = pass?.generation ?? this.generation;
     const capture = this.input?.handle.finish();
     // The microphone is only on while it is being used.
     if (!this.monitoring) this.closeMicrophone();
     this.host.changed();
-    if (!pass || !capture) return;
-    const context = nativeContext();
+    if (!pass) return;
+    if (!capture) { this.keeper?.forget(pass.id); return; }
+    if (capture.truncated) this.onProblem("This take reached the 15-minute limit. The rest was not recorded.");
+    try { await this.settle(pass, capture, outputLatency()); }
+    catch (error) { this.onProblem(`The take could not be added to the song. ${this.keeper ? "OmniSynth tries again the next time the song opens. " : ""}${errorMessage(error)}`); this.handled.delete(pass.id); }
+  }
+
+  /** Save a take and put it in the song. */
+  private async settle(pass: Pick<Pass, "id" | "track" | "trackName" | "start" | "musicStart" | "generation">, capture: Capture, latency: number, recovered = false): Promise<boolean> {
     const placed = alignTake({
       captureStart: capture.start, musicStart: pass.musicStart, startBeat: pass.start, tempo: this.tempo(),
-      outputLatency: (context.outputLatency || 0) + (context.baseLatency || 0), inputLatency: capture.inputLatency,
+      outputLatency: latency, inputLatency: capture.inputLatency,
       length: capture.samples.length / capture.sampleRate,
     });
-    if (!placed) { this.onProblem("Stopped before the song began, so nothing was recorded."); return; }
-    if (capture.truncated) this.onProblem("This take reached the 15-minute limit. The rest was not recorded.");
-    const take: Take = { id: newId("take"), createdAt: Date.now(), sampleRate: capture.sampleRate, samples: capture.samples };
+    if (!placed) {
+      this.keeper?.forget(pass.id);
+      if (!recovered) this.onProblem("Stopped before the song began, so nothing was recorded.");
+      return false;
+    }
+    const take = takeOf(pass.id, capture);
     this.keep(take);
+    let stored = true;
     try { await saveTake(take); }
     catch {
-      if (this.unsaved.size >= MAX_UNSAVED_TAKES) {
-        const oldest = this.unsaved.values().next().value;
-        if (oldest !== undefined) {
-          this.unsaved.delete(oldest);
-          const referenced = this.tracks.some((t) => t.clips.some((c) => c.take === oldest));
-          if (!referenced) this.takes.delete(oldest);
+      stored = false;
+      const unsavedBytes = () => {
+        let total = 0;
+        for (const id of this.unsaved) {
+          const entry = this.takes.get(id);
+          if (entry) total += entry.samples.byteLength * 3; // Int16Array + decoded Float32 AudioBuffer
         }
+        return total;
+      };
+      const newBytes = take.samples.byteLength * 3;
+      while (this.unsaved.size >= MAX_UNSAVED_TAKES || (this.unsaved.size > 0 && unsavedBytes() + newBytes > MAX_UNSAVED_TAKE_BYTES)) {
+        const oldest = this.unsaved.values().next().value;
+        if (oldest === undefined) break;
+        this.unsaved.delete(oldest);
+        const referenced = this.tracks.some((t) => t.clips.some((c) => c.take === oldest));
+        if (!referenced) this.takes.delete(oldest);
       }
       this.unsaved.add(take.id);
       this.onProblem("This take could not be saved to disk. It will be lost when OmniSynth closes.");
     }
-    if (generation !== this.generation) { this.onProblem("The song changed while recording, so the take was not added to it."); return; }
+    let added = false;
+    let saved: boolean | void = false;
     const clip = { id: newId("clip"), take: take.id, ...placed };
-    this.onRecorded(pass.track, () => {
-      // Re-check generation in case onRecorded deferred execution past a project switch/undo.
-      if (generation !== this.generation) return;
-      // Read the track again: it may have been edited while the take was being saved.
-      const track = this.tracks.find((item) => item.id === pass.track);
-      if (track) this.update(track.id, { clips: placeClip(track.clips, clip, this.tempo()) });
-    });
+    if (pass.generation === this.generation) {
+      saved = await this.onRecorded(pass.track, () => {
+        // Re-check generation in case onRecorded deferred execution past a project switch/undo.
+        if (pass.generation !== this.generation) return;
+        // Read the track again: it may have been edited while the take was being saved.
+        let track = this.tracks.find((item) => item.id === pass.track);
+        if (!track && recovered) track = this.add(pass.trackName, pass.track);
+        // Deleted meanwhile. The stored copy brings the track back with the take.
+        if (!track) return;
+        this.update(track.id, { clips: placeClip(track.clips, clip, this.tempo()) });
+        added = true;
+      });
+    }
+    if (added) { if (stored && saved !== false) this.keeper?.forget(pass.id); return true; }
+    if (!this.keeper) { this.onProblem("The song changed while recording, so the take was not added to it."); return false; }
+    // The stored copy goes back into its song the next time that is open, which may be right now.
+    this.handled.delete(pass.id);
+    this.onProblem("The song changed while recording. The take will be there when you open that song again.");
+    this.keeper.interrupted();
+    return false;
   }
 }

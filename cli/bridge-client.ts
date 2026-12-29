@@ -9,8 +9,9 @@ import { request as httpRequest } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { discoveryPath } from "../shared/bridge-discovery.ts";
+import { hasUnsafeSymlinkAncestor } from "../shared/ditto-cli-login.ts";
 import { assertSafePathSegment } from "../shared/http.ts";
-import { redactSecrets } from "../shared/redact.ts";
+import { redactSecrets, redactSecretsDeep } from "../shared/redact.ts";
 
 const MAX_DISCOVERY_BYTES = 64 * 1024;
 const MAX_BRIDGE_HEALTH_BYTES = 1 * 1024 * 1024;
@@ -135,6 +136,7 @@ export function readDiscovery(): Discovery | null {
   const path = discoveryPath();
   let fd: number | undefined;
   try {
+    if (hasUnsafeSymlinkAncestor(path)) return null;
     const pre = lstatSync(path);
     if (pre.isSymbolicLink() || !pre.isFile() || pre.size > MAX_DISCOVERY_BYTES) return null;
     const flags =
@@ -144,6 +146,7 @@ export function readDiscovery(): Discovery | null {
     fd = openSync(path, flags);
     const st = fstatSync(fd);
     if (!st.isFile() || st.size > MAX_DISCOVERY_BYTES) return null;
+    if (hasUnsafeSymlinkAncestor(path)) return null;
     const buf = Buffer.allocUnsafe(MAX_DISCOVERY_BYTES + 1);
     let total = 0;
     while (total < buf.length) {
@@ -225,11 +228,12 @@ async function verifyBridgeHealth(d: Discovery): Promise<void> {
   }
 }
 
-async function authed<T>(method: "GET" | "POST", path: string, body?: unknown, timeoutMs = 120_000): Promise<{ status: number; body: T; redact: (text: string) => string }> {
+async function authed<T>(method: "GET" | "POST", path: string, body?: unknown, timeoutMs = 120_000): Promise<{ status: number; body: T; redact: (text: string) => string; redactDeep: <V>(v: V) => V }> {
   const d = readDiscovery();
   if (!d) throw new Error("OmniSynth is not running (no bridge discovery file). Open the app first.");
   await verifyBridgeHealth(d);
   const redact = (text: string) => redactSecrets(text, d.token);
+  const redactDeep = <V>(v: V): V => redactSecretsDeep(v, d.token);
   let res: { status: number; text: string };
   try {
     res = await requestLocalBridge({
@@ -251,27 +255,27 @@ async function authed<T>(method: "GET" | "POST", path: string, body?: unknown, t
   } catch {
     /* non-JSON */
   }
-  return { status: res.status, body: parsed as T, redact };
+  return { status: res.status, body: parsed as T, redact, redactDeep };
 }
 
 export async function bridgeTools(): Promise<Array<{ name: string; description: string; parameters?: unknown }>> {
   const r = await authed<Array<{ name: string; description: string; parameters?: unknown }> | { tools?: Array<{ name: string; description: string }> }>("GET", "/tools");
   if (r.status !== 200) throw new Error(`GET /tools: HTTP ${r.status} ${r.redact(JSON.stringify(r.body).slice(0, 4096)).slice(0, 300)}`);
-  return Array.isArray(r.body) ? r.body : r.body && typeof r.body === "object" && Array.isArray(r.body.tools) ? r.body.tools : [];
+  const list = Array.isArray(r.body) ? r.body : r.body && typeof r.body === "object" && Array.isArray(r.body.tools) ? r.body.tools : [];
+  return r.redactDeep(list);
 }
 
 export async function bridgeCall(tool: string, args: Record<string, unknown>): Promise<{ ok: boolean; result?: unknown; error?: string }> {
   const safeTool = assertSafePathSegment(tool, "tool name");
   const r = await authed<{ ok: boolean; result?: unknown; error?: string }>("POST", `/tools/${encodeURIComponent(safeTool)}`, args);
   if (typeof r.body !== "object" || r.body === null || Array.isArray(r.body)) return { ok: false, error: `HTTP ${r.status}: ${r.redact(String(r.body).slice(0, 4096)).slice(0, 300)}` };
-  if (typeof r.body.error === "string") return { ...r.body, error: r.redact(r.body.error) };
-  return r.body;
+  return r.redactDeep(r.body);
 }
 
 export async function bridgeState(): Promise<unknown> {
   const r = await authed("GET", "/state");
   if (r.status !== 200) throw new Error(`GET /state: HTTP ${r.status} ${r.redact(JSON.stringify(r.body).slice(0, 4096)).slice(0, 300)}`);
-  return r.body;
+  return r.redactDeep(r.body);
 }
 
 export async function bridgeGenerate(prompt: string, opts: { attachments?: string[]; mode?: "new" | "iterate"; wait?: boolean }): Promise<{ ok: boolean; summary?: string; error?: string; accepted?: boolean }> {
@@ -282,6 +286,5 @@ export async function bridgeGenerate(prompt: string, opts: { attachments?: strin
     16 * 60_000,
   );
   if (typeof r.body !== "object" || !r.body || Array.isArray(r.body)) return { ok: false, error: `HTTP ${r.status}: ${r.redact(String(r.body ?? "").slice(0, 4096)).slice(0, 300)}` };
-  if (typeof r.body.error === "string") return { ...r.body, error: r.redact(r.body.error) };
-  return r.body;
+  return r.redactDeep(r.body);
 }

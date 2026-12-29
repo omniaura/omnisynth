@@ -31,6 +31,8 @@ import { projectHistory } from "./lib/history";
 import { shouldRevealUntrustedStrudel } from "./lib/play-guard";
 import { editTone } from "./lib/tone-history";
 import { errorMessage } from "../shared/errors";
+import { autosave } from "./lib/autosave";
+import { keepRecordings } from "./lib/recordings";
 
 export default function App() {
   const [visualError, setVisualError] = createSignal<string | null>(null);
@@ -175,12 +177,57 @@ export default function App() {
 
   onMount(() => {
     registerLibraryPatches();
+    const pendingRecordTimers = new Set<ReturnType<typeof setTimeout>>();
+    const pendingRecordResolvers = new Set<() => void>();
+    onCleanup(() => {
+      for (const timer of pendingRecordTimers) clearTimeout(timer);
+      pendingRecordTimers.clear();
+      for (const cancel of pendingRecordResolvers) cancel();
+      pendingRecordResolvers.clear();
+    });
     engine.deck.onRecorded = (_id, apply) => {
       // Undo or a project change may still be running; the take waits its turn.
-      const place = () => { if (projectHistory.busy()) setTimeout(place, 50); else editTone(apply); };
-      place();
+      return new Promise<boolean>((resolve, reject) => {
+        let done = false;
+        const finish = (value: boolean) => {
+          if (done) return;
+          done = true;
+          pendingRecordResolvers.delete(cancel);
+          resolve(value);
+        };
+        const cancel = () => finish(false);
+        pendingRecordResolvers.add(cancel);
+        const place = () => {
+          if (done) return;
+          if (projectHistory.busy()) {
+            const timer = setTimeout(() => {
+              pendingRecordTimers.delete(timer);
+              place();
+            }, 50);
+            pendingRecordTimers.add(timer);
+            return;
+          }
+          try { editTone(apply); } catch (error) {
+            if (!done) {
+              done = true;
+              pendingRecordResolvers.delete(cancel);
+              reject(error);
+            }
+            return;
+          }
+          // If autosave is off, switched projects, or failed, resolve false immediately so the
+          // recovery queue never deadlocks and the unfinished safety copy stays in IndexedDB.
+          const project = autosave.id();
+          void autosave.flush().then(() => {
+            const state = autosave.current().state;
+            finish(autosave.id() === project && state !== "off" && state !== "failed");
+          }, () => finish(false));
+        };
+        place();
+      });
     };
     engine.deck.onProblem = store.showToast;
+    if (bridge()) onCleanup(keepRecordings());
     const uninstallBridge = installBridgeHandlers();
     onCleanup(uninstallBridge);
     const unsubHistory = bridge()?.onProjectHistory?.((direction) => {

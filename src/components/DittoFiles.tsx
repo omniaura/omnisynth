@@ -272,11 +272,7 @@ export default function DittoFiles() {
                     <Show when={item.shareId}>
                       {(key) => (
                         <>
-                          <button onClick={() => void run(async () => {
-                            if (item.format === LOOP) { showLink("https://share.omnisynth.music/s/" + key()); return; }
-                            const doc = await app.artifacts({action:"edition", id:key()}) as {handle:string; title:string};
-                            showLink(editionLink(doc.handle,doc.title,key()));
-                          })}>Link</button>
+                          <button onClick={() => void run(async () => showLink(item.format === LOOP ? "https://share.omnisynth.music/s/" + key() : editionLink(key())))}>Link</button>
                           <button
                             onClick={() =>
                               void run(async () => {

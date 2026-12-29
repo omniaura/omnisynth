@@ -63,3 +63,10 @@ test("part levels from the render page are checked before use", () => {
   assert.deepEqual(readPartLevels([null, { id: 1 }, { id: "a", power: [1, 2] }]), []);
   assert.deepEqual(readPartLevels([{ id: "a", power: [1, NaN, -3, 2, 1], peak: Infinity }]), [{ id: "a", power: [1, 0, 0, 2, 1], peak: 0 }]);
 });
+
+test("a sample rate with no top band says so instead of calling the mix dull", () => {
+  const notes = mixNotes([body, body], 8000);
+  assert.equal(notes.topDb, null);
+  assert.ok(!notes.issues.some((issue) => issue.id === "dull"));
+  assert.match(formatMixNotes(notes), /top not measured/);
+});

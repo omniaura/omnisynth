@@ -12,6 +12,7 @@ import { INSTRUMENT_PRESETS, SYNTH_TYPES } from "../src/engine/presets.ts";
 import { fetchChannels, invokeRender, openRenderHost, type RenderHost } from "./browser.ts";
 import { mixNotes, readPartLevels, type MixNotes, type PartLevel } from "./mix-notes.ts";
 import { applyFades, clampFiniteSample, integratedLoudness, round, samplePeak, toDb } from "./dsp.ts";
+import { isPackagedBundledCli } from "./env.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { directiveBanks, renderUrlPolicy, resolveBanks } from "./samples.ts";
 import { projectWave } from "./project-wave.ts";
@@ -30,10 +31,11 @@ export const MAX_RENDER_TAIL_SECONDS = 120;
 export const MAX_ORBIT_INDEX = 255;
 export const MAX_RENDER_ORBITS = 64;
 const MAX_RENDER_STEREO_BYTES = 1.5 * 1024 ** 3;
-/** Maximum stereo float32 PCM held in host memory across mix + retained stems (OMNISYNTH_MAX_RENDER_STEREO_BYTES overrides, for tests). */
+/** Maximum stereo float32 PCM held in host memory across mix + retained stems (OMNISYNTH_MAX_RENDER_STEREO_BYTES can tighten for tests; ignored in packaged CLI mode). */
 export function maxRenderStereoBytes(): number {
+  if (isPackagedBundledCli()) return MAX_RENDER_STEREO_BYTES;
   const v = Number(process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES);
-  return Number.isFinite(v) && v > 0 ? v : MAX_RENDER_STEREO_BYTES;
+  return Number.isFinite(v) && v > 0 ? Math.min(MAX_RENDER_STEREO_BYTES, v) : MAX_RENDER_STEREO_BYTES;
 }
 const MAX_ARRANGEMENT_SECTIONS = 256;
 const MAX_SECTION_BARS = 256;
@@ -1213,7 +1215,7 @@ export async function renderInput(input: LoadedInput, opts: RenderOptions): Prom
     const notes = opts.mixNotes ? mixNotes(mix, sampleRate, r.parts) : undefined;
     const output = finish(mix, sampleRate, opts.out, opts).report;
     return { ok: true, engine: "tone", input: input.source, seed, bpm: song.bpm, ...(start ? { start } : {}), sections: length.sections, output, ...(toneMix ? { mix: toneMix } : {}), ...(notes ? { mixNotes: notes } : {}),
-      ...(r.lost?.length ? { skippedVoices: r.lost.reduce((sum, part) => sum + part.count, 0), dropped: r.lost.map((part) => ({ sound: part.id, count: part.count, reason: "the song needs more audio memory than one render may use" })) } : {}),
+      ...(r.lost?.length ? { skippedVoices: r.lost.reduce((sum, part) => sum + part.count, 0), dropped: r.lost.map((part) => ({ sound: part.id, count: part.count, reason: "the song is over an audio limit for one render" })) } : {}),
       cache: cache(), logs: r.logs, renderMs: Date.now() - started };
   } finally {
     if (!opts.host) await host.close();

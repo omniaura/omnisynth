@@ -4,10 +4,10 @@ import { parts, sections, styles, studioCode, readStudio, fromBrief } from "../.
 import { editTone } from "../lib/tone-history";
 import type { ChatToolDefinition } from "../../shared/ipc";
 import { inspectTuning, parseTuning, requireKey, requireScale, scaleCatalog, TUNING_NAMES, tuningLabel } from "../../shared/tuning";
-import { AudioEngine, engine, type SongState } from "../engine/engine";
+import { AudioEngine, engine, MAX_TOTAL_SECTION_STEPS, type SongState } from "../engine/engine";
 import { FX_ACTIONS, FX_TYPES, describeChain, type FxEdit } from "../engine/fx";
 import { BUILTIN_INSTRUMENTS, INSTRUMENT_PRESETS, OSCILLATOR_TYPES, SCALE_NAMES, SYNTH_TYPES, type EffectConfig, type Patch, type SynthType } from "../engine/presets";
-import { MAX_STEPS, Mutators, STEPS_PER_BAR, describeSteps, expandToBars, normalizeNote, parseSteps, type Subdivision } from "../engine/patterns";
+import { MAX_STEPS, Mutators, STEPS_PER_BAR, describeSteps, expandToBars, normalizeNote, parseSteps, type Step, type Subdivision } from "../engine/patterns";
 import { EVOLVE_OP_DOC, cellular as caStep, lsystem as lsys, parseRules } from "../engine/evolution";
 import { MOD_SOURCE_DOC, parseModSource, type Modulation } from "../engine/modulation";
 import { buildStarter, chooseStarter, STARTERS } from "../library/starters";
@@ -62,15 +62,26 @@ export function formatProjectToolConfirm(
   actor = "Producer",
   target?: string,
 ): string | null {
+  const cleanTarget = (raw: string) => raw.slice(0, 256).replace(CONFIRM_CONTROL_AND_BIDI_RE, "");
   // The full id or version stands in when there is no better name for it.
-  const chosen = (key: string) => (target ?? `"${String(args[key] ?? "")}"`).replace(CONFIRM_CONTROL_AND_BIDI_RE, "");
+  const chosen = (key: string) => {
+    if (typeof target === "string" && target.trim()) return cleanTarget(target.trim());
+    const raw = typeof args[key] === "string" ? args[key].trim() : "";
+    return `"${cleanTarget(raw)}"`;
+  };
   if (name === "new_project" && args.confirm === true) {
     return `${actor} wants to start a new empty project and replace the current project. Continue? You can undo to return to it.`;
   }
   if (name === "open_project" && args.confirm === true) {
+    if (typeof args.id !== "string" || !args.id.trim()) {
+      throw new Error("open_project requires a non-empty id.");
+    }
     return `${actor} wants to open ${chosen("id")} in place of the current project. Continue? You can undo to return to it.`;
   }
   if (name === "restore_project_version" && args.confirm === true) {
+    if (typeof args.version !== "string" || !args.version.trim()) {
+      throw new Error("restore_project_version requires a non-empty version.");
+    }
     return `${actor} wants to replace the current song with ${chosen("version")}. Continue? You can undo to return to it.`;
   }
   if (name === "load_song" && args.confirm === true) {
@@ -778,20 +789,33 @@ function arrangeParts(plan: Record<string, unknown>): string {
     const unknown = parts.find((part) => !engine.tracks.has(String(part)));
     if (unknown !== undefined) return `Error: no track "${String(unknown).slice(0, 64)}" for "${id}". Tracks: ${tracks.join(", ")}`;
   }
+  const changes: Array<[section: string, track: string, steps: Step[]]> = [];
+  let total = 0;
+  for (const section of engine.sections.values()) for (const steps of Object.values(section.trackPatterns)) total += steps.length;
   for (const [id, parts] of entries) {
     const section = engine.sections.get(id)!;
     const playing = new Set((parts as unknown[]).map(String));
     for (const track of tracks) {
       const own = section.trackPatterns[track];
       const silent = own?.every((step) => step.rest || (!step.hit && !step.note));
-      if (!playing.has(track)) { if (!silent) engine.setSectionPattern(id, track, [{ rest: true }]); }
-      else if (!own || silent) {
+      let steps: Step[];
+      if (!playing.has(track)) {
+        if (silent) continue;
+        steps = [{ rest: true }];
+      } else {
+        if (own && !silent) continue;
         const { notes, subdivision } = engine.tracks.get(track)!.config.pattern;
         const [beats, unit] = section.timeSignature ?? engine.timeSignature;
-        engine.setSectionPattern(id, track, expandToBars(notes, subdivision, section.bars, beats, unit));
+        steps = expandToBars(notes, subdivision, section.bars, beats, unit);
       }
+      total += steps.length - (own?.length ?? 0);
+      changes.push([id, track, steps]);
     }
   }
+  if (total > MAX_TOTAL_SECTION_STEPS) return `Error: this plan needs ${total} steps across all sections; the limit is ${MAX_TOTAL_SECTION_STEPS}. Nothing changed. Use shorter sections or fewer parts.`;
+  // Rests first, so the engine's own running total never passes the one checked here.
+  changes.sort((a, b) => a[2].length - b[2].length);
+  for (const [id, track, steps] of changes) engine.setSectionPattern(id, track, steps);
   return `Parts per section: ${entries.map(([id, parts]) => `${id} ${(parts as unknown[]).length}`).join(", ")}.`;
 }
 

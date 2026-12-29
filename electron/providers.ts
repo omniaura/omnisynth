@@ -24,7 +24,9 @@ export interface ResolvedProvider {
 
 function readJson(path: string): Record<string, unknown> | undefined {
   try {
-    const parsed: unknown = JSON.parse(readRegularFileBounded(path, MAX_PROVIDER_CONFIG_BYTES, { noFollow: true }).toString("utf-8"));
+    const parsed: unknown = JSON.parse(
+      readRegularFileBounded(path, MAX_PROVIDER_CONFIG_BYTES, { noFollow: true, noFollowAncestors: true }).toString("utf-8"),
+    );
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
   } catch {
     return undefined;
@@ -48,7 +50,9 @@ function asRecord(val: unknown): Record<string, unknown> | undefined {
  */
 function codexConfig(path: string): { baseUrl?: string; envKey?: string; model?: string } {
   try {
-    return parseCodexConfig(readRegularFileBounded(path, MAX_PROVIDER_CONFIG_BYTES, { noFollow: true }).toString("utf-8"));
+    return parseCodexConfig(
+      readRegularFileBounded(path, MAX_PROVIDER_CONFIG_BYTES, { noFollow: true, noFollowAncestors: true }).toString("utf-8"),
+    );
   } catch {
     return {};
   }
@@ -60,7 +64,7 @@ function codexConfig(path: string): { baseUrl?: string; envKey?: string; model?:
  * slow `which`/shell; works without /usr/bin/which.
  */
 export function which(bin: string): boolean {
-  const exts = process.platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";") : [""];
+  const exts = process.platform === "win32" ? [".EXE", ".CMD", ".BAT"] : [""];
   for (const dir of (loginEnv().PATH ?? "").split(delimiter)) {
     if (!isSafeAbsolutePathDir(dir, process.platform)) continue;
     for (const ext of exts) {

@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "
 import { homedir, userInfo } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { validateServiceBaseUrl } from "./http.ts";
+import { isInternalHost } from "./net.ts";
 
 /**
  * The heyditto CLI login (`heyditto login`), read-only. Shared by the Electron
@@ -14,7 +15,7 @@ export interface HeydittoCliConfig {
 
 const MAX_CLI_CONFIG_BYTES = 64 * 1024;
 
-function resolveTrustedHomeDir(): string {
+export function resolveTrustedHomeDir(): string {
   try {
     const osHome = userInfo().homedir;
     if (osHome && osHome.trim()) return osHome;
@@ -24,7 +25,7 @@ function resolveTrustedHomeDir(): string {
   return homedir();
 }
 
-function hasUnsafeSymlinkAncestor(filePath: string): boolean {
+export function hasUnsafeSymlinkAncestor(filePath: string, opts: { allowMissing?: boolean } = {}): boolean {
   const abs = resolve(filePath);
   const parts = abs.split(sep);
   let cur = abs.startsWith(sep) ? sep : parts[0] || "";
@@ -35,8 +36,15 @@ function hasUnsafeSymlinkAncestor(filePath: string): boolean {
     if (process.platform === "darwin" && (cur === "/tmp" || cur === "/var" || cur === "/etc")) {
       continue;
     }
-    const st = lstatSync(cur);
-    if (st.isSymbolicLink() || !st.isDirectory()) return true;
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return true;
+    } catch (err) {
+      if (opts.allowMissing && (err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        break;
+      }
+      return true;
+    }
   }
   return false;
 }
@@ -96,10 +104,21 @@ export function readHeydittoCliConfig(): HeydittoCliConfig | undefined {
   }
 }
 
+function validateDittoServiceBase(raw: string, label: string): string {
+  const normalized = validateServiceBaseUrl(raw, label);
+  const u = new URL(normalized);
+  const host = u.hostname.toLowerCase();
+  const isExplicitLoopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  if (!isExplicitLoopback && isInternalHost(host)) {
+    throw new Error(`${label} must not target private, link-local, or internal hosts`);
+  }
+  return normalized;
+}
+
 export function dittoRouterBase(): string {
-  return validateServiceBaseUrl(process.env.DITTO_ROUTER_BASE || "https://router.heyditto.ai", "DITTO_ROUTER_BASE");
+  return validateDittoServiceBase(process.env.DITTO_ROUTER_BASE || "https://router.heyditto.ai", "DITTO_ROUTER_BASE");
 }
 
 export function dittoApiBase(): string {
-  return validateServiceBaseUrl(process.env.DITTO_API_BASE || "https://api.heyditto.ai", "DITTO_API_BASE");
+  return validateDittoServiceBase(process.env.DITTO_API_BASE || "https://api.heyditto.ai", "DITTO_API_BASE");
 }

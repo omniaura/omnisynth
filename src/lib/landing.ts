@@ -1,12 +1,12 @@
 import { createSignal } from "solid-js";
-import { fromLink, site } from "../../shared/project";
+import { fromLink, isSongPath, site } from "../../shared/project";
 import { strudel } from "../engine/strudel";
 import { store } from "../stores/app";
 import { openProject } from "./projects";
 
 /** A song someone opened from a link. It is read once per page load, wherever it ends up showing. */
 const web = import.meta.env.MODE === "web";
-const arrived = web && (location.hash.startsWith("#p=") || /^\/project\/[^/]/.test(location.pathname));
+const arrived = web && (location.hash.startsWith("#p=") || isSongPath(location.pathname));
 let handled = !arrived;
 
 /** Showing the page made for listening instead of the studio. */

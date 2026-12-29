@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
-  AGENT_DRIVERS, agentProviderId, changesExecution, DRIVER_INFO, MAX_AGENT_INSTANCES, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances,
+  AGENT_DRIVERS, agentProviderId, changesExecution, DRIVER_INFO, isSafeAgentConfigPath, MAX_AGENT_INSTANCES, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances,
   type AgentHealth, type AgentInstance, type AgentRunRequest, type AgentStatus,
 } from "../shared/agents.ts";
 import type { ProviderInfo } from "../shared/ipc";
@@ -40,7 +40,9 @@ function load(): AgentInstance[] {
   let parsed: unknown;
   try { parsed = JSON.parse(raw); } catch { return []; }
   if (!Array.isArray(parsed)) return [];
-  // One damaged entry must not hide the others.
+  // One damaged entry must not hide the others. Keep cross-platform stored records intact so a
+  // legacy path is surfaced in Settings (not silently dropped on upgrade) while status(),
+  // findBinary(), agentEnvironment(), and startAgent() refuse to run platform-invalid paths.
   return parsed.slice(0, MAX_AGENT_INSTANCES).flatMap((item) => { try { return [parseAgentInstance(item)]; } catch { return []; } });
 }
 
@@ -97,6 +99,9 @@ async function status(instance: AgentInstance, env: NodeJS.ProcessEnv): Promise<
   const info = DRIVER_INFO[instance.driver];
   const view = redactInstance(instance);
   if (!instance.enabled) return { ...view, health: "off", note: "Turned off" };
+  if (instance.config.homePath && !isSafeAgentConfigPath(instance.config.homePath, process.platform)) {
+    return { ...view, health: "missing", note: "Settings folder must be a full path for this computer" };
+  }
   const binary = disabled() ? null : findBinary(instance, env);
   if (!binary) return { ...view, health: "missing", note: instance.config.binaryPath ? "Nothing runs at that path" : `Not on this computer yet` };
   const health = await signedIn(instance, binary, env);
@@ -127,7 +132,7 @@ let saveQueue: Promise<void> = Promise.resolve();
 /** `approve` shows the exact program before OmniSynth will ever run something other than a built-in agent's own command. */
 export function saveAgent(raw: unknown, approve: (instance: AgentInstance) => Promise<boolean>): Promise<void> {
   const work = async () => {
-    const parsed = parseAgentInstance(raw);
+    const parsed = parseAgentInstance(raw, process.platform);
     const previous = all().find((instance) => instance.id === parsed.id);
     if (previous && previous.driver !== parsed.driver) throw new Error("That id belongs to another provider");
     const next = restoreRedacted(parsed, previous);
@@ -172,6 +177,9 @@ export async function startAgent(request: AgentRunRequest, options: {
   if (running.size) throw new Error("An agent is already working. Stop it first.");
   const instance = all().find((item) => item.id === request.instanceId && item.enabled);
   if (!instance) throw new Error("That agent is not set up any more. Choose another in Settings.");
+  if (instance.config.homePath && !isSafeAgentConfigPath(instance.config.homePath, process.platform)) {
+    throw new Error(`${instance.displayName} has a settings folder path that is not valid on this computer. Update it in Settings.`);
+  }
   const controller = new AbortController();
   running.set(request.runId, controller);
   let session: ReturnType<typeof options.openSession> | undefined;

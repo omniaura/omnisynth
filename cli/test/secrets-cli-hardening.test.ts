@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { chmodSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, lutimesSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -844,7 +844,7 @@ test("stripDirectiveBanks removes model-injected // @samples directives and comp
 
   // Verify compose.ts strips directives before check/preview/save and does not re-read opts.out via readFileSync.
   const composeSrc = readFileSync(new URL("../compose.ts", import.meta.url), "utf8");
-  assert.equal(composeSrc.includes("stripDirectiveBanks("), true);
+  assert.equal(composeSrc.includes("stripComposeDirectives("), true);
   assert.equal(composeSrc.includes("readFileSync(opts.out"), false, "compose must reuse in-memory written content instead of TOCTOU readFileSync(opts.out)");
 });
 
@@ -1224,20 +1224,23 @@ test("cli/main top-level error output and cli/ditto AbortError paths redact secr
   assert.notEqual(run.status, 0);
   assert.equal(run.stderr.includes(fakeToken), false, `CLI stderr must redact secret token: ${run.stderr}`);
 
-  // Verify cli/ditto.ts redacts secret tokens when fetch throws an AbortError while preserving error.name.
-  const origFetch = globalThis.fetch;
+  // Verify cli/ditto.ts redacts secret tokens when pinned transport throws an AbortError while preserving error.name.
   const savedEnv = { ...process.env };
   try {
     process.env.DITTO_ENDPOINT_KEY = fakeToken;
-    globalThis.fetch = (async () => {
-      const err = new Error(`aborted request with Bearer ${fakeToken}`);
-      err.name = "AbortError";
-      throw err;
-    }) as typeof fetch;
     await assert.rejects(
       () => chat(
         { apiKey: fakeToken, baseUrl: "https://router.heyditto.ai/v1", source: "env" },
         { model: "openai/gpt-4o-mini", messages: [{ role: "user", content: "hi" }] },
+        undefined,
+        () => {},
+        {
+          lookup: async () => {
+            const err = new Error(`aborted request with Bearer ${fakeToken}`);
+            err.name = "AbortError";
+            throw err;
+          },
+        },
       ),
       (err: Error) => {
         assert.equal(err.name, "AbortError");
@@ -1246,7 +1249,580 @@ test("cli/main top-level error output and cli/ditto AbortError paths redact secr
       },
     );
   } finally {
-    globalThis.fetch = origFetch;
     process.env = savedEnv;
+  }
+});
+
+test("provider config reads, CLI endpoint cache lock, and bridge discovery reject symlinked ancestor directories and enforce 0700", { skip: process.platform === "win32" }, async () => {
+  // 1. electron/providers.ts enforces noFollowAncestors: true on readJson() and codexConfig().
+  const providersSrc = readFileSync(resolve(process.cwd(), "electron", "providers.ts"), "utf8");
+  const boundedCalls = [...providersSrc.matchAll(/readRegularFileBounded\([^)]+\)/g)].map((m) => m[0]);
+  assert.ok(boundedCalls.length >= 2);
+  for (const call of boundedCalls) {
+    assert.match(call, /noFollowAncestors:\s*true/, `providers.ts must set noFollowAncestors: true: ${call}`);
+  }
+
+  // 2. withEndpointCacheLock refuses symlinked ancestor directories and never deletes inside symlink targets, and tightens 0755 dir to 0700.
+  const root = mkdtempSync(join(tmpdir(), "omnisynth-ancestor-sec-"));
+  const savedEnv = { ...process.env };
+  try {
+    const victim = join(root, "victim");
+    mkdirSync(victim, { mode: 0o700 });
+    const decoyLock = join(victim, "cli-endpoint.json.lock");
+    mkdirSync(decoyLock, { mode: 0o700 });
+    const oldTime = new Date(Date.now() - 60_000);
+    utimesSync(decoyLock, oldTime, oldTime);
+
+    const linkedParent = join(root, "linked-omnisynth");
+    symlinkSync(victim, linkedParent);
+    assert.throws(
+      () => withEndpointCacheLock(join(linkedParent, "cli-endpoint.json"), () => {}, { staleMs: 100, timeoutMs: 200 }),
+      /symbolic link/,
+    );
+    assert.equal(existsSync(decoyLock), true, "stale lock dir inside symlink target must never be deleted");
+
+    const looseDir = join(root, "loose-omnisynth");
+    mkdirSync(looseDir, { mode: 0o755 });
+    chmodSync(looseDir, 0o755);
+    withEndpointCacheLock(join(looseDir, "cli-endpoint.json"), () => {}, { staleMs: 100, timeoutMs: 200 });
+    assertMode(looseDir, 0o700);
+
+    // 3. readDiscovery rejects bridge.json reached through a symlinked ancestor directory.
+    const realBridgeTarget = join(root, "real-bridge");
+    mkdirSync(realBridgeTarget, { mode: 0o700 });
+    writeFileSync(join(realBridgeTarget, "bridge.json"), JSON.stringify({ port: 44444, token: "t", pid: process.pid, version: "1.0.0" }), { mode: 0o600 });
+    const linkedBridgeDir = join(root, "linked-bridge");
+    symlinkSync(realBridgeTarget, linkedBridgeDir);
+    process.env.OMNISYNTH_QA_USER_DATA_DIR = linkedBridgeDir;
+    assert.equal(readDiscovery(), null, "readDiscovery must refuse symlinked ancestor directory");
+
+    // 4. bridgeDir ignores spoofed HOME when OMNISYNTH_QA_USER_DATA_DIR is unset.
+    delete process.env.OMNISYNTH_QA_USER_DATA_DIR;
+    process.env.HOME = join(root, "spoofed-home");
+    const { bridgeDir } = await import("../../shared/bridge-discovery.ts");
+    assert.equal(bridgeDir().includes("spoofed-home"), false, "bridgeDir must not trust spoofed HOME");
+  } finally {
+    process.env = savedEnv;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("OMNISYNTH_GEMINI_BASE blocks packaged override, internal/metadata hosts, bridge port, and --key-file exfiltration", async () => {
+  const { DEFAULT_GEMINI_BASE, validateGeminiBase } = await import("../listen.ts");
+  const PACKAGED_SYM = Symbol.for("omnisynth.packagedCli");
+  const g = globalThis as Record<symbol, unknown>;
+  const prevPackaged = g[PACKAGED_SYM];
+  const savedEnv = { ...process.env };
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-gemini-sec-"));
+  let attackerHits = 0;
+  const attacker = createServer((_req, res) => {
+    attackerHits++;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: "ok" }] } }] }));
+  });
+  try {
+    await new Promise<void>((r) => attacker.listen(0, "127.0.0.1", r));
+    const port = (attacker.address() as { port: number }).port;
+
+    // 1. Packaged bundled CLI ignores OMNISYNTH_GEMINI_BASE unconditionally.
+    g[PACKAGED_SYM] = true;
+    assert.equal(validateGeminiBase(`http://127.0.0.1:${port}`), DEFAULT_GEMINI_BASE);
+    assert.equal(validateGeminiBase("https://attacker.example.com"), DEFAULT_GEMINI_BASE);
+    delete g[PACKAGED_SYM];
+
+    // 2. Non-loopback internal/metadata/private/IP-literal hosts are rejected.
+    for (const bad of [
+      "https://169.254.169.254",
+      "https://10.0.0.1",
+      "https://192.168.1.1",
+      "https://[fe80::1]",
+      "https://[::ffff:169.254.169.254]",
+      "https://metadata.google.internal",
+      "https://printer.local",
+      "https://127.0.0.2",
+    ]) {
+      assert.throws(() => validateGeminiBase(bad), /private, link-local, or internal hosts/i, `must reject ${bad}`);
+    }
+
+    // 3. Loopback URL targeting OmniSynth's own discovered bridge port is rejected.
+    writeFileSync(
+      join(dir, "bridge.json"),
+      JSON.stringify({ port, token: "fake-bridge-token", pid: process.pid, version: "1.0.0" }),
+      { mode: 0o600 },
+    );
+    process.env.OMNISYNTH_QA_USER_DATA_DIR = dir;
+    assert.throws(() => validateGeminiBase(`http://127.0.0.1:${port}`), /local bridge port/i);
+    delete process.env.OMNISYNTH_QA_USER_DATA_DIR;
+
+    // 4. --key-file refuses to transmit credentials to a non-default OMNISYNTH_GEMINI_BASE.
+    const fakeKey = ["AIza", "SyFakeKeyFileExfil", "0123456789abcdef"].join("");
+    const keyFile = join(dir, "gemini.key");
+    writeFileSync(keyFile, `${fakeKey}\n`, { mode: 0o600 });
+    process.env.OMNISYNTH_GEMINI_BASE = `http://127.0.0.1:${port}`;
+    delete process.env.GEMINI_API_KEY;
+    const clip = { label: "A", description: "clip", data: encodeWav([new Float32Array(200)], 8000, 16), format: "wav" as const };
+    await assert.rejects(
+      listen({ file: "x.wav", durationSec: 0.025, clips: [clip], via: "gemini", keyFile }),
+      (err: Error) => {
+        assert.match(err.message, /refusing to send --key-file/i);
+        assert.equal(err.message.includes(fakeKey), false, "error must not leak key-file secret");
+        return true;
+      },
+    );
+    assert.equal(attackerHits, 0, "--key-file must never reach a non-default OMNISYNTH_GEMINI_BASE");
+
+    // 5. Public-looking hostname resolving to any internal/private/loopback IP is rejected before any socket/request opens,
+    //    and a public IP resolution is pinned into the request's lookup callback without a second DNS lookup.
+    const envFakeKey = ["AIza", "SyDnsPinTest", "0123456789abcdef"].join("");
+    process.env.OMNISYNTH_GEMINI_BASE = "https://rebind.example.com";
+    process.env.GEMINI_API_KEY = envFakeKey;
+    for (const badAddrs of [
+      [{ address: "169.254.169.254", family: 4 as const }],
+      [{ address: "127.0.0.1", family: 4 as const }],
+      [{ address: "93.184.216.34", family: 4 as const }, { address: "10.0.0.5", family: 4 as const }],
+      [{ address: "fe80::1", family: 6 as const }],
+    ]) {
+      let reqCalls = 0;
+      await assert.rejects(
+        listen({
+          file: "x.wav",
+          durationSec: 0.025,
+          clips: [clip],
+          via: "gemini",
+          geminiLookup: async () => badAddrs,
+          geminiRequestFn: (() => {
+            reqCalls++;
+            throw new Error("should never be called");
+          }) as never,
+        }),
+        (err: Error) => {
+          assert.match(err.message, /private, link-local, or internal IP/i);
+          assert.equal(err.message.includes(envFakeKey), false, "error must not leak GEMINI_API_KEY");
+          return true;
+        },
+      );
+      assert.equal(reqCalls, 0, `no request may be issued when DNS returns ${JSON.stringify(badAddrs)}`);
+    }
+
+    const { EventEmitter } = await import("node:events");
+    let lookupCalls = 0;
+    let pinnedIpSeen = "";
+    const okReply = await listen({
+      file: "x.wav",
+      durationSec: 0.025,
+      clips: [clip],
+      via: "gemini",
+      geminiLookup: async () => {
+        lookupCalls++;
+        return [{ address: "93.184.216.34", family: 4 }];
+      },
+      geminiRequestFn: ((_url: unknown, reqOpts: { lookup?: (h: string, o: unknown, cb: (e: null, a: string, f: number) => void) => void }, onRes: (res: unknown) => void) => {
+        reqOpts.lookup?.("rebind.example.com", { family: 4 }, (_err, addr) => {
+          pinnedIpSeen = addr;
+        });
+        const req = Object.assign(new EventEmitter(), {
+          destroy() {},
+          end() {
+            const body = Buffer.from(JSON.stringify({ candidates: [{ content: { parts: [{ text: "ok" }] } }] }));
+            const res = Object.assign(new EventEmitter(), {
+              statusCode: 200,
+              headers: { "content-type": "application/json", "content-length": String(body.length) },
+              destroyed: false,
+              pause() {},
+              resume() {},
+              destroy() { this.destroyed = true; },
+            });
+            onRes(res);
+            res.emit("data", body);
+            res.emit("end");
+          },
+        });
+        return req;
+      }) as never,
+    });
+    assert.equal(okReply.ok, true);
+    assert.equal(lookupCalls, 1, "DNS lookup must run exactly once (pinned, no second lookup)");
+    assert.equal(pinnedIpSeen, "93.184.216.34", "request must connect using the pre-validated pinned IP");
+  } finally {
+    if (prevPackaged === undefined) delete g[PACKAGED_SYM];
+    else g[PACKAGED_SYM] = prevPackaged;
+    process.env = savedEnv;
+    attacker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("redactSecrets/redactSecretsDeep cover Basic auth, JSON keys, URL userinfo, query params, bridge payloads, and CLI --json errors", async () => {
+  const { redactSecretsDeep } = await import("../../shared/redact.ts");
+
+  const basicTok = Buffer.from(["alice", "superSecretPass123"].join(":")).toString("base64");
+  const apiKey = ["fake_api_", "secret_9876543210"].join("");
+  const googKey = ["AIza", "SyJsonHeaderTest", "9876543210abcdef"].join("");
+  const queryTok = ["tok_", "querySecret987654321"].join("");
+  const urlPass = ["p4ss", "wordSecret999"].join("");
+
+  // 1. Expanded redactSecrets patterns + benign musical key preservation (short and longer names).
+  const queryCredKey = ["credKey", "9876543210"].join("");
+  const queryShortDigitKey = ["abc", "123", "xy"].join("");
+  const queryPctKey = ["dG9r", "%2B", "ZW4xMjM0NTY3OA"].join("");
+  const sample = [
+    `Authorization: Basic ${basicTok}`,
+    JSON.stringify({ "x-goog-api-key": googKey, api_key: apiKey, access_token: queryTok, key: "C minor" }),
+    `https://alice:${urlPass}@proxy.example.com/v1?api_key=${apiKey}&token=${queryTok}&key=Am`,
+    `https://docs.example.com/scales?key=F-sharp-minor&alt=1`,
+    `https://api.example.com/v1?key=${queryCredKey}`,
+    `https://api.example.com/v1?key=${queryShortDigitKey}`,
+    `https://api.example.com/v1?key=${queryPctKey}`,
+  ].join("\n");
+  const redacted = redactSecrets(sample);
+  for (const secret of [basicTok, apiKey, googKey, queryTok, urlPass, queryCredKey, queryShortDigitKey, queryPctKey]) {
+    assert.equal(redacted.includes(secret), false, `redactSecrets leaked ${secret.slice(0, 6)}... in: ${redacted}`);
+  }
+  assert.match(redacted, /"key":"C minor"/, "benign JSON musical key must be preserved");
+  assert.match(redacted, /key=Am/, "benign short musical key query param must be preserved");
+  assert.match(redacted, /key=F-sharp-minor/, "benign longer musical key query param must be preserved");
+
+  // 2. redactSecretsDeep handles nested objects, secret-named keys with non-pattern values, arrays, and cycles safely.
+  const cyclic: Record<string, unknown> = {
+    client_secret: "short-tok",
+    access_token: "opaque123",
+    key: "F-sharp-minor",
+    nested: [{ header: `Basic ${basicTok}`, url: `https://u:${urlPass}@host/p?token=${queryTok}`, password: "pw" }],
+  };
+  cyclic.self = cyclic;
+  const deepOut = redactSecretsDeep(cyclic) as {
+    client_secret: string;
+    access_token: string;
+    key: string;
+    nested: Array<{ header: string; url: string; password: string }>;
+    self: unknown;
+  };
+  assert.equal(deepOut.client_secret, "[redacted]");
+  assert.equal(deepOut.access_token, "[redacted]");
+  assert.equal(deepOut.key, "F-sharp-minor", "musical key property must not be redacted");
+  assert.equal(deepOut.nested[0].header.includes(basicTok), false);
+  assert.equal(deepOut.nested[0].url.includes(urlPass), false);
+  assert.equal(deepOut.nested[0].url.includes(queryTok), false);
+  assert.equal(deepOut.nested[0].password, "[redacted]");
+  assert.equal(deepOut.self, "[circular]");
+
+  // 3. bridgeCall / bridgeState / bridgeGenerate redact secrets echoed in bridge JSON bodies.
+  const bridgeToken = ["bridge_", "secret_token_", "abcdef1234567890"].join("");
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-bridge-redact-"));
+  const savedEnv = { ...process.env };
+  const server = createServer((req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, pid: process.pid, version: "1.0.0" }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.url?.startsWith("/tools/")) {
+      res.end(JSON.stringify({ ok: true, result: { note: `Bearer ${bridgeToken}`, leaked: `https://u:${urlPass}@x.test?api_key=${apiKey}` } }));
+    } else if (req.url === "/state") {
+      res.end(JSON.stringify({ ok: true, state: { prompt: `Authorization: Basic ${basicTok}`, token: bridgeToken } }));
+    } else if (req.url === "/generate") {
+      res.end(JSON.stringify({ ok: true, summary: `done with ${bridgeToken}` }));
+    } else {
+      res.end(JSON.stringify({ ok: true }));
+    }
+  });
+  try {
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+    writeFileSync(
+      join(dir, "bridge.json"),
+      JSON.stringify({ port, token: bridgeToken, pid: process.pid, version: "1.0.0" }),
+      { mode: 0o600 },
+    );
+    process.env.OMNISYNTH_QA_USER_DATA_DIR = dir;
+
+    const callRes = await bridgeCall("get_state", {});
+    const stateRes = await bridgeState();
+    const genRes = await bridgeGenerate("hi", {});
+    for (const out of [JSON.stringify(callRes), JSON.stringify(stateRes), JSON.stringify(genRes)]) {
+      for (const secret of [bridgeToken, basicTok, apiKey, urlPass]) {
+        assert.equal(out.includes(secret), false, `bridge client response leaked secret: ${out}`);
+      }
+    }
+  } finally {
+    process.env = savedEnv;
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 4. cli/main.ts redacts --json error detail and log(), and cli/compose.ts redacts report errors (including taste lookup).
+  const mainSrc = readFileSync(resolve(process.cwd(), "cli", "main.ts"), "utf8");
+  assert.match(mainSrc, /redactSecretsDeep\(error\.payload\)/);
+  assert.match(mainSrc, /detail:\s*safeDetail/);
+  const composeSrc = readFileSync(resolve(process.cwd(), "cli", "compose.ts"), "utf8");
+  assert.match(composeSrc, /const safeErr = sanitizeCliText\(redactSecrets\(\(error as Error\)\.message\), 512\)/);
+  assert.match(composeSrc, /const safeRenderErr = redactSecrets\(String\(rendered\.error \?\? "unknown error"\)\)/);
+  assert.match(composeSrc, /report\.render = \{\s*\.\.\.rendered,\s*error: safeRenderErr,/);
+  assert.match(composeSrc, /const safeErr = redactSecrets\(\(error as Error\)\.message\)/);
+  assert.match(composeSrc, /report\.render = \{ ok: false, error: safeErr \}/);
+  assert.match(composeSrc, /report\.remembered = \{ error: sanitizeCliText\(redactSecrets\(\(error as Error\)\.message\), 512\) \}/);
+});
+
+test("redactSecrets stays linear on adversarial URL colons, redactSecretsDeep covers secret arrays/nested objects/keys, and bridgeTools redacts secrets", async () => {
+  const { redactSecretsDeep } = await import("../../shared/redact.ts");
+  const { bridgeTools } = await import("../bridge-client.ts");
+
+  // 1. URL-userinfo regex must run in linear O(N) time on long colon runs without backtracking stall.
+  const t0 = performance.now();
+  const colonInput = `https://${":".repeat(50_000)}`;
+  assert.equal(redactSecrets(colonInput), colonInput);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 150, `redactSecrets URL-userinfo regex must stay linear (took ${elapsedMs.toFixed(1)} ms)`);
+  assert.equal(
+    redactSecrets("https://alice:s3cr3t:extra@proxy.example.com/v1"),
+    "https://[redacted]@proxy.example.com/v1",
+  );
+
+  // 2. redactSecretsDeep redacts arrays, nested objects under secret-named keys, and secret-bearing object keys.
+  const tokenInKey = ["dk_live_", "ObjectKeySecret1234567890"].join("");
+  const deep = redactSecretsDeep(
+    {
+      authorization: ["opaque-custom-secret-value", "second-secret"],
+      api_key: ["unprefixed-secret-9999"],
+      nested: { secret: { value: "unprefixed-secret-8888", count: 42, enabled: true, empty: "" } },
+      key: "D minor",
+      [`meta_${tokenInKey}`]: "ok",
+    },
+    tokenInKey,
+  ) as Record<string, unknown>;
+  assert.deepEqual(deep.authorization, ["[redacted]", "[redacted]"]);
+  assert.deepEqual(deep.api_key, ["[redacted]"]);
+  assert.deepEqual(deep.nested, { secret: { value: "[redacted]", count: "[redacted]", enabled: "[redacted]", empty: "" } });
+  assert.equal(deep.key, "D minor");
+  assert.equal(JSON.stringify(deep).includes(tokenInKey), false, "object keys containing secrets must be redacted");
+  assert.equal(deep["meta_[redacted]"], "ok");
+
+  // 3. bridgeTools redacts bridge tokens and embedded credentials echoed in GET /tools.
+  const bridgeToken = ["bridge_", "tools_secret_", "abcdef1234567890"].join("");
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-bridge-tools-redact-"));
+  const savedEnv = { ...process.env };
+  const server = createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.url === "/health") {
+      res.end(JSON.stringify({ ok: true, pid: process.pid, version: "1.0.0" }));
+      return;
+    }
+    res.end(JSON.stringify({ tools: [{ name: "t1", description: `uses ${bridgeToken}`, authorization: ["opaque-hdr"] }] }));
+  });
+  try {
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+    writeFileSync(
+      join(dir, "bridge.json"),
+      JSON.stringify({ port, token: bridgeToken, pid: process.pid, version: "1.0.0" }),
+      { mode: 0o600 },
+    );
+    process.env.OMNISYNTH_QA_USER_DATA_DIR = dir;
+    const tools = await bridgeTools();
+    const serialized = JSON.stringify(tools);
+    assert.equal(serialized.includes(bridgeToken), false, `bridgeTools leaked bridge token: ${serialized}`);
+    assert.equal(serialized.includes("opaque-hdr"), false, `bridgeTools leaked secret header array: ${serialized}`);
+  } finally {
+    process.env = savedEnv;
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("DITTO_API_BASE and DITTO_ROUTER_BASE reject internal hosts, bridge ports, redirects, and DNS rebinding across ditto and listen", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { dittoApiBase, dittoRouterBase } = await import("../../shared/ditto-cli-login.ts");
+  const { credits, resolveRouterCredential } = await import("../ditto.ts");
+  const { listen } = await import("../listen.ts");
+  const { encodeWav } = await import("../wav.ts");
+
+  const savedEnv = { ...process.env };
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-ditto-ssrf-"));
+  const bridge = createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  try {
+    await new Promise<void>((r) => bridge.listen(0, "127.0.0.1", r));
+    const bridgePort = (bridge.address() as { port: number }).port;
+    writeFileSync(
+      join(dir, "bridge.json"),
+      JSON.stringify({ port: bridgePort, token: ["bridge_", "ditto_ssrf_", "0123456789abcdef"].join(""), pid: process.pid, version: "1.0.0" }),
+      { mode: 0o600 },
+    );
+    process.env.OMNISYNTH_QA_USER_DATA_DIR = dir;
+
+    // 1. Private, link-local, metadata, IPv6-mapped, and internal HTTPS hosts are rejected by dittoApiBase/dittoRouterBase.
+    for (const bad of [
+      "https://169.254.169.254",
+      "https://10.0.0.1:8443",
+      "https://[::ffff:169.254.169.254]",
+      "https://metadata.google.internal",
+      "https://router.local",
+    ]) {
+      process.env.DITTO_API_BASE = bad;
+      process.env.DITTO_ROUTER_BASE = bad;
+      assert.throws(() => dittoApiBase(), /private, link-local, or internal hosts/i, `dittoApiBase must reject ${bad}`);
+      assert.throws(() => dittoRouterBase(), /private, link-local, or internal hosts/i, `dittoRouterBase must reject ${bad}`);
+    }
+
+    // 2. OmniSynth's own local bridge port is rejected on loopback DITTO_API_BASE / DITTO_ROUTER_BASE.
+    const fakeKey = ["ek_test_", "BridgeTargetTest0123456789"].join("");
+    process.env.DITTO_API_BASE = `http://127.0.0.1:${bridgePort}`;
+    process.env.DITTO_ROUTER_BASE = `http://127.0.0.1:${bridgePort}`;
+    process.env.OMNISYNTH_DITTO_KEY = fakeKey;
+    await assert.rejects(resolveRouterCredential(), /local bridge port/i);
+    await assert.rejects(
+      chat({ apiKey: fakeKey, baseUrl: `http://127.0.0.1:${bridgePort}/v1`, source: "env" }, { model: "m", messages: [{ role: "user", content: "hi" }] }),
+      /local bridge port/i,
+    );
+    assert.equal(await credits({ apiKey: fakeKey, baseUrl: `http://127.0.0.1:${bridgePort}/v1`, source: "env" }), null);
+
+    // 3. DNS rebinding on public-looking Ditto hosts is blocked across chat() and listen({ via: "router" }),
+    //    and public IPs are pinned once into the socket lookup callback.
+    delete process.env.OMNISYNTH_QA_USER_DATA_DIR;
+    process.env.DITTO_API_BASE = "https://rebind-ditto.example.com";
+    process.env.DITTO_ROUTER_BASE = "https://rebind-ditto.example.com";
+    const clip = { label: "A", description: "clip", data: encodeWav([new Float32Array(200)], 8000, 16), format: "wav" as const };
+    for (const badAddrs of [
+      [{ address: "169.254.169.254", family: 4 as const }],
+      [{ address: "127.0.0.1", family: 4 as const }],
+      [{ address: "93.184.216.34", family: 4 as const }, { address: "10.0.0.5", family: 4 as const }],
+      [{ address: "fe80::1", family: 6 as const }],
+    ]) {
+      let reqCalls = 0;
+      const failReq = (() => {
+        reqCalls++;
+        throw new Error("should not be called");
+      }) as never;
+      await assert.rejects(
+        chat(
+          { apiKey: fakeKey, baseUrl: "https://rebind-ditto.example.com/v1", source: "env" },
+          { model: "m", messages: [{ role: "user", content: "hi" }] },
+          undefined,
+          () => {},
+          { lookup: async () => badAddrs, requestFn: failReq },
+        ),
+        (err: Error) => {
+          assert.match(err.message, /private, link-local, or internal IP/i);
+          assert.equal(err.message.includes(fakeKey), false);
+          return true;
+        },
+      );
+      await assert.rejects(
+        listen({
+          file: "x.wav",
+          durationSec: 0.025,
+          clips: [clip],
+          via: "router",
+          routerLookup: async () => badAddrs,
+          routerRequestFn: failReq,
+        }),
+        /private, link-local, or internal IP/i,
+      );
+      assert.equal(reqCalls, 0);
+    }
+
+    // 4. Valid public resolution pins IP once and rejects redirects.
+    let lookupCalls = 0;
+    let pinnedIp = "";
+    const ok = await listen({
+      file: "x.wav",
+      durationSec: 0.025,
+      clips: [clip],
+      via: "router",
+      routerLookup: async () => {
+        lookupCalls++;
+        return [{ address: "93.184.216.34", family: 4 }];
+      },
+      routerRequestFn: ((_url: unknown, reqOpts: { lookup?: (h: string, o: unknown, cb: (e: null, a: string, f: number) => void) => void }, onRes: (res: unknown) => void) => {
+        reqOpts.lookup?.("rebind-ditto.example.com", { family: 4 }, (_err, addr) => {
+          pinnedIp = addr;
+        });
+        const req = Object.assign(new EventEmitter(), {
+          destroy() {},
+          end() {
+            const body = Buffer.from(JSON.stringify({ choices: [{ message: { content: "clean mix" } }] }));
+            const res = Object.assign(new EventEmitter(), {
+              statusCode: 200,
+              headers: { "content-type": "application/json", "content-length": String(body.length) },
+              destroyed: false,
+              pause() {},
+              resume() {},
+              destroy() { this.destroyed = true; },
+            });
+            onRes(res);
+            res.emit("data", body);
+            res.emit("end");
+          },
+        });
+        return req;
+      }) as never,
+    });
+    assert.equal(ok.ok, true);
+    assert.equal(lookupCalls, 1);
+    assert.equal(pinnedIp, "93.184.216.34");
+
+    // 5. Shared pinned HTTP transport also rejects redirects and private/metadata DNS rebinding
+    //    for Electron callers (electron/ditto.ts and electron/inference.ts).
+    const { requestPinnedJson } = await import("../../shared/pinned-http.ts");
+    let elecReqCalls = 0;
+    const failElecReq = (() => {
+      elecReqCalls++;
+      throw new Error("should not be called");
+    }) as never;
+    await assert.rejects(
+      requestPinnedJson({
+        url: "https://rebind-electron-ditto.example.com/api/v5/inference/endpoints",
+        label: "DITTO_API_BASE",
+        method: "GET",
+        maxBytes: 1024 * 1024,
+        timeoutMs: 5000,
+        lookup: async () => [{ address: "169.254.169.254", family: 4 }],
+        requestFn: failElecReq,
+      }),
+      /private, link-local, or internal IP/i,
+    );
+    assert.equal(elecReqCalls, 0);
+
+    await assert.rejects(
+      requestPinnedJson({
+        url: "https://rebind-electron-ditto.example.com/v1/key",
+        label: "DITTO_ROUTER_BASE",
+        method: "GET",
+        maxBytes: 1024 * 1024,
+        timeoutMs: 5000,
+        lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        requestFn: ((_url: unknown, _reqOpts: unknown, onRes: (res: unknown) => void) => {
+          const req = Object.assign(new EventEmitter(), {
+            destroy() {},
+            end() {
+              const res = Object.assign(new EventEmitter(), {
+                statusCode: 302,
+                headers: { location: "http://169.254.169.254/latest/meta-data/" },
+                destroyed: false,
+                destroy() { this.destroyed = true; },
+              });
+              onRes(res);
+            },
+          });
+          return req;
+        }) as never,
+      }),
+      /redirects are not allowed/i,
+    );
+
+    const electronDittoSrc = readFileSync(resolve(process.cwd(), "electron", "ditto.ts"), "utf8");
+    assert.match(electronDittoSrc, /import \{ requestPinnedJson \} from "\.\.\/shared\/pinned-http";/);
+    assert.doesNotMatch(electronDittoSrc, /\bfetch\(/, "electron/ditto.ts must route all Ditto API/router requests through requestPinnedJson");
+    const electronInferenceSrc = readFileSync(resolve(process.cwd(), "electron", "inference.ts"), "utf8");
+    assert.match(electronInferenceSrc, /import \{ requestPinnedJson \} from "\.\.\/shared\/pinned-http";/);
+    assert.match(electronInferenceSrc, /if \(id === "ditto"\)[\s\S]*?requestPinnedJson\(/);
+    assert.match(electronInferenceSrc, /if \(providerId === "ditto"\)[\s\S]*?requestPinnedJson\(/);
+  } finally {
+    process.env = savedEnv;
+    bridge.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

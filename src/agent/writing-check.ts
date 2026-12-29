@@ -1,4 +1,5 @@
 import type { SongFile } from "../engine/engine";
+import { STEPS_PER_BAR } from "../engine/patterns";
 
 /**
  * Reads the notes of a finished arrangement for the faults that make a song sound
@@ -10,7 +11,6 @@ import type { SongFile } from "../engine/engine";
 const MAX_BUSY = 8;
 const MAX_PITCHED_HITS = 30;
 const MAX_DRUM_HITS = 40;
-const STEPS_PER_WHOLE: Record<string, number> = { "4n": 4, "8n": 8, "16n": 16, "32n": 32 };
 
 interface PartLoad { id: string; name: string; hits: number; pitched: boolean; steps: string[] }
 
@@ -31,7 +31,7 @@ function loads(song: SongFile, section: SongFile["sections"][number]): PartLoad[
     const steps = own ?? track.pattern.notes;
     const playing = steps.filter((step) => !step.rest && (step.hit || step.note));
     if (!playing.length) return [];
-    const perBar = (STEPS_PER_WHOLE[track.pattern.subdivision] ?? 16) * beats / unit;
+    const perBar = STEPS_PER_BAR[track.pattern.subdivision] * beats / unit;
     // A pattern shorter than a bar repeats to fill it. A roll is one gesture, not many notes, so it counts once.
     const hits = playing.reduce((sum, step) => sum + (step.prob ?? 1), 0) * perBar / steps.length;
     return [{ id: track.id, name: track.name || track.id, hits, pitched: playing.some((step) => step.note), steps: steps.map((step) => JSON.stringify(step)) }];

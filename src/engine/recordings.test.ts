@@ -10,13 +10,17 @@ import { DRUM_INSTRUMENTS } from "./presets";
 import {
   claimRecordingVoiceSlot,
   fitting,
+  getExportStudioBytes,
   getRecordingContextVoiceCount,
+  getStudioBytes,
   isRecordedSound,
   loadPlayed,
+  loadRecording,
   MAX_GLOBAL_LIVE_VOICES,
   MAX_GLOBAL_OFFLINE_VOICES,
   RecordingSynth,
   releaseRecordingVoiceSlot,
+  StudioExportBudgetError,
   type RecordedSound,
 } from "./recordings";
 import kit from "./recordings/kit.json";
@@ -220,6 +224,91 @@ test("an export makes only the studio notes a song plays, only as far as it play
     assert.ok(made[1].length > short, "a longer note is made again, up to the end of the part that repeats");
     await loadPlayed("studio-kick-punch", [{ note: "C2", velocity: 1, seconds: 0.1 }]);
     assert.equal(made.at(-1)!.numberOfChannels, 1, "a sound with no width takes one channel");
+  } finally {
+    Tone.setContext(prevContext);
+  }
+});
+
+test("security: offline studio export cuts enforce per-context byte budget and tolerate invalid notes/sample rates", async () => {
+  const prevContext = Tone.getContext();
+  const fakeCtx = {
+    sampleRate: 48_000,
+    isOffline: true,
+    transport: { bpm: { value: 120 }, timeSignature: 4 },
+    createBuffer(numberOfChannels: number, length: number, rate: number) {
+      const data = Array.from({ length: numberOfChannels }, () => new Float32Array(length));
+      return { numberOfChannels, length, duration: length / rate, getChannelData: (i: number) => data[i] };
+    },
+  };
+  Tone.setContext(fakeCtx as unknown as Tone.BaseContext);
+  try {
+    // Invalid notes/velocities are skipped without aborting valid notes in the same batch.
+    await loadPlayed("studio-pad-warm", [
+      { note: "NOT_A_NOTE", velocity: 0.8, seconds: 0.2 },
+      { note: "C999", velocity: Number.NaN, seconds: -5 },
+      { note: "C4", velocity: 0.8, seconds: 0.1 },
+    ]);
+    assert.ok(getExportStudioBytes(fakeCtx) > 0);
+
+    // Exceeding the per-context offline studio byte budget throws StudioExportBudgetError.
+    await assert.rejects(
+      loadPlayed(
+        "studio-pad-glass",
+        [
+          { note: "C3", velocity: 1, seconds: 20 },
+          { note: "C5", velocity: 1, seconds: 20 },
+        ],
+        128 * 1024,
+      ),
+      (err) => err instanceof StudioExportBudgetError,
+    );
+  } finally {
+    Tone.setContext(prevContext);
+  }
+});
+
+test("security: live loadRecording enforces studio byte budget and aborts immediately when unheld", async () => {
+  const prevContext = Tone.getContext();
+  const fakeCtx = {
+    sampleRate: 48_000,
+    isOffline: false,
+    transport: { bpm: { value: 120 }, timeSignature: 4 },
+    createBuffer(numberOfChannels: number, length: number, rate: number) {
+      const data = Array.from({ length: numberOfChannels }, () => new Float32Array(length));
+      return { numberOfChannels, length, duration: length / rate, getChannelData: (i: number) => data[i] };
+    },
+  };
+  Tone.setContext(fakeCtx as unknown as Tone.BaseContext);
+  try {
+    // Loading with requireHolder when nobody holds the sound aborts immediately without consuming memory.
+    const before = getStudioBytes();
+    await loadRecording("studio-bell-dark", { requireHolder: true, maxBytes: 1024 * 1024 });
+    assert.equal(getStudioBytes(), before, "unheld studio sound must abort rendering immediately");
+
+    // Incremental live budget prevents exceeding the specified ceiling even across multiple studio sounds,
+    // including concurrent unheld renders where one sound evicts another mid-flight.
+    const cap = 512 * 1024;
+    await Promise.all([
+      loadRecording("studio-kick-punch", { maxBytes: cap }),
+      loadRecording("studio-pad-warm", { maxBytes: cap }),
+      loadRecording("studio-bell-dark", { maxBytes: cap }),
+    ]);
+    assert.ok(getStudioBytes() <= cap, `live studio bytes (${getStudioBytes()}) must not exceed cap (${cap})`);
+
+    // Non-abort render/buffer errors must propagate to callers instead of being swallowed by eviction abort.
+    const failingCtx = {
+      sampleRate: 44_100,
+      isOffline: false,
+      transport: { bpm: { value: 120 }, timeSignature: 4 },
+      createBuffer() {
+        throw new Error("simulated AudioBuffer allocation failure");
+      },
+    };
+    Tone.setContext(failingCtx as unknown as Tone.BaseContext);
+    await assert.rejects(
+      loadRecording("studio-kick-punch", { maxBytes: cap }),
+      /simulated AudioBuffer allocation failure/,
+    );
   } finally {
     Tone.setContext(prevContext);
   }

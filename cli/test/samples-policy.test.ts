@@ -949,3 +949,167 @@ test("Pass 75: createBoundedDecompressor/readBoundedIncomingBody/fetchPinnedPubl
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("sample cache refuses symlinked cacheDir or ancestor directories before mkdirSync and ignores spoofed HOME", { skip: process.platform === "win32" }, async () => {
+  const { EventEmitter } = await import("node:events");
+  const { cacheDir } = await import("../samples.ts");
+  const root = mkdtempSync(join(tmpdir(), "omnisynth-cache-symlink-"));
+  const victim = join(root, "victim");
+  mkdirSync(victim, { mode: 0o700 });
+  const linkedCacheRoot = join(root, "linked-samples");
+  symlinkSync(victim, linkedCacheRoot);
+
+  const prevCache = process.env.OMNISYNTH_CACHE_DIR;
+  const prevXdg = process.env.XDG_CACHE_HOME;
+  const prevHome = process.env.HOME;
+
+  const makeMockReq = (statusCode: number, body: Buffer) =>
+    ((_url: unknown, _opts: unknown, onRes: (res: unknown) => void) => {
+      const req = Object.assign(new EventEmitter(), {
+        destroy() {},
+        end() {
+          const res = Object.assign(new EventEmitter(), {
+            statusCode,
+            headers: { "content-type": "application/octet-stream", "content-length": String(body.length) },
+            destroyed: false,
+            pause() {},
+            resume() {},
+            destroy() { this.destroyed = true; },
+          });
+          onRes(res);
+          if (!res.destroyed && body.length > 0) res.emit("data", body);
+          if (!res.destroyed) res.emit("end");
+        },
+      });
+      return req;
+    }) as never;
+
+  try {
+    // 1. Symlinked cache root must not be traversed or written (neither mkdirSync nor file writes) by writeCache or writeNegative.
+    process.env.OMNISYNTH_CACHE_DIR = linkedCacheRoot;
+    const url = "https://example.com/kit/kick.wav";
+    const stats200: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    const fetched = await cachedFetch(url, false, stats200, {
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      requestFn: makeMockReq(200, Buffer.from("RIFFDATA")),
+    });
+    assert.equal(fetched?.status, 200);
+    assert.deepEqual(readdirSync(victim), [], "writeCache must not create host subdirs or files inside symlinked cacheDir");
+    assert.ok(stats200.cacheWarnings.some((w) => /symbolic link/i.test(w)), `expected symlink warning, got ${JSON.stringify(stats200.cacheWarnings)}`);
+
+    const missingUrl = "https://example.com/kit/missing.wav";
+    const stats404: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    const missed = await cachedFetch(missingUrl, false, stats404, {
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      requestFn: makeMockReq(404, Buffer.alloc(0)),
+    });
+    assert.equal(missed?.status, 404);
+    assert.deepEqual(readdirSync(victim), [], "writeNegative must not create host subdirs or files inside symlinked cacheDir");
+
+    // 2. Pre-seeded cache entries inside a symlinked cacheDir must never be served by readCache or readNegative.
+    const hostDir = join(victim, "example.com");
+    mkdirSync(hostDir, { mode: 0o700 });
+    const hash = createHash("sha256").update(url).digest("hex").slice(0, 32);
+    writeFileSync(join(hostDir, hash), Buffer.from("POISONED"));
+    writeFileSync(join(hostDir, `${hash}.json`), JSON.stringify({ status: 200, contentType: "audio/wav" }));
+    assert.equal(readCache(url), null, "readCache must refuse cache entries under symlinked cacheDir");
+
+    const missHash = createHash("sha256").update(missingUrl).digest("hex").slice(0, 32);
+    writeFileSync(join(hostDir, `${missHash}.missing.json`), JSON.stringify({ status: 404, at: new Date().toISOString() }));
+    assert.equal(readNegative(missingUrl), null, "readNegative must refuse negative entries under symlinked cacheDir");
+
+    // 3. Symlinked ancestor directory above cacheDir is also blocked.
+    const nestedCache = join(linkedCacheRoot, "nested", "samples");
+    process.env.OMNISYNTH_CACHE_DIR = nestedCache;
+    const statsNested: CacheStats = { hits: 0, misses: 0, failures: [], cacheWarnings: [] };
+    await cachedFetch(url, false, statsNested, {
+      lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      requestFn: makeMockReq(200, Buffer.from("RIFFDATA")),
+    });
+    assert.equal(existsSync(join(victim, "nested")), false, "writeCache must not create dirs under symlinked ancestor");
+
+    // 4. Default cacheDir ignores spoofed HOME when OMNISYNTH_CACHE_DIR and XDG_CACHE_HOME are unset.
+    delete process.env.OMNISYNTH_CACHE_DIR;
+    delete process.env.XDG_CACHE_HOME;
+    process.env.HOME = join(root, "spoofed-home");
+    assert.equal(cacheDir().includes("spoofed-home"), false, "cacheDir must use resolveTrustedHomeDir() instead of spoofed HOME");
+  } finally {
+    if (prevCache === undefined) delete process.env.OMNISYNTH_CACHE_DIR;
+    else process.env.OMNISYNTH_CACHE_DIR = prevCache;
+    if (prevXdg === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = prevXdg;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("packaged bundled CLI ignores OMNISYNTH_CACHE_DIR and bounds memory/duration env overrides across launchers and runtime", async () => {
+  const { cacheDir } = await import("../samples.ts");
+  const { maxAnalyzeSeconds, maxDecodedBytes } = await import("../analyze.ts");
+  const { maxRenderStereoBytes } = await import("../render.ts");
+  const { SCRUBBED_PACKAGED_ENV_VARS } = await import("../../electron/ipc-guard.ts");
+
+  const PACKAGED_SYM = Symbol.for("omnisynth.packagedCli");
+  const g = globalThis as Record<symbol, unknown>;
+  const prevPackaged = g[PACKAGED_SYM];
+  const savedEnv = { ...process.env };
+  const dir = mkdtempSync(join(tmpdir(), "omnisynth-packaged-env-"));
+  try {
+    // 1. Standalone mode respects OMNISYNTH_CACHE_DIR and clamps memory/duration overrides upward.
+    delete g[PACKAGED_SYM];
+    process.env.OMNISYNTH_CACHE_DIR = dir;
+    assert.equal(cacheDir(), dir);
+
+    process.env.OMNISYNTH_MAX_DECODED_BYTES = String(999 * 1024 ** 3);
+    assert.equal(maxDecodedBytes(), 1.5 * 1024 ** 3, "standalone OMNISYNTH_MAX_DECODED_BYTES must not expand past 1.5 GiB");
+    process.env.OMNISYNTH_MAX_DECODED_BYTES = String(8 * 1024 * 1024);
+    assert.equal(maxDecodedBytes(), 8 * 1024 * 1024, "standalone OMNISYNTH_MAX_DECODED_BYTES may tighten downward");
+
+    process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES = String(999 * 1024 ** 3);
+    assert.equal(maxRenderStereoBytes(), 1.5 * 1024 ** 3, "standalone OMNISYNTH_MAX_RENDER_STEREO_BYTES must not expand past 1.5 GiB");
+    process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES = String(4 * 1024 * 1024);
+    assert.equal(maxRenderStereoBytes(), 4 * 1024 * 1024, "standalone OMNISYNTH_MAX_RENDER_STEREO_BYTES may tighten downward");
+
+    process.env.OMNISYNTH_ANALYZE_MAX_SECONDS = "9999999";
+    assert.equal(maxAnalyzeSeconds(), 4 * 3600, "standalone OMNISYNTH_ANALYZE_MAX_SECONDS must clamp at 4 hours");
+
+    // 2. Packaged bundled CLI mode ignores OMNISYNTH_CACHE_DIR and all memory/duration overrides.
+    g[PACKAGED_SYM] = true;
+    process.env.OMNISYNTH_CACHE_DIR = dir;
+    assert.notEqual(cacheDir(), dir, "packaged bundled CLI must ignore OMNISYNTH_CACHE_DIR");
+    process.env.OMNISYNTH_MAX_DECODED_BYTES = "1024";
+    assert.equal(maxDecodedBytes(), 1.5 * 1024 ** 3);
+    process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES = "1024";
+    assert.equal(maxRenderStereoBytes(), 1.5 * 1024 ** 3);
+    process.env.OMNISYNTH_ANALYZE_MAX_SECONDS = "10";
+    assert.equal(maxAnalyzeSeconds(), 3600);
+
+    // 3. Packaged launchers, SCRUBBED_PACKAGED_ENV_VARS, and electron/main.ts scrub all 7 env vars.
+    const requiredScrubbed = [
+      "OMNISYNTH_CACHE_DIR",
+      "OMNISYNTH_GEMINI_BASE",
+      "OMNISYNTH_ANALYZE_MAX_SECONDS",
+      "OMNISYNTH_MAX_DECODED_BYTES",
+      "OMNISYNTH_MAX_RENDER_STEREO_BYTES",
+      "OMNISYNTH_FFMPEG_TIMEOUT_MS",
+      "OMNISYNTH_NEGATIVE_CACHE_SECONDS",
+    ];
+    const macLauncher = readFileSync(new URL("../../build/bin/omnisynth", import.meta.url), "utf8");
+    const winShLauncher = readFileSync(new URL("../../build/win/omnisynth", import.meta.url), "utf8");
+    const winCmdLauncher = readFileSync(new URL("../../build/win/omnisynth.cmd", import.meta.url), "utf8");
+    const electronMain = readFileSync(new URL("../../electron/main.ts", import.meta.url), "utf8");
+    for (const v of requiredScrubbed) {
+      assert.ok(SCRUBBED_PACKAGED_ENV_VARS.includes(v), `SCRUBBED_PACKAGED_ENV_VARS must include ${v}`);
+      assert.match(macLauncher, new RegExp(`\\b${v}\\b`), `build/bin/omnisynth must scrub ${v}`);
+      assert.match(winShLauncher, new RegExp(`\\b${v}\\b`), `build/win/omnisynth must scrub ${v}`);
+      assert.match(winCmdLauncher, new RegExp(`\\b${v}\\b`), `build/win/omnisynth.cmd must scrub ${v}`);
+      assert.match(electronMain, new RegExp(`delete process\\.env\\.${v}\\b`), `electron/main.ts must scrub ${v}`);
+    }
+  } finally {
+    if (prevPackaged === undefined) delete g[PACKAGED_SYM];
+    else g[PACKAGED_SYM] = prevPackaged;
+    process.env = savedEnv;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

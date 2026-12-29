@@ -2,6 +2,7 @@ import { createRouter, ROUTER_BASE } from "@heyditto/sdk";
 import { errorMessage } from "../shared/errors";
 import { readBoundedResponseText } from "../shared/http";
 import type { ChatRequest, ChatResponse, ModelInfo, ProviderId } from "../shared/ipc";
+import { requestPinnedJson } from "../shared/pinned-http";
 import { redactSecrets } from "../shared/redact";
 import { buildBoundedChatBody, isBlockedLoopbackPortUrl } from "./ipc-guard";
 import { resolveProvider } from "./providers";
@@ -24,20 +25,46 @@ export function cancelChat(requestId: string): void {
   inflight.delete(requestId);
 }
 
-async function post(id: ProviderId, provider: Awaited<ReturnType<typeof resolveProvider>>, serializedBody: string, signal: AbortSignal): Promise<Response> {
+function toPinnedResponse(res: { status: number; text: string }): Response {
+  const nullBody = res.status === 204 || res.status === 205 || res.status === 304;
+  return new Response(nullBody ? null : res.text, { status: res.status });
+}
+
+async function post(
+  id: ProviderId,
+  provider: Awaited<ReturnType<typeof resolveProvider>>,
+  serializedBody: string,
+  signal: AbortSignal,
+  blockedPorts?: ReadonlyArray<number | null | undefined>,
+): Promise<Response> {
   const timeoutSignal = AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]);
   try {
     if (id === "ditto" && provider.baseUrl === ROUTER_BASE) {
       return await createRouter(provider.apiKey ?? "").postSerialized(serializedBody, timeoutSignal);
     }
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
+      ...(provider.headers ?? {}),
+    };
+    if (id === "ditto") {
+      const pinned = await requestPinnedJson({
+        url: `${provider.baseUrl}/chat/completions`,
+        label: "DITTO_ROUTER_BASE",
+        method: "POST",
+        headers,
+        body: serializedBody,
+        maxBytes: MAX_CHAT_RESPONSE_BYTES,
+        timeoutMs: 10 * 60 * 1000,
+        signal: timeoutSignal,
+        blockedLoopbackPorts: blockedPorts,
+      });
+      return toPinnedResponse(pinned);
+    }
     return await fetch(`${provider.baseUrl}/chat/completions`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
-        ...(provider.headers ?? {}),
-      },
+      headers,
       body: serializedBody,
       redirect: "error",
       signal: timeoutSignal,
@@ -83,13 +110,13 @@ export async function chat(req: ChatRequest, opts?: InferenceRequestOptions): Pr
   }
 
   try {
-    let res = await post(req.provider, provider, serialized, controller.signal);
+    let res = await post(req.provider, provider, serialized, controller.signal, opts?.blockedPorts);
     let text = await readRedactedResponseText(res, MAX_CHAT_RESPONSE_BYTES, provider.apiKey);
     // Retry once without sampling params when the model rejects them.
     if (res.status === 400 && /(?:temperature|top_p).{0,80}(?:unsupported|not supported|does not support|not allowed|unrecognized|unknown)|(?:unsupported|not supported|does not support|not allowed|unrecognized|unknown).{0,80}(?:temperature|top_p)/i.test(text) && "temperature" in body) {
       delete body.temperature;
       delete body.top_p;
-      res = await post(req.provider, provider, JSON.stringify(body), controller.signal);
+      res = await post(req.provider, provider, JSON.stringify(body), controller.signal, opts?.blockedPorts);
       text = await readRedactedResponseText(res, MAX_CHAT_RESPONSE_BYTES, provider.apiKey);
     }
     if (!res.ok) {
@@ -135,11 +162,29 @@ export async function listModels(providerId: ProviderId, opts?: InferenceRequest
   }
   let res: Response;
   try {
-    res = await fetch(`${provider.baseUrl}/models`, {
-      headers: { Accept: "application/json", ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}), ...(provider.headers ?? {}) },
-      redirect: "error",
-      signal: AbortSignal.timeout(10000),
-    });
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
+      ...(provider.headers ?? {}),
+    };
+    if (providerId === "ditto") {
+      const pinned = await requestPinnedJson({
+        url: `${provider.baseUrl}/models`,
+        label: "DITTO_ROUTER_BASE",
+        method: "GET",
+        headers,
+        maxBytes: MAX_MODELS_RESPONSE_BYTES,
+        timeoutMs: 10_000,
+        blockedLoopbackPorts: opts?.blockedPorts,
+      });
+      res = toPinnedResponse(pinned);
+    } else {
+      res = await fetch(`${provider.baseUrl}/models`, {
+        headers,
+        redirect: "error",
+        signal: AbortSignal.timeout(10000),
+      });
+    }
   } catch (err) {
     throw new Error(`${providerId} /models failed: ${redactSecrets(errorMessage(err), provider.apiKey)}`);
   }

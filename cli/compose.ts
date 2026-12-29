@@ -17,7 +17,9 @@ import { DEFAULT_COMPOSE_MODEL, TASTE_QUERIES, chat, credits, resolveRouterCrede
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { formatMixNotes } from "./mix-notes.ts";
 import { checkStrudel, renderInput, songLength, validateSong, withWatchdog, type CheckReport } from "./render.ts";
-import { BANK_PRESETS, directiveBanks, resolveBanks, stripDirectiveBanks, urlPolicy } from "./samples.ts";
+import { BANK_PRESETS, directiveBanks, resolveBanks, urlPolicy } from "./samples.ts";
+import { stripComposeDirectives } from "./mixchain.ts";
+import { redactSecrets } from "../shared/redact.ts";
 import { sanitizeCliText } from "../shared/sanitize.ts";
 
 export const MAX_COMPOSE_TITLE_CHARS = 80;
@@ -240,7 +242,7 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
         taste = tasteToText(found.memories);
         opts.log(`taste: ${found.memories.length} memories from Ditto`);
       } catch (error) {
-        const safeErr = sanitizeCliText((error as Error).message, 512);
+        const safeErr = sanitizeCliText(redactSecrets((error as Error).message), 512);
         report.taste = { command: "heyditto search … --output json", memories: 0, error: safeErr };
         opts.log(`taste lookup failed: ${safeErr}`);
       }
@@ -334,7 +336,7 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
           if (name === "check_strudel" || name === "check_song" || name === "submit") {
             report.checks++;
             const checked = isStrudel
-              ? await checkStrudel(stripDirectiveBanks(payload), { host, seed: opts.seed, meter: opts.meter, samples: banksFor(payload), cycles: 16 })
+              ? await checkStrudel(stripComposeDirectives(payload), { host, seed: opts.seed, meter: opts.meter, samples: banksFor(payload), cycles: 16 })
               : await checkSongJson(payload, host!, opts.seed ?? 0);
             const errors = ("errors" in checked && Array.isArray(checked.errors) ? checked.errors : []) as string[];
             if (!checked.ok) {
@@ -368,7 +370,7 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
             const file = join(scratch, `preview-${report.previews}.wav`);
             let input: { kind: "strudel"; code: string; source: string } | { kind: "tone"; song: SongFile; source: string };
             if (isStrudel) {
-              input = { kind: "strudel" as const, code: stripDirectiveBanks(payload), source: "preview" };
+              input = { kind: "strudel" as const, code: stripComposeDirectives(payload), source: "preview" };
             } else {
               const song = sanitizeComposedToneSong(JSON.parse(payload));
               const v = validateSong(song, tone!.all);
@@ -410,10 +412,10 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
     if (isStrudel) {
       const header = formatComposeStrudelHeader({ title, model, brief: opts.brief });
       // Bank directives first, so later renders of the saved file resolve the same banks;
-      // strip raw model-written `// @samples` directives so untrusted URLs never persist.
+      // strip raw model-written `// @samples` and `@mix` directives so untrusted URLs or per-orbit amplification never persist.
       const bankList = [...new Set(banksFor(text).map((b) => b.replace(/[\r\n\u2028\u2029\x00-\x1f]+/g, "").trim()).filter(Boolean))];
       const banks = bankList.length ? `// @samples ${bankList.join(",")}\n` : "";
-      written = `${banks}${header}\n${stripDirectiveBanks(text).trim()}\n`;
+      written = `${banks}${header}\n${stripComposeDirectives(text).trim()}\n`;
       writeOutputFileAtomic(opts.out, written);
     } else {
       const song = sanitizeComposedToneSong(JSON.parse(text), title);
@@ -430,17 +432,25 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
       try {
         const input = isStrudel ? { kind: "strudel" as const, code: written, source: opts.out } : { kind: "tone" as const, song: JSON.parse(written) as SongFile, source: opts.out };
         const rendered = await renderInput(input, { out: opts.render, seconds: opts.seconds, seed: opts.seed, host, samples: banksFor(written), normalize: opts.normalize ?? -14, fadeOut: Math.min(4, opts.seconds / 10) });
-        report.render = rendered;
-        if (rendered.ok) report.analyze = analyzeFile(opts.render, 2);
-        else {
+        if (rendered.ok) {
+          report.render = rendered;
+          report.analyze = analyzeFile(opts.render, 2);
+        } else {
+          const safeRenderErr = redactSecrets(String(rendered.error ?? "unknown error"));
+          report.render = {
+            ...rendered,
+            error: safeRenderErr,
+            ...(rendered.logs ? { logs: rendered.logs.map((l) => redactSecrets(l)) } : {}),
+          };
           report.ok = false;
-          report.error = `render failed: ${rendered.error}`;
+          report.error = `render failed: ${safeRenderErr}`;
         }
       } catch (error) {
         // The composed file is already written; return the report with the failure instead of throwing.
-        report.render = { ok: false, error: (error as Error).message };
+        const safeErr = redactSecrets((error as Error).message);
+        report.render = { ok: false, error: safeErr };
         report.ok = false;
-        report.error = `render failed: ${(error as Error).message}`;
+        report.error = `render failed: ${safeErr}`;
       }
     }
     if (opts.remember && report.ok) {
@@ -451,7 +461,7 @@ export async function compose(opts: ComposeOptions): Promise<ComposeReport> {
         const saved = await saveMemory(content, { sourceContext: basename(opts.out) });
         report.remembered = saved.id ? { id: sanitizeCliText(saved.id, 128) } : {};
       } catch (error) {
-        report.remembered = { error: sanitizeCliText((error as Error).message, 512) };
+        report.remembered = { error: sanitizeCliText(redactSecrets((error as Error).message), 512) };
       }
     }
     return report;

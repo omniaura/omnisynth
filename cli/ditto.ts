@@ -5,15 +5,16 @@
  * --remember). Keys are never printed.
  */
 import { execFile } from "node:child_process";
-import { directCommand, resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
+import { directCommand, isPackagedBundledCli, resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { hostname } from "node:os";
 import { dirname, join } from "node:path";
-import { dittoApiBase, dittoRouterBase, readHeydittoCliConfig } from "../shared/ditto-cli-login.ts";
-import { assertMatchingDittoOrigins, assertSafePathSegment, DEFAULT_DITTO_API_ORIGIN, DEFAULT_DITTO_ROUTER_ORIGIN, readBoundedResponseJson, readBoundedResponseText, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
+import { dittoApiBase, dittoRouterBase, hasUnsafeSymlinkAncestor, readHeydittoCliConfig, resolveTrustedHomeDir } from "../shared/ditto-cli-login.ts";
+import { assertMatchingDittoOrigins, assertSafePathSegment, DEFAULT_DITTO_API_ORIGIN, DEFAULT_DITTO_ROUTER_ORIGIN, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
 import { redactSecrets } from "../shared/redact.ts";
 import { sanitizeCliText } from "../shared/sanitize.ts";
+import { requestPinnedJson, validateCliServiceBaseUrl, type PinnedHttpOverrides } from "./pinned-http.ts";
 
 export const DEFAULT_COMPOSE_MODEL = "anthropic/claude-sonnet-5.5";
 
@@ -47,7 +48,48 @@ interface EndpointCacheFile {
 }
 
 function endpointCachePath(): string {
-  return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "omnisynth", "cli-endpoint.json");
+  const configBase = !isPackagedBundledCli() && process.env.XDG_CONFIG_HOME
+    ? process.env.XDG_CONFIG_HOME
+    : join(resolveTrustedHomeDir(), ".config");
+  return join(configBase, "omnisynth", "cli-endpoint.json");
+}
+
+function assertSafeEndpointCacheAncestors(filePath: string, opts: { createDir?: boolean } = {}): void {
+  if (hasUnsafeSymlinkAncestor(filePath, { allowMissing: opts.createDir })) {
+    throw new Error("refusing to access OmniSynth CLI endpoint cache through a symbolic link");
+  }
+  const dir = dirname(filePath);
+  if (opts.createDir) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (hasUnsafeSymlinkAncestor(filePath)) {
+      throw new Error("refusing to access OmniSynth CLI endpoint cache through a symbolic link");
+    }
+    if (process.platform !== "win32") {
+      let dirFd: number | undefined;
+      try {
+        const flags =
+          constants.O_RDONLY |
+          (typeof constants.O_DIRECTORY === "number" ? constants.O_DIRECTORY : 0) |
+          (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+        dirFd = openSync(dir, flags);
+        const st = fstatSync(dirFd);
+        if (!st.isDirectory()) {
+          throw new Error("refusing to access OmniSynth CLI endpoint cache through a symbolic link");
+        }
+        if ((st.mode & 0o077) !== 0) fchmodSync(dirFd, 0o700);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ELOOP" || code === "ENOTDIR" || (err as Error).message.includes("symbolic link")) {
+          throw new Error("refusing to access OmniSynth CLI endpoint cache through a symbolic link");
+        }
+        throw err;
+      } finally {
+        if (dirFd !== undefined) {
+          try { closeSync(dirFd); } catch { /* ignore */ }
+        }
+      }
+    }
+  }
 }
 
 /** A non-reversible SHA-256 tag so a cached endpoint key is dropped when the Ditto login changes. */
@@ -94,6 +136,7 @@ function emptyByModel(): Record<string, CachedEndpointKey> {
 
 function readBoundedNoFollowUtf8(path: string, maxBytes: number): string | null {
   try {
+    if (hasUnsafeSymlinkAncestor(path)) return null;
     if (lstatSync(path).isSymbolicLink()) return null;
   } catch {
     return null;
@@ -228,7 +271,7 @@ export function withEndpointCacheLock<T>(
 ): T {
   const staleMs = Math.max(opts.staleMs ?? CACHE_LOCK_STALE_MS, 100);
   const timeoutMs = opts.timeoutMs ?? CACHE_LOCK_TIMEOUT_MS;
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  assertSafeEndpointCacheAncestors(path, { createDir: true });
   const lockDir = `${path}.lock`;
   const reclaimDir = `${path}.lock.reclaim`;
   const ownerToken = `${process.pid}:${randomBytes(8).toString("hex")}`;
@@ -264,6 +307,7 @@ export function withEndpointCacheLock<T>(
             stillStale = false;
           }
           if (stillStale) {
+            assertSafeEndpointCacheAncestors(path);
             rmSync(lockDir, { recursive: true, force: true });
             if (tryCreateLockDir(lockDir, ownerToken)) {
               acquired = true;
@@ -277,6 +321,7 @@ export function withEndpointCacheLock<T>(
       } else {
         try {
           if (isStaleLockDir(reclaimDir, staleMs)) {
+            assertSafeEndpointCacheAncestors(path);
             rmSync(reclaimDir, { recursive: true, force: true });
           }
         } catch {
@@ -297,7 +342,7 @@ export function withEndpointCacheLock<T>(
 }
 
 function writeEndpointCacheAtomic(path: string, content: string): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  assertSafeEndpointCacheAncestors(path, { createDir: true });
   const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
     const createFlags =
@@ -312,6 +357,7 @@ function writeEndpointCacheAtomic(path: string, content: string): void {
     } finally {
       closeSync(fd);
     }
+    assertSafeEndpointCacheAncestors(path);
     renameSync(tmp, path);
   } catch (err) {
     try {
@@ -327,32 +373,44 @@ function writeEndpointCache(cache: EndpointCacheFile): void {
   writeEndpointCacheAtomic(endpointCachePath(), JSON.stringify(cache, null, 2));
 }
 
-async function revokeEndpointKey(accountKey: string, endpointId: string, keyId: string, log: (m: string) => void): Promise<void> {
+function validatedDittoApiBase(): string {
+  return validateCliServiceBaseUrl(dittoApiBase(), "DITTO_API_BASE");
+}
+
+function validatedDittoRouterBase(): string {
+  return validateCliServiceBaseUrl(dittoRouterBase(), "DITTO_ROUTER_BASE");
+}
+
+async function revokeEndpointKey(accountKey: string, endpointId: string, keyId: string, log: (m: string) => void, httpOverrides?: PinnedHttpOverrides): Promise<void> {
   try {
     const safeEndpointId = assertSafePathSegment(endpointId, "endpoint ID");
     const safeKeyId = assertSafePathSegment(keyId, "endpoint key ID");
-    await management(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys/${encodeURIComponent(safeKeyId)}`, undefined, "DELETE");
+    await management(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys/${encodeURIComponent(safeKeyId)}`, undefined, "DELETE", httpOverrides);
   } catch (error) {
     log(`could not revoke previous OmniSynth CLI key (${sanitizeCliText(redact((error as Error).message, accountKey), 512)})`);
   }
 }
 
-async function management<T>(accountKey: string, path: string, body?: unknown, method?: "GET" | "POST" | "DELETE"): Promise<T> {
+async function management<T>(accountKey: string, path: string, body?: unknown, method?: "GET" | "POST" | "DELETE", httpOverrides?: PinnedHttpOverrides): Promise<T> {
   const verb = method ?? (body === undefined ? "GET" : "POST");
-  let res: Response;
+  const apiBase = validatedDittoApiBase();
+  let res: { status: number; text: string };
   try {
-    res = await fetch(`${dittoApiBase()}${path}`, {
+    res = await requestPinnedJson({
+      url: `${apiBase}${path}`,
+      label: "DITTO_API_BASE",
       method: verb,
       headers: { Authorization: `Bearer ${accountKey}`, Accept: "application/json", "User-Agent": "omnisynth-cli", ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
       body: body === undefined ? undefined : JSON.stringify(body),
-      redirect: "error",
-      signal: AbortSignal.timeout(20000),
+      maxBytes: 4 * 1024 * 1024,
+      timeoutMs: 20_000,
+      ...httpOverrides,
     });
   } catch (error) {
     throw new Error(`${verb} ${path}: ${redact((error as Error).message, accountKey)}`);
   }
-  const text = await readBoundedResponseText(res, 4 * 1024 * 1024);
-  if (!res.ok) throw new Error(`${path}: HTTP ${res.status} ${redactSnippet(text, 200, accountKey)}`);
+  const text = res.text;
+  if (res.status < 200 || res.status >= 300) throw new Error(`${path}: HTTP ${res.status} ${redactSnippet(text, 200, accountKey)}`);
   if (res.status === 204 || !text.trim()) return undefined as T;
   try {
     return JSON.parse(text) as T;
@@ -368,13 +426,13 @@ async function management<T>(accountKey: string, path: string, body?: unknown, m
  * user's memories. Reuses an existing one; mints a key named for this CLI and
  * caches it (0600) under ~/.config/omnisynth/cli-endpoint.json.
  */
-async function ensureEndpointKey(accountKey: string, model: string, log: (m: string) => void): Promise<CachedEndpointKey> {
+async function ensureEndpointKey(accountKey: string, model: string, log: (m: string) => void, httpOverrides?: PinnedHttpOverrides): Promise<CachedEndpointKey> {
   type Rec = { id: string; slug: string; name: string; model: string; modelMode?: string; recordEnabled?: boolean };
-  const apiBase = dittoApiBase();
-  const routerBase = dittoRouterBase();
+  const apiBase = validatedDittoApiBase();
+  const routerBase = validatedDittoRouterBase();
   assertMatchingDittoOrigins(apiBase, routerBase);
   const fp = fingerprint(accountKey);
-  const list = await management<{ endpoints?: Rec[] }>(accountKey, "/api/v5/inference/endpoints");
+  const list = await management<{ endpoints?: Rec[] }>(accountKey, "/api/v5/inference/endpoints", undefined, undefined, httpOverrides);
   const endpoints = list.endpoints ?? [];
   const cache = readEndpointCache(accountKey, fp);
   const cached = isSafeModelKey(model) && Object.hasOwn(cache.byModel, model) ? cache.byModel[model] : undefined;
@@ -411,12 +469,12 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
       tools: [],
       maxToolRounds: 0,
       contextCompaction: "off",
-    });
+    }, undefined, httpOverrides);
     endpoint = "endpoint" in created ? created.endpoint : created;
     log(`created Ditto endpoint ${sanitizeCliText(String(endpoint.slug ?? ""), 128)} (passthrough, memory recording off) for OmniSynth`);
   }
   const safeEndpointId = assertSafePathSegment(endpoint.id, "endpoint ID");
-  const minted = await management<{ key?: string; id?: string }>(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys`, { name: `OmniSynth CLI on ${hostname().split(".")[0] || "this machine"}` });
+  const minted = await management<{ key?: string; id?: string }>(accountKey, `/api/v5/inference/endpoints/${encodeURIComponent(safeEndpointId)}/keys`, { name: `OmniSynth CLI on ${hostname().split(".")[0] || "this machine"}` }, undefined, httpOverrides);
   if (!minted.key) throw new Error("endpoint key creation returned no key");
   const entry: CachedEndpointKey = {
     endpointId: endpoint.id,
@@ -450,7 +508,7 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
     cachedApiBase === apiBase &&
     (cached.keyId !== minted.id || cached.endpointId !== endpoint.id)
   ) {
-    await revokeEndpointKey(accountKey, cached.endpointId, cached.keyId, log);
+    await revokeEndpointKey(accountKey, cached.endpointId, cached.keyId, log, httpOverrides);
   }
   return entry;
 }
@@ -462,12 +520,16 @@ async function ensureEndpointKey(accountKey: string, model: string, log: (m: str
  * account key is never sent to Ditto Router (Router may record account-key
  * requests as memories, and the key is broader than inference).
  */
-export async function resolveRouterCredential(log: (m: string) => void = () => {}, model: string = DEFAULT_COMPOSE_MODEL): Promise<RouterCredential> {
-  const baseUrl = `${dittoRouterBase()}/v1`;
+export async function resolveRouterCredential(
+  log: (m: string) => void = () => {},
+  model: string = DEFAULT_COMPOSE_MODEL,
+  httpOverrides?: PinnedHttpOverrides,
+): Promise<RouterCredential> {
+  const baseUrl = `${validatedDittoRouterBase()}/v1`;
   const explicit = process.env.OMNISYNTH_DITTO_KEY?.trim();
   if (explicit) return { baseUrl, apiKey: explicit, source: "OMNISYNTH_DITTO_KEY" };
   const envKey = process.env.DITTO_API_KEY?.trim();
-  const activeApiBase = dittoApiBase();
+  const activeApiBase = validatedDittoApiBase();
   // `~/.config/heyditto/cli/config.json` stores a production account key without issuing-base
   // metadata; only reuse it when talking to the exact default production Ditto API base URL.
   const cliKey = activeApiBase === DEFAULT_DITTO_API_ORIGIN ? readHeydittoCliConfig()?.apiKey : undefined;
@@ -475,7 +537,7 @@ export async function resolveRouterCredential(log: (m: string) => void = () => {
   const source = envKey ? "DITTO_API_KEY" : "heyditto CLI login";
   if (!accountKey) throw new Error("No Ditto credential. Run `heyditto login` (or set DITTO_API_KEY) to compose on Ditto Router credits.");
   try {
-    const e = await ensureEndpointKey(accountKey, model, log);
+    const e = await ensureEndpointKey(accountKey, model, log, httpOverrides);
     return { baseUrl, apiKey: e.key, source: `${source} → endpoint ${e.slug}`, endpoint: { id: e.endpointId, slug: e.slug } };
   } catch (error) {
     throw new Error(
@@ -523,12 +585,21 @@ export interface Credits {
 }
 
 /** Router credit snapshot (GET /v1/key); needs an endpoint key. */
-export async function credits(cred: RouterCredential): Promise<Credits | null> {
+export async function credits(cred: RouterCredential, httpOverrides?: PinnedHttpOverrides): Promise<Credits | null> {
   try {
-    const res = await fetch(`${cred.baseUrl}/key`, { headers: { Authorization: `Bearer ${cred.apiKey}`, Accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(8000) });
-    if (!res.ok) return null;
-    const d = (await readBoundedResponseJson<{ data?: Record<string, unknown> }>(res, 1 * 1024 * 1024)).data ?? {};
-    return { balance: typeof d.balance === "number" ? d.balance : null, currency: String(d.currency ?? "USD"), topUpUrl: validateDittoExternalUrl(d.top_up_url, cred.baseUrl) };
+    const safeBaseUrl = validateCliServiceBaseUrl(cred.baseUrl, "DITTO_ROUTER_BASE");
+    const res = await requestPinnedJson({
+      url: `${safeBaseUrl}/key`,
+      label: "DITTO_ROUTER_BASE",
+      method: "GET",
+      headers: { Authorization: `Bearer ${cred.apiKey}`, Accept: "application/json" },
+      maxBytes: 1 * 1024 * 1024,
+      timeoutMs: 8_000,
+      ...httpOverrides,
+    });
+    if (res.status < 200 || res.status >= 300) return null;
+    const d = (JSON.parse(res.text) as { data?: Record<string, unknown> }).data ?? {};
+    return { balance: typeof d.balance === "number" ? d.balance : null, currency: String(d.currency ?? "USD"), topUpUrl: validateDittoExternalUrl(d.top_up_url, safeBaseUrl) };
   } catch {
     return null;
   }
@@ -571,18 +642,29 @@ function ambientDittoSecrets(): Array<string | undefined> {
   return [process.env.DITTO_API_KEY?.trim() || undefined, process.env.OMNISYNTH_DITTO_KEY?.trim() || undefined, readHeydittoCliConfig()?.apiKey];
 }
 
-export async function chat(cred: RouterCredential, body: { model: string; messages: ChatMessage[]; tools?: ToolDefinition[]; temperature?: number; max_tokens?: number }, signal?: AbortSignal, log: (m: string) => void = () => {}): Promise<ChatResult> {
+export async function chat(
+  cred: RouterCredential,
+  body: { model: string; messages: ChatMessage[]; tools?: ToolDefinition[]; temperature?: number; max_tokens?: number },
+  signal?: AbortSignal,
+  log: (m: string) => void = () => {},
+  httpOverrides?: PinnedHttpOverrides,
+): Promise<ChatResult> {
   let lastError: Error | undefined;
   let credentialRetried = false;
   for (let attempt = 0; attempt < 3; attempt++) {
-    let res: Response;
+    const safeBaseUrl = validateCliServiceBaseUrl(cred.baseUrl, "DITTO_ROUTER_BASE");
+    let res: { status: number; text: string };
     try {
-      res = await fetch(`${cred.baseUrl}/chat/completions`, {
+      res = await requestPinnedJson({
+        url: `${safeBaseUrl}/chat/completions`,
+        label: "DITTO_ROUTER_BASE",
         method: "POST",
         headers: { Authorization: `Bearer ${cred.apiKey}`, "Content-Type": "application/json", Accept: "application/json", "User-Agent": "omnisynth-cli", "X-Title": "OmniSynth CLI" },
         body: JSON.stringify({ ...body, tool_choice: body.tools?.length ? "auto" : undefined }),
-        redirect: "error",
-        signal: signal ?? AbortSignal.timeout(240_000),
+        maxBytes: 16 * 1024 * 1024,
+        timeoutMs: 240_000,
+        signal,
+        ...httpOverrides,
       });
     } catch (error) {
       if (signal?.aborted || (error as Error).name === "AbortError" || (error as Error).name === "TimeoutError") {
@@ -592,7 +674,7 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
       }
       throw new Error(`Ditto Router request failed: ${redact((error as Error).message, cred.apiKey)}`);
     }
-    const text = await readBoundedResponseText(res, 16 * 1024 * 1024);
+    const text = res.text;
     if (res.status === 401 && cred.endpoint) {
       // Best-effort revoke the rejected key only when its cached API and router base URLs match
       // the active Ditto API and rejected router base URLs, preventing cross-origin or cross-path revocation.
@@ -601,8 +683,8 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
       let activeRouterBase = "";
       try {
         credRouterBase = validateServiceBaseUrl(cred.baseUrl, "router base URL").replace(/\/v1$/, "");
-        activeApiBase = dittoApiBase();
-        activeRouterBase = dittoRouterBase();
+        activeApiBase = validatedDittoApiBase();
+        activeRouterBase = validatedDittoRouterBase();
       } catch {
         /* ignore invalid URL */
       }
@@ -621,19 +703,19 @@ export async function chat(cred: RouterCredential, body: { model: string; messag
           rejectedApiBase === activeApiBase &&
           rejectedRouterBase === credRouterBase
         ) {
-          await revokeEndpointKey(accountKey, rejected.endpointId, rejected.keyId, log);
+          await revokeEndpointKey(accountKey, rejected.endpointId, rejected.keyId, log, httpOverrides);
         }
       }
       if (credRouterBase && credRouterBase === activeRouterBase) {
         dropCachedEndpointKey(body.model);
         if (!credentialRetried && attempt < 2) {
           credentialRetried = true;
-          Object.assign(cred, await resolveRouterCredential(log, body.model));
+          Object.assign(cred, await resolveRouterCredential(log, body.model, httpOverrides));
           continue;
         }
       }
     }
-    if (!res.ok) throw new Error(`Ditto Router HTTP ${res.status}: ${redactSnippet(text, 500, cred.apiKey)}`);
+    if (res.status < 200 || res.status >= 300) throw new Error(`Ditto Router HTTP ${res.status}: ${redactSnippet(text, 500, cred.apiKey)}`);
     let json: { choices?: Array<{ message: ChatMessage; finish_reason: string }>; usage?: ChatResult["usage"]; model?: string };
     try {
       json = JSON.parse(text) as typeof json;

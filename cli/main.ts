@@ -25,7 +25,7 @@ import { compose } from "./compose.ts";
 import { saveMemory } from "./ditto.ts";
 import { checkStrudel, loadInput, renderInput, sanitizeCliText, songLength, validateSong, withSongMeter, withSongTempo, withWatchdog } from "./render.ts";
 import { sanitizeCliBlock } from "../shared/sanitize.ts";
-import { redactSecrets } from "../shared/redact.ts";
+import { redactSecrets, redactSecretsDeep } from "../shared/redact.ts";
 import { BANK_PRESETS, cacheDir, renderUrlPolicy, resolveBanks } from "./samples.ts";
 import type { BitDepth } from "./wav.ts";
 import { formatMixcheck, MAX_STEMS, mixcheck, parseLabels, parseRoles, stemPaths, type Target } from "./mixcheck.ts";
@@ -342,10 +342,10 @@ class Fail extends Error {
   }
 }
 
-/** Escape DEL and 8-bit C1 controls (`U+007F–U+009F`) so `--json` stdout cannot inject 8-bit CSI/OSC sequences. */
-function safeJsonStringify(value: unknown): string {
+/** Escape DEL, 8-bit C1 controls, Unicode BiDi overrides, and LS/PS line separators in `--json` stdout. */
+export function safeJsonStringify(value: unknown): string {
   return JSON.stringify(value, null, 2).replace(
-    /[\u007f-\u009f]/g,
+    /[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
     (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
   );
 }
@@ -412,7 +412,7 @@ async function run(argv: string[]): Promise<number> {
   const json = bool(flags, "json");
   const quiet = bool(flags, "quiet");
   const log = (m: string) => {
-    if (!quiet) process.stderr.write(`omnisynth: ${sanitizeCliText(m)}\n`);
+    if (!quiet) process.stderr.write(`omnisynth: ${sanitizeCliText(redactSecrets(m))}\n`);
   };
   const meter = str(flags, "meter") ? parseMeter(str(flags, "meter")!) : undefined;
   const seed = num(flags, "seed");
@@ -919,7 +919,7 @@ async function run(argv: string[]): Promise<number> {
         else clips.push(compareClip);
       }
       const report = await listen({ file, durationSec: Math.min(dur, maxSeconds), clips, brief: str(flags, "brief"), focus, model: str(flags, "model"), via, keyFile, log });
-      if (str(flags, "save")) writeOutputFileAtomic(resolve(str(flags, "save")!), `# Listening notes: ${basename(file)} (${report.model} via ${report.via})\n\n${formatListen(report)}\n`);
+      if (str(flags, "save")) writeOutputFileAtomic(resolve(str(flags, "save")!), `# Listening notes: ${sanitizeCliText(basename(file), 256)} (${sanitizeCliText(report.model, 128)} via ${sanitizeCliText(report.via, 64)})\n\n${formatListen(report)}\n`);
       out(json, report, () => formatListen(report));
       return 0;
     }
@@ -1187,7 +1187,13 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
         .replace(/\r\n?|[\u2028\u2029]/g, "\n")
         .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
     const safeStderrLine = (v: unknown) => sanitizeCliText(redactSecrets(String(v ?? "")));
-    if (json) process.stdout.write(safeJsonStringify({ ok: false, error: message, ...(error instanceof Fail && error.payload && typeof error.payload === "object" ? { detail: error.payload } : {}) }) + "\n");
+    if (json) {
+      const safeDetail =
+        error instanceof Fail && error.payload && typeof error.payload === "object"
+          ? redactSecretsDeep(error.payload)
+          : undefined;
+      process.stdout.write(safeJsonStringify({ ok: false, error: message, ...(safeDetail !== undefined ? { detail: safeDetail } : {}) }) + "\n");
+    }
     process.stderr.write(`omnisynth: ${safeStderr(message)}\n${usage ? "Run `omnisynth --help` or `omnisynth <command> --help`.\n" : ""}`);
     const detail = error instanceof Fail ? (error.payload as { errors?: unknown; logs?: unknown } | undefined) : undefined;
     if (!json && detail) {

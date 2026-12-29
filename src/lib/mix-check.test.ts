@@ -128,6 +128,10 @@ test("one call says which parts play where, keeps written variations, and change
     assert.match(await ask({ intro: ["hook"], drop: ["kick"] }), /intro 1, drop 1/);
     assert.deepEqual([plays("intro"), plays("drop")], [["hook"], ["kick"]]);
     assert.deepEqual(engine.sections.get("intro")!.trackPatterns.hook, own, "a written variation stays");
+    const sections = engine.sections, long = { id: "long", name: "long", bars: 256, timeSignature: [32, 1], trackPatterns: { kick: [{ rest: true }], hook: [{ rest: true }] } };
+    for (let i = 0; i < 9; i++) sections.set(`long${i}`, structuredClone(long) as never);
+    assert.match(await ask({ drop: ["hook"], ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`long${i}`, ["kick", "hook"]])) }), /limit is 524288\. Nothing changed/);
+    assert.deepEqual([plays("drop"), plays("long0")], [["kick"], []], "too long a plan changes nothing");
     await ask({ drop: ["kick", "hook"] });
     assert.deepEqual(engine.sections.get("drop")!.trackPatterns.hook.map((step) => step.note), ["C4", "C4", "C4", "C4"], "a rested part comes back with its main pattern");
   } finally {
@@ -140,6 +144,7 @@ test("one call says which parts play where, keeps written variations, and change
 
 test("only a service that is briefly away is asked again", () => {
   assert.ok(isPassingFault(new Error("ditto some-model: HTTP 503 - server is draining for deploy; retry shortly")));
+  assert.ok(isPassingFault(new Error("openrouter: HTTP 529 overloaded")), "the browser client words it differently");
   for (const text of ["ditto some-model: HTTP 402 - no credits", "ditto some-model: HTTP 400 - said HTTP 503", "cancelled"]) assert.ok(!isPassingFault(new Error(text)), text);
 });
 

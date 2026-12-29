@@ -62,6 +62,13 @@ const DAMP = 0.22;
 /** Studio sounds nobody is playing are forgotten beyond this, oldest first. They take a moment to make again. */
 export const MAX_STUDIO_BYTES = 256 * 1024 * 1024;
 
+export class StudioExportBudgetError extends Error {
+  constructor(message = "This song uses too many studio instrument notes to render; simplify the pattern or split the export.") {
+    super(message);
+    this.name = "StudioExportBudgetError";
+  }
+}
+
 interface RecordingVoice {
   source: AudioBufferSourceNode;
   gain: GainNode;
@@ -144,28 +151,45 @@ const sources = files();
 /** How many instruments hold each studio sound right now, and what each one takes up. */
 const holders = new Map<string, number>();
 const studioBytes = new Map<string, number>();
+const studioLoadAborts = new Map<string, AbortController>();
 export const getStudioBytes = (): number => [...studioBytes.values()].reduce((sum, bytes) => sum + bytes, 0);
 
-function forgetOldStudioSounds(): void {
+function evictStudioSound(key: string): void {
+  const active = studioLoadAborts.get(key);
+  if (active) {
+    studioLoadAborts.delete(key);
+    active.abort();
+  }
+  const sepIdx = key.indexOf(":");
+  const sound = key.slice(sepIdx + 1) as RecordedSound;
+  const rate = key.slice(0, sepIdx);
+  for (const take of takes[sound]) buffers.delete(`${rate}:${take.file}`);
+  studioBytes.delete(key);
+  loading.delete(key);
+}
+
+function forgetOldStudioSounds(targetBytes = MAX_STUDIO_BYTES, skipKey?: string): void {
   for (const key of studioBytes.keys()) {
-    if (getStudioBytes() <= MAX_STUDIO_BYTES) return;
-    if (holders.get(key)) continue;
-    const sound = key.slice(key.indexOf(":") + 1) as RecordedSound, rate = key.slice(0, key.indexOf(":"));
-    for (const take of takes[sound]) buffers.delete(`${rate}:${take.file}`);
-    studioBytes.delete(key);
-    loading.delete(key);
+    if (getStudioBytes() <= targetBytes) return;
+    if (key === skipKey || holders.get(key)) continue;
+    evictStudioSound(key);
   }
 }
 
 /** Studio notes made for an export, which may stop where the song stops using them. Kept for each export, so live playing never gets a short one and one export leaves nothing behind for the next. */
 const exportCuts = new WeakMap<object, Map<string, { buffer: AudioBuffer; whole: boolean }>>();
+/** Total PCM bytes allocated in `exportCuts` per offline export context (bounded by `MAX_STUDIO_BYTES`). */
+const exportCutBytes = new WeakMap<object, number>();
+export const getExportStudioBytes = (context: object): number => exportCutBytes.get(context) ?? 0;
 
 /** The first `seconds` of a rendered note, or all of it. A sound with no width needs only one channel. */
 function toBuffer(rendered: Rendered, seconds = Infinity): AudioBuffer {
-  const context = Tone.getContext(), end = Math.min(rendered.left.length, Math.ceil(seconds * context.sampleRate));
+  const context = Tone.getContext();
+  const safeRate = Number.isFinite(context.sampleRate) ? Math.max(8_000, Math.min(192_000, Math.round(context.sampleRate))) : 48_000;
+  const end = Math.max(1, Math.min(rendered.left.length, Math.ceil(seconds * safeRate)));
   const left = rendered.left.subarray(0, end), right = rendered.right.subarray(0, end);
   const centred = left.every((value, i) => value === right[i]);
-  const buffer = context.createBuffer(centred ? 1 : 2, left.length, context.sampleRate) as unknown as AudioBuffer;
+  const buffer = context.createBuffer(centred ? 1 : 2, left.length, safeRate) as unknown as AudioBuffer;
   buffer.getChannelData(0).set(left);
   if (!centred) buffer.getChannelData(1).set(right);
   return buffer;
@@ -188,18 +212,40 @@ const reach = (sound: RecordedSound, seconds: number, speed: number): number =>
   (Math.max(LAP, seconds) + (mannerOf(sound).release ?? DAMP) * 2) * speed + LAP;
 
 /** A studio note for an export, at least `seconds` long. */
-function cut(sound: StudioName, take: Take, seconds: number): AudioBuffer {
+function cut(sound: StudioName, take: Take, seconds: number, maxBytes = MAX_STUDIO_BYTES): AudioBuffer {
   const context = Tone.getContext(), key = take.file;
+  const budget = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.min(MAX_STUDIO_BYTES, Math.floor(maxBytes)) : MAX_STUDIO_BYTES;
+  const safeSeconds = seconds === Infinity
+    ? Infinity
+    : Number.isFinite(seconds) && seconds > 0
+      ? Math.min(MAX_NOTE_LENGTH_SECONDS * MAX_PLAYBACK_RATE, seconds)
+      : 0.25;
   const cuts = exportCuts.get(context) ?? new Map<string, { buffer: AudioBuffer; whole: boolean }>();
   exportCuts.set(context, cuts);
   const had = cuts.get(key);
-  if (had && (had.whole || had.buffer.duration >= seconds)) return had.buffer;
-  const rendered = renderStudio(sound, take.studio!, context.sampleRate);
+  if (had && (had.whole || had.buffer.duration >= safeSeconds)) return had.buffer;
+  const currentTotal = exportCutBytes.get(context) ?? 0;
+  const prevBytes = had ? had.buffer.length * had.buffer.numberOfChannels * 4 : 0;
+  if (currentTotal - prevBytes >= budget) {
+    throw new StudioExportBudgetError();
+  }
+  const safeRate = Number.isFinite(context.sampleRate) ? Math.max(8_000, Math.min(192_000, Math.round(context.sampleRate))) : 48_000;
+  const rendered = renderStudio(sound, take.studio!, safeRate);
   take.loop = rendered.loop;
   // A note that reaches the part that repeats needs everything up to the end of it.
-  const whole = seconds >= (rendered.loop?.[1] ?? rendered.left.length / context.sampleRate);
-  const buffer = toBuffer(rendered, whole ? Infinity : seconds);
+  const whole = safeSeconds >= (rendered.loop?.[1] ?? rendered.left.length / safeRate);
+  const targetSeconds = whole ? Infinity : safeSeconds;
+  const end = Math.max(1, Math.min(rendered.left.length, Math.ceil(targetSeconds * safeRate)));
+  const left = rendered.left.subarray(0, end), right = rendered.right.subarray(0, end);
+  const channels = left.every((value, i) => value === right[i]) ? 1 : 2;
+  const nextBytes = end * channels * 4;
+  const updatedTotal = currentTotal - prevBytes + nextBytes;
+  if (updatedTotal > budget) {
+    throw new StudioExportBudgetError();
+  }
+  const buffer = toBuffer(rendered, targetSeconds);
   cuts.set(key, { buffer, whole });
+  exportCutBytes.set(context, updatedTotal);
   return buffer;
 }
 
@@ -207,39 +253,78 @@ function cut(sound: StudioName, take: Take, seconds: number): AudioBuffer {
  * Only what a song plays, for an export: every note of every instrument at every
  * strength, to its very end, would use up the memory an export is allowed.
  */
-export async function loadPlayed(sound: RecordedSound, notes: Iterable<PlayedNote>): Promise<void> {
+export async function loadPlayed(sound: RecordedSound, notes: Iterable<PlayedNote>, maxBytes = MAX_STUDIO_BYTES): Promise<void> {
   const needed = new Map<Take, number>();
   const pitched = takes[sound][0].note !== undefined;
   for (const { note, velocity, seconds } of notes) {
-    const midi = pitched ? midiOf(note) : undefined;
+    let midi: number | undefined;
+    if (pitched) {
+      try { midi = midiOf(note); } catch { continue; }
+      if (!Number.isFinite(midi) || midi < 0 || midi > 127) continue;
+    }
+    const safeSeconds = Number.isFinite(seconds) && seconds > 0 ? Math.min(MAX_NOTE_LENGTH_SECONDS, seconds) : 0.25;
     for (const take of fitting(sound, velocity, midi)) {
-      needed.set(take, Math.max(needed.get(take) ?? 0, midi === undefined ? Infinity : reach(sound, seconds, speedOf(take, midi))));
+      needed.set(take, Math.max(needed.get(take) ?? 0, midi === undefined ? Infinity : reach(sound, safeSeconds, speedOf(take, midi))));
     }
   }
   for (const [take, seconds] of needed) {
-    if (take.studio) cut(sound as StudioName, take, seconds);
+    if (take.studio) cut(sound as StudioName, take, seconds, maxBytes);
     else await decode(take.file);
   }
 }
 
-async function renderSound(sound: StudioName, key: string): Promise<void> {
-  const rate = Tone.getContext().sampleRate;
+async function renderSound(sound: StudioName, key: string, maxBytes = MAX_STUDIO_BYTES, requireHolder = false): Promise<void> {
+  const rawRate = Tone.getContext().sampleRate;
+  const rate = Number.isFinite(rawRate) && rawRate > 0 ? Math.max(8_000, Math.min(192_000, Math.round(rawRate))) : 48_000;
+  const budget = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.min(MAX_STUDIO_BYTES, Math.floor(maxBytes)) : MAX_STUDIO_BYTES;
+  const controller = new AbortController();
+  studioLoadAborts.set(key, controller);
+  const isCurrent = () => !controller.signal.aborted && studioLoadAborts.get(key) === controller;
   let bytes = 0;
   try {
-    // Loudest first: until the softer versions are ready, these stand in.
+    // Loudest first: until the softer versions are ready (or if the shared live budget is reached), these stand in.
     for (const take of [...takes[sound]].sort((a, b) => b.layer - a.layer)) {
-      const rendered = await renderAside(sound, take.studio!, rate), buffer = toBuffer(rendered);
+      if (!isCurrent()) return;
+      if (requireHolder && !(holders.get(key) ?? 0)) {
+        evictStudioSound(key);
+        return;
+      }
+      forgetOldStudioSounds(budget, key);
+      if (!isCurrent()) return;
+      if (getStudioBytes() >= budget) break;
+      const rendered = await renderAside(sound, take.studio!, rate, controller.signal);
+      if (!isCurrent()) return;
+      if (requireHolder && !(holders.get(key) ?? 0)) {
+        evictStudioSound(key);
+        return;
+      }
+      const buffer = toBuffer(rendered);
+      const nextBytes = buffer.length * buffer.numberOfChannels * 4;
+      forgetOldStudioSounds(Math.max(0, budget - nextBytes), key);
+      if (!isCurrent()) return;
+      if (getStudioBytes() + nextBytes > budget) break;
       take.loop = rendered.loop;
       buffers.set(`${rate}:${take.file}`, buffer);
-      bytes += buffer.length * buffer.numberOfChannels * 4;
+      bytes += nextBytes;
+      studioBytes.set(key, bytes);
+    }
+    if (!isCurrent()) return;
+    if (bytes > 0) {
+      studioBytes.set(key, bytes);
+      forgetOldStudioSounds(budget, key);
+    } else {
+      studioBytes.delete(key);
+      loading.delete(key);
     }
   } catch (error) {
-    // Nothing would ever clear a half-made sound away.
-    for (const take of takes[sound]) buffers.delete(`${rate}:${take.file}`);
+    // Nothing would ever clear a half-made sound away; never touch newer state if already evicted/superseded.
+    const wasAborted = controller.signal.aborted;
+    if (studioLoadAborts.get(key) === controller) evictStudioSound(key);
+    if (wasAborted) return;
     throw error;
+  } finally {
+    if (studioLoadAborts.get(key) === controller) studioLoadAborts.delete(key);
   }
-  studioBytes.set(key, bytes);
-  forgetOldStudioSounds();
 }
 
 async function decode(file: string): Promise<void> {
@@ -253,12 +338,12 @@ async function decode(file: string): Promise<void> {
   buffers.set(key, await Tone.getContext().rawContext.decodeAudioData(bytes.buffer) as unknown as AudioBuffer);
 }
 
-export function loadRecording(sound: RecordedSound): Promise<void> {
+export function loadRecording(sound: RecordedSound, opts?: { maxBytes?: number; requireHolder?: boolean }): Promise<void> {
   const key = bufferKey(sound);
   const started = loading.get(key);
   if (started) return started;
   const work = isStudioName(sound)
-    ? Promise.resolve().then(() => renderSound(sound, key))
+    ? Promise.resolve().then(() => renderSound(sound, key, opts?.maxBytes ?? MAX_STUDIO_BYTES, opts?.requireHolder ?? false))
     : Promise.all(takes[sound].map((take) => decode(take.file))).then(() => undefined);
   loading.set(key, work);
   // A failed load can be tried again the next time the sound is used.
@@ -295,7 +380,7 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     this.holding = bufferKey(sound);
     holders.set(this.holding, (holders.get(this.holding) ?? 0) + 1);
     // An export loads its notes once it knows them (see loadPlayed).
-    if (!Tone.getContext().isOffline) void loadRecording(sound).catch(() => undefined);
+    if (!Tone.getContext().isOffline) void loadRecording(sound, { requireHolder: true }).catch(() => undefined);
   }
 
   triggerAttackRelease(notes: string | number | Array<string | number>, duration: Tone.Unit.Time, time?: Tone.Unit.Time, velocity = 0.8): this {
@@ -312,7 +397,7 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     const pitched = takes[this.sound][0].note !== undefined;
     let midi: number | undefined;
     if (pitched) {
-      midi = midiOf(note);
+      try { midi = midiOf(note); } catch { return; }
       if (!Number.isFinite(midi) || midi < 0 || midi > 127) return;
     }
     const { mono, release = DAMP } = mannerOf(this.sound);
@@ -425,7 +510,10 @@ export class RecordingSynth extends Tone.ToneAudioNode {
     this.allVoices.clear();
     const left = (holders.get(this.holding) ?? 0) - 1;
     if (left > 0) holders.set(this.holding, left);
-    else holders.delete(this.holding);
+    else {
+      holders.delete(this.holding);
+      studioLoadAborts.get(this.holding)?.abort();
+    }
     this.output.dispose();
     super.dispose();
     return this;

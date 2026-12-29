@@ -24,7 +24,8 @@ bun.plugin({
     })),
 });
 const { Bridge } = await import("../../electron/bridge");
-const { findBinary, removeAgent, saveAgent } = await import("../../electron/agents");
+const { findBinary, listAgents, removeAgent, saveAgent, startAgent } = await import("../../electron/agents");
+const { setQaCredentialsIsolated } = await import("../../electron/ipc-guard");
 const { deleteSecret, getSecret, MAX_SECRETS_FILE_BYTES, setSecret } = await import("../../electron/secrets");
 const { parseAgentInstance } = await import("../../shared/agents");
 
@@ -134,8 +135,9 @@ test("findBinary rejects world-writable PATH directories and world-writable bina
 
 test("removeAgent requires approval when resetting a built-in agent with custom execution settings", async () => {
   let approvals = 0;
+  const customBinary = process.platform === "win32" ? "C:\\Windows\\System32\\cmd.exe" : "/usr/bin/true";
   await saveAgent(
-    { id: "claudeAgent", driver: "claudeAgent", config: { binaryPath: "/usr/bin/true" } },
+    { id: "claudeAgent", driver: "claudeAgent", config: { binaryPath: customBinary } },
     async () => { approvals++; return true; },
   );
   assert.equal(approvals, 1);
@@ -149,6 +151,57 @@ test("removeAgent requires approval when resetting a built-in agent with custom 
 
   await removeAgent("claudeAgent", async () => { approvals++; return true; });
   assert.equal(approvals, 3);
+});
+
+test("legacy platform-incompatible stored agent paths stay preserved in Settings without running or being erased", async () => {
+  const legacyHome = process.platform === "win32" ? "/Users/alice/.claude-legacy" : "C:\\Users\\alice\\.claude-legacy";
+  const validHome = process.platform === "win32" ? "C:\\Users\\alice\\.codex-valid" : "/Users/alice/.codex-valid";
+  setSecret(
+    "agents.instances",
+    JSON.stringify([
+      {
+        id: "workClaude",
+        driver: "claudeAgent",
+        displayName: "Work Claude",
+        enabled: true,
+        config: { homePath: legacyHome, model: "sonnet" },
+        environment: [{ name: "ANTHROPIC_API_KEY", value: "sk-" + "legacy-keep", sensitive: true }],
+      },
+    ]),
+  );
+
+  // Saving another agent must NOT discard the existing legacy entry or its stored secret.
+  await saveAgent(
+    { id: "workCodex", driver: "codex", displayName: "Work Codex", config: { homePath: validHome } },
+    async () => true,
+  );
+  const rawStored = JSON.parse(getSecret("agents.instances") ?? "[]") as Array<{ id: string; environment?: Array<{ value: string }> }>;
+  const kept = rawStored.find((entry) => entry.id === "workClaude");
+  assert.ok(kept, "legacy agent record must not be dropped when saving another agent");
+  assert.equal(kept?.environment?.[0]?.value, "sk-" + "legacy-keep", "legacy agent secret must survive");
+
+  setQaCredentialsIsolated(true);
+  try {
+    const listed = await listAgents(true);
+    const legacyStatus = listed.find((entry) => entry.id === "workClaude");
+    assert.equal(legacyStatus?.health, "missing", "incompatible stored homePath must be marked missing instead of running");
+    assert.match(legacyStatus?.note ?? "", /full path for this computer/i);
+  } finally {
+    setQaCredentialsIsolated(false);
+  }
+
+  await assert.rejects(
+    () =>
+      startAgent(
+        { runId: "legacy-run", instanceId: "workClaude", system: "s", prompt: "p", media: [] },
+        { openSession: () => { throw new Error("should not open session"); }, onText: () => {}, askPermission: async () => false },
+      ),
+    /settings folder path that is not valid/i,
+  );
+
+  // Clean up test instances.
+  await removeAgent("workCodex");
+  await removeAgent("workClaude");
 });
 
 test("secrets store rejects writes exceeding MAX_SECRETS_FILE_BYTES and refuses to wipe an oversized store", () => {

@@ -1206,6 +1206,7 @@ export function initScript(seed: number): string {
     if (!origNodeTextContentGet || !node || typeof node !== "object") return "";
     try { const t = _reflectApply(origNodeTextContentGet, node, []); return t == null ? "" : _String(t); } catch { return ""; }
   };
+  let extraStyleCssGuard = null;
   const assertSafeCliStyleCss = (cssText) => {
     if (!cssText) return;
     // Reject any single backslash (U+005C) before CSS/URL parsing so CSS escapes (e.g. \\62 lob: or \\64 ata:) cannot evade guards.
@@ -1381,6 +1382,9 @@ export function initScript(seed: number): string {
     };
     rejectBlobImports(decommented);
     rejectBlobImports(lower);
+    if (typeof extraStyleCssGuard === "function") {
+      _reflectApply(extraStyleCssGuard, undefined, [cssText]);
+    }
   };
   const getParentElementSafe = (node) => {
     if (!origNodeParentElementGet || !node || typeof node !== "object") return null;
@@ -2208,6 +2212,25 @@ export function initScript(seed: number): string {
   if (typeof DocumentFragment !== "undefined") {
     for (const m of ["append", "prepend", "replaceChildren"]) guardInsert(DocumentFragment.prototype, m, true);
     guardInsert(DocumentFragment.prototype, "moveBefore", false);
+  }
+  if (!Object.prototype.hasOwnProperty.call(globalThis, "__omnisynthClaimStyleCssGuard")) {
+    let styleCssGuardClaimed = false;
+    const claimStyleCssGuard = Object.freeze((validator) => {
+      if (styleCssGuardClaimed) return false;
+      styleCssGuardClaimed = true;
+      try { Reflect.deleteProperty(globalThis, "__omnisynthClaimStyleCssGuard"); } catch {}
+      if (typeof validator === "function") {
+        extraStyleCssGuard = validator;
+        return true;
+      }
+      return false;
+    });
+    _defineProperty(globalThis, "__omnisynthClaimStyleCssGuard", {
+      value: claimStyleCssGuard,
+      writable: false,
+      configurable: true,
+      enumerable: false,
+    });
   }
   (${installWorkletAddModuleGuard.toString()})(${createWorkletModuleAnalyzer.toString()}, {
     label: "the render host",

@@ -35,7 +35,7 @@ import {
   lockCustomElementRegistry,
 } from "../../shared/frame-sandbox.ts";
 import { installStrudelTuning } from "../../shared/tuning.ts";
-import { installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts";
+import { assertSafeCssDataImages, installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts";
 import {
   type WorkletGuardController,
   assertNoDynamicImport,
@@ -76,6 +76,7 @@ declare global {
   interface Window {
     __omnisynthClaimReseed?: () => ((seed: number) => void) | null;
     __omnisynthClaimWorkletControl?: () => WorkletGuardController | null;
+    __omnisynthClaimStyleCssGuard?: (validator: (cssText: string) => void) => boolean;
     omnisynthRender: typeof api;
   }
 }
@@ -222,6 +223,9 @@ const _reseed: ((seed: number) => void) | undefined =
 if (_reseed) sealFunctionObject(_reseed);
 const _workletControl: WorkletGuardController | null =
   typeof window.__omnisynthClaimWorkletControl === "function" ? window.__omnisynthClaimWorkletControl() : null;
+if (typeof window.__omnisynthClaimStyleCssGuard === "function") {
+  window.__omnisynthClaimStyleCssGuard((cssText: string) => assertSafeCssDataImages(cssText, "HTMLStyleElement CSS"));
+}
 const trustedRenderWorklets = new _WeakSet<object>();
 const markTrustedRenderContextWorklet = (ctx: BaseAudioContext | null | undefined): void => {
   if (!ctx || !_BaseAudioContextWorkletGet) return;

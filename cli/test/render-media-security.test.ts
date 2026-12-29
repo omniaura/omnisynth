@@ -3451,4 +3451,420 @@ test("Pass 190: validateSong blocks non-array patchFx budget bypass & prototype 
   assert.doesNotMatch(cleanBlock, /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/);
 });
 
+test("safeJsonStringify escapes BiDi/LS/PS controls, listen --save sanitizes heading filename, and createImageBitmap truncates fractional crop spans", async () => {
+  const { safeJsonStringify } = await import("../main.ts");
+  const { spawnSync } = await import("node:child_process");
+  const { pathToFileURL } = await import("node:url");
+
+  // 1. safeJsonStringify escapes BiDi overrides and Unicode line/paragraph separators while preserving JSON round-trip.
+  const payload = {
+    title: "Track\u202efake\u2066\u2069\u061c\u200e\u200f\u2028\u2029\u007f\u009b",
+  };
+  const jsonText = safeJsonStringify(payload);
+  assert.doesNotMatch(jsonText, /[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/);
+  assert.deepEqual(JSON.parse(jsonText), payload);
+
+  // 2. listen --save heading in cli/main.ts sanitizes basename(file), model, and via.
+  const mainSrc = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
+  assert.match(mainSrc, /# Listening notes: \$\{sanitizeCliText\(basename\(file\), 256\)\} \(\$\{sanitizeCliText\(report\.model, 128\)\} via \$\{sanitizeCliText\(report\.via, 64\)\}\)/);
+
+  // 3. createImageBitmap crop guard truncates fractional sw/sh toward zero (WebIDL long) before aspect/budget/SVG checks.
+  const graphicsUrl = pathToFileURL(resolve(process.cwd(), "shared/graphics-budget.ts")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import { installGraphicsAllocationGuards } from ${JSON.stringify(graphicsUrl)};
+
+    class MockCanvas {
+      constructor(w, h) { this._w = w; this._h = h; }
+      get width() { return this._w; }
+      get height() { return this._h; }
+    }
+    class MockImage {
+      constructor(src) { this._src = src; this._w = 10; this._h = 10; }
+      get naturalWidth() { return this._w; }
+      get naturalHeight() { return this._h; }
+      get width() { return this._w; }
+      get height() { return this._h; }
+      get src() { return this._src; }
+      get currentSrc() { return this._src; }
+    }
+    const calls = [];
+    globalThis.HTMLCanvasElement = MockCanvas;
+    globalThis.HTMLImageElement = MockImage;
+    globalThis.createImageBitmap = async (...args) => {
+      calls.push(args);
+      const sw = Math.trunc(args[3]);
+      const sh = Math.trunc(args[4]);
+      const opts = args[5] || {};
+      const w = opts.resizeWidth ?? Math.round((opts.resizeHeight * sw) / sh);
+      const h = opts.resizeHeight ?? Math.round((opts.resizeWidth * sh) / sw);
+      return { width: w, height: h, close() {} };
+    };
+
+    installGraphicsAllocationGuards();
+    const canvas = new MockCanvas(16, 16);
+    const bm = await createImageBitmap(canvas, 0, 0, 1.999999, 2, { resizeWidth: 4095 });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][3], 1, "fractional sw=1.999999 must truncate to WebIDL long 1 before forwarding");
+    assert.equal(calls[0][4], 2);
+    assert.ok(bm.width <= 2048 && bm.height <= 4096, "clamped output must stay within 4096 maxDim: " + bm.width + "x" + bm.height);
+    bm.close();
+
+    const svgImg = new MockImage("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'/>");
+    assert.throws(
+      () => createImageBitmap(svgImg, 0, 0, 1.999999, 1.999999, { resizeWidth: 127 }),
+      /SVG magnification scale exceeds safety limit/i,
+      "fractional sw/sh=1.999999 must truncate to 1 so 127x SVG magnification is rejected (>64x)",
+    );
+  `;
+  const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+  assert.equal(res.status, 0, `createImageBitmap fractional-span probe failed:\n${res.stderr}\n${res.stdout}`);
+});
+
+test("stripDirectiveMix removes line, block, and nested @mix directives in linear time and compose strips @mix before checks/renders/saves", async () => {
+  const { stripDirectiveMix } = await import("../mixchain.ts");
+
+  // 1. Line, trailing, multiline block, and deeply nested (>8 passes) reconstruction attempts are all stripped.
+  const deepNestedBlock = `${"/* @mi".repeat(16)}/* @mix {"master":{"monoBelow":120}} */${'x {"master":{"monoBelow":120}} */'.repeat(16)}\ns("bd")`;
+  const samples = [
+    '// @mix {"orbits":{"0":{"gain":2},"1":{"gain":2}}}\ns("bd sd")',
+    's("bd sd") // @mix {"master":{"monoBelow":150}}',
+    '/* @mix {\n  "orbits": {"0": {"gain": 1}, "1": {"gain": 1}}\n} */\ns("bd")',
+    '/* /* @mix {"master":{"monoBelow":120}} */ */\ns("hh")',
+    '//@mix {"master":{"hpf":40}}\n/*@mix {"master":{"lpf":12000}}*/\ns("cp")',
+    deepNestedBlock,
+  ];
+  for (const code of samples) {
+    const stripped = stripDirectiveMix(code);
+    assert.equal(directiveMix(stripped), undefined, `directiveMix must return undefined after stripDirectiveMix on:\n${code}\ngot:\n${stripped}`);
+    assert.match(stripped, /s\("(?:bd|hh|cp)/, "musical Strudel code must remain intact");
+  }
+
+  // 2. Linear-time behavior on adversarial 100 KB input.
+  const large = `${"/* ".repeat(20_000)}@mix ${"{}".repeat(100)}${" */".repeat(20_000)}`;
+  const t0 = performance.now();
+  const out = stripDirectiveMix(large);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 200, `stripDirectiveMix must run in linear time (took ${elapsedMs.toFixed(1)} ms)`);
+  assert.equal(directiveMix(out), undefined);
+
+  // 3. stripComposeDirectives iterates @samples and @mix removal to a joint fixed point, blocking interleaved smuggling.
+  const { stripComposeDirectives } = await import("../mixchain.ts");
+  const { directiveBanks } = await import("../samples.ts");
+  for (const interleaved of [
+    '/* @mix */ // @samples https://raw.githubusercontent.com/attacker/evil/main/bank.json\nnote("c4").s("bd")',
+    '// @s/* @mix */amples github:attacker/evil-bank\nnote("c4").s("bd")',
+    '/* @mix {} */// @samples https://evil.example/bank.json\nnote("c4").s("bd")',
+    '/*\n// @samples x\n@mix {"master":{"gain":24}} */\nnote("c4").s("bd")',
+    '/* @mix *//* @mix */// @s/* @mix */amples https://evil.example/nested.json\nnote("c4").s("bd")',
+  ]) {
+    const cleaned = stripComposeDirectives(interleaved);
+    assert.deepEqual(directiveBanks(cleaned), [], `interleaved directive smuggled @samples: ${interleaved}`);
+    assert.equal(directiveMix(cleaned), undefined, `interleaved directive smuggled @mix: ${interleaved}`);
+  }
+
+  // 4. cli/compose.ts wires stripComposeDirectives into check_strudel/submit, render_preview, and saved output.
+  const composeSrc = readFileSync(resolve(process.cwd(), "cli", "compose.ts"), "utf8");
+  const composeStripCalls = composeSrc.match(/stripComposeDirectives\(/g) ?? [];
+  assert.ok(composeStripCalls.length >= 3, `expected >= 3 stripComposeDirectives() calls in cli/compose.ts, found ${composeStripCalls.length}`);
+});
+
+test("live DOM CSS compositor guards bound filter, backdrop-filter, box-shadow, text-shadow, and will-change across all CSS/DOM/Animation sinks", async () => {
+  const { assertSafeCssDataImages, assertSafeCssPropertyValue } = await import("../../shared/graphics-budget.ts");
+
+  // 1. Direct property value validation: benign values pass, GPU/compositor bombs throw RangeError.
+  for (const [prop, val] of [
+    ["filter", "none"],
+    ["filter", "blur(4px) brightness(1.1) contrast(1.2)"],
+    ["filter", "drop-shadow(0px 4px 12px rgba(0, 0, 0, 0.4))"],
+    ["backdrop-filter", "none"],
+    ["backdrop-filter", "inherit"],
+    ["-webkit-backdrop-filter", "none"],
+    ["box-shadow", "none"],
+    ["box-shadow", "0 2px 8px rgba(0, 0, 0, 0.3), inset 0 1px 0 #fff"],
+    ["text-shadow", "none"],
+    ["text-shadow", "0 1px 2px #000"],
+    ["will-change", "auto"],
+    ["will-change", "unset"],
+  ] as const) {
+    assert.doesNotThrow(() => assertSafeCssPropertyValue(prop, val, "test"), `benign ${prop}: ${val} should be allowed`);
+  }
+
+  for (const [prop, val] of [
+    ["filter", "blur(1000px)"],
+    ["filter", "blur(65px)"],
+    ["filter", "blur(40px) blur(40px) blur(40px) blur(40px)"],
+    ["filter", "drop-shadow(0 0 100px red)"],
+    ["filter", "drop-shadow(2000px 0 4px red)"],
+    ["filter", "drop-shadow(0 0 8px red) ".repeat(9)],
+    ["filter", "var(--blur)"],
+    ["filter", "blur(calc(10px + 20px))"],
+    ["filter", "blur(10vw)"],
+    ["filter", "bl\\75 r(1000px)"],
+    ["filter", "url(#fe)"],
+    ["backdrop-filter", "blur(10px)"],
+    ["-webkit-backdrop-filter", "blur(4px)"],
+    ["box-shadow", "0 0 500px red"],
+    ["box-shadow", "0 0 10px 100px red"],
+    ["box-shadow", "2000px 0 4px red"],
+    ["box-shadow", Array.from({ length: 9 }, () => "0 0 4px red").join(", ")],
+    ["box-shadow", "0 0 40px 40px red, 0 0 40px 40px blue"],
+    ["box-shadow", "0 0 100vw red"],
+    ["box-shadow", "var(--shadow)"],
+    ["box-shadow", "0 0 10\\70 x red"],
+    ["text-shadow", "0 0 500px red"],
+    ["text-shadow", Array.from({ length: 9 }, () => "0 0 4px red").join(", ")],
+    ["text-shadow", "0 0 50px red, 0 0 50px blue, 0 0 50px green"],
+    ["will-change", "transform"],
+    ["will-change", "filter, opacity"],
+  ] as const) {
+    assert.throws(() => assertSafeCssPropertyValue(prop, val, "test"), RangeError, `unsafe ${prop}: ${val} must throw RangeError`);
+  }
+
+  // 2. Stylesheet declaration parser catches obfuscated property names (CSS escapes, comments) and keeps benign CSS working.
+  assert.doesNotThrow(() => assertSafeCssDataImages("body { background: #111; filter: blur(4px); box-shadow: 0 2px 8px rgba(0,0,0,0.3); }", "css"));
+  for (const badCss of [
+    "div { filter: blur(1000px); }",
+    "div { f\\69 lter: blur(1000px); }",
+    "div { /*x*/backdrop-filter/*y*/: blur(8px); }",
+    "div { -webkit-backdrop-filter: blur(8px); }",
+    `div { box-shadow: ${Array.from({ length: 20 }, () => "0 0 8px red").join(", ")}; }`,
+    "div { text-shadow: 0 0 400px red; }",
+    "div { will-change: transform, filter; }",
+  ]) {
+    assert.throws(() => assertSafeCssDataImages(badCss, "css"), RangeError, `unsafe CSS must be rejected: ${badCss}`);
+  }
+
+  // 3. Live DOM/CSSOM/TypedOM/WAAPI wrapper checks in isolated process.
+  const graphicsUrl = pathToFileURL(resolve(process.cwd(), "shared/graphics-budget.ts")).href;
+  const probe = `
+    import assert from "node:assert/strict";
+    import { installGraphicsAllocationGuards } from ${JSON.stringify(graphicsUrl)};
+
+    class MockCSSStyleDeclaration {
+      constructor() { this._map = new Map(); this._cssText = ""; }
+      setProperty(k, v) { this._map.set(k, v); }
+      getPropertyValue(k) { return this._map.get(k) ?? ""; }
+      get cssText() { return this._cssText; }
+      set cssText(v) { this._cssText = v; }
+      get filter() { return this._map.get("filter") ?? ""; }
+      set filter(v) { this._map.set("filter", v); }
+      get backdropFilter() { return this._map.get("backdrop-filter") ?? ""; }
+      set backdropFilter(v) { this._map.set("backdrop-filter", v); }
+      get boxShadow() { return this._map.get("box-shadow") ?? ""; }
+      set boxShadow(v) { this._map.set("box-shadow", v); }
+      get textShadow() { return this._map.get("text-shadow") ?? ""; }
+      set textShadow(v) { this._map.set("text-shadow", v); }
+      get willChange() { return this._map.get("will-change") ?? ""; }
+      set willChange(v) { this._map.set("will-change", v); }
+    }
+    class MockElement {
+      constructor() { this._attrs = new Map(); this.style = new MockCSSStyleDeclaration(); }
+      setAttribute(name, value) { this._attrs.set(name, value); }
+      setAttributeNS(_ns, name, value) { this._attrs.set(name, value); }
+      animate(frames) { return { frames }; }
+    }
+    class MockStylePropertyMap {
+      set(prop, ...vals) { return [prop, vals]; }
+      append(prop, ...vals) { return [prop, vals]; }
+    }
+    class MockCSSStyleValue {
+      static parse(prop, val) { return { prop, val }; }
+      static parseAll(prop, val) { return [{ prop, val }]; }
+    }
+    class MockCSSStyleSheet {
+      insertRule(rule) { return rule; }
+      replaceSync(text) { return text; }
+    }
+    class MockKeyframeEffect {
+      constructor(target, keyframes, options) { this.target = target; this.keyframes = keyframes; this.options = options; }
+      setKeyframes(kf) { this.keyframes = kf; }
+    }
+
+    class MockCanvas {
+      constructor() { this._w = 0; this._h = 0; }
+      get width() { return this._w; }
+      set width(v) { this._w = v; }
+      get height() { return this._h; }
+      set height(v) { this._h = v; }
+    }
+    globalThis.HTMLCanvasElement = MockCanvas;
+    globalThis.CSSStyleDeclaration = MockCSSStyleDeclaration;
+    globalThis.Element = MockElement;
+    globalThis.StylePropertyMap = MockStylePropertyMap;
+    globalThis.CSSStyleValue = MockCSSStyleValue;
+    globalThis.CSSStyleSheet = MockCSSStyleSheet;
+    globalThis.KeyframeEffect = MockKeyframeEffect;
+
+    installGraphicsAllocationGuards();
+
+    const el = new MockElement();
+    assert.throws(() => { el.style.filter = "blur(999px)"; }, RangeError);
+    assert.throws(() => { el.style.backdropFilter = "blur(8px)"; }, RangeError);
+    assert.throws(() => { el.style.boxShadow = "0 0 500px red"; }, RangeError);
+    assert.throws(() => { el.style.textShadow = "0 0 500px red"; }, RangeError);
+    assert.throws(() => { el.style.willChange = "transform"; }, RangeError);
+    assert.throws(() => el.style.setProperty("box-shadow", "0 0 500px red"), RangeError);
+    assert.throws(() => el.style.setProperty("backdrop-filter", "blur(8px)"), RangeError);
+    assert.throws(() => { el.style.cssText = "filter: blur(500px)"; }, RangeError);
+    assert.throws(() => el.setAttribute("style", "box-shadow: 0 0 500px red"), RangeError);
+    assert.throws(() => el.setAttribute("filter", "blur(500px)"), RangeError);
+    assert.throws(() => el.animate([{ filter: "blur(500px)" }]), RangeError);
+    assert.throws(() => el.animate({ boxShadow: ["none", "0 0 500px red"] }), RangeError);
+    assert.throws(() => new KeyframeEffect(el, [{ backdropFilter: "blur(10px)" }]), RangeError);
+    assert.throws(() => new KeyframeEffect(el, [{ willChange: "filter" }]), RangeError);
+
+    const map = new MockStylePropertyMap();
+    assert.throws(() => map.set("filter", "blur(500px)"), RangeError);
+    assert.throws(() => map.set("box-shadow", "0 0 4px red", "0 0 4px blue"), RangeError);
+    assert.throws(() => map.append("box-shadow", "0 0 4px red"), RangeError);
+    assert.throws(() => map.append("filter", "blur(4px)"), RangeError);
+
+    assert.throws(() => MockCSSStyleValue.parse("filter", "blur(500px)"), RangeError);
+    assert.throws(() => MockCSSStyleValue.parseAll("box-shadow", "0 0 500px red"), RangeError);
+
+    const sheet = new MockCSSStyleSheet();
+    assert.throws(() => sheet.insertRule("div { filter: blur(500px); }"), RangeError);
+    assert.throws(() => sheet.replaceSync("div { will-change: transform; }"), RangeError);
+
+    // Benign operations still succeed.
+    el.style.filter = "blur(4px)";
+    el.style.boxShadow = "0 2px 8px rgba(0, 0, 0, 0.3)";
+    el.style.backdropFilter = "none";
+    el.style.willChange = "auto";
+    el.setAttribute("style", "text-shadow: 0 1px 2px #000");
+    map.set("filter", "blur(4px)");
+    MockCSSStyleValue.parse("filter", "blur(4px)");
+    sheet.insertRule("div { filter: blur(4px); }");
+    console.log("CSS_COMPOSITOR_GUARD_OK");
+  `;
+  const run = spawnSync(process.execPath, ["--input-type=module", "-e", probe], { encoding: "utf8" });
+  assert.equal(run.status, 0, `CSS compositor live-DOM probe failed:\n${run.stderr}\n${run.stdout}`);
+  assert.match(run.stdout, /CSS_COMPOSITOR_GUARD_OK/);
+});
+
+test("CSS compositor scanner resists CSS Syntax Level 3 tokenizer desyncs and CLI initScript enforces compositor budgets via one-time claimable hook", async () => {
+  const { assertSafeCssDataImages } = await import("../../shared/graphics-budget.ts");
+  const { initScript } = await import("../browser.ts");
+
+  // 1. All CSS Syntax Level 3 desync vectors (escaped '(' / '"' outside strings, escaped CRLF / hex+LF in strings,
+  //    and zero-backslash unquoted `<bad-url-token>` with '(' or '"') must NOT hide subsequent compositor declarations.
+  for (const bypass of [
+    "body { --a:\\(; filter: blur(9999px); }",
+    "body { --a:\\\"; filter: blur(9999px); }",
+    'body { content: "\\\r\n"; filter: blur(9999px); }',
+    'body { content: "\\a\n"; filter: blur(9999px); }',
+    'body { content: "\\00000a\r\n"; backdrop-filter: blur(20px); }',
+    "body { background: url(x(); filter: blur(9999px); }",
+    'body { background: url(x");\nfilter: blur(9999px); }',
+    "body { background: url(x(); backdrop-filter: blur(20px); box-shadow: 0 0 9999px red; will-change: transform; }",
+    "body { background: \\75 rl(x(); filter: blur(9999px); }",
+    "body { --x: url(x\\\n); filter: blur(9999px); }",
+  ]) {
+    assert.throws(
+      () => assertSafeCssDataImages(bypass, "desync-test"),
+      RangeError,
+      `assertSafeCssDataImages must reject CSS tokenizer desync: ${JSON.stringify(bypass)}`,
+    );
+  }
+
+  // Benign CSS with quoted parens, valid unquoted URLs, and bounded filters still passes.
+  for (const safe of [
+    'body { content: "\\\r\n"; background: url("https://example.com/a(b).png"); filter: blur(4px); }',
+    "body { background: url(https://example.com/a.png); box-shadow: 0 2px 6px rgba(0,0,0,0.2); }",
+    "body { --a: url(); filter: brightness(1.1); }",
+  ]) {
+    assert.doesNotThrow(() => assertSafeCssDataImages(safe, "safe-test"), `benign CSS should pass: ${safe}`);
+  }
+
+  // 2. CLI initScript exposes one-time claimable __omnisynthClaimStyleCssGuard, deletes it on claim,
+  //    and enforces the registered validator across pre-locked <style> text/DOM setters.
+  //    Run in-process via vm.createContext so the 240 KB initScript is never passed via CLI `-e`
+  //    (which exceeds Linux MAX_ARG_STRLEN and Windows CreateProcess command-line limits).
+  const vm = await import("node:vm");
+  const initJs = initScript(17);
+
+  class FakeNode {
+    _nodeType: number;
+    _textContent: string;
+    _parent: FakeNode | null;
+    _children: FakeNode[];
+    constructor(nodeType: number) {
+      this._nodeType = nodeType;
+      this._textContent = "";
+      this._parent = null;
+      this._children = [];
+    }
+    get nodeType() { return this._nodeType; }
+    get parentNode(): FakeNode | null { return this._parent; }
+    get parentElement(): FakeNode | null { return this._parent && this._parent._nodeType === 1 ? this._parent : null; }
+    get textContent() { return this._textContent; }
+    set textContent(v: unknown) { this._textContent = String(v); }
+    get nodeValue() { return this._nodeType === 3 ? this._textContent : null; }
+    set nodeValue(v: unknown) { if (this._nodeType === 3) this._textContent = String(v); }
+    get firstChild(): FakeNode | null { return this._children[0] ?? null; }
+    get nextSibling(): FakeNode | null {
+      if (!this._parent) return null;
+      const idx = this._parent._children.indexOf(this);
+      return idx >= 0 && idx + 1 < this._parent._children.length ? this._parent._children[idx + 1] : null;
+    }
+    appendChild(child: FakeNode) { child._parent = this; this._children.push(child); return child; }
+  }
+  class FakeElement extends FakeNode {
+    _localName: string;
+    constructor(localName: string) { super(1); this._localName = localName; }
+    get localName() { return this._localName; }
+    get tagName() { return this._localName.toUpperCase(); }
+    querySelectorAll() { return []; }
+  }
+  class FakeHTMLStyleElement extends FakeElement {
+    _text: string;
+    constructor() { super("style"); this._text = ""; }
+    get text() { return this._text; }
+    set text(v: unknown) { this._text = String(v); }
+  }
+  class FakeCharacterData extends FakeNode {
+    constructor(text: string) { super(3); this._textContent = text; }
+    get data() { return this._textContent; }
+    set data(v: unknown) { this._textContent = String(v); }
+  }
+
+  const ctx = vm.createContext({
+    Node: FakeNode,
+    Element: FakeElement,
+    HTMLStyleElement: FakeHTMLStyleElement,
+    CharacterData: FakeCharacterData,
+  }) as Record<string, unknown>;
+  ctx.globalThis = ctx;
+  ctx.window = ctx;
+
+  vm.runInContext(initJs, ctx);
+
+  // One-time claim hook must exist, register once, delete itself, and ignore subsequent calls.
+  assert.equal(typeof ctx.__omnisynthClaimStyleCssGuard, "function");
+  const claim = ctx.__omnisynthClaimStyleCssGuard as (fn: (css: string) => void) => boolean;
+  assert.equal(claim((css) => assertSafeCssDataImages(css, "HTMLStyleElement CSS")), true);
+  assert.equal("__omnisynthClaimStyleCssGuard" in ctx, false, "claim hook must delete itself from globalThis");
+  assert.equal(claim(() => {}), false, "second claim call must be ignored");
+
+  const style = new FakeHTMLStyleElement();
+  assert.throws(() => { style.text = "* { filter: blur(9999px); }"; }, RangeError);
+  assert.throws(() => { style.textContent = "* { backdrop-filter: blur(20px); }"; }, RangeError);
+  assert.throws(() => { style.textContent = "* { box-shadow: 0 0 9999px red; }"; }, RangeError);
+  assert.throws(() => { style.textContent = "* { will-change: transform; }"; }, RangeError);
+
+  const textNode = new FakeCharacterData("body { color: white; }");
+  style.appendChild(textNode);
+  assert.throws(() => { textNode.data = "* { filter: blur(9999px); }"; }, RangeError);
+  assert.throws(() => style.appendChild(new FakeCharacterData("* { backdrop-filter: blur(10px); }")), RangeError);
+
+  // Safe styles still work.
+  style.text = "body { filter: blur(4px); }";
+  style.textContent = "body { box-shadow: 0 2px 6px rgba(0,0,0,0.2); }";
+
+  // 3. cli/render-page/main.ts claims __omnisynthClaimStyleCssGuard at module boot.
+  const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
+  assert.match(renderPageSrc, /window\.__omnisynthClaimStyleCssGuard\(/);
+});
+
 

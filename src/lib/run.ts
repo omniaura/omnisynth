@@ -229,10 +229,10 @@ export async function runGenerate(input?: {
     // Credit-aware: read the router balance only when this run can spend Ditto credits.
     const usesDitto =
       store.settings.orchestrateProvider === "ditto" ||
-      (!isAgentProviderId(store.settings.orchestrateProvider) &&
-        !store.settings.skipPerceive &&
-        attachments.length > 0 &&
-        store.settings.perceiveProvider === "ditto");
+      (!store.settings.skipPerceive &&
+        store.settings.perceiveProvider === "ditto" &&
+        // It describes attachments, and may listen to the finished mix unless another app sent the job.
+        (!input || (!isAgentProviderId(store.settings.orchestrateProvider) && attachments.length > 0)));
     const credits = usesDitto ? ((await bridge()?.ditto.credits().catch(() => null)) ?? null) : null;
     // Only a stage that spends Ditto credits is clamped by the Ditto balance.
     const perceiveTier = effectiveTier(store.settings.perceiveProvider === "ditto" ? credits?.balance : null);
@@ -290,7 +290,7 @@ export async function runGenerate(input?: {
     const turnNote = () => [note, store.needsTitle() ? TITLE_NOTE : ""].filter(Boolean).join("\n\n");
     const mixCheck = new MixCheck({
       song: checkableSong, newSong, prompt,
-      listener: await mixListener({ provider, model }, agent ? perceiveTier : tier, Boolean(input)),
+      listener: await mixListener({ provider, model }, perceiveTier, Boolean(input)),
       onStatus: (text) => onEvent({ type: "status", text }),
       onRequest: (id) => { handle.requestId = id; },
       cancelled: () => handle.cancelled,

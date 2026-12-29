@@ -136,6 +136,19 @@ try {
   assert.equal(change.step, 0);
   near(change.time, 1.5 * 60 / 240, "the next section starts on its bar line");
 
+  // Back goes to this bar's line first.
+  await tool("seek", { bar: 3, beat: 1.25 });
+  await t("back-bar").click();
+  assert.deepEqual([(await look()).bar, (await look()).offset], [3, 0]);
+  // The song can change under a paused playhead: it stays as close as it can, and the bars still count.
+  await tool("seek", { bar: 4, beat: 4.5 });
+  await tool("update_section", { id: "a", bars: 3, beats: 3, unit: 4 });
+  const shrunk = await listen(1.6);
+  assert.equal(shrunk.find((note) => note.id === "fine").step, 24, "starts at the last bar that is left");
+  const next = shrunk.find((note) => note.section === "b" && note.step === 0);
+  near(next.time, 3 * 60 / 240, "and the next section still starts on its bar line");
+  await tool("update_section", { id: "a", bars: 4, beats: 4, unit: 4 });
+
   // --- Undo keeps the playhead; moving it while playing does not stop the song ---
   await tool("seek", { bar: 6 });
   await tool("mute_track", { id: "fine", muted: true });

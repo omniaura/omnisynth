@@ -41,8 +41,9 @@ export async function stopPlayback(): Promise<void> {
 export const toStart = (): void => engine.locateBar(engine.activeLoop()?.start ?? 0);
 export function moveBars(bars: number): void {
   const { bar, offset } = engine.place();
-  // Back goes to the start of this bar first, unless the playhead is already there.
-  engine.locateBar(bar + bars + (bars < 0 && offset > 0.5 ? 1 : 0));
+  // Back goes to the start of this bar first, unless the playhead is already there. A playing song
+  // has always moved on a little, so just after the bar line counts, or Back could never get past it.
+  engine.locateBar(bar + bars + (bars < 0 && offset > (engine.isPlaying ? 0.5 : 1e-6) ? 1 : 0));
 }
 export const toggleLoop = (): void => { engine.setLoop(!store.song.loop?.on); };
 export const toggleMetronome = (): void => engine.deck.setMetronome(!store.song.metronome);

@@ -1,5 +1,5 @@
 import { AudioDeck, type DeckState } from "./audio-deck";
-import { layout, PLAY_DELAY_SECONDS, type AudioTrack, type SongShape } from "../../shared/audio-track";
+import { beatsPerBar, layout, PLAY_DELAY_SECONDS, type AudioTrack, type SongShape } from "../../shared/audio-track";
 import { barsIn, barStart, fitLoop, placeAt, type Loop, type Place } from "../../shared/transport";
 import * as Tone from "tone";
 import { defaultTuning, isDefaultTuning, parseTuning, pitchResolver, type PitchResolver, type Tuning } from "../../shared/tuning.ts";
@@ -966,8 +966,10 @@ export class AudioEngine {
     if (loop && (bar < loop.start || bar >= loop.end)) this.moveTo(barStart(this.shape(), loop.start));
     // The song may have changed under a waiting playhead.
     const section = this.getCurrentSection();
-    if (section && this.currentBar >= section.bars) this.currentBar = this.cueOffset = 0;
+    if (section) this.currentBar = Math.min(this.currentBar, section.bars - 1);
     const [beats, unit] = this.activeTimeSignature();
+    // A shorter bar has no room for the old beat: counting from it would lose the bar line.
+    if (this.cueOffset >= beatsPerBar([beats, unit])) this.cueOffset = 0;
     const clock = this.tracks.values().next().value;
     const grid = clock ? subdivisionTicks(clock.config.pattern.subdivision ?? "16n") : 1;
     // Start on a step of the part that counts the bars, so the count stays exact.

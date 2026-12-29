@@ -3773,99 +3773,88 @@ test("CSS compositor scanner resists CSS Syntax Level 3 tokenizer desyncs and CL
 
   // 2. CLI initScript exposes one-time claimable __omnisynthClaimStyleCssGuard, deletes it on claim,
   //    and enforces the registered validator across pre-locked <style> text/DOM setters.
-  const graphicsUrl = pathToFileURL(resolve(process.cwd(), "shared/graphics-budget.ts")).href;
+  //    Run in-process via vm.createContext so the 240 KB initScript is never passed via CLI `-e`
+  //    (which exceeds Linux MAX_ARG_STRLEN and Windows CreateProcess command-line limits).
+  const vm = await import("node:vm");
   const initJs = initScript(17);
-  const cliProbe = `
-    import assert from "node:assert/strict";
-    import vm from "node:vm";
-    import { assertSafeCssDataImages } from ${JSON.stringify(graphicsUrl)};
 
-    class FakeNode {
-      constructor(nodeType) { this._nodeType = nodeType; this._textContent = ""; this._parent = null; this._children = []; }
-      get nodeType() { return this._nodeType; }
-      get parentNode() { return this._parent; }
-      get parentElement() { return this._parent && this._parent._nodeType === 1 ? this._parent : null; }
-      get textContent() { return this._textContent; }
-      set textContent(v) { this._textContent = String(v); }
-      get nodeValue() { return this._nodeType === 3 ? this._textContent : null; }
-      set nodeValue(v) { if (this._nodeType === 3) this._textContent = String(v); }
-      get firstChild() { return this._children[0] ?? null; }
-      get nextSibling() {
-        if (!this._parent) return null;
-        const idx = this._parent._children.indexOf(this);
-        return idx >= 0 && idx + 1 < this._parent._children.length ? this._parent._children[idx + 1] : null;
-      }
-      appendChild(child) { child._parent = this; this._children.push(child); return child; }
+  class FakeNode {
+    _nodeType: number;
+    _textContent: string;
+    _parent: FakeNode | null;
+    _children: FakeNode[];
+    constructor(nodeType: number) {
+      this._nodeType = nodeType;
+      this._textContent = "";
+      this._parent = null;
+      this._children = [];
     }
-    class FakeElement extends FakeNode {
-      constructor(localName) { super(1); this._localName = localName; }
-      get localName() { return this._localName; }
-      get tagName() { return this._localName.toUpperCase(); }
-      querySelectorAll() { return []; }
+    get nodeType() { return this._nodeType; }
+    get parentNode(): FakeNode | null { return this._parent; }
+    get parentElement(): FakeNode | null { return this._parent && this._parent._nodeType === 1 ? this._parent : null; }
+    get textContent() { return this._textContent; }
+    set textContent(v: unknown) { this._textContent = String(v); }
+    get nodeValue() { return this._nodeType === 3 ? this._textContent : null; }
+    set nodeValue(v: unknown) { if (this._nodeType === 3) this._textContent = String(v); }
+    get firstChild(): FakeNode | null { return this._children[0] ?? null; }
+    get nextSibling(): FakeNode | null {
+      if (!this._parent) return null;
+      const idx = this._parent._children.indexOf(this);
+      return idx >= 0 && idx + 1 < this._parent._children.length ? this._parent._children[idx + 1] : null;
     }
-    class FakeHTMLStyleElement extends FakeElement {
-      constructor() { super("style"); this._text = ""; }
-      get text() { return this._text; }
-      set text(v) { this._text = String(v); }
-    }
-    class FakeCharacterData extends FakeNode {
-      constructor(text) { super(3); this._textContent = text; }
-      get data() { return this._textContent; }
-      set data(v) { this._textContent = String(v); }
-    }
+    appendChild(child: FakeNode) { child._parent = this; this._children.push(child); return child; }
+  }
+  class FakeElement extends FakeNode {
+    _localName: string;
+    constructor(localName: string) { super(1); this._localName = localName; }
+    get localName() { return this._localName; }
+    get tagName() { return this._localName.toUpperCase(); }
+    querySelectorAll() { return []; }
+  }
+  class FakeHTMLStyleElement extends FakeElement {
+    _text: string;
+    constructor() { super("style"); this._text = ""; }
+    get text() { return this._text; }
+    set text(v: unknown) { this._text = String(v); }
+  }
+  class FakeCharacterData extends FakeNode {
+    constructor(text: string) { super(3); this._textContent = text; }
+    get data() { return this._textContent; }
+    set data(v: unknown) { this._textContent = String(v); }
+  }
 
-    const ctx = vm.createContext({
-      Math,
-      Object,
-      Reflect,
-      String,
-      Number,
-      Boolean,
-      Array,
-      Set,
-      Map,
-      WeakSet,
-      WeakMap,
-      RegExp,
-      Error,
-      TypeError,
-      RangeError,
-      Node: FakeNode,
-      Element: FakeElement,
-      HTMLStyleElement: FakeHTMLStyleElement,
-      CharacterData: FakeCharacterData,
-    });
-    ctx.globalThis = ctx;
-    ctx.window = ctx;
+  const ctx = vm.createContext({
+    Node: FakeNode,
+    Element: FakeElement,
+    HTMLStyleElement: FakeHTMLStyleElement,
+    CharacterData: FakeCharacterData,
+  }) as Record<string, unknown>;
+  ctx.globalThis = ctx;
+  ctx.window = ctx;
 
-    vm.runInContext(${JSON.stringify(initJs)}, ctx);
+  vm.runInContext(initJs, ctx);
 
-    // One-time claim hook must exist, register once, delete itself, and ignore subsequent calls.
-    assert.equal(typeof ctx.__omnisynthClaimStyleCssGuard, "function");
-    const claim = ctx.__omnisynthClaimStyleCssGuard;
-    assert.equal(claim((css) => assertSafeCssDataImages(css, "HTMLStyleElement CSS")), true);
-    assert.equal("__omnisynthClaimStyleCssGuard" in ctx, false, "claim hook must delete itself from globalThis");
-    assert.equal(claim(() => {}), false, "second claim call must be ignored");
+  // One-time claim hook must exist, register once, delete itself, and ignore subsequent calls.
+  assert.equal(typeof ctx.__omnisynthClaimStyleCssGuard, "function");
+  const claim = ctx.__omnisynthClaimStyleCssGuard as (fn: (css: string) => void) => boolean;
+  assert.equal(claim((css) => assertSafeCssDataImages(css, "HTMLStyleElement CSS")), true);
+  assert.equal("__omnisynthClaimStyleCssGuard" in ctx, false, "claim hook must delete itself from globalThis");
+  assert.equal(claim(() => {}), false, "second claim call must be ignored");
 
-    const style = new FakeHTMLStyleElement();
-    assert.throws(() => { style.text = "* { filter: blur(9999px); }"; }, RangeError);
-    assert.throws(() => { style.textContent = "* { backdrop-filter: blur(20px); }"; }, RangeError);
-    assert.throws(() => { style.textContent = "* { box-shadow: 0 0 9999px red; }"; }, RangeError);
-    assert.throws(() => { style.textContent = "* { will-change: transform; }"; }, RangeError);
+  const style = new FakeHTMLStyleElement();
+  assert.throws(() => { style.text = "* { filter: blur(9999px); }"; }, RangeError);
+  assert.throws(() => { style.textContent = "* { backdrop-filter: blur(20px); }"; }, RangeError);
+  assert.throws(() => { style.textContent = "* { box-shadow: 0 0 9999px red; }"; }, RangeError);
+  assert.throws(() => { style.textContent = "* { will-change: transform; }"; }, RangeError);
 
-    const textNode = new FakeCharacterData("body { color: white; }");
-    style.appendChild(textNode);
-    assert.throws(() => { textNode.data = "* { filter: blur(9999px); }"; }, RangeError);
-    assert.throws(() => style.appendChild(new FakeCharacterData("* { backdrop-filter: blur(10px); }")), RangeError);
+  const textNode = new FakeCharacterData("body { color: white; }");
+  style.appendChild(textNode);
+  assert.throws(() => { textNode.data = "* { filter: blur(9999px); }"; }, RangeError);
+  assert.throws(() => style.appendChild(new FakeCharacterData("* { backdrop-filter: blur(10px); }")), RangeError);
 
-    // Safe styles still work.
-    style.text = "body { filter: blur(4px); }";
-    style.textContent = "body { box-shadow: 0 2px 6px rgba(0,0,0,0.2); }";
-    console.log("CLI_STYLE_COMPOSITOR_OK");
-  `;
-  const cliRun = spawnSync(process.execPath, ["--input-type=module", "-e", cliProbe], { encoding: "utf8" });
-  assert.equal(cliRun.status, 0, `CLI initScript style compositor probe failed:\n${cliRun.stderr}\n${cliRun.stdout}`);
-  assert.match(cliRun.stdout, /CLI_STYLE_COMPOSITOR_OK/);
+  // Safe styles still work.
+  style.text = "body { filter: blur(4px); }";
+  style.textContent = "body { box-shadow: 0 2px 6px rgba(0,0,0,0.2); }";
 
   // 3. cli/render-page/main.ts claims __omnisynthClaimStyleCssGuard at module boot.
   const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");

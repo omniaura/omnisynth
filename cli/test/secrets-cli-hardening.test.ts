@@ -1763,6 +1763,63 @@ test("DITTO_API_BASE and DITTO_ROUTER_BASE reject internal hosts, bridge ports, 
     assert.equal(ok.ok, true);
     assert.equal(lookupCalls, 1);
     assert.equal(pinnedIp, "93.184.216.34");
+
+    // 5. Shared pinned HTTP transport also rejects redirects and private/metadata DNS rebinding
+    //    for Electron callers (electron/ditto.ts and electron/inference.ts).
+    const { requestPinnedJson } = await import("../../shared/pinned-http.ts");
+    let elecReqCalls = 0;
+    const failElecReq = (() => {
+      elecReqCalls++;
+      throw new Error("should not be called");
+    }) as never;
+    await assert.rejects(
+      requestPinnedJson({
+        url: "https://rebind-electron-ditto.example.com/api/v5/inference/endpoints",
+        label: "DITTO_API_BASE",
+        method: "GET",
+        maxBytes: 1024 * 1024,
+        timeoutMs: 5000,
+        lookup: async () => [{ address: "169.254.169.254", family: 4 }],
+        requestFn: failElecReq,
+      }),
+      /private, link-local, or internal IP/i,
+    );
+    assert.equal(elecReqCalls, 0);
+
+    await assert.rejects(
+      requestPinnedJson({
+        url: "https://rebind-electron-ditto.example.com/v1/key",
+        label: "DITTO_ROUTER_BASE",
+        method: "GET",
+        maxBytes: 1024 * 1024,
+        timeoutMs: 5000,
+        lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        requestFn: ((_url: unknown, _reqOpts: unknown, onRes: (res: unknown) => void) => {
+          const req = Object.assign(new EventEmitter(), {
+            destroy() {},
+            end() {
+              const res = Object.assign(new EventEmitter(), {
+                statusCode: 302,
+                headers: { location: "http://169.254.169.254/latest/meta-data/" },
+                destroyed: false,
+                destroy() { this.destroyed = true; },
+              });
+              onRes(res);
+            },
+          });
+          return req;
+        }) as never,
+      }),
+      /redirects are not allowed/i,
+    );
+
+    const electronDittoSrc = readFileSync(resolve(process.cwd(), "electron", "ditto.ts"), "utf8");
+    assert.match(electronDittoSrc, /import \{ requestPinnedJson \} from "\.\.\/shared\/pinned-http";/);
+    assert.doesNotMatch(electronDittoSrc, /\bfetch\(/, "electron/ditto.ts must route all Ditto API/router requests through requestPinnedJson");
+    const electronInferenceSrc = readFileSync(resolve(process.cwd(), "electron", "inference.ts"), "utf8");
+    assert.match(electronInferenceSrc, /import \{ requestPinnedJson \} from "\.\.\/shared\/pinned-http";/);
+    assert.match(electronInferenceSrc, /if \(id === "ditto"\)[\s\S]*?requestPinnedJson\(/);
+    assert.match(electronInferenceSrc, /if \(providerId === "ditto"\)[\s\S]*?requestPinnedJson\(/);
   } finally {
     process.env = savedEnv;
     bridge.close();

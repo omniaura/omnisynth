@@ -100,6 +100,7 @@ describe("the app, its agent tools and the CLI", () => {
     assert.match(await executeTool("master_song", { request: "purple monkeys" }, ctx), /^Error: I couldn/);
     assert.throws(() => cli("--prompt", "purple monkeys"));
     assert.match(await executeTool("master_song", { settings: "[1]" }, ctx), /^Error: settings must be/);
+    assert.match(await executeTool("master_song", { request: 7 }, ctx), /^Error: request must be text/);
     assert.equal(sent.length, before);
   });
 

@@ -134,7 +134,7 @@ function rendererEnv(dir: string): NodeJS.ProcessEnv {
 }
 
 /** Render in a separate process with no access to the network or the person's environment. */
-async function runRenderer(args: string[], dir: string, stopped: () => boolean, timeoutMs = MAX_RENDER_STEP_MS): Promise<string> {
+async function runRenderer(args: string[], dir: string, stopped: () => boolean, timeoutMs = MAX_RENDER_STEP_MS, limitMs = MAX_RENDER_STEP_MS): Promise<string> {
   if (!(timeoutMs > 0)) throw Error("Export timed out.");
   const env = rendererEnv(dir);
   args.forEach((arg, i) => { env["OMNISYNTH_CLI_ARG_" + i] = arg; });
@@ -144,7 +144,7 @@ async function runRenderer(args: string[], dir: string, stopped: () => boolean, 
     const child = execFile(
       process.execPath,
       [...(app.isPackaged ? [] : [app.getAppPath()]), "--omnisynth-cli"],
-      { env, cwd: dir, timeout: Math.max(1, Math.min(MAX_RENDER_STEP_MS, Math.floor(timeoutMs))), maxBuffer: 4 * 1024 * 1024 },
+      { env, cwd: dir, timeout: Math.max(1, Math.min(limitMs, Math.floor(timeoutMs))), maxBuffer: 4 * 1024 * 1024 },
       (err, stdout, stderr) => {
         if (activeChild === child) activeChild = null;
         // The command line says nothing useful; the renderer's last word does.
@@ -390,15 +390,15 @@ export async function masterSongFile(parent: BrowserWindow, raw: unknown): Promi
       await writeFile(file, encodeWav(channels, EXPORT_RATE, 32), { mode: 0o600 });
       args.push("--voice", `${voice.name}=${file}`);
     }
-    const { report } = JSON.parse(await runRenderer(args, dir, stopped, MAX_TOTAL_EXPORT_MS)) as { report: SongMasterReport };
+    const { report } = JSON.parse(await runRenderer(args, dir, stopped, MAX_TOTAL_EXPORT_MS, MAX_TOTAL_EXPORT_MS)) as { report: SongMasterReport };
     if (stopped()) return null;
     const read = (file: string) => new Uint8Array(readRegularFileBounded(file, 512 * 1024 * 1024, { noFollow: true, noFollowAncestors: true }));
     const made: MasteredSong = { audio: read(output), ...(compare ? { before: read(plain) } : {}), report };
-    await dropMaster();
-    // Quitting or cancelling meanwhile removes this folder, so there is nothing to keep.
-    if (stopped()) return null;
+    // Keep the new one before removing the old one, so a cancel in between never leaves the artist with neither.
+    const previous = heldMaster;
     heldMaster = { dir, file: output };
     kept = true;
+    if (previous) await rm(previous.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => undefined);
     return made;
   } catch (error) {
     if (stopped()) return null;

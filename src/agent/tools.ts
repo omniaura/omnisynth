@@ -623,7 +623,8 @@ async function masterFromTool(args: Record<string, unknown>): Promise<string> {
     try { settings = typeof args.settings === "string" ? JSON.parse(args.settings) : args.settings; } catch { return "Error: settings is not valid JSON."; }
     if (!settings || typeof settings !== "object" || Array.isArray(settings)) return "Error: settings must be a JSON object.";
   }
-  const words = typeof args.request === "string" ? args.request : "";
+  if (args.request != null && typeof args.request !== "string") return "Error: request must be text.";
+  const words = args.request ?? "";
   const run = mastering.start({ words, settings, local: true });
   // Words that make no sense and songs that cannot be exported fail before the render starts.
   const early = await Promise.race([run.then(() => `Mastered. ${JSON.stringify(mastering.status())}`, (error: unknown) => `Error: ${errorMessage(error)}`), new Promise<null>((done) => setTimeout(() => done(null), 1500))]);

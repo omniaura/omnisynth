@@ -70,7 +70,8 @@ async function understand(prompts: string[], from: MasterSettings, parts: Master
       const { chat, resolveRouterCredential } = await import("./ditto.ts");
       const credential = await resolveRouterCredential(log, model);
       const { message } = await chat(credential, { model, messages: engineerMessages(prompt, settings, parts), max_tokens: 4000 }, undefined, log);
-      const read = readEngineer(typeof message.content === "string" ? message.content : "", prompt, settings, parts);
+      const text = typeof message.content === "string" ? message.content : ((message.content ?? []) as Array<{ type?: string; text?: string }>).map((part) => part.type === "text" ? part.text ?? "" : "").join("");
+      const read = readEngineer(text, prompt, settings, parts);
       if (!read) throw new Error("the model did not answer with settings; try again, or leave out --model");
       ({ settings, reply } = read);
       continue;

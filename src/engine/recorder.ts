@@ -36,11 +36,17 @@ export interface Input {
   level(): number;
   record(): void;
   finish(): Capture | null;
+  /** What was captured since the last call, compact enough to store every second. Leaves the recording alone. */
+  drain(): Drained;
   monitor(on: boolean): void;
   close(): void;
 }
 
-export interface CapturedBlock { frame: number; channels: Float32Array[] }
+export interface CapturedBlock { frame: number; channels: Array<Float32Array | Int16Array> }
+export interface Drained { sampleRate: number; inputLatency: number; blocks: CapturedBlock[] }
+
+const toSample = (channel: Float32Array | Int16Array, i: number) =>
+  channel instanceof Int16Array ? channel[i] : Math.round(Math.max(-1, Math.min(1, channel[i])) * 32767);
 
 export const MAX_ASSEMBLED_SAMPLES = MAX_TAKE_SECONDS * 192_000;
 
@@ -70,9 +76,36 @@ export function assemble(blocks: CapturedBlock[], maxSamples = MAX_ASSEMBLED_SAM
     if (start < 0 || start >= total) continue;
     const channel = channels[side] ?? channels[0];
     const end = Math.min(total - start, channel.length);
-    for (let i = 0; i < end; i++) samples[start + i] = Math.round(Math.max(-1, Math.min(1, channel[i])) * 32767);
+    for (let i = 0; i < end; i++) samples[start + i] = toSample(channel, i);
   }
   return samples;
+}
+
+/** Join neighbouring blocks into 16-bit runs. Gaps stay between runs, so `assemble` gives the same take from either. */
+export function pack(blocks: CapturedBlock[]): CapturedBlock[] {
+  const runs: CapturedBlock[][] = [];
+  let next = NaN, sides = 0;
+  for (const block of blocks) {
+    if (!block.channels[0]?.length) continue;
+    const count = Math.min(2, block.channels.length);
+    if (block.frame !== next || count !== sides) runs.push([]);
+    runs.at(-1)!.push(block);
+    next = block.frame + block.channels[0].length;
+    sides = count;
+  }
+  return runs.map((run) => ({
+    frame: run[0].frame,
+    channels: run[0].channels.slice(0, 2).map((_, side) => {
+      const samples = new Int16Array(run.reduce((total, block) => total + block.channels[0].length, 0));
+      let at = 0;
+      for (const { channels } of run) {
+        const channel = channels[side];
+        for (let i = 0; i < channel.length; i++) samples[at + i] = toSample(channel, i);
+        at += channel.length;
+      }
+      return samples;
+    }),
+  }));
 }
 
 /** Names appear only after the person has allowed the microphone once. */
@@ -102,6 +135,8 @@ export async function openInput(context: Tone.BaseContext, deviceId: string | un
     let recording = false;
     let blocks: CapturedBlock[] = [];
     let truncated = false;
+    let drained = 0;
+    const inputLatency = () => (track.getSettings() as { latency?: number }).latency ?? 0;
     node.port.onmessage = ({ data }: MessageEvent<CapturedBlock>) => {
       let top = 0;
       for (const channel of data.channels) for (const value of channel) top = Math.max(top, Math.abs(value));
@@ -114,14 +149,19 @@ export async function openInput(context: Tone.BaseContext, deviceId: string | un
     return {
       label: track.label || "Microphone",
       level: () => level,
-      record() { blocks = []; truncated = false; recording = true; },
+      record() { blocks = []; drained = 0; truncated = false; recording = true; },
       finish() {
         recording = false;
         if (!blocks.length) return null;
         const start = blocks[0].frame / context.sampleRate;
         const samples = assemble(blocks, MAX_TAKE_SECONDS * context.sampleRate);
         blocks = [];
-        return { start, sampleRate: context.sampleRate, samples, inputLatency: (track.getSettings() as { latency?: number }).latency ?? 0, truncated };
+        return { start, sampleRate: context.sampleRate, samples, inputLatency: inputLatency(), truncated };
+      },
+      drain() {
+        const fresh = pack(blocks.slice(drained));
+        drained = blocks.length;
+        return { sampleRate: context.sampleRate, inputLatency: inputLatency(), blocks: fresh };
       },
       monitor(on) { through.gain.setTargetAtTime(on ? 1 : 0, context.currentTime, 0.01); },
       close() {

@@ -312,7 +312,7 @@ export async function exportSongFile(): Promise<void> {
   const fileName = sanitizeSongFileName(store.songName()).slice(0, -5);
   const b = bridge();
   if (b) {
-    const path = await b.files.saveJson(fileName, json, chats.project());
+    const path = await b.files.saveJson(fileName, json, chats.project(), autosave.id());
     if (path) {
       store.showToast(file.audioTracks?.some((track) => track.clips.length) ? "Copy saved. Your recordings stay in OmniSynth on this computer and are not in the file. Use Export to save them as audio." : `Copy saved to ${path}`);
     }

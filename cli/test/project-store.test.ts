@@ -163,7 +163,7 @@ test("a published page stays with its project, through a rename, a new file and 
   // A copy is a separate song.
   const copy = join(folder, "Copy.omnisynth");
   writeFileSync(copy, song("New name", ["a", "b"]));
-  store.noteCopy(copy, CHAT);
+  store.noteCopy(copy, CHAT, A);
   assert.equal(store.page(store.openPath(copy).id), null);
 
   // A copy written over another published song's file does not take its page.
@@ -171,8 +171,20 @@ test("a published page stays with its project, through a rename, a new file and 
   await store.save({ ...save("Other", ["x"], B), chat: other });
   store.setPage(B, { ...page, shareId: "other" });
   writeFileSync(join(folder, "Other.omnisynth"), song("New name", ["a", "b"]));
-  store.noteCopy(join(folder, "Other.omnisynth"), CHAT);
+  store.noteCopy(join(folder, "Other.omnisynth"), CHAT, A);
   assert.equal(store.page(B), null);
+
+  // The same holds without chats. Written over its own file, even with newer edits, a song keeps its page.
+  const plain = join(folder, "Plain.omnisynth");
+  writeFileSync(plain, song("Plain", ["p"]));
+  const { id } = store.openPath(plain);
+  store.setPage(id, { ...page, shareId: "plain" });
+  writeFileSync(plain, song("Plain", ["p", "q"]));
+  store.noteCopy(plain, undefined, id);
+  assert.equal(store.page(id)?.shareId, "plain");
+  writeFileSync(plain, song("New name", ["a", "b"]));
+  store.noteCopy(plain, undefined, A);
+  assert.equal(store.page(id), null);
 
   store.forgetPage("abc");
   assert.equal(make().page(A), null);
@@ -232,7 +244,7 @@ test("security: open/openPath/noteCopy refuse symlinked project files and never 
 
   assert.throws(() => store.open(A), /symlinks are not allowed/i);
   assert.throws(() => store.openPath(join(folder, "Song.omnisynth")), /symlinks are not allowed/i);
-  assert.throws(() => store.noteCopy(join(folder, "Song.omnisynth"), CHAT), /symlinks are not allowed/i);
+  assert.throws(() => store.noteCopy(join(folder, "Song.omnisynth"), CHAT, A), /symlinks are not allowed/i);
   assert.equal(readFileSync(victim, "utf8"), original, "victim file outside projects folder must remain untouched");
 });
 

@@ -69,9 +69,11 @@ function watchSession(slot = true) {
       warned = false;
     } catch {
       try { localStorage.removeItem(sessionKey); } catch { /* storage unavailable */ }
-      // A song too big for this slot is still safe in its file.
-      if (!warned && autosave.current().state === "off") store.showToast(warning);
-      warned = true;
+      // A song too big for this slot is still safe in its file, unless that cannot be written.
+      if (!warned && ["off", "failed"].includes(autosave.current().state)) {
+        store.showToast(warning);
+        warned = true;
+      }
     }
   }
   projectHistory.onEdit(() => {

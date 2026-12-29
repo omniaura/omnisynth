@@ -32,6 +32,14 @@ include it. A project opened
 elsewhere shows where the take was. Deleting a track or using Undo does not erase
 its audio from that computer.
 
+## If OmniSynth closes while you record
+
+In the desktop app, a recording is stored every second while you make it. If you
+quit in the middle, everything you sang is in the song the next time it opens. After
+a crash, at most about the last second is missing. The take goes where it would
+have gone, and Undo removes it. If you open another song during a recording, the take
+waits for its own song.
+
 ## Agents
 
 The producer can use `add_audio_track`, `update_audio_track`,

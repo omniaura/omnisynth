@@ -122,3 +122,9 @@ test("short and long part names are found", () => {
   const shown = JSON.parse(engineerMessages("up", defaultMaster(), long)[1].content as string).parts[0].id;
   assert.equal(readEngineer(JSON.stringify({ settings: { parts: [{ part: shown, gain: 3 }] }, reply: "" }), "up", defaultMaster(), long)!.settings.parts[0]?.part, id);
 });
+
+test("a part called lead is not a request for more of it", () => {
+  const only = masterParts(song({ tracks: [track("lead", "Lead", "saw-lead"), track("vox", "Vocals", "choir")] }));
+  assert.deepEqual(readWords("the lead is nice", defaultMaster(), only).settings.parts, []);
+  assert.ok(move(readWords("the vocals should lead", defaultMaster(), only).settings, "vocals") ?? move(readWords("the vocals should lead", defaultMaster(), only).settings, "vox"));
+});

@@ -159,7 +159,7 @@ const WORDS: Array<[Group, RegExp]> = [
 const PIECES = /\b(kick|snare|clap|hi-?hat|hat|cymbal|crash|shaker|tom|pad|lead|key|piano|guitar|string|synth|hook|chord|pluck|arp|bell|organ|brass|horn|flute|choir)s?\b/g;
 const WHOLE = /\b(?:song|track|mix|master|everything|whole|overall|all of it|it|this)\b/;
 
-const UP = /\b(?:loud(?:er)?|up|raise|boost|more|bigger|huge|dominat\w*|forward|front|upfront|stand(?:s)? out|cut(?:s)? through|on top|lead(?:s|ing)?|hotter|turn(?:ed)? up|center stage|heavier|not enough)\b/;
+const UP = /\b(?:loud(?:er)?|up|raise|boost|more|bigger|huge|dominat\w*|forward|front|upfront|stand(?:s)? out|cut(?:s)? through|on top|(?:should|must|to|can) lead|hotter|turn(?:ed)? up|center stage|heavier|not enough)\b/;
 const DOWN = /\b(?:quiet(?:er|en)?|down|lower|soft(?:er|en)?|back|reduce|bury|tuck\w*|behind|gentler|less|turn(?:ed)? down|drop|smaller|background)\b/;
 const BRIGHT = /\b(?:bright(?:er|en|ly)?|crisp(?:er|y)?|sparkl\w*|air(?:y|ier)?|shin[ye]\w*|sharp(?:er)?|clear(?:er|ly)?|clarity|sizzle|treble|highs)\b/;
 const DARK = /\b(?:dark(?:er|en)?|warm(?:er|th)?|mellow(?:er)?|smooth(?:er)?|harsh|dull|muffled|muddy|piercing|tinny|shrill)\b/;

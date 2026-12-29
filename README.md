@@ -205,7 +205,7 @@ omnisynth call import_project_link --args '{"confirm":true,"link":"https://share
 omnisynth call new_project --args '{"confirm":true}'
 ```
 
-Build the browser editor and both isolated frames with `bun run build:web`. Serve dist-web at /workstation/ with /project/** mapped to its index on share.omnisynth.music. Provide the corresponding source archive at /workstation/source.tar.gz. Frame assets require anonymous CORS, CSP `default-src 'none'`, `sandbox allow-scripts`, `frame-ancestors 'self'`, `connect-src 'none'` (Hydra) or `connect-src blob: data:` (web Strudel), and script permission for the frame bundle and evaluation. Keep the parent script policy restricted to self.
+Build the browser editor and both isolated frames with `bun run build:web`. Serve dist-web at /workstation/ with /project/** and /p/* mapped to its index on share.omnisynth.music. Provide the corresponding source archive at /workstation/source.tar.gz. Frame assets require anonymous CORS, CSP `default-src 'none'`, `sandbox allow-scripts`, `frame-ancestors 'self'`, `connect-src 'none'` (Hydra) or `connect-src blob: data:` (web Strudel), and script permission for the frame bundle and evaluation. Keep the parent script policy restricted to self.
 
 ## Make a beat in Studio
 
@@ -264,9 +264,9 @@ Open it on the web or paste it into Import link on desktop. Sharing includes
 both engines and visuals, up to 1 MiB. Review your code before publishing.
 Use Ditto Files → My files to copy a link again or revoke future access.
 
-The path is `/project/@handle/title/shareId`. Ditto resolves the ID and supplies
-the current producer credit. Titles can repeat. A rename leaves old links
-usable. Offline links embed the project and cannot be revoked.
+The path is `/p/shareId`. Ditto resolves the ID and supplies the title and the
+current producer credit. Titles can repeat, and a rename never changes the link.
+Older `/project/@handle/title/shareId` links keep working. Offline links embed the project and cannot be revoked.
 
 ### Share a producer profile
 

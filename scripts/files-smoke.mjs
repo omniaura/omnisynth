@@ -84,7 +84,7 @@ try {
   const field = page.getByLabel("Share link",{exact:true});
   await field.waitFor();
   assert.ok(await field.evaluate(input=>document.activeElement === input && input.selectionEnd === input.value.length));
-  assert.match(await field.inputValue(), /project\/@artist\/night-relay\/one$/);
+  assert.match(await field.inputValue(), /\/p\/one$/);
   await page.getByRole("button",{name:"Link", exact:true}).last().click();
   await page.waitForFunction(()=>document.querySelector('[aria-label="Share link"]')?.value === "https://share.omnisynth.music/s/loop");
   await button("Sign out of Files").click();
@@ -99,7 +99,7 @@ try {
   await page.evaluate(()=>window.complete());
   const published = page.getByLabel("Project link");
   await published.waitFor();
-  assert.match(await published.inputValue(), /\/project\/@artist\/first-light\/take1$/);
+  assert.match(await published.inputValue(), /\/p\/take1$/);
   assert.equal(await publish.count(), 0);
   const link = await published.inputValue();
   const closePublish = () => page.getByTestId("publish").getByRole("button",{name:"Close"}).click();
@@ -127,7 +127,7 @@ try {
   await page.getByText("may have been taken down").waitFor();
   assert.equal(await page.evaluate(()=>window.publishes), 1);
   await page.getByTestId("publish-new").click();
-  await page.waitForFunction(()=>document.querySelector('[aria-label="Project link"]')?.value.endsWith("/fourth-light/take2"));
+  await page.waitForFunction(()=>document.querySelector('[aria-label="Project link"]')?.value.endsWith("/p/take2"));
 
   // Published before OmniSynth kept track of pages: ask which, and never choose silently.
   await reopen(()=>window.forgetPages());
@@ -143,7 +143,7 @@ try {
   const tool = page => window.publishTool(page);
   const ask = (to) => page.evaluate(tool, to);
   const same = await page.evaluate(()=>{ window.renameSong("Fifth Light"); return window.publishTool(); });
-  assert.match(same, /\/fourth-light\/take2$/);
+  assert.match(same, /\/p\/take2$/);
   await page.evaluate(()=>{ window.server.get("take2").revision=9; });
   assert.match(await ask(), /^Error: .*somewhere else.*page:"take2"/);
   assert.equal(await ask("take2"), same);
@@ -151,7 +151,7 @@ try {
   assert.match(await ask(), /^Error: You already published[^]*\ntake2 https:/);
   assert.match(await ask("take9").catch(String), /isn’t one of this song’s/);
   await page.evaluate(()=>window.server.delete("take2"));
-  assert.match(await ask("new"), /\/fifth-light\/take3$/);
+  assert.match(await ask("new"), /\/p\/take3$/);
   await page.evaluate(()=>window.server.delete("take3"));
   assert.match(await ask(), /^Error: .*taken down.*page:"new"/);
   console.log("PASS publish, update in place, conflict, removed page, older page, browser return, cancel, version grouping, linked vs private copies and logout");

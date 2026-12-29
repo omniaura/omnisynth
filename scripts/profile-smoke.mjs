@@ -43,7 +43,7 @@ try {
     await page.goto(origin+"/@studio");
     await page.getByText("Night Relay").waitFor();
     assert.equal(await page.locator(".artist-track").count(),2);
-    assert.equal(await page.locator(".artist-track").first().getAttribute("href"),origin+"/project/@studio/night-relay/one");
+    assert.equal(await page.locator(".artist-track").first().getAttribute("href"),origin+"/p/one");
     assert.ok(await page.locator("main").evaluate(el=>el.scrollWidth<=el.clientWidth));
     await page.screenshot({path:output+"/"+width+".png"});
     await page.getByRole("button",{name:"Share profile"}).click();

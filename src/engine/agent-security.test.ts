@@ -920,6 +920,9 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       "network/trust warning must appear before the raw link so long links cannot push it off-screen",
     );
 
+    const shortPrompt = formatProjectToolConfirm("import_project_link", { confirm: true, link: "https://share.omnisynth.music/p/opaque-id-99" }, "Producer");
+    assert.match(shortPrompt ?? "", /share ID "opaque-id-99" from api\.heyditto\.ai/);
+
     const encodedUrl = `https://share.omnisynth.music/project/#p=${"a".repeat(2000)}`;
     const encodedPrompt = formatProjectToolConfirm("import_project_link", { confirm: true, link: encodedUrl }, "Producer");
     assert.ok(encodedPrompt && encodedPrompt.includes(encodedUrl));

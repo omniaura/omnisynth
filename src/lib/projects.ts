@@ -20,7 +20,7 @@ async function fingerprint(): Promise<string> {
 export async function published(): Promise<{ url: string; shareId: string; at: number; changed: boolean } | null> {
   const page = await window.omnisynth?.projects?.page(autosave.id());
   if (!page) return null;
-  return { url: editionLink(page.handle, page.title, page.shareId), shareId: page.shareId, at: page.at, changed: page.content !== await fingerprint() };
+  return { url: editionLink(page.shareId), shareId: page.shareId, at: page.at, changed: page.content !== await fingerprint() };
 }
 
 export interface FoundPage { shareId: string; url: string; updatedAt?: string }
@@ -35,7 +35,7 @@ async function unclaimed(title: string): Promise<FoundPage[]> {
   return (Array.isArray(list) ? list : []).flatMap((item) =>
     item.format === PROJECT && typeof item.shareId === "string" && !claimed.has(item.shareId) && typeof item.handle === "string" &&
       typeof item.title === "string" && item.title.trim().toLowerCase() === title.toLowerCase()
-      ? [{ shareId: item.shareId, url: editionLink(item.handle, item.title, item.shareId), ...(typeof item.updatedAt === "string" ? { updatedAt: item.updatedAt } : {}) }] : []);
+      ? [{ shareId: item.shareId, url: editionLink(item.shareId), ...(typeof item.updatedAt === "string" ? { updatedAt: item.updatedAt } : {}) }] : []);
 }
 
 /**
@@ -69,7 +69,7 @@ export async function publish(to?: string): Promise<PublishResult> {
   if (!handle || !item.shareId) throw Error("Check Ditto Files for the published edition.");
   await projects?.setPage(id, { shareId: item.shareId, handle, title: name, at: Date.now(), content, ...(item.revision === undefined ? {} : { revision: item.revision }) })
     .catch(() => { /* The link still works and stays listed in Ditto Files. */ });
-  return { url: editionLink(handle, name, item.shareId), updated: update !== undefined };
+  return { url: editionLink(item.shareId), updated: update !== undefined };
 }
 
 /** Publish for a caller without a window: every choice becomes an argument for the next call. */

@@ -136,7 +136,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
   let queue: Promise<unknown> = Promise.resolve();
 
   try {
-    const saved: unknown = JSON.parse(readRegularFileBounded(registry, 4 * 1024 * 1024, { noFollow: true }).toString("utf8"));
+    const saved: unknown = JSON.parse(readRegularFileBounded(registry, 4 * 1024 * 1024, { noFollow: true, noFollowAncestors: true }).toString("utf8"));
     if (Array.isArray(saved)) {
       for (const raw of saved) {
         if (records.size >= MAX_RECORDS) break;
@@ -162,7 +162,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
   const pagesFile = join(options.dataDir, "project-pages.json");
   const pages = new Map<string, ProjectPage>();
   try {
-    const saved: unknown = JSON.parse(readRegularFileBounded(pagesFile, 8 * 1024 * 1024, { noFollow: true }).toString("utf8"));
+    const saved: unknown = JSON.parse(readRegularFileBounded(pagesFile, 8 * 1024 * 1024, { noFollow: true, noFollowAncestors: true }).toString("utf8"));
     if (Array.isArray(saved)) {
       for (const entry of saved) {
         if (pages.size >= MAX_PAGES) break;
@@ -242,7 +242,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
   }
   const readVersionFile = (id: string, version: string) => {
     const dir = assertSafeVersionsDir(id, false);
-    return readRegularFileBounded(join(dir, version + EXTENSION), maxBytes, { noFollow: true }).toString("utf8");
+    return readRegularFileBounded(join(dir, version + EXTENSION), maxBytes, { noFollow: true, noFollowAncestors: true }).toString("utf8");
   };
   function writeVersionFile(id: string, version: string, json: string) {
     const dir = assertSafeVersionsDir(id, true);
@@ -317,7 +317,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     // The song may already have been saved there by hand. Carry on in that file.
     try {
       if (![...records.values()].some((item) => item.path === same) &&
-          withoutTime(readRegularFileBounded(same, maxBytes, { noFollow: true }).toString("utf8")) === withoutTime(json)) return same;
+          withoutTime(readRegularFileBounded(same, maxBytes, { noFollow: true, noFollowAncestors: true }).toString("utf8")) === withoutTime(json)) return same;
     } catch { /* No such file, or not this song. */ }
     return freePath(directory, base);
   }
@@ -463,7 +463,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
   /** Open a file the person picked. Its id and chats return only if it is still what OmniSynth last saw. */
   function openPath(picked: string): OpenedProject {
     const path = assertCanonicalRegularFile(picked);
-    const json = readRegularFileBounded(path, maxBytes, { noFollow: true }).toString("utf8");
+    const json = readRegularFileBounded(path, maxBytes, { noFollow: true, noFollowAncestors: true }).toString("utf8");
     const tracks = trackCount(json);
     const stat = lstatSync(path);
     if (!stat.isFile()) throw new Error(`${basename(path)}: not a regular file`);
@@ -489,7 +489,11 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     save,
     saveNow,
     openPath,
-    open: (id: unknown): OpenedProject => openPath(recordFor(id).path),
+    open(id: unknown): OpenedProject {
+      const record = recordFor(id);
+      assertCanonicalParentDir(record.path);
+      return openPath(record.path);
+    },
 
     /** A copy of the open project was written to a chosen file. Reopening it brings the same chats back. */
     noteCopy(picked: string, chat: unknown, open: unknown) {
@@ -511,6 +515,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
       } catch { /* The folder went away; the others still show. */ }
       const found = [...paths].flatMap((path) => {
         try {
+          assertCanonicalParentDir(path);
           const stat = lstatSync(path);
           return stat.isFile() ? [{ path, modifiedAt: stat.mtimeMs, size: stat.size }] : [];
         } catch { return []; }

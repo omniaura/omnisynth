@@ -183,6 +183,9 @@ if (app.isPackaged) app.commandLine.removeSwitch("user-data-dir");
 // on POSIX, while Windows pins PATH/SystemRoot/ComSpec/USERPROFILE/APPDATA/PATHEXT to trusted roots.
 if (app.isPackaged && !cliMode && !qaConsentAllowed && process.platform !== "win32") {
   process.env.PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
+  delete process.env.HOME;
+  const trustedHome = resolveTrustedUserHome({ fallbackHome: "" });
+  if (trustedHome) process.env.HOME = trustedHome;
 } else if (app.isPackaged && !cliMode && !qaConsentAllowed && process.platform === "win32") {
   hardenPackagedWindowsEnv(process.env);
 }

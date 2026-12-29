@@ -340,5 +340,14 @@ test("security: post-open ancestor symlink swap blocks saves, temp creation, and
   const restored = store.version(opened.id, versionsBefore[0].version);
   assert.equal(JSON.parse(restored).name, "SharedSong");
   assert.equal(readFileSync(victimDecoy, "utf8"), "DO_NOT_OVERWRITE");
+
+  // Even when the symlink target contains a valid v3 project, open(id) must refuse the swapped
+  // ancestor symlink (preventing canonical path re-binding + subsequent overwrite) and list() must hide it.
+  const victimProject = song("VictimSecret", ["bass"]);
+  writeFileSync(victimDecoy, victimProject);
+  assert.equal(store.list().some((item) => item.id === opened.id), false, "list() must exclude entries whose ancestor became a symlink");
+  assert.throws(() => store.open(opened.id), /symlinked ancestor/i, "open(id) must reject post-open ancestor symlink swaps");
+  await assert.rejects(store.save(save("Overwritten", ["kick"], opened.id)), /symlinked ancestor/i);
+  assert.equal(readFileSync(victimDecoy, "utf8"), victimProject, "victim project must remain untouched after rejected open/save");
   void folder;
 });

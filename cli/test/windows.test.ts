@@ -321,6 +321,8 @@ test("resolveTrustedWindowsSystemRoot rejects poisoned SystemRoot and windowsSys
       ANTHROPIC_API_KEY: "sk-ant-" + "secret",
       DITTO_API_KEY: "dt_" + "secret",
       APPDATA: "C:\\Users\\Alice\\AppData\\Roaming",
+      HOMEDRIVE: "Z:",
+      HOMEPATH: "\\attacker",
     },
     "C:\\Windows",
   );
@@ -330,6 +332,8 @@ test("resolveTrustedWindowsSystemRoot rejects poisoned SystemRoot and windowsSys
   assert.equal(env.ANTHROPIC_API_KEY, undefined);
   assert.equal(env.DITTO_API_KEY, undefined);
   assert.equal(env.APPDATA, "C:\\Users\\Alice\\AppData\\Roaming");
+  assert.notEqual(env.HOMEDRIVE, "Z:");
+  assert.notEqual(env.HOMEPATH, "\\attacker");
 });
 
 test("Windows QA profile and bridge attachment guards block DOS devices, trailing dots/spaces, drive-relative, UNC, and 8.3 short names", () => {
@@ -422,6 +426,10 @@ test("hardenPackagedWindowsEnv pins Windows PATH/profile/shell vars and sanitize
     USERPROFILE: "C:\\Users\\Public\\evil-home",
     APPDATA: "C:\\Users\\Public\\evil-roaming",
     LOCALAPPDATA: "C:\\Users\\Public\\evil-local",
+    HOME: "C:\\Users\\Public\\evil-posix-home",
+    HOMEDRIVE: "Z:",
+    HOMEPATH: "\\evil-homepath",
+    ProgramData: "C:\\Users\\Public\\evil-programdata",
   };
   hardenPackagedWindowsEnv(poisoned, {
     systemRoot: "C:\\Windows",
@@ -431,6 +439,7 @@ test("hardenPackagedWindowsEnv pins Windows PATH/profile/shell vars and sanitize
   assert.equal(poisoned.Path, undefined);
   assert.equal(poisoned.PSModulePath, undefined);
   assert.equal(poisoned.PathExt, undefined);
+  assert.equal(poisoned.HOME, undefined, "poisoned Windows HOME must be stripped");
   assert.equal(poisoned.SystemRoot, "C:\\Windows");
   assert.equal(poisoned.windir, "C:\\Windows");
   assert.equal(poisoned.ComSpec, "C:\\Windows\\System32\\cmd.exe");
@@ -438,6 +447,9 @@ test("hardenPackagedWindowsEnv pins Windows PATH/profile/shell vars and sanitize
   assert.equal(poisoned.USERPROFILE, "C:\\Users\\Alice");
   assert.equal(poisoned.APPDATA, "C:\\Users\\Alice\\AppData\\Roaming");
   assert.equal(poisoned.LOCALAPPDATA, "C:\\Users\\Alice\\AppData\\Local");
+  assert.equal(poisoned.HOMEDRIVE, "C:");
+  assert.equal(poisoned.HOMEPATH, "\\Users\\Alice");
+  assert.equal(poisoned.ProgramData, "C:\\ProgramData");
   assert.ok(poisoned.PATH && !poisoned.PATH.includes("Public\\evil"), "poisoned PATH entry must be stripped");
   assert.ok(poisoned.PATH?.includes("C:\\Windows\\System32"));
   assert.ok(poisoned.PATH?.includes("C:\\Users\\Alice\\.local\\bin"));
@@ -449,9 +461,13 @@ test("hardenPackagedWindowsEnv pins Windows PATH/profile/shell vars and sanitize
   assert.equal(mixed.opencode_disable_claude_code, undefined);
   assert.equal(mixed.KEEP, "1");
 
-  // Packaged main.ts invokes hardenPackagedWindowsEnv on win32 and providers.ts ignores raw PATHEXT.
+  // Packaged main.ts invokes hardenPackagedWindowsEnv on win32, pins HOME on POSIX, and providers.ts ignores raw PATHEXT.
   const mainSrc = readFileSync(new URL("../../electron/main.ts", import.meta.url), "utf8");
   assert.match(mainSrc, /hardenPackagedWindowsEnv\(process\.env\)/);
+  assert.match(
+    mainSrc,
+    /delete process\.env\.HOME;\s*const trustedHome = resolveTrustedUserHome\(\{\s*fallbackHome:\s*""\s*\}\);\s*if \(trustedHome\) process\.env\.HOME = trustedHome;/,
+  );
   const providersSrc = readFileSync(new URL("../../electron/providers.ts", import.meta.url), "utf8");
   assert.equal(providersSrc.includes("process.env.PATHEXT"), false, "which() must not read untrusted process.env.PATHEXT");
 

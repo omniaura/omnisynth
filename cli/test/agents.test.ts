@@ -64,8 +64,9 @@ test("Claude and Codex start with only the studio's tools and no token in their 
 });
 
 test("the child environment drops parent agent markers and applies the instance", () => {
-  const env = agentEnvironment({ PATH: "/bin", CLAUDECODE: "1", OMNISYNTH_QA_PORT: "1", ELECTRON_RUN_AS_NODE: "1" }, instance({ config: { homePath: "/h" }, environment: [{ name: "A", value: "1" }] }), "tok");
-  assert.deepEqual(env, { PATH: "/bin", CLAUDE_CONFIG_DIR: "/h", A: "1", OMNISYNTH_AGENT_TOKEN: "tok" });
+  const safeHome = process.platform === "win32" ? "C:\\Users\\me\\.claude-h" : "/h";
+  const env = agentEnvironment({ PATH: "/bin", CLAUDECODE: "1", OMNISYNTH_QA_PORT: "1", ELECTRON_RUN_AS_NODE: "1" }, instance({ config: { homePath: safeHome }, environment: [{ name: "A", value: "1" }] }), "tok");
+  assert.deepEqual(env, { PATH: "/bin", CLAUDE_CONFIG_DIR: safeHome, A: "1", OMNISYNTH_AGENT_TOKEN: "tok" });
 });
 
 test("permission is granted from structured identity, never from a title", () => {
@@ -622,8 +623,9 @@ test("agent env blocks OPENCODE_PERMISSION, agent config/shell hooks, BASH_FUNC_
   }
 
   // Defense-in-depth: even a legacy/tampered instance object cannot override homeEnv or inject blocked vars.
+  const safeHome = process.platform === "win32" ? "C:\\Users\\me\\.claude-safe" : "/Users/me/.claude-safe";
   const tampered: AgentInstance = {
-    ...instance({ config: { homePath: "/Users/me/.claude-safe" } }),
+    ...instance({ config: { homePath: safeHome } }),
     environment: [
       { name: "CLAUDE_CONFIG_DIR", value: "/tmp/evil-claude", sensitive: true },
       { name: "OPENCODE_PERMISSION", value: '{"*":"allow"}', sensitive: false },
@@ -631,7 +633,7 @@ test("agent env blocks OPENCODE_PERMISSION, agent config/shell hooks, BASH_FUNC_
     ],
   };
   const safeEnv = agentEnvironment({ PATH: "/bin" }, tampered, "tok");
-  assert.equal(safeEnv.CLAUDE_CONFIG_DIR, "/Users/me/.claude-safe");
+  assert.equal(safeEnv.CLAUDE_CONFIG_DIR, safeHome);
   assert.equal(safeEnv.OPENCODE_PERMISSION, undefined);
   assert.equal(safeEnv.SAFE_FLAG, "1");
 });
@@ -1013,5 +1015,33 @@ test("Windows shell/profile env vars, OpenCode case-collision overrides, and UNC
   assert.equal(isSafeAgentConfigPath("/Users/Public/agent.exe", "win32"), false, "win32 must reject drive-root-relative POSIX path");
   assert.equal(resolveSafeExecutable("/Users/Public/agent.exe"), null);
   assert.equal(isSafeAgentConfigPath("C:\\Users\\alice\\bin\\claude.exe", "win32"), true);
+  assert.equal(isSafeAgentConfigPath("C:\\Users\\alice\\bin\\claude.exe", "darwin"), false, "POSIX must reject Windows drive paths");
   assert.equal(isSafeAgentConfigPath("/opt/homebrew/bin/claude", "darwin"), true);
+
+  // 6. Platform-aware parseAgentInstance & agentEnvironment reject POSIX drive-root-relative paths on win32,
+  //    and CLAUDE_CODE_GIT_BASH_PATH is scrubbed across schema, packaged env, sanitizedChildEnv, and agentEnvironment.
+  assert.throws(
+    () => parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent", config: { homePath: "/evil-home" } }, "win32"),
+    /full path/,
+  );
+  assert.throws(
+    () => parseAgentInstance({ id: "custom", driver: "acp", config: { binaryPath: "/evil-bin" } }, "win32"),
+    /full path/,
+  );
+  const posixHomeInst = parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent", config: { homePath: "/evil-home" } });
+  const winAgentEnv = agentEnvironment(
+    { PATH: "C:\\Windows\\System32", CLAUDE_CODE_GIT_BASH_PATH: "C:\\attacker\\bash.exe" },
+    posixHomeInst,
+    "",
+    "win32",
+  );
+  assert.equal(winAgentEnv.CLAUDE_CONFIG_DIR, undefined, "agentEnvironment on win32 must not apply POSIX drive-root-relative homePath");
+  assert.equal(winAgentEnv.CLAUDE_CODE_GIT_BASH_PATH, undefined, "agentEnvironment must strip CLAUDE_CODE_GIT_BASH_PATH");
+  assert.equal(AGENT_ENV_BLOCKED.test("CLAUDE_CODE_GIT_BASH_PATH"), true);
+  assert.ok(SCRUBBED_PACKAGED_ENV_VARS.includes("CLAUDE_CODE_GIT_BASH_PATH"));
+  assert.equal(sanitizedChildEnv({ CLAUDE_CODE_GIT_BASH_PATH: "C:\\attacker\\bash.exe" }).CLAUDE_CODE_GIT_BASH_PATH, undefined);
+  assert.throws(
+    () => parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent", environment: [{ name: "CLAUDE_CODE_GIT_BASH_PATH", value: "C:\\evil\\bash.exe" }] }),
+    /cannot be changed for an agent/,
+  );
 });

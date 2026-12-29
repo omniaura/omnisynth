@@ -7097,10 +7097,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   };
   const clampSignedSpan = (raw: unknown): number => {
     const n = _Number(raw);
-    if (_isFinite(n) && _MathAbs(n) > maxDim) {
-      return n < 0 ? -maxDim : maxDim;
+    if (!_isFinite(n)) return n;
+    const t = _MathTrunc(n);
+    if (_MathAbs(t) > maxDim) {
+      return t < 0 ? -maxDim : maxDim;
     }
-    return n;
+    return t;
   };
 
   // --- HTMLCanvasElement & OffscreenCanvas dimension + live byte caps ---

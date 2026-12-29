@@ -3445,4 +3445,74 @@ test("Pass 190: validateSong blocks non-array patchFx budget bypass & prototype 
   assert.doesNotMatch(cleanBlock, /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/);
 });
 
+test("safeJsonStringify escapes BiDi/LS/PS controls, listen --save sanitizes heading filename, and createImageBitmap truncates fractional crop spans", async () => {
+  const { safeJsonStringify } = await import("../main.ts");
+  const { spawnSync } = await import("node:child_process");
+  const { pathToFileURL } = await import("node:url");
+
+  // 1. safeJsonStringify escapes BiDi overrides and Unicode line/paragraph separators while preserving JSON round-trip.
+  const payload = {
+    title: "Track\u202efake\u2066\u2069\u061c\u200e\u200f\u2028\u2029\u007f\u009b",
+  };
+  const jsonText = safeJsonStringify(payload);
+  assert.doesNotMatch(jsonText, /[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/);
+  assert.deepEqual(JSON.parse(jsonText), payload);
+
+  // 2. listen --save heading in cli/main.ts sanitizes basename(file), model, and via.
+  const mainSrc = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
+  assert.match(mainSrc, /# Listening notes: \$\{sanitizeCliText\(basename\(file\), 256\)\} \(\$\{sanitizeCliText\(report\.model, 128\)\} via \$\{sanitizeCliText\(report\.via, 64\)\}\)/);
+
+  // 3. createImageBitmap crop guard truncates fractional sw/sh toward zero (WebIDL long) before aspect/budget/SVG checks.
+  const graphicsUrl = pathToFileURL(resolve(process.cwd(), "shared/graphics-budget.ts")).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import { installGraphicsAllocationGuards } from ${JSON.stringify(graphicsUrl)};
+
+    class MockCanvas {
+      constructor(w, h) { this._w = w; this._h = h; }
+      get width() { return this._w; }
+      get height() { return this._h; }
+    }
+    class MockImage {
+      constructor(src) { this._src = src; this._w = 10; this._h = 10; }
+      get naturalWidth() { return this._w; }
+      get naturalHeight() { return this._h; }
+      get width() { return this._w; }
+      get height() { return this._h; }
+      get src() { return this._src; }
+      get currentSrc() { return this._src; }
+    }
+    const calls = [];
+    globalThis.HTMLCanvasElement = MockCanvas;
+    globalThis.HTMLImageElement = MockImage;
+    globalThis.createImageBitmap = async (...args) => {
+      calls.push(args);
+      const sw = Math.trunc(args[3]);
+      const sh = Math.trunc(args[4]);
+      const opts = args[5] || {};
+      const w = opts.resizeWidth ?? Math.round((opts.resizeHeight * sw) / sh);
+      const h = opts.resizeHeight ?? Math.round((opts.resizeWidth * sh) / sw);
+      return { width: w, height: h, close() {} };
+    };
+
+    installGraphicsAllocationGuards();
+    const canvas = new MockCanvas(16, 16);
+    const bm = await createImageBitmap(canvas, 0, 0, 1.999999, 2, { resizeWidth: 4095 });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][3], 1, "fractional sw=1.999999 must truncate to WebIDL long 1 before forwarding");
+    assert.equal(calls[0][4], 2);
+    assert.ok(bm.width <= 2048 && bm.height <= 4096, "clamped output must stay within 4096 maxDim: " + bm.width + "x" + bm.height);
+    bm.close();
+
+    const svgImg = new MockImage("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'/>");
+    assert.throws(
+      () => createImageBitmap(svgImg, 0, 0, 1.999999, 1.999999, { resizeWidth: 127 }),
+      /SVG magnification scale exceeds safety limit/i,
+      "fractional sw/sh=1.999999 must truncate to 1 so 127x SVG magnification is rejected (>64x)",
+    );
+  `;
+  const res = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+  assert.equal(res.status, 0, `createImageBitmap fractional-span probe failed:\n${res.stderr}\n${res.stdout}`);
+});
+
 

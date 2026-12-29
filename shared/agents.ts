@@ -74,7 +74,7 @@ const ID = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 const MODEL_NAME = /^[a-zA-Z0-9][\w./:@+\[\]-]{0,255}$/;
 const ENV_NAME = /^[a-zA-Z_][a-zA-Z0-9_]{0,127}$/;
 /** Variables that change what code a child process loads, weaken TLS, or redirect hooks/temp dirs/proxies rather than configure the agent. */
-export const AGENT_ENV_BLOCKED = /^(?:DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|BASHOPTS|BASH_FUNC_.*|ENV|ZDOTDIR|CDPATH|SHELL|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|COMSPEC|PATHEXT|PSMODULEPATH|USERPROFILE|APPDATA|LOCALAPPDATA|HOMEDRIVE|HOMEPATH|SYSTEMROOT|WINDIR|PROGRAMDATA|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|TMPDIR|TEMP|TMP|XDG_(?:CONFIG_HOME|DATA_HOME|CONFIG_DIRS|DATA_DIRS|STATE_HOME|CACHE_HOME)|CLAUDE_CONFIG_DIR|CODEX_HOME|CODEX_SQLITE_HOME|CODEX_CA_CERTIFICATE|CODEX_REFRESH_TOKEN_URL_OVERRIDE|CODEX_EXEC_SERVER_URL|CODEX_OSS_BASE_URL|CODEX_URL|CLAUDE_CODE_(?:SHELL(?:_PREFIX|_LAUNCHER_SCRIPT)?|TMPDIR|EXTRA_BODY|MANAGED_SETTINGS_PATH|PLUGIN_DIRS|PLUGIN_SEED_DIR|REMOTE_MCP_CONFIG|REMOTE_SETTINGS_PATH|HOST_OWNED_CONFIG_DIR|DIAGNOSTICS_FILE|CLIENT_CERT|CLIENT_KEY|CERT_STORE|ENABLE_TELEMETRY|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY)|CLAUDE_SETTINGS_PATH|CLAUDE_ENV_FILE|ANTHROPIC_(?:CONFIG_DIR|CUSTOM_HEADERS|BEDROCK_BASE_URL|FOUNDRY_BASE_URL|AWS_BASE_URL)|AGY_CA_CERT|ANTIGRAVITY_(?:PLUGIN_CLI_CONFIG_DIR|EXECUTABLE_DATA_DIR|SIDECAR_APP_DATA_DIR)|GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES|GOOGLE_APPLICATION_CREDENTIALS|OPENCODE_(?:PERMISSION|CONFIG(?:_CONTENT|_DIR)?|DB|FLAGS|DISABLE_CLAUDE_CODE(?:_SKILLS|_PROMPT)?)|OTEL_.*|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|ELECTRON_.*|PATH|HOME|OMNISYNTH_.*)$/i;
+export const AGENT_ENV_BLOCKED = /^(?:DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|BASHOPTS|BASH_FUNC_.*|ENV|ZDOTDIR|CDPATH|SHELL|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|COMSPEC|PATHEXT|PSMODULEPATH|USERPROFILE|APPDATA|LOCALAPPDATA|HOMEDRIVE|HOMEPATH|SYSTEMROOT|WINDIR|PROGRAMDATA|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|TMPDIR|TEMP|TMP|XDG_(?:CONFIG_HOME|DATA_HOME|CONFIG_DIRS|DATA_DIRS|STATE_HOME|CACHE_HOME)|CLAUDE_CONFIG_DIR|CODEX_HOME|CODEX_SQLITE_HOME|CODEX_CA_CERTIFICATE|CODEX_REFRESH_TOKEN_URL_OVERRIDE|CODEX_EXEC_SERVER_URL|CODEX_OSS_BASE_URL|CODEX_URL|CLAUDE_CODE_(?:SHELL(?:_PREFIX|_LAUNCHER_SCRIPT)?|GIT_BASH_PATH|TMPDIR|EXTRA_BODY|MANAGED_SETTINGS_PATH|PLUGIN_DIRS|PLUGIN_SEED_DIR|REMOTE_MCP_CONFIG|REMOTE_SETTINGS_PATH|HOST_OWNED_CONFIG_DIR|DIAGNOSTICS_FILE|CLIENT_CERT|CLIENT_KEY|CERT_STORE|ENABLE_TELEMETRY|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY)|CLAUDE_SETTINGS_PATH|CLAUDE_ENV_FILE|ANTHROPIC_(?:CONFIG_DIR|CUSTOM_HEADERS|BEDROCK_BASE_URL|FOUNDRY_BASE_URL|AWS_BASE_URL)|AGY_CA_CERT|ANTIGRAVITY_(?:PLUGIN_CLI_CONFIG_DIR|EXECUTABLE_DATA_DIR|SIDECAR_APP_DATA_DIR)|GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES|GOOGLE_APPLICATION_CREDENTIALS|OPENCODE_(?:PERMISSION|CONFIG(?:_CONTENT|_DIR)?|DB|FLAGS|DISABLE_CLAUDE_CODE(?:_SKILLS|_PROMPT)?)|OTEL_.*|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|ELECTRON_.*|PATH|HOME|OMNISYNTH_.*)$/i;
 const ENV_BLOCKED = AGENT_ENV_BLOCKED;
 const WINDOWS_RESERVED_SEGMENT_RE = /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$)(?:\.|$)/i;
 
@@ -91,6 +91,8 @@ export function isSafeAgentConfigPath(raw: string, platform?: string): boolean {
   const isPosixAbs = raw.startsWith("/");
   if (platform === "win32") {
     if (!isWindowsDrive) return false;
+  } else if (platform) {
+    if (!isPosixAbs) return false;
   } else if (!isPosixAbs && !isWindowsDrive) {
     return false;
   }
@@ -138,7 +140,7 @@ function text(value: unknown, field: string, max = MAX_TEXT): string {
 }
 
 /** Validate one instance from storage or Settings. Throws with a message the person can act on. */
-export function parseAgentInstance(raw: unknown): AgentInstance {
+export function parseAgentInstance(raw: unknown, platform?: string): AgentInstance {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Provider settings must be an object");
   const value = raw as Record<string, unknown>;
   if (!isAgentInstanceId(value.id)) throw new Error("Provider id must start with a letter and use letters, numbers, - or _");
@@ -146,8 +148,8 @@ export function parseAgentInstance(raw: unknown): AgentInstance {
   const rawConfig = value.config && typeof value.config === "object" && !Array.isArray(value.config) ? value.config as Record<string, unknown> : {};
   const binaryPath = text(rawConfig.binaryPath, "Program path");
   const homePath = text(rawConfig.homePath, "Settings folder");
-  if (binaryPath && !isSafeAgentConfigPath(binaryPath)) throw new Error("Program path must be a full path, such as /opt/homebrew/bin/claude");
-  if (homePath && !isSafeAgentConfigPath(homePath)) throw new Error("Settings folder must be a full path");
+  if (binaryPath && !isSafeAgentConfigPath(binaryPath, platform)) throw new Error("Program path must be a full path, such as /opt/homebrew/bin/claude");
+  if (homePath && !isSafeAgentConfigPath(homePath, platform)) throw new Error("Settings folder must be a full path");
   if (value.driver === "acp" && !binaryPath) throw new Error("A custom agent needs a program path");
   const args = rawConfig.commandArgs === undefined ? [] : rawConfig.commandArgs;
   if (!Array.isArray(args) || args.length > MAX_ARGS) throw new Error(`Arguments must be a list of at most ${MAX_ARGS}`);

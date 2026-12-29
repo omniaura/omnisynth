@@ -340,10 +340,10 @@ class Fail extends Error {
   }
 }
 
-/** Escape DEL and 8-bit C1 controls (`U+007F–U+009F`) so `--json` stdout cannot inject 8-bit CSI/OSC sequences. */
-function safeJsonStringify(value: unknown): string {
+/** Escape DEL, 8-bit C1 controls, Unicode BiDi overrides, and LS/PS line separators in `--json` stdout. */
+export function safeJsonStringify(value: unknown): string {
   return JSON.stringify(value, null, 2).replace(
-    /[\u007f-\u009f]/g,
+    /[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,
     (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
   );
 }
@@ -915,7 +915,7 @@ async function run(argv: string[]): Promise<number> {
         else clips.push(compareClip);
       }
       const report = await listen({ file, durationSec: Math.min(dur, maxSeconds), clips, brief: str(flags, "brief"), focus, model: str(flags, "model"), via, keyFile, log });
-      if (str(flags, "save")) writeOutputFileAtomic(resolve(str(flags, "save")!), `# Listening notes: ${basename(file)} (${report.model} via ${report.via})\n\n${formatListen(report)}\n`);
+      if (str(flags, "save")) writeOutputFileAtomic(resolve(str(flags, "save")!), `# Listening notes: ${sanitizeCliText(basename(file), 256)} (${sanitizeCliText(report.model, 128)} via ${sanitizeCliText(report.via, 64)})\n\n${formatListen(report)}\n`);
       out(json, report, () => formatListen(report));
       return 0;
     }

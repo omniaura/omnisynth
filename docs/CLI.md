@@ -281,6 +281,13 @@ stale discovery file was found.
 ```sh
 omnisynth status --json
 omnisynth call set_bpm --args '{"bpm": 112}'
+omnisynth call play
+omnisynth call pause                                    # keeps the playhead; stop goes back to the start
+omnisynth call seek --args '{"bar": 9}'                 # or {"bar": 9, "beat": 3}, or {"by_bars": -1}
+omnisynth call set_loop --args '{"on": true, "start_bar": 5, "end_bar": 8}'
+omnisynth call set_metronome --args '{"on": true}'
+omnisynth call set_master_volume --args '{"db": -3}'    # saved with the song and used in renders
+omnisynth call duplicate_track --args '{"id": "bass"}'
 omnisynth call set_key --args '{"key": "D", "scale": "maqam_bayati"}'
 omnisynth call set_tuning --args '{"system": "24-edo", "a4Hz": 442}'
 omnisynth call inspect_tuning

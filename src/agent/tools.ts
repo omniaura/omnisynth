@@ -25,6 +25,8 @@ import { titleSong } from "../lib/song-title";
 import { store } from "../stores/app";
 import { maxLink, parseProjectLink } from "../../shared/project";
 import { errorMessage } from "../../shared/errors";
+import { formatPlace } from "../../shared/transport";
+import { stopPlayback } from "../lib/transport";
 
 /** Key roots in the spelling normalizeNote produces. */
 const KEY_ROOTS = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"];
@@ -277,6 +279,7 @@ export function toolDefinitions(): ChatToolDefinition[] {
       ["id"],
     ),
     def("remove_track", "Remove a track.", { id: { type: "string" } }, ["id"]),
+    def("duplicate_track", "Copy a track with its sound, effects, rules and what it plays in every section. The copy goes right below it.", { id: { type: "string" } }, ["id"]),
     def("mute_track", "Mute or unmute a track.", { id: { type: "string" }, muted: { type: "boolean" } }, ["id", "muted"]),
 
     // --- Sound design ---
@@ -485,8 +488,12 @@ export function toolDefinitions(): ChatToolDefinition[] {
     def("set_view", "Switch between the studio UI and the full-screen visualizer (hides mixer/composer).", { view: { type: "string", enum: ["studio", "visualizer"] } }, ["view"]),
 
     // --- Transport / persistence ---
-    def("play", "Start playback.", {}),
-    def("stop", "Stop playback.", {}),
+    def("play", "Play from the playhead.", {}),
+    def("pause", "Stop playback and keep the playhead where it is, so play carries on from there. Tone songs only.", {}),
+    def("stop", "Stop playback, finish any take, and return to the start of the song (or of the loop when it is on).", {}),
+    def("seek", "Move the playhead of a Tone song, playing or not: to a bar, or by a number of bars.", { bar: { type: "number", description: "bar number counted from 1" }, beat: { type: "number", description: "quarter-note beat inside that bar, counted from 1 (default 1)" }, by_bars: { type: "integer", description: "instead of bar: bars to move, e.g. -1 or 4" } }),
+    def("set_loop", "Repeat a range of bars while a Tone song plays. It does not change the song or exports. Without bars it uses the last range, or the current section.", { on: { type: "boolean" }, start_bar: { type: "integer", description: "first bar, counted from 1" }, end_bar: { type: "integer", description: "last bar, included" } }, ["on"]),
+    def("set_master_volume", "Set the level of the whole song in dB: 0 is normal, -60 to 5.4. Saved with the song and used in exports.", { db: { type: "number" } }, ["db"]),
     def("new_project", "Start an empty project. The current one stays saved in its own file. Pass confirm=true; requires user approval in the desktop window.", { confirm: { type: "boolean" } }, ["confirm"]),
     def("get_project", "Return the editable .omnisynth project JSON.", {}),
     def("project_link", "Make an editable snapshot URL. Default is offline. Set managed=true and confirm=true only on explicit request to publish under the user’s Ditto handle; requires user approval in the desktop window. Publishing a song again updates its page and keeps the link.", { managed: { type: "boolean" }, confirm: { type: "boolean" }, page: { type: "string", maxLength: 128, description: "Only when a previous call asked for it: the id of the page to replace, or \"new\" for a new page and link" } }),
@@ -658,8 +665,12 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     return "Playing.";
   }
   if (name === "stop") {
-    await strudel.stop();
+    await stopPlayback();
     return "Stopped.";
+  }
+  if (name === "pause" || name === "seek" || name === "set_loop") {
+    if (strudel.selected() === "strudel") return `Error: ${name} works on Tone songs. Strudel code always plays from its start; use play and stop.`;
+    return moveTransport(name, args);
   }
   if (["get_project", "new_project", "project_link", "import_project_link"].includes(name)) {
     const projects = await import("../lib/projects");
@@ -732,6 +743,32 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
   return TONE_EDITS.has(name) ? editTone(apply) : apply();
 }
 
+async function moveTransport(name: "pause" | "seek" | "set_loop", args: Record<string, unknown>): Promise<string> {
+  const total = engine.totalSongBars();
+  if (name === "pause") {
+    await strudel.pause();
+    return `Paused at bar ${formatPlace(engine.place())}.`;
+  }
+  if (name === "seek") {
+    const [bar, beat, by] = [argNum(args, "bar"), argNum(args, "beat") ?? 1, argNum(args, "by_bars")];
+    if ((bar === undefined) === (by === undefined)) return "Error: give bar or by_bars.";
+    if (by !== undefined) {
+      if (!Number.isInteger(by)) return "Error: by_bars must be a whole number.";
+      engine.locateBar(engine.place().bar + by);
+    } else {
+      if (!Number.isInteger(bar) || bar! < 1 || bar! > total) return `Error: bar must be a whole number from 1 to ${total}.`;
+      const { start, beats } = engine.barSpan(bar! - 1);
+      if (!(beat >= 1 && beat < beats + 1)) return `Error: beat must be at least 1 and less than ${beats + 1} in that bar.`;
+      engine.locate(start + beat - 1);
+    }
+    return `Playhead at bar ${formatPlace(engine.place())} of ${total}.`;
+  }
+  if (typeof args.on !== "boolean") return "Error: on must be true or false.";
+  const start = argNum(args, "start_bar"), end = argNum(args, "end_bar");
+  const loop = engine.setLoop(args.on, start === undefined ? undefined : start - 1, end);
+  return loop.on ? `Looping bars ${loop.start + 1} to ${loop.end}.` : "Loop off.";
+}
+
 async function recordAudio(args: Record<string, unknown>): Promise<string> {
   const wanted = typeof args.microphone === "string" ? args.microphone.trim().toLowerCase() : "";
   const inputs = wanted ? await listInputs() : [];
@@ -741,7 +778,7 @@ async function recordAudio(args: Record<string, unknown>): Promise<string> {
   if (wanted && !device) return "Error: no microphone with that name. Call list_microphones.";
   const requested = typeof args.track_id === "string" && args.track_id ? args.track_id : undefined;
   if (requested && !engine.deck.tracks.some((track) => track.id === requested)) return `Error: no recorded track "${requested}"`;
-  await strudel.select("tone");
+  if (strudel.selected() !== "tone") await strudel.select("tone");
   const id = requested ?? engine.deck.tracks[0]?.id ?? editTone(() => engine.deck.add()).id;
   const bars = Math.max(0, Math.min(4, argNum(args, "count_in_bars") ?? 1));
   await engine.init();
@@ -775,7 +812,7 @@ const TONE_EDITS = new Set([
   "automate_param", "add_modulation", "remove_modulation", "set_macro", "create_section",
   "update_section", "set_section_pattern", "arrange_parts", "set_arrangement", "mutate_pattern", "set_evolution",
   "evolve_now", "clear_evolution", "use_patch", "apply_template",
-  "add_audio_track", "update_audio_track", "remove_audio_track",
+  "add_audio_track", "update_audio_track", "remove_audio_track", "duplicate_track", "set_master_volume",
 ]);
 
 /** Check the whole plan before touching anything, so a typo cannot leave a song half arranged. */
@@ -1005,6 +1042,15 @@ function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext
       engine.setArrangement(raw.map(String));
       return `Arrangement: ${engine.arrangement.join(" → ")}.`;
     }
+    case "duplicate_track": {
+      const copy = engine.duplicateTrack(String(args.id));
+      return `Copied "${args.id}" to "${copy.id}".`;
+    }
+    case "set_master_volume": {
+      const db = argNum(args, "db");
+      if (db === undefined) return "Error: db must be a number.";
+      return `Master volume ${engine.setMasterVolume(db).toFixed(1)} dB.`;
+    }
     case "jump_to_section":
       engine.jumpToSection(String(args.section_id));
       return `Now in ${args.section_id}.`;
@@ -1203,6 +1249,9 @@ export function compactState(state: SongState): Record<string, unknown> {
     tuning: tuningLabel(state.tuning),
     playing: state.isPlaying,
     bar: state.totalBars,
+    playhead: formatPlace(engine.place()),
+    loop: state.loop ? `bars ${state.loop.start + 1}-${state.loop.end} ${state.loop.on ? "on" : "off"}` : undefined,
+    masterVolume: state.masterVolume || undefined,
     tracks: state.tracks.map((t) => ({
       id: t.id,
       instrument: t.instrument,
@@ -1216,6 +1265,7 @@ export function compactState(state: SongState): Record<string, unknown> {
     })),
     recordedTracks: state.audioTracks.length ? state.audioTracks.map((t) => ({ id: t.id, name: t.name, volume: t.volume, muted: t.muted || undefined, solo: t.solo || undefined, takes: t.clips.map((c) => `beat ${c.start.toFixed(1)}, ${c.duration.toFixed(1)}s`) })) : undefined,
     recording: state.recording ?? undefined,
+    metronome: state.metronome || undefined,
     sections: state.sections.map((s) => `${s.id}(${s.bars}${s.timeSignature ? ` ${s.timeSignature.join("/")}` : ""}${s.bpm ? ` ${s.bpm}bpm` : ""})`),
     arrangement: state.arrangement,
     currentSection: state.currentSection,

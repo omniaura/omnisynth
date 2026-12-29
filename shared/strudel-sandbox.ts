@@ -5668,10 +5668,16 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     const keys = _ReflectOwnKeys(proto);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
-      if (overrideSafe && _ReflectApply(_SetHas, overrideSafe, [k])) {
-        lockOverrideSafeDescriptor(proto, k, lockedProtos);
-      } else {
-        lockBuiltinDescriptor(proto, k, { skipProtos: lockedProtos });
+      try {
+        if (overrideSafe && _ReflectApply(_SetHas, overrideSafe, [k])) {
+          lockOverrideSafeDescriptor(proto, k, lockedProtos);
+        } else {
+          lockBuiltinDescriptor(proto, k, { skipProtos: lockedProtos });
+        }
+      } catch (error) {
+        // WebKit refuses every property definition on `WindowProperties`, for untrusted code too,
+        // so there is nothing to lock. Anything else that cannot be locked still stops the sandbox.
+        if (_ObjectGetOwnPropertyDescriptor(proto, Symbol.toStringTag)?.value !== "WindowProperties") throw error;
       }
     }
     try {

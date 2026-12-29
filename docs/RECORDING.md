@@ -1,8 +1,9 @@
 # Recording
 
-**Simple view:** press **Sing or rap over it**. **Studio:** press **Record** in
-the timeline. You hear one bar of clicks, then the song plays while you record.
-Press **Stop recording** when you are done. Undo removes the take.
+**Simple view:** press **Sing or rap over it**. **Studio:** press the red
+record button in the top bar, or **R**. You hear one bar of clicks, then the song
+plays from the playhead while you record. Press it again when you are done, and the
+playhead goes back to where the take began. Undo removes the take.
 
 - **Microphone** lists every input your computer sees, including wireless receivers and
   audio interfaces. macOS asks for permission the first time. On Windows, allow
@@ -12,8 +13,8 @@ Press **Stop recording** when you are done. Undo removes the take.
 - A take longer than the song keeps the beat looping underneath.
 - If the microphone disconnects, everything up to that point is kept.
 - Each voice track has mute, solo, volume and a name. In Studio you can add more
-  tracks, turn on the metronome, or hear yourself through the speakers.
-- Click a section name to start from there.
+  tracks, turn on the metronome in the top bar, or hear yourself through the speakers.
+- Click the ruler above the tracks to start from that bar. A loop is ignored during a take.
 
 The metronome and count-in are never part of the song. The microphone is only on
 during a take, or while **Hear myself** is on.

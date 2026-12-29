@@ -270,14 +270,14 @@ export function installBridgeHandlers(): () => void {
           if (externalGeneratePending > 0 || store.running() !== "idle") {
             throw new Error("OmniSynth is generating; tool calls are accepted when the current run finishes.");
           }
-          await engine.init();
           const toolName = call.name ?? "";
           const toolArgs = (call.args as Record<string, unknown>) ?? {};
           // Name the file or version in the prompt, not only its id.
           const chosen = toolName === "open_project" ? toolArgs.id : toolName === "restore_project_version" ? toolArgs.version : undefined;
           const target = toolArgs.confirm === true && typeof chosen === "string" && chosen.trim()
             ? await (await import("./project-files")).describeTarget(toolName, chosen) : undefined;
-          // Re-check after awaiting so a concurrent `generate()` that started
+          await engine.init();
+          // Re-check after awaiting `engine.init()` so a concurrent `generate()` that started
           // during initialization is never overlapped by an unserialized `evaluate_strudel`.
           if (externalGeneratePending > 0 || store.running() !== "idle") {
             throw new Error("OmniSynth is generating; tool calls are accepted when the current run finishes.");

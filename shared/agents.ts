@@ -81,9 +81,9 @@ const WINDOWS_RESERVED_SEGMENT_RE = /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00
 /**
  * Validate a configured agent `binaryPath` or `homePath`. Rejects UNC/device paths (`//`, `/\`, `\\`,
  * `\\?\`, `\\.\`), traversal (`..`), backslash root-relative paths, NTFS ADS/reserved DOS device
- * names on Windows-style paths, and POSIX `/` drive-root-relative paths when running on Windows.
+ * names on Windows-style paths, and (when `platform === "win32"`) POSIX `/` drive-root-relative paths.
  */
-export function isSafeAgentConfigPath(raw: string, platform: string = typeof process !== "undefined" ? process.platform : ""): boolean {
+export function isSafeAgentConfigPath(raw: string, platform?: string): boolean {
   if (!raw) return false;
   // Never allow UNC shares, device/extended prefixes, or backslash root-relative paths on any platform.
   if (/^[/\\]{2}|^\\/.test(raw)) return false;

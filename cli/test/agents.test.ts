@@ -1011,6 +1011,7 @@ test("Windows shell/profile env vars, OpenCode case-collision overrides, and UNC
     assert.equal(resolveSafeExecutable(badPath), null, `resolveSafeExecutable must reject ${badPath}`);
   }
   assert.equal(isSafeAgentConfigPath("/Users/Public/agent.exe", "win32"), false, "win32 must reject drive-root-relative POSIX path");
+  assert.equal(resolveSafeExecutable("/Users/Public/agent.exe"), null);
   assert.equal(isSafeAgentConfigPath("C:\\Users\\alice\\bin\\claude.exe", "win32"), true);
   assert.equal(isSafeAgentConfigPath("/opt/homebrew/bin/claude", "darwin"), true);
 });

@@ -114,7 +114,9 @@ export function agentEnvironment(base: NodeJS.ProcessEnv, instance: AgentInstanc
     setEnvCaseInsensitive(env, name, value);
   }
   const home = DRIVER_INFO[instance.driver].homeEnv;
-  if (home && instance.config.homePath) setEnvCaseInsensitive(env, home, instance.config.homePath);
+  if (home && instance.config.homePath && isSafeAgentConfigPath(instance.config.homePath)) {
+    setEnvCaseInsensitive(env, home, instance.config.homePath);
+  }
   if (instance.driver === "opencode") {
     // Lock down OpenCode v1 (OPENCODE_PERMISSION) and v2 (OPENCODE_CONFIG_CONTENT) so built-in
     // shell/file/web/plugin/skill/integration tools cannot auto-execute outside OmniSynth's MCP server.
@@ -545,6 +547,9 @@ export async function removeWorkDir(dir: string, child?: ChildProcessWithoutNull
 export async function runAgent(launch: AgentLaunch): Promise<string> {
   if (launch.signal.aborted) throw new Error("cancelled");
   validatedModel(launch.request.model);
+  if (launch.instance.config.homePath && !isSafeAgentConfigPath(launch.instance.config.homePath, process.platform)) {
+    throw new Error("Settings folder must be a full path.");
+  }
   const dir = mkdtempSync(join(launch.workDirBase || tmpdir(), "omnisynth-agent-"));
   if (process.platform !== "win32") chmodSync(dir, 0o700);
   let child: ChildProcessWithoutNullStreams | undefined;

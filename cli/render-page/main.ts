@@ -71,6 +71,7 @@ import {
   resetStrudelSoundMapLoadQueue,
   sealFunctionObject,
   resetStrudelSoundMapToBaseline,
+  runWithStrudelHostFetch,
   sanitizeStrudelHapValue,
   wrapStrudelAliasBank,
   wrapStrudelSamples,
@@ -1418,6 +1419,7 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
   // Soundfont zones that do not decode are played from another font variant by render; say so here.
   if (fontChecks.size && !truncatedByEventCap) {
     evalActive = true;
+    hostAudioRenderActive = true;
     try {
       const ac = new _OfflineAudioContext(1, 128, 44100);
       for (const { name, note, n } of fontChecks.values()) {
@@ -1425,12 +1427,13 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
         const font = fonts[positiveIndex(n, fonts.length)];
         if (!font || note === undefined) continue;
         try {
-          await soundfonts.getFontBufferSource(font, { note }, ac);
+          await runWithStrudelHostFetch(() => soundfonts.getFontBufferSource(font, { note }, ac));
         } catch {
           warnings.push(`${name} note ${String(note)} does not decode in font variant n=${n} (${font}); render plays it from the next font variant (set .n() to choose one)`);
         }
       }
     } finally {
+      hostAudioRenderActive = false;
       evalActive = false;
     }
   }

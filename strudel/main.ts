@@ -1406,18 +1406,18 @@ function installEvalTimers(): void {
         } finally {
           if (isSettling) {
             scopedListeners.resetEpoch();
-            if (!startSoundActive) detachStartSoundButton();
             closeUntrustedAudioContexts();
             graphicsGuards.revokeTrackedBlobUrls();
+            if (!startSoundActive) detachStartSoundButton();
             evalReverbGenerations = 0;
             // Also prune any effects created by immediate async promise continuations resumed by `cb`.
             _ReflectApply(_PromiseThen, _PromiseResolve(), [
               () => {
                 if (settlingEvalEpoch === ownerEpoch && activeEvalTicket === null) {
                   scopedListeners.resetEpoch();
-                  if (!startSoundActive) detachStartSoundButton();
                   closeUntrustedAudioContexts();
                   graphicsGuards.revokeTrackedBlobUrls();
+                  if (!startSoundActive) detachStartSoundButton();
                   evalReverbGenerations = 0;
                 }
               },

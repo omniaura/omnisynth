@@ -26,6 +26,10 @@ export type Send = (url: string, init?: RequestInit) => Promise<Response>;
 type Store = Pick<Storage, "getItem" | "setItem" | "key" | "length">;
 
 const validId = (id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id);
+function requireId(id: unknown, message = "Invalid Ditto Files identifier."): string {
+  if (!validId(id)) throw new Error(message);
+  return id;
+}
 function summary(value: unknown): Summary {
   const item = value as Summary | null;
   if (!item || !validId(item.id) || typeof item.title !== "string" || typeof item.format !== "string") throw new Error("Unexpected answer from Ditto.");
@@ -46,11 +50,17 @@ export function createFiles(send: Send, storage: Store) {
   };
   const ids = (prefix: string) => Array.from({ length: storage.length }, (_, i) => storage.key(i) ?? "")
     .filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length));
-  const kept = (id: string) => read<Kept>(fileKey + id);
+  const kept = (id: string): Kept | undefined => {
+    const value = read<Partial<Kept>>(fileKey + id);
+    if (!value || !validId(value.file) || typeof value.revision !== "number" || !Number.isSafeInteger(value.revision) || value.revision < 1) return undefined;
+    return { file: value.file, revision: value.revision, ...(typeof value.chat === "string" ? { chat: value.chat } : {}) };
+  };
   /** Answers can arrive out of order, so a file's revision only ever goes up. */
   const keep = (id: string, file: string, revision: number, chat?: string) => {
+    requireId(file);
+    const safeRevision = typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 1 ? revision : 1;
     const before = kept(id);
-    put(fileKey + id, { file, revision: before?.file === file ? Math.max(before.revision, revision) : revision, ...(chat ? { chat } : {}) } satisfies Kept);
+    put(fileKey + id, { file, revision: before?.file === file ? Math.max(before.revision, safeRevision) : safeRevision, ...(chat ? { chat } : {}) } satisfies Kept);
   };
 
   async function call(path: string, init: RequestInit & { json?: unknown } = {}, limit = maxBytes): Promise<unknown> {
@@ -81,7 +91,7 @@ export function createFiles(send: Send, storage: Store) {
     const known = kept(id);
     let saved: Summary | undefined, forked = false;
     if (known) {
-      try { saved = summary(await call("/files/" + known.file, { method: "PUT", json: { ...body, ifRevision: known.revision } })); }
+      try { saved = summary(await call("/files/" + requireId(known.file), { method: "PUT", json: { ...body, ifRevision: known.revision } })); }
       catch (error) {
         // Changed in another tab or on another computer: keep both. Deleted: make it again.
         if (!(error instanceof DittoError) || (error.status !== 409 && error.status !== 404)) throw error;
@@ -125,7 +135,7 @@ export function createFiles(send: Send, storage: Store) {
         const json = { title: titled(request.name), format: PROJECT, data: privateProjectData(JSON.parse(request.json)), ifRevision: known.revision };
         if (new TextEncoder().encode(JSON.stringify(json)).length > MAX_CLOSING_BYTES) return;
         // If the page lives on, the next save needs this revision.
-        void queue(request, call("/files/" + known.file, { method: "PUT", json, keepalive: true }).then((value) => {
+        void queue(request, call("/files/" + requireId(known.file), { method: "PUT", json, keepalive: true }).then((value) => {
           keep(request.id, known.file, summary(value).revision ?? known.revision + 1, request.chat ?? known.chat);
         })).catch(() => {});
       } catch { /* The recovery slot has it. */ }
@@ -139,7 +149,7 @@ export function createFiles(send: Send, storage: Store) {
     async open(id: string): Promise<OpenedProject | null> {
       if (!validId(id)) throw new Error("That project is no longer in the list.");
       const known = kept(id);
-      const item = summary(await call("/files/" + (known?.file ?? id)).catch((error) => {
+      const item = summary(await call("/files/" + requireId(known?.file ?? id, "That project is no longer in the list.")).catch((error) => {
         throw error instanceof DittoError && error.status === 404 ? new Error("That project is no longer in your Ditto account.") : error;
       }));
       if (item.format !== PROJECT) throw new Error("Unsupported file.");
@@ -149,9 +159,21 @@ export function createFiles(send: Send, storage: Store) {
     },
     versions: async () => [],
     version: async () => null,
-    page: async (id: string): Promise<ProjectPage | null> => read<ProjectPage>(pageKey + id) ?? null,
-    async setPage(id: string, page: ProjectPage) { put(pageKey + id, page); },
-    pageIds: async () => ids(pageKey).flatMap((id) => read<ProjectPage>(pageKey + id)?.shareId ?? []),
+    page: async (id: string): Promise<ProjectPage | null> => {
+      const stored = read<Partial<ProjectPage>>(pageKey + id);
+      if (!stored || !validId(stored.shareId) || typeof stored.handle !== "string" || typeof stored.title !== "string" ||
+          typeof stored.at !== "number" || !Number.isFinite(stored.at) || typeof stored.content !== "string" ||
+          (stored.revision !== undefined && (typeof stored.revision !== "number" || !Number.isSafeInteger(stored.revision) || stored.revision < 1))) return null;
+      return stored as ProjectPage;
+    },
+    async setPage(id: string, page: ProjectPage) {
+      requireId(page.shareId);
+      put(pageKey + id, page);
+    },
+    pageIds: async () => ids(pageKey).flatMap((id) => {
+      const shareId = read<Partial<ProjectPage>>(pageKey + id)?.shareId;
+      return validId(shareId) ? [shareId] : [];
+    }),
   };
 
   /** The account's files and links, for publishing and for Ditto Files. */
@@ -162,12 +184,12 @@ export function createFiles(send: Send, storage: Store) {
     signOut: session.signOut,
     myHandle: async () => session.handle(),
     list,
-    open: async (id) => summary(await call("/files/" + id)),
+    open: async (id) => summary(await call("/files/" + requireId(id))),
     save: async (input) => summary(await call("/files", { method: "POST", json: input })),
     share: async (input) => summary(await call("/shares", { method: "POST", json: { ...input, visibility: "unlisted", allowRemix: true } })),
-    updateShare: async (id, input) => summary(await call("/shares/" + id, { method: "PUT", json: input })),
+    updateShare: async (id, input) => summary(await call("/shares/" + requireId(id), { method: "PUT", json: input })),
     readEdition: readPublicEdition,
-    revoke: async (id) => { await call("/shares/" + id, { method: "DELETE" }); },
+    revoke: async (id) => { await call("/shares/" + requireId(id), { method: "DELETE" }); },
   });
 
   return { projects, artifacts };

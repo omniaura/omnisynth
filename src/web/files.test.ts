@@ -175,5 +175,52 @@ test("the list shows songs and not published pages, and keeps their ids", async 
 
 test("a sign-in only ever returns to a page of this site", () => {
   assert.equal(safeBack("/project/#p=abc"), "/project/#p=abc");
-  for (const bad of ["//evil.example", "/\\evil.example", "https://evil.example", "/callback?code=1", "", null, 7]) assert.equal(safeBack(bad), "/");
+  for (const bad of ["//evil.example", "/\\evil.example", "https://evil.example", "/callback?code=1", "/\t/evil.example", "/\n/evil.example", "", null, 7]) assert.equal(safeBack(bad), "/");
+});
+
+test("Ditto Files API methods reject traversal and malformed identifiers without issuing requests", async () => {
+  const urls: string[] = [];
+  const storage = memory();
+  const { projects, artifacts: makeArtifacts } = createFiles(async (url) => {
+    urls.push(url);
+    return new Response("{}", { status: 200 });
+  }, storage);
+  const artifacts = makeArtifacts({ signedIn: () => true, handle: () => "alice", signOut: () => {} });
+
+  for (const badId of ["../files/victim", "../shares/victim", "../../userinfo", "a/b", "a?x=1", "a#x", "", "x".repeat(129)]) {
+    await assert.rejects(artifacts.open(badId), /Invalid Ditto Files identifier/);
+    await assert.rejects(artifacts.updateShare!(badId, { title: "T", format: PROJECT, data: {} }), /Invalid Ditto Files identifier/);
+    await assert.rejects(artifacts.revoke(badId), /Invalid Ditto Files identifier/);
+    await assert.rejects(projects.open(badId), /no longer in the list/);
+    await assert.rejects(projects.setPage("a", { shareId: badId, handle: "alice", title: "T", at: 1, content: "h" }), /Invalid Ditto Files identifier/);
+  }
+  assert.deepEqual(urls, []);
+});
+
+test("tampered localStorage file and page records cannot cause API path traversal", async () => {
+  const server = ditto(), storage = memory();
+  const { projects } = createFiles(server.send, storage);
+
+  storage.setItem("omnisynth.file.a", JSON.stringify({ file: "../../userinfo", revision: 1 }));
+  storage.setItem("omnisynth.file.b", JSON.stringify({ file: "file-1", revision: 0 }));
+  storage.setItem("omnisynth.page.a", JSON.stringify({ shareId: "../victim", handle: "alice", title: "T", at: 1, content: "h" }));
+  storage.setItem("omnisynth.page.b", JSON.stringify({ shareId: "share_ok-1", handle: "alice", title: "T", at: 1, content: "h", revision: 2 }));
+
+  // Tampered known.file is ignored so saveNow sends nothing and save POSTs a fresh file instead of PUTting ../../userinfo.
+  projects.saveNow(request("a", "Song", 120));
+  assert.deepEqual(server.calls, []);
+  await projects.save(request("a", "Song", 120));
+  assert.deepEqual(server.calls, ["POST"]);
+  assert.equal(await projects.open("a") !== null, true);
+
+  // Tampered known.file with invalid revision is also ignored.
+  projects.saveNow(request("b", "Song B", 120));
+  assert.deepEqual(server.calls, ["POST", "GET file-1"]);
+
+  // Tampered page record is ignored while valid ProjectPage entries (with or without revision) round-trip.
+  assert.equal(await projects.page("a"), null);
+  assert.deepEqual(await projects.pageIds(), ["share_ok-1"]);
+  await projects.setPage("a", { shareId: "share_ok-2", handle: "alice", title: "Song", at: 2, content: "abc" });
+  assert.equal((await projects.page("a"))?.shareId, "share_ok-2");
+  assert.deepEqual((await projects.pageIds()).sort(), ["share_ok-1", "share_ok-2"]);
 });

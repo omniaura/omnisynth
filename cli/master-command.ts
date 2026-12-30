@@ -1,10 +1,10 @@
 /** `omnisynth master` for song files, and for any audio when it comes with a request. */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readSync } from "node:fs";
 import { basename, extname, resolve } from "node:path";
 import { describeMaster, engineerMessages, LIMITS, masterParts, parseMaster, readEngineer, readWords, type MasterPart, type MasterSettings } from "../shared/mastering.ts";
-import { EXPORT_RATE } from "../shared/audio-track.ts";
+import { EXPORT_RATE, MAX_EXPORT_VOICES } from "../shared/audio-track.ts";
 import { sanitizeCliText } from "../shared/sanitize.ts";
-import { decodeAudioFile } from "./analyze.ts";
+import { decodeAudioFile, decodedPcmBytes, maxDecodedBytes } from "./analyze.ts";
 import { ArgError } from "./args.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { loadInput } from "./render.ts";
@@ -40,11 +40,34 @@ const MAX_SETTINGS_BYTES = 256 * 1024;
 
 function readSettings(value: string): MasterSettings {
   let text = value;
-  if (!value.trim().startsWith("{")) {
+  if (value.trim().startsWith("{")) {
+    if (Buffer.byteLength(value, "utf8") > MAX_SETTINGS_BYTES) throw new ArgError("--settings JSON is too large");
+  } else {
     const file = resolve(value);
-    if (!existsSync(file) || !statSync(file).isFile()) throw new ArgError(`--settings expects JSON or a file: ${value}`);
-    if (statSync(file).size > MAX_SETTINGS_BYTES) throw new ArgError("--settings file is too large");
-    text = readFileSync(file, "utf8");
+    let fd: number;
+    try {
+      fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    } catch {
+      throw new ArgError(`--settings expects JSON or a file: ${value}`);
+    }
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) throw new ArgError(`--settings expects JSON or a file: ${value}`);
+      if (st.size > MAX_SETTINGS_BYTES) throw new ArgError("--settings file is too large");
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const buf = Buffer.allocUnsafe(65536);
+      for (;;) {
+        const n = readSync(fd, buf, 0, buf.length, null);
+        if (n === 0) break;
+        total += n;
+        if (total > MAX_SETTINGS_BYTES) throw new ArgError("--settings file is too large");
+        chunks.push(Buffer.from(buf.subarray(0, n)));
+      }
+      text = Buffer.concat(chunks, total).toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
   }
   let raw: unknown;
   try { raw = JSON.parse(text); } catch (error) { throw new ArgError(`--settings is not valid JSON: ${(error as Error).message}`); }
@@ -52,13 +75,28 @@ function readSettings(value: string): MasterSettings {
   return parseMaster(raw);
 }
 
-function readVoice(value: string): Voice {
-  const split = existsSync(resolve(value)) ? -1 : value.lastIndexOf("=");
-  const file = resolve(split < 0 ? value : value.slice(split + 1));
+function splitVoiceSpec(value: string): { name?: string; file: string } {
+  const bare = resolve(value);
+  if (existsSync(bare)) return { file: bare };
+  // Scan `=` left-to-right so paths containing `=` (e.g. `Lead=/dir/a=b/voice-0.wav`) still match the real file.
+  let firstEq = -1;
+  for (let pos = value.indexOf("="); pos >= 0; pos = value.indexOf("=", pos + 1)) {
+    if (firstEq < 0) firstEq = pos;
+    const candidate = resolve(value.slice(pos + 1));
+    if (existsSync(candidate)) return { name: value.slice(0, pos), file: candidate };
+  }
+  if (firstEq >= 0) return { name: value.slice(0, firstEq), file: resolve(value.slice(firstEq + 1)) };
+  return { file: bare };
+}
+
+function readVoice(value: string, maxBytes: number): { voice: Voice; bytes: number } {
+  const spec = splitVoiceSpec(value);
+  const { file } = spec;
   if (!existsSync(file)) throw new ArgError(`no such recording: ${value}`);
-  const { channels, sampleRate } = decodeAudioFile(file, { mode: "normalize" });
+  const { channels, sampleRate } = decodeAudioFile(file, { mode: "normalize", maxBytes });
   if (sampleRate !== EXPORT_RATE) throw new ArgError(`${basename(file)} is ${sampleRate} Hz. Recordings need to be ${EXPORT_RATE} Hz, for example: ffmpeg -i in.wav -ar ${EXPORT_RATE} out.wav`);
-  return { name: split < 0 ? basename(file, extname(file)) : value.slice(0, split).slice(0, 120), channels };
+  const cleanName = (spec.name ?? basename(file, extname(file))).trim().slice(0, 120) || basename(file, extname(file)).slice(0, 120) || "Voice";
+  return { voice: { name: cleanName, channels }, bytes: decodedPcmBytes(channels) };
 }
 
 async function understand(prompts: string[], from: MasterSettings, parts: MasterPart[], model: string | undefined, log: (message: string) => void) {
@@ -97,14 +135,23 @@ export async function runSongMaster(o: {
   if (o.model && o.offline) throw new ArgError("--model needs the network; leave out --offline");
   if (!songFile) for (const [name, given] of [["voice", o.voices.length], ["before", o.before], ["seconds", o.seconds], ["fade-out", o.fade], ["save-settings", o.saveSettings]] as const) if (given) throw new ArgError(`--${name} needs a song file`);
 
+  if (o.lufs !== undefined && !(o.lufs >= LIMITS.lufs[0] && o.lufs <= LIMITS.lufs[1])) throw new ArgError(`--lufs must be between ${LIMITS.lufs.join(" and ")} here`);
+  if (o.voices.length > MAX_EXPORT_VOICES) throw new ArgError(`too many --voice recordings (max ${MAX_EXPORT_VOICES})`);
   let source = "";
   const input = songFile ? loadInput(file, undefined, ({ text }) => { source = text; }) : undefined;
   if (input && input.kind !== "tone") throw new ArgError("songs written in Strudel have no separate parts here. Render the song first, then master the WAV: omnisynth render song.omnisynth --out mix.wav");
   const song = input?.kind === "tone" ? input.song : undefined;
-  const voices = o.plan ? [] : o.voices.map(readVoice);
+  const voices: Voice[] = [];
+  if (!o.plan) {
+    let remainingBytes = maxDecodedBytes();
+    for (const rawVoice of o.voices) {
+      const { voice, bytes } = readVoice(rawVoice, remainingBytes);
+      remainingBytes = Math.max(0, remainingBytes - bytes);
+      voices.push(voice);
+    }
+  }
   const parts = song ? masterParts(song, voices.length ? voices : (song.audioTracks ?? []).map(({ name }) => ({ name }))) : [];
   const start = o.settings !== undefined ? readSettings(o.settings) : parseMaster(song?.mastering);
-  if (o.lufs !== undefined && !(o.lufs >= LIMITS.lufs[0] && o.lufs <= LIMITS.lufs[1])) throw new ArgError(`--lufs must be between ${LIMITS.lufs.join(" and ")} here`);
   const { settings, missed, reply } = await understand(o.prompts, start, parts, o.model, log);
   if (o.lufs !== undefined) Object.assign(settings, parseMaster({ ...settings, lufs: o.lufs }));
   if (!song && settings.parts.length) throw new ArgError(`finished audio has no separate ${settings.parts.map((move) => move.part).join(" or ")} to change. Master the song file instead`);

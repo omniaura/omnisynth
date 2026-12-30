@@ -4,7 +4,7 @@
  * the measured mastering chain. The desktop export and `omnisynth master
  * song.omnisynth` both come through here, so they produce the same file.
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
@@ -146,6 +146,7 @@ export async function masterSong(source: SongFile, options: SongMasterOptions): 
   const { song, hits, punch } = songForMaster(ended, settings);
   const parts = masterParts(source, voices);
   const scratch = mkdtempSync(join(tmpdir(), "omnisynth-master-"));
+  if (process.platform !== "win32") chmodSync(scratch, 0o700);
   let host: RenderHost | undefined;
   const render = async (what: SongFile, name: string): Promise<Float32Array[]> => {
     if (!what.tracks.some((track) => !(track as { muted?: boolean }).muted)) return fit([], frames);

@@ -38,6 +38,7 @@ async function createPrivateWaveWorkDir(): Promise<string> {
 }
 
 let rendering = false;
+let activeJobKind: "master" | "export" | "check" | null = null;
 let activeChild: ChildProcess | null = null;
 let activeTempDir: string | null = null;
 let activeAbort: (() => void) | null = null;
@@ -196,9 +197,10 @@ export async function checkMix(parent: BrowserWindow, raw: unknown): Promise<Mix
   if (parsed?.version !== 3 || !Array.isArray(parsed.tracks)) throw Error("Expected a version 3 project.");
   if (rendering) throw Error("Another export is running.");
   rendering = true;
+  activeJobKind = "check";
   const run = (async () => {
     // Without a folder there is nothing to clean up, but later exports must not stay blocked.
-    const dir = await createPrivateWaveWorkDir().catch((error: unknown) => { rendering = false; throw error; });
+    const dir = await createPrivateWaveWorkDir().catch((error: unknown) => { activeJobKind = null; rendering = false; throw error; });
     activeTempDir = dir;
     let aborted = false;
     const stopped = () => aborted || parent.isDestroyed();
@@ -227,6 +229,7 @@ export async function checkMix(parent: BrowserWindow, raw: unknown): Promise<Mix
       await terminateChildAndWait(leftover);
       if (activeTempDir === dir) activeTempDir = null;
       await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      activeJobKind = null;
       rendering = false;
     }
   })();
@@ -261,6 +264,7 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
   await checking;
   if (rendering) throw Error("Another export is running.");
   rendering = true;
+  activeJobKind = "export";
   try {
     const name = sanitizeSuggestedFilename(request.name, "Song", 80);
     const chosen = (await dialog.showOpenDialog(parent, { properties: ["openDirectory", "createDirectory"], buttonLabel: "Export here", message: "Choose where to put the folder of stems and MIDI" })).filePaths[0];
@@ -350,7 +354,7 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
       // Only ever a folder this export created a moment ago.
       if (made) await rm(made, { recursive: true, force: true });
     }
-  } finally { rendering = false; }
+  } finally { activeJobKind = null; rendering = false; }
 }
 
 /** Past this, only the master itself is sent back to listen to. */
@@ -368,6 +372,7 @@ export async function masterSongFile(parent: BrowserWindow, raw: unknown): Promi
   await checking;
   if (rendering) throw Error("Another export is running.");
   rendering = true;
+  activeJobKind = "master";
   let aborted = false;
   const stopped = () => aborted || parent.isDestroyed();
   const onParentClosed = () => { aborted = true; void terminateChildAndWait(activeChild); };
@@ -388,7 +393,10 @@ export async function masterSongFile(parent: BrowserWindow, raw: unknown): Promi
       const file = join(dir, `voice-${index}.wav`);
       const channels = [voice.left, voice.right].map((side) => Float32Array.from(side, (sample) => sample / 32768));
       await writeFile(file, encodeWav(channels, EXPORT_RATE, 32), { mode: 0o600 });
-      args.push("--voice", `${voice.name}=${file}`);
+      // Inline `--voice=...` prevents track names starting with `-` from being parsed as CLI flags,
+      // and stripping `=`/control characters avoids ambiguous name=path splits.
+      const safeName = voice.name.replace(/[\0\r\n=]+/g, " ").trim().slice(0, 120) || `Voice ${index + 1}`;
+      args.push(`--voice=${safeName}=${file}`);
     }
     const { report } = JSON.parse(await runRenderer(args, dir, stopped, MAX_TOTAL_EXPORT_MS, MAX_TOTAL_EXPORT_MS)) as { report: SongMasterReport };
     if (stopped()) return null;
@@ -411,12 +419,14 @@ export async function masterSongFile(parent: BrowserWindow, raw: unknown): Promi
     await terminateChildAndWait(leftover);
     if (activeTempDir === dir) activeTempDir = null;
     if (dir && !kept) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    activeJobKind = null;
     rendering = false;
   }
 }
 
 /** Stop the master being made. The one before it stays. */
 export async function cancelMaster(): Promise<void> {
+  if (activeJobKind !== "master") return;
   activeAbort?.();
   await terminateChildAndWait(activeChild);
 }
@@ -546,6 +556,7 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
   if (song?.version !== 3 || !Array.isArray(song.tracks)) throw Error("Expected a version 3 project.");
   const useCode = song.strudel?.selected === true;
   rendering = true;
+  activeJobKind = "export";
   try {
     const answer = await dialog.showMessageBox(parent, {
       type: "warning", buttons: ["Cancel", "Export project WAV"], defaultId: 0, cancelId: 0,
@@ -599,6 +610,7 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
       await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   } finally {
+    activeJobKind = null;
     rendering = false;
   }
 }

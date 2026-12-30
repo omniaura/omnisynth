@@ -78,21 +78,23 @@ export function createAutosave(timing: { quiet?: number; longest?: number; retry
   }
 
   async function write({ request, content }: NonNullable<ReturnType<typeof next>>): Promise<void> {
+    const activeHost = host;
+    if (!activeHost) return;
     const project = request.id;
-    const current = () => inFlight.get(project)?.content === content;
+    const current = () => host === activeHost && inFlight.get(project)?.content === content;
     try {
-      const saved = await host!.save(request);
+      const saved = await activeHost.save(request);
       if (!saved || !current()) return;
       const edited = project === id() && timer !== undefined;
       note(project, { path: saved.path, fileName: saved.fileName, content, state: edited ? "saving" : "saved", error: undefined });
-      if (saved.forked) host!.tell(`Another app changed “${saved.forked}”. Your work now saves to “${saved.fileName}”.`);
+      if (saved.forked) activeHost.tell(`Another app changed “${saved.forked}”. Your work now saves to “${saved.fileName}”.`);
     } catch (error) {
       if (!current()) return;
       const reason = errorMessage(error).replace(/^Error invoking remote method '[^']*': (?:Error: )?/, "");
-      if (about(project).state !== "failed") host!.tell(`Couldn’t save “${request.name}”. ${reason}`);
+      if (about(project).state !== "failed") activeHost.tell(`Couldn’t save “${request.name}”. ${reason}`);
       note(project, { state: "failed", error: reason });
       // One timer for whichever project is open when it ends. Another that failed is tried again once it is back.
-      retryTimer ??= setTimeout(() => { retryTimer = undefined; if (about(id()).state === "failed") void flush(); }, retry);
+      retryTimer ??= setTimeout(() => { retryTimer = undefined; if (host === activeHost && about(id()).state === "failed") void flush(); }, retry);
     } finally {
       if (current()) inFlight.delete(project);
     }
@@ -131,6 +133,13 @@ export function createAutosave(timing: { quiet?: number; longest?: number; retry
     /** Whether the song holds edits that its file does not. */
     ahead: (content: string) => about(id()).content !== content,
     connect(value: AutosaveHost) { host = value; },
+    disconnect() {
+      cancelTimer();
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+      inFlight.clear();
+      host = undefined;
+    },
     /** A project was opened. Until it is edited, `content` is what is already saved elsewhere. */
     opened(project: string, content: string | null, file?: { path: string; fileName: string }) {
       writeId(project);

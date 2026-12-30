@@ -4,7 +4,7 @@ import { createMemo, createRoot, createSignal } from "solid-js";
 import { bridge } from "../agent/client";
 import { engine } from "./engine";
 import { projectHistory } from "../lib/history";
-import { player } from "../lib/site";
+import { mayPersistLocal, player } from "../lib/site";
 import { beatsPerCycle, declaredBpm, DEFAULT_BEATS_PER_CYCLE } from "./strudel-tempo";
 
 export const DEFAULT_STRUDEL = `setcpm(120/4)
@@ -24,7 +24,7 @@ function storageGet(key: string): string | null {
 }
 
 function storageSet(key: string, value: string): void {
-  if (player) return;
+  if (!mayPersistLocal()) return;
   try {
     if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
   } catch {
@@ -33,7 +33,7 @@ function storageSet(key: string, value: string): void {
 }
 
 function storageRemove(key: string): void {
-  if (player) return;
+  if (!mayPersistLocal()) return;
   try {
     if (typeof localStorage !== "undefined") localStorage.removeItem(key);
   } catch {

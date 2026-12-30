@@ -10,12 +10,17 @@ import { webAddress } from "./address";
  * signed-in Ditto account. There are no installed agents, keys or local bridge.
  */
 
+const leaveStudio = async () => {
+  await signOut();
+  location.replace("/");
+};
+
 const files = createFiles(request, localStorage);
 const runArtifacts = createArtifactController({
   files: files.artifacts({
     signedIn: () => account.session() !== null,
     handle: () => account.session()?.handle ?? null,
-    signOut: () => void signOut(),
+    signOut: () => { void leaveStudio().catch(() => {}); },
   }),
   clipboard: { readText: () => "", clear() {} },
   openExternal: async () => {},
@@ -66,7 +71,7 @@ export const host: OmniSynthBridge = {
     status: async () => ({ loggedIn: account.session() !== null, source: "app", cliInstalled: false, hasEndpointKey: false, dittoDesktop: { installed: false, linked: false } }),
     // An app is never told someone's balance. Ditto holds it to the daily limit they chose.
     credits: async () => null,
-    login: desktopOnly, logout: signOut, listEndpoints: async () => [], createEndpoint: desktopOnly, useEndpoint: desktopOnly,
+    login: desktopOnly, logout: leaveStudio, listEndpoints: async () => [], createEndpoint: desktopOnly, useEndpoint: desktopOnly,
   },
   files: {
     pick: desktopOnly,

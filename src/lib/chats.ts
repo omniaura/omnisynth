@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { mayPersistLocal } from "./site";
 
 type Chat = { id: string; title: string };
 type Book = { selected: string; chats: Chat[] };
@@ -24,7 +25,7 @@ const selected = () => book().selected;
 const draftKey = () => selected() === "legacy" ? "omnisynth.prompt" : "omnisynth.prompt." + selected();
 
 function save(next: Book) {
-  localStorage.setItem(key(project()), JSON.stringify(next));
+  if (mayPersistLocal()) localStorage.setItem(key(project()), JSON.stringify(next));
   setBook(next);
 }
 function select(id?: string) {

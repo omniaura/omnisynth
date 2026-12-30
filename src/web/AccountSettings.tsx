@@ -27,6 +27,10 @@ export default function AccountSettings() {
   const [leaving, setLeaving] = createSignal(false);
   async function leave() {
     if (leaving() || projectHistory.busy()) return;
+    if (store.running() !== "idle") {
+      store.showToast("Stop Producer or wait for the current turn before signing out.");
+      return;
+    }
     setLeaving(true);
     try {
       if (!(await mayReplaceProject())) return;
@@ -34,6 +38,10 @@ export default function AccountSettings() {
       const { state } = autosave.current();
       if ((state === "failed" || (state !== "saved" && projectHistory.canUndo())) && !confirm("This song isn’t in your Ditto account yet. Sign out and lose it?")) return;
       if (!confirm("Sign out? Your saved songs stay in Ditto. Chats with Producer are removed from this browser.")) return;
+      if (store.running() !== "idle" || projectHistory.busy()) {
+        store.showToast("Stop Producer or wait for the current turn before signing out.");
+        return;
+      }
       await signOut();
       location.assign("/");
     } catch (error) { fail(error); }

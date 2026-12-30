@@ -24,12 +24,13 @@ function installMemoryLocalStorage(seed: Record<string, string> = {}) {
 }
 
 test("losing browser ownership blocks localStorage mutations in songs and transport", async () => {
+  const indexKey = "omnisynth.songs";
   const bobSongKey = "omnisynth.song.bob-track";
   const bobSongRaw = JSON.stringify({ name: "Bob Track", bpm: 120, tracks: [], timestamp: 1 });
   const bobIndexRaw = JSON.stringify([bobSongKey]);
   const storage = installMemoryLocalStorage({
     [bobSongKey]: bobSongRaw,
-    "omnisynth.songs.index": bobIndexRaw,
+    [indexKey]: bobIndexRaw,
     "omnisynth.microphone": "bob-mic-id",
   });
 
@@ -42,13 +43,13 @@ test("losing browser ownership blocks localStorage mutations in songs and transp
 
     // Stale tab attempting to save a song must fail without mutating Bob's storage.
     assert.throws(() => saveSong("Alice Stale Track"), /sign-in has ended/i);
-    assert.equal(storage.data.get("omnisynth.songs.index"), bobIndexRaw);
+    assert.equal(storage.data.get(indexKey), bobIndexRaw);
     assert.equal(storage.data.has("omnisynth.song.alice-stale-track"), false);
 
     // Stale tab attempting to delete Bob's song must leave Bob's song and index intact.
     deleteSong(bobSongKey);
     assert.equal(storage.data.get(bobSongKey), bobSongRaw);
-    assert.equal(storage.data.get("omnisynth.songs.index"), bobIndexRaw);
+    assert.equal(storage.data.get(indexKey), bobIndexRaw);
 
     // Stale tab attempting to load Bob's legacy song (missing localChatProject) must not write metadata back.
     await loadSong(bobSongKey).catch(() => {});
@@ -58,8 +59,12 @@ test("losing browser ownership blocks localStorage mutations in songs and transp
     recorder.choose("alice-mic-id");
     assert.equal(storage.data.get("omnisynth.microphone"), "bob-mic-id");
 
-    // Once ownership is active again, microphone preference persists normally.
+    // Once ownership is active again, song index and microphone mutations work on the real keys.
     setStudioStorageGate(() => true);
+    const savedKey = saveSong("Bob New Track");
+    assert.deepEqual(JSON.parse(storage.data.get(indexKey) ?? "[]"), [bobSongKey, savedKey]);
+    deleteSong(savedKey);
+    assert.deepEqual(JSON.parse(storage.data.get(indexKey) ?? "[]"), [bobSongKey]);
     recorder.choose("bob-mic-2");
     assert.equal(storage.data.get("omnisynth.microphone"), "bob-mic-2");
   } finally {

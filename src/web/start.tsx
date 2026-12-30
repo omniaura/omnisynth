@@ -14,6 +14,6 @@ export async function openStudio(): Promise<boolean> {
     return false;
   }
   window.omnisynth = host;
-  signedInFetch(request, () => account.session()?.token ?? "");
+  signedInFetch(request);
   return true;
 }

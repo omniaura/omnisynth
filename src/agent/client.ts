@@ -46,24 +46,19 @@ try {
 /** The browser studio calls Ditto, and only Ditto, with the signed-in account. That replaces a token when it runs out. */
 type SignedInSender = (url: string, init: RequestInit, onToken?: (token: string) => void) => Promise<Response>;
 let sendToDitto: SignedInSender = (url, init) => fetch(url, init);
-let activeDittoToken: () => string = () => "";
-export function signedInFetch(request: SignedInSender, token?: () => string): void {
+export function signedInFetch(request: SignedInSender): void {
   sendToDitto = request;
-  activeDittoToken = token ?? (() => "");
 }
 const sender = (provider: ProviderId): SignedInSender => studio && provider === "ditto" ? sendToDitto : (url, init) => fetch(url, init);
-const activeSecret = (provider: ProviderId): string => (studio && provider === "ditto" ? activeDittoToken() : "") || browserKey(provider);
 
 function trackRequestSecrets(provider: ProviderId, key: string) {
   const used = new Set<string>();
   const record = (secret: string) => { if (secret) used.add(secret); };
   record(key);
-  record(activeSecret(provider));
   return {
     record,
     all(): string[] {
       record(browserKey(provider));
-      record(activeSecret(provider));
       return [...used];
     },
   };

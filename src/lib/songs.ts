@@ -215,6 +215,7 @@ export function findSavedSongKeyByName(name: string): string | null {
 
 export function saveSong(name: string): string {
   projectHistory.check();
+  if (!mayPersistLocal()) throw new Error("Your Ditto sign-in has ended. Sign in again to save songs.");
   const cleanName = typeof name === "string" ? name.trim().slice(0, MAX_SONG_NAME_CHARS) : "";
   if (!cleanName) throw new Error("song name required");
   const baseKey = songKeyBase(cleanName);

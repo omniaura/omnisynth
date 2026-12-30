@@ -20,7 +20,7 @@ bun.plugin({
     })),
 });
 
-const { assertExportBudget, assertNothingLost, checkMix, soundsMissing, fitAudioFrames, masterLatency, parseSongExport } = await import("../../electron/project-wave");
+const { assertExportBudget, assertNothingLost, cancelMaster, checkMix, soundsMissing, fitAudioFrames, masterLatency, parseSongExport } = await import("../../electron/project-wave");
 
 const VALID_SONG = JSON.stringify({ version: 3, tracks: [] });
 const VALID_MIDI = new Uint8Array([0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 1, 0, 1, 1, 0xe0]);
@@ -147,4 +147,12 @@ test("a mix check that cannot make its folder leaves the next one free to run", 
     assert.doesNotMatch(first, /Another export/);
     assert.equal(await attempt(), first);
   } finally { userData = "/tmp"; }
+});
+
+test("masterSongFile uses inline --voice flags and cancelMaster only aborts active master jobs", async () => {
+  await assert.doesNotReject(() => cancelMaster());
+  const src = readFileSync(join(process.cwd(), "electron", "project-wave.ts"), "utf8");
+  assert.match(src, /args\.push\(`--voice=\$\{safeName\}=\$\{file\}`\)/);
+  assert.match(src, /let activeJobKind:\s*"master"\s*\|\s*"export"\s*\|\s*"check"\s*\|\s*null\s*=\s*null;/);
+  assert.match(src, /export async function cancelMaster\(\):\s*Promise<void>\s*\{\s*if \(activeJobKind !== "master"\) return;/);
 });

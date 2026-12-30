@@ -1631,4 +1631,18 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     assert.match(bridgeSrc, /describeTarget\(toolName, toolArgs\[keyField\]\)/);
     assert.match(bridgeSrc, /confirmBridgeToolCall\(toolName, toolArgs,[\s\S]*?target\)/);
   });
+
+  test("Pass 97: external orchestrate jobs withhold master_song and mastering_status", async () => {
+    const { EXTERNAL_JOB_BLOCKED_TOOLS, orchestrateToolsForSession } = await import("../agent/orchestrate");
+    for (const blocked of ["master_song", "mastering_status"]) {
+      assert.ok(EXTERNAL_JOB_BLOCKED_TOOLS.has(blocked), `Expected ${blocked} in EXTERNAL_JOB_BLOCKED_TOOLS`);
+    }
+    const externalNames = new Set(orchestrateToolsForSession(false).map((t) => t.function.name));
+    assert.equal(externalNames.has("master_song"), false, "External jobs must not expose master_song");
+    assert.equal(externalNames.has("mastering_status"), false, "External jobs must not expose mastering_status");
+
+    const localNames = new Set(orchestrateToolsForSession(true).map((t) => t.function.name));
+    assert.ok(localNames.has("master_song"), "Local Producer retains master_song");
+    assert.ok(localNames.has("mastering_status"), "Local Producer retains mastering_status");
+  });
 });

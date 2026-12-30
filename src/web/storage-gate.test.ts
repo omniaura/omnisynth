@@ -1,0 +1,69 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { setStudioStorageGate } from "../lib/site";
+
+function installMemoryLocalStorage(seed: Record<string, string> = {}) {
+  const data = new Map<string, string>(Object.entries(seed));
+  const storage = {
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => { data.set(key, value); },
+    removeItem: (key: string) => { data.delete(key); },
+    clear: () => { data.clear(); },
+    key: (index: number) => [...data.keys()][index] ?? null,
+    get length() { return data.size; },
+  };
+  const previous = (globalThis as { localStorage?: unknown }).localStorage;
+  (globalThis as { localStorage?: unknown }).localStorage = storage;
+  return {
+    data,
+    restore: () => {
+      if (previous === undefined) delete (globalThis as { localStorage?: unknown }).localStorage;
+      else (globalThis as { localStorage?: unknown }).localStorage = previous;
+    },
+  };
+}
+
+test("losing browser ownership blocks localStorage mutations in songs and transport", async () => {
+  const bobSongKey = "omnisynth.song.bob-track";
+  const bobSongRaw = JSON.stringify({ name: "Bob Track", bpm: 120, tracks: [], timestamp: 1 });
+  const bobIndexRaw = JSON.stringify([bobSongKey]);
+  const storage = installMemoryLocalStorage({
+    [bobSongKey]: bobSongRaw,
+    "omnisynth.songs.index": bobIndexRaw,
+    "omnisynth.microphone": "bob-mic-id",
+  });
+
+  // Import after installing localStorage so module-level readers work cleanly in Bun.
+  const { saveSong, loadSong, deleteSong } = await import("../lib/songs");
+  const { recorder } = await import("../lib/transport");
+
+  try {
+    setStudioStorageGate(() => false);
+
+    // Stale tab attempting to save a song must fail without mutating Bob's storage.
+    assert.throws(() => saveSong("Alice Stale Track"), /sign-in has ended/i);
+    assert.equal(storage.data.get("omnisynth.songs.index"), bobIndexRaw);
+    assert.equal(storage.data.has("omnisynth.song.alice-stale-track"), false);
+
+    // Stale tab attempting to delete Bob's song must leave Bob's song and index intact.
+    deleteSong(bobSongKey);
+    assert.equal(storage.data.get(bobSongKey), bobSongRaw);
+    assert.equal(storage.data.get("omnisynth.songs.index"), bobIndexRaw);
+
+    // Stale tab attempting to load Bob's legacy song (missing localChatProject) must not write metadata back.
+    await loadSong(bobSongKey).catch(() => {});
+    assert.equal(storage.data.get(bobSongKey), bobSongRaw);
+
+    // Stale tab choosing a microphone must not overwrite Bob's saved device preference.
+    recorder.choose("alice-mic-id");
+    assert.equal(storage.data.get("omnisynth.microphone"), "bob-mic-id");
+
+    // Once ownership is active again, microphone preference persists normally.
+    setStudioStorageGate(() => true);
+    recorder.choose("bob-mic-2");
+    assert.equal(storage.data.get("omnisynth.microphone"), "bob-mic-2");
+  } finally {
+    setStudioStorageGate(() => true);
+    storage.restore();
+  }
+});

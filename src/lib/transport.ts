@@ -7,6 +7,7 @@ import { strudel } from "../engine/strudel";
 import { store } from "../stores/app";
 import { projectHistory } from "./history";
 import { shouldRevealUntrustedStrudel } from "./play-guard";
+import { mayPersistLocal } from "./site";
 import { editTone } from "./tone-history";
 
 /** What the transport buttons, the keyboard and the tools do. */
@@ -80,7 +81,9 @@ export const recorder = {
   refresh(): void { void listInputs().then(setInputs).catch(() => undefined); },
   choose(id: string): void {
     setDevice(id);
-    try { localStorage.setItem(deviceKey, id); } catch { /* remembered for this session only */ }
+    if (mayPersistLocal()) {
+      try { localStorage.setItem(deviceKey, id); } catch { /* remembered for this session only */ }
+    }
     void engine.deck.setMonitor(false);
   },
   async toggle(): Promise<void> {

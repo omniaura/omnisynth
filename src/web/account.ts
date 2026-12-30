@@ -49,7 +49,7 @@ export function parseStoredSession(raw: unknown): Session | null {
   if (
     typeof value.token !== "string" || !/^[!-~]+$/.test(value.token) ||
     typeof value.expires !== "number" || !Number.isFinite(value.expires) ||
-    typeof value.scope !== "string" ||
+    typeof value.scope !== "string" || !value.scope.split(" ").includes(NEEDED) ||
     typeof value.id !== "string" || !value.id ||
     (value.handle !== null && typeof value.handle !== "string") ||
     (value.refresh !== undefined && (typeof value.refresh !== "string" || !value.refresh))
@@ -290,12 +290,17 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
     if (typeof claims.sub !== "string" || !claims.sub) throw new Error("Unexpected answer from Ditto.");
     const owner = readOwner();
     const hadWork = owner !== null || hasStoredWork(deps.localStorage);
+    // A cross-tab sign-out may have evicted this tab while /userinfo was pending.
+    if (persistenceStopped) return false;
     // Nobody is signed in until the last person's work is gone.
     if (owner !== claims.sub) {
       await forgetWork();
+      // Do not restore ownership if eviction happened during cleanup.
+      if (persistenceStopped) return false;
       deps.localStorage?.setItem(ownerKey, claims.sub);
       notifyOtherTabs({ type: "owner", owner: claims.sub });
     }
+    if (persistenceStopped) return false;
     tabOwner = claims.sub;
     persistencePaused = false;
     persistenceStopped = false;
@@ -334,7 +339,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   }
 
   /** Call Ditto as the signed-in person. Any status but 401 is the caller's to handle. */
-  async function request(url: string, init: RequestInit = {}): Promise<Response> {
+  async function request(url: string, init: RequestInit = {}, onToken?: (token: string) => void): Promise<Response> {
     if (!DITTO.has(new URL(url).origin)) throw new Error("Only Ditto may be called with this account.");
     let now = session();
     if (deps.isStudio && now && !ownsBrowser(now.id)) {
@@ -351,10 +356,13 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       if (!next) end(now);
       now = next;
     }
-    const send = (token: string) => doFetch()(url, {
-      ...init, headers: { ...init.headers as Record<string, string>, Authorization: "Bearer " + token },
-      credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer",
-    });
+    const send = (token: string) => {
+      if (typeof onToken === "function") onToken(token);
+      return doFetch()(url, {
+        ...init, headers: { ...init.headers as Record<string, string>, Authorization: "Bearer " + token },
+        credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer",
+      });
+    };
     if (now) {
       if (deps.isStudio && !ownsBrowser(now.id)) {
         evictTab();

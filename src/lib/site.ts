@@ -39,7 +39,7 @@ export function notifyStudioLeave(): void {
 }
 
 /** True when this page is allowed to write `omnisynth.*` keys to localStorage. */
-export const mayPersistLocal = (): boolean => !player && (!studio || studioStorageGate());
+export const mayPersistLocal = (): boolean => !player && studioStorageGate();
 
 /** The same address in the studio, or null where there is no studio to open. */
 export function studioLink(link: string | URL): string | null {

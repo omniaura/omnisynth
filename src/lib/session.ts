@@ -154,7 +154,7 @@ export async function resumeSession() {
         project.localChatProject = claimed ? crypto.randomUUID() : "legacy";
         const migrated = JSON.stringify(project);
         if (migrated.length > maxChars) throw Error("Session too large");
-        localStorage.setItem(sessionKey, migrated);
+        if (mayPersistLocal()) localStorage.setItem(sessionKey, migrated);
       }
       // The text editor persists each keystroke. Keep any newer draft after
       // an abrupt exit between an edit and the debounced snapshot.
@@ -164,7 +164,7 @@ export async function resumeSession() {
       await openProject(project, project.localChatProject, false, project.projectId);
       restoreVisuals(activeVisuals, project.visuals);
       projectHistory.clear();
-      if (!claimed) localStorage.setItem(claimedKey, "1");
+      if (!claimed && mayPersistLocal()) localStorage.setItem(claimedKey, "1");
       // The slot can be ahead of the file, and songs from before autosave have none.
       const mine = file?.id === project.projectId ? file : null;
       // A shared song that was only listened to still needs none.
@@ -178,12 +178,16 @@ export async function resumeSession() {
       // project, which saves to a file of its own and stays out of the slot.
       autosave.opened(crypto.randomUUID(), null);
       // The next launch tries the project itself again.
-      try { if (last) localStorage.setItem(openKey, last); else localStorage.removeItem(openKey); } catch { /* Its recovery slot is still there. */ }
+      if (mayPersistLocal()) {
+        try { if (last) localStorage.setItem(openKey, last); else localStorage.removeItem(openKey); } catch { /* Its recovery slot is still there. */ }
+      }
       store.showToast("Couldn’t reopen the last project. It is kept as it was, and new work saves separately.");
       watchSession(false);
       return;
     }
-    try { localStorage.removeItem(sessionKey); } catch { /* storage unavailable */ }
+    if (mayPersistLocal()) {
+      try { localStorage.removeItem(sessionKey); } catch { /* storage unavailable */ }
+    }
     store.showToast("Could not reopen the previous session. Choose Open to find your saved projects.");
   }
   watchSession();

@@ -44,14 +44,30 @@ try {
 }
 
 /** The browser studio calls Ditto, and only Ditto, with the signed-in account. That replaces a token when it runs out. */
-let sendToDitto: (url: string, init: RequestInit) => Promise<Response> = (url, init) => fetch(url, init);
+type SignedInSender = (url: string, init: RequestInit, onToken?: (token: string) => void) => Promise<Response>;
+let sendToDitto: SignedInSender = (url, init) => fetch(url, init);
 let activeDittoToken: () => string = () => "";
-export function signedInFetch(request: typeof sendToDitto, token?: () => string): void {
+export function signedInFetch(request: SignedInSender, token?: () => string): void {
   sendToDitto = request;
   activeDittoToken = token ?? (() => "");
 }
-const sender = (provider: ProviderId): typeof sendToDitto => studio && provider === "ditto" ? sendToDitto : (url, init) => fetch(url, init);
+const sender = (provider: ProviderId): SignedInSender => studio && provider === "ditto" ? sendToDitto : (url, init) => fetch(url, init);
 const activeSecret = (provider: ProviderId): string => (studio && provider === "ditto" ? activeDittoToken() : "") || browserKey(provider);
+
+function trackRequestSecrets(provider: ProviderId, key: string) {
+  const used = new Set<string>();
+  const record = (secret: string) => { if (secret) used.add(secret); };
+  record(key);
+  record(activeSecret(provider));
+  return {
+    record,
+    all(): string[] {
+      record(browserKey(provider));
+      record(activeSecret(provider));
+      return [...used];
+    },
+  };
+}
 
 function browserKey(provider: ProviderId): string {
   return browserKeys.get(provider) ?? "";
@@ -95,8 +111,9 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
   if (!base) throw new Error(`provider ${req.provider} unavailable in browser mode`);
   const controller = new AbortController();
   if (req.requestId) browserInflight.set(req.requestId, controller);
+  const key = browserKey(req.provider);
+  const secrets = trackRequestSecrets(req.provider, key);
   try {
-    const key = browserKey(req.provider);
     const signedIn = studio && req.provider === "ditto";
     if (req.provider !== "ollama" && !key && !signedIn) throw new Error(`${req.provider} is not configured: add a key in Settings`);
     const messages = signedIn ? fitMessages(req.messages, req.tools) : req.messages;
@@ -107,11 +124,11 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
       redirect: "error",
       // Same 10-minute bound as the desktop path, still cancellable.
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10 * 60 * 1000)]),
-    });
+    }, secrets.record);
     const text = await readBoundedResponseText(res);
     const problem = signedIn && !res.ok ? dittoProblem(res.status, text) : null;
     if (problem) throw new Error(problem);
-    if (!res.ok) throw new Error(`${req.provider}: HTTP ${res.status} ${redactSecrets(text, key, activeSecret(req.provider)).slice(0, 500)}`);
+    if (!res.ok) throw new Error(`${req.provider}: HTTP ${res.status} ${redactSecrets(text, ...secrets.all()).slice(0, 500)}`);
     const data = JSON.parse(text) as { choices?: Array<{ message: ChatResponse["message"]; finish_reason?: string }> };
     const choice = data.choices?.[0];
     if (!choice?.message) throw new Error(`${req.provider} returned no choices`);
@@ -123,7 +140,7 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
     if (typeof err === "object" && err !== null && "name" in err && err.name === "AbortError") {
       throw new Error("cancelled");
     }
-    throw new Error(redactSecrets(errorMessage(err), browserKey(req.provider), activeSecret(req.provider)));
+    throw new Error(redactSecrets(errorMessage(err), ...secrets.all()));
   } finally {
     if (req.requestId && browserInflight.get(req.requestId) === controller) browserInflight.delete(req.requestId);
   }
@@ -146,11 +163,12 @@ export async function listModels(provider: ProviderId): Promise<ModelInfo[]> {
   const base = Object.hasOwn(BROWSER_BASES, provider) ? BROWSER_BASES[provider] : undefined;
   if (!base) return [];
   const key = browserKey(provider);
+  const secrets = trackRequestSecrets(provider, key);
   let res: Response;
   try {
-    res = await sender(provider)(`${base}/models`, { headers: { Accept: "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) }, redirect: "error", signal: AbortSignal.timeout(10000) });
+    res = await sender(provider)(`${base}/models`, { headers: { Accept: "application/json", ...(key ? { Authorization: `Bearer ${key}` } : {}) }, redirect: "error", signal: AbortSignal.timeout(10000) }, secrets.record);
   } catch (err) {
-    throw new Error(`${provider} /models failed: ${redactSecrets(errorMessage(err), key, activeSecret(provider))}`);
+    throw new Error(`${provider} /models failed: ${redactSecrets(errorMessage(err), ...secrets.all())}`);
   }
   if (!res.ok) throw new Error(`${provider} /models: HTTP ${res.status}`);
   const data = await readBoundedResponseJson<{ data?: Array<{ id: string; name?: string; architecture?: { input_modalities?: unknown } }> }>(res, 8 * 1024 * 1024);

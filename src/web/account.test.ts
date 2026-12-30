@@ -148,6 +148,9 @@ test("parseStoredSession rejects corrupted session records", () => {
     { ...valid, expires: Number.NaN },
     { ...valid, expires: Number.POSITIVE_INFINITY },
     { ...valid, scope: 42 },
+    { ...valid, scope: "" },
+    { ...valid, scope: "credits:spend" },
+    { ...valid, scope: "openid profile credits:spend" },
     { ...valid, id: "" },
     { ...valid, handle: 123 },
     { ...valid, refresh: "" },
@@ -375,6 +378,146 @@ test("failed forgetWork() during signOut() preserves session state instead of sh
     assert.equal(tab.runtime.canPersist(), true);
     assert.equal(browser.local.get(ownerKey), "user-alice");
     assert.equal(tab.leaves(), 0);
+  } finally {
+    tab.dispose();
+  }
+});
+
+test("cross-tab sign-out while arrive() awaits /userinfo or forgetWork() prevents restoring session", async () => {
+  // Case 1: another tab signs out while /userinfo is in flight.
+  {
+    const browser = createSharedBrowser();
+    const aliceSession = JSON.stringify({
+      token: "tok-alice",
+      expires: Date.now() + 3_600_000,
+      scope: "artifacts:app",
+      id: "user-alice",
+      handle: "alice",
+    });
+    browser.local.set(ownerKey, "user-alice");
+
+    let releaseUserInfo!: () => void;
+    const userInfoStarted = new Promise<void>((resolve) => {
+      // resolved inside fetch
+      void resolve;
+    });
+    void userInfoStarted;
+    let onUserInfo!: () => void;
+    const userInfoHit = new Promise<void>((resolve) => { onUserInfo = resolve; });
+    const userInfoGate = new Promise<void>((resolve) => { releaseUserInfo = resolve; });
+
+    const tab1 = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      initialAnswer: oauthCallback("state-race-1"),
+      fetch: (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith("/token")) {
+          return new Response(JSON.stringify({
+            access_token: "tok-alice-new",
+            token_type: "Bearer",
+            expires_in: 3600,
+            scope: "openid profile artifacts:app",
+          }));
+        }
+        onUserInfo();
+        await userInfoGate;
+        return new Response(JSON.stringify({ sub: "user-alice", preferred_username: "alice" }));
+      }) as unknown as typeof fetch,
+    });
+    const tab2 = browser.createTab({ sessionInit: { "omnisynth.account": aliceSession } });
+    try {
+      assert.equal(await tab2.runtime.arrive(), true);
+      const arriving = tab1.runtime.arrive();
+      await userInfoHit;
+      await tab2.runtime.signOut();
+      releaseUserInfo();
+      assert.equal(await arriving, false);
+      assert.equal(tab1.runtime.account.session(), null);
+      assert.equal(tab1.runtime.canPersist(), false);
+      assert.equal(browser.local.get(ownerKey), undefined);
+    } finally {
+      tab1.dispose();
+      tab2.dispose();
+    }
+  }
+
+  // Case 2: another tab signs out while forgetWork() is awaiting during account switch.
+  {
+    const browser = createSharedBrowser();
+    const aliceSession = JSON.stringify({
+      token: "tok-alice",
+      expires: Date.now() + 3_600_000,
+      scope: "artifacts:app",
+      id: "user-alice",
+      handle: "alice",
+    });
+    browser.local.set(ownerKey, "user-alice");
+
+    let onForget!: () => void;
+    let releaseForget!: () => void;
+    const forgetHit = new Promise<void>((resolve) => { onForget = resolve; });
+    const forgetGate = new Promise<void>((resolve) => { releaseForget = resolve; });
+
+    const tab1 = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      initialAnswer: oauthCallback("state-race-2"),
+      fetch: fakeOAuthFetch("user-bob", "bob"),
+      deleteChats: async () => { onForget(); await forgetGate; },
+    });
+    const tab2 = browser.createTab({ sessionInit: { "omnisynth.account": aliceSession } });
+    try {
+      assert.equal(await tab2.runtime.arrive(), true);
+      const arriving = tab1.runtime.arrive();
+      await forgetHit;
+      await tab2.runtime.signOut();
+      releaseForget();
+      assert.equal(await arriving, false);
+      assert.equal(tab1.runtime.account.session(), null);
+      assert.equal(tab1.runtime.canPersist(), false);
+      assert.equal(browser.local.get(ownerKey), undefined);
+    } finally {
+      tab1.dispose();
+      tab2.dispose();
+    }
+  }
+});
+
+test("request() reports every token used via onToken, including refreshed tokens on 401 retry", async () => {
+  const browser = createSharedBrowser();
+  const aliceSession = JSON.stringify({
+    token: "tok-initial",
+    refresh: "ref-alice",
+    expires: Date.now() + 3_600_000,
+    scope: "artifacts:app credits:spend",
+    id: "user-alice",
+    handle: "alice",
+  });
+  browser.local.set(ownerKey, "user-alice");
+
+  let routerCalls = 0;
+  const tab = browser.createTab({
+    sessionInit: { "omnisynth.account": aliceSession },
+    fetch: (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.endsWith("/token")) {
+        return new Response(JSON.stringify({
+          access_token: "tok-refreshed",
+          refresh_token: "ref-alice-2",
+          token_type: "Bearer",
+          expires_in: 3600,
+          scope: "artifacts:app credits:spend",
+        }));
+      }
+      routerCalls++;
+      return new Response("upstream error", { status: routerCalls === 1 ? 401 : 500 });
+    }) as unknown as typeof fetch,
+  });
+  try {
+    assert.equal(await tab.runtime.arrive(), true);
+    const seen: string[] = [];
+    const res = await tab.runtime.request("https://router.heyditto.ai/v1/chat/completions", { method: "POST" }, (tok) => seen.push(tok));
+    assert.equal(res.status, 500);
+    assert.deepEqual(seen, ["tok-initial", "tok-refreshed"]);
   } finally {
     tab.dispose();
   }

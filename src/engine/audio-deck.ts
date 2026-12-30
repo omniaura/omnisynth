@@ -677,6 +677,12 @@ export class AudioDeck {
       pass.keeping = "off";
       this.pass = null;
     }
+    this.monitorSeq++;
+    this.monitoring = false;
+    this.recordSeq++;
+    this.startingTrack = null;
+    this.host.stop();
+    this.input?.handle.monitor(false);
     this.input?.handle.finish();
     this.closeMicrophone();
     this.host.changed();

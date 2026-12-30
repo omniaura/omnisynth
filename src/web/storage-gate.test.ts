@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { notifyStudioLeave, setStudioStorageGate } from "../lib/site";
+import { notifyStudioEnter, notifyStudioLeave, setStudioStorageGate } from "../lib/site";
 
 function installMemoryLocalStorage(seed: Record<string, string> = {}) {
   const data = new Map<string, string>(Object.entries(seed));
@@ -264,6 +264,18 @@ test("keepRecordings gates unfinished IndexedDB writes on mayPersistLocal() and 
     assert.equal(dbClosed, 1, "studio leave must close omnisynth-unfinished IndexedDB connection");
     assert.equal(windowListeners.get("beforeunload")?.size ?? 0, 0);
     assert.equal(windowListeners.get("pagehide")?.size ?? 0, 0);
+
+    // Returning to the studio in the same tab restores deck.keeper and unload handlers without duplicating listeners.
+    setStudioStorageGate(() => true);
+    notifyStudioEnter();
+    notifyStudioEnter();
+    const getKeeper = () => engine.deck.keeper;
+    const restoredKeeper = getKeeper();
+    assert.notEqual(restoredKeeper, null, "returning to studio must restore deck.keeper");
+    assert.equal(windowListeners.get("beforeunload")?.size, 1, "beforeunload listener must be restored once");
+    assert.equal(windowListeners.get("pagehide")?.size, 1, "pagehide listener must be restored once");
+    await restoredKeeper!.write(makePass("p3"), []);
+    assert.equal(idbOpens, 2, "restored keeper must persist new recording chunks");
   } finally {
     disposeRecordings?.();
     engine.deck.discardRecording = origDiscard;
@@ -271,6 +283,59 @@ test("keepRecordings gates unfinished IndexedDB writes on mayPersistLocal() and 
     setStudioStorageGate(() => true);
     if (prevWindow) Object.defineProperty(globalThis, "window", prevWindow);
     else delete (globalThis as { window?: unknown }).window;
+    if (prevIdb) Object.defineProperty(globalThis, "indexedDB", prevIdb);
+    else delete (globalThis as { indexedDB?: unknown }).indexedDB;
+  }
+});
+
+test("closeUnfinishedDb cancels a pending IndexedDB open and closes the late-resolved connection", async () => {
+  const prevIdb = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  let pendingReq: Record<string, unknown> | null = null;
+  let closed = 0;
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    writable: true,
+    value: {
+      open: () => {
+        const req: Record<string, unknown> = {};
+        pendingReq = req;
+        return req;
+      },
+    },
+  });
+
+  const { closeUnfinishedDb, keepPieces } = await import("../engine/unfinished");
+  closeUnfinishedDb();
+  try {
+    const writePromise = keepPieces({
+      id: "p-race",
+      createdAt: Date.now(),
+      project: "proj-1",
+      projectName: "Song 1",
+      track: "t1",
+      trackName: "Mic",
+      start: 0,
+      musicStart: 0,
+      sampleRate: 48000,
+      inputLatency: 0,
+      outputLatency: 0,
+    }, []);
+    assert.notEqual(pendingReq, null, "open() should have issued an IndexedDB open request");
+
+    // Sign-out closes unfinished DB while the open request is still pending.
+    closeUnfinishedDb();
+
+    // Late resolution must immediately close the returned DB handle and reject the stale open.
+    pendingReq!.result = {
+      close: () => { closed++; },
+      transaction: () => { throw new Error("canceled DB must never start a transaction"); },
+    };
+    (pendingReq!.onsuccess as () => void)();
+
+    await assert.rejects(() => writePromise, /canceled/i);
+    assert.equal(closed, 1, "late-resolved DB connection must be closed immediately");
+  } finally {
+    closeUnfinishedDb();
     if (prevIdb) Object.defineProperty(globalThis, "indexedDB", prevIdb);
     else delete (globalThis as { indexedDB?: unknown }).indexedDB;
   }

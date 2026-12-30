@@ -19,6 +19,7 @@ export const fileKey = "omnisynth.file.";
 
 let studioStorageGate: () => boolean = () => true;
 const studioLeaveListeners = new Set<() => void>();
+const studioEnterListeners = new Set<() => void>();
 
 /** Register the browser-studio account ownership gate for `omnisynth.*` browser storage writes. */
 export function setStudioStorageGate(gate: () => boolean): void {
@@ -35,6 +36,19 @@ export function onStudioLeave(listener: () => void): () => void {
 export function notifyStudioLeave(): void {
   for (const listener of [...studioLeaveListeners]) {
     try { listener(); } catch { /* ignore listener failure during leave */ }
+  }
+}
+
+/** Subscribe to browser-studio session restoration so reversible persistence hooks can re-arm. */
+export function onStudioEnter(listener: () => void): () => void {
+  studioEnterListeners.add(listener);
+  return () => { studioEnterListeners.delete(listener); };
+}
+
+/** Notify local persistence hooks that this browser-studio tab has an active session again. */
+export function notifyStudioEnter(): void {
+  for (const listener of [...studioEnterListeners]) {
+    try { listener(); } catch { /* ignore listener failure during enter */ }
   }
 }
 

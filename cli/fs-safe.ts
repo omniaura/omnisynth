@@ -5,10 +5,102 @@
  * enforces no-symlink containment when `baseDir` is provided.
  */
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, relative, resolve, sep } from "node:path";
 
 const WINDOWS_RESERVED_LEAF_RE = /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$)(?:\.|$)/i;
+
+export interface SafeOutputDirAnchor {
+  absDir: string;
+  realDir: string;
+  dev: bigint;
+  ino: bigint;
+}
+
+function canonicalPath(pathValue: string): string {
+  const canonical = process.platform === "win32" && typeof realpathSync.native === "function"
+    ? realpathSync.native
+    : realpathSync;
+  return canonical(pathValue);
+}
+
+function normalizeDirPath(pathValue: string): string {
+  const fold = process.platform === "win32" || process.platform === "darwin";
+  return fold ? pathValue.toLowerCase() : pathValue;
+}
+
+function statRealDirectory(dirPath: string, label: string): { dev: bigint; ino: bigint } {
+  const hasPosixDirNoFollow =
+    process.platform !== "win32" &&
+    typeof constants.O_DIRECTORY === "number" &&
+    typeof constants.O_NOFOLLOW === "number";
+  if (hasPosixDirNoFollow) {
+    let fd: number;
+    try {
+      fd = openSync(dirPath, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "ELOOP" || code === "ENOTDIR") {
+        throw new Error(`${label} must be a real directory, not a symlink or file: ${dirPath}`);
+      }
+      throw err;
+    }
+    try {
+      const st = fstatSync(fd, { bigint: true });
+      if (!st.isDirectory()) {
+        throw new Error(`${label} must be a real directory, not a symlink or file: ${dirPath}`);
+      }
+      return { dev: st.dev, ino: st.ino };
+    } finally {
+      closeSync(fd);
+    }
+  }
+  const st = lstatSync(dirPath, { bigint: true });
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`${label} must be a real directory, not a symlink or file: ${dirPath}`);
+  }
+  return { dev: st.dev, ino: st.ino };
+}
+
+/**
+ * Create (if missing) and anchor an output directory so subsequent writes detect if the directory
+ * is replaced by a symlink or another directory after validation.
+ */
+export function prepareSafeOutputDir(dirPath: string, label = "output directory"): SafeOutputDirAnchor {
+  const absDir = resolve(dirPath);
+  try {
+    const st = lstatSync(absDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`${label} must be a real directory, not a symlink or file: ${absDir}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+  }
+  mkdirSync(absDir, { recursive: true });
+  const { dev, ino } = statRealDirectory(absDir, label);
+  const realDir = canonicalPath(absDir);
+  const realStat = statRealDirectory(realDir, label);
+  if (realStat.dev !== dev || realStat.ino !== ino) {
+    throw new Error(`${label} changed during validation: ${absDir}`);
+  }
+  return { absDir, realDir, dev, ino };
+}
+
+/** Verify that a previously anchored output directory has not been replaced by a symlink or different directory. */
+export function assertSafeOutputDirAnchor(anchor: SafeOutputDirAnchor, label = "output directory"): void {
+  const absStat = statRealDirectory(anchor.absDir, label);
+  if (absStat.dev !== anchor.dev || absStat.ino !== anchor.ino) {
+    throw new Error(`${label} was replaced after validation: ${anchor.absDir}`);
+  }
+  const currentReal = canonicalPath(anchor.absDir);
+  if (normalizeDirPath(currentReal) !== normalizeDirPath(anchor.realDir)) {
+    throw new Error(`${label} was replaced after validation: ${anchor.absDir}`);
+  }
+  const realStat = statRealDirectory(anchor.realDir, label);
+  if (realStat.dev !== anchor.dev || realStat.ino !== anchor.ino) {
+    throw new Error(`${label} was replaced after validation: ${anchor.absDir}`);
+  }
+}
 
 function assertSafeWindowsLeaf(absTarget: string, displayPath: string): void {
   const leaf = basename(absTarget);
@@ -60,10 +152,13 @@ function assertInsideBaseDir(absTarget: string, baseDir: string, displayPath: st
 export function writeOutputFileAtomic(
   targetPath: string,
   data: Uint8Array | string,
-  opts: { mode?: number; baseDir?: string; windowsSafety?: boolean } = {},
+  opts: { mode?: number; baseDir?: string; baseAnchor?: SafeOutputDirAnchor; windowsSafety?: boolean } = {},
 ): void {
   const abs = resolve(targetPath);
   const parent = dirname(abs);
+  if (opts.baseAnchor !== undefined) {
+    assertSafeOutputDirAnchor(opts.baseAnchor);
+  }
   if (opts.baseDir !== undefined) {
     assertInsideBaseDir(abs, opts.baseDir, targetPath);
   }
@@ -71,15 +166,20 @@ export function writeOutputFileAtomic(
     assertSafeWindowsLeaf(abs, targetPath);
   }
   mkdirSync(parent, { recursive: true });
-  if (opts.baseDir !== undefined) {
-    const canonical = process.platform === "win32" && typeof realpathSync.native === "function"
-      ? realpathSync.native
-      : realpathSync;
-    const realBase = canonical(resolve(opts.baseDir));
-    const realParent = canonical(parent);
-    const fold = process.platform === "win32" || process.platform === "darwin";
-    const normBase = fold ? realBase.toLowerCase() : realBase;
-    const normParent = fold ? realParent.toLowerCase() : realParent;
+  if (opts.baseAnchor !== undefined) {
+    assertSafeOutputDirAnchor(opts.baseAnchor);
+    const realParent = canonicalPath(parent);
+    const normBase = normalizeDirPath(opts.baseAnchor.realDir);
+    const normParent = normalizeDirPath(realParent);
+    const prefix = normBase.endsWith(sep) ? normBase : `${normBase}${sep}`;
+    if (normParent !== normBase && !normParent.startsWith(prefix)) {
+      throw new Error(`refusing to write outside base directory: ${targetPath}`);
+    }
+  } else if (opts.baseDir !== undefined) {
+    const realBase = canonicalPath(resolve(opts.baseDir));
+    const realParent = canonicalPath(parent);
+    const normBase = normalizeDirPath(realBase);
+    const normParent = normalizeDirPath(realParent);
     const prefix = normBase.endsWith(sep) ? normBase : `${normBase}${sep}`;
     if (normParent !== normBase && !normParent.startsWith(prefix)) {
       throw new Error(`refusing to write outside base directory: ${targetPath}`);
@@ -89,6 +189,9 @@ export function writeOutputFileAtomic(
   const targetMode = opts.mode ?? existingMode;
   const tmp = `${abs}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
+    if (opts.baseAnchor !== undefined) {
+      assertSafeOutputDirAnchor(opts.baseAnchor);
+    }
     const createFlags =
       constants.O_WRONLY |
       constants.O_CREAT |
@@ -109,6 +212,9 @@ export function writeOutputFileAtomic(
       } finally {
         closeSync(fd);
       }
+    }
+    if (opts.baseAnchor !== undefined) {
+      assertSafeOutputDirAnchor(opts.baseAnchor);
     }
     assertNotSymlinkOrSpecial(abs, targetPath);
     renameSync(tmp, abs);

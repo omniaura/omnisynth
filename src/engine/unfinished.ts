@@ -47,12 +47,28 @@ const open = () => {
       request.result.createObjectStore("pieces", { autoIncrement: true }).createIndex("pass", "pass");
     };
     request.onsuccess = () => {
-      database = request.result;
-      database.onclose = () => { database = opening = undefined; };
-      database.onversionchange = () => { database?.close(); database = opening = undefined; };
-      resolve(database);
+      const db = request.result;
+      if (opening !== attempt) {
+        db.close();
+        reject(new Error("The unfinished database open was canceled."));
+        return;
+      }
+      database = db;
+      db.onclose = () => {
+        if (database === db) database = undefined;
+        if (opening === attempt) opening = undefined;
+      };
+      db.onversionchange = () => {
+        db.close();
+        if (database === db) database = undefined;
+        if (opening === attempt) opening = undefined;
+      };
+      resolve(db);
     };
-    request.onerror = () => { opening = undefined; reject(request.error); };
+    request.onerror = () => {
+      if (opening === attempt) opening = undefined;
+      reject(request.error);
+    };
   });
   opening = attempt;
   return attempt;

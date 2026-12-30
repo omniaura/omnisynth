@@ -1,6 +1,6 @@
 import { createSignal } from "solid-js";
 import { DittoProfiles } from "@heyditto/sdk/profiles";
-import { STUDIO_ORIGIN, notifyStudioLeave, setStudioStorageGate, studio } from "../lib/site";
+import { STUDIO_ORIGIN, notifyStudioEnter, notifyStudioLeave, setStudioStorageGate, studio } from "../lib/site";
 
 /**
  * Sign in with Ditto for the browser studio: a public client with PKCE.
@@ -154,6 +154,7 @@ export interface AccountRuntimeDeps {
   initialAnswer?: { params: URLSearchParams; pending: Pending | null } | null;
   navigate?: (url: string) => void;
   reload?: () => void;
+  onEnter?: () => void;
   onLeave?: () => void;
   /** Maximum time a sibling tab stays paused waiting for another tab's sign-out cleanup before recovering. */
   pauseTimeoutMs?: number;
@@ -322,7 +323,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   async function forgetWork(shouldContinue?: () => boolean): Promise<boolean> {
     await (deps.deleteChats ?? deleteConversationDb)();
     if (shouldContinue && !shouldContinue()) return false;
-    const clearUnfinished = deps.deleteUnfinished ?? (deps.deleteChats ? async () => {} : deleteUnfinishedDb);
+    const clearUnfinished = deps.deleteUnfinished ?? deleteUnfinishedDb;
     await clearUnfinished();
     if (shouldContinue && !shouldContinue()) return false;
     // Last, because this is also how the next sign-in knows whose work was here.
@@ -345,6 +346,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       tabOwner = current.id;
       persistencePaused = false;
       persistenceStopped = false;
+      deps.onEnter?.();
       return true;
     }
     if (params.has("error")) {
@@ -420,6 +422,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       persistenceStopped = false;
       setEnded(false);
       keep({ ...grant, id: claims.sub, handle: DittoProfiles.fromUserInfo(claims) });
+      deps.onEnter?.();
       // If any prior account's work was present in storage (even if `omnisynth.owner` was missing),
       // reload into a clean browsing context so nothing hydrated earlier can survive in memory.
       if (owner !== claims.sub && hadWork && deps.reload) {
@@ -580,6 +583,7 @@ const runtime = createAccountRuntime({
   initialAnswer: takeAnswer(),
   navigate: (url) => { if (typeof location !== "undefined") location.replace(url); },
   reload: () => { if (typeof location !== "undefined") location.reload(); },
+  onEnter: notifyStudioEnter,
   onLeave: notifyStudioLeave,
 });
 

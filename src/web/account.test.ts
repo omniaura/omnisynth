@@ -60,7 +60,7 @@ function createSharedBrowser() {
       localStorage: makeStorage(tabId, local, true),
       sessionStorage: makeStorage(tabId, sessionMap, false),
       deleteChats: opts.deleteChats ?? (async () => {}),
-      deleteUnfinished: opts.deleteUnfinished,
+      deleteUnfinished: opts.deleteUnfinished ?? (async () => {}),
       fetch: opts.fetch,
       storageEvents: {
         addEventListener: (_t, fn) => { sListeners.add(fn); },
@@ -976,5 +976,47 @@ test("fresh arrive() aborts on cross-tab signout/switch/pause, stale initialSess
 
     const accountSettingsSrc = readFileSync(join(process.cwd(), "src", "web", "AccountSettings.tsx"), "utf8");
     assert.match(accountSettingsSrc, /store\.song\.recording/);
+
+    // Supplying custom deleteChats while omitting deleteUnfinished must still delete omnisynth-unfinished.
+    const prevIdb = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+    const deletedDbs: string[] = [];
+    Object.defineProperty(globalThis, "indexedDB", {
+      configurable: true,
+      writable: true,
+      value: {
+        deleteDatabase: (name: string) => {
+          deletedDbs.push(name);
+          const req: Record<string, unknown> = {};
+          queueMicrotask(() => (req.onsuccess as (() => void) | undefined)?.());
+          return req;
+        },
+      },
+    });
+    const localMap = new Map<string, string>([[ownerKey, "user-alice"]]);
+    const sessionMap = new Map<string, string>([["omnisynth.account", aliceSession]]);
+    const mkStore = (m: Map<string, string>) => ({
+      getItem: (k: string) => m.get(k) ?? null,
+      setItem: (k: string, v: string) => { m.set(k, v); },
+      removeItem: (k: string) => { m.delete(k); },
+      key: (i: number) => [...m.keys()][i] ?? null,
+      get length() { return m.size; },
+    });
+    let customChatsDeleted = 0;
+    const customRuntime = createAccountRuntime({
+      isStudio: true,
+      localStorage: mkStore(localMap),
+      sessionStorage: mkStore(sessionMap),
+      deleteChats: async () => { customChatsDeleted++; },
+    });
+    try {
+      assert.equal(await customRuntime.arrive(), true);
+      await customRuntime.signOut();
+      assert.equal(customChatsDeleted, 1);
+      assert.deepEqual(deletedDbs, ["omnisynth-unfinished"], "omitting deleteUnfinished with custom deleteChats must still delete omnisynth-unfinished");
+    } finally {
+      customRuntime.dispose();
+      if (prevIdb) Object.defineProperty(globalThis, "indexedDB", prevIdb);
+      else delete (globalThis as { indexedDB?: unknown }).indexedDB;
+    }
   }
 });

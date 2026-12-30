@@ -73,31 +73,87 @@ test("losing browser ownership blocks localStorage mutations in songs and transp
   }
 });
 
-test("conversation persistence refuses writes when ownership is paused or studio leave fires without an open DB handle", async () => {
+test("conversation persistence refuses writes when ownership is paused or studio leave fires without an open DB handle, and suppresses expected leave errors in persist()", async () => {
   let idbOpens = 0;
+  let releaseFirstTx!: () => void;
+  let firstTxStarted!: () => void;
+  const firstTxReady = new Promise<void>((r) => { firstTxStarted = r; });
+  let txCount = 0;
+  let closedCount = 0;
   const prevIdb = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  const makeOpenReq = () => {
+    idbOpens++;
+    const req: Record<string, unknown> = {};
+    queueMicrotask(() => {
+      req.result = {
+        close: () => { closedCount++; },
+        transaction: (_store: string, mode?: string) => {
+          if (mode !== "readwrite") {
+            return {
+              objectStore: () => ({
+                index: () => ({
+                  openCursor: () => {
+                    const curReq: Record<string, unknown> = {};
+                    queueMicrotask(() => {
+                      curReq.result = null;
+                      (curReq.onsuccess as (() => void) | undefined)?.();
+                    });
+                    return curReq;
+                  },
+                }),
+              }),
+            };
+          }
+          const idx = ++txCount;
+          const tx: Record<string, unknown> = {
+            objectStore: () => ({ put: () => {} }),
+          };
+          if (idx === 1) {
+            queueMicrotask(() => (tx.oncomplete as (() => void) | undefined)?.());
+          } else {
+            firstTxStarted();
+            void new Promise<void>((r) => { releaseFirstTx = r; }).then(() => {
+              (tx.oncomplete as (() => void) | undefined)?.();
+            });
+          }
+          return tx;
+        },
+      };
+      (req.onsuccess as (() => void) | undefined)?.();
+    });
+    return req;
+  };
   Object.defineProperty(globalThis, "indexedDB", {
     configurable: true,
     writable: true,
-    value: {
-      open: () => {
-        idbOpens++;
-        throw new Error("indexedDB.open must not be called when persistence is gated or after leave");
-      },
-    },
+    value: { open: makeOpenReq },
   });
   const storage = installMemoryLocalStorage();
   try {
     const { conversation } = await import("../lib/conversation");
+    // 1. Paused studio tab must not open IndexedDB at all.
     setStudioStorageGate(() => false);
     await assert.rejects(() => conversation.begin("private prompt", []), /could not be saved/i);
     assert.equal(idbOpens, 0, "paused studio tab must not open IndexedDB");
 
-    // Once studio leave fires, even restoring the gate must not allow recreating the conversation DB.
+    // 2. Active turn queues a follow-up persist write while a prior write is in flight;
+    //    firing studio leave must NOT surface an ordinary save-failure error.
+    setStudioStorageGate(() => true);
+    await conversation.begin("trusted prompt", []);
+    assert.equal(idbOpens, 1);
+    conversation.event({ type: "assistant", text: "first chunk" });
+    await firstTxReady;
+    conversation.event({ type: "assistant", text: "queued second chunk" });
     notifyStudioLeave();
+    releaseFirstTx();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(closedCount, 1, "open IndexedDB connection must close on studio leave");
+    assert.equal(conversation.error(), "", "expected leave rejection in persist() must not surface as a save-failure error");
+
+    // 3. After studio leave, restoring the gate must never allow reopening omnisynth-conversation.
     setStudioStorageGate(() => true);
     await assert.rejects(() => conversation.begin("stale prompt after leave", []), /could not be saved/i);
-    assert.equal(idbOpens, 0, "evicted studio tab must never reopen or recreate omnisynth-conversation");
+    assert.equal(idbOpens, 1, "evicted studio tab must never reopen or recreate omnisynth-conversation");
   } finally {
     setStudioStorageGate(() => true);
     storage.restore();

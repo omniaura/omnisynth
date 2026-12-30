@@ -75,6 +75,8 @@ const _URLHashGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "hash
 const _Request = typeof Request === "function" ? Request : null;
 const _RequestUrlGet = _Request ? _ObjectGetOwnPropertyDescriptor(_Request.prototype, "url")?.get : undefined;
 const _RequestMethodGet = _Request ? _ObjectGetOwnPropertyDescriptor(_Request.prototype, "method")?.get : undefined;
+const _RequestCredentialsGet = _Request ? _ObjectGetOwnPropertyDescriptor(_Request.prototype, "credentials")?.get : undefined;
+const _AbortSignal = typeof AbortSignal === "function" ? AbortSignal : null;
 const _PromiseResolve = Promise.resolve.bind(Promise);
 const _PromiseThen = Promise.prototype.then;
 const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : null;
@@ -7103,7 +7105,9 @@ export function installStrudelFetchGuard(opts: {
   const target = (opts.target ?? globalThis) as Record<string, unknown>;
   const desc = _ObjectGetOwnPropertyDescriptor(target, "fetch");
   const rawFetch = desc && "value" in desc ? desc.value : target.fetch;
-  if (typeof rawFetch !== "function" || (desc && desc.configurable === false)) return;
+  if (typeof rawFetch !== "function" || (desc && desc.configurable === false)) {
+    throw new _TypeError("installStrudelFetchGuard: fetch is missing or non-configurable; refusing to skip the guard.");
+  }
   const origFetch = rawFetch as (input: unknown, init?: unknown) => Promise<Response>;
 
   const rejectFetch = (message: string): Promise<never> =>
@@ -7112,15 +7116,25 @@ export function installStrudelFetchGuard(opts: {
   const guardedFetch = function (this: unknown, input: unknown, init?: unknown): Promise<Response> {
     let rawUrl: string;
     let method = "get";
+    let credentials: "omit" | "same-origin" = "same-origin";
+    let isRequestInput = false;
     if (typeof input === "string") {
       rawUrl = input;
     } else if (_URL && input instanceof _URL) {
       rawUrl = _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, input, [])) : _String(input);
     } else if (_Request && input instanceof _Request) {
+      isRequestInput = true;
       try {
         rawUrl = _RequestUrlGet ? _String(_ReflectApply(_RequestUrlGet, input, [])) : "";
         const reqMethod = _RequestMethodGet ? _String(_ReflectApply(_RequestMethodGet, input, [])) : "GET";
         method = _ReflectApply(_StringToLowerCase, reqMethod, []) as string;
+        if (_RequestCredentialsGet) {
+          const reqCreds = _String(_ReflectApply(_RequestCredentialsGet, input, []));
+          if (reqCreds === "omit") credentials = "omit";
+          else if (reqCreds !== "same-origin") {
+            return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
+          }
+        }
       } catch {
         return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
       }
@@ -7128,19 +7142,32 @@ export function installStrudelFetchGuard(opts: {
       return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
     }
 
+    let safeSignal: AbortSignal | undefined;
     if (init !== undefined && init !== null) {
       if (typeof init !== "object") {
         return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
       }
-      const initRec = init as { method?: unknown; body?: unknown };
+      const initRec = init as { method?: unknown; body?: unknown; credentials?: unknown; signal?: unknown };
       if (initRec.body !== undefined && initRec.body !== null) {
         return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
       }
-      if (initRec.method !== undefined) {
-        if (typeof initRec.method !== "string") {
+      const initCreds = initRec.credentials;
+      if (initCreds !== undefined) {
+        if (initCreds !== "omit" && initCreds !== "same-origin") {
           return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
         }
-        method = _ReflectApply(_StringToLowerCase, initRec.method, []) as string;
+        credentials = initCreds;
+      }
+      const initMethod = initRec.method;
+      if (initMethod !== undefined) {
+        if (typeof initMethod !== "string") {
+          return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
+        }
+        method = _ReflectApply(_StringToLowerCase, initMethod, []) as string;
+      }
+      const initSignal = initRec.signal;
+      if (initSignal !== undefined && initSignal !== null && _AbortSignal && initSignal instanceof _AbortSignal) {
+        safeSignal = initSignal;
       }
     }
 
@@ -7151,7 +7178,15 @@ export function installStrudelFetchGuard(opts: {
     if (!isAllowedStrudelFetchUrl(rawUrl, opts.getSoundMap(), baseHref)) {
       return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
     }
-    return _ReflectApply(origFetch, target, init === undefined ? [rawUrl] : [rawUrl, init]) as Promise<Response>;
+    if (init === undefined && !isRequestInput) {
+      return _ReflectApply(origFetch, target, [rawUrl]) as Promise<Response>;
+    }
+    const safeInit: RequestInit = {
+      method: method === "head" ? "HEAD" : "GET",
+      credentials,
+      ...(safeSignal ? { signal: safeSignal } : {}),
+    };
+    return _ReflectApply(origFetch, target, [rawUrl, safeInit]) as Promise<Response>;
   };
 
   _ObjectDefineProperty(target, "fetch", {

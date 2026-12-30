@@ -23,6 +23,12 @@ export interface ConversationTurn {
   source?: string;
 }
 
+class PersistenceStoppedError extends Error {
+  constructor() {
+    super("The chats in this browser were removed. Reload to go on.");
+  }
+}
+
 let database: Promise<IDBDatabase> | undefined;
 let openedDb: IDBDatabase | undefined;
 /** Someone signed out. A turn that is still running here must not bring its chat back. */
@@ -34,7 +40,7 @@ onStudioLeave(() => {
   openedDb = undefined;
 });
 function db(): Promise<IDBDatabase> {
-  if (removed || !mayPersistLocal()) return Promise.reject(new Error("The chats in this browser were removed. Reload to go on."));
+  if (removed || !mayPersistLocal()) return Promise.reject(new PersistenceStoppedError());
   return database ??= new Promise((resolve, reject) => {
     const request = indexedDB.open("omnisynth-conversation", 2);
     request.onupgradeneeded = (event) => {
@@ -56,7 +62,7 @@ function db(): Promise<IDBDatabase> {
       if (removed || !mayPersistLocal()) {
         try { request.result.close(); } catch { /* ignore */ }
         database = undefined;
-        reject(new Error("The chats in this browser were removed. Reload to go on."));
+        reject(new PersistenceStoppedError());
         return;
       }
       openedDb = request.result;
@@ -70,11 +76,11 @@ function db(): Promise<IDBDatabase> {
 
 async function write(turn: ConversationTurn): Promise<void> {
   if (removed || !mayPersistLocal()) {
-    throw new Error("The chats in this browser were removed. Reload to go on.");
+    throw new PersistenceStoppedError();
   }
   const database = await db();
   if (removed || !mayPersistLocal()) {
-    throw new Error("The chats in this browser were removed. Reload to go on.");
+    throw new PersistenceStoppedError();
   }
   await new Promise<void>((resolve, reject) => {
     const tx = database.transaction("turns", "readwrite");
@@ -142,13 +148,17 @@ export const conversation = createRoot(() => {
     setTurns((all) => all.map((t) => t.id === view.id ? view : t));
     // Coalesce storage: one queued write per turn clones the turn when it runs, so a burst
     // of checkpoints costs one full-turn copy instead of one per event.
+    if (removed || !mayPersistLocal()) return;
     if (queued === turn) return;
     queued = turn;
     writes = writes.catch(() => undefined).then(() => {
       if (queued === turn) queued = undefined;
       return write(structuredClone(turn));
     });
-    void writes.catch(() => setError("Chat history could not be saved. Keep this window open and export your song."));
+    void writes.catch((err) => {
+      if (err instanceof PersistenceStoppedError || removed || !mayPersistLocal()) return;
+      setError("Chat history could not be saved. Keep this window open and export your song.");
+    });
   }
 
   function load(): Promise<void> {

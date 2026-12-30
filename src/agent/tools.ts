@@ -651,6 +651,9 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     return conversation.read(String(args.id ?? ""), offset);
   }
   if (name === "mix_studio") {
+    if (strudel.isUntrustedDraft()) {
+      return "Error: Imported Strudel code cannot be run or modified automatically. Ask the artist to review and click Play in OmniSynth.";
+    }
     await mixStudio(args);
     return JSON.stringify({ mix: readStudio(strudel.code()), transport: strudel.status() });
   }

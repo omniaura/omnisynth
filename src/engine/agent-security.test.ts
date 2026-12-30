@@ -1670,6 +1670,7 @@ describe("renderer settings, model resolution, song persistence, and tool guards
         ["play_studio", { style: "house" }],
         ["studio_brief", { text: "warm house" }],
         ["shape_studio", { part: "bass", patch: "original" }],
+        ["mix_studio", { bass: 0.5 }],
       ] as const) {
         const res = await executeTool(tool, { ...args }, ctx);
         assert.match(res, /^Error: Imported Strudel code cannot be run/, `${tool} must refuse while untrustedDraft is true`);

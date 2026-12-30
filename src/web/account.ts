@@ -139,11 +139,16 @@ export interface AccountRuntimeDeps {
   navigate?: (url: string) => void;
   reload?: () => void;
   onLeave?: () => void;
+  /** Maximum time a sibling tab stays paused waiting for another tab's sign-out cleanup before recovering. */
+  pauseTimeoutMs?: number;
 }
+
+const DEFAULT_PAUSE_TIMEOUT_MS = 15_000;
 
 export function createAccountRuntime(deps: AccountRuntimeDeps) {
   let answer = deps.initialAnswer ?? null;
   const doFetch = (): typeof fetch => deps.fetch ?? globalThis.fetch;
+  const pauseTimeoutMs = Math.max(10, deps.pauseTimeoutMs ?? DEFAULT_PAUSE_TIMEOUT_MS);
 
   const readOwner = (): string | null => {
     try { return deps.localStorage?.getItem(ownerKey) ?? null; } catch { return null; }
@@ -177,11 +182,19 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   }
 
   let channel: BroadcastChannelLike | null = null;
+  let pauseTimer: ReturnType<typeof setTimeout> | undefined;
+  function clearPauseTimer(): void {
+    if (pauseTimer !== undefined) {
+      clearTimeout(pauseTimer);
+      pauseTimer = undefined;
+    }
+  }
   function notifyOtherTabs(message: BroadcastMessage): void {
     try { channel?.postMessage(message); } catch { /* channel unavailable or closed */ }
   }
 
   function disarmTab(): void {
+    clearPauseTimer();
     persistenceStopped = true;
     persistencePaused = false;
     tabOwner = null;
@@ -207,10 +220,17 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
     if (tabOwner === null) return;
     const data = event.data as { type?: unknown; owner?: unknown } | null;
     if (data?.type === "pause") {
+      if (persistenceStopped) return;
       persistencePaused = true;
+      clearPauseTimer();
+      pauseTimer = setTimeout(() => {
+        pauseTimer = undefined;
+        if (!persistenceStopped) persistencePaused = false;
+      }, pauseTimeoutMs);
       return;
     }
     if (data?.type === "resume") {
+      clearPauseTimer();
       if (!persistenceStopped) persistencePaused = false;
       return;
     }
@@ -414,12 +434,15 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
     return signingOut ??= (async () => {
       persistencePaused = true;
       notifyOtherTabs({ type: "pause" });
+      const heartbeat = setInterval(() => notifyOtherTabs({ type: "pause" }), Math.max(5, Math.floor(pauseTimeoutMs / 3)));
       try {
         await forgetWork();
       } catch (error) {
         persistencePaused = false;
         notifyOtherTabs({ type: "resume" });
         throw error;
+      } finally {
+        clearInterval(heartbeat);
       }
       disarmTab();
       notifyOtherTabs({ type: "signout" });
@@ -427,6 +450,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   }
 
   function dispose(): void {
+    clearPauseTimer();
     deps.storageEvents?.removeEventListener("storage", onStorage);
     channel?.removeEventListener("message", onChannelMessage);
     try { channel?.close(); } catch { /* ignore */ }

@@ -39,6 +39,7 @@ function createSharedBrowser() {
     initialAnswer?: { params: URLSearchParams; pending: { state: string; verifier: string; at: number; back: string } | null } | null;
     fetch?: typeof fetch;
     deleteChats?: () => Promise<void>;
+    pauseTimeoutMs?: number;
   } = {}) {
     const tabId = nextTab++;
     const sessionMap = new Map<string, string>(Object.entries(opts.sessionInit ?? {}));
@@ -75,6 +76,7 @@ function createSharedBrowser() {
       navigate: (url) => { navigated.push(url); },
       reload: () => { reloads++; },
       onLeave: () => { leaves++; },
+      pauseTimeoutMs: opts.pauseTimeoutMs,
     });
 
     return {
@@ -623,6 +625,56 @@ test("signOut() pauses other tabs during forgetWork() and resumes them if cleanu
     } finally {
       tabAlice.dispose();
       tabBob.dispose();
+    }
+  }
+
+  // 3. If the initiating sign-out tab closes mid-cleanup without sending resume/signout,
+  //    other tabs automatically recover after pauseTimeoutMs without needing a reload.
+  {
+    const browser = createSharedBrowser();
+    const aliceSession = JSON.stringify({
+      token: "tok-alice",
+      expires: Date.now() + 3_600_000,
+      scope: "artifacts:app",
+      id: "user-alice",
+      handle: "alice",
+    });
+    browser.local.set(ownerKey, "user-alice");
+
+    let onForget!: () => void;
+    const forgetHit = new Promise<void>((resolve) => { onForget = resolve; });
+    let releaseForget!: () => void;
+    const neverFinish = new Promise<void>((resolve) => { releaseForget = resolve; });
+
+    const tabA = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      deleteChats: async () => { onForget(); await neverFinish; },
+      pauseTimeoutMs: 40,
+    });
+    const tabB = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      fetch: (async () => new Response("{}")) as unknown as typeof fetch,
+      pauseTimeoutMs: 40,
+    });
+    try {
+      assert.equal(await tabA.runtime.arrive(), true);
+      assert.equal(await tabB.runtime.arrive(), true);
+
+      void tabA.runtime.signOut();
+      await forgetHit;
+      assert.equal(tabB.runtime.canPersist(), false, "tabB should pause immediately on sign-out start");
+
+      // Simulate tabA closing mid-cleanup (closes its BroadcastChannel so no heartbeat/resume/signout arrives).
+      tabA.dispose();
+      await new Promise((r) => setTimeout(r, 70));
+
+      assert.equal(tabB.runtime.canPersist(), true, "tabB must recover automatically after orphaned pause timeout");
+      const res = await tabB.runtime.request("https://api.heyditto.ai/app-artifacts/v1/files");
+      assert.equal(res.status, 200);
+    } finally {
+      releaseForget();
+      tabA.dispose();
+      tabB.dispose();
     }
   }
 });

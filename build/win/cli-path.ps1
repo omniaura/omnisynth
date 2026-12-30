@@ -33,8 +33,19 @@ if ($Action -eq 'uninstall') {
   # The app registers omnisynth:// links itself; drop them only if they open this copy.
   $app = Join-Path (Split-Path (Split-Path $Dir)) 'OmniSynth.exe'
   $command = Get-Item -LiteralPath 'HKCU:\Software\Classes\omnisynth\shell\open\command' -ErrorAction SilentlyContinue
-  if ($command -and ([string]$command.GetValue('')).ToLowerInvariant().Contains($app.ToLowerInvariant())) {
-    Remove-Item -LiteralPath 'HKCU:\Software\Classes\omnisynth' -Recurse -Force
+  if ($command) {
+    $rawCmd = ([string]$command.GetValue('')).Trim()
+    $exePath = ''
+    if ($rawCmd.StartsWith('"')) {
+      $endQuote = $rawCmd.IndexOf('"', 1)
+      if ($endQuote -gt 1) { $exePath = $rawCmd.Substring(1, $endQuote - 1) }
+    } else {
+      $space = $rawCmd.IndexOf(' ')
+      $exePath = if ($space -gt 0) { $rawCmd.Substring(0, $space) } else { $rawCmd }
+    }
+    if ($exePath -and [string]::Equals($exePath, $app, [System.StringComparison]::OrdinalIgnoreCase)) {
+      Remove-Item -LiteralPath 'HKCU:\Software\Classes\omnisynth' -Recurse -Force
+    }
   }
 }
 Write-Output 'done'

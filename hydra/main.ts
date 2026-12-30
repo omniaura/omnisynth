@@ -214,6 +214,7 @@ const graphicsGuards = installGraphicsAllocationGuards({
   maxDim: MAX_HYDRA_DIM,
   allowWebglContext: () => allowHostWebglContext,
   disableElementAnimate: true,
+  allowNetworkImageInspect: false,
   asyncEpoch: {
     getEpoch: () => scopedTimers.getEpoch(),
     isActive: () => sketchActive,

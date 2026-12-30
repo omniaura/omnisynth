@@ -277,7 +277,7 @@ export class Bridge {
     if (owned) {
       try {
         const path = discoveryPath(this.dataDir);
-        const raw = readRegularFileBounded(path, 64 * 1024, { noFollow: true }).toString("utf-8");
+        const raw = readRegularFileBounded(path, 64 * 1024, { noFollow: true, noFollowAncestors: true }).toString("utf-8");
         const parsed = JSON.parse(raw) as { pid?: unknown; token?: unknown };
         if (parsed && parsed.pid === owned.pid && parsed.token === owned.token) {
           rmSync(path, { force: true });

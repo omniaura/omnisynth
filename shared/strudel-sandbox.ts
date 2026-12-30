@@ -4337,7 +4337,12 @@ function resolveRemoteSampleMapUrl(
   return { fetchUrl, defaultBase };
 }
 
-function assertSafeSampleUrl(rawUrl: string, label: string): string {
+interface SampleUrlPolicy {
+  baseHref?: string;
+  allowedSameOriginPrefix?: string;
+}
+
+function assertSafeSampleUrl(rawUrl: string, label: string, policy?: SampleUrlPolicy): string {
   const trimmed = _ReflectApply(_StringTrim, rawUrl, []) as string;
   // Strip ASCII control characters before scheme detection to match WHATWG URL parsing.
   let cleaned = "";
@@ -4352,17 +4357,53 @@ function assertSafeSampleUrl(rawUrl: string, label: string): string {
       throw new _TypeError(`${label} scheme "${scheme}:" is disabled in untrusted audio sandboxes.`);
     }
   }
+  if (_URL && cleaned) {
+    const baseHref = policy?.baseHref;
+    const isProtoRel = _ReflectApply(_StringStartsWith, cleaned, ["//"]) as boolean;
+    if (baseHref || schemeMatch || isProtoRel) {
+      let parsed: URL | null = null;
+      try {
+        parsed = baseHref
+          ? new _URL(cleaned, baseHref)
+          : isProtoRel
+            ? new _URL(cleaned, "https://placeholder.invalid/")
+            : new _URL(cleaned);
+      } catch {
+        parsed = null;
+      }
+      if (parsed) {
+        const protocol = _URLProtocolGet ? _String(_ReflectApply(_URLProtocolGet, parsed, [])) : parsed.protocol;
+        if (protocol !== "http:" && protocol !== "https:") {
+          throw new _TypeError(`${label} scheme "${protocol}" is disabled in untrusted audio sandboxes.`);
+        }
+        assertAllowedSameOriginAndNoCredentials(parsed, baseHref, policy?.allowedSameOriginPrefix, label);
+      }
+    }
+  }
   return rawUrl;
 }
 
-function assertSafeCombinedSampleUrl(baseUrl: string, entry: string, label: string): string {
-  assertSafeSampleUrl(entry, label);
+function assertSafeCombinedSampleUrl(
+  baseUrl: string,
+  entry: string,
+  label: string,
+  policy?: SampleUrlPolicy,
+): string {
+  const entryTrimmed = _ReflectApply(_StringTrim, entry, []) as string;
+  let entryClean = "";
+  for (let i = 0; i < entryTrimmed.length; i++) {
+    const c = entryTrimmed.charCodeAt(i);
+    if (c > 0x20 && c !== 0x7f) entryClean += entryTrimmed[i];
+  }
+  const entryAbsolute =
+    SAMPLE_URL_SCHEME_RE.test(entryClean) || (_ReflectApply(_StringStartsWith, entryClean, ["//"]) as boolean);
+  assertSafeSampleUrl(entry, label, !baseUrl || entryAbsolute ? policy : undefined);
   if (baseUrl) {
     const combined = baseUrl + entry;
     if (combined.length > MAX_SAMPLE_URL_LENGTH) {
       throw new _RangeError(`${label} exceeds ${MAX_SAMPLE_URL_LENGTH} characters.`);
     }
-    assertSafeSampleUrl(combined, label);
+    assertSafeSampleUrl(combined, label, policy);
   }
   return entry;
 }
@@ -4372,6 +4413,7 @@ function sanitizeSampleMapObject(
   maxKeys: number,
   existingCount: number,
   explicitBase?: string,
+  policy?: SampleUrlPolicy,
 ): { cleanMap: Record<string, unknown>; soundKeys: number } {
   const keys = _ObjectKeys(rec);
   if (keys.length > maxKeys) {
@@ -4386,7 +4428,7 @@ function sanitizeSampleMapObject(
     if (typeof b !== "string" || b.length > MAX_SAMPLE_URL_LENGTH) {
       throw new _TypeError("samples() _base must be a bounded string.");
     }
-    cleanMap._base = assertSafeSampleUrl(b, "samples() _base");
+    cleanMap._base = assertSafeSampleUrl(b, "samples() _base", policy);
     topBase = b;
   }
   let runningBase = topBase || explicitBase || "";
@@ -4400,7 +4442,7 @@ function sanitizeSampleMapObject(
     if (k === "_base") continue;
     const lower = _ReflectApply(_StringToLowerCase, k, []) as string;
     if (lower === "bytebeat" || k.length > MAX_ALIAS_NAME_LENGTH) continue;
-    const sanitized = sanitizeSampleVariantValue(rec[k], runningBase, altBase);
+    const sanitized = sanitizeSampleVariantValue(rec[k], runningBase, altBase, policy);
     cleanMap[k] = sanitized.value;
     runningBase = sanitized.nextBase;
     if (sanitized.overrodeBase) altBase = "";
@@ -4416,10 +4458,11 @@ function sanitizeSampleVariantValue(
   raw: unknown,
   runningBase: string,
   altBase = "",
+  policy?: SampleUrlPolicy,
 ): { value: unknown; nextBase: string; overrodeBase: boolean } {
   const validateEntry = (entry: string): string => {
-    assertSafeCombinedSampleUrl(runningBase, entry, "samples() URL");
-    if (altBase) assertSafeCombinedSampleUrl(altBase, entry, "samples() URL");
+    assertSafeCombinedSampleUrl(runningBase, entry, "samples() URL", policy);
+    if (altBase) assertSafeCombinedSampleUrl(altBase, entry, "samples() URL", policy);
     return entry;
   };
   if (typeof raw === "string") {
@@ -4459,7 +4502,7 @@ function sanitizeSampleVariantValue(
       if (typeof nb !== "string" || nb.length > MAX_SAMPLE_URL_LENGTH) {
         throw new _TypeError("samples() _base must be a bounded string.");
       }
-      assertSafeSampleUrl(nb, "samples() _base");
+      assertSafeSampleUrl(nb, "samples() _base", policy);
       if (nb) {
         effectiveBase = nb;
         effectiveAltBase = "";
@@ -4531,12 +4574,18 @@ export function wrapStrudelSamples(
     if (existingCount >= MAX_STRUDEL_SOUNDMAP_ENTRIES) {
       throw new _RangeError(`soundMap exceeds maximum ${MAX_STRUDEL_SOUNDMAP_ENTRIES} registered sounds.`);
     }
+    const resolvedBaseHref =
+      opts.baseHref ?? (typeof location !== "undefined" && typeof location.href === "string" ? location.href : undefined);
+    const urlPolicy: SampleUrlPolicy = {
+      baseHref: resolvedBaseHref,
+      allowedSameOriginPrefix: opts.allowedSameOriginPrefix,
+    };
     let cleanBase: string | undefined;
     if (baseUrl !== undefined) {
       if (typeof baseUrl !== "string" || baseUrl.length > MAX_SAMPLE_URL_LENGTH) {
         throw new _TypeError("samples() baseUrl must be a bounded string.");
       }
-      cleanBase = assertSafeSampleUrl(baseUrl, "samples() baseUrl");
+      cleanBase = assertSafeSampleUrl(baseUrl, "samples() baseUrl", urlPolicy);
     }
     let cleanOpts: Record<string, unknown> | undefined;
     if (options !== undefined) {
@@ -4570,6 +4619,7 @@ export function wrapStrudelSamples(
         MAX_STRUDEL_SAMPLE_KEYS,
         existingCount,
         cleanBase,
+        urlPolicy,
       );
       fwdArg0 = cleanMap;
     } else {
@@ -4625,6 +4675,7 @@ export function wrapStrudelSamples(
                 MAX_STRUDEL_SOUNDMAP_ENTRIES,
                 0,
                 remoteExplicitBase,
+                urlPolicy,
               );
               let additions = 0;
               const mapKeys = _ObjectKeys(cleanMap);
@@ -7317,6 +7368,7 @@ export function isAllowedStrudelFetchUrl(
         if (!prefix || (_ReflectApply(_StringStartsWith, pathname, [prefix]) as boolean)) {
           return true;
         }
+        return false;
       }
     } catch {
       /* ignore malformed baseHref */

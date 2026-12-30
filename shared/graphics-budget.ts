@@ -7699,6 +7699,12 @@ export interface InstallGraphicsGuardOptions {
   /** Disable `Element.prototype.animate()` outright (used by reused desktop frames). */
   disableElementAnimate?: boolean;
   /**
+   * Whether `HTMLImageElement.prototype.decode()` may issue `fetch()` requests to inspect
+   * non-`data:`/non-`blob:` HTTP(S) image URLs. Set `false` in untrusted frames that restrict
+   * `fetch()` (e.g. Strudel, Hydra, CLI render-page) so `img.decode()` cannot bypass fetch guards.
+   */
+  allowNetworkImageInspect?: boolean;
+  /**
    * Optional epoch gate for reused desktop frames (`hydra/main.ts`, `strudel/main.ts`) so
    * async graphics APIs (`toBlob`, `convertToBlob`, `createImageBitmap`, `HTMLImageElement.decode`)
    * cannot deliver callbacks or settle Promises after `resetEpoch()` or `stop`.
@@ -7729,6 +7735,28 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         ? rawTimeout
         : MAX_IMAGE_INSPECT_TIMEOUT_MS;
   const allowWebglContext = opts.allowWebglContext;
+  const allowNetworkImageInspect = opts.allowNetworkImageInspect !== false;
+  const activeImageInspectAborts = new _Map<object, () => void>();
+  const abortActiveImageInspections = (): void => {
+    const tokens: object[] = [];
+    const keys = _ReflectApply(_MapKeys, activeImageInspectAborts, []) as IterableIterator<object>;
+    for (;;) {
+      const step = _ReflectApply(_MapIterNext, keys, []) as IteratorResult<object>;
+      if (step.done) break;
+      pushArr(tokens, step.value);
+    }
+    for (let i = 0; i < tokens.length; i++) {
+      const fn = _ReflectApply(_MapGet, activeImageInspectAborts, [tokens[i]]) as (() => void) | undefined;
+      _ReflectApply(_MapDelete, activeImageInspectAborts, [tokens[i]]);
+      if (fn) {
+        try {
+          fn();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  };
   const asyncEpoch = opts.asyncEpoch;
   const isAsyncEpochCurrent = (ownerEpoch: number): boolean =>
     !asyncEpoch || (asyncEpoch.getEpoch() === ownerEpoch && (asyncEpoch.isActive ? asyncEpoch.isActive() : true));
@@ -11949,6 +11977,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         }) as Promise<number>;
       };
       const inspectBoundedFetchBytes = (url: string, maxBytes: number, isBlobUrl: boolean): Promise<number> => {
+        if (!isBlobUrl && !allowNetworkImageInspect) {
+          return _PromiseReject(new _RangeError("HTMLImageElement.decode network image inspection is disabled."));
+        }
         if (!_fetch || !_ResponseOkGet) {
           return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
         }
@@ -11971,9 +12002,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         let timerId: ReturnType<typeof setTimeout> | undefined;
         let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
         let rejectOnTimeout: ((err: Error) => void) | null = null;
+        const abortToken = _ObjectCreate(null) as object;
         const release = (): void => {
           if (released) return;
           released = true;
+          _ReflectApply(_MapDelete, activeImageInspectAborts, [abortToken]);
           if (timerId !== undefined && _clearTimeout) {
             try {
               _clearTimeout(timerId);
@@ -11987,8 +12020,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           chargedBytes = 0;
         };
         const init = _ObjectCreate(null) as RequestInit;
-        init.credentials = "same-origin";
-        if (!isBlobUrl) init.mode = "cors";
+        init.credentials = isBlobUrl ? "same-origin" : "omit";
+        if (!isBlobUrl) {
+          init.mode = "cors";
+          init.redirect = "error";
+          init.referrerPolicy = "no-referrer";
+        }
         const controller = _AbortController ? new _AbortController() : null;
         let signalAttached = false;
         if (controller && _abortControllerSignalGet && _abortControllerAbort) {
@@ -12003,30 +12040,37 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           release();
           return _PromiseReject(new _RangeError("HTMLImageElement.decode could not inspect image source."));
         }
+        const cancelActiveInspection = (reason: string): void => {
+          timedOut = true;
+          if (controller && _abortControllerAbort) {
+            try {
+              _ReflectApply(_abortControllerAbort, controller, []);
+            } catch {
+              /* ignore */
+            }
+          }
+          if (activeReader && _ReaderCancel) {
+            try {
+              const cp = _ReflectApply(_ReaderCancel, activeReader, []) as Promise<void>;
+              if (cp && typeof cp === "object") safePromiseThen(cp, undefined, () => {});
+            } catch {
+              /* ignore */
+            }
+          }
+          release();
+          if (rejectOnTimeout) {
+            rejectOnTimeout(new _RangeError(reason));
+          }
+        };
+        _ReflectApply(_MapSet, activeImageInspectAborts, [
+          abortToken,
+          () => cancelActiveInspection("HTMLImageElement.decode inspection aborted."),
+        ]);
         return new _Promise<number>((resolve, reject) => {
           rejectOnTimeout = reject;
           if (_setTimeout && _isFinite(imageInspectTimeoutMs) && imageInspectTimeoutMs > 0) {
             timerId = _setTimeout(() => {
-              timedOut = true;
-              if (controller && _abortControllerAbort) {
-                try {
-                  _ReflectApply(_abortControllerAbort, controller, []);
-                } catch {
-                  /* ignore */
-                }
-              }
-              if (activeReader && _ReaderCancel) {
-                try {
-                  const cp = _ReflectApply(_ReaderCancel, activeReader, []) as Promise<void>;
-                  if (cp && typeof cp === "object") safePromiseThen(cp, undefined, () => {});
-                } catch {
-                  /* ignore */
-                }
-              }
-              release();
-              if (rejectOnTimeout) {
-                rejectOnTimeout(new _RangeError("HTMLImageElement.decode inspection timed out."));
-              }
+              cancelActiveInspection("HTMLImageElement.decode inspection timed out.");
             }, imageInspectTimeoutMs);
           }
           let resP: Promise<Response>;
@@ -16886,7 +16930,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     guardWebglProto(WebGL2RenderingContext.prototype, true);
   }
 
-  return { graphics: graphicsBudget, webgl: webglBudget, revokeTrackedBlobUrls: revokeTrackedBlobUrlsImpl };
+  return {
+    graphics: graphicsBudget,
+    webgl: webglBudget,
+    revokeTrackedBlobUrls: () => {
+      abortActiveImageInspections();
+      revokeTrackedBlobUrlsImpl();
+    },
+  };
 }
 
 const sealedWebglObjects = new _WeakSet<object>();

@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { app, dialog, type BrowserWindow } from "electron";
 import { resolveTrustedWindowsSystemRoot } from "../cli/env";
-import { writeOutputFileAtomic } from "../cli/fs-safe";
+import { assertSafeOutputDirAnchor, prepareSafeOutputDir, type SafeOutputDirAnchor, writeOutputFileAtomic } from "../cli/fs-safe";
 import { normalizeForExport } from "../cli/master";
 import { formatMixNotes, type MixNotes } from "../cli/mix-notes";
 import type { MixCheckResult } from "../shared/ipc";
@@ -275,6 +275,7 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
     parent.once("closed", onParentClosed);
     activeAbort = () => { aborted = true; };
     let made: string | null = null;
+    let madeAnchor: SafeOutputDirAnchor | null = null;
     try {
       const frames = Math.round(request.seconds * EXPORT_RATE);
       const deadline = Date.now() + MAX_TOTAL_EXPORT_MS;
@@ -312,6 +313,8 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
         catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST" || n > 99) throw error; folder = join(chosen, `${name} stems ${n}`); }
       }
       made = folder;
+      const folderAnchor = prepareSafeOutputDir(folder, "stem export folder");
+      madeAnchor = folderAnchor;
       const used = new Set<string>();
       const place = (label: string, bytes: Uint8Array, extension: string) => {
         assertExportBudget(deadline);
@@ -319,7 +322,11 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
         let file = base;
         for (let n = 2; used.has(`${file}.${extension}`.toLowerCase()); n++) file = `${base} ${n}`;
         used.add(`${file}.${extension}`.toLowerCase());
-        writeOutputFileAtomic(join(folder, `${file}.${extension}`), bytes, { mode: 0o600, baseDir: folder });
+        writeOutputFileAtomic(join(folder, `${file}.${extension}`), bytes, {
+          mode: 0o600,
+          baseDir: folder,
+          baseAnchor: folderAnchor,
+        });
         assertExportBudget(deadline);
       };
       place("Full mix", encodeWav(mix, EXPORT_RATE, 24), "wav");
@@ -337,6 +344,7 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
         place(part.name, encodeWav(channels, EXPORT_RATE, 24), "wav");
       }
       made = null;
+      madeAnchor = null;
       return folder;
     } catch (error) {
       if (stopped()) return null;
@@ -349,8 +357,15 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
       await terminateChildAndWait(leftover);
       if (activeTempDir === dir) activeTempDir = null;
       await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-      // Only ever a folder this export created a moment ago.
-      if (made) await rm(made, { recursive: true, force: true });
+      // Only ever a folder this export created a moment ago — verify its directory identity before removing.
+      if (made && madeAnchor) {
+        try {
+          assertSafeOutputDirAnchor(madeAnchor, "stem export folder");
+          await rm(made, { recursive: true, force: true });
+        } catch {
+          /* folder was replaced or already removed; refuse to delete an unverified target */
+        }
+      }
     }
   } finally { rendering = false; }
 }

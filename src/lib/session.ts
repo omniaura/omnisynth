@@ -9,7 +9,7 @@ import { projectHistory } from "./history";
 import { openProject, snapshot } from "./projects";
 import { openProjectFile } from "./songs";
 import { DEFAULT_VISUALS, store } from "../stores/app";
-import { mayPersistLocal, onStudioLeave, studio } from "./site";
+import { mayPersistLocal, onStudioEnter, onStudioLeave } from "./site";
 
 const sessionKey = "omnisynth.lastSession";
 // There was exactly one pre-upgrade desktop slot and one v1 transcript.
@@ -48,11 +48,23 @@ function connectAutosave() {
   });
 }
 let mayWrite = false;
+let resumeSeq = 0;
+let enterRestoreUnsub: (() => void) | undefined;
+let stopWatching: (() => void) | undefined;
+
+function clearEnterRestore() {
+  enterRestoreUnsub?.();
+  enterRestoreUnsub = undefined;
+}
 
 // A single desktop recovery slot beside the project's own file. It catches the
 // moment between an edit and its save, and songs too new to have a file.
 // Debounce grouped edits so fader motion and playback don't serialize on every tick.
 function watchSession(slot = true) {
+  if (!mayPersistLocal()) return;
+  clearEnterRestore();
+  stopWatching?.();
+  stopWatching = undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let warned = false;
   let disarmed = false;
@@ -99,7 +111,9 @@ function watchSession(slot = true) {
   };
   window.addEventListener("beforeunload", closing);
   window.addEventListener("pagehide", closing);
-  onStudioLeave(() => {
+  let enterSeq = 0;
+  const stopLeave = onStudioLeave(() => {
+    enterSeq++;
     disarmed = true;
     mayWrite = false;
     clearTimeout(timer);
@@ -108,6 +122,27 @@ function watchSession(slot = true) {
     window.removeEventListener("beforeunload", closing);
     window.removeEventListener("pagehide", closing);
   });
+  const stopEnter = onStudioEnter(() => {
+    if (!disarmed || !mayPersistLocal()) return;
+    const seq = ++enterSeq;
+    disarmed = false;
+    window.addEventListener("beforeunload", closing);
+    window.addEventListener("pagehide", closing);
+    connectAutosave();
+    void (bridge()?.projects.list().then((list) => list !== null, () => true) ?? Promise.resolve(false)).then((ok) => {
+      if (seq === enterSeq && !disarmed && mayPersistLocal()) mayWrite = ok;
+    });
+  });
+  stopWatching = () => {
+    enterSeq++;
+    disarmed = true;
+    clearTimeout(timer);
+    timer = undefined;
+    stopLeave();
+    stopEnter();
+    window.removeEventListener("beforeunload", closing);
+    window.removeEventListener("pagehide", closing);
+  };
 }
 
 // Only reuse the visuals already selected by desktop preferences.
@@ -124,74 +159,113 @@ function newer(slot: string | null, file: OpenedProject): boolean {
 }
 
 export async function resumeSession() {
+  const seq = ++resumeSeq;
+  clearEnterRestore();
   let readable = false;
-  mayWrite = await bridge()?.projects.list().then((list) => list !== null, () => true) ?? false;
-  // If browser-studio sign-out/eviction happened before or during `projects.list()`, stop immediately
-  // so we never read another account's localStorage slot or open a project in an evicted tab.
-  if (studio && !mayPersistLocal()) return;
-  connectAutosave();
-  const last = localStorage.getItem(openKey);
-  let file: OpenedProject | null = null;
+  let left = false;
+  let watched = false;
+  const scheduleEnterRestore = () => {
+    if (watched || enterRestoreUnsub) return;
+    enterRestoreUnsub = onStudioEnter(() => {
+      clearEnterRestore();
+      if (mayPersistLocal()) void resumeSession();
+    });
+  };
+  const leaveUnsub = onStudioLeave(() => {
+    left = true;
+    if (seq === resumeSeq) {
+      mayWrite = false;
+      autosave.disconnect();
+      scheduleEnterRestore();
+    }
+  });
+  const aborted = () => left || seq !== resumeSeq || !mayPersistLocal();
+  const startWatch = (slot = true) => {
+    watched = true;
+    watchSession(slot);
+  };
   try {
-    if (last && mayWrite) file = await bridge()!.projects.open(last).catch(() => null);
-    const slot = localStorage.getItem(sessionKey);
-    // The file is the project, even if something else has changed it since. The slot wins only with
-    // edits that never reached the file. After a crash it can also be older than the file.
-    const raw = file && !newer(slot, file) ? null : slot;
-    if (raw === null && file) {
-      const activeVisuals = store.visuals();
-      readable = true;
-      await openProjectFile(file);
-      restoreVisuals(activeVisuals, snapshot().visuals);
-      projectHistory.clear();
-      watchSession();
-      return;
-    }
-    const claimed = localStorage.getItem(claimedKey) === "1";
-    if (raw === null && claimed) store.changeChat(() => chats.open());
-    if (raw !== null) {
-      if (raw.length > maxChars) throw Error("Session too large");
-      const project = readProject(raw) as ReturnType<typeof readProject> & {localChatProject?: string; projectId?: string; ahead?: boolean};
-      readable = true;
-      if (!project.localChatProject) {
-        project.localChatProject = claimed ? crypto.randomUUID() : "legacy";
-        const migrated = JSON.stringify(project);
-        if (migrated.length > maxChars) throw Error("Session too large");
-        if (mayPersistLocal()) localStorage.setItem(sessionKey, migrated);
+    const canList = await bridge()?.projects.list().then((list) => list !== null, () => true) ?? false;
+    // If browser-studio sign-out/eviction happened before or during `projects.list()`, stop immediately
+    // so we never read another account's localStorage slot or open a project in an evicted tab.
+    if (aborted()) return;
+    mayWrite = canList;
+    connectAutosave();
+    const last = localStorage.getItem(openKey);
+    let file: OpenedProject | null = null;
+    try {
+      if (last && mayWrite) file = await bridge()!.projects.open(last).catch(() => null);
+      if (aborted()) return;
+      const slot = localStorage.getItem(sessionKey);
+      // The file is the project, even if something else has changed it since. The slot wins only with
+      // edits that never reached the file. After a crash it can also be older than the file.
+      const raw = file && !newer(slot, file) ? null : slot;
+      if (raw === null && file) {
+        const activeVisuals = store.visuals();
+        readable = true;
+        await openProjectFile(file);
+        if (aborted()) return;
+        restoreVisuals(activeVisuals, snapshot().visuals);
+        projectHistory.clear();
+        startWatch();
+        return;
       }
-      // The text editor persists each keystroke. Keep any newer draft after
-      // an abrupt exit between an edit and the debounced snapshot.
-      const draft = strudel.captureProject();
-      if (project.strudel && localStorage.getItem("omnisynth.strudel.code") !== null) project.strudel = draft;
-      const activeVisuals = store.visuals();
-      await openProject(project, project.localChatProject, false, project.projectId);
-      restoreVisuals(activeVisuals, project.visuals);
-      projectHistory.clear();
-      if (!claimed && mayPersistLocal()) localStorage.setItem(claimedKey, "1");
-      // The slot can be ahead of the file, and songs from before autosave have none.
-      const mine = file?.id === project.projectId ? file : null;
-      // A shared song that was only listened to still needs none.
-      const untouched = !mine && project.projectId !== undefined && project.ahead === false;
-      autosave.opened(autosave.id(), mine ? contentOf(readProject(mine.json)) : untouched ? contentOf(snapshot()) : null, mine ?? undefined);
-      autosave.touch();
-    }
-  } catch {
-    if (readable) {
-      // Leave the last good copy for a retry: whatever half-loaded is a new
-      // project, which saves to a file of its own and stays out of the slot.
-      autosave.opened(crypto.randomUUID(), null);
-      // The next launch tries the project itself again.
+      const claimed = localStorage.getItem(claimedKey) === "1";
+      if (raw === null && claimed) store.changeChat(() => chats.open());
+      if (raw !== null) {
+        if (raw.length > maxChars) throw Error("Session too large");
+        const project = readProject(raw) as ReturnType<typeof readProject> & {localChatProject?: string; projectId?: string; ahead?: boolean};
+        readable = true;
+        if (!project.localChatProject) {
+          project.localChatProject = claimed ? crypto.randomUUID() : "legacy";
+          const migrated = JSON.stringify(project);
+          if (migrated.length > maxChars) throw Error("Session too large");
+          if (mayPersistLocal()) localStorage.setItem(sessionKey, migrated);
+        }
+        // The text editor persists each keystroke. Keep any newer draft after
+        // an abrupt exit between an edit and the debounced snapshot.
+        const draft = strudel.captureProject();
+        if (project.strudel && localStorage.getItem("omnisynth.strudel.code") !== null) project.strudel = draft;
+        const activeVisuals = store.visuals();
+        await openProject(project, project.localChatProject, false, project.projectId);
+        if (aborted()) return;
+        restoreVisuals(activeVisuals, project.visuals);
+        projectHistory.clear();
+        if (!claimed && mayPersistLocal()) localStorage.setItem(claimedKey, "1");
+        // The slot can be ahead of the file, and songs from before autosave have none.
+        const mine = file?.id === project.projectId ? file : null;
+        // A shared song that was only listened to still needs none.
+        const untouched = !mine && project.projectId !== undefined && project.ahead === false;
+        autosave.opened(autosave.id(), mine ? contentOf(readProject(mine.json)) : untouched ? contentOf(snapshot()) : null, mine ?? undefined);
+        autosave.touch();
+      }
+    } catch {
+      if (aborted()) return;
+      if (readable) {
+        // Leave the last good copy for a retry: whatever half-loaded is a new
+        // project, which saves to a file of its own and stays out of the slot.
+        autosave.opened(crypto.randomUUID(), null);
+        // The next launch tries the project itself again.
+        if (mayPersistLocal()) {
+          try { if (last) localStorage.setItem(openKey, last); else localStorage.removeItem(openKey); } catch { /* Its recovery slot is still there. */ }
+        }
+        store.showToast("Couldn’t reopen the last project. It is kept as it was, and new work saves separately.");
+        startWatch(false);
+        return;
+      }
       if (mayPersistLocal()) {
-        try { if (last) localStorage.setItem(openKey, last); else localStorage.removeItem(openKey); } catch { /* Its recovery slot is still there. */ }
+        try { localStorage.removeItem(sessionKey); } catch { /* storage unavailable */ }
       }
-      store.showToast("Couldn’t reopen the last project. It is kept as it was, and new work saves separately.");
-      watchSession(false);
-      return;
+      store.showToast("Could not reopen the previous session. Choose Open to find your saved projects.");
     }
-    if (mayPersistLocal()) {
-      try { localStorage.removeItem(sessionKey); } catch { /* storage unavailable */ }
+    if (aborted()) return;
+    startWatch();
+  } finally {
+    leaveUnsub?.();
+    if (seq === resumeSeq && aborted()) {
+      mayWrite = false;
+      autosave.disconnect();
+      scheduleEnterRestore();
     }
-    store.showToast("Could not reopen the previous session. Choose Open to find your saved projects.");
   }
-  watchSession();
 }

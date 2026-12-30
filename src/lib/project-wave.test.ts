@@ -119,9 +119,10 @@ test("masterLatency clamps unbounded masterFx chains and exportSong enforces pri
   const src = readFileSync(join(process.cwd(), "electron", "project-wave.ts"), "utf8");
   assert.equal(src.includes("0o644"), false, "exportSong must not write world-readable 0644 files");
   assert.match(src, /mkdir\(folder,\s*\{\s*mode:\s*0o700\s*\}\)/);
-  assert.match(src, /writeOutputFileAtomic\(join\(folder,\s*`\$\{file\}\.\$\{extension\}`\),\s*bytes,\s*\{\s*mode:\s*0o600,\s*baseDir:\s*folder\s*\}\)/);
+  assert.match(src, /prepareSafeOutputDir\(folder,\s*"stem export folder"\)/);
+  assert.match(src, /writeOutputFileAtomic\(join\(folder,\s*`\$\{file\}\.\$\{extension\}`\),\s*bytes,\s*\{\s*mode:\s*0o600,\s*baseDir:\s*folder,\s*baseAnchor:\s*folderAnchor,?\s*\}\)/);
   assert.match(src, /normalizeForExport\(mix,\s*EXPORT_RATE,\s*-14,\s*-1\);\s*assertExportBudget\(deadline\);/);
-  assert.match(src, /writeOutputFileAtomic\(join\(folder,\s*`\$\{file\}\.\$\{extension\}`\),\s*bytes,\s*\{\s*mode:\s*0o600,\s*baseDir:\s*folder\s*\}\);\s*assertExportBudget\(deadline\);/);
+  assert.match(src, /writeOutputFileAtomic\(join\(folder,\s*`\$\{file\}\.\$\{extension\}`\),\s*bytes,\s*\{\s*mode:\s*0o600,\s*baseDir:\s*folder,\s*baseAnchor:\s*folderAnchor,?\s*\}\);\s*assertExportBudget\(deadline\);/);
 });
 
 test("an export with missing notes stops and names the parts", () => {

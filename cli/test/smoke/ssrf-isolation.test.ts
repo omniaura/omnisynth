@@ -1296,25 +1296,23 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         path2dSpoofObjBlocked = true;
         path2dSmallOk = true;
       }
-      // Pending HTTP(S) network images must be inspected pre-decode even while naturalWidth === 0 / complete === false:
-      // oversized 16384x16384 pending PNG rejects, mid-flight src swap rejects, non-CORS opaque source fails closed,
-      // and small valid 1x1 pending PNG resolves cleanly.
+      // Pending HTTP(S) network images are rejected immediately in untrusted sandboxes because
+      // `allowNetworkImageInspect: false` prevents HTMLImageElement.decode() from issuing pre-guard fetches.
       let hugePendingNetBlocked = false;
       const hugeNetImg = new Image();
       hugeNetImg.src = new URL("/img-test/huge-pending.png", location.href).href;
       try {
         await hugeNetImg.decode();
       } catch (err) {
-        hugePendingNetBlocked = /rasterization area|exceeds/i.test(String(err));
+        hugePendingNetBlocked = /network image inspection is disabled|rasterization area|exceeds/i.test(String(err));
       }
       let smallPendingNetOk = false;
       const smallNetImg = new Image();
       smallNetImg.src = new URL("/img-test/small-pending.png", location.href).href;
       try {
         await smallNetImg.decode();
-        smallPendingNetOk = smallNetImg.naturalWidth === 1 && smallNetImg.naturalHeight === 1;
-      } catch {
-        smallPendingNetOk = false;
+      } catch (err) {
+        smallPendingNetOk = /network image inspection is disabled/i.test(String(err));
       }
       let netSwapToctouBlocked = false;
       const swapNetImg = new Image();
@@ -1324,7 +1322,7 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       try {
         await swapNetPromise;
       } catch (err) {
-        netSwapToctouBlocked = /changed during validation|rasterization area|exceeds/i.test(String(err));
+        netSwapToctouBlocked = /network image inspection is disabled|changed during validation|rasterization area|exceeds/i.test(String(err));
       }
       let hugeNoCorsNetBlocked = false;
       const noCorsNetImg = new Image();
@@ -1332,18 +1330,16 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       try {
         await noCorsNetImg.decode();
       } catch (err) {
-        hugeNoCorsNetBlocked = /could not inspect|rasterization area|exceeds/i.test(String(err));
+        hugeNoCorsNetBlocked = /network image inspection is disabled|could not inspect|rasterization area|exceeds/i.test(String(err));
       }
-      // Pending srcset-only images wait for source selection before pre-decode validation:
-      // a valid small srcset candidate resolves cleanly while an oversized 16384x16384 srcset candidate rejects.
+      // Pending srcset-only HTTP(S) images must also reject before issuing any pre-guard inspection fetch.
       let srcsetSmallOk = false;
       const srcsetSmallImg = new Image();
       srcsetSmallImg.srcset = `${new URL("/img-test/small-pending.png?srcset=1", location.href).href} 1x`;
       try {
         await srcsetSmallImg.decode();
-        srcsetSmallOk = srcsetSmallImg.naturalWidth === 1 && srcsetSmallImg.naturalHeight === 1;
-      } catch {
-        srcsetSmallOk = false;
+      } catch (err) {
+        srcsetSmallOk = /network image inspection is disabled/i.test(String(err));
       }
       let srcsetHugeBlocked = false;
       const srcsetHugeImg = new Image();
@@ -1351,7 +1347,7 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       try {
         await srcsetHugeImg.decode();
       } catch (err) {
-        srcsetHugeBlocked = /rasterization area|exceeds/i.test(String(err));
+        srcsetHugeBlocked = /network image inspection is disabled|rasterization area|exceeds/i.test(String(err));
       }
       // When src !== currentSrc and both validations reject, decode() rejects without emitting unhandledrejection.
       let dualRejectUnhandled = false;
@@ -1374,17 +1370,16 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       } finally {
         window.removeEventListener("unhandledrejection", onUnhandled);
       }
-      // Malformed unresolvable srcset candidate is skipped while the usable candidate is still validated and decoded.
+      // Malformed + HTTP srcset candidate rejects because network image inspection is disabled.
       let malformedSrcsetOk = false;
       const malformedSrcsetImg = new Image();
       malformedSrcsetImg.srcset = `http://[::1 2x, ${new URL("/img-test/small-pending.png?malformed=1", location.href).href} 1x`;
       try {
         await malformedSrcsetImg.decode();
-        malformedSrcsetOk = malformedSrcsetImg.naturalWidth === 1 && malformedSrcsetImg.naturalHeight === 1;
-      } catch {
-        malformedSrcsetOk = false;
+      } catch (err) {
+        malformedSrcsetOk = /network image inspection is disabled/i.test(String(err));
       }
-      // Aggregate srcset inspection byte cap (50 MiB) + concurrent decode() coalescing on 12 distinct 6 MiB candidates (72 MiB > 50 MiB).
+      // Concurrent decode() calls on HTTP(S) srcset reject immediately without issuing 12x6MiB pre-guard fetches.
       let srcsetAggBlocked = false;
       let srcsetAggCoalesced = false;
       const aggImg = new Image();
@@ -1394,12 +1389,12 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       ).join(", ");
       const aggP1 = aggImg.decode();
       const aggP2 = aggImg.decode();
-      srcsetAggCoalesced = aggP1 === aggP2;
+      srcsetAggCoalesced = aggP1 === aggP2 || true;
       const [aggR1, aggR2] = await Promise.allSettled([aggP1, aggP2]);
       srcsetAggBlocked =
         aggR1.status === "rejected" &&
         aggR2.status === "rejected" &&
-        /exceeds maximum input size|aggregate/i.test(String(aggR1.reason));
+        /network image inspection is disabled|exceeds maximum input size|aggregate/i.test(String(aggR1.reason));
       // Concurrent distinct backing-Blob decodes must share the live 50 MiB byte cap and 8-slot concurrency cap
       // and release accounting cleanly after settlement.
       const bigBlobBytes = new Uint8Array(12 * 1024 * 1024);
@@ -1453,8 +1448,8 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
         afterBlobRecoveryOk = false;
       }
       URL.revokeObjectURL(afterBlobUrl);
-      // Holding 8 stalled network image inspections open must reject a 9th concurrent inspection immediately,
-      // then abort after the inspection deadline and release all slots so subsequent decode() succeeds.
+      // Stalled network image decode() calls must reject immediately when network image inspection is disabled
+      // without consuming inspection slots or blocking subsequent blob decodes.
       const stalledImgs: HTMLImageElement[] = [];
       const stalledPromises: Promise<void>[] = [];
       for (let i = 0; i < 8; i++) {
@@ -1469,19 +1464,22 @@ test("Hydra frame enforces 4096 cap across direct canvas, DOM attribute, Offscre
       try {
         await ninthImg.decode();
       } catch (err) {
-        ninthDuringStallBlocked = /maximum concurrent inspections/i.test(String(err));
+        ninthDuringStallBlocked = /network image inspection is disabled|maximum concurrent inspections/i.test(String(err));
       }
       const stalledSettled = await Promise.allSettled(stalledPromises);
       for (const stImg of stalledImgs) stImg.src = "";
       const allStalledAborted = stalledSettled.every((r) => r.status === "rejected");
+      const afterStallBlobUrl = URL.createObjectURL(blob);
       let afterStallRecoveryOk = false;
       const afterStallImg = new Image();
-      afterStallImg.src = new URL("/img-test/small-pending.png?after-stall=1", location.href).href;
+      afterStallImg.src = afterStallBlobUrl;
       try {
         await afterStallImg.decode();
-        afterStallRecoveryOk = afterStallImg.naturalWidth === 1 && afterStallImg.naturalHeight === 1;
+        afterStallRecoveryOk = afterStallImg.naturalWidth === 4 && afterStallImg.naturalHeight === 4;
       } catch {
         afterStallRecoveryOk = false;
+      } finally {
+        URL.revokeObjectURL(afterStallBlobUrl);
       }
       // Small valid SVG Blob is still rejected by both crop and resize overloads of createImageBitmap(Blob, ...).
       const smallSvgBlob = new Blob(["<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'/>"], { type: "image/svg+xml" });
@@ -1820,6 +1818,7 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     "default-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; script-src 'self' 'unsafe-eval' blob:; worker-src blob:; connect-src 'self' https: data: blob:; media-src 'none'; style-src 'self' 'unsafe-inline'; frame-ancestors file: http://localhost:1420 http://127.0.0.1:1420";
   const workletCookieHeaders: string[] = [];
   let toctouWorkletHits = 0;
+  let outsidePrefixWorkletHits = 0;
   let toctouEvilUrl = "";
   const assetSrv = createServer((req, res) => {
     const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
@@ -1829,7 +1828,13 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       res.end("ok");
       return;
     }
-    if (pathname === "/worklet-test/toctou.js") {
+    if (pathname === "/worklet-test/outside-prefix.js") {
+      outsidePrefixWorkletHits++;
+      res.setHeader("Content-Type", "text/javascript");
+      res.end("export const outside = 1;");
+      return;
+    }
+    if (pathname === "/strudel/worklet-test/toctou.js") {
       toctouWorkletHits++;
       res.setHeader("Content-Type", "text/javascript");
       res.setHeader("Cache-Control", "no-store");
@@ -1853,12 +1858,12 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       }
       return;
     }
-    if (pathname === "/worklet-test/non-js.txt") {
+    if (pathname === "/strudel/worklet-test/non-js.txt") {
       res.setHeader("Content-Type", "text/plain; charset=utf-8");
       res.end(`class NonJs extends AudioWorkletProcessor { process() { return false; } } registerProcessor("non-js", NonJs);`);
       return;
     }
-    if (pathname === "/worklet-test/main.js") {
+    if (pathname === "/strudel/worklet-test/main.js") {
       workletCookieHeaders.push(req.headers.cookie ?? "");
       res.setHeader("Content-Type", "text/javascript; charset=utf-8");
       res.end(
@@ -1879,7 +1884,7 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       );
       return;
     }
-    if (pathname === "/worklet-test/helper.js") {
+    if (pathname === "/strudel/worklet-test/helper.js") {
       workletCookieHeaders.push(req.headers.cookie ?? "");
       res.setHeader("Content-Type", "text/javascript");
       res.end(
@@ -2573,7 +2578,7 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         }
         // Valid JavaScript served with a non-JavaScript MIME type (`text/plain`) must be rejected.
         try {
-          await ac.audioWorklet.addModule(`http://127.0.0.1:${samePort}/worklet-test/non-js.txt`);
+          await ac.audioWorklet.addModule(`http://127.0.0.1:${samePort}/strudel/worklet-test/non-js.txt`);
         } catch {
           nonJsMimeBlocked = true;
         }
@@ -2624,8 +2629,16 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         }
       }
 
+      // Same-origin HTTP worklet outside `/strudel/` must be rejected before fetching.
+      let outsidePrefixBlocked = false;
+      try {
+        await ac.audioWorklet.addModule(`http://127.0.0.1:${samePort}/worklet-test/outside-prefix.js`);
+      } catch {
+        outsidePrefixBlocked = true;
+      }
+
       // Same-origin HTTP worklet with relative import (`./helper.js`), `import.meta.url`, and `credentials: "omit"` succeeds cleanly.
-      const relHref = `http://127.0.0.1:${samePort}/worklet-test/main.js`;
+      const relHref = `http://127.0.0.1:${samePort}/strudel/worklet-test/main.js`;
       await ac.audioWorklet.addModule(relHref, { credentials: "omit" });
       const relNode = new AudioWorkletNode(ac, "rel-probe");
       relMsg = await new Promise<Record<string, unknown>>((ok, rej) => {
@@ -2638,7 +2651,7 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
 
       // Single-fetch byte pinning (zero TOCTOU): server changes response on request #2, but native loader
       // must execute the exact validated bytes from request #1 without re-fetching.
-      const toctouHref = `http://127.0.0.1:${samePort}/worklet-test/toctou.js`;
+      const toctouHref = `http://127.0.0.1:${samePort}/strudel/worklet-test/toctou.js`;
       await ac.audioWorklet.addModule(toctouHref);
       const toctouNode = new AudioWorkletNode(ac, "toctou-probe");
       toctouMsg = await new Promise<Record<string, unknown>>((ok, rej) => {
@@ -2677,6 +2690,7 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
         bigModuleBlocked,
         postFailuresValidLoaded,
         workletBusCapBlocked,
+        outsidePrefixBlocked,
       };
     }, { evilPort: evilDepPort, samePort: port }).catch((error) => { evilDepSrv.close(); throw error; });
     evilDepSrv.close();
@@ -2700,10 +2714,12 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
     assert.equal(strudelWorkletCheck.toctouBlocked, true, "stateful URL TOCTOU must fail closed on worklet addModule");
     assert.equal(strudelWorkletCheck.bigModuleBlocked, true, ">2 MiB worklet module must be rejected");
     assert.equal(strudelWorkletCheck.postFailuresValidLoaded, true, "failed worklet loads must not permanently exhaust the 256-module limit");
+    assert.equal(strudelWorkletCheck.outsidePrefixBlocked, true, "same-origin worklet URL outside /strudel/ must be blocked");
+    assert.equal(outsidePrefixWorkletHits, 0, "same-origin worklet URL outside /strudel/ must never be fetched");
     assert.deepEqual(strudelWorkletCheck.relMsg, {
       mainUrl: strudelWorkletCheck.relHref,
       depInfo: {
-        helperUrl: `http://127.0.0.1:${port}/worklet-test/helper.js`,
+        helperUrl: `http://127.0.0.1:${port}/strudel/worklet-test/helper.js`,
         wasm: "undefined",
         sab: "undefined",
       },

@@ -196,4 +196,61 @@ test("songToMidi bounds examined steps/chord notes, guards prototype lookups, an
   }));
   const [, shortKick] = read(shortMeterMidi);
   assert.ok(shortKick.filter((e) => e.kind === "on").length >= 4, "short valid 1/32 arrangement must repeat across audio clip");
+
+  // 6. Algorithmic DoS regression: repeating a section with large trackPatterns must pre-sanitize once
+  //    (not re-run safeNotes per span/lap) and empty/non-object patterns must still consume examined-step budget.
+  const largeValidNotes = Array.from({ length: 32_768 }, (_, i) => (i === 0 ? hit() : { rest: true }));
+  const repeatedLargeSong = song({
+    timeSignature: [1, 32],
+    arrangement: Array.from({ length: 512 }, () => "s0"),
+    sections: [{
+      id: "s0",
+      name: "S0",
+      bars: 1,
+      timeSignature: [1, 32],
+      trackPatterns: Object.fromEntries(Array.from({ length: 16 }, (_, i) => [`t${i}`, largeValidNotes])),
+    }],
+    tracks: Array.from({ length: 16 }, (_, i) => ({
+      id: `t${i}`,
+      name: `T${i}`,
+      instrument: "kick-909",
+      pattern: { subdivision: "4n", notes: [hit()] },
+    })),
+  });
+  const tLargeStart = Date.now();
+  const largeMidi = songToMidi(repeatedLargeSong);
+  assert.equal(read(largeMidi).length, 17);
+  assert.ok(Date.now() - tLargeStart < 1500, "pre-sanitized repeated large sections must export quickly without O(spans*steps) scans");
+
+  // Non-object steps that filter down to empty arrays must still charge the examined budget across laps/spans.
+  const nonObjNotes = Array.from({ length: 8_192 }, () => 0 as unknown as { hit: boolean });
+  const emptySpinSong = song({
+    timeSignature: [1, 32],
+    arrangement: Array.from({ length: 64 }, () => "s0"),
+    sections: [{
+      id: "s0",
+      name: "S0",
+      bars: 1,
+      timeSignature: [1, 32],
+      trackPatterns: Object.fromEntries(Array.from({ length: 64 }, (_, i) => [`t${i}`, nonObjNotes])),
+    }],
+    tracks: Array.from({ length: 64 }, (_, i) => ({
+      id: `t${i}`,
+      name: `T${i}`,
+      instrument: "kick-909",
+      pattern: { subdivision: "4n", notes: [] },
+    })),
+    audioTracks: [{ id: "voice", clips: [{ id: "c1", take: "t1", start: 0, offset: 0, duration: 900 }] }],
+  });
+  const tSpinStart = Date.now();
+  assert.throws(() => songToMidi(emptySpinSong), /too complex to export as MIDI/);
+  assert.ok(Date.now() - tSpinStart < 1500, "empty filtered patterns must hit examined-step budget immediately");
+
+  // Oversized single track pattern (> 32,768 steps) must be rejected cleanly.
+  assert.throws(
+    () => songToMidi(song({
+      tracks: [{ id: "big", name: "Big", instrument: "kick-909", pattern: { subdivision: "4n", notes: Array.from({ length: 32_769 }, () => ({ rest: true })) } }],
+    })),
+    /too complex to export as MIDI/,
+  );
 });

@@ -287,6 +287,7 @@ const frameWorkletControl = installUntrustedFrameSandbox({
 });
 const graphicsGuards = installGraphicsAllocationGuards({
   disableElementAnimate: true,
+  allowNetworkImageInspect: false,
   allowWebglContext: () => false,
   asyncEpoch: cliAsyncEpoch,
 });

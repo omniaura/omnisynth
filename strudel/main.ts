@@ -286,6 +286,7 @@ const workletControl = installUntrustedFrameSandbox({
   extraBlockedGlobals: IS_WEB_MODE
     ? ["initStrudel", "fetch", "XMLHttpRequest", ...REUSED_FRAME_BLOCKED_OBSERVERS]
     : ["initStrudel", "XMLHttpRequest", ...REUSED_FRAME_BLOCKED_OBSERVERS],
+  allowedSameOriginPrefix: IS_WEB_MODE ? undefined : "/strudel/",
   asyncEpoch: liveAsyncEpoch,
   isTrustedWorklet: (w) => {
     if (!hostAudioContext || !_BaseAudioContextWorkletGet) return false;
@@ -298,6 +299,7 @@ const workletControl = installUntrustedFrameSandbox({
 });
 const graphicsGuards = installGraphicsAllocationGuards({
   disableElementAnimate: true,
+  allowNetworkImageInspect: false,
   allowWebglContext: () => false,
   asyncEpoch: liveAsyncEpoch,
 });

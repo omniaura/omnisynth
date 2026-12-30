@@ -479,4 +479,49 @@ test("AudioDeck.discardRecording cancels pending openMicrophone start, stops pla
     assert.equal(deck.state().recording, null);
     assert.equal(deck.tracks[0].clips.length, 0, "discarded recording must not save a clip");
   }
+
+  // 3. discardRecording() called after finish() cleared this.pass (while settle()/saveTake is in flight)
+  //    must still bump generation so settle() never mutates tracks or invokes onRecorded after sign-out.
+  {
+    const host = createFakeHost();
+    const mic = createFakeInput();
+    mic.handle.finish = () => ({
+      sampleRate: 48_000,
+      start: 0,
+      inputLatency: 0,
+      samples: new Int16Array(48_000).fill(4096),
+      truncated: false,
+    });
+    const ctx = Tone.getContext() as unknown as { createBuffer: (c: number, len: number, sr: number) => unknown };
+    const origCreateBuffer = ctx.createBuffer;
+    ctx.createBuffer = (_c: number, len: number) => {
+      const data = new Float32Array(len);
+      return { getChannelData: () => data };
+    };
+    try {
+      let onRecordedCalls = 0;
+      const problems: string[] = [];
+      const deck = new AudioDeck(host, { openInput: async () => mic.handle });
+      deck.onRecorded = (_trackId, apply) => {
+        onRecordedCalls++;
+        apply();
+      };
+      deck.onProblem = (msg) => problems.push(msg);
+      const track = deck.add("Voice");
+      await deck.record(track.id, { countIn: 0 });
+      // Stop recording: finish() clears this.pass synchronously and starts awaiting saveTake().
+      deck.onStop();
+      assert.equal(deck.state().recording, null, "this.pass must already be cleared before discardRecording()");
+
+      // Sign-out / leave fires discardRecording() while this.pass is already null and saveTake() is in flight.
+      deck.discardRecording();
+      await new Promise((r) => setTimeout(r, 25));
+
+      assert.equal(onRecordedCalls, 0, "in-flight settle() must not invoke onRecorded after discardRecording()");
+      assert.equal(deck.tracks[0].clips.length, 0, "in-flight settle() must not mutate tracks after discardRecording()");
+      assert.deepEqual(problems, [], "discardRecording() must not surface song-changed problem toasts");
+    } finally {
+      ctx.createBuffer = origCreateBuffer;
+    }
+  }
 });

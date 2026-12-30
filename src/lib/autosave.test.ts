@@ -115,3 +115,69 @@ test("says where the work went when another app changed the file", async () => {
   await autosave.flush();
   assert.match(told[0], /changed “Song”.*“Song 2”/);
 });
+
+test("disconnect cancels queued and retry timers, suppresses closing, and ignores late completions", async () => {
+  let resolveInFlight: ((value: SavedProject | null) => void) | undefined;
+  let rejectNext = false;
+  const { autosave, song, sent, now, told } = setup(async () => {
+    if (rejectNext) throw new Error("Disk full");
+    return new Promise((resolve) => {
+      resolveInFlight = resolve;
+    });
+  });
+
+  // Pending quiet timer should not fire after disconnect.
+  song.tracks.push("a");
+  autosave.touch();
+  autosave.disconnect();
+  autosave.closing();
+  await pause(80);
+  assert.equal(sent.length, 0);
+  assert.equal(now.length, 0);
+
+  // Reconnect and start an in-flight save, then disconnect before it settles.
+  const sent2: ProjectSaveRequest[] = [];
+  const now2: ProjectSaveRequest[] = [];
+  autosave.connect({
+    available: () => true,
+    capture: () => ({ name: song.name, chat: "legacy", content: contentOf(song), empty: !song.tracks.length }),
+    save: async (request) => {
+      sent2.push(request);
+      if (rejectNext) throw new Error("Disk full");
+      return new Promise((resolve) => { resolveInFlight = resolve; });
+    },
+    saveNow: (request) => { now2.push(request); },
+    remember: () => {},
+    tell: (message) => { told.push(message); },
+  });
+  const pending = autosave.flush();
+  assert.equal(sent2.length, 1);
+  autosave.disconnect();
+  autosave.closing();
+  assert.equal(now2.length, 0);
+  const finish = resolveInFlight as ((value: SavedProject | null) => void) | undefined;
+  assert.ok(finish);
+  finish({ path: "/p/Song", fileName: "Song", savedAt: 1 });
+  await pending;
+
+  // Retry timer from a failed save must also stop after disconnect.
+  rejectNext = true;
+  autosave.connect({
+    available: () => true,
+    capture: () => ({ name: song.name, chat: "legacy", content: contentOf(song), empty: !song.tracks.length }),
+    save: async (request) => {
+      sent2.push(request);
+      throw new Error("Disk full");
+    },
+    saveNow: (request) => { now2.push(request); },
+    remember: () => {},
+    tell: (message) => { told.push(message); },
+  });
+  song.tracks.push("b");
+  await autosave.flush();
+  const countBeforeDisconnect = sent2.length;
+  autosave.disconnect();
+  await pause(80);
+  assert.equal(sent2.length, countBeforeDisconnect, "disconnect stops retry loop");
+  assert.equal(now2.length, 0, "disconnect suppresses closing saves");
+});

@@ -1,4 +1,4 @@
-import { fileKey } from "../lib/site";
+import { fileKey, mayPersistLocal } from "../lib/site";
 import type { ArtifactClient } from "../../electron/artifacts-controller";
 import type { OpenedProject, ProjectListing, ProjectPage, ProjectSaveRequest, SavedProject } from "../../shared/ipc";
 import { PROJECT, privateProjectData } from "../../shared/loops";
@@ -34,7 +34,7 @@ function summary(value: unknown): Summary {
 /** What Ditto accepts as a title: something, up to 80 characters. */
 const titled = (name: string) => name.replace(/[\0\r\n]+/g, " ").trim().slice(0, 80).trim() || "Untitled";
 
-export function createFiles(send: Send, storage: Store) {
+export function createFiles(send: Send, storage: Store, mayPersist: () => boolean = mayPersistLocal) {
   const read = <T extends object>(key: string): T | undefined => {
     try {
       const value = JSON.parse(storage.getItem(key) ?? "null");
@@ -42,6 +42,7 @@ export function createFiles(send: Send, storage: Store) {
     } catch { return undefined; }
   };
   const put = (key: string, value: unknown) => {
+    if (!mayPersist()) return;
     try { storage.setItem(key, JSON.stringify(value)); } catch { /* A later listing finds the file again. */ }
   };
   const ids = (prefix: string) => Array.from({ length: storage.length }, (_, i) => storage.key(i) ?? "")

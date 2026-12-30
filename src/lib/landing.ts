@@ -2,7 +2,7 @@ import { createSignal } from "solid-js";
 import { fromLink, isSongPath, site } from "../../shared/project";
 import { strudel } from "../engine/strudel";
 import { store } from "../stores/app";
-import { studio, webBuild as web } from "./site";
+import { mayPersistLocal, studio, webBuild as web } from "./site";
 import { openProject } from "./projects";
 
 /** A song someone opened from a link. It is read once per page load, wherever it ends up showing. */
@@ -27,7 +27,7 @@ export async function openLanding(mayReplace: () => boolean | Promise<boolean>):
   if (studio) {
     history.replaceState(null, "", "/");
     // Someone else's visuals wait for Run after a reload, like those in an opened file.
-    localStorage.removeItem("omnisynth.visuals");
+    if (mayPersistLocal()) localStorage.removeItem("omnisynth.visuals");
   }
   document.title = store.songName() + " · OmniSynth";
   // A song written as code runs that code when played, so it opens where the code can be read first.

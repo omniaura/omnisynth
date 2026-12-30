@@ -1,6 +1,6 @@
 import { createSignal } from "solid-js";
 import { DittoProfiles } from "@heyditto/sdk/profiles";
-import { STUDIO_ORIGIN, studio } from "../lib/site";
+import { STUDIO_ORIGIN, notifyStudioLeave, setStudioStorageGate, studio } from "../lib/site";
 
 /**
  * Sign in with Ditto for the browser studio: a public client with PKCE.
@@ -19,171 +19,105 @@ const NEEDED = "artifacts:app";
 const pendingKey = "omnisynth.signin";
 const sessionKey = "omnisynth.account";
 /** Whose projects and chats this browser holds. */
-const ownerKey = "omnisynth.owner";
+export const ownerKey = "omnisynth.owner";
+const channelName = "omnisynth.account";
 const EARLY_MS = 60_000;
 
-interface Session { token: string; refresh?: string; expires: number; scope: string; id: string; handle: string | null }
+export interface Session { token: string; refresh?: string; expires: number; scope: string; id: string; handle: string | null }
 interface Pending { state: string; verifier: string; at: number; back: string }
+type StorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
+type BroadcastMessage = { type: "signout" } | { type: "owner"; owner: string };
+interface BroadcastChannelLike {
+  postMessage(message: BroadcastMessage): void;
+  addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
+  removeEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
+  close(): void;
+}
+interface StorageEventTargetLike {
+  addEventListener(type: "storage", listener: (event: { key: string | null; newValue: string | null }) => void): void;
+  removeEventListener(type: "storage", listener: (event: { key: string | null; newValue: string | null }) => void): void;
+}
 
 export class DittoError extends Error {
   constructor(readonly status: number, message = `Ditto request failed (${status})`) { super(message); }
 }
 
-function read<T>(key: string): T | null {
-  try { return JSON.parse(sessionStorage.getItem(key) ?? "null") as T | null; } catch { return null; }
+/** Validate a persisted session record before trusting any of its fields. */
+export function parseStoredSession(raw: unknown): Session | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw as Record<string, unknown>;
+  if (
+    typeof value.token !== "string" || !/^[!-~]+$/.test(value.token) ||
+    typeof value.expires !== "number" || !Number.isFinite(value.expires) ||
+    typeof value.scope !== "string" || !value.scope.split(" ").includes(NEEDED) ||
+    typeof value.id !== "string" || !value.id ||
+    (value.handle !== null && typeof value.handle !== "string") ||
+    (value.refresh !== undefined && (typeof value.refresh !== "string" || !value.refresh))
+  ) {
+    return null;
+  }
+  return {
+    token: value.token,
+    ...(value.refresh !== undefined ? { refresh: value.refresh } : {}),
+    expires: value.expires,
+    scope: value.scope,
+    id: value.id,
+    handle: value.handle,
+  };
+}
+
+function readJson<T>(storage: Pick<Storage, "getItem"> | null, key: string): T | null {
+  if (!storage) return null;
+  try { return JSON.parse(storage.getItem(key) ?? "null") as T | null; } catch { return null; }
+}
+
+function storageKeys(storage: StorageLike | null): string[] {
+  if (!storage) return [];
+  const keys: string[] = [];
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i);
+    if (key !== null) keys.push(key);
+  }
+  return keys;
+}
+
+/** True if browser storage holds any `omnisynth.*` entries from an earlier session. */
+export function hasStoredWork(storage: StorageLike | null): boolean {
+  try {
+    return storageKeys(storage).some((key) => key.startsWith("omnisynth."));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Remove all `omnisynth.*` keys from localStorage, explicitly removing `omnisynth.owner`
+ * LAST so an interrupted cleanup still identifies leftover data as belonging to a prior account
+ * and the cross-tab `storage` event fires only after all other keys are gone.
+ */
+export function clearStoredWork(storage: StorageLike | null): void {
+  if (!storage) return;
+  const keys = storageKeys(storage).filter((key) => key.startsWith("omnisynth.") && key !== ownerKey);
+  for (const key of keys) storage.removeItem(key);
+  storage.removeItem(ownerKey);
 }
 
 /** Only a path on this site, so a stored value can never send someone elsewhere. */
 export const safeBack = (back: unknown): string =>
   typeof back === "string" && /^\/(?![/\\])/.test(back) && !back.startsWith("/callback") ? back : "/";
 
-/**
- * Runs before anything reads the address. It takes the sign-in answer out of
- * the address bar and puts back the song link that was open before.
- */
-function takeAnswer(): { params: URLSearchParams; pending: Pending | null } | null {
-  if (!studio || location.pathname !== "/callback") return null;
-  const params = new URLSearchParams(location.search), pending = read<Pending>(pendingKey);
-  sessionStorage.removeItem(pendingKey);
-  history.replaceState(null, "", safeBack(pending?.back));
-  return { params, pending };
-}
-let answer = takeAnswer();
-
-const [session, writeSession] = createSignal<Session | null>(studio ? read<Session>(sessionKey) : null);
-/** True once a session ended by itself, while someone may still be working. */
-const [ended, setEnded] = createSignal(false);
-export const account = { session, ended, canSpend: () => session()?.scope.split(" ").includes(SPEND) ?? false };
-
-function keep(next: Session | null) {
-  if (next) sessionStorage.setItem(sessionKey, JSON.stringify(next));
-  else sessionStorage.removeItem(sessionKey);
-  writeSession(next);
-}
-
 const encode = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 const random = () => encode(crypto.getRandomValues(new Uint8Array(32)));
-
-export async function signIn(back = location.pathname + location.hash): Promise<void> {
-  const state = random(), verifier = random();
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
-  const pending: Pending = { state, verifier, at: Date.now(), back: safeBack(back) };
-  sessionStorage.setItem(pendingKey, JSON.stringify(pending));
-  const url = new URL("/authorize", API);
-  url.search = new URLSearchParams({
-    client_id: CLIENT, redirect_uri: CALLBACK, response_type: "code", scope: SCOPES.join(" "), state,
-    code_challenge_method: "S256", code_challenge: encode(new Uint8Array(digest)),
-  }).toString();
-  location.assign(url);
-}
-
-/** A renewal may leave the scope out, which means it is still `had`. */
-async function tokens(body: Record<string, string>, had?: string): Promise<Pick<Session, "token" | "refresh" | "expires" | "scope">> {
-  const response = await fetch(API + "/token", {
-    method: "POST", body: new URLSearchParams({ client_id: CLIENT, ...body }),
-    credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(30_000),
-  });
-  if (!response.ok) throw new DittoError(response.status);
-  const grant: Record<string, unknown> = { ...(had === undefined ? {} : { scope: had }), ...await response.json() as Record<string, unknown> };
-  if (typeof grant.access_token !== "string" || !/^[!-~]+$/.test(grant.access_token) || !/^bearer$/i.test(String(grant.token_type)) ||
-      typeof grant.expires_in !== "number" || !(grant.expires_in > 0) || typeof grant.scope !== "string") throw new Error("Unexpected answer from Ditto.");
-  if (!grant.scope.split(" ").includes(NEEDED)) throw new Error("OmniSynth needs permission to keep your songs in Ditto. Sign in again and allow it.");
-  return {
-    token: grant.access_token, expires: Date.now() + grant.expires_in * 1000, scope: grant.scope,
-    ...(typeof grant.refresh_token === "string" && grant.refresh_token ? { refresh: grant.refresh_token } : {}),
-  };
-}
-
-/** Finish a sign-in that just returned to this page. Resolves to whether someone is signed in. */
-export async function arrive(): Promise<boolean> {
-  const { params, pending } = answer ?? {};
-  answer = null;
-  if (!params) return session() !== null;
-  if (params.has("error")) throw new Error(params.get("error") === "access_denied" ? "Sign-in was cancelled." : "Ditto could not sign you in. Try again.");
-  const code = params.get("code"), age = Date.now() - (pending?.at ?? 0);
-  if (!pending || !code || params.getAll("code").length !== 1 || params.getAll("state").length !== 1 || params.get("state") !== pending.state ||
-      (params.has("iss") && params.get("iss") !== API) || age < 0 || age > 600_000) throw new Error("That sign-in expired. Try again.");
-  const grant = await tokens({ grant_type: "authorization_code", code, redirect_uri: CALLBACK, code_verifier: pending.verifier })
-    .catch((error) => { throw refused(error) ? new Error("That sign-in expired. Try again.") : error instanceof DittoError ? new Error(AWAY) : error; });
-  const response = await fetch(API + "/userinfo", {
-    headers: { Authorization: "Bearer " + grant.token }, credentials: "omit", redirect: "error", cache: "no-store",
-    referrerPolicy: "no-referrer", signal: AbortSignal.timeout(30_000),
-  });
-  if (!response.ok) throw new DittoError(response.status);
-  const claims = await response.json() as { sub?: unknown };
-  if (typeof claims.sub !== "string" || !claims.sub) throw new Error("Unexpected answer from Ditto.");
-  const owner = localStorage.getItem(ownerKey);
-  // Nobody is signed in until the last person's work is gone.
-  if (owner !== claims.sub) {
-    await forgetWork();
-    localStorage.setItem(ownerKey, claims.sub);
-  }
-  keep({ ...grant, id: claims.sub, handle: DittoProfiles.fromUserInfo(claims) });
-  // The app has already read the last person's settings and draft. Start again without them.
-  if (owner !== null && owner !== claims.sub) { location.reload(); await new Promise(() => {}); }
-  return true;
-}
 
 const AWAY = "Ditto can’t be reached right now. Try again shortly.";
 /** Ditto said no, as opposed to being down or busy. */
 export const refused = (error: unknown) => error instanceof DittoError && error.status < 500 && error.status !== 429;
 
-let refreshing: Promise<Session | null> | undefined;
-/** Trade the refresh token once, however many requests are waiting. A failed network keeps the session. */
-function renew(old: Session): Promise<Session | null> {
-  return refreshing ??= (async () => {
-    if (!old.refresh) return null;
-    try {
-      const next = { ...old, ...await tokens({ grant_type: "refresh_token", refresh_token: old.refresh }, old.scope) };
-      if (session() !== old) return null;
-      keep(next);
-      return next;
-    } catch (error) {
-      if (refused(error)) return null;
-      throw new Error(AWAY);
-    }
-  })().finally(() => { refreshing = undefined; });
-}
-
-function end(old: Session) {
-  if (session() !== old) return;
-  keep(null);
-  setEnded(true);
-}
-
 /** The only addresses that may see the account's token. */
 const DITTO = new Set([API, "https://router.heyditto.ai"]);
 
-/** Call Ditto as the signed-in person. Any status but 401 is the caller's to handle. */
-export async function request(url: string, init: RequestInit = {}): Promise<Response> {
-  if (!DITTO.has(new URL(url).origin)) throw new Error("Only Ditto may be called with this account.");
-  let now = session();
-  // Without a refresh token there is nothing to trade, so this one is used until Ditto refuses it.
-  if (now?.refresh && now.expires - Date.now() < EARLY_MS) {
-    const next = await renew(now);
-    if (!next) end(now);
-    now = next;
-  }
-  const send = (token: string) => fetch(url, {
-    ...init, headers: { ...init.headers as Record<string, string>, Authorization: "Bearer " + token },
-    credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer",
-  });
-  if (now) {
-    const response = await send(now.token);
-    if (response.status !== 401) return response;
-    const next = session() === now ? await renew(now) : session();
-    if (next) {
-      const again = await send(next.token);
-      if (again.status !== 401) return again;
-      end(next);
-    } else end(now);
-  }
-  throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
-}
-
-/** Remove songs, chats and settings kept in this browser. Voice recordings stay: they exist nowhere else. */
-async function forgetWork(): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
+function deleteConversationDb(): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
     const failed = () => reject(new Error("The chats in this browser could not be removed. Close other OmniSynth tabs and try again."));
     // Every open connection closes when it is asked to. One that does not must not pass for done.
     const late = setTimeout(failed, 5000);
@@ -191,11 +125,319 @@ async function forgetWork(): Promise<void> {
     gone.onsuccess = () => { clearTimeout(late); resolve(); };
     gone.onerror = () => { clearTimeout(late); failed(); };
   });
-  // Last, because this is also how the next sign-in knows whose work was here.
-  for (const key of Object.keys(localStorage)) if (key.startsWith("omnisynth.")) localStorage.removeItem(key);
 }
 
-export async function signOut(): Promise<void> {
-  keep(null);
-  await forgetWork();
+export interface AccountRuntimeDeps {
+  isStudio: boolean;
+  localStorage: StorageLike | null;
+  sessionStorage: StorageLike | null;
+  deleteChats?: () => Promise<void>;
+  fetch?: typeof fetch;
+  storageEvents?: StorageEventTargetLike | null;
+  createChannel?: () => BroadcastChannelLike | null;
+  initialAnswer?: { params: URLSearchParams; pending: Pending | null } | null;
+  navigate?: (url: string) => void;
+  reload?: () => void;
+  onLeave?: () => void;
 }
+
+export function createAccountRuntime(deps: AccountRuntimeDeps) {
+  let answer = deps.initialAnswer ?? null;
+  const doFetch = (): typeof fetch => deps.fetch ?? globalThis.fetch;
+
+  const readOwner = (): string | null => {
+    try { return deps.localStorage?.getItem(ownerKey) ?? null; } catch { return null; }
+  };
+
+  const initialSession = deps.isStudio ? parseStoredSession(readJson<unknown>(deps.sessionStorage, sessionKey)) : null;
+  const [session, writeSession] = createSignal<Session | null>(initialSession);
+  /** Which account this tab belongs to (survives token expiry while working; cleared on sign-out or eviction). */
+  let tabOwner: string | null = initialSession?.id ?? null;
+  /** True once a session ended by itself, while someone may still be working. */
+  const [ended, setEnded] = createSignal(false);
+  /** True while signOut() is clearing local data or after this tab signed out / lost ownership. */
+  let persistencePaused = false;
+  let persistenceStopped = false;
+  let signingOut: Promise<void> | undefined;
+
+  const account = { session, ended, canSpend: () => session()?.scope.split(" ").includes(SPEND) ?? false };
+
+  function keep(next: Session | null) {
+    if (next) deps.sessionStorage?.setItem(sessionKey, JSON.stringify(next));
+    else deps.sessionStorage?.removeItem(sessionKey);
+    writeSession(next);
+  }
+
+  const ownsBrowser = (id: string | null): boolean => !deps.isStudio || (id !== null && readOwner() === id);
+
+  function canPersist(): boolean {
+    if (!deps.isStudio) return true;
+    if (persistencePaused || persistenceStopped) return false;
+    return ownsBrowser(tabOwner);
+  }
+
+  let channel: BroadcastChannelLike | null = null;
+  function notifyOtherTabs(message: BroadcastMessage): void {
+    try { channel?.postMessage(message); } catch { /* channel unavailable or closed */ }
+  }
+
+  function disarmTab(): void {
+    persistenceStopped = true;
+    persistencePaused = false;
+    tabOwner = null;
+    keep(null);
+    setEnded(false);
+    deps.onLeave?.();
+  }
+
+  function evictTab(): void {
+    if (persistenceStopped) return;
+    disarmTab();
+    deps.navigate?.("/");
+  }
+
+  const onStorage = (event: { key: string | null; newValue: string | null }) => {
+    if (tabOwner === null) return;
+    // `localStorage.clear()` fires key === null; owner removal/switch fires key === ownerKey.
+    if (event.key === null || (event.key === ownerKey && event.newValue !== tabOwner)) {
+      evictTab();
+    }
+  };
+  const onChannelMessage = (event: { data: unknown }) => {
+    if (tabOwner === null) return;
+    const data = event.data as { type?: unknown; owner?: unknown } | null;
+    if (data?.type === "signout" || (data?.type === "owner" && data.owner !== tabOwner)) {
+      evictTab();
+    }
+  };
+
+  if (deps.isStudio) {
+    deps.storageEvents?.addEventListener("storage", onStorage);
+    try {
+      channel = deps.createChannel?.() ?? null;
+      channel?.addEventListener("message", onChannelMessage);
+    } catch {
+      channel = null;
+    }
+  }
+
+  async function signIn(back = typeof location !== "undefined" ? location.pathname + location.hash : "/"): Promise<void> {
+    const state = random(), verifier = random();
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+    const pending: Pending = { state, verifier, at: Date.now(), back: safeBack(back) };
+    deps.sessionStorage?.setItem(pendingKey, JSON.stringify(pending));
+    const url = new URL("/authorize", API);
+    url.search = new URLSearchParams({
+      client_id: CLIENT, redirect_uri: CALLBACK, response_type: "code", scope: SCOPES.join(" "), state,
+      code_challenge_method: "S256", code_challenge: encode(new Uint8Array(digest)),
+    }).toString();
+    location.assign(url);
+  }
+
+  /** A renewal may leave the scope out, which means it is still `had`. */
+  async function tokens(body: Record<string, string>, had?: string): Promise<Pick<Session, "token" | "refresh" | "expires" | "scope">> {
+    const response = await doFetch()(API + "/token", {
+      method: "POST", body: new URLSearchParams({ client_id: CLIENT, ...body }),
+      credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(30_000),
+    });
+    if (!response.ok) throw new DittoError(response.status);
+    const grant: Record<string, unknown> = { ...(had === undefined ? {} : { scope: had }), ...await response.json() as Record<string, unknown> };
+    if (typeof grant.access_token !== "string" || !/^[!-~]+$/.test(grant.access_token) || !/^bearer$/i.test(String(grant.token_type)) ||
+        typeof grant.expires_in !== "number" || !Number.isFinite(grant.expires_in) || !(grant.expires_in > 0) || typeof grant.scope !== "string") throw new Error("Unexpected answer from Ditto.");
+    if (!grant.scope.split(" ").includes(NEEDED)) throw new Error("OmniSynth needs permission to keep your songs in Ditto. Sign in again and allow it.");
+    return {
+      token: grant.access_token, expires: Date.now() + grant.expires_in * 1000, scope: grant.scope,
+      ...(typeof grant.refresh_token === "string" && grant.refresh_token ? { refresh: grant.refresh_token } : {}),
+    };
+  }
+
+  /** Remove songs, chats and settings kept in this browser. Voice recordings stay: they exist nowhere else. */
+  async function forgetWork(): Promise<void> {
+    await (deps.deleteChats ?? deleteConversationDb)();
+    // Last, because this is also how the next sign-in knows whose work was here.
+    clearStoredWork(deps.localStorage);
+  }
+
+  /** Finish a sign-in that just returned to this page. Resolves to whether someone is signed in. */
+  async function arrive(): Promise<boolean> {
+    const { params, pending } = answer ?? {};
+    answer = null;
+    if (!params) {
+      const current = session();
+      if (!current) return false;
+      if (deps.isStudio && !ownsBrowser(current.id)) {
+        tabOwner = null;
+        keep(null);
+        return false;
+      }
+      tabOwner = current.id;
+      persistencePaused = false;
+      persistenceStopped = false;
+      return true;
+    }
+    if (params.has("error")) throw new Error(params.get("error") === "access_denied" ? "Sign-in was cancelled." : "Ditto could not sign you in. Try again.");
+    const code = params.get("code"), age = Date.now() - (pending?.at ?? 0);
+    if (!pending || !code || params.getAll("code").length !== 1 || params.getAll("state").length !== 1 || params.get("state") !== pending.state ||
+        (params.has("iss") && params.get("iss") !== API) || age < 0 || age > 600_000) throw new Error("That sign-in expired. Try again.");
+    const grant = await tokens({ grant_type: "authorization_code", code, redirect_uri: CALLBACK, code_verifier: pending.verifier })
+      .catch((error) => { throw refused(error) ? new Error("That sign-in expired. Try again.") : error instanceof DittoError ? new Error(AWAY) : error; });
+    const response = await doFetch()(API + "/userinfo", {
+      headers: { Authorization: "Bearer " + grant.token }, credentials: "omit", redirect: "error", cache: "no-store",
+      referrerPolicy: "no-referrer", signal: AbortSignal.timeout(30_000),
+    });
+    if (!response.ok) throw new DittoError(response.status);
+    const claims = await response.json() as { sub?: unknown };
+    if (typeof claims.sub !== "string" || !claims.sub) throw new Error("Unexpected answer from Ditto.");
+    const owner = readOwner();
+    const hadWork = owner !== null || hasStoredWork(deps.localStorage);
+    // A cross-tab sign-out may have evicted this tab while /userinfo was pending.
+    if (persistenceStopped) return false;
+    // Nobody is signed in until the last person's work is gone.
+    if (owner !== claims.sub) {
+      await forgetWork();
+      // Do not restore ownership if eviction happened during cleanup.
+      if (persistenceStopped) return false;
+      deps.localStorage?.setItem(ownerKey, claims.sub);
+      notifyOtherTabs({ type: "owner", owner: claims.sub });
+    }
+    if (persistenceStopped) return false;
+    tabOwner = claims.sub;
+    persistencePaused = false;
+    persistenceStopped = false;
+    setEnded(false);
+    keep({ ...grant, id: claims.sub, handle: DittoProfiles.fromUserInfo(claims) });
+    // If any prior account's work was present in storage (even if `omnisynth.owner` was missing),
+    // reload into a clean browsing context so nothing hydrated earlier can survive in memory.
+    if (owner !== claims.sub && hadWork && deps.reload) {
+      deps.reload();
+      await new Promise(() => {});
+    }
+    return true;
+  }
+
+  let refreshing: Promise<Session | null> | undefined;
+  /** Trade the refresh token once, however many requests are waiting. A failed network keeps the session. */
+  function renew(old: Session): Promise<Session | null> {
+    return refreshing ??= (async () => {
+      if (!old.refresh || (deps.isStudio && !ownsBrowser(old.id))) return null;
+      try {
+        const next = { ...old, ...await tokens({ grant_type: "refresh_token", refresh_token: old.refresh }, old.scope) };
+        if (session() !== old || (deps.isStudio && !ownsBrowser(old.id))) return null;
+        keep(next);
+        return next;
+      } catch (error) {
+        if (refused(error)) return null;
+        throw new Error(AWAY);
+      }
+    })().finally(() => { refreshing = undefined; });
+  }
+
+  function end(old: Session) {
+    if (session() !== old) return;
+    keep(null);
+    setEnded(true);
+  }
+
+  /** Call Ditto as the signed-in person. Any status but 401 is the caller's to handle. */
+  async function request(url: string, init: RequestInit = {}, onToken?: (token: string) => void): Promise<Response> {
+    if (!DITTO.has(new URL(url).origin)) throw new Error("Only Ditto may be called with this account.");
+    let now = session();
+    if (deps.isStudio && now && !ownsBrowser(now.id)) {
+      evictTab();
+      throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
+    }
+    // Without a refresh token there is nothing to trade, so this one is used until Ditto refuses it.
+    if (now?.refresh && now.expires - Date.now() < EARLY_MS) {
+      const next = await renew(now);
+      if (deps.isStudio && !ownsBrowser(now.id)) {
+        evictTab();
+        throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
+      }
+      if (!next) end(now);
+      now = next;
+    }
+    const send = (token: string) => {
+      if (typeof onToken === "function") onToken(token);
+      return doFetch()(url, {
+        ...init, headers: { ...init.headers as Record<string, string>, Authorization: "Bearer " + token },
+        credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer",
+      });
+    };
+    if (now) {
+      if (deps.isStudio && !ownsBrowser(now.id)) {
+        evictTab();
+        throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
+      }
+      const response = await send(now.token);
+      if (response.status !== 401) return response;
+      const next = session() === now ? await renew(now) : session();
+      if (next) {
+        if (deps.isStudio && !ownsBrowser(next.id)) {
+          evictTab();
+          throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
+        }
+        const again = await send(next.token);
+        if (again.status !== 401) return again;
+        end(next);
+      } else if (deps.isStudio && !ownsBrowser(now.id)) {
+        evictTab();
+      } else end(now);
+    }
+    throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
+  }
+
+  async function signOut(): Promise<void> {
+    return signingOut ??= (async () => {
+      persistencePaused = true;
+      try {
+        await forgetWork();
+      } catch (error) {
+        persistencePaused = false;
+        throw error;
+      }
+      disarmTab();
+      notifyOtherTabs({ type: "signout" });
+    })().finally(() => { signingOut = undefined; });
+  }
+
+  function dispose(): void {
+    deps.storageEvents?.removeEventListener("storage", onStorage);
+    channel?.removeEventListener("message", onChannelMessage);
+    try { channel?.close(); } catch { /* ignore */ }
+    channel = null;
+  }
+
+  return { account, signIn, arrive, request, signOut, canPersist, dispose };
+}
+
+/**
+ * Runs before anything reads the address. It takes the sign-in answer out of
+ * the address bar and puts back the song link that was open before.
+ */
+function takeAnswer(): { params: URLSearchParams; pending: Pending | null } | null {
+  if (!studio || location.pathname !== "/callback") return null;
+  const params = new URLSearchParams(location.search), pending = readJson<Pending>(sessionStorage, pendingKey);
+  sessionStorage.removeItem(pendingKey);
+  history.replaceState(null, "", safeBack(pending?.back));
+  return { params, pending };
+}
+
+const runtime = createAccountRuntime({
+  isStudio: studio,
+  localStorage: typeof localStorage !== "undefined" ? localStorage : null,
+  sessionStorage: typeof sessionStorage !== "undefined" ? sessionStorage : null,
+  storageEvents: typeof window !== "undefined" ? window : null,
+  createChannel: () => typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(channelName) : null,
+  initialAnswer: takeAnswer(),
+  navigate: (url) => { if (typeof location !== "undefined") location.replace(url); },
+  reload: () => { if (typeof location !== "undefined") location.reload(); },
+  onLeave: notifyStudioLeave,
+});
+
+setStudioStorageGate(runtime.canPersist);
+
+export const account = runtime.account;
+export const signIn = runtime.signIn;
+export const arrive = runtime.arrive;
+export const request = runtime.request;
+export const signOut = runtime.signOut;

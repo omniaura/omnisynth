@@ -1,5 +1,5 @@
 import type { OpenedProject } from "../../shared/ipc";
-import { webBuild } from "./site";
+import { mayPersistLocal, webBuild } from "./site";
 import { autosave, contentOf } from "./autosave";
 import { chats } from "./chats";
 import { isSongPath, readProject } from "../../shared/project";
@@ -215,6 +215,7 @@ export function findSavedSongKeyByName(name: string): string | null {
 
 export function saveSong(name: string): string {
   projectHistory.check();
+  if (!mayPersistLocal()) throw new Error("Your Ditto sign-in has ended. Sign in again to save songs.");
   const cleanName = typeof name === "string" ? name.trim().slice(0, MAX_SONG_NAME_CHARS) : "";
   if (!cleanName) throw new Error("song name required");
   const baseKey = songKeyBase(cleanName);
@@ -244,6 +245,7 @@ export function saveSong(name: string): string {
     throw new Error(`song library limit reached (${MAX_SAVED_SONGS} songs)`);
   }
   const stored = strudel.isUntrustedDraft() ? file : { ...file, trustedLocalStrudel: true };
+  if (!mayPersistLocal()) throw new Error("Your Ditto sign-in has ended. Sign in again to save songs.");
   localStorage.setItem(key, JSON.stringify({...stored, localChatProject:chats.project()}));
   if (!keys.includes(key)) localStorage.setItem(INDEX_KEY, JSON.stringify([...keys, key]));
   store.setSongName(cleanName);
@@ -278,7 +280,7 @@ export async function loadSong(key: string, fromProducer = false): Promise<strin
   const file = JSON.parse(raw) as ProjectFile & { trustedLocalStrudel?: unknown; localChatProject?: string };
   const noAutoResume = file.trustedLocalStrudel !== true;
   const localChatProject = file.localChatProject ?? crypto.randomUUID();
-  if (!file.localChatProject && localStorage.getItem(key) === raw) {
+  if (!file.localChatProject && mayPersistLocal() && localStorage.getItem(key) === raw) {
     localStorage.setItem(key, JSON.stringify({...file, localChatProject}));
   }
   const name = await importProject(file, "Untitled", { deferVisuals: true, noAutoResume, localChatProject, fromProducer });
@@ -286,7 +288,7 @@ export async function loadSong(key: string, fromProducer = false): Promise<strin
 }
 
 export function deleteSong(key: string): void {
-  if (!isValidSongKey(key)) return;
+  if (!isValidSongKey(key) || !mayPersistLocal()) return;
   localStorage.removeItem(key);
   try {
     const raw = JSON.parse(localStorage.getItem(INDEX_KEY) ?? "[]");

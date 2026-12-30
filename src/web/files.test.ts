@@ -177,3 +177,18 @@ test("a sign-in only ever returns to a page of this site", () => {
   assert.equal(safeBack("/project/#p=abc"), "/project/#p=abc");
   for (const bad of ["//evil.example", "/\\evil.example", "https://evil.example", "/callback?code=1", "", null, 7]) assert.equal(safeBack(bad), "/");
 });
+
+test("in-flight file saves do not write back to localStorage after sign-out disables persistence", async () => {
+  const server = ditto(), storage = memory();
+  let allowed = true;
+  const { projects } = createFiles(server.send, storage, () => allowed);
+  let release!: () => void;
+  server.wait(new Promise((resolve) => { release = resolve; }));
+  const inflight = projects.save(request("a", "Song", 90));
+  await Promise.resolve();
+  // Simulate sign-out clearing storage and disabling persistence before the response lands.
+  allowed = false;
+  release();
+  await inflight;
+  assert.equal(storage.length, 0);
+});

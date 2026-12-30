@@ -8,7 +8,7 @@ import type { RunEvent } from "../agent/orchestrate";
 import { projectHistory } from "../lib/history";
 import { chats } from "../lib/chats";
 import { conversation } from "../lib/conversation";
-import { player, webBuild } from "../lib/site";
+import { mayPersistLocal, player, webBuild } from "../lib/site";
 
 /** Renderer-wide reactive state. Engine state is mirrored here via engine.onChange. */
 
@@ -51,6 +51,7 @@ function storageGet(key: string): string | null {
 }
 
 function storageSet(key: string, value: string): void {
+  if (!mayPersistLocal()) return;
   try {
     if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
   } catch {

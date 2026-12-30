@@ -9,6 +9,7 @@ import { projectHistory } from "./history";
 import { openProject, snapshot } from "./projects";
 import { openProjectFile } from "./songs";
 import { DEFAULT_VISUALS, store } from "../stores/app";
+import { mayPersistLocal, onStudioLeave } from "./site";
 
 const sessionKey = "omnisynth.lastSession";
 // There was exactly one pre-upgrade desktop slot and one v1 transcript.
@@ -27,6 +28,7 @@ export function isEmptyProject(project: ReturnType<typeof snapshot>): boolean {
 }
 
 function rememberOpen(id: string) {
+  if (!mayPersistLocal()) return;
   try { localStorage.setItem(openKey, id); } catch { /* The recovery slot still works. */ }
 }
 
@@ -34,7 +36,7 @@ function connectAutosave() {
   // Undefined until the first answer; test copies of the packaged app may not touch files.
   const files = bridge()?.projects;
   autosave.connect({
-    available: () => files !== undefined && mayWrite,
+    available: () => files !== undefined && mayWrite && mayPersistLocal(),
     capture() {
       const project = snapshot();
       return { name: store.songName(), chat: chats.project(), content: contentOf(project), empty: isEmptyProject(project) };
@@ -53,10 +55,11 @@ let mayWrite = false;
 function watchSession(slot = true) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let warned = false;
+  let disarmed = false;
   function remember() {
     clearTimeout(timer);
     timer = undefined;
-    if (!slot) return;
+    if (!slot || disarmed || !mayPersistLocal()) return;
     // Pending edits were flushed before the exclusive operation. Never
     // overwrite that complete state with a partially imported project.
     if (projectHistory.busy()) return;
@@ -64,11 +67,14 @@ function watchSession(slot = true) {
       const project = snapshot();
       const json = JSON.stringify({...project, localChatProject:chats.project(), projectId:autosave.id(), ahead:autosave.ahead(contentOf(project))});
       if (json.length > maxChars) throw Error("Session too large");
+      if (disarmed || !mayPersistLocal()) return;
       localStorage.setItem(sessionKey, json);
       try { localStorage.setItem(claimedKey, "1"); } catch { store.showToast("Session saved, but chat recovery metadata could not be recorded."); }
       warned = false;
     } catch {
-      try { localStorage.removeItem(sessionKey); } catch { /* storage unavailable */ }
+      if (mayPersistLocal()) {
+        try { localStorage.removeItem(sessionKey); } catch { /* storage unavailable */ }
+      }
       // A song too big for this slot is still safe in its file, unless that cannot be written.
       if (!warned && ["off", "failed"].includes(autosave.current().state)) {
         store.showToast(warning);
@@ -77,19 +83,31 @@ function watchSession(slot = true) {
     }
   }
   projectHistory.onEdit(() => {
+    if (disarmed || !mayPersistLocal()) return;
     autosave.touch();
     clearTimeout(timer);
     timer = setTimeout(remember, 300);
   }, () => {
+    if (disarmed || !mayPersistLocal()) return;
     if (timer !== undefined) remember();
     void autosave.flush();
   });
   const closing = () => {
+    if (disarmed || !mayPersistLocal()) return;
     if (timer !== undefined) remember();
     if (!projectHistory.busy()) autosave.closing();
   };
   window.addEventListener("beforeunload", closing);
   window.addEventListener("pagehide", closing);
+  onStudioLeave(() => {
+    disarmed = true;
+    mayWrite = false;
+    clearTimeout(timer);
+    timer = undefined;
+    autosave.disconnect();
+    window.removeEventListener("beforeunload", closing);
+    window.removeEventListener("pagehide", closing);
+  });
 }
 
 // Only reuse the visuals already selected by desktop preferences.
@@ -136,7 +154,7 @@ export async function resumeSession() {
         project.localChatProject = claimed ? crypto.randomUUID() : "legacy";
         const migrated = JSON.stringify(project);
         if (migrated.length > maxChars) throw Error("Session too large");
-        localStorage.setItem(sessionKey, migrated);
+        if (mayPersistLocal()) localStorage.setItem(sessionKey, migrated);
       }
       // The text editor persists each keystroke. Keep any newer draft after
       // an abrupt exit between an edit and the debounced snapshot.
@@ -146,7 +164,7 @@ export async function resumeSession() {
       await openProject(project, project.localChatProject, false, project.projectId);
       restoreVisuals(activeVisuals, project.visuals);
       projectHistory.clear();
-      if (!claimed) localStorage.setItem(claimedKey, "1");
+      if (!claimed && mayPersistLocal()) localStorage.setItem(claimedKey, "1");
       // The slot can be ahead of the file, and songs from before autosave have none.
       const mine = file?.id === project.projectId ? file : null;
       // A shared song that was only listened to still needs none.
@@ -160,12 +178,16 @@ export async function resumeSession() {
       // project, which saves to a file of its own and stays out of the slot.
       autosave.opened(crypto.randomUUID(), null);
       // The next launch tries the project itself again.
-      try { if (last) localStorage.setItem(openKey, last); else localStorage.removeItem(openKey); } catch { /* Its recovery slot is still there. */ }
+      if (mayPersistLocal()) {
+        try { if (last) localStorage.setItem(openKey, last); else localStorage.removeItem(openKey); } catch { /* Its recovery slot is still there. */ }
+      }
       store.showToast("Couldn’t reopen the last project. It is kept as it was, and new work saves separately.");
       watchSession(false);
       return;
     }
-    try { localStorage.removeItem(sessionKey); } catch { /* storage unavailable */ }
+    if (mayPersistLocal()) {
+      try { localStorage.removeItem(sessionKey); } catch { /* storage unavailable */ }
+    }
     store.showToast("Could not reopen the previous session. Choose Open to find your saved projects.");
   }
   watchSession();

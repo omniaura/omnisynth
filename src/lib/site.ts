@@ -17,6 +17,30 @@ const studioLinks = player && import.meta.env.VITE_WEB_STUDIO === "on";
 /** Where the studio keeps which Ditto file a song is. Followed by the song's id. */
 export const fileKey = "omnisynth.file.";
 
+let studioStorageGate: () => boolean = () => true;
+const studioLeaveListeners = new Set<() => void>();
+
+/** Register the browser-studio account ownership gate for `omnisynth.*` browser storage writes. */
+export function setStudioStorageGate(gate: () => boolean): void {
+  studioStorageGate = gate;
+}
+
+/** Subscribe to browser-studio sign-out or cross-tab account eviction so local persistence stops immediately. */
+export function onStudioLeave(listener: () => void): () => void {
+  studioLeaveListeners.add(listener);
+  return () => { studioLeaveListeners.delete(listener); };
+}
+
+/** Notify local persistence hooks that this browser-studio tab has signed out or lost ownership. */
+export function notifyStudioLeave(): void {
+  for (const listener of [...studioLeaveListeners]) {
+    try { listener(); } catch { /* ignore listener failure during leave */ }
+  }
+}
+
+/** True when this page is allowed to write `omnisynth.*` keys to localStorage. */
+export const mayPersistLocal = (): boolean => !player && studioStorageGate();
+
 /** The same address in the studio, or null where there is no studio to open. */
 export function studioLink(link: string | URL): string | null {
   if (!studioLinks) return null;

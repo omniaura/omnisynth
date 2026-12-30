@@ -547,6 +547,7 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
   if (!Number.isInteger(cycles) || cycles < 1 || cycles > 256) throw Error("Choose 1–256 cycles.");
   const song = JSON.parse(json);
   if (song?.version !== 3 || !Array.isArray(song.tracks)) throw Error("Expected a version 3 project.");
+  if (song.tracks.length > MAX_SONG_TRACKS) throw Error(`Expected a project with at most ${MAX_SONG_TRACKS} tracks.`);
   const useCode = song.strudel?.selected === true;
   rendering = true;
   try {
@@ -588,7 +589,7 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
         throw Error("Offline render failed. Check the selected engine and local sounds, or try fewer cycles.");
       }
       if (aborted || parent.isDestroyed()) return false;
-      if (!useCode) assertNothingLost(report, JSON.parse(json));
+      if (!useCode) assertNothingLost(report, song);
       const wavBytes = readRegularFileBounded(output, 256 * 1024 * 1024, { noFollow: true, noFollowAncestors: true });
       writeOutputFileAtomic(dest.filePath, wavBytes, { mode: 0o600 });
       return true;

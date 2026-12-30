@@ -34,6 +34,7 @@ function isInternalIpv4([a, b, c]: [number, number, number, number]): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918)
   if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF protocol assignments)
   if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 (6to4 relay anycast, RFC 7526)
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC 1918)
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
   if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2)
@@ -64,6 +65,28 @@ function parseIpv6Words(ip: string): number[] | null {
   const missing = 8 - left.length - right.length;
   if (missing < 1) return null;
   return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+/** True when an IPv4 or IPv6 literal is strictly loopback (`127.0.0.0/8`, `::1`, or IPv4-mapped/translated/compatible loopback). */
+export function isLoopbackIp(raw: string): boolean {
+  const ip = raw.trim().replace(/^\[|\]$/g, "");
+  const bare = ip.includes("%") ? ip.slice(0, ip.indexOf("%")) : ip;
+  const kind = isIP(bare);
+  if (kind === 4) {
+    const v4 = parseIpv4(bare);
+    return v4 !== null && v4[0] === 127;
+  }
+  if (kind === 6) {
+    const w = parseIpv6Words(ip);
+    if (!w) return false;
+    if (w.slice(0, 7).every((x) => x === 0) && w[7] === 1) return true; // ::1
+    // IPv4-mapped (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96), IPv4-compatible (::/96)
+    if (w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && ((w[4] === 0 && (w[5] === 0xffff || w[5] === 0)) || (w[4] === 0xffff && w[5] === 0))) {
+      return (w[6] >> 8) === 127;
+    }
+    return false;
+  }
+  return false;
 }
 
 /** True when an IPv4 or IPv6 literal is loopback or unspecified (including IPv4-mapped/translated/compatible and NAT64). */
@@ -123,13 +146,26 @@ export function isInternalIp(raw: string): boolean {
     // NAT64 well-known (64:ff9b::/96) and local-use (64:ff9b:1::/48)
     if (w[0] === 0x0064 && w[1] === 0xff9b && w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0) return isInternalIpv4(v4From(w[6], w[7]));
     if (w[0] === 0x0064 && w[1] === 0xff9b && w[2] === 0x0001) return true;
+    // Fail closed to IANA Global Unicast (2000::/3): blocks unique-local (fc00::/7),
+    // link-local (fe80::/10), site-local (fec0::/10), multicast (ff00::/8), discard (100::/64),
+    // SRv6 SID (5f00::/16), and all unassigned/reserved IPv6 prefixes.
+    if ((w[0] & 0xe000) !== 0x2000) return true;
     // 6to4 (2002::/16)
     if (w[0] === 0x2002) return isInternalIpv4(v4From(w[1], w[2]));
-    // Teredo (2001::/32), Discard (100::/64), Benchmarking (2001:2::/48), Documentation (2001:db8::/32)
-    if (w[0] === 0x2001 && (w[1] === 0x0000 || w[1] === 0x0db8 || (w[1] === 0x0002 && w[2] === 0))) return true;
-    if (w[0] === 0x0100 && w[1] === 0 && w[2] === 0 && w[3] === 0) return true;
-    // Unique local (fc00::/7), link-local (fe80::/10), deprecated site-local (fec0::/10), multicast (ff00::/8)
-    if ((w[0] & 0xfe00) === 0xfc00 || (w[0] & 0xffc0) === 0xfe80 || (w[0] & 0xffc0) === 0xfec0 || (w[0] & 0xff00) === 0xff00) return true;
+    // Special-use sub-blocks within 2000::/3:
+    // Teredo (2001::/32), Benchmarking (2001:2::/48), ORCHID (2001:10::/28),
+    // ORCHIDv2 (2001:20::/28), Documentation (2001:db8::/32), RFC 9637 Documentation (3fff::/20)
+    if (
+      w[0] === 0x2001 &&
+      (w[1] === 0x0000 ||
+        w[1] === 0x0db8 ||
+        (w[1] === 0x0002 && w[2] === 0) ||
+        (w[1] & 0xfff0) === 0x0010 ||
+        (w[1] & 0xfff0) === 0x0020)
+    ) {
+      return true;
+    }
+    if (w[0] === 0x3fff && (w[1] & 0xf000) === 0x0000) return true;
     return false;
   }
   // Fail closed: any non-IP or unrecognized string is not a verified public IP literal.

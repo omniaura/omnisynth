@@ -690,8 +690,27 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     return `Selected ${args.engine}; playback stopped, both projects preserved.`;
   }
   if (name === "check_mix") {
+    if (!ctx.mixCheck) {
+      const now = Date.now();
+      while (directMixCheckTimestamps.length && now - directMixCheckTimestamps[0] >= DIRECT_MIX_CHECK_WINDOW_MS) {
+        directMixCheckTimestamps.shift();
+      }
+      if (directMixCheckInFlight) return "Error: A mix check is already running.";
+      if (directMixCheckTimestamps.length >= DIRECT_MIX_CHECK_MAX_CALLS) {
+        return "Error: Too many mix checks in a short time. Wait a few minutes before checking again.";
+      }
+      directMixCheckInFlight = true;
+      directMixCheckTimestamps.push(now);
+      try {
+        return (await new MixCheck({ song: checkableSong, newSong: false, prompt: "" }).run()).text;
+      } catch (error) {
+        return `Error: ${errorMessage(error)}`;
+      } finally {
+        directMixCheckInFlight = false;
+      }
+    }
     try {
-      return (await (ctx.mixCheck ?? new MixCheck({ song: checkableSong, newSong: false, prompt: "" })).run()).text;
+      return (await ctx.mixCheck.run()).text;
     } catch (error) {
       return `Error: ${errorMessage(error)}`;
     }
@@ -835,17 +854,37 @@ async function recordAudio(args: Record<string, unknown>): Promise<string> {
   return `Recording onto "${id}"${bars ? ` after a ${bars}-bar count-in` : ""}. Call stop to finish the take.`;
 }
 
+const DIRECT_MIX_CHECK_WINDOW_MS = 5 * 60_000;
+const DIRECT_MIX_CHECK_MAX_CALLS = 3;
+let directMixCheckInFlight = false;
+const directMixCheckTimestamps: number[] = [];
+
+/** Test-only reset for direct bridge/MCP `check_mix` throttling state. */
+export function resetDirectMixCheckRateLimitForTest(): void {
+  directMixCheckInFlight = false;
+  directMixCheckTimestamps.length = 0;
+}
+
 /**
  * Whether someone has already made something here. A new project carries a
  * Strudel demo, and a starter leaves Strudel code alone, so code only counts
- * when it is what they are working in.
+ * when it is what they are working in. Untrusted imported drafts also count as
+ * existing content so `play_starter` cannot clear staged visuals or Strudel code.
  */
 export const hasMusic = (): boolean => engine.tracks.size > 0
   || engine.deck.tracks.length > 0
+  || store.visualsDraft() !== null
+  || strudel.isUntrustedDraft()
   || (strudel.selected() === "strudel" && Boolean(strudel.code().trim()) && strudel.code().trim() !== DEFAULT_STRUDEL.trim());
 
 /** Shared by the first message, the mood buttons, the producer and `omnisynth call play_starter`. */
 export async function playStarter(prompt: string, setVisuals: (code: string) => void, arrange = true): Promise<string> {
+  if (store.visualsDraft() !== null) {
+    return "Error: Imported visuals are paused until the artist runs or replaces them in OmniSynth.";
+  }
+  if (strudel.isUntrustedDraft()) {
+    return "Error: Imported Strudel code cannot be replaced automatically. Ask the artist to review and click Play in OmniSynth.";
+  }
   if (hasMusic()) return "Error: this project already has content. Start a new project first.";
   const { starter, bpm } = chooseStarter(prompt);
   await strudel.select("tone");

@@ -55,9 +55,13 @@ import {
   type GuardedStrudelHap,
   type SuperdoughSoundMapLike,
   captureStrudelSoundMapBaseline,
+  clearStrudelIrFetchPermits,
+  consumeStrudelIrFetch,
   createGlobalBaselineScrubber,
   hardenSuperdoughSoundMap,
+  installStrudelFetchGuard,
   installSuperdoughAudioNodeLifecycleGuards,
+  isStrudelHostFetchActive,
   lockSandboxBuiltins,
   lockdownStrudelPatternPrototype,
   lockdownStrudelScope,
@@ -459,12 +463,16 @@ function abortCliEvalLoaderFetches(): void {
   resetStrudelSoundMapLoadQueue(webaudio.soundMap as SuperdoughSoundMapLike);
 }
 
+let hostAudioRenderActive = false;
+
 function resetCliEvalIsolation(): void {
   scopedListeners.resetEpoch();
   evalEpoch++;
   evalExecutionActive = false;
   evalActive = false;
+  hostAudioRenderActive = false;
   abortCliEvalLoaderFetches();
+  clearStrudelIrFetchPermits();
   resetStrudelCutGroups();
   drainCliEvalTimers();
   closeUntrustedCliContexts();
@@ -968,6 +976,28 @@ function init(): Promise<void> {
         /* ignore non-configurable host global */
       }
     }
+    try {
+      _ObjectDefineProperty(globalThis, "XMLHttpRequest", {
+        value: undefined,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    } catch {
+      /* ignore non-configurable host global */
+    }
+    // Restrict global `fetch` to host-initiated Superdough/soundfont audio loading during
+    // `renderVoices()` only (matching desktop `strudel/main.ts` so untrusted pattern code
+    // cannot issue raw `fetch()` calls during `evaluate()` or `queryArc()`).
+    installStrudelFetchGuard({
+      getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+      baseHref: typeof location !== "undefined" ? location.href : undefined,
+      allowFetch: (href) =>
+        hostAudioRenderActive &&
+        !evalExecutionActive &&
+        inQueryArcDepth === 0 &&
+        (isStrudelHostFetchActive() || consumeStrudelIrFetch(href)),
+    });
     // Seal JS built-in constructors, prototypes (including String.prototype after miniAllStrings(),
     // Object/Array/Map/Set/WeakRef/Promise/Function/Number/RegExp/Math/JSON/Error/TypedArray),
     // and iterator prototypes before any untrusted Strudel code executes.
@@ -1865,6 +1895,7 @@ const MAX_OFFLINE_RENDER_POLYPHONY = 512;
 async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { scheduled: number; stolen: number; skipped: number }> {
   _reseed?.(o.seed);
   evalActive = true;
+  hostAudioRenderActive = true;
   const duration = o.seconds + o.tail;
   const frames = _MathMax(1, _MathCeil(duration * o.sampleRate));
   const context = new _OfflineAudioContext(2, frames, o.sampleRate);
@@ -2068,6 +2099,8 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
       /* ignore controller clear failure */
     }
     resetStrudelCutGroups();
+    clearStrudelIrFetchPermits();
+    hostAudioRenderActive = false;
     evalActive = false;
     activeRenderContext = null;
     activeVoiceHandleCapture = null;

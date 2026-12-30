@@ -7762,6 +7762,118 @@ test("lockSandboxBuiltins seals cross-origin parent/top/location functions, wrap
     const strudelSrc = readFileSync("./strudel/main.ts", "utf8");
     assert.match(strudelSrc, /:\\s*\\["initStrudel",\\s*"XMLHttpRequest",\\s*\\.\\.\\.REUSED_FRAME_BLOCKED_OBSERVERS\\]/);
     assert.match(strudelSrc, /if \\(!IS_WEB_MODE\\) \\{\\s*installStrudelFetchGuard\\(/);
+    assert.match(strudelSrc, /allowedSameOriginPrefix:\\s*"\\/strudel\\/"/);
+    assert.match(strudelSrc, /inUntrustedTimerDepth/);
+    assert.match(strudelSrc, /poisonedLoadCache/);
+    assert.match(strudelSrc, /onStaleFetch:/);
+
+    // 5. Same-origin prefix enforcement, host-fetch scoping, forged URL.prototype rejection,
+    //    onStaleFetch callback, and CLI render-page fetch/XHR parity.
+    assert.equal(
+      isAllowedStrudelFetchUrl("/strudel/samples/kick.wav", soundMap, baseHref, { allowedSameOriginPrefix: "/strudel/" }),
+      true,
+    );
+    assert.equal(
+      isAllowedStrudelFetchUrl("/health", soundMap, baseHref, { allowedSameOriginPrefix: "/strudel/" }),
+      false,
+    );
+    assert.equal(
+      isAllowedStrudelFetchUrl("/hydra/index.html", soundMap, baseHref, { allowedSameOriginPrefix: "/strudel/" }),
+      false,
+    );
+
+    const {
+      clearStrudelIrFetchPermits,
+      consumeStrudelIrFetch,
+      hardenSuperdoughSoundMap,
+      isStrudelHostFetchActive,
+      runWithStrudelHostFetch,
+    } = await import("./shared/strudel-sandbox.ts");
+
+    let irStore = {
+      sine: { onTrigger: () => {}, data: { type: "synth" } },
+      bd: { data: { samples: ["https://cdn.example.com/kit/bd#1.wav"] } },
+      wt_pad: { data: { tables: { c3: ["https://cdn.example.com/wt/c3.wav"] } } },
+      hall: { onTrigger: () => {}, data: { type: "sample", samples: ["https://cdn.example.com/ir/hall.wav"] } },
+    };
+    const irMap = { get: () => irStore, set: (next) => { irStore = next; } };
+    hardenSuperdoughSoundMap(irMap, { getSoundMap: () => irMap });
+
+    let hostScopedFetches = 0;
+    let activeFetches = 0;
+    const scopedTarget = {
+      fetch: async (url) => {
+        hostScopedFetches++;
+        return { ok: true, url: String(url) };
+      },
+    };
+    installStrudelFetchGuard({
+      target: scopedTarget,
+      getSoundMap: () => irMap,
+      baseHref,
+      allowedSameOriginPrefix: "/strudel/",
+      allowFetch: (href) => isStrudelHostFetchActive() || consumeStrudelIrFetch(href),
+      onFetchStart: () => { activeFetches++; },
+      onFetchEnd: () => { activeFetches--; },
+    });
+
+    // Direct pattern fetch to even a registered sample URL is rejected outside host trigger scope.
+    await assert.rejects(() => scopedTarget.fetch("https://cdn.example.com/kit/bd%231.wav"), /Direct fetch\\(\\) is disabled/);
+    // Same-origin /health outside /strudel/ is rejected even inside host fetch scope.
+    await assert.rejects(
+      () => runWithStrudelHostFetch(() => scopedTarget.fetch("/health")),
+      /Direct fetch\\(\\) is disabled/,
+    );
+    // Forged Object.create(URL.prototype) rejects asynchronously (no synchronous TypeError).
+    const forgedUrl = Object.create(URL.prototype);
+    const forgedPromise = scopedTarget.fetch(forgedUrl);
+    assert.equal(typeof forgedPromise?.then, "function", "forged URL.prototype must return a rejected Promise");
+    await assert.rejects(() => forgedPromise, /Direct fetch\\(\\) is disabled/);
+
+    // Legitimate host-scoped fetch succeeds and balances onFetchStart / onFetchEnd.
+    await runWithStrudelHostFetch(() => scopedTarget.fetch("https://cdn.example.com/kit/bd%231.wav"));
+    assert.equal(hostScopedFetches, 1);
+    assert.equal(activeFetches, 0);
+
+    // hardenSuperdoughSoundMap grants one-shot IR fetch permit for room > 0 && ir, and clears on reset.
+    irMap.get().sine.onTrigger(0, { s: "sine", room: 0.5, ir: "hall" }, () => {}, 1, 0.5, 0);
+    await scopedTarget.fetch("https://cdn.example.com/ir/hall.wav");
+    assert.equal(hostScopedFetches, 2);
+    // Second fetch without a fresh host trigger is rejected (one-shot permit consumed).
+    await assert.rejects(() => scopedTarget.fetch("https://cdn.example.com/ir/hall.wav"), /Direct fetch\\(\\) is disabled/);
+    irMap.get().sine.onTrigger(0, { s: "sine", room: 0.5, ir: "hall" }, () => {}, 1, 0.5, 0);
+    clearStrudelIrFetchPermits();
+    await assert.rejects(() => scopedTarget.fetch("https://cdn.example.com/ir/hall.wav"), /Direct fetch\\(\\) is disabled/);
+
+    // installReusedFrameAsyncGuards fires onStaleFetch when a fetch settles after epoch advance.
+    let epoch = 1;
+    let staleCount = 0;
+    let resolveRaw;
+    const staleTarget = {
+      fetch: () => new Promise((r) => { resolveRaw = r; }),
+    };
+    installReusedFrameAsyncGuards({
+      target: staleTarget,
+      label: "StaleFetchTest",
+      getEpoch: () => epoch,
+      isActive: () => true,
+      scopeFetch: true,
+      onStaleFetch: () => { staleCount++; },
+    });
+    const pendingFetch = staleTarget.fetch("https://cdn.example.com/kit/bd.wav");
+    let settled = false;
+    pendingFetch.then(() => { settled = true; });
+    epoch = 2;
+    resolveRaw({ ok: true });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(staleCount, 1, "onStaleFetch must fire when fetch settles after epoch advance");
+    assert.equal(settled, false, "stale fetch promise must stay pending");
+
+    // Static check: cli/render-page/main.ts disables XMLHttpRequest and installs installStrudelFetchGuard.
+    const cliRenderSrc = readFileSync("./cli/render-page/main.ts", "utf8");
+    assert.match(cliRenderSrc, /_ObjectDefineProperty\\(globalThis,\\s*"XMLHttpRequest"/);
+    assert.match(cliRenderSrc, /installStrudelFetchGuard\\(/);
+    assert.match(cliRenderSrc, /hostAudioRenderActive/);
   `;
   execFileSync(process.execPath, ["--input-type=module", "-e", script], { stdio: "pipe" });
 });

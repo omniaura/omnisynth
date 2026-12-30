@@ -11,6 +11,8 @@ import {
   resolveTrustedCliBinary,
   resolveTrustedWindowsSystemRoot,
   windowsSystemToolEnv,
+  windowsTrustedBinaryDirs,
+  windowsTrustedNodeDirs,
 } from "../env.ts";
 import { findSafeAgentBinary, removeWorkDir, withPrivateTemp } from "../../electron/agent-runner.ts";
 import {
@@ -507,5 +509,31 @@ test("hardenPackagedWindowsEnv pins Windows PATH/profile/shell vars and sanitize
       /unsafe Windows filename/,
       `writeOutputFileAtomic without baseDir must reject ${unsafeLeaf}`,
     );
+  }
+});
+
+test("windowsTrustedBinaryDirs/NodeDirs exclude user-creatable Chocolatey and resolveTrustedCliBinary case-folds on darwin/win32", (t) => {
+  const binDirs = windowsTrustedBinaryDirs("C:\\Users\\Alice");
+  const nodeDirs = windowsTrustedNodeDirs("C:\\Users\\Alice");
+  for (const list of [binDirs.dirs, binDirs.realPrefixes, nodeDirs.dirs, nodeDirs.realPrefixes]) {
+    assert.equal(
+      list.some((p) => p.toLowerCase().includes("programdata\\chocolatey")),
+      false,
+      `trusted Windows dir list must exclude user-creatable ProgramData\\chocolatey: ${JSON.stringify(list)}`,
+    );
+  }
+
+  if (process.platform === "darwin" || process.platform === "win32") {
+    const dir = folder(t);
+    const bin = join(dir, "MixedCaseBin");
+    mkdirSync(bin, { mode: 0o700 });
+    const toolName = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
+    writeFileSync(join(bin, toolName), "#!/bin/sh\n", { mode: 0o700 });
+    const resolved = resolveTrustedCliBinary("ffmpeg", undefined, {
+      packagedCli: true,
+      trustedDirs: [bin],
+      trustedRealPrefixes: [dir.toUpperCase()],
+    });
+    assert.equal(resolved, join(bin, toolName), "resolveTrustedCliBinary must match case-folded trustedRealPrefixes on darwin/win32");
   }
 });

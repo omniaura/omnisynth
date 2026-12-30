@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { DittoError, clearStoredWork, createAccountRuntime, ownerKey, parseStoredSession, refused, request } from "./account";
 
@@ -742,5 +744,190 @@ test("signOut() pauses other tabs during forgetWork() and resumes them if cleanu
       tabA.dispose();
       tabB.dispose();
     }
+  }
+});
+
+test("fresh arrive() aborts on cross-tab signout/switch/pause, stale initialSession is purged on owner mismatch, and WEB_STUDIO_CSP omits unused hosts", async () => {
+  const oauthCallback = (state: string) => ({
+    params: new URLSearchParams(`code=auth-code-1&state=${state}&iss=https%3A%2F%2Fapi.heyditto.ai`),
+    pending: { state, verifier: "verifier-1", at: Date.now(), back: "/" },
+  });
+
+  // 1. Fresh sign-in tab (tabOwner === null) must abort arrive() when a sibling tab signs out
+  //    while /oauth/token or /oauth/userinfo is in flight (no session resurrection).
+  {
+    const browser = createSharedBrowser();
+    const aliceSession = JSON.stringify({
+      token: "tok-alice",
+      expires: Date.now() + 3_600_000,
+      scope: "artifacts:app",
+      id: "user-alice",
+      handle: "alice",
+    });
+    browser.local.set(ownerKey, "user-alice");
+
+    let tokenHit!: () => void;
+    const tokenReached = new Promise<void>((resolve) => { tokenHit = resolve; });
+    let releaseToken!: () => void;
+    const tokenGate = new Promise<void>((resolve) => { releaseToken = resolve; });
+
+    const tabAlice = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+    });
+    const tabFresh = browser.createTab({
+      initialAnswer: oauthCallback("state-fresh-signout"),
+      fetch: (async (url: string | URL) => {
+        const href = String(url);
+        if (href.endsWith("/token")) {
+          tokenHit();
+          await tokenGate;
+          return new Response(JSON.stringify({ access_token: "tok-fresh", token_type: "Bearer", expires_in: 3600, scope: "artifacts:app" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ sub: "user-alice", handle: "alice" }), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    try {
+      assert.equal(await tabAlice.runtime.arrive(), true);
+      const arriving = tabFresh.runtime.arrive();
+      await tokenReached;
+
+      // Sibling signs out while tabFresh is mid-callback.
+      await tabAlice.runtime.signOut();
+      releaseToken();
+
+      assert.equal(await arriving, false, "arrive() must abort after cross-tab signout");
+      assert.equal(tabFresh.runtime.account.session(), null);
+      assert.equal(tabFresh.runtime.canPersist(), false);
+      assert.equal(browser.local.get(ownerKey), undefined, "aborted arrive() must not resurrect ownerKey");
+    } finally {
+      releaseToken?.();
+      tabAlice.dispose();
+      tabFresh.dispose();
+    }
+  }
+
+  // 2. Fresh sign-in tab must abort arrive() if another tab switches account during forgetWork().
+  {
+    const browser = createSharedBrowser();
+    browser.local.set(ownerKey, "user-alice");
+
+    let onForget!: () => void;
+    const forgetHit = new Promise<void>((resolve) => { onForget = resolve; });
+    let releaseForget!: () => void;
+    const forgetGate = new Promise<void>((resolve) => { releaseForget = resolve; });
+
+    const tabBob = browser.createTab({
+      initialAnswer: oauthCallback("state-bob-race"),
+      fetch: (async (url: string | URL) => {
+        const href = String(url);
+        if (href.endsWith("/token")) {
+          return new Response(JSON.stringify({ access_token: "tok-bob", token_type: "Bearer", expires_in: 3600, scope: "artifacts:app" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ sub: "user-bob", handle: "bob" }), { status: 200 });
+      }) as unknown as typeof fetch,
+      deleteChats: async () => { onForget(); await forgetGate; },
+    });
+    const tabCarol = browser.createTab({
+      initialAnswer: oauthCallback("state-carol-wins"),
+      fetch: (async (url: string | URL) => {
+        const href = String(url);
+        if (href.endsWith("/token")) {
+          return new Response(JSON.stringify({ access_token: "tok-carol", token_type: "Bearer", expires_in: 3600, scope: "artifacts:app" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ sub: "user-carol", handle: "carol" }), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    try {
+      const bobArriving = tabBob.runtime.arrive();
+      await forgetHit;
+
+      // Carol completes sign-in while Bob is still waiting inside forgetWork().
+      const carolArriving = tabCarol.runtime.arrive();
+      for (let i = 0; i < 50 && tabCarol.reloads() === 0; i++) await new Promise((r) => setTimeout(r, 5));
+      assert.equal(tabCarol.reloads(), 1);
+      assert.equal(browser.local.get(ownerKey), "user-carol");
+
+      releaseForget();
+      assert.equal(await bobArriving, false, "superseded Bob arrive() must abort instead of clobbering Carol");
+      assert.equal(tabBob.runtime.account.session(), null);
+      assert.equal(browser.local.get(ownerKey), "user-carol");
+      void carolArriving;
+    } finally {
+      releaseForget?.();
+      tabBob.dispose();
+      tabCarol.dispose();
+    }
+  }
+
+  // 3. Stale sessionStorage["omnisynth.account"] from an earlier user is cleared immediately
+  //    when ownerKey belongs to a different user (so a failed callback surfaces SignIn, not old session).
+  {
+    const browser = createSharedBrowser();
+    const aliceSession = JSON.stringify({
+      token: "tok-alice",
+      expires: Date.now() + 3_600_000,
+      scope: "artifacts:app",
+      id: "user-alice",
+      handle: "alice",
+    });
+    browser.local.set(ownerKey, "user-bob");
+
+    const staleTab = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      initialAnswer: {
+        params: new URLSearchParams("error=access_denied&state=s1"),
+        pending: { state: "s1", verifier: "v1", at: Date.now(), back: "/" },
+      },
+    });
+    try {
+      assert.equal(staleTab.runtime.account.session(), null, "mismatched initialSession must be purged on init");
+      assert.equal(staleTab.sessionMap.get("omnisynth.account"), undefined);
+      await assert.rejects(() => staleTab.runtime.arrive(), /Sign-in was cancelled/i);
+      assert.equal(staleTab.runtime.account.session(), null);
+    } finally {
+      staleTab.dispose();
+    }
+  }
+
+  // 4. If forgetWork() throws during a cross-account switch, stale session is cleared so UI shows SignIn.
+  {
+    const browser = createSharedBrowser();
+    const aliceSession = JSON.stringify({
+      token: "tok-alice",
+      expires: Date.now() + 3_600_000,
+      scope: "artifacts:app",
+      id: "user-alice",
+      handle: "alice",
+    });
+    browser.local.set(ownerKey, "user-alice");
+
+    const switchTab = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      initialAnswer: oauthCallback("state-switch-fail"),
+      fetch: (async (url: string | URL) => {
+        const href = String(url);
+        if (href.endsWith("/token")) {
+          return new Response(JSON.stringify({ access_token: "tok-bob", token_type: "Bearer", expires_in: 3600, scope: "artifacts:app" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ sub: "user-bob", handle: "bob" }), { status: 200 });
+      }) as unknown as typeof fetch,
+      deleteChats: async () => { throw new Error("IndexedDB quota error"); },
+    });
+    try {
+      await assert.rejects(() => switchTab.runtime.arrive(), /IndexedDB quota error/);
+      assert.equal(switchTab.runtime.account.session(), null, "stale Alice session must be cleared after failed cross-account forgetWork()");
+    } finally {
+      switchTab.dispose();
+    }
+  }
+
+  // 5. WEB_STUDIO_CSP must not grant connect-src to unused OpenRouter or local Ollama endpoints,
+  //    and resumeSession() must re-check mayPersistLocal() after projects.list().
+  {
+    const viteWebSrc = readFileSync(join(process.cwd(), "vite.web.config.ts"), "utf8");
+    assert.equal(viteWebSrc.includes("openrouter.ai"), false, "WEB_STUDIO_CSP must not include unused openrouter.ai");
+    assert.equal(viteWebSrc.includes("127.0.0.1:11434"), false, "WEB_STUDIO_CSP must not include unused 127.0.0.1:11434");
+    const sessionSrc = readFileSync(join(process.cwd(), "src", "lib", "session.ts"), "utf8");
+    assert.match(sessionSrc, /if \(studio && !mayPersistLocal\(\)\) return;/);
   }
 });

@@ -932,7 +932,7 @@ test("fresh arrive() aborts on cross-tab signout/switch/pause, stale initialSess
     assert.equal(viteWebSrc.includes("openrouter.ai"), false, "WEB_STUDIO_CSP must not include unused openrouter.ai");
     assert.equal(viteWebSrc.includes("127.0.0.1:11434"), false, "WEB_STUDIO_CSP must not include unused 127.0.0.1:11434");
     const sessionSrc = readFileSync(join(process.cwd(), "src", "lib", "session.ts"), "utf8");
-    assert.match(sessionSrc, /if \(studio && !mayPersistLocal\(\)\) return;/);
+    assert.match(sessionSrc, /if \(!mayPersistLocal\(\)\) return;/);
   }
 
   // 6. forgetWork() deletes omnisynth-unfinished IndexedDB on sign-out and cross-account switch,

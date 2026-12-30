@@ -291,8 +291,15 @@ test("Electron FS anchoring, noFollowAncestors, scrubbed Playwright env vars, Wi
   assert.match(bridgeSrc, /readRegularFileBounded\(path,\s*64 \* 1024,\s*\{\s*noFollow:\s*true,\s*noFollowAncestors:\s*true\s*\}/);
 
   const ipcGuardSrc = readFileSync(join(ROOT, "electron", "ipc-guard.ts"), "utf8");
-  assert.match(ipcGuardSrc, /"PLAYWRIGHT_CHROMIUM_DOWNLOAD_HOST"/);
-  assert.match(ipcGuardSrc, /"PLAYWRIGHT_CDN_MIRRORS"/);
+  for (const envVar of [
+    "PLAYWRIGHT_CHROMIUM_DOWNLOAD_HOST",
+    "PLAYWRIGHT_CDN_MIRRORS",
+    "PLAYWRIGHT_MCP_EXECUTABLE_PATH",
+    "PLAYWRIGHT_EXPERIMENTAL_FEATURES",
+    "PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS",
+  ]) {
+    assert.match(ipcGuardSrc, new RegExp(`"${envVar}"`), `SCRUBBED_PACKAGED_ENV_VARS must include ${envVar}`);
+  }
 
   const ps1Src = readFileSync(join(ROOT, "build", "win", "cli-path.ps1"), "utf8");
   assert.doesNotMatch(ps1Src, /\.Contains\(\$app\.ToLowerInvariant\(\)\)/);
@@ -302,4 +309,12 @@ test("Electron FS anchoring, noFollowAncestors, scrubbed Playwright env vars, Wi
   assert.match(studioRenderSrc, /let inFlight = 0;/);
   assert.match(studioRenderSrc, /inFlight >= MAX_PENDING_JOBS/);
   assert.match(studioRenderSrc, /resetWorker\(made\)/);
+  assert.match(
+    studioRenderSrc,
+    /if \(activeWorker !== made\) \{\s*reject\(new Error\("the sound worker stopped"\)\);\s*return;\s*\}/,
+    "renderAside must reject stale worker references before incrementing inFlight or posting jobs",
+  );
+  const staleCheckIdx = studioRenderSrc.indexOf("if (activeWorker !== made)");
+  const postMessageIdx = studioRenderSrc.indexOf("made.postMessage(job)");
+  assert.ok(staleCheckIdx > 0 && staleCheckIdx < postMessageIdx, "stale worker check must run before made.postMessage(job)");
 });

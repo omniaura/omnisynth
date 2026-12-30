@@ -73,6 +73,10 @@ export async function renderAside(name: StudioName, take: StudioTake, rate: numb
     }
     try {
       return await new Promise<Rendered>((resolve, reject) => {
+        if (activeWorker !== made) {
+          reject(new Error("the sound worker stopped"));
+          return;
+        }
         const id = next++;
         const onAbort = () => {
           waiting.delete(id);

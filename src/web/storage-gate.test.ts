@@ -346,10 +346,117 @@ test("conversation persistence recovers after onversionchange + notifyStudioEnte
   const { join } = await import("node:path");
   const sessionSrc = readFileSync(join(process.cwd(), "src", "lib", "session.ts"), "utf8");
   assert.match(sessionSrc, /onStudioLeave\(\(\) => \{\s*left = true;/, "resumeSession must subscribe to onStudioLeave before connectAutosave");
-  assert.match(sessionSrc, /function watchSession\(slot = true\) \{\s*if \(studio && !mayPersistLocal\(\)\) return;/, "watchSession must refuse to arm after leave");
+  assert.match(sessionSrc, /function watchSession\(slot = true\) \{\s*if \(!mayPersistLocal\(\)\) return;/, "watchSession must refuse to arm after leave");
   assert.ok((sessionSrc.match(/if \(aborted\(\)\) return;/g) ?? []).length >= 5, "resumeSession must re-check leave/ownership after every async boundary");
 
   const conversationSrc = readFileSync(join(process.cwd(), "src", "lib", "conversation.ts"), "utf8");
   assert.match(conversationSrc, /onStudioEnter\(\(\) => \{\s*if \(mayPersistLocal\(\)\) removed = false;\s*\}\);/, "conversation.ts must reset removed on studio re-enter/rollback");
   assert.match(conversationSrc, /onversionchange\s*=\s*\(\) => \{\s*removed = true;\s*database = undefined;/, "onversionchange must clear cached closed DB promise");
+});
+
+test("resumeSession recovers autosave and session watcher after a rolled-back sign-out while keeping permanent leave blocked", async () => {
+  const storage = installMemoryLocalStorage();
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const windowListeners = new Map<string, Set<() => void>>();
+  const listResolvers: Array<(value: unknown[] | null) => void> = [];
+  let saveCalls = 0;
+
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    writable: true,
+    value: {
+      addEventListener: (type: string, fn: () => void) => {
+        const set = windowListeners.get(type) ?? new Set();
+        set.add(fn);
+        windowListeners.set(type, set);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        windowListeners.get(type)?.delete(fn);
+      },
+      omnisynth: {
+        projects: {
+          list: () => new Promise<unknown[] | null>((resolve) => { listResolvers.push(resolve); }),
+          open: async () => null,
+          save: async () => {
+            saveCalls++;
+            return { path: "/tmp/song.omnisynth", fileName: "song.omnisynth" };
+          },
+          saveNow: () => {},
+        },
+      },
+    },
+  });
+
+  const { resumeSession } = await import("../lib/session");
+  const { autosave } = await import("../lib/autosave");
+  const { store } = await import("../stores/app");
+  const prevVisuals = store.visuals();
+
+  try {
+    setStudioStorageGate(() => true);
+    // Make the project non-empty so autosave.flush() actually attempts to write when connected & allowed.
+    store.setVisuals("osc(10).out()");
+
+    // 1. Start resumeSession(); while projects.list() is pending, sign-out starts (notifyStudioLeave).
+    const firstResume = resumeSession();
+    assert.equal(listResolvers.length, 1, "initial resumeSession must call projects.list()");
+
+    setStudioStorageGate(() => false);
+    notifyStudioLeave();
+    listResolvers.shift()!([]);
+    await firstResume;
+
+    assert.equal(windowListeners.get("beforeunload")?.size ?? 0, 0, "aborted resume must not arm unload listener");
+    await autosave.flush();
+    assert.equal(saveCalls, 0, "aborted resume must leave autosave disconnected");
+
+    // 2. Sign-out rolls back: restoring ownership and firing notifyStudioEnter() restarts resumeSession().
+    setStudioStorageGate(() => true);
+    notifyStudioEnter();
+    assert.equal(listResolvers.length, 1, "rolled-back sign-out must retry resumeSession()");
+    listResolvers.shift()!([]);
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(windowListeners.get("beforeunload")?.size, 1, "recovered resume must attach beforeunload listener");
+    assert.equal(windowListeners.get("pagehide")?.size, 1, "recovered resume must attach pagehide listener");
+    await autosave.flush();
+    assert.equal(saveCalls, 1, "recovered resume must reconnect autosave and persist edits");
+
+    // 3. After watchSession() is armed, another reversible leave + rollback re-arms watcher and refreshes mayWrite.
+    store.setVisuals("osc(20).out()");
+    setStudioStorageGate(() => false);
+    notifyStudioLeave();
+    assert.equal(windowListeners.get("beforeunload")?.size ?? 0, 0, "leave must disarm beforeunload listener");
+    await autosave.flush();
+    assert.equal(saveCalls, 1, "leave must disconnect autosave");
+
+    setStudioStorageGate(() => true);
+    notifyStudioEnter();
+    assert.equal(listResolvers.length, 1, "watchSession recovery must refresh projects.list()");
+    listResolvers.shift()!([]);
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(windowListeners.get("beforeunload")?.size, 1, "watchSession recovery must re-attach beforeunload");
+    assert.equal(windowListeners.get("pagehide")?.size, 1, "watchSession recovery must re-attach pagehide");
+    await autosave.flush();
+    assert.equal(saveCalls, 2, "watchSession recovery must reconnect autosave and restore mayWrite");
+
+    // 4. Permanent sign-out/eviction stays blocked while ownership gate is false.
+    store.setVisuals("osc(30).out()");
+    setStudioStorageGate(() => false);
+    notifyStudioLeave();
+    notifyStudioEnter();
+    assert.equal(listResolvers.length, 0, "evicted tab must not refresh projects.list()");
+    assert.equal(windowListeners.get("beforeunload")?.size ?? 0, 0, "evicted tab must keep unload listener disarmed");
+    await autosave.flush();
+    assert.equal(saveCalls, 2, "evicted tab must keep autosave disconnected");
+  } finally {
+    store.setVisuals(prevVisuals);
+    setStudioStorageGate(() => false);
+    notifyStudioLeave();
+    setStudioStorageGate(() => true);
+    storage.restore();
+    if (prevWindow) Object.defineProperty(globalThis, "window", prevWindow);
+    else delete (globalThis as { window?: unknown }).window;
+  }
 });

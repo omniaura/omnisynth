@@ -9,7 +9,7 @@ import { projectHistory } from "./history";
 import { openProject, snapshot } from "./projects";
 import { openProjectFile } from "./songs";
 import { DEFAULT_VISUALS, store } from "../stores/app";
-import { mayPersistLocal, onStudioLeave, studio } from "./site";
+import { mayPersistLocal, onStudioEnter, onStudioLeave } from "./site";
 
 const sessionKey = "omnisynth.lastSession";
 // There was exactly one pre-upgrade desktop slot and one v1 transcript.
@@ -48,12 +48,23 @@ function connectAutosave() {
   });
 }
 let mayWrite = false;
+let resumeSeq = 0;
+let enterRestoreUnsub: (() => void) | undefined;
+let stopWatching: (() => void) | undefined;
+
+function clearEnterRestore() {
+  enterRestoreUnsub?.();
+  enterRestoreUnsub = undefined;
+}
 
 // A single desktop recovery slot beside the project's own file. It catches the
 // moment between an edit and its save, and songs too new to have a file.
 // Debounce grouped edits so fader motion and playback don't serialize on every tick.
 function watchSession(slot = true) {
-  if (studio && !mayPersistLocal()) return;
+  if (!mayPersistLocal()) return;
+  clearEnterRestore();
+  stopWatching?.();
+  stopWatching = undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let warned = false;
   let disarmed = false;
@@ -100,7 +111,9 @@ function watchSession(slot = true) {
   };
   window.addEventListener("beforeunload", closing);
   window.addEventListener("pagehide", closing);
-  onStudioLeave(() => {
+  let enterSeq = 0;
+  const stopLeave = onStudioLeave(() => {
+    enterSeq++;
     disarmed = true;
     mayWrite = false;
     clearTimeout(timer);
@@ -109,6 +122,27 @@ function watchSession(slot = true) {
     window.removeEventListener("beforeunload", closing);
     window.removeEventListener("pagehide", closing);
   });
+  const stopEnter = onStudioEnter(() => {
+    if (!disarmed || !mayPersistLocal()) return;
+    const seq = ++enterSeq;
+    disarmed = false;
+    window.addEventListener("beforeunload", closing);
+    window.addEventListener("pagehide", closing);
+    connectAutosave();
+    void (bridge()?.projects.list().then((list) => list !== null, () => true) ?? Promise.resolve(false)).then((ok) => {
+      if (seq === enterSeq && !disarmed && mayPersistLocal()) mayWrite = ok;
+    });
+  });
+  stopWatching = () => {
+    enterSeq++;
+    disarmed = true;
+    clearTimeout(timer);
+    timer = undefined;
+    stopLeave();
+    stopEnter();
+    window.removeEventListener("beforeunload", closing);
+    window.removeEventListener("pagehide", closing);
+  };
 }
 
 // Only reuse the visuals already selected by desktop preferences.
@@ -125,21 +159,37 @@ function newer(slot: string | null, file: OpenedProject): boolean {
 }
 
 export async function resumeSession() {
+  const seq = ++resumeSeq;
+  clearEnterRestore();
   let readable = false;
   let left = false;
-  const leaveUnsub = studio
-    ? onStudioLeave(() => {
-        left = true;
-        mayWrite = false;
-        autosave.disconnect();
-      })
-    : undefined;
-  const aborted = () => studio && (left || !mayPersistLocal());
+  let watched = false;
+  const scheduleEnterRestore = () => {
+    if (watched || enterRestoreUnsub) return;
+    enterRestoreUnsub = onStudioEnter(() => {
+      clearEnterRestore();
+      if (mayPersistLocal()) void resumeSession();
+    });
+  };
+  const leaveUnsub = onStudioLeave(() => {
+    left = true;
+    if (seq === resumeSeq) {
+      mayWrite = false;
+      autosave.disconnect();
+      scheduleEnterRestore();
+    }
+  });
+  const aborted = () => left || seq !== resumeSeq || !mayPersistLocal();
+  const startWatch = (slot = true) => {
+    watched = true;
+    watchSession(slot);
+  };
   try {
-    mayWrite = await bridge()?.projects.list().then((list) => list !== null, () => true) ?? false;
+    const canList = await bridge()?.projects.list().then((list) => list !== null, () => true) ?? false;
     // If browser-studio sign-out/eviction happened before or during `projects.list()`, stop immediately
     // so we never read another account's localStorage slot or open a project in an evicted tab.
     if (aborted()) return;
+    mayWrite = canList;
     connectAutosave();
     const last = localStorage.getItem(openKey);
     let file: OpenedProject | null = null;
@@ -157,7 +207,7 @@ export async function resumeSession() {
         if (aborted()) return;
         restoreVisuals(activeVisuals, snapshot().visuals);
         projectHistory.clear();
-        watchSession();
+        startWatch();
         return;
       }
       const claimed = localStorage.getItem(claimedKey) === "1";
@@ -200,7 +250,7 @@ export async function resumeSession() {
           try { if (last) localStorage.setItem(openKey, last); else localStorage.removeItem(openKey); } catch { /* Its recovery slot is still there. */ }
         }
         store.showToast("Couldn’t reopen the last project. It is kept as it was, and new work saves separately.");
-        watchSession(false);
+        startWatch(false);
         return;
       }
       if (mayPersistLocal()) {
@@ -209,12 +259,13 @@ export async function resumeSession() {
       store.showToast("Could not reopen the previous session. Choose Open to find your saved projects.");
     }
     if (aborted()) return;
-    watchSession();
+    startWatch();
   } finally {
     leaveUnsub?.();
-    if (aborted()) {
+    if (seq === resumeSeq && aborted()) {
       mayWrite = false;
       autosave.disconnect();
+      scheduleEnterRestore();
     }
   }
 }

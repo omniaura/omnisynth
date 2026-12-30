@@ -105,6 +105,7 @@ export function createStrudelMessageReceiver(opts: {
   onInitError: (errorMessage: string) => void;
   onMeter: (data: Record<string, unknown>) => void;
   onReply: (data: Record<string, unknown>) => void;
+  onTapResumed?: (data: Record<string, unknown>) => void;
 }): (event: MessageEvent) => void {
   let boundToken: string | null = null;
   let settled = false;
@@ -136,6 +137,10 @@ export function createStrudelMessageReceiver(opts: {
       opts.onMeter(data);
       return;
     }
+    if (data.type === "tap-resumed") {
+      opts.onTapResumed?.(data);
+      return;
+    }
     if (data.type === "reply") {
       opts.onReply(data);
     }
@@ -162,6 +167,7 @@ function update(value: Record<string, unknown>): void {
 const FRAME_HIDDEN = "position:fixed;width:1px;height:1px;left:-10000px;border:0";
 const FRAME_TAP = "position:fixed;z-index:60;left:50%;top:50%;transform:translate(-50%,-50%);width:min(320px,86vw);height:120px;border:0;border-radius:14px;box-shadow:0 0 0 100vmax rgb(0 0 0 / 55%)";
 const TAP_AFTER_MS = 700;
+export const TAP_WAIT_TIMEOUT_MS = 120_000;
 let suspendedSince: number | null = null;
 /** A frame that has played needs no tap, so a song cannot bring it into view by suspending its own sound. */
 let heard: HTMLIFrameElement | null = null;
@@ -173,15 +179,21 @@ export function needsTap(audioContext: unknown, waiting: boolean, since: number 
   return { since: start, show: now - start >= TAP_AFTER_MS };
 }
 
+/** Keep a bounded timeout while waiting for a user tap, then restore the command's normal timeout once hidden. */
+export function tapTimerDelay(show: boolean, limit: number): number {
+  return show ? Math.max(limit, TAP_WAIT_TIMEOUT_MS) : limit;
+}
+
 function showTap(show: boolean): void {
   if (!frame || show === !frame.hasAttribute("aria-hidden")) return;
   frame.style.cssText = show ? FRAME_TAP : FRAME_HIDDEN;
   if (show) frame.removeAttribute("aria-hidden");
   else frame.setAttribute("aria-hidden", "true");
-  // Waiting for a person is not a stuck engine, so the time limit starts again after the tap.
+  // Waiting for a person gets a bounded grace window rather than disarming timeouts indefinitely,
+  // and the normal command timeout starts again as soon as the tap overlay hides.
   for (const call of pending.values()) {
     clearTimeout(call.timer);
-    if (!show) call.timer = setTimeout(call.expire, call.limit);
+    call.timer = setTimeout(call.expire, tapTimerDelay(show, call.limit));
   }
 }
 
@@ -237,12 +249,46 @@ async function initialize(): Promise<void> {
           suspendedSince = tap.since;
           showTap(tap.show);
         },
+        onTapResumed: (data) => {
+          if (!web || frame !== iframe || data.operation !== revision) return;
+          if (typeof data.id !== "number" || !Number.isSafeInteger(data.id)) return;
+          const call = pending.get(data.id);
+          if (!call || call.operation !== revision) return;
+          const frameState =
+            data.state && typeof data.state === "object" && !Array.isArray(data.state)
+              ? (data.state as Record<string, unknown>)
+              : null;
+          if (frameState?.audioContext !== "running") return;
+          update(frameState);
+          heard = iframe;
+          suspendedSince = null;
+          showTap(false);
+          try {
+            iframe.contentWindow?.postMessage(
+              { channel: "omnisynth-strudel", action: "tap-ack", id: data.id, operation: data.operation },
+              origin === "null" ? "*" : origin,
+            );
+          } catch {
+            /* ignore closed frame */
+          }
+        },
         onReply: (data) => {
           const call = typeof data.id === "number" ? pending.get(data.id) : undefined;
           if (!call) return;
           clearTimeout(call.timer);
           pending.delete(data.id as number);
-          if (data.state && typeof data.state === "object" && !Array.isArray(data.state) && call.operation === revision) update(data.state as Record<string, unknown>);
+          const replyState =
+            data.state && typeof data.state === "object" && !Array.isArray(data.state)
+              ? (data.state as Record<string, unknown>)
+              : null;
+          if (replyState && call.operation === revision) {
+            update(replyState);
+            if (web && replyState.audioContext === "running") heard = iframe;
+          }
+          if (pending.size === 0 || call.operation === revision) {
+            suspendedSince = null;
+            showTap(false);
+          }
           if (data.ok === true) {
             call.resolve(data.state);
           } else {
@@ -285,11 +331,24 @@ async function initialize(): Promise<void> {
     });
   })();
   try { await ready; }
-  catch (error) { removeListener(); frame?.remove(); frame = null; frameToken = null; ready = null; throw error; }
+  catch (error) {
+    removeListener();
+    suspendedSince = null;
+    if (heard === frame) heard = null;
+    frame?.remove();
+    frame = null;
+    frameToken = null;
+    ready = null;
+    throw error;
+  }
 }
 
 function resetFrame(ownedFrame: HTMLIFrameElement | null, operation: number, reason: Error, immediate = false): void {
   if (!ownedFrame || frame !== ownedFrame || revision !== operation) return;
+  suspendedSince = null;
+  if (heard === ownedFrame) heard = null;
+  ownedFrame.style.cssText = FRAME_HIDDEN;
+  ownedFrame.setAttribute("aria-hidden", "true");
   for (const call of pending.values()) {
     clearTimeout(call.timer);
     call.reject(reason);
@@ -524,6 +583,8 @@ async function runCode(): Promise<string> {
   const tempo = override();
   const ticket = ++revision;
   engine.stop();
+  suspendedSince = null;
+  showTap(false);
   setEvaluating(true);
   try {
     await initialize();
@@ -563,7 +624,11 @@ async function runCode(): Promise<string> {
     if (ticket === revision) setStatus((state) => ({ ...state, error: error.message }));
     throw error;
   } finally {
-    if (ticket === revision) setEvaluating(false);
+    if (ticket === revision) {
+      suspendedSince = null;
+      showTap(false);
+      setEvaluating(false);
+    }
   }
 }
 export async function selectEngine(value: "tone" | "strudel"): Promise<void> {

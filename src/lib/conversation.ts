@@ -41,8 +41,16 @@ onStudioLeave(() => {
 });
 function db(): Promise<IDBDatabase> {
   if (removed || !mayPersistLocal()) return Promise.reject(new PersistenceStoppedError());
+  if (typeof indexedDB === "undefined") return Promise.reject(new Error("IndexedDB is unavailable."));
   return database ??= new Promise((resolve, reject) => {
-    const request = indexedDB.open("omnisynth-conversation", 2);
+    let request: IDBOpenDBRequest;
+    try {
+      request = indexedDB.open("omnisynth-conversation", 2);
+    } catch (err) {
+      database = undefined;
+      reject(err);
+      return;
+    }
     request.onupgradeneeded = (event) => {
       const turns = event.oldVersion === 0
         ? request.result.createObjectStore("turns", { keyPath: "id" })
@@ -168,7 +176,12 @@ export const conversation = createRoot(() => {
       // An interrupted turn stays visible; it is never resumed automatically.
       setTurns(all.map((turn) => turn.outcome === "running" ? { ...turn, outcome: "cancelled" as const } : turn));
       setHasOlder(all.length === 40);
-    }).catch(() => { if (ticket !== generation) return; loaded = undefined; setError("Chat history could not be opened. Retry by reopening OmniSynth."); });
+    }).catch((err) => {
+      if (ticket !== generation) return;
+      loaded = undefined;
+      if (err instanceof PersistenceStoppedError || removed || !mayPersistLocal()) return;
+      setError("Chat history could not be opened. Retry by reopening OmniSynth.");
+    });
   }
 
   function switchChat() {

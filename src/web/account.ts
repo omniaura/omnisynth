@@ -1,6 +1,6 @@
 import { createSignal } from "solid-js";
 import { DittoProfiles } from "@heyditto/sdk/profiles";
-import { STUDIO_ORIGIN, notifyStudioLeave, setStudioStorageGate, studio } from "../lib/site";
+import { STUDIO_ORIGIN, notifyStudioEnter, notifyStudioLeave, setStudioStorageGate, studio } from "../lib/site";
 
 /**
  * Sign in with Ditto for the browser studio: a public client with PKCE.
@@ -116,15 +116,30 @@ export const refused = (error: unknown) => error instanceof DittoError && error.
 /** The only addresses that may see the account's token. */
 const DITTO = new Set([API, "https://router.heyditto.ai"]);
 
-function deleteConversationDb(): Promise<void> {
+function deleteIndexedDb(name: string, errorText: string): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    const failed = () => reject(new Error("The chats in this browser could not be removed. Close other OmniSynth tabs and try again."));
+    const failed = () => reject(new Error(errorText));
     // Every open connection closes when it is asked to. One that does not must not pass for done.
     const late = setTimeout(failed, 5000);
-    const gone = indexedDB.deleteDatabase("omnisynth-conversation");
+    let gone: IDBOpenDBRequest;
+    try {
+      gone = indexedDB.deleteDatabase(name);
+    } catch {
+      clearTimeout(late);
+      failed();
+      return;
+    }
     gone.onsuccess = () => { clearTimeout(late); resolve(); };
     gone.onerror = () => { clearTimeout(late); failed(); };
   });
+}
+
+function deleteConversationDb(): Promise<void> {
+  return deleteIndexedDb("omnisynth-conversation", "The chats in this browser could not be removed. Close other OmniSynth tabs and try again.");
+}
+
+function deleteUnfinishedDb(): Promise<void> {
+  return deleteIndexedDb("omnisynth-unfinished", "Unfinished recording drafts in this browser could not be removed. Close other OmniSynth tabs and try again.");
 }
 
 export interface AccountRuntimeDeps {
@@ -132,12 +147,14 @@ export interface AccountRuntimeDeps {
   localStorage: StorageLike | null;
   sessionStorage: StorageLike | null;
   deleteChats?: () => Promise<void>;
+  deleteUnfinished?: () => Promise<void>;
   fetch?: typeof fetch;
   storageEvents?: StorageEventTargetLike | null;
   createChannel?: () => BroadcastChannelLike | null;
   initialAnswer?: { params: URLSearchParams; pending: Pending | null } | null;
   navigate?: (url: string) => void;
   reload?: () => void;
+  onEnter?: () => void;
   onLeave?: () => void;
   /** Maximum time a sibling tab stays paused waiting for another tab's sign-out cleanup before recovering. */
   pauseTimeoutMs?: number;
@@ -302,9 +319,12 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
     };
   }
 
-  /** Remove songs, chats and settings kept in this browser. Voice recordings stay: they exist nowhere else. */
+  /** Remove songs, chats, unfinished recording drafts and settings kept in this browser. Finished voice takes stay: they exist nowhere else. */
   async function forgetWork(shouldContinue?: () => boolean): Promise<boolean> {
     await (deps.deleteChats ?? deleteConversationDb)();
+    if (shouldContinue && !shouldContinue()) return false;
+    const clearUnfinished = deps.deleteUnfinished ?? deleteUnfinishedDb;
+    await clearUnfinished();
     if (shouldContinue && !shouldContinue()) return false;
     // Last, because this is also how the next sign-in knows whose work was here.
     clearStoredWork(deps.localStorage);
@@ -326,6 +346,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       tabOwner = current.id;
       persistencePaused = false;
       persistenceStopped = false;
+      deps.onEnter?.();
       return true;
     }
     if (params.has("error")) {
@@ -401,6 +422,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       persistenceStopped = false;
       setEnded(false);
       keep({ ...grant, id: claims.sub, handle: DittoProfiles.fromUserInfo(claims) });
+      deps.onEnter?.();
       // If any prior account's work was present in storage (even if `omnisynth.owner` was missing),
       // reload into a clean browsing context so nothing hydrated earlier can survive in memory.
       if (owner !== claims.sub && hadWork && deps.reload) {
@@ -561,6 +583,7 @@ const runtime = createAccountRuntime({
   initialAnswer: takeAnswer(),
   navigate: (url) => { if (typeof location !== "undefined") location.replace(url); },
   reload: () => { if (typeof location !== "undefined") location.reload(); },
+  onEnter: notifyStudioEnter,
   onLeave: notifyStudioLeave,
 });
 

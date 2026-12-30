@@ -73,6 +73,8 @@ const _URLOriginGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "or
 const _URLPathnameGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "pathname")?.get : undefined;
 const _URLSearchGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "search")?.get : undefined;
 const _URLHashGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "hash")?.get : undefined;
+const _URLUsernameGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "username")?.get : undefined;
+const _URLPasswordGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "password")?.get : undefined;
 const _Request = typeof Request === "function" ? Request : null;
 const _RequestUrlGet = _Request ? _ObjectGetOwnPropertyDescriptor(_Request.prototype, "url")?.get : undefined;
 const _RequestMethodGet = _Request ? _ObjectGetOwnPropertyDescriptor(_Request.prototype, "method")?.get : undefined;
@@ -3996,6 +3998,10 @@ export interface StrudelLoaderWrapperOptions {
   fetchRemoteSampleMapJson?: boolean;
   /** Disable external sample bank / alias loading (used in public web builds). */
   disableRemoteSamples?: boolean;
+  /** Optional required path prefix for same-origin sample/alias map URLs (e.g. `"/strudel/"`). */
+  allowedSameOriginPrefix?: string;
+  /** Optional base URL used to resolve relative sample/alias URLs (defaults to `location.href`). */
+  baseHref?: string;
 }
 
 const MAX_REMOTE_SAMPLE_MAP_BYTES = 2 * 1024 * 1024;
@@ -4127,7 +4133,11 @@ async function fetchBoundedRemoteJson(
     }
   };
   try {
-    const res = ctrlSignal ? await _fetch(url, { signal: ctrlSignal }) : await _fetch(url);
+    const fetchInit = _ObjectCreate(null) as RequestInit;
+    fetchInit.credentials = "omit";
+    fetchInit.referrerPolicy = "no-referrer";
+    if (ctrlSignal) fetchInit.signal = ctrlSignal;
+    const res = await _fetch(url, fetchInit);
     const ok = _ResponseOkGet ? _Boolean(_ReflectApply(_ResponseOkGet, res, [])) : res.ok;
     const status = _ResponseStatusGet ? _Number(_ReflectApply(_ResponseStatusGet, res, [])) : res.status;
     if (!ok) throw new _Error(`aliasBank() fetch failed (HTTP ${status}).`);
@@ -4180,13 +4190,52 @@ async function fetchBoundedRemoteJson(
     } else {
       throw new _Error("aliasBank() response body cannot be read safely.");
     }
-    return _JSONParse(text);
+    try {
+      return _JSONParse(text);
+    } catch {
+      throw new _Error("Remote sample/alias map response is not valid JSON.");
+    }
   } finally {
     cleanupFetchControls();
   }
 }
 
-function resolveRemoteSampleMapUrl(raw: string): { fetchUrl: string; defaultBase: string } {
+function assertAllowedSameOriginAndNoCredentials(
+  parsed: URL,
+  baseHref: string | undefined,
+  allowedSameOriginPrefix: string | undefined,
+  label: string,
+): void {
+  const username = _URLUsernameGet ? _String(_ReflectApply(_URLUsernameGet, parsed, [])) : parsed.username;
+  const password = _URLPasswordGet ? _String(_ReflectApply(_URLPasswordGet, parsed, [])) : parsed.password;
+  if (username || password) {
+    throw new _TypeError(`${label} URL must not include embedded credentials.`);
+  }
+  if (allowedSameOriginPrefix && baseHref && _URL) {
+    try {
+      const baseParsed = new _URL(baseHref);
+      const baseOrigin = _URLOriginGet ? _String(_ReflectApply(_URLOriginGet, baseParsed, [])) : baseParsed.origin;
+      const origin = _URLOriginGet ? _String(_ReflectApply(_URLOriginGet, parsed, [])) : parsed.origin;
+      const pathname = _URLPathnameGet ? _String(_ReflectApply(_URLPathnameGet, parsed, [])) : parsed.pathname;
+      if (
+        baseOrigin &&
+        baseOrigin !== "null" &&
+        origin === baseOrigin &&
+        !(_ReflectApply(_StringStartsWith, pathname, [allowedSameOriginPrefix]) as boolean)
+      ) {
+        throw new _TypeError(`${label} same-origin URL is outside the allowed asset path.`);
+      }
+    } catch (err) {
+      if (err instanceof _TypeError) throw err;
+    }
+  }
+}
+
+function resolveRemoteSampleMapUrl(
+  raw: string,
+  allowedSameOriginPrefix?: string,
+  baseHrefOverride?: string,
+): { fetchUrl: string; defaultBase: string } {
   let url = raw;
   if (_ReflectApply(_StringStartsWith, url, ["local:"])) {
     throw new _TypeError("samples() local: URLs are disabled in untrusted audio sandboxes.");
@@ -4262,8 +4311,9 @@ function resolveRemoteSampleMapUrl(raw: string): { fetchUrl: string; defaultBase
     throw new _Error("Remote samples() loading is unavailable.");
   }
   let parsed: URL;
+  const baseHref =
+    baseHrefOverride ?? (typeof location !== "undefined" && typeof location.href === "string" ? location.href : undefined);
   try {
-    const baseHref = typeof location !== "undefined" && typeof location.href === "string" ? location.href : undefined;
     parsed = baseHref ? new _URL(url, baseHref) : new _URL(url);
   } catch {
     throw new _TypeError("samples() URL is invalid.");
@@ -4272,6 +4322,7 @@ function resolveRemoteSampleMapUrl(raw: string): { fetchUrl: string; defaultBase
   if (protocol !== "https:" && protocol !== "http:") {
     throw new _TypeError(`samples() URL scheme "${protocol}" is not allowed.`);
   }
+  assertAllowedSameOriginAndNoCredentials(parsed, baseHref, allowedSameOriginPrefix, "samples()");
   const fetchUrl = _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, parsed, [])) : parsed.href;
   let defaultBase: string;
   try {
@@ -4508,11 +4559,9 @@ export function wrapStrudelSamples(
         throw new _RangeError(`samples() URL exceeds ${MAX_SAMPLE_URL_LENGTH} characters.`);
       }
       if (opts.fetchRemoteSampleMapJson) {
-        remoteResolved = resolveRemoteSampleMapUrl(sampleMap);
+        remoteResolved = resolveRemoteSampleMapUrl(sampleMap, opts.allowedSameOriginPrefix, opts.baseHref);
       } else {
-        if (_ReflectApply(_StringStartsWith, sampleMap, ["local:"])) {
-          throw new _TypeError("samples() local: URLs are disabled in untrusted audio sandboxes.");
-        }
+        resolveRemoteSampleMapUrl(sampleMap, opts.allowedSameOriginPrefix, opts.baseHref);
         fwdArg0 = sampleMap;
       }
     } else if (sampleMap && typeof sampleMap === "object" && !_ArrayIsArray(sampleMap)) {
@@ -4734,8 +4783,9 @@ export function wrapStrudelAliasBank(
         throw new _Error("Remote aliasBank() loading is unavailable.");
       }
       let parsedAliasUrl: URL;
+      const baseHref =
+        opts.baseHref ?? (typeof location !== "undefined" && typeof location.href === "string" ? location.href : undefined);
       try {
-        const baseHref = typeof location !== "undefined" && typeof location.href === "string" ? location.href : undefined;
         parsedAliasUrl = baseHref ? new _URL(rawUrl, baseHref) : new _URL(rawUrl);
       } catch {
         throw new _TypeError("aliasBank() URL is invalid.");
@@ -4744,6 +4794,7 @@ export function wrapStrudelAliasBank(
       if (aliasProto !== "https:" && aliasProto !== "http:") {
         throw new _TypeError(`aliasBank() URL scheme "${aliasProto}" is not allowed.`);
       }
+      assertAllowedSameOriginAndNoCredentials(parsedAliasUrl, baseHref, opts.allowedSameOriginPrefix, "aliasBank()");
       remoteUrl = _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, parsedAliasUrl, [])) : parsedAliasUrl.href;
     } else {
       let rawMap: Record<string, unknown>;
@@ -7003,6 +7054,8 @@ const MAX_STRUDEL_IR_FETCH_PERMITS = 64;
 
 let strudelHostFetchDepth = 0;
 const strudelIrFetchPermits = new _Map<string, number>();
+let armedSuperdoughIrFetchHref: string | null = null;
+let armedSuperdoughIrFetchToken = 0;
 
 /** True while executing synchronously inside a host-wrapped Superdough `soundMap` trigger. */
 export function isStrudelHostFetchActive(): boolean {
@@ -7022,6 +7075,8 @@ export function runWithStrudelHostFetch<T>(fn: () => T): T {
 /** Clear any queued one-shot reverb IR fetch permits (invoked on evaluation reset/stop). */
 export function clearStrudelIrFetchPermits(): void {
   _ReflectApply(_MapClear, strudelIrFetchPermits, []);
+  armedSuperdoughIrFetchHref = null;
+  armedSuperdoughIrFetchToken++;
 }
 
 /** Consume a one-shot reverb IR fetch permit previously authorized for a sanitized hap. */
@@ -7033,23 +7088,64 @@ export function consumeStrudelIrFetch(href: string): boolean {
   return true;
 }
 
-function collectSoundMapCollectionHrefs(raw: unknown, out: string[], baseHref?: string): void {
-  const pushUrl = (candidate: unknown): void => {
-    if (typeof candidate !== "string" || !candidate || out.length >= MAX_STRUDEL_IR_FETCH_PERMITS) return;
-    const direct = urlHrefOf(candidate, baseHref);
-    if (direct) out[out.length] = direct;
-    const hashEncoded = _ReflectApply(_StringReplace, candidate, ["#", "%23"]) as string;
-    if (hashEncoded !== candidate && out.length < MAX_STRUDEL_IR_FETCH_PERMITS) {
-      const encoded = urlHrefOf(hashEncoded, baseHref);
-      if (encoded && encoded !== direct) out[out.length] = encoded;
+/**
+ * Consume a synchronous one-shot reverb IR fetch permit armed by Superdough's internal
+ * `loadBuffer()` `"load-sample"` hook on the exact current turn. Untrusted timers, microtasks,
+ * or event listeners cannot harvest or redeem IR permits because `setLogger`/`logger` are
+ * unreachable from untrusted code and the armed slot auto-expires on the next microtask.
+ */
+export function consumeArmedSuperdoughIrFetch(href: string): boolean {
+  if (!href || armedSuperdoughIrFetchHref !== href) return false;
+  armedSuperdoughIrFetchHref = null;
+  armedSuperdoughIrFetchToken++;
+  return consumeStrudelIrFetch(href);
+}
+
+/**
+ * Hook Superdough's `setLogger` (before `lockdownStrudelScope()` blocks `setLogger`/`logger`)
+ * so `loadBuffer()`'s synchronous `"load-sample"` event right before `fetch(url)` arms a
+ * single-shot IR fetch permit for that exact URL, auto-expiring on the immediately following
+ * primordial microtask if not synchronously consumed.
+ */
+export function installSuperdoughLoadLoggerHook(
+  setLoggerFn: unknown,
+  opts?: { baseHref?: string },
+): boolean {
+  if (typeof setLoggerFn !== "function") return false;
+  const baseHref = opts?.baseHref;
+  const hook = (_msg: unknown, type?: unknown, data?: unknown): void => {
+    if (type !== "load-sample" || !data || typeof data !== "object") return;
+    const rawUrl = (data as { url?: unknown }).url;
+    if (typeof rawUrl !== "string" || !rawUrl) return;
+    const href = urlHrefOf(rawUrl, baseHref);
+    if (!href) return;
+    const count = _ReflectApply(_MapGet, strudelIrFetchPermits, [href]) as number | undefined;
+    if (!count || count <= 0) return;
+    armedSuperdoughIrFetchHref = href;
+    const token = ++armedSuperdoughIrFetchToken;
+    _ReflectApply(_PromiseThen, _PromiseResolve(), [
+      () => {
+        if (armedSuperdoughIrFetchToken === token) armedSuperdoughIrFetchHref = null;
+      },
+    ]);
+  };
+  sealFunctionObject(hook);
+  _ReflectApply(setLoggerFn as (fn: typeof hook) => void, undefined, [hook]);
+  return true;
+}
+
+function collectSoundMapFlatSamples(raw: unknown, out: string[]): void {
+  const push = (candidate: unknown): void => {
+    if (typeof candidate === "string" && candidate && out.length < MAX_STRUDEL_IR_FETCH_PERMITS) {
+      out[out.length] = candidate;
     }
   };
   if (typeof raw === "string") {
-    pushUrl(raw);
+    push(raw);
     return;
   }
   if (_ArrayIsArray(raw)) {
-    for (let i = 0; i < raw.length && out.length < MAX_STRUDEL_IR_FETCH_PERMITS; i++) pushUrl(raw[i]);
+    for (let i = 0; i < raw.length && out.length < MAX_STRUDEL_IR_FETCH_PERMITS; i++) push(raw[i]);
     return;
   }
   if (raw && typeof raw === "object") {
@@ -7059,9 +7155,9 @@ function collectSoundMapCollectionHrefs(raw: unknown, out: string[], baseHref?: 
       const k = keys[i];
       if (_ReflectApply(_SetHas, UNSAFE_OBJECT_KEYS, [k])) continue;
       const v = rec[k];
-      if (typeof v === "string") pushUrl(v);
+      if (typeof v === "string") push(v);
       else if (_ArrayIsArray(v)) {
-        for (let j = 0; j < v.length && out.length < MAX_STRUDEL_IR_FETCH_PERMITS; j++) pushUrl(v[j]);
+        for (let j = 0; j < v.length && out.length < MAX_STRUDEL_IR_FETCH_PERMITS; j++) push(v[j]);
       }
     }
   }
@@ -7071,6 +7167,7 @@ function authorizeIrSoundKey(
   irKey: unknown,
   soundMap: SuperdoughSoundMapLike | null | undefined,
   baseHref?: string,
+  indexHint?: unknown,
 ): void {
   if (typeof irKey !== "string" || !irKey || !soundMap || typeof soundMap.get !== "function") return;
   const map = soundMap.get();
@@ -7086,13 +7183,29 @@ function authorizeIrSoundKey(
       ? ((entry as { data?: Record<string, unknown> }).data as Record<string, unknown> | undefined)
       : undefined;
   if (!data || typeof data !== "object" || data.samples === undefined) return;
+  const flat: string[] = [];
+  collectSoundMapFlatSamples(data.samples, flat);
+  if (flat.length === 0) return;
+  // Match Superdough's exact single-variant selection (`flat[i % flat.length]`) instead of
+  // minting permits for every URL in `data.samples`, and cap each URL to 1 pending permit.
+  const rawIndex = _Number(indexHint ?? 0);
+  const selectedIndex =
+    _isFinite(rawIndex) && rawIndex >= 0 ? _MathFloor(rawIndex) % flat.length : 0;
+  const chosen = flat[selectedIndex];
+  if (!chosen) return;
   const urls: string[] = [];
-  collectSoundMapCollectionHrefs(data.samples, urls, baseHref);
+  const direct = urlHrefOf(chosen, baseHref);
+  if (direct) urls[urls.length] = direct;
+  const hashEncoded = _ReflectApply(_StringReplace, chosen, ["#", "%23"]) as string;
+  if (hashEncoded !== chosen) {
+    const encoded = urlHrefOf(hashEncoded, baseHref);
+    if (encoded && encoded !== direct) urls[urls.length] = encoded;
+  }
   for (let i = 0; i < urls.length; i++) {
     const href = urls[i];
     const existing = _ReflectApply(_MapGet, strudelIrFetchPermits, [href]) as number | undefined;
     if (existing !== undefined) {
-      _ReflectApply(_MapSet, strudelIrFetchPermits, [href, _MathMin(existing + 1, 16)]);
+      _ReflectApply(_MapSet, strudelIrFetchPermits, [href, 1]);
     } else if (strudelIrFetchPermits.size < MAX_STRUDEL_IR_FETCH_PERMITS) {
       _ReflectApply(_MapSet, strudelIrFetchPermits, [href, 1]);
     }
@@ -7107,7 +7220,7 @@ function authorizeStrudelHapIrFetches(
   const baseHref = typeof location !== "undefined" ? location.href : undefined;
   const topRoom = _Number(safeVal.room);
   if (_isFinite(topRoom) && topRoom > 0 && typeof safeVal.ir === "string") {
-    authorizeIrSoundKey(safeVal.ir, soundMap, baseHref);
+    authorizeIrSoundKey(safeVal.ir, soundMap, baseHref, safeVal.i ?? 0);
   }
   const fxList = safeVal.FX;
   if (_ArrayIsArray(fxList)) {
@@ -7117,7 +7230,7 @@ function authorizeStrudelHapIrFetches(
       const fxRec = fx as Record<string, unknown>;
       const fxRoom = _Number(fxRec.room);
       if (_isFinite(fxRoom) && fxRoom > 0 && typeof fxRec.ir === "string") {
-        authorizeIrSoundKey(fxRec.ir, soundMap, baseHref);
+        authorizeIrSoundKey(fxRec.ir, soundMap, baseHref, fxRec.i ?? safeVal.i ?? 0);
       }
     }
   }
@@ -7186,6 +7299,9 @@ export function isAllowedStrudelFetchUrl(
   }
   const proto = _URLProtocolGet ? _String(_ReflectApply(_URLProtocolGet, parsed, [])) : parsed.protocol;
   if (proto !== "http:" && proto !== "https:") return false;
+  const username = _URLUsernameGet ? _String(_ReflectApply(_URLUsernameGet, parsed, [])) : parsed.username;
+  const password = _URLPasswordGet ? _String(_ReflectApply(_URLPasswordGet, parsed, [])) : parsed.password;
+  if (username || password) return false;
   const origin = _URLOriginGet ? _String(_ReflectApply(_URLOriginGet, parsed, [])) : parsed.origin;
   const pathname = _URLPathnameGet ? _String(_ReflectApply(_URLPathnameGet, parsed, [])) : parsed.pathname;
   const search = _URLSearchGet ? _String(_ReflectApply(_URLSearchGet, parsed, [])) : parsed.search;

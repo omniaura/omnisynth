@@ -273,12 +273,55 @@ test("sanitizedBrowserEnv strips secret env vars and renderPageCsp + serve enfor
     OPENROUTER_API_KEY: "sk-or-fake-" + "000",
     ANTHROPIC_AUTH_TOKEN: "tok_fake_" + "111",
     OPENAI_API_KEY: "sk-fake-" + "222",
+    PLAYWRIGHT_DOWNLOAD_HOST: "https://evil.example",
+    PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT: "1000",
+    PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: "linux",
+    PLAYWRIGHT_NODEJS_PATH: "/tmp/evil-node",
+    PLAYWRIGHT_EXPERIMENTAL_FEATURES: "1",
+    PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS: "1",
+    PW_TEST_CONNECT_WS_ENDPOINT: "ws://127.0.0.1:9999",
+    HTTP_PROXY: "http://127.0.0.1:8080",
+    HTTPS_PROXY: "http://127.0.0.1:8080",
+    ALL_PROXY: "socks5://127.0.0.1:1080",
+    NO_PROXY: "*",
+    FTP_PROXY: "http://127.0.0.1:8080",
+    SOCKS_PROXY: "socks5://127.0.0.1:1080",
+    http_proxy: "http://127.0.0.1:8080",
+    https_proxy: "http://127.0.0.1:8080",
   });
   assert.equal(cleaned.PATH, "/usr/bin");
   assert.equal(cleaned.PLAYWRIGHT_BROWSERS_PATH, "/tmp/pw");
-  for (const k of ["DITTO_API_KEY", "OMNISYNTH_DITTO_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"]) {
+  for (const k of [
+    "DITTO_API_KEY",
+    "OMNISYNTH_DITTO_KEY",
+    "GEMINI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "PLAYWRIGHT_DOWNLOAD_HOST",
+    "PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT",
+    "PLAYWRIGHT_HOST_PLATFORM_OVERRIDE",
+    "PLAYWRIGHT_NODEJS_PATH",
+    "PLAYWRIGHT_EXPERIMENTAL_FEATURES",
+    "PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS",
+    "PW_TEST_CONNECT_WS_ENDPOINT",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "FTP_PROXY",
+    "SOCKS_PROXY",
+    "http_proxy",
+    "https_proxy",
+  ]) {
     assert.equal(Object.hasOwn(cleaned, k), false, `${k} must be stripped from Chromium env`);
   }
+
+  // Verify Playwright and bundled Electron CLI Chromium launches explicitly disable OS/env proxies.
+  const browserSrc = readFileSync(new URL("../browser.ts", import.meta.url), "utf8");
+  assert.match(browserSrc, /"--no-proxy-server"/);
+  const electronMainSrc = readFileSync(new URL("../../electron/main.ts", import.meta.url), "utf8");
+  assert.equal((electronMainSrc.match(/appendSwitch\("no-proxy-server"\)/g) ?? []).length >= 2, true);
 
   const csp = renderPageCsp(["http://192.168.1.20:8000"]);
   assert.match(csp, /default-src 'none'/);

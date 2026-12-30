@@ -56,11 +56,12 @@ import {
   type SuperdoughSoundMapLike,
   captureStrudelSoundMapBaseline,
   clearStrudelIrFetchPermits,
-  consumeStrudelIrFetch,
+  consumeArmedSuperdoughIrFetch,
   createGlobalBaselineScrubber,
   hardenSuperdoughSoundMap,
   installStrudelFetchGuard,
   installSuperdoughAudioNodeLifecycleGuards,
+  installSuperdoughLoadLoggerHook,
   isStrudelHostFetchActive,
   lockSandboxBuiltins,
   lockdownStrudelPatternPrototype,
@@ -832,6 +833,8 @@ function init(): Promise<void> {
         enumerable: true,
       });
     }
+    const baseHref = typeof location !== "undefined" ? location.href : undefined;
+    installSuperdoughLoadLoggerHook((globalThis as Record<string, unknown>).setLogger, { baseHref });
     lockdownStrudelScope({
       patternProto: proto,
       sanitizedScopeOverrides: {
@@ -992,12 +995,12 @@ function init(): Promise<void> {
     // cannot issue raw `fetch()` calls during `evaluate()` or `queryArc()`).
     installStrudelFetchGuard({
       getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
-      baseHref: typeof location !== "undefined" ? location.href : undefined,
+      baseHref,
       allowFetch: (href) =>
         hostAudioRenderActive &&
         !evalExecutionActive &&
         inQueryArcDepth === 0 &&
-        (isStrudelHostFetchActive() || consumeStrudelIrFetch(href)),
+        (isStrudelHostFetchActive() || consumeArmedSuperdoughIrFetch(href)),
     });
     // Seal JS built-in constructors, prototypes (including String.prototype after miniAllStrings(),
     // Object/Array/Map/Set/WeakRef/Promise/Function/Number/RegExp/Math/JSON/Error/TypedArray),

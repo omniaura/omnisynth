@@ -1,11 +1,11 @@
 import { createEffect, createRoot, on } from "solid-js";
 import { engine } from "../engine/engine";
-import { forgetPass, keepPieces, readPieces, unfinishedPasses } from "../engine/unfinished";
+import { closeUnfinishedDb, forgetPass, keepPieces, readPieces, unfinishedPasses } from "../engine/unfinished";
 import { errorMessage } from "../../shared/errors";
 import { store } from "../stores/app";
 import { autosave } from "./autosave";
 import { projectHistory } from "./history";
-import { fileKey, studio } from "./site";
+import { fileKey, mayPersistLocal, onStudioEnter, onStudioLeave, studio } from "./site";
 
 /**
  * Keeps a recording safe while it is being made, and puts one that was cut
@@ -16,11 +16,14 @@ export function keepRecordings(): () => void {
   let queue = Promise.resolve();
   let launched = false;
   let lastProject = autosave.id();
+  let armed = false;
+  let disposed = false;
   // Passes that threw during this visit to a project (e.g. MAX_AUDIO_TRACKS reached) are not
   // retried on every undo/redo, preventing infinite toast storms while keeping them for the next open.
   const deferred = new Set<string>();
 
   async function recover(): Promise<void> {
+    if (!mayPersistLocal()) return;
     const project = autosave.id();
     if (project !== lastProject) {
       deferred.clear();
@@ -46,25 +49,51 @@ export function keepRecordings(): () => void {
   }
   const check = () => { queue = queue.then(recover).catch((error) => store.showToast(`Couldn’t bring back an unfinished recording. It is still kept. ${errorMessage(error)}`)); };
 
-  deck.keeper = {
+  const keeper = {
     project: () => ({ id: autosave.id(), name: store.songName() }),
-    write: keepPieces,
+    write: (pass: Parameters<typeof keepPieces>[0], blocks: Parameters<typeof keepPieces>[1]) => (mayPersistLocal() ? keepPieces(pass, blocks) : Promise.resolve()),
     // Left behind, it would only be looked at again next time.
-    forget: (id) => { void forgetPass(id).catch(() => {}); },
+    forget: (id: string) => { if (mayPersistLocal()) void forgetPass(id).catch(() => {}); },
     interrupted: check,
   };
-  const closing = () => deck.closing();
-  window.addEventListener("beforeunload", closing);
-  window.addEventListener("pagehide", closing);
+  const closing = () => { if (mayPersistLocal()) deck.closing(); };
+  const arm = () => {
+    if (disposed || armed) return;
+    armed = true;
+    deck.keeper = keeper;
+    window.addEventListener("beforeunload", closing);
+    window.addEventListener("pagehide", closing);
+  };
+  const disarm = (discard: boolean) => {
+    armed = false;
+    deck.keeper = null;
+    if (discard) deck.discardRecording();
+    window.removeEventListener("beforeunload", closing);
+    window.removeEventListener("pagehide", closing);
+    if (discard) closeUnfinishedDb();
+  };
+
+  arm();
+  const stopOnLeave = onStudioLeave(() => disarm(true));
+  const stopOnEnter = onStudioEnter(() => {
+    if (disposed || !mayPersistLocal()) return;
+    arm();
+    check();
+  });
   // Opening, undo and redo all end here.
   const dispose = createRoot((dispose) => {
-    createEffect(on([autosave.id, projectHistory.busy], ([, busy]) => { if (!busy) check(); }));
+    createEffect(on([autosave.id, projectHistory.busy], ([, busy]) => {
+      if (busy) return;
+      if (!armed && mayPersistLocal()) arm();
+      check();
+    }));
     return dispose;
   });
   return () => {
+    disposed = true;
+    stopOnLeave();
+    stopOnEnter();
     dispose();
-    deck.keeper = null;
-    window.removeEventListener("beforeunload", closing);
-    window.removeEventListener("pagehide", closing);
+    disarm(false);
   };
 }

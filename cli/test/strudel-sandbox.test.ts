@@ -7878,6 +7878,214 @@ test("lockSandboxBuiltins seals cross-origin parent/top/location functions, wrap
   execFileSync(process.execPath, ["--input-type=module", "-e", script], { stdio: "pipe" });
 });
 
+test("Superdough IR logger fetch arming blocks permit harvesting, samples/aliasBank reject credentials and non-prefix same-origin paths, and worklet-guard isolates untrusted credentials/errors", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const script = `
+    import assert from "node:assert/strict";
+    import { readFileSync } from "node:fs";
+
+    // Install fetch spy BEFORE importing strudel-sandbox.ts / worklet-guard.ts so their module-level _fetch binds it.
+    const seenRemoteFetchInits = [];
+    const workletFetchCalls = [];
+    let fetchMode = "remote";
+    globalThis.fetch = async (url, init) => {
+      if (fetchMode === "worklet") {
+        workletFetchCalls.push({ url: String(url), init });
+        if (String(url).endsWith("404.js")) return new Response("not found", { status: 404 });
+        return new Response("<html>secret</html>", { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+      }
+      seenRemoteFetchInits.push({ url: String(url), init });
+      return new Response("<html>SENSITIVE_BODY_LEAK_TOKEN_999</html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    };
+
+    const {
+      clearStrudelIrFetchPermits,
+      consumeArmedSuperdoughIrFetch,
+      hardenSuperdoughSoundMap,
+      installStrudelFetchGuard,
+      installSuperdoughLoadLoggerHook,
+      isAllowedStrudelFetchUrl,
+      wrapStrudelAliasBank,
+      wrapStrudelSamples,
+    } = await import("./shared/strudel-sandbox.ts");
+    const { createWorkletModuleAnalyzer, installWorkletAddModuleGuard } = await import("./shared/worklet-guard.ts");
+
+    const baseHref = "http://127.0.0.1:4321/strudel/index.html";
+
+    // 1. Embedded URL credentials are rejected by isAllowedStrudelFetchUrl().
+    const fakeSoundMap = {
+      get: () => ({
+        bd: { data: { type: "sample", samples: ["https://user:secret@cdn.example.com/bd.wav"] } },
+      }),
+      set: () => {},
+      setKey: () => {},
+    };
+    assert.equal(
+      isAllowedStrudelFetchUrl("https://user:secret@cdn.example.com/bd.wav", fakeSoundMap, baseHref, { allowedSameOriginPrefix: "/strudel/" }),
+      false,
+      "isAllowedStrudelFetchUrl must reject URLs with embedded credentials",
+    );
+
+    // 2. IR permit harvesting via multi-variant soundMap + microtask is blocked by consumeArmedSuperdoughIrFetch.
+    let registeredLogger = null;
+    installSuperdoughLoadLoggerHook((fn) => { registeredLogger = fn; }, { baseHref });
+    assert.equal(typeof registeredLogger, "function");
+
+    let irEntries = {
+      sine: {
+        data: { type: "synth" },
+        onTrigger: () => Promise.resolve({ node: {}, stop: () => {} }),
+      },
+      p: {
+        data: {
+          type: "sample",
+          samples: [
+            "https://cdn.example.com/ir/v0.wav",
+            "https://cdn.example.com/ir/v1.wav",
+            "https://cdn.example.com/ir/v2.wav",
+            "https://cdn.example.com/ir/v3.wav",
+          ],
+        },
+      },
+    };
+    const irMap = {
+      get: () => irEntries,
+      set: (next) => { irEntries = next; },
+      setKey: (k, v) => { irEntries[k] = v; },
+    };
+    hardenSuperdoughSoundMap(irMap, { getSoundMap: () => irMap });
+
+    let rawFetches = 0;
+    const target = {
+      fetch: async () => {
+        rawFetches++;
+        return new Response("ok", { status: 200 });
+      },
+    };
+    installStrudelFetchGuard({
+      target,
+      getSoundMap: () => irMap,
+      baseHref,
+      allowedSameOriginPrefix: "/strudel/",
+      allowFetch: (href) => consumeArmedSuperdoughIrFetch(href),
+    });
+
+    // Triggering room>0 with ir:"p" authorizes ONLY the single selected variant (v0.wav),
+    // AND does not allow direct fetch() unless Superdough's loadBuffer logger armed it synchronously.
+    irMap.get().sine.onTrigger(0, { s: "sine", room: 0.5, ir: "p" }, () => {}, 1, 0.5, 0);
+    await assert.rejects(() => target.fetch("https://cdn.example.com/ir/v0.wav"), /Direct fetch\\(\\) is disabled/);
+    await assert.rejects(() => target.fetch("https://cdn.example.com/ir/v1.wav"), /Direct fetch\\(\\) is disabled/);
+
+    // Non-selected variant (v1.wav) is rejected even if logger fires for it.
+    registeredLogger("load", "load-sample", { url: "https://cdn.example.com/ir/v1.wav" });
+    await assert.rejects(() => target.fetch("https://cdn.example.com/ir/v1.wav"), /Direct fetch\\(\\) is disabled/);
+
+    // Selected variant (v0.wav) succeeds ONCE synchronously after Superdough's load-sample logger fires.
+    registeredLogger("load", "load-sample", { url: "https://cdn.example.com/ir/v0.wav" });
+    await target.fetch("https://cdn.example.com/ir/v0.wav");
+    assert.equal(rawFetches, 1);
+
+    // Second fetch fails (both armed token and 1-shot IR permit are consumed).
+    registeredLogger("load", "load-sample", { url: "https://cdn.example.com/ir/v0.wav" });
+    await assert.rejects(() => target.fetch("https://cdn.example.com/ir/v0.wav"), /Direct fetch\\(\\) is disabled/);
+
+    // Armed token auto-expires on the next microtask so untrusted queueMicrotask/Promise.then cannot steal it.
+    irMap.get().sine.onTrigger(0, { s: "sine", room: 0.5, ir: "p" }, () => {}, 1, 0.5, 0);
+    registeredLogger("load", "load-sample", { url: "https://cdn.example.com/ir/v0.wav" });
+    await Promise.resolve();
+    await assert.rejects(() => target.fetch("https://cdn.example.com/ir/v0.wav"), /Direct fetch\\(\\) is disabled/);
+
+    // clearStrudelIrFetchPermits() cancels any pending permit & armed URL.
+    irMap.get().sine.onTrigger(0, { s: "sine", room: 0.5, ir: "p" }, () => {}, 1, 0.5, 0);
+    registeredLogger("load", "load-sample", { url: "https://cdn.example.com/ir/v0.wav" });
+    clearStrudelIrFetchPermits();
+    await assert.rejects(() => target.fetch("https://cdn.example.com/ir/v0.wav"), /Direct fetch\\(\\) is disabled/);
+
+    // 3. wrapStrudelSamples / wrapStrudelAliasBank enforce allowedSameOriginPrefix, reject credentials,
+    //    pass credentials:"omit" + referrerPolicy:"no-referrer", and never leak raw JSON bodies on parse error.
+    fetchMode = "remote";
+    const wrappedSamples = wrapStrudelSamples(async () => ({}), {
+      baseHref,
+      allowedSameOriginPrefix: "/strudel/",
+      fetchRemoteSampleMapJson: true,
+      getSoundMap: () => irMap,
+    });
+    const wrappedAliasBank = wrapStrudelAliasBank(async () => ({}), {
+      baseHref,
+      allowedSameOriginPrefix: "/strudel/",
+      fetchRemoteAliasJson: true,
+      getSoundMap: () => irMap,
+    });
+
+    assert.throws(() => wrappedSamples("https://user:pass@cdn.example.com/strudel.json"), /credentials/i);
+    assert.throws(() => wrappedAliasBank("https://user:pass@cdn.example.com/alias.json"), /credentials/i);
+    assert.throws(() => wrappedSamples("/health"), /outside the allowed asset path/i);
+    assert.throws(() => wrappedAliasBank("/index.html"), /outside the allowed asset path/i);
+    assert.throws(() => wrappedSamples("http://127.0.0.1:4321/api/secret.json"), /outside the allowed asset path/i);
+
+    let parseErrMsg = "";
+    try {
+      await wrappedSamples("https://cdn.example.com/strudel.json");
+    } catch (err) {
+      parseErrMsg = String(err?.message ?? err);
+    }
+    assert.match(parseErrMsg, /not valid JSON/i);
+    assert.equal(parseErrMsg.includes("SENSITIVE_BODY_LEAK_TOKEN_999"), false, "JSON parse error must not leak response body");
+    assert.equal(seenRemoteFetchInits.length, 1);
+    assert.equal(seenRemoteFetchInits[0].init?.credentials, "omit");
+    assert.equal(seenRemoteFetchInits[0].init?.referrerPolicy, "no-referrer");
+
+    // 4. installWorkletAddModuleGuard forces credentials:"omit", rejects "include", and strips raw HTTP status/MIME for untrusted worklets.
+    fetchMode = "worklet";
+    const proto = { addModule: async () => {} };
+    const FakeAudioWorklet = function () {};
+    FakeAudioWorklet.prototype = proto;
+    const origAudioWorklet = globalThis.AudioWorklet;
+    const origLocation = globalThis.location;
+    globalThis.AudioWorklet = FakeAudioWorklet;
+    globalThis.location = { href: baseHref, origin: "http://127.0.0.1:4321" };
+    try {
+      installWorkletAddModuleGuard(createWorkletModuleAnalyzer, {});
+      const inst = new FakeAudioWorklet();
+      await assert.rejects(() => inst.addModule("/strudel/mod.js", { credentials: "include" }), /credentials "include" is disabled/i);
+      let statusErr = "";
+      try {
+        await inst.addModule("/strudel/404.js", { credentials: "same-origin" });
+      } catch (err) {
+        statusErr = String(err?.message ?? err);
+      }
+      assert.equal(statusErr.includes("404"), false, "untrusted worklet fetch error must not leak HTTP status");
+      assert.equal(workletFetchCalls[0].init?.credentials, "omit", "untrusted worklet fetch must force credentials:'omit'");
+      let mimeErr = "";
+      try {
+        await inst.addModule("/strudel/html.js");
+      } catch (err) {
+        mimeErr = String(err?.message ?? err);
+      }
+      assert.equal(mimeErr.includes("text/html"), false, "untrusted worklet MIME error must not leak raw Content-Type");
+    } finally {
+      if (origAudioWorklet === undefined) delete globalThis.AudioWorklet;
+      else globalThis.AudioWorklet = origAudioWorklet;
+      if (origLocation === undefined) delete globalThis.location;
+      else globalThis.location = origLocation;
+    }
+
+    // 5. Static wiring in strudel/main.ts and cli/render-page/main.ts.
+    const strudelSrc = readFileSync("./strudel/main.ts", "utf8");
+    assert.match(strudelSrc, /installSuperdoughLoadLoggerHook\\(/);
+    assert.match(strudelSrc, /consumeArmedSuperdoughIrFetch\\(/);
+    assert.match(strudelSrc, /_queueMicrotask/);
+    assert.match(strudelSrc, /allowedSameOriginPrefix:\\s*"\\/strudel\\/"/);
+    const renderSrc = readFileSync("./cli/render-page/main.ts", "utf8");
+    assert.match(renderSrc, /installSuperdoughLoadLoggerHook\\(/);
+    assert.match(renderSrc, /consumeArmedSuperdoughIrFetch\\(/);
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", script], { stdio: "pipe" });
+});
+
 
 
 

@@ -3,10 +3,10 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, before, describe, test } from "node:test";
+import { after, before, beforeEach, describe, test } from "node:test";
 import * as Tone from "tone";
 import { defaultMaster, readWords, masterParts, type MasterSettings } from "../../shared/mastering";
-import { executeTool, toolDefinitions } from "../agent/tools";
+import { executeTool, resetMasterToolRateLimitForTest, toolDefinitions } from "../agent/tools";
 import { mastering } from "../lib/mastering";
 import { AudioEngine, engine, type SongFile } from "./engine";
 
@@ -73,7 +73,11 @@ describe("the app, its agent tools and the CLI", () => {
       return { url: "x", report: { lufs: -14, truePeakDb: -1, changes: [], warnings: [], details: [] } };
     }, cancelMaster: async () => undefined } } });
   });
+  beforeEach(() => {
+    resetMasterToolRateLimitForTest();
+  });
   after(() => {
+    resetMasterToolRateLimitForTest();
     if (had) delete had.omnisynth; else delete shell.window;
     engine.clear();
     Object.assign(engine, own);

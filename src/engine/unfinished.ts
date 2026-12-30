@@ -30,19 +30,56 @@ export interface UnfinishedPass {
 // Apart from the takes themselves, so an older OmniSynth can still open those.
 let database: IDBDatabase | undefined;
 let opening: Promise<IDBDatabase> | undefined;
-const open = () => opening ??= new Promise<IDBDatabase>((resolve, reject) => {
-  const request = indexedDB.open("omnisynth-unfinished", 1);
-  request.onupgradeneeded = () => {
-    request.result.createObjectStore("passes", { keyPath: "id" });
-    request.result.createObjectStore("pieces", { autoIncrement: true }).createIndex("pass", "pass");
-  };
-  request.onsuccess = () => {
-    database = request.result;
-    database.onclose = () => { database = opening = undefined; };
-    resolve(database);
-  };
-  request.onerror = () => { opening = undefined; reject(request.error); };
-});
+const open = () => {
+  if (opening) return opening;
+  if (typeof indexedDB === "undefined") return Promise.reject(new Error("IndexedDB is unavailable."));
+  const attempt = new Promise<IDBDatabase>((resolve, reject) => {
+    let request: IDBOpenDBRequest;
+    try {
+      request = indexedDB.open("omnisynth-unfinished", 1);
+    } catch (error) {
+      opening = undefined;
+      reject(error);
+      return;
+    }
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore("passes", { keyPath: "id" });
+      request.result.createObjectStore("pieces", { autoIncrement: true }).createIndex("pass", "pass");
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      if (opening !== attempt) {
+        db.close();
+        reject(new Error("The unfinished database open was canceled."));
+        return;
+      }
+      database = db;
+      db.onclose = () => {
+        if (database === db) database = undefined;
+        if (opening === attempt) opening = undefined;
+      };
+      db.onversionchange = () => {
+        db.close();
+        if (database === db) database = undefined;
+        if (opening === attempt) opening = undefined;
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      if (opening === attempt) opening = undefined;
+      reject(request.error);
+    };
+  });
+  opening = attempt;
+  return attempt;
+};
+
+/** Close any open connection so deleting `omnisynth-unfinished` on sign-out never blocks. */
+export function closeUnfinishedDb(): void {
+  database?.close();
+  database = undefined;
+  opening = undefined;
+}
 
 function put(db: IDBDatabase, pass: UnfinishedPass, blocks: CapturedBlock[]): Promise<void> {
   return new Promise((resolve, reject) => {

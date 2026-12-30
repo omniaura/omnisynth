@@ -7,11 +7,11 @@
 import { patches, defaults, instruments } from "../shared/voices.ts";
 import { isRetired, PALETTE } from "../src/library/palette.ts";
 import { parts, sections, styles, sketch, studioCode, fromBrief, type Sketch } from "../shared/studio.ts";
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, resolve, sep } from "node:path";
 import { analyzeFile, decodeAudioFile, decodedPcmBytes, formatAnalyze, maxDecodedBytes } from "./analyze.ts";
 import { applyFades, clampFiniteSample, integratedLoudness, round, samplePeak, toDb } from "./dsp.ts";
-import { writeOutputFileAtomic } from "./fs-safe.ts";
+import { prepareSafeOutputDir, writeOutputFileAtomic } from "./fs-safe.ts";
 import { songToMidi } from "../shared/midi.ts";
 import { formatMixNotes } from "./mix-notes.ts";
 import { encodeWav } from "./wav.ts";
@@ -828,6 +828,15 @@ async function run(argv: string[]): Promise<number> {
       if (ceiling !== undefined && !(ceiling >= -60 && ceiling <= 0)) throw new ArgError("--ceiling must be between -60 and 0 dBTP");
       const wantStems = Boolean(str(flags, "stems-in"));
       if (wantStems) {
+        const outDirPrecheck = resolve(str(flags, "stems-out")!);
+        try {
+          const st = lstatSync(outDirPrecheck);
+          if (st.isSymbolicLink() || !st.isDirectory()) {
+            throw new Fail(`--stems-out must be a real directory, not a symlink or file: ${outDirPrecheck}`);
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+        }
         const mixBytes = decodedPcmBytes(audio.channels);
         const frameBytes = audio.channels[0]?.byteLength ?? 0;
         // Account for recorded plan buffers (`post`, `limEnv`, and optional exciter `harmonics`)
@@ -843,8 +852,12 @@ async function run(argv: string[]): Promise<number> {
       let masteredStems: { dir: string; files: string[]; harmonicsTo?: string } | undefined;
       if (str(flags, "stems-in")) {
         const inDir = needDir(str(flags, "stems-in"), "--stems-in directory");
-        const outDir = resolve(str(flags, "stems-out")!);
-        mkdirSync(outDir, { recursive: true });
+        let outAnchor: ReturnType<typeof prepareSafeOutputDir>;
+        try {
+          outAnchor = prepareSafeOutputDir(str(flags, "stems-out")!, "--stems-out");
+        } catch (err) {
+          throw new Fail(err instanceof Error ? err.message : String(err));
+        }
         const planBytes = decodedPcmBytes(plan.post) + (plan.harmonics?.byteLength ?? 0);
         const initialStemBudget = Math.max(0, maxDecodedBytes() - decodedPcmBytes(audio.channels) - planBytes);
         let remainingBytes = initialStemBudget;
@@ -874,7 +887,7 @@ async function run(argv: string[]): Promise<number> {
         // Mastered stems can exceed full scale on their own; float keeps them summing to the mix.
         const outFiles: string[] = [];
         const usedNames = new Set<string>();
-        const outPrefix = outDir.endsWith(sep) ? outDir : `${outDir}${sep}`;
+        const outPrefix = outAnchor.realDir.endsWith(sep) ? outAnchor.realDir : `${outAnchor.realDir}${sep}`;
         const foldCase = process.platform === "win32" || process.platform === "darwin";
         const nameKey = (name: string) => (foldCase ? name.toLowerCase() : name);
         for (const st of stemList) {
@@ -882,12 +895,15 @@ async function run(argv: string[]): Promise<number> {
           let candidateName = `${rawBase}.wav`;
           for (let n = 2; usedNames.has(nameKey(candidateName)); n++) candidateName = `${rawBase}-${n}.wav`;
           usedNames.add(nameKey(candidateName));
-          const target = resolve(outDir, candidateName);
+          const target = resolve(outAnchor.realDir, candidateName);
           if (!target.startsWith(outPrefix)) throw new Fail(`mastered stem path "${candidateName}" escapes --stems-out directory`);
-          writeOutputFileAtomic(target, encodeWav(st.audio.channels, audio.sampleRate, 32), { baseDir: outDir });
+          writeOutputFileAtomic(target, encodeWav(st.audio.channels, audio.sampleRate, 32), {
+            baseDir: outAnchor.realDir,
+            baseAnchor: outAnchor,
+          });
           outFiles.push(candidateName);
         }
-        masteredStems = { dir: outDir, files: outFiles, ...(r.harmonicsTo ? { harmonicsTo: r.harmonicsTo } : {}) };
+        masteredStems = { dir: outAnchor.absDir, files: outFiles, ...(r.harmonicsTo ? { harmonicsTo: r.harmonicsTo } : {}) };
       }
       const after = flags["no-check"] ? undefined : check(audio.channels);
       const summary = (r: ReturnType<typeof check>) => ({ scores: r.scores, lufs: r.loudness.integratedLufs, truePeakDb: r.loudness.truePeakDb, plr: r.loudness.plr, lra: r.loudness.lra, harshDb: r.tilt.harshDb, mudDb: r.tilt.mudDb, slope: r.tilt.slopeDbPerOct, phoneLowKept: r.phone ? round(r.phone.bands[0].kept * r.phone.bands[0].inputShare + r.phone.bands[1].kept * r.phone.bands[1].inputShare, 3) : undefined, phoneKick: r.phone?.kick?.reads, bassHarmonicsDb: r.phone?.bassHarmonics?.supportDb, findings: r.findings.map((f) => `[${f.severity}] ${f.kind}`) });

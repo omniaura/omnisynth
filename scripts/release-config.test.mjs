@@ -154,8 +154,17 @@ test("the Windows installer is per-user, hardened like the Mac app and published
   const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
   const job = (name) => workflow.slice(workflow.indexOf(`\n  ${name}:\n`)).split(/\n  (?=[a-z-]+:\n)/)[1];
   assert.doesNotMatch(job("package-windows"), /secrets\.|environment:/, "the Windows job must not see signing credentials");
+  assert.doesNotMatch(job("package-windows"), /contents:\s*write/, "the Windows job must not hold release write permissions");
+  assert.doesNotMatch(job("package-windows"), /gh release/, "the Windows job must not mutate the draft release directly");
+  assert.match(job("package-windows"), /permissions:\s*\n\s*contents:\s*read/);
+  assert.match(job("package-windows"), /win_sums_sha256/);
+  assert.match(job("package"), /jq '\.published = true' provenance\.json[\s\S]*shasum -a 256 [^\n]*provenance\.json >> SHA256SUMS\.txt[\s\S]*mac_sums_sha256/);
   assert.doesNotMatch(job("package"), /--draft=false/);
   assert.match(job("publish"), /needs: \[plan, package, package-windows\]/);
-  assert.match(job("publish"), /sha256sum -c SHA256SUMS\.txt[\s\S]*sha256sum -c SHA256SUMS-windows\.txt[\s\S]*--draft=false/);
+  assert.match(job("publish"), /MAC_SUMS_SHA256: \$\{\{ needs\.package\.outputs\.mac_sums_sha256 \}\}/);
+  assert.match(job("publish"), /WIN_SUMS_SHA256: \$\{\{ needs\.package-windows\.outputs\.win_sums_sha256 \}\}/);
+  assert.match(job("publish"), /sha256sum release\/SHA256SUMS\.txt[^\n]*MAC_SUMS_SHA256/);
+  assert.match(job("publish"), /sha256sum release-windows\/SHA256SUMS-windows\.txt[^\n]*WIN_SUMS_SHA256/);
+  assert.match(job("publish"), /sha256sum -c SHA256SUMS\.txt[\s\S]*sha256sum -c SHA256SUMS-windows\.txt[\s\S]*gh release upload[\s\S]*--draft=false/);
   assert.match(job("notify-homebrew"), /needs: publish/);
 });

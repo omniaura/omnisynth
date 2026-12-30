@@ -421,3 +421,62 @@ test("security: corrupt UnfinishedPass records are forgotten without throwing an
   const recLibSrc = readFileSync(join(process.cwd(), "src", "lib", "recordings.ts"), "utf8");
   assert.match(recLibSrc, /deferred\.add\(pass\.id\)/, "keepRecordings must isolate failing passes so other passes still recover");
 }));
+
+test("AudioDeck.discardRecording cancels pending openMicrophone start, stops playback, and disables monitoring", async () => {
+  // 1. Pending openMicrophone() during record() must not start recording or remain open after discardRecording().
+  {
+    const host = createFakeHost();
+    const mic = createFakeInput();
+    let resolveOpen!: (input: Input) => void;
+    let markStarted!: () => void;
+    const openStarted = new Promise<void>((resolve) => { markStarted = resolve; });
+    const deck = new AudioDeck(host, {
+      openInput: () => new Promise<Input>((resolve) => {
+        resolveOpen = resolve;
+        markStarted();
+      }),
+    });
+    const track = deck.add("Voice");
+
+    const recPromise = deck.record(track.id, { countIn: 1 });
+    await openStarted;
+    deck.discardRecording();
+    assert.equal(host.stoppedCount, 1, "discardRecording must stop the host");
+
+    resolveOpen(mic.handle);
+    await recPromise;
+
+    assert.equal(deck.state().recording, null, "late-resolved mic must not start recording after discard");
+    assert.equal(deck.state().monitoring, false, "monitoring must be false after discard");
+    assert.equal(mic.state.recorded, 0, "late-resolved mic must never call input.record()");
+    assert.equal(mic.state.closed, 1, "late-resolved mic must be closed after discard");
+  }
+
+  // 2. Active count-in/playback with monitoring enabled must stop host, disable monitoring, and close mic.
+  {
+    const host = createFakeHost();
+    let resolvePlay!: (musicStart: number) => void;
+    host.play = () => new Promise<number>((resolve) => { resolvePlay = resolve; });
+    const mic = createFakeInput();
+    const deck = new AudioDeck(host, { openInput: async () => mic.handle });
+    const track = deck.add("Voice");
+
+    await deck.setMonitor(true);
+    assert.equal(deck.state().monitoring, true);
+
+    const recPromise = deck.record(track.id, { countIn: 1 });
+    await new Promise((r) => setTimeout(r, 5));
+    assert.notEqual(deck.state().recording, null, "recording pass should be active during count-in");
+
+    deck.discardRecording();
+    assert.equal(deck.state().recording, null);
+    assert.equal(deck.state().monitoring, false, "discardRecording must reset monitoring to false");
+    assert.equal(host.stoppedCount, 1, "discardRecording must stop active count-in/playback");
+    assert.equal(mic.state.closed, 1, "discardRecording must close the microphone");
+
+    resolvePlay(1.0);
+    await recPromise;
+    assert.equal(deck.state().recording, null);
+    assert.equal(deck.tracks[0].clips.length, 0, "discarded recording must not save a clip");
+  }
+});

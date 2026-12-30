@@ -200,6 +200,13 @@ test("directCommand blocks packaged PATH node.exe hijack, traversal, comments, a
     symlinkSync(outsideExe, join(shimDir, "bin", "linked.exe"));
     writeFileSync(join(shimDir, "linked.cmd"), '@ECHO off\r\n"%~dp0\\bin\\linked.exe" %*\r\n');
     assert.throws(() => directCommand(join(shimDir, "linked.cmd"), []), /outside its launcher directory/);
+
+    // Reject a POSIX FIFO .cmd path immediately via O_NONBLOCK without hanging.
+    const fifoCmd = join(shimDir, "hang.cmd");
+    const mk = spawnSync("mkfifo", [fifoCmd], { encoding: "utf8" });
+    if (mk.status === 0) {
+      assert.throws(() => directCommand(fifoCmd, []), /not a regular launcher file/);
+    }
   }
 });
 

@@ -1804,4 +1804,114 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       assert.equal(line.includes("Y".repeat(60)), false, "track name must be length-bounded");
     }
   });
+
+  test("external jobs never trigger MixCheck.beforeDone() or mixListener(), master_song is rate-limited, and mastering.start() enforces projectHistory.check()", async () => {
+    const { mixListener } = await import("../lib/run");
+    const { orchestrate, createRunHandle } = await import("../agent/orchestrate");
+    const { executeTool, resetMasterToolRateLimitForTest } = await import("../agent/tools");
+    const { mastering } = await import("../lib/mastering");
+    const { projectHistory } = await import("../lib/history");
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+
+    // 1. mixListener() returns null for external jobs even when provider/model supports audio.
+    assert.equal(await mixListener({ provider: "ditto", model: "google/gemini-3.5-flash-lite" }, "balanced", true), null);
+
+    // 2. orchestrate() skips opts.mixCheck.beforeDone() when allowHistory === false.
+    let beforeDoneCalls = 0;
+    const fakeMixCheck = {
+      run: async () => ({ text: "ok" }),
+      beforeDone: async () => {
+        beforeDoneCalls++;
+        return null;
+      },
+    };
+    const g = globalThis as Record<string, unknown>;
+    const origWindow = g.window;
+    const origFetch = globalThis.fetch;
+    g.window = {};
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "Done." } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as unknown as typeof fetch;
+    try {
+      const reply = await orchestrate({
+        provider: "ollama",
+        model: "test-model",
+        prompt: "Make a beat",
+        brief: null,
+        ctx: {
+          setVisuals: () => {},
+          getVisuals: () => "",
+          setView: () => {},
+          saveSong: () => "",
+          listSongs: () => [],
+          loadSong: async () => "",
+        },
+        onEvent: () => {},
+        handle: createRunHandle(),
+        allowHistory: false,
+        mixCheck: fakeMixCheck as never,
+      });
+      assert.equal(reply, "Done.");
+      assert.equal(beforeDoneCalls, 0, "external orchestrate run (allowHistory: false) must never invoke mixCheck.beforeDone()");
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origWindow === undefined) delete g.window;
+      else g.window = origWindow;
+    }
+
+    // Static check: agent-run.ts gates mixCheck on run.allowHistory and run.ts omits mixCheck for external input.
+    const agentRunSrc = readFileSync(resolve(process.cwd(), "src", "agent", "agent-run.ts"), "utf8");
+    assert.match(agentRunSrc, /run\.allowHistory \? run\.mixCheck : undefined/);
+    assert.match(agentRunSrc, /const notes = run\.allowHistory && name === "done" \? await run\.mixCheck\?\.beforeDone\(\) : null;/);
+    const runSrc = readFileSync(resolve(process.cwd(), "src", "lib", "run.ts"), "utf8");
+    assert.match(runSrc, /const mixCheck = input\s*\?\s*undefined\s*:\s*new MixCheck/);
+
+    // 3. mastering.start() enforces projectHistory.check() while an undo/redo transaction is busy.
+    const origCheck = projectHistory.check;
+    projectHistory.check = () => {
+      throw new Error("History transaction in progress");
+    };
+    try {
+      await assert.rejects(() => mastering.start({ settings: {} }), /History transaction in progress/);
+    } finally {
+      projectHistory.check = origCheck;
+    }
+
+    // 4. master_song enforces the sliding-window rate limit (3 calls / 5 min).
+    resetMasterToolRateLimitForTest();
+    const origStart = mastering.start;
+    const origBusy = mastering.busy;
+    const origStatus = mastering.status;
+    const origSetOpen = mastering.setOpen;
+    let startCalls = 0;
+    mastering.busy = () => false;
+    mastering.status = () => ({ phase: "ready", upToDate: true, plan: [] } as never);
+    mastering.setOpen = () => {};
+    mastering.start = async () => { startCalls++; };
+    const ctx = {
+      setVisuals: () => {},
+      getVisuals: () => "",
+      setView: () => {},
+      saveSong: () => "",
+      listSongs: () => [],
+      loadSong: async () => "",
+    };
+    try {
+      assert.match(await executeTool("master_song", {}, ctx), /^Mastered\./);
+      assert.match(await executeTool("master_song", {}, ctx), /^Mastered\./);
+      assert.match(await executeTool("master_song", {}, ctx), /^Mastered\./);
+      const fourth = await executeTool("master_song", {}, ctx);
+      assert.match(fourth, /^Error: Too many master_song calls/);
+      assert.equal(startCalls, 3);
+    } finally {
+      resetMasterToolRateLimitForTest();
+      mastering.start = origStart;
+      mastering.busy = origBusy;
+      mastering.status = origStatus;
+      mastering.setOpen = origSetOpen;
+    }
+  });
 });

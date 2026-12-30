@@ -669,6 +669,25 @@ export class AudioDeck {
   /** The window is closing, possibly in the middle of a take. */
   closing(): void { if (this.pass) this.keepPieces(this.pass); }
 
+  /** Abort an active recording immediately without persisting unfinished pieces or saving a take (e.g. sign-out/eviction). */
+  discardRecording(): void {
+    const pass = this.pass;
+    if (pass) {
+      clearInterval(pass.timer);
+      pass.keeping = "off";
+      this.pass = null;
+    }
+    this.monitorSeq++;
+    this.monitoring = false;
+    this.recordSeq++;
+    this.startingTrack = null;
+    this.host.stop();
+    this.input?.handle.monitor(false);
+    this.input?.handle.finish();
+    this.closeMicrophone();
+    this.host.changed();
+  }
+
   /** Whether this session already took care of a stored recording, or still is. */
   handles(id: string): boolean { return this.handled.has(id); }
 

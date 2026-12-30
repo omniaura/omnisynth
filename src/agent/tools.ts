@@ -624,6 +624,14 @@ async function masterFromTool(args: Record<string, unknown>): Promise<string> {
     if (!settings || typeof settings !== "object" || Array.isArray(settings)) return "Error: settings must be a JSON object.";
   }
   if (args.request != null && typeof args.request !== "string") return "Error: request must be text.";
+  const now = Date.now();
+  while (masterToolTimestamps.length && now - masterToolTimestamps[0] >= MASTER_TOOL_WINDOW_MS) {
+    masterToolTimestamps.shift();
+  }
+  if (masterToolTimestamps.length >= MASTER_TOOL_MAX_CALLS) {
+    return "Error: Too many master_song calls in a short time. Wait a few minutes before mastering again.";
+  }
+  masterToolTimestamps.push(now);
   const words = args.request ?? "";
   const run = mastering.start({ words, settings, local: true });
   // Words that make no sense and songs that cannot be exported fail before the render starts.
@@ -863,6 +871,15 @@ const directMixCheckTimestamps: number[] = [];
 export function resetDirectMixCheckRateLimitForTest(): void {
   directMixCheckInFlight = false;
   directMixCheckTimestamps.length = 0;
+}
+
+const MASTER_TOOL_WINDOW_MS = 5 * 60_000;
+const MASTER_TOOL_MAX_CALLS = 3;
+const masterToolTimestamps: number[] = [];
+
+/** Test-only reset for `master_song` throttling state. */
+export function resetMasterToolRateLimitForTest(): void {
+  masterToolTimestamps.length = 0;
 }
 
 /**

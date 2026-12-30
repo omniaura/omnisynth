@@ -53,6 +53,7 @@ jobs:
       contents: write
     outputs:
       version: ${{ steps.prerequisites.outputs.version }}
+      mac_sums_sha256: ${{ steps.draft.outputs.mac_sums_sha256 }}
     env:
       PLANNED: ${{ needs.plan.outputs.version }}
       BASELINE: ${{ needs.plan.outputs.baseline }}
@@ -138,6 +139,7 @@ jobs:
           node scripts/build-cli.mjs --tarball
           node scripts/homebrew-local-test.mjs
       - name: Draft the release with the verified Mac artifacts
+        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -148,10 +150,12 @@ jobs:
           archive="OmniSynth-$VERSION-mac-arm64.zip"
           # The website uses releases/latest/download/OmniSynth-mac-arm64.dmg.
           ln "OmniSynth-$VERSION-mac-arm64.dmg" OmniSynth-mac-arm64.dmg
-          shasum -a 256 "$tarball" mac-arm64.json OmniSynth-mac-arm64.dmg >> SHA256SUMS.txt
-          shasum -a 256 -c SHA256SUMS.txt
           jq '.published = true' provenance.json > "$RUNNER_TEMP/published-provenance.json"
           mv "$RUNNER_TEMP/published-provenance.json" provenance.json
+          shasum -a 256 "$tarball" mac-arm64.json OmniSynth-mac-arm64.dmg provenance.json >> SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt
+          mac_sums_sha256="$(shasum -a 256 SHA256SUMS.txt | awk '{print $1}')"
+          echo "mac_sums_sha256=$mac_sums_sha256" >> "$GITHUB_OUTPUT"
           notes="$RUNNER_TEMP/omnisynth-release-notes.md"
           {
             echo "OmniSynth $VERSION built from $GITHUB_SHA."
@@ -168,13 +172,17 @@ jobs:
             "$tarball" mac-arm64.json SHA256SUMS.txt provenance.json
 
   # Runs after the Mac job reserves the version, so both platforms ship one number.
-  # No signing credentials here: only the draft upload can write.
+  # No signing credentials and no release write token here: verified Windows files
+  # are passed via Actions artifacts to publish, which verifies pinned checksum digests.
   package-windows:
     needs: package
     runs-on: windows-2025
     timeout-minutes: 45
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      win_sums_sha256: ${{ steps.sums.outputs.win_sums_sha256 }}
+      artifact_name: ${{ steps.sums.outputs.artifact_name }}
     defaults:
       run:
         shell: bash
@@ -200,16 +208,28 @@ jobs:
         run: bun run dist:win --release
       - name: Install, exercise and uninstall OmniSynth
         run: node scripts/verify-windows.mjs
-      - name: Add the verified Windows artifacts to the draft
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Record verified Windows checksum manifest digest
+        id: sums
         run: |
           set -euo pipefail
-          test "$(gh release view "v$VERSION" --json isDraft --jq .isDraft)" = true
           cd release
-          # --clobber lets a re-run replace its own upload; published releases are refused above.
-          gh release upload "v$VERSION" --clobber "OmniSynth-$VERSION-windows-x64.exe" OmniSynth-windows-x64.exe \
-            windows-x64.json provenance-windows.json SHA256SUMS-windows.txt
+          sha256sum -c SHA256SUMS-windows.txt
+          win_sums_sha256="$(sha256sum SHA256SUMS-windows.txt | awk '{print $1}')"
+          artifact_name="windows-release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "win_sums_sha256=$win_sums_sha256" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=$artifact_name" >> "$GITHUB_OUTPUT"
+      - name: Upload verified Windows release artifacts for publish
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.sums.outputs.artifact_name }}
+          path: |
+            release/OmniSynth-${{ needs.package.outputs.version }}-windows-x64.exe
+            release/OmniSynth-windows-x64.exe
+            release/windows-x64.json
+            release/provenance-windows.json
+            release/SHA256SUMS-windows.txt
+          retention-days: 1
+          if-no-files-found: error
 
   publish:
     needs: [plan, package, package-windows]
@@ -220,20 +240,40 @@ jobs:
     env:
       BASELINE: ${{ needs.plan.outputs.baseline }}
       VERSION: ${{ needs.package.outputs.version }}
+      MAC_SUMS_SHA256: ${{ needs.package.outputs.mac_sums_sha256 }}
+      WIN_SUMS_SHA256: ${{ needs.package-windows.outputs.win_sums_sha256 }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - name: Download verified Windows release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.package-windows.outputs.artifact_name }}
+          path: release-windows
       - name: Publish the complete draft
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "$(gh release view --json tagName --jq .tagName)" = "$BASELINE"
+          test "$(gh release view "v$VERSION" --json isDraft --jq .isDraft)" = true
           gh release download "v$VERSION" --dir release
-          cd release
-          sha256sum -c SHA256SUMS.txt
-          sha256sum -c SHA256SUMS-windows.txt
-          test "$(jq -r .sourceSha provenance.json)" = "$GITHUB_SHA"
-          test "$(jq -r .sourceSha provenance-windows.json)" = "$GITHUB_SHA"
+          # Pin both checksum manifests to the exact digests emitted by their producing jobs
+          # so tampered draft assets or cross-job artifacts cannot pass self-consistent checks.
+          test -n "$MAC_SUMS_SHA256"
+          test -n "$WIN_SUMS_SHA256"
+          test "$(sha256sum release/SHA256SUMS.txt | awk '{print $1}')" = "$MAC_SUMS_SHA256"
+          test "$(sha256sum release-windows/SHA256SUMS-windows.txt | awk '{print $1}')" = "$WIN_SUMS_SHA256"
+          (cd release && sha256sum -c SHA256SUMS.txt)
+          (cd release-windows && sha256sum -c SHA256SUMS-windows.txt)
+          test "$(jq -r .sourceSha release/provenance.json)" = "$GITHUB_SHA"
+          test "$(jq -r .sourceSha release-windows/provenance-windows.json)" = "$GITHUB_SHA"
+          # Upload only the verified Windows release files (package-windows has no release write token).
+          (
+            cd release-windows
+            gh release upload "v$VERSION" --clobber \
+              "OmniSynth-$VERSION-windows-x64.exe" OmniSynth-windows-x64.exe \
+              windows-x64.json provenance-windows.json SHA256SUMS-windows.txt
+          )
           # Bind the tag to the build before publishing the uploaded draft.
           tag_ref="refs/tags/v$VERSION"
           refs="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$VERSION")"

@@ -12,6 +12,8 @@ const MAX_SECTIONS = 256;
 const MAX_ARRANGEMENT = 1024;
 const MAX_CHORD_NOTES = 32;
 const MAX_EXAMINED_STEPS = 400_000;
+const MAX_PATTERN_STEPS = 32_768;
+const MAX_TOTAL_SCAN_STEPS = 1_000_000;
 const MAX_CONDUCTOR_EVENTS = 50_000;
 
 export interface MidiStep { note?: string | string[]; hit?: boolean; rest?: boolean; duration?: string; velocity?: number; prob?: number; ratchet?: number; nudge?: number; cond?: string }
@@ -40,16 +42,36 @@ function safeMeter(value: unknown, fallback: [number, number] = [4, 4]): [number
   const unit = 2 ** Math.max(0, Math.min(5, Math.round(Math.log2(clampedUnit))));
   return [clampedBeats, unit];
 }
-function safeNotes(raw: unknown): MidiStep[] {
+function safeNotes(raw: unknown, scanBudget?: { remaining: number }): MidiStep[] {
   if (!Array.isArray(raw)) return [];
+  if (raw.length > MAX_PATTERN_STEPS) {
+    throw new Error("This song is too complex to export as MIDI");
+  }
+  if (scanBudget) {
+    scanBudget.remaining -= raw.length;
+    if (scanBudget.remaining < 0) {
+      throw new Error("This song is too complex to export as MIDI");
+    }
+  }
   return raw.filter((step): step is MidiStep => Boolean(step && typeof step === "object" && !Array.isArray(step)));
 }
-function patternForTrack(patterns: unknown, trackId: string): MidiStep[] | undefined {
-  if (!trackId || !patterns || typeof patterns !== "object" || Array.isArray(patterns) || !Object.hasOwn(patterns, trackId)) {
+function sanitizeSectionPatterns(
+  patterns: unknown,
+  allowedTrackIds: Set<string>,
+  scanBudget: { remaining: number },
+): Map<string, MidiStep[]> | undefined {
+  if (!patterns || typeof patterns !== "object" || Array.isArray(patterns)) {
     return undefined;
   }
-  const raw = (patterns as Record<string, unknown>)[trackId];
-  return Array.isArray(raw) ? safeNotes(raw) : undefined;
+  const map = new Map<string, MidiStep[]>();
+  for (const trackId of allowedTrackIds) {
+    if (!trackId || !Object.hasOwn(patterns, trackId)) continue;
+    const raw = (patterns as Record<string, unknown>)[trackId];
+    if (Array.isArray(raw)) {
+      map.set(trackId, safeNotes(raw, scanBudget));
+    }
+  }
+  return map;
 }
 
 export function pitch(name: string): number | null {
@@ -138,7 +160,21 @@ export function songShape(song: MidiSong): SongShape {
       ...(section?.timeSignature !== undefined ? { timeSignature: safeMeter(section.timeSignature, safeMeter(song.timeSignature)) } : {}),
       ...(section?.bpm !== undefined ? { bpm: clampBpm(section.bpm, clampBpm(song.bpm, 120)) } : {}),
     })),
-    loopBeats: Math.max(0, ...tracks.map((track) => safeNotes(track?.pattern?.notes).length * stepBeatsOf(track?.pattern?.subdivision))),
+    loopBeats: Math.max(
+      0,
+      ...tracks.map((track) => {
+        const raw = track?.pattern?.notes;
+        const len = Array.isArray(raw) ? Math.min(raw.length, MAX_PATTERN_STEPS) : 0;
+        let valid = 0;
+        if (Array.isArray(raw)) {
+          for (let i = 0; i < len; i++) {
+            const step = raw[i];
+            if (step && typeof step === "object" && !Array.isArray(step)) valid++;
+          }
+        }
+        return valid * stepBeatsOf(track?.pattern?.subdivision);
+      }),
+    ),
   };
 }
 
@@ -152,6 +188,15 @@ export function songToMidi(song: MidiSong): Uint8Array {
 
   const baseBpm = clampBpm(song.bpm, 120);
   const baseMeter = safeMeter(song.timeSignature, [4, 4]);
+  const scanBudget = { remaining: MAX_TOTAL_SCAN_STEPS };
+  const trackIds = new Set(tracks.map((track) => safeString(track?.id)).filter(Boolean));
+  const baseNotesList = tracks.map((track) => safeNotes(track?.pattern?.notes, scanBudget));
+  const sectionPatternsBySection = new Map<unknown, Map<string, MidiStep[]> | undefined>();
+  for (const section of rawSections) {
+    if (section && !sectionPatternsBySection.has(section)) {
+      sectionPatternsBySection.set(section, sanitizeSectionPatterns(section.trackPatterns, trackIds, scanBudget));
+    }
+  }
   const shape = songShape(song);
   const { sections, length } = layout(shape);
   const total = songBeats(song);
@@ -163,10 +208,10 @@ export function songToMidi(song: MidiSong): Uint8Array {
           name: safeString(placed.name),
           meter: safeMeter(section?.timeSignature, baseMeter),
           bpm: clampBpm(section?.bpm, baseBpm),
-          patterns: section?.trackPatterns,
+          patterns: section ? sectionPatternsBySection.get(section) : undefined,
         };
       })
-    : [{ start: 0, beats: length, name: "", meter: baseMeter, bpm: baseBpm, patterns: undefined as unknown }];
+    : [{ start: 0, beats: length, name: "", meter: baseMeter, bpm: baseBpm, patterns: undefined as Map<string, MidiStep[]> | undefined }];
   const tick = (beat: number) => (Number.isFinite(beat) ? Math.max(0, Math.round(beat * PPQ)) : 0);
   const end = tick(total);
 
@@ -192,24 +237,30 @@ export function songToMidi(song: MidiSong): Uint8Array {
   let budget = MAX_NOTES;
   let examined = MAX_EXAMINED_STEPS;
   let nextChannel = 0;
-  const parts = tracks.map((track) => {
+  const parts = tracks.map((track, trackIndex) => {
     const trackId = safeString(track?.id);
     const trackName = safeString(track?.name, "Track");
     const trackInstrument = safeString(track?.instrument);
-    const baseNotes = safeNotes(track?.pattern?.notes);
+    const baseNotes = baseNotesList[trackIndex];
     const steps = (notes: MidiStep[]) => notes.some((step) => !step.rest && step.note !== undefined);
-    const drum = !steps(baseNotes) && !rawSections.some((section) => steps(patternForTrack(section?.trackPatterns, trackId) ?? []));
+    const drum =
+      !steps(baseNotes) &&
+      !rawSections.some((section) => {
+        const sectionNotes = sectionPatternsBySection.get(section)?.get(trackId);
+        return sectionNotes ? steps(sectionNotes) : false;
+      });
     // Channel 10 is for drums; pitched parts share the other fifteen.
     const channel = drum ? 9 : [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15][nextChannel++ % 15];
     const events: Event[] = [{ at: 0, order: 0, bytes: text(3, trackName) }];
     const size = stepBeatsOf(track?.pattern?.subdivision);
     for (let lap = 0; lap < total - 1e-6; lap += safeLength) {
       for (const span of spans) {
-        const notes = patternForTrack(span.patterns, trackId) ?? baseNotes;
+        if (examined-- <= 0) throw new Error("This song is too complex to export as MIDI");
+        const notes = span.patterns?.get(trackId) ?? baseNotes;
         if (!notes.length) continue;
         const bar = (span.meter[0] * 4) / span.meter[1];
         for (let i = 0; i * size < span.beats - 1e-6; i++) {
-          if (examined-- <= 0) throw new Error("This song is too complex to export as MIDI");
+          if (i > 0 && examined-- <= 0) throw new Error("This song is too complex to export as MIDI");
           const step = notes[i % notes.length];
           if (!step || !fires(step, Math.floor(i / notes.length) + 1)) continue;
           const nudgeMs = typeof step.nudge === "number" && Number.isFinite(step.nudge) ? Math.max(-500, Math.min(500, step.nudge)) : 0;

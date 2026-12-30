@@ -18,7 +18,9 @@ function filePath(): string {
 
 function readRaw(opts: { throwOnTooLarge?: boolean } = {}): Record<string, string> | null {
   try {
-    const parsed: unknown = JSON.parse(readRegularFileBounded(filePath(), MAX_SECRETS_FILE_BYTES, { noFollow: true }).toString("utf-8"));
+    const parsed: unknown = JSON.parse(
+      readRegularFileBounded(filePath(), MAX_SECRETS_FILE_BYTES, { noFollow: true, noFollowAncestors: true }).toString("utf-8"),
+    );
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     const out = Object.create(null) as Record<string, string>;
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {

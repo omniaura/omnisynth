@@ -112,6 +112,29 @@ test("the writing check names crowded, flat and copied arrangements, and leaves 
   const short = Object.fromEntries(Object.entries({ ...good, arp: bar(1, "C5"), pluck: bar(1, "E5") }).map(([id, notes]) => [id, /arp|pluck/.test(id) ? notes.slice(0, 4) : notes]));
   assert.match(writingIssues(build(short, { a: [], b: [] })).join(), /arp \(16 a bar\)/, "a short pattern counts as often as it plays");
   assert.deepEqual(writingIssues(song({ arrangement: [] })), [], "a loop with no arrangement is not judged");
+
+  // Regression: 64 tracks x 4096 fallback steps across 128 sections must memoize pattern analysis
+  // instead of re-serializing JSON.stringify(step) 33M+ times and exhausting memory.
+  const bigSteps = Array.from({ length: 4096 }, (_, i) => (i % 8 === 0 ? { note: ["C4", "E4", "G4"] } : { rest: true }));
+  const largeFallbackSong = song({
+    tracks: Array.from({ length: 64 }, (_, i) => ({
+      id: `t${i}`,
+      name: `Track ${i}`,
+      instrument: "synth",
+      pattern: { subdivision: "16n", notes: bigSteps },
+    })),
+    sections: Array.from({ length: 128 }, (_, i) => ({
+      id: `sec${i}`,
+      name: `Section ${i}`,
+      bars: 4,
+      trackPatterns: {},
+    })),
+    arrangement: Array.from({ length: 128 }, (_, i) => `sec${i}`),
+  });
+  const tStart = Date.now();
+  const largeIssues = writingIssues(largeFallbackSong);
+  assert.ok(Date.now() - tStart < 1500, "writingIssues must memoize fallback patterns and complete quickly");
+  assert.match(largeIssues.join("\n"), /Crowded: 64/);
 });
 
 test("one call says which parts play where, keeps written variations, and changes nothing on a typo", async () => {

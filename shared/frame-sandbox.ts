@@ -569,6 +569,8 @@ export interface UntrustedFrameSandboxOptions {
   isTrustedWorklet?: (worklet: unknown) => boolean;
   /** Optional host hook invoked before an untrusted AudioWorklet.addModule() load begins. */
   beforeAddModule?: (worklet: unknown) => void;
+  /** Optional same-origin pathname prefix restricting HTTP(S) Worklet.addModule() fetches. */
+  allowedSameOriginPrefix?: string;
 }
 
 export function lockCustomElementRegistry(label = "this sandboxed frame"): void {
@@ -1250,6 +1252,7 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
       asyncEpoch: opts.asyncEpoch,
       isTrustedWorklet: opts.isTrustedWorklet,
       beforeAddModule: opts.beforeAddModule,
+      allowedSameOriginPrefix: opts.allowedSameOriginPrefix,
     });
   }
 

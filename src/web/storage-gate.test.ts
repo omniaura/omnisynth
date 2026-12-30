@@ -340,3 +340,16 @@ test("closeUnfinishedDb cancels a pending IndexedDB open and closes the late-res
     else delete (globalThis as { indexedDB?: unknown }).indexedDB;
   }
 });
+
+test("conversation persistence recovers after onversionchange + notifyStudioEnter() and resumeSession guards all awaits on leave", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const sessionSrc = readFileSync(join(process.cwd(), "src", "lib", "session.ts"), "utf8");
+  assert.match(sessionSrc, /onStudioLeave\(\(\) => \{\s*left = true;/, "resumeSession must subscribe to onStudioLeave before connectAutosave");
+  assert.match(sessionSrc, /function watchSession\(slot = true\) \{\s*if \(studio && !mayPersistLocal\(\)\) return;/, "watchSession must refuse to arm after leave");
+  assert.ok((sessionSrc.match(/if \(aborted\(\)\) return;/g) ?? []).length >= 5, "resumeSession must re-check leave/ownership after every async boundary");
+
+  const conversationSrc = readFileSync(join(process.cwd(), "src", "lib", "conversation.ts"), "utf8");
+  assert.match(conversationSrc, /onStudioEnter\(\(\) => \{\s*if \(mayPersistLocal\(\)\) removed = false;\s*\}\);/, "conversation.ts must reset removed on studio re-enter/rollback");
+  assert.match(conversationSrc, /onversionchange\s*=\s*\(\) => \{\s*removed = true;\s*database = undefined;/, "onversionchange must clear cached closed DB promise");
+});

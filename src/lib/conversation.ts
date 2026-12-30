@@ -1,5 +1,5 @@
 import { chats } from "./chats";
-import { mayPersistLocal, onStudioLeave } from "./site";
+import { mayPersistLocal, onStudioEnter, onStudioLeave } from "./site";
 import { createRoot, createSignal } from "solid-js";
 import type { ChatMessage, Attachment } from "../../shared/ipc";
 import type { RunEvent } from "../agent/orchestrate";
@@ -39,6 +39,9 @@ onStudioLeave(() => {
   try { openedDb?.close(); } catch { /* ignore */ }
   openedDb = undefined;
 });
+onStudioEnter(() => {
+  if (mayPersistLocal()) removed = false;
+});
 function db(): Promise<IDBDatabase> {
   if (removed || !mayPersistLocal()) return Promise.reject(new PersistenceStoppedError());
   if (typeof indexedDB === "undefined") return Promise.reject(new Error("IndexedDB is unavailable."));
@@ -75,7 +78,12 @@ function db(): Promise<IDBDatabase> {
       }
       openedDb = request.result;
       // Someone is signing out, here or in another tab. An open connection would hold up the deletion.
-      request.result.onversionchange = () => { removed = true; openedDb = undefined; request.result.close(); };
+      request.result.onversionchange = () => {
+        removed = true;
+        database = undefined;
+        openedDb = undefined;
+        request.result.close();
+      };
       resolve(request.result);
     };
     request.onerror = () => { database = undefined; reject(request.error); };

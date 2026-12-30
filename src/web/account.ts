@@ -258,13 +258,19 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       clearPauseTimer();
       pauseTimer = setTimeout(() => {
         pauseTimer = undefined;
-        if (!persistenceStopped && !localSignOutActive) persistencePaused = false;
+        if (!persistenceStopped && !localSignOutActive) {
+          persistencePaused = false;
+          if (ownsBrowser(tabOwner)) deps.onEnter?.();
+        }
       }, pauseTimeoutMs);
       return;
     }
     if (data?.type === "resume") {
       clearPauseTimer();
-      if (!persistenceStopped && !localSignOutActive) persistencePaused = false;
+      if (!persistenceStopped && !localSignOutActive) {
+        persistencePaused = false;
+        if (ownsBrowser(tabOwner)) deps.onEnter?.();
+      }
       return;
     }
     if (tabOwner === null && !arriving) return;
@@ -541,6 +547,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
         localSignOutActive = false;
         persistencePaused = false;
         notifyOtherTabs({ type: "resume" });
+        if (!persistenceStopped && ownsBrowser(tabOwner)) deps.onEnter?.();
         throw error;
       } finally {
         localSignOutActive = false;

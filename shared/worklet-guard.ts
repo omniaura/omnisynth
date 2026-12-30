@@ -47,6 +47,8 @@ export interface WorkletGuardOptions {
   beforeAddModule?: (worklet: unknown) => void;
   /** Optional global property name for a one-time host-claimable controller (`{ markTrustedWorklet, setAsyncEpoch, setBeforeAddModule }`), deleted on first claim. */
   claimControlGlobal?: string;
+  /** Optional same-origin pathname prefix (e.g. `"/strudel/"`) restricting HTTP(S) worklet module fetches. */
+  allowedSameOriginPrefix?: string;
 }
 
 export interface WorkletGuardController {
@@ -2177,6 +2179,7 @@ export function installWorkletAddModuleGuard(
   const _URLHrefGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "href")?.get : undefined;
   const _URLProtocolGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "protocol")?.get : undefined;
   const _URLOriginGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "origin")?.get : undefined;
+  const _URLPathnameGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "pathname")?.get : undefined;
   const _URLUsernameGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "username")?.get : undefined;
   const _URLPasswordGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "password")?.get : undefined;
   const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : null;
@@ -2228,6 +2231,10 @@ export function installWorkletAddModuleGuard(
   const maxBytes = opts.maxBytes ?? 2 * 1024 * 1024;
   const maxModules = opts.maxModules ?? 256;
   const maxConcurrent = opts.maxConcurrent ?? 16;
+  const allowedSameOriginPrefix =
+    typeof opts.allowedSameOriginPrefix === "string" && opts.allowedSameOriginPrefix.length > 0
+      ? opts.allowedSameOriginPrefix
+      : undefined;
   let asyncEpoch = opts.asyncEpoch;
   const isTrustedWorkletOpt = opts.isTrustedWorklet;
   const trustedWorklets = new _WeakSet<object>();
@@ -2322,12 +2329,13 @@ export function installWorkletAddModuleGuard(
     return seq as unknown as BlobPart[];
   };
 
-  type ParsedWorkletUrl = { href: string; protocol: string; origin: string; username: string; password: string };
+  type ParsedWorkletUrl = { href: string; protocol: string; origin: string; pathname: string; username: string; password: string };
   const inspectUrl = (u: URL): ParsedWorkletUrl => {
     const out = _ObjectCreate(null) as ParsedWorkletUrl;
     out.href = _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, u, [])) : u.href;
     out.protocol = _URLProtocolGet ? _String(_ReflectApply(_URLProtocolGet, u, [])) : u.protocol;
     out.origin = _URLOriginGet ? _String(_ReflectApply(_URLOriginGet, u, [])) : u.origin;
+    out.pathname = _URLPathnameGet ? _String(_ReflectApply(_URLPathnameGet, u, [])) : u.pathname;
     out.username = _URLUsernameGet ? _String(_ReflectApply(_URLUsernameGet, u, [])) : u.username;
     out.password = _URLPasswordGet ? _String(_ReflectApply(_URLPasswordGet, u, [])) : u.password;
     return out;
@@ -2344,7 +2352,8 @@ export function installWorkletAddModuleGuard(
       !info.password &&
       pageOrigin !== "" &&
       pageOrigin !== "null" &&
-      info.origin === pageOrigin
+      info.origin === pageOrigin &&
+      (!allowedSameOriginPrefix || (_ReflectApply(_StringStartsWith, info.pathname, [allowedSameOriginPrefix]) as boolean))
     );
   };
 

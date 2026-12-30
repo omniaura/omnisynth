@@ -158,6 +158,14 @@ export function writeOutputFileAtomic(
   const parent = dirname(abs);
   if (opts.baseAnchor !== undefined) {
     assertSafeOutputDirAnchor(opts.baseAnchor);
+    const normAbs = normalizeDirPath(abs);
+    const normAnchorAbs = normalizeDirPath(opts.baseAnchor.absDir);
+    const anchorAbsPrefix = normAnchorAbs.endsWith(sep) ? normAnchorAbs : `${normAnchorAbs}${sep}`;
+    if (normAbs.startsWith(anchorAbsPrefix)) {
+      assertInsideBaseDir(abs, opts.baseAnchor.absDir, targetPath);
+    } else {
+      assertInsideBaseDir(abs, opts.baseAnchor.realDir, targetPath);
+    }
   }
   if (opts.baseDir !== undefined) {
     assertInsideBaseDir(abs, opts.baseDir, targetPath);

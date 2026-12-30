@@ -122,15 +122,54 @@ export async function requestPinnedJson(opts: PinnedJsonRequestOptions): Promise
   if (url.username || url.password) {
     throw new Error(`${opts.label} must not contain embedded credentials`);
   }
+  const deadline = Date.now() + opts.timeoutMs;
+  const makeAbortError = (): Error => {
+    const reason = opts.signal?.reason;
+    if (reason instanceof Error) return reason;
+    return Object.assign(new Error(typeof reason === "string" ? reason : "The operation was aborted"), {
+      name: "AbortError",
+    });
+  };
+  const makeTimeoutError = (): Error => {
+    const err = new Error(`${opts.label} request timed out after ${opts.timeoutMs} ms`);
+    err.name = "TimeoutError";
+    return err;
+  };
   if (opts.signal?.aborted) {
-    const reason = opts.signal.reason;
-    if (reason instanceof Error) throw reason;
-    const err = new Error(typeof reason === "string" ? reason : "The operation was aborted");
-    err.name = "AbortError";
-    throw err;
+    throw makeAbortError();
   }
 
-  const pinnedAddresses = await resolvePinnedServiceAddresses(url, opts.label, opts.lookup);
+  const pinnedAddresses = await new Promise<LookupAddress[]>((resolveDns, rejectDns) => {
+    let settled = false;
+    const onAbort = () => finish(makeAbortError());
+    const finish = (err: Error | null, addresses?: LookupAddress[]) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(dnsTimer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      if (err) rejectDns(err);
+      else resolveDns(addresses!);
+    };
+    const dnsTimer = setTimeout(() => finish(makeTimeoutError()), Math.max(0, opts.timeoutMs));
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        onAbort();
+        return;
+      }
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    resolvePinnedServiceAddresses(url, opts.label, opts.lookup).then(
+      (addresses) => finish(null, addresses),
+      (err) => finish(err instanceof Error ? err : new Error(String(err))),
+    );
+  });
+  if (opts.signal?.aborted) {
+    throw makeAbortError();
+  }
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 0) {
+    throw makeTimeoutError();
+  }
   const reqFn = opts.requestFn ?? (url.protocol === "https:" ? httpsRequest : httpRequest);
   const bodyBuf = opts.body !== undefined ? Buffer.from(opts.body, "utf8") : undefined;
   const headers: Record<string, string> = {
@@ -149,13 +188,7 @@ export async function requestPinnedJson(opts: PinnedJsonRequestOptions): Promise
     let reqRef: { destroy: (err?: Error) => void } | undefined;
 
     const onAbort = () => {
-      const reason = opts.signal?.reason;
-      const err =
-        reason instanceof Error
-          ? reason
-          : Object.assign(new Error(typeof reason === "string" ? reason : "The operation was aborted"), {
-              name: "AbortError",
-            });
+      const err = makeAbortError();
       reqRef?.destroy(err);
       activeRes?.destroy(err);
       cleanupBody?.();
@@ -232,13 +265,12 @@ export async function requestPinnedJson(opts: PinnedJsonRequestOptions): Promise
     reqRef = req;
 
     const timer = setTimeout(() => {
-      const err = new Error(`${opts.label} request timed out after ${opts.timeoutMs} ms`);
-      err.name = "TimeoutError";
+      const err = makeTimeoutError();
       req.destroy(err);
       activeRes?.destroy(err);
       cleanupBody?.();
       done(err);
-    }, opts.timeoutMs);
+    }, remainingMs);
 
     if (opts.signal) {
       if (opts.signal.aborted) {

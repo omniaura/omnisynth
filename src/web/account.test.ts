@@ -42,6 +42,7 @@ function createSharedBrowser() {
     fetch?: typeof fetch;
     deleteChats?: () => Promise<void>;
     deleteUnfinished?: () => Promise<void>;
+    onEnter?: () => void;
     pauseTimeoutMs?: number;
   } = {}) {
     const tabId = nextTab++;
@@ -80,6 +81,7 @@ function createSharedBrowser() {
       navigate: (url) => { navigated.push(url); },
       reload: () => { reloads++; },
       onLeave: () => { leaves++; },
+      onEnter: opts.onEnter,
       pauseTimeoutMs: opts.pauseTimeoutMs,
     });
 
@@ -1018,5 +1020,42 @@ test("fresh arrive() aborts on cross-tab signout/switch/pause, stale initialSess
       if (prevIdb) Object.defineProperty(globalThis, "indexedDB", prevIdb);
       else delete (globalThis as { indexedDB?: unknown }).indexedDB;
     }
+  }
+});
+
+test("rolled-back signOut() invokes onEnter locally and in sibling tabs on resume so reversible persistence hooks recover", async () => {
+  const browser = createSharedBrowser();
+  const aliceSession = JSON.stringify({
+    token: "tok-alice",
+    expires: Date.now() + 3_600_000,
+    scope: "artifacts:app",
+    id: "user-alice",
+    handle: "alice",
+  });
+  browser.local.set(ownerKey, "user-alice");
+
+  let tabAEnters = 0;
+  let tabBEnters = 0;
+  const tabA = browser.createTab({
+    sessionInit: { "omnisynth.account": aliceSession },
+    deleteUnfinished: async () => { throw new Error("unfinished delete blocked"); },
+    onEnter: () => { tabAEnters++; },
+  });
+  const tabB = browser.createTab({
+    sessionInit: { "omnisynth.account": aliceSession },
+    onEnter: () => { tabBEnters++; },
+  });
+  try {
+    assert.equal(await tabA.runtime.arrive(), true);
+    assert.equal(await tabB.runtime.arrive(), true);
+    const entersBeforeA = tabAEnters;
+    const entersBeforeB = tabBEnters;
+
+    await assert.rejects(() => tabA.runtime.signOut(), /unfinished delete blocked/);
+    assert.equal(tabAEnters, entersBeforeA + 1, "rolled-back signOut must invoke local onEnter");
+    assert.equal(tabBEnters, entersBeforeB + 1, "sibling tab must invoke onEnter on resume");
+  } finally {
+    tabA.dispose();
+    tabB.dispose();
   }
 });

@@ -63,6 +63,7 @@ export interface RecordingKeeper {
 
 interface Pass extends Omit<UnfinishedPass, "sampleRate" | "inputLatency" | "outputLatency"> {
   generation: number;
+  discardGeneration: number;
   timer?: ReturnType<typeof setInterval>;
   keeping?: "off";
 }
@@ -157,6 +158,8 @@ export class AudioDeck {
   private readonly openInputFn: (device: string | undefined, onEnded: () => void) => Promise<Input>;
   /** Changes when another project is loaded, so a late take never lands in the wrong song. */
   private generation = 0;
+  /** Changes when discardRecording() aborts in-flight captures (e.g. sign-out/eviction). */
+  private discardGeneration = 0;
   private startingTrack: string | null = null;
   private recordSeq = 0;
   private pass: Pass | null = null;
@@ -574,6 +577,7 @@ export class AudioDeck {
     // A take can add two clips by splitting an old one. Refuse up front rather than drop an earlier take later.
     if (track.clips.length > MAX_CLIPS - 2) throw new Error("This track is full. Add another voice track and record there.");
     const generation = this.generation;
+    const discardGeneration = this.discardGeneration;
     const seq = ++this.recordSeq;
     this.startingTrack = id;
     let input: Input;
@@ -619,7 +623,7 @@ export class AudioDeck {
     const project = this.keeper?.project();
     const pass: Pass = {
       id: newId("take"), createdAt: Date.now(), project: project?.id ?? "", projectName: project?.name ?? "",
-      track: id, trackName: currentTrack.name, start: this.host.cue(), musicStart: Infinity, generation,
+      track: id, trackName: currentTrack.name, start: this.host.cue(), musicStart: Infinity, generation, discardGeneration,
     };
     this.pass = pass;
     this.handled.add(pass.id);
@@ -657,7 +661,7 @@ export class AudioDeck {
     if (!this.keeper || !this.input || pass.keeping === "off") return;
     const { blocks, sampleRate, inputLatency } = this.input.handle.drain();
     if (!blocks.length && !moved) return;
-    const { generation: _generation, timer: _timer, keeping: _keeping, ...about } = pass;
+    const { generation: _generation, discardGeneration: _discardGeneration, timer: _timer, keeping: _keeping, ...about } = pass;
     this.keeper.write({ ...about, sampleRate, inputLatency, outputLatency: outputLatency() }, blocks).catch(() => {
       // The recording itself carries on; without every piece the stored copy is no use.
       if (pass.keeping === "off") return;
@@ -677,6 +681,8 @@ export class AudioDeck {
       pass.keeping = "off";
       this.pass = null;
     }
+    this.generation++;
+    this.discardGeneration++;
     this.monitorSeq++;
     this.monitoring = false;
     this.recordSeq++;
@@ -710,9 +716,19 @@ export class AudioDeck {
 
   private async bringBack(pass: UnfinishedPass, blocks: CapturedBlock[]): Promise<boolean> {
     const generation = this.generation;
+    const discardGeneration = this.discardGeneration;
     const firstFrame = firstValidFrame(blocks);
     const assembled = assemble(blocks, MAX_TAKE_SECONDS * pass.sampleRate);
     const existing = await readTake(pass.id).catch(() => undefined);
+    if (discardGeneration !== this.discardGeneration) {
+      this.handled.delete(pass.id);
+      return false;
+    }
+    if (generation !== this.generation) {
+      this.handled.delete(pass.id);
+      this.keeper?.interrupted();
+      return false;
+    }
     const existingValid = isValidStoredTake(existing) ? existing : undefined;
     // Never overwrite a longer complete take already persisted in omnisynth-takes with partial recovery pieces.
     const preferExisting = Boolean(existingValid && existingValid.samples.length > assembled.length);
@@ -731,7 +747,7 @@ export class AudioDeck {
       return false;
     }
     if (!capture) { this.keeper?.forget(pass.id); return false; }
-    return this.settle({ ...pass, generation }, capture, pass.outputLatency, true);
+    return this.settle({ ...pass, generation, discardGeneration }, capture, pass.outputLatency, true);
   }
 
   private async finish(): Promise<void> {
@@ -753,7 +769,7 @@ export class AudioDeck {
   }
 
   /** Save a take and put it in the song. */
-  private async settle(pass: Pick<Pass, "id" | "track" | "trackName" | "start" | "musicStart" | "generation">, capture: Capture, latency: number, recovered = false): Promise<boolean> {
+  private async settle(pass: Pick<Pass, "id" | "track" | "trackName" | "start" | "musicStart" | "generation" | "discardGeneration">, capture: Capture, latency: number, recovered = false): Promise<boolean> {
     const placed = alignTake({
       captureStart: capture.start, musicStart: pass.musicStart, startBeat: pass.start, tempo: this.tempo(),
       outputLatency: latency, inputLatency: capture.inputLatency,
@@ -762,6 +778,20 @@ export class AudioDeck {
     if (!placed) {
       this.keeper?.forget(pass.id);
       if (!recovered) this.onProblem("Stopped before the song began, so nothing was recorded.");
+      return false;
+    }
+    if (pass.discardGeneration !== this.discardGeneration) {
+      this.handled.delete(pass.id);
+      return false;
+    }
+    if (pass.generation !== this.generation) {
+      if (!this.keeper) {
+        this.onProblem("The song changed while recording, so the take was not added to it.");
+        return false;
+      }
+      this.handled.delete(pass.id);
+      this.onProblem("The song changed while recording. The take will be there when you open that song again.");
+      this.keeper.interrupted();
       return false;
     }
     const take = takeOf(pass.id, capture);
@@ -792,10 +822,10 @@ export class AudioDeck {
     let added = false;
     let saved: boolean | void = false;
     const clip = { id: newId("clip"), take: take.id, ...placed };
-    if (pass.generation === this.generation) {
+    if (pass.generation === this.generation && pass.discardGeneration === this.discardGeneration) {
       saved = await this.onRecorded(pass.track, () => {
-        // Re-check generation in case onRecorded deferred execution past a project switch/undo.
-        if (pass.generation !== this.generation) return;
+        // Re-check generation in case onRecorded deferred execution past a project switch/undo/sign-out.
+        if (pass.generation !== this.generation || pass.discardGeneration !== this.discardGeneration) return;
         // Read the track again: it may have been edited while the take was being saved.
         let track = this.tracks.find((item) => item.id === pass.track);
         if (!track && recovered) track = this.add(pass.trackName, pass.track);
@@ -806,6 +836,17 @@ export class AudioDeck {
       });
     }
     if (added) { if (stored && saved !== false) this.keeper?.forget(pass.id); return true; }
+    if (pass.generation !== this.generation || pass.discardGeneration !== this.discardGeneration) {
+      const referenced = this.tracks.some((t) => t.clips.some((c) => c.take === take.id));
+      if (!referenced) {
+        this.takes.delete(take.id);
+        this.unsaved.delete(take.id);
+      }
+    }
+    if (pass.discardGeneration !== this.discardGeneration) {
+      this.handled.delete(pass.id);
+      return false;
+    }
     if (!this.keeper) { this.onProblem("The song changed while recording, so the take was not added to it."); return false; }
     // The stored copy goes back into its song the next time that is open, which may be right now.
     this.handled.delete(pass.id);

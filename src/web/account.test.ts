@@ -677,4 +677,70 @@ test("signOut() pauses other tabs during forgetWork() and resumes them if cleanu
       tabB.dispose();
     }
   }
+
+  // 4. A pending sibling pause recovery timer (or sibling resume) must not unpause a tab
+  //    while it is running its own local signOut() cleanup.
+  {
+    const browser = createSharedBrowser();
+    const aliceSession = JSON.stringify({
+      token: "tok-alice",
+      expires: Date.now() + 3_600_000,
+      scope: "artifacts:app",
+      id: "user-alice",
+      handle: "alice",
+    });
+    browser.local.set(ownerKey, "user-alice");
+
+    let onForgetA!: () => void;
+    const forgetAHit = new Promise<void>((resolve) => { onForgetA = resolve; });
+    let rejectForgetA!: (err: Error) => void;
+    const gateA = new Promise<void>((_, reject) => { rejectForgetA = reject; });
+
+    let onForgetB!: () => void;
+    const forgetBHit = new Promise<void>((resolve) => { onForgetB = resolve; });
+    let releaseForgetB!: () => void;
+    const gateB = new Promise<void>((resolve) => { releaseForgetB = resolve; });
+
+    const tabA = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      deleteChats: async () => { onForgetA(); await gateA; },
+      pauseTimeoutMs: 30,
+    });
+    const tabB = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      deleteChats: async () => { onForgetB(); await gateB; },
+      fetch: (async () => new Response("{}")) as unknown as typeof fetch,
+      pauseTimeoutMs: 30,
+    });
+    try {
+      assert.equal(await tabA.runtime.arrive(), true);
+      assert.equal(await tabB.runtime.arrive(), true);
+
+      // tabA pauses tabB (arming tabB's pauseTimer), then tabB starts its own signOut().
+      const signOutA = tabA.runtime.signOut();
+      await forgetAHit;
+      assert.equal(tabB.runtime.canPersist(), false);
+
+      const signOutB = tabB.runtime.signOut();
+      await forgetBHit;
+
+      // tabA fails & broadcasts resume, and tabA disappears so any old pauseTimer expires.
+      rejectForgetA(new Error("tabA cleanup failed"));
+      await assert.rejects(signOutA, /tabA cleanup failed/);
+      tabA.dispose();
+      await new Promise((r) => setTimeout(r, 60));
+
+      // tabB is still running its own forgetWork(), so it must stay paused and reject requests.
+      assert.equal(tabB.runtime.canPersist(), false);
+      await assert.rejects(tabB.runtime.request("https://api.heyditto.ai/app-artifacts/v1/files"), /sign-in has ended/i);
+
+      releaseForgetB();
+      await signOutB;
+      assert.equal(tabB.runtime.canPersist(), false);
+    } finally {
+      releaseForgetB?.();
+      tabA.dispose();
+      tabB.dispose();
+    }
+  }
 });

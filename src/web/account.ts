@@ -162,6 +162,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   const [ended, setEnded] = createSignal(false);
   /** True while signOut() is clearing local data or after this tab signed out / lost ownership. */
   let persistencePaused = false;
+  let localSignOutActive = false;
   let persistenceStopped = false;
   let signingOut: Promise<void> | undefined;
 
@@ -195,6 +196,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
 
   function disarmTab(): void {
     clearPauseTimer();
+    localSignOutActive = false;
     persistenceStopped = true;
     persistencePaused = false;
     tabOwner = null;
@@ -220,18 +222,18 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
     if (tabOwner === null) return;
     const data = event.data as { type?: unknown; owner?: unknown } | null;
     if (data?.type === "pause") {
-      if (persistenceStopped) return;
+      if (persistenceStopped || localSignOutActive) return;
       persistencePaused = true;
       clearPauseTimer();
       pauseTimer = setTimeout(() => {
         pauseTimer = undefined;
-        if (!persistenceStopped) persistencePaused = false;
+        if (!persistenceStopped && !localSignOutActive) persistencePaused = false;
       }, pauseTimeoutMs);
       return;
     }
     if (data?.type === "resume") {
       clearPauseTimer();
-      if (!persistenceStopped) persistencePaused = false;
+      if (!persistenceStopped && !localSignOutActive) persistencePaused = false;
       return;
     }
     if (data?.type === "signout" || (data?.type === "owner" && data.owner !== tabOwner)) {
@@ -432,16 +434,20 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
 
   async function signOut(): Promise<void> {
     return signingOut ??= (async () => {
+      localSignOutActive = true;
+      clearPauseTimer();
       persistencePaused = true;
       notifyOtherTabs({ type: "pause" });
       const heartbeat = setInterval(() => notifyOtherTabs({ type: "pause" }), Math.max(5, Math.floor(pauseTimeoutMs / 3)));
       try {
         await forgetWork();
       } catch (error) {
+        localSignOutActive = false;
         persistencePaused = false;
         notifyOtherTabs({ type: "resume" });
         throw error;
       } finally {
+        localSignOutActive = false;
         clearInterval(heartbeat);
       }
       disarmTab();

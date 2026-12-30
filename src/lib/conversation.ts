@@ -1,4 +1,5 @@
 import { chats } from "./chats";
+import { mayPersistLocal, onStudioLeave } from "./site";
 import { createRoot, createSignal } from "solid-js";
 import type { ChatMessage, Attachment } from "../../shared/ipc";
 import type { RunEvent } from "../agent/orchestrate";
@@ -22,13 +23,34 @@ export interface ConversationTurn {
   source?: string;
 }
 
+class PersistenceStoppedError extends Error {
+  constructor() {
+    super("The chats in this browser were removed. Reload to go on.");
+  }
+}
+
 let database: Promise<IDBDatabase> | undefined;
+let openedDb: IDBDatabase | undefined;
 /** Someone signed out. A turn that is still running here must not bring its chat back. */
 let removed = false;
+onStudioLeave(() => {
+  removed = true;
+  database = undefined;
+  try { openedDb?.close(); } catch { /* ignore */ }
+  openedDb = undefined;
+});
 function db(): Promise<IDBDatabase> {
-  if (removed) return Promise.reject(new Error("The chats in this browser were removed. Reload to go on."));
+  if (removed || !mayPersistLocal()) return Promise.reject(new PersistenceStoppedError());
+  if (typeof indexedDB === "undefined") return Promise.reject(new Error("IndexedDB is unavailable."));
   return database ??= new Promise((resolve, reject) => {
-    const request = indexedDB.open("omnisynth-conversation", 2);
+    let request: IDBOpenDBRequest;
+    try {
+      request = indexedDB.open("omnisynth-conversation", 2);
+    } catch (err) {
+      database = undefined;
+      reject(err);
+      return;
+    }
     request.onupgradeneeded = (event) => {
       const turns = event.oldVersion === 0
         ? request.result.createObjectStore("turns", { keyPath: "id" })
@@ -45,8 +67,15 @@ function db(): Promise<IDBDatabase> {
       }
     };
     request.onsuccess = () => {
+      if (removed || !mayPersistLocal()) {
+        try { request.result.close(); } catch { /* ignore */ }
+        database = undefined;
+        reject(new PersistenceStoppedError());
+        return;
+      }
+      openedDb = request.result;
       // Someone is signing out, here or in another tab. An open connection would hold up the deletion.
-      request.result.onversionchange = () => { removed = true; request.result.close(); };
+      request.result.onversionchange = () => { removed = true; openedDb = undefined; request.result.close(); };
       resolve(request.result);
     };
     request.onerror = () => { database = undefined; reject(request.error); };
@@ -54,7 +83,13 @@ function db(): Promise<IDBDatabase> {
 }
 
 async function write(turn: ConversationTurn): Promise<void> {
+  if (removed || !mayPersistLocal()) {
+    throw new PersistenceStoppedError();
+  }
   const database = await db();
+  if (removed || !mayPersistLocal()) {
+    throw new PersistenceStoppedError();
+  }
   await new Promise<void>((resolve, reject) => {
     const tx = database.transaction("turns", "readwrite");
     tx.objectStore("turns").put(turn);
@@ -121,13 +156,17 @@ export const conversation = createRoot(() => {
     setTurns((all) => all.map((t) => t.id === view.id ? view : t));
     // Coalesce storage: one queued write per turn clones the turn when it runs, so a burst
     // of checkpoints costs one full-turn copy instead of one per event.
+    if (removed || !mayPersistLocal()) return;
     if (queued === turn) return;
     queued = turn;
     writes = writes.catch(() => undefined).then(() => {
       if (queued === turn) queued = undefined;
       return write(structuredClone(turn));
     });
-    void writes.catch(() => setError("Chat history could not be saved. Keep this window open and export your song."));
+    void writes.catch((err) => {
+      if (err instanceof PersistenceStoppedError || removed || !mayPersistLocal()) return;
+      setError("Chat history could not be saved. Keep this window open and export your song.");
+    });
   }
 
   function load(): Promise<void> {
@@ -137,7 +176,12 @@ export const conversation = createRoot(() => {
       // An interrupted turn stays visible; it is never resumed automatically.
       setTurns(all.map((turn) => turn.outcome === "running" ? { ...turn, outcome: "cancelled" as const } : turn));
       setHasOlder(all.length === 40);
-    }).catch(() => { if (ticket !== generation) return; loaded = undefined; setError("Chat history could not be opened. Retry by reopening OmniSynth."); });
+    }).catch((err) => {
+      if (ticket !== generation) return;
+      loaded = undefined;
+      if (err instanceof PersistenceStoppedError || removed || !mayPersistLocal()) return;
+      setError("Chat history could not be opened. Retry by reopening OmniSynth.");
+    });
   }
 
   function switchChat() {

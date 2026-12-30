@@ -1631,4 +1631,62 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     assert.match(bridgeSrc, /describeTarget\(toolName, toolArgs\[keyField\]\)/);
     assert.match(bridgeSrc, /confirmBridgeToolCall\(toolName, toolArgs,[\s\S]*?target\)/);
   });
+
+  test("Untrusted imported Strudel drafts and deferred visuals cannot be auto-executed via evaluate_strudel, play_studio, studio_brief, shape_studio, or set_visuals", async () => {
+    const { executeTool } = await import("../agent/tools");
+    const { strudel } = await import("./strudel");
+    const { DEFAULT_VISUALS, store } = await import("../stores/app");
+    const { engine } = await import("./engine");
+
+    const origInit = engine.init.bind(engine);
+    const origEval = strudel.evaluate.bind(strudel);
+    const origCode = strudel.code();
+    const origSelected = strudel.selected() === "strudel";
+    const origVisuals = store.visuals();
+    const origDraft = store.visualsDraft();
+    let evalCalls = 0;
+    let visualCalls = 0;
+
+    engine.init = async () => {};
+    strudel.evaluate = async () => { evalCalls++; return "evaluated"; };
+    try {
+      // Simulate loading an untrusted imported project with Strudel draft + deferred visuals.
+      await strudel.restoreProject({ code: 's("bd").fast(2)', selected: true, noAutoResume: true });
+      store.syncProjectVisuals(DEFAULT_VISUALS, "osc(99).out()");
+      assert.equal(strudel.isUntrustedDraft(), true);
+      assert.equal(store.visualsDraft(), "osc(99).out()");
+
+      const ctx = {
+        setVisuals: () => { visualCalls++; },
+        getVisuals: () => store.visuals(),
+        setView: () => {},
+        saveSong: () => "",
+        listSongs: () => [],
+        loadSong: async () => "",
+      };
+
+      for (const [tool, args] of [
+        ["evaluate_strudel", { code: 's("bd")' }],
+        ["play_studio", { style: "house" }],
+        ["studio_brief", { text: "warm house" }],
+        ["shape_studio", { part: "bass", patch: "original" }],
+        ["mix_studio", { bass: 0.5 }],
+      ] as const) {
+        const res = await executeTool(tool, { ...args }, ctx);
+        assert.match(res, /^Error: Imported Strudel code cannot be run/, `${tool} must refuse while untrustedDraft is true`);
+      }
+      assert.equal(evalCalls, 0);
+      assert.equal(strudel.isUntrustedDraft(), true, "untrustedDraft flag must remain set after refused tool calls");
+
+      const visRes = await executeTool("set_visuals", { code: "osc(20).out()" }, ctx);
+      assert.match(visRes, /^Error: Imported visuals are paused/, "set_visuals must refuse while visualsDraft is pending");
+      assert.equal(visualCalls, 0);
+      assert.equal(store.visualsDraft(), "osc(99).out()");
+    } finally {
+      engine.init = origInit;
+      strudel.evaluate = origEval;
+      await strudel.restoreProject({ code: origCode, selected: origSelected, noAutoResume: false });
+      store.syncProjectVisuals(origVisuals, origDraft);
+    }
+  });
 });

@@ -1982,12 +1982,9 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
       let domImplBlocked = false;
       try { document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'iframe', null); } catch { domImplBlocked = true; }
       if (!domImplBlocked) throw new Error('DOMIMPL_IFRAME_NOT_BLOCKED');
-      let xhrDocBlocked = false;
-      try { const x = new XMLHttpRequest(); x.responseType = 'document'; } catch { xhrDocBlocked = true; }
-      if (!xhrDocBlocked) throw new Error('XHR_DOC_NOT_BLOCKED');
-      let xhrXmlBlocked = false;
-      try { const x = new XMLHttpRequest(); void x.responseXML; } catch { xhrXmlBlocked = true; }
-      if (!xhrXmlBlocked) throw new Error('XHR_XML_NOT_BLOCKED');
+      if (typeof XMLHttpRequest !== 'undefined') throw new Error('STRUDEL_XHR_EXPOSED');
+      if (Object.isExtensible(parent.postMessage)) throw new Error('STRUDEL_PARENT_POSTMESSAGE_EXTENSIBLE');
+      if (Object.isExtensible(Object.getOwnPropertyDescriptor(parent.location, 'href').set)) throw new Error('STRUDEL_PARENT_LOC_HREF_EXTENSIBLE');
       let htmlBlocked = false;
       try { document.body.innerHTML = '<iframe></iframe>'; } catch { htmlBlocked = true; }
       if (!htmlBlocked) throw new Error('INNERHTML_NOT_BLOCKED');
@@ -2004,12 +2001,6 @@ test("Strudel frame blocks child-iframe WebRTC escapes, post-cycle-1 Cyclist flo
           try { sp21Div[m]('<iframe></iframe>'); } catch { mb = true; }
           if (!mb) throw new Error('STRUDEL_HTML_METHOD_NOT_BLOCKED:' + m);
         }
-      }
-      {
-        const sx = new XMLHttpRequest();
-        let scalls = 0;
-        sx.responseType = { toString() { return scalls++ === 0 ? 'text' : 'document'; } };
-        if (scalls !== 1 || sx.responseType !== 'text') throw new Error('STRUDEL_XHR_DOUBLE_COERCE');
       }
       if (window.length !== 0 || document.querySelectorAll('iframe').length !== 0) throw new Error('STRUDEL_CHILD_FRAME_LEAKED');
       // 2D graphics surface caps and WebGL GPU caps must also apply in Strudel.

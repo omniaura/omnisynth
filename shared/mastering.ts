@@ -98,10 +98,23 @@ export function groupOf(track: { id: string; name?: string; instrument?: string 
   return "music";
 }
 
+const MAX_MASTER_TRACKS = 64;
+const MAX_MASTER_VOICES = 32;
+
 export function masterParts(song: Pick<SongFile, "tracks">, voices: Array<{ id?: string; name: string }> = []): MasterPart[] {
+  const safeTracks = Array.isArray(song?.tracks)
+    ? song.tracks
+        .slice(0, MAX_MASTER_TRACKS)
+        .filter((track): track is SongFile["tracks"][number] => Boolean(track && typeof track === "object" && typeof track.id === "string" && track.id))
+    : [];
+  const safeVoices = Array.isArray(voices)
+    ? voices
+        .slice(0, MAX_MASTER_VOICES)
+        .filter((voice): voice is { id?: string; name: string } => Boolean(voice && typeof voice === "object" && typeof voice.name === "string"))
+    : [];
   return [
-    ...song.tracks.map((track) => ({ id: track.id, name: track.name || track.id, group: groupOf(track) })),
-    ...voices.map((voice) => ({ id: voice.id ?? voice.name, name: voice.name, group: "vocals" as const })),
+    ...safeTracks.map((track) => ({ id: track.id, name: (typeof track.name === "string" && track.name) || track.id, group: groupOf(track) })),
+    ...safeVoices.map((voice) => ({ id: (typeof voice.id === "string" && voice.id) || voice.name, name: voice.name, group: "vocals" as const })),
   ];
 }
 
@@ -124,10 +137,13 @@ const MAX_CHAIN = 32;
  * hit harder on their own, to be sharpened and added on top.
  */
 export function songForMaster(song: SongFile, settings: MasterSettings): { song: SongFile; hits: SongFile | null; punch: number } {
-  const parts = masterParts(song);
+  const safeTracks = Array.isArray(song?.tracks)
+    ? song.tracks.slice(0, MAX_MASTER_TRACKS).filter((track): track is SongFile["tracks"][number] => Boolean(track && typeof track === "object" && typeof track.id === "string" && track.id))
+    : [];
+  const parts = masterParts({ tracks: safeTracks });
   const punched = new Set<string>();
   let punch = 0;
-  const tracks = song.tracks.map((track, index) => {
+  const tracks = safeTracks.map((track, index) => {
     const move = moveFor(settings, parts[index]);
     if (move.punch > 0 && !track.muted) { punched.add(track.id); punch = Math.max(punch, move.punch); }
     const added: EffectConfig[] = [];

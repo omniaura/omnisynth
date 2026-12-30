@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { analyzePcm, decodeAudioFile, formatAnalyze, readWavHeader } from "../analyze.ts";
+import { formatDescribe } from "../describe.ts";
+import { formatPhone } from "../phone.ts";
 import { estimateKey, estimateTempo } from "../music-features.ts";
 import { encodeWav } from "../wav.ts";
 
@@ -134,4 +136,22 @@ test("tempo explains why it is unavailable", () => {
   const report = (seconds: number) => formatAnalyze(analyzePcm([new Float32Array(sr * seconds)], sr, { file: "x.wav" }));
   assert.match(report(2), /tempo\s+unavailable \(clip shorter than 4 s\)/);
   assert.match(report(6), /tempo\s+unavailable \(no steady onsets to measure\)/);
+});
+
+test("CLI audio formatters strip terminal escape sequences and BiDi controls from filenames", () => {
+  const evil = "\x1b]52;c;ZGF0YQ==\x07\u202ebass.wav";
+  const a = formatAnalyze(analyzePcm([new Float32Array(8000)], 8000, { file: evil }));
+  const d = formatDescribe({
+    ok: true, file: evil, durationSec: 5, bpm: 120, bpmConfidence: 0.9, key: "C minor", keyConfidence: 0.9,
+    lufs: -14, sections: [], energySparkline: "▁", summary: "ok",
+  });
+  const p = formatPhone({
+    ok: true, input: evil, out: evil, profile: "iphone", description: "desc", inputLufs: -14, outputLufs: -14,
+    outputTruePeakDb: -1, compressorDb: 0, limiterDb: 0, energyKept: 0.5, bands: [], notes: [],
+  });
+  for (const out of [a, d, p]) {
+    assert.equal(out.includes("\x1b"), false, "ESC must be stripped from CLI formatter output");
+    assert.equal(out.includes("\x07"), false, "BEL must be stripped from CLI formatter output");
+    assert.equal(out.includes("\u202e"), false, "BiDi override must be stripped from CLI formatter output");
+  }
 });

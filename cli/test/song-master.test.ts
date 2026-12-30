@@ -1,8 +1,10 @@
 // The audio side of mastering a song, on made-up signals. No browser needed.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { defaultMaster } from "../../shared/mastering.ts";
-import { finishMix, hitLift, vocalBalance } from "../song-master.ts";
+import { defaultMaster, masterParts, songForMaster } from "../../shared/mastering.ts";
+import { withEnding } from "../../shared/song-ending.ts";
+import type { SongFile } from "../../src/engine/engine.ts";
+import { assertValidMasterSong, finishMix, hitLift, masterSong, vocalBalance } from "../song-master.ts";
 import { loudnessStats } from "../spectrum.ts";
 
 const RATE = 48000;
@@ -48,4 +50,48 @@ test("a standard master reaches streaming loudness under its ceiling, and reques
   assert.ok(quiet.report.lufs < plain.report.lufs - 2 && loud.report.lufs > plain.report.lufs + 1, `${quiet.report.lufs} < ${plain.report.lufs} < ${loud.report.lufs}`);
   const share = ([data]: Float32Array[]) => { let low = 0, all = 0, y = 0; for (const v of data) { y += (v - y) * 0.02; low += y * y; all += v * v; } return low / all; };
   assert.ok(share(make({ low: 5 }).audio) > share(plain.audio), "warmer has more low end");
+});
+
+test("masterSong, assertValidMasterSong, withEnding, and masterParts reject or bound oversized and malformed songs before allocation", async () => {
+  const mkTrack = (i: number) => ({
+    id: `t${i}`,
+    name: `T${i}`,
+    instrument: "sine",
+    volume: -8,
+    pan: 0,
+    muted: false,
+    solo: false,
+    pattern: { subdivision: "32n" as const, notes: [] },
+    fx: [],
+    rules: [],
+  });
+  const hugeSong = {
+    version: 3,
+    name: "Huge",
+    bpm: 300,
+    timeSignature: [32, 1],
+    key: "C",
+    scale: "minor",
+    tracks: Array.from({ length: 200 }, (_, i) => mkTrack(i)),
+    sections: [{ id: "s", name: "S", bars: 1, trackPatterns: {} }],
+    arrangement: ["s"],
+    masterFx: [],
+    modulations: [],
+    automations: [],
+    macros: {},
+    customPatches: [],
+  } as unknown as SongFile;
+
+  assert.throws(() => assertValidMasterSong(hugeSong), /tracks exceeds maximum of 64/);
+  await assert.rejects(() => masterSong(hugeSong, { settings: defaultMaster(), offline: true }), /tracks exceeds maximum of 64/);
+  assert.throws(() => assertValidMasterSong({ ...hugeSong, tracks: [], audioTracks: "bad" as never }), /audioTracks must be an array/);
+  assert.throws(() => assertValidMasterSong({ ...hugeSong, tracks: [], audioTracks: [null as never] }), /audioTracks\[0\] must be an object/);
+
+  // Direct callers of withEnding / masterParts / songForMaster stay bounded and never throw TypeError on malformed fields.
+  assert.equal(withEnding(hugeSong, 0), hugeSong, "withEnding must refuse to allocate endings for >64 tracks");
+  assert.doesNotThrow(() => withEnding({ ...hugeSong, tracks: [mkTrack(0)], sections: null as never, arrangement: null as never }, 0));
+  assert.doesNotThrow(() => withEnding({ ...hugeSong, tracks: [null as never, { id: "t0", pattern: null } as never] }, 0));
+  assert.equal(masterParts(hugeSong).length, 64, "masterParts must cap tracks at 64");
+  assert.equal(masterParts({ tracks: [null as never, { id: "ok" } as never] }).length, 1);
+  assert.equal(songForMaster(hugeSong, defaultMaster()).song.tracks.length, 64);
 });

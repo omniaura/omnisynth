@@ -39,6 +39,7 @@ function createSharedBrowser() {
     initialAnswer?: { params: URLSearchParams; pending: { state: string; verifier: string; at: number; back: string } | null } | null;
     fetch?: typeof fetch;
     deleteChats?: () => Promise<void>;
+    pauseTimeoutMs?: number;
   } = {}) {
     const tabId = nextTab++;
     const sessionMap = new Map<string, string>(Object.entries(opts.sessionInit ?? {}));
@@ -75,6 +76,7 @@ function createSharedBrowser() {
       navigate: (url) => { navigated.push(url); },
       reload: () => { reloads++; },
       onLeave: () => { leaves++; },
+      pauseTimeoutMs: opts.pauseTimeoutMs,
     });
 
     return {
@@ -520,5 +522,225 @@ test("request() reports every token used via onToken, including refreshed tokens
     assert.deepEqual(seen, ["tok-initial", "tok-refreshed"]);
   } finally {
     tab.dispose();
+  }
+});
+
+test("signOut() pauses other tabs during forgetWork() and resumes them if cleanup fails; arrive() evicts old-owner tabs before forgetWork()", async () => {
+  // 1. signOut() pauses persistence and API requests in other tabs while forgetWork() is awaiting,
+  //    and restores them if forgetWork() throws.
+  {
+    const browser = createSharedBrowser();
+    const aliceSession = JSON.stringify({
+      token: "tok-alice",
+      expires: Date.now() + 3_600_000,
+      scope: "artifacts:app",
+      id: "user-alice",
+      handle: "alice",
+    });
+    browser.local.set(ownerKey, "user-alice");
+
+    let onForget!: () => void;
+    let rejectForget!: (err: Error) => void;
+    const forgetHit = new Promise<void>((resolve) => { onForget = resolve; });
+    const forgetGate = new Promise<void>((_, reject) => { rejectForget = reject; });
+
+    let tabBFetches = 0;
+    const tabA = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      deleteChats: async () => { onForget(); await forgetGate; },
+    });
+    const tabB = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      fetch: (async () => { tabBFetches++; return new Response("{}"); }) as unknown as typeof fetch,
+    });
+    try {
+      assert.equal(await tabA.runtime.arrive(), true);
+      assert.equal(await tabB.runtime.arrive(), true);
+
+      const signing = tabA.runtime.signOut();
+      await forgetHit;
+
+      // During tabA's forgetWork(), tabB must be paused (cannot persist or call Ditto).
+      assert.equal(tabB.runtime.canPersist(), false);
+      await assert.rejects(tabB.runtime.request("https://api.heyditto.ai/app-artifacts/v1/files"), /sign-in has ended/i);
+      assert.equal(tabBFetches, 0);
+
+      // If forgetWork() fails, both tabs resume cleanly.
+      rejectForget(new Error("The chats in this browser could not be removed."));
+      await assert.rejects(signing, /could not be removed/);
+      assert.equal(tabA.runtime.canPersist(), true);
+      assert.equal(tabB.runtime.canPersist(), true);
+      const res = await tabB.runtime.request("https://api.heyditto.ai/app-artifacts/v1/files");
+      assert.equal(res.status, 200);
+      assert.equal(tabBFetches, 1);
+    } finally {
+      tabA.dispose();
+      tabB.dispose();
+    }
+  }
+
+  // 2. Account switch in arrive() evicts old-owner tabs BEFORE awaiting forgetWork().
+  {
+    const browser = createSharedBrowser();
+    const aliceSession = JSON.stringify({
+      token: "tok-alice",
+      expires: Date.now() + 3_600_000,
+      scope: "artifacts:app",
+      id: "user-alice",
+      handle: "alice",
+    });
+    browser.local.set(ownerKey, "user-alice");
+
+    let onForget!: () => void;
+    let releaseForget!: () => void;
+    const forgetHit = new Promise<void>((resolve) => { onForget = resolve; });
+    const forgetGate = new Promise<void>((resolve) => { releaseForget = resolve; });
+
+    let aliceFetches = 0;
+    const tabAlice = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      fetch: (async () => { aliceFetches++; return new Response("{}"); }) as unknown as typeof fetch,
+    });
+    const tabBob = browser.createTab({
+      initialAnswer: oauthCallback("state-bob-early-evict"),
+      fetch: fakeOAuthFetch("user-bob", "bob"),
+      deleteChats: async () => { onForget(); await forgetGate; },
+    });
+    try {
+      assert.equal(await tabAlice.runtime.arrive(), true);
+      const arriving = tabBob.runtime.arrive();
+      await forgetHit;
+
+      // Alice's tab must ALREADY be evicted while Bob's forgetWork() is still running.
+      assert.equal(tabAlice.runtime.canPersist(), false);
+      assert.equal(tabAlice.runtime.account.session(), null);
+      assert.equal(tabAlice.leaves(), 1);
+      await assert.rejects(tabAlice.runtime.request("https://api.heyditto.ai/app-artifacts/v1/files"), /sign-in has ended/i);
+      assert.equal(aliceFetches, 0);
+
+      releaseForget();
+      for (let i = 0; i < 50 && tabBob.reloads() === 0; i++) await new Promise((r) => setTimeout(r, 5));
+      assert.equal(tabBob.reloads(), 1);
+      void arriving;
+    } finally {
+      tabAlice.dispose();
+      tabBob.dispose();
+    }
+  }
+
+  // 3. If the initiating sign-out tab closes mid-cleanup without sending resume/signout,
+  //    other tabs automatically recover after pauseTimeoutMs without needing a reload.
+  {
+    const browser = createSharedBrowser();
+    const aliceSession = JSON.stringify({
+      token: "tok-alice",
+      expires: Date.now() + 3_600_000,
+      scope: "artifacts:app",
+      id: "user-alice",
+      handle: "alice",
+    });
+    browser.local.set(ownerKey, "user-alice");
+
+    let onForget!: () => void;
+    const forgetHit = new Promise<void>((resolve) => { onForget = resolve; });
+    let releaseForget!: () => void;
+    const neverFinish = new Promise<void>((resolve) => { releaseForget = resolve; });
+
+    const tabA = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      deleteChats: async () => { onForget(); await neverFinish; },
+      pauseTimeoutMs: 40,
+    });
+    const tabB = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      fetch: (async () => new Response("{}")) as unknown as typeof fetch,
+      pauseTimeoutMs: 40,
+    });
+    try {
+      assert.equal(await tabA.runtime.arrive(), true);
+      assert.equal(await tabB.runtime.arrive(), true);
+
+      void tabA.runtime.signOut();
+      await forgetHit;
+      assert.equal(tabB.runtime.canPersist(), false, "tabB should pause immediately on sign-out start");
+
+      // Simulate tabA closing mid-cleanup (closes its BroadcastChannel so no heartbeat/resume/signout arrives).
+      tabA.dispose();
+      await new Promise((r) => setTimeout(r, 70));
+
+      assert.equal(tabB.runtime.canPersist(), true, "tabB must recover automatically after orphaned pause timeout");
+      const res = await tabB.runtime.request("https://api.heyditto.ai/app-artifacts/v1/files");
+      assert.equal(res.status, 200);
+    } finally {
+      releaseForget();
+      tabA.dispose();
+      tabB.dispose();
+    }
+  }
+
+  // 4. A pending sibling pause recovery timer (or sibling resume) must not unpause a tab
+  //    while it is running its own local signOut() cleanup.
+  {
+    const browser = createSharedBrowser();
+    const aliceSession = JSON.stringify({
+      token: "tok-alice",
+      expires: Date.now() + 3_600_000,
+      scope: "artifacts:app",
+      id: "user-alice",
+      handle: "alice",
+    });
+    browser.local.set(ownerKey, "user-alice");
+
+    let onForgetA!: () => void;
+    const forgetAHit = new Promise<void>((resolve) => { onForgetA = resolve; });
+    let rejectForgetA!: (err: Error) => void;
+    const gateA = new Promise<void>((_, reject) => { rejectForgetA = reject; });
+
+    let onForgetB!: () => void;
+    const forgetBHit = new Promise<void>((resolve) => { onForgetB = resolve; });
+    let releaseForgetB!: () => void;
+    const gateB = new Promise<void>((resolve) => { releaseForgetB = resolve; });
+
+    const tabA = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      deleteChats: async () => { onForgetA(); await gateA; },
+      pauseTimeoutMs: 30,
+    });
+    const tabB = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      deleteChats: async () => { onForgetB(); await gateB; },
+      fetch: (async () => new Response("{}")) as unknown as typeof fetch,
+      pauseTimeoutMs: 30,
+    });
+    try {
+      assert.equal(await tabA.runtime.arrive(), true);
+      assert.equal(await tabB.runtime.arrive(), true);
+
+      // tabA pauses tabB (arming tabB's pauseTimer), then tabB starts its own signOut().
+      const signOutA = tabA.runtime.signOut();
+      await forgetAHit;
+      assert.equal(tabB.runtime.canPersist(), false);
+
+      const signOutB = tabB.runtime.signOut();
+      await forgetBHit;
+
+      // tabA fails & broadcasts resume, and tabA disappears so any old pauseTimer expires.
+      rejectForgetA(new Error("tabA cleanup failed"));
+      await assert.rejects(signOutA, /tabA cleanup failed/);
+      tabA.dispose();
+      await new Promise((r) => setTimeout(r, 60));
+
+      // tabB is still running its own forgetWork(), so it must stay paused and reject requests.
+      assert.equal(tabB.runtime.canPersist(), false);
+      await assert.rejects(tabB.runtime.request("https://api.heyditto.ai/app-artifacts/v1/files"), /sign-in has ended/i);
+
+      releaseForgetB();
+      await signOutB;
+      assert.equal(tabB.runtime.canPersist(), false);
+    } finally {
+      releaseForgetB?.();
+      tabA.dispose();
+      tabB.dispose();
+    }
   }
 });

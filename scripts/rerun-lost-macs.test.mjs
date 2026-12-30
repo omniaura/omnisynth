@@ -63,5 +63,43 @@ test("the workflow runs trusted code from main without secrets", () => {
   const workflow = readFileSync(new URL("../.github/workflows/rerun-lost-macs.yml", import.meta.url), "utf8");
   assert.match(workflow, /ref: main\n/);
   assert.match(workflow, /persist-credentials: false/);
+  assert.match(workflow, /OMNISYNTH_RELEASE_MAC: \$\{\{ vars\.OMNISYNTH_RELEASE_MAC \}\}/);
   assert.doesNotMatch(workflow, /secrets\.|environment:|contents: write/);
+});
+
+test("fork PRs, pull_request release runs, unknown macOS labels, and log-command injection are rejected", () => {
+  const forkRepo = { full_name: "attacker/fork", owner: { login: "attacker" } };
+  const prRelease = { ...release, id: 101, file: "release.yml", event: "pull_request", head_branch: "pwn", head_sha: "abc", head_repository: forkRepo };
+  const sameRepoPrRelease = { ...prRelease, id: 102, head_repository: repository };
+  const forkQa = { ...qa, id: 103, file: "package-ci.yml", head_repository: forkRepo };
+  const missingOwnerQa = { ...qa, id: 104, file: "package-ci.yml", head_branch: "missing-owner", head_repository: { full_name: "o/r" } };
+
+  // release.yml never restarts on pull_request (even same-repo), and fork PRs never restart on package-ci.yml.
+  assert.deepEqual(candidates([prRelease, sameRepoPrRelease, forkQa], { now, mainSha: "main1", repo: "o/r" }), []);
+
+  // Only allowlisted macOS runner labels qualify (arbitrary macos-* labels are ignored).
+  assert.deepEqual(lostJobs([{ ...lost, labels: ["macos-nonexistent"] }]), []);
+  assert.deepEqual(lostJobs([{ ...lost, labels: ["macos-15-custom"] }], { allowedLabels: "macos-15-custom" }).map((j) => j.id), [lost.id]);
+
+  // End-to-end sweep: fork PR on release.yml with fake macos-* label triggers zero POSTs;
+  // missing owner does not throw; control chars/newlines in run.name are stripped from logs.
+  const posts = [];
+  const logs = [];
+  const injectedQa = { ...qa, id: 105, name: "QA\n::error::spoofed\r\x1b[31m" };
+  const call = (path, method) => {
+    if (method === "POST") { posts.push(path); return null; }
+    if (path.endsWith("/commits/main")) return { sha: "main1" };
+    if (path.includes("release.yml/runs")) return { workflow_runs: [prRelease, sameRepoPrRelease] };
+    if (path.includes("package-ci.yml/runs")) return { workflow_runs: [forkQa, missingOwnerQa, injectedQa] };
+    if (path.includes("runs/104/jobs") || path.includes("runs/105/jobs")) return { jobs: [lost, passed] };
+    if (path.includes("/jobs")) return { jobs: [{ ...lost, labels: ["macos-nonexistent"] }] };
+    if (path.includes("/annotations")) return [{ message: "The job was not acquired by Runner of type hosted" }];
+    if (path.includes("/pulls?")) return [{ head: { sha: "fix1" } }];
+    throw new Error(`Unexpected ${path}`);
+  };
+  const started = sweep({ repo: "o/r", call, now, log: (m) => logs.push(m) });
+  assert.deepEqual(started, [105]);
+  assert.deepEqual(posts, ["repos/o/r/actions/runs/105/rerun-failed-jobs"]);
+  assert.equal(logs.length, 1);
+  assert.ok(!/[\r\n\x1b]/.test(logs[0]), `log line must not contain control characters: ${JSON.stringify(logs[0])}`);
 });

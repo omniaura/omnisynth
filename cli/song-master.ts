@@ -16,7 +16,7 @@ import { openRenderHost, type RenderHost } from "./browser.ts";
 import { applyGain, integratedLoudness, round } from "./dsp.ts";
 import { applyEq, master, normalizeForExport, type EqBand } from "./master.ts";
 import { applyFx } from "./mixchain.ts";
-import { renderInput, songLength } from "./render.ts";
+import { renderInput, songLength, validateSong } from "./render.ts";
 import { butterworth, filtered, mono } from "./spectrum.ts";
 
 export interface Voice { id?: string; name: string; channels: Float32Array[] }
@@ -135,7 +135,49 @@ export interface SongMasterOptions {
   log?: (message: string) => void;
 }
 
+const MAX_MASTER_SONG_TRACKS = 64;
+const MAX_MASTER_AUDIO_TRACKS = 32;
+
+/** Validate Tone song structure and resource bounds before running `withEnding()` or `masterParts()`. */
+export function assertValidMasterSong(source: SongFile): void {
+  if (!source || typeof source !== "object" || Array.isArray(source)) {
+    throw new Error("invalid Tone song: expected a JSON object");
+  }
+  if (!Array.isArray(source.tracks)) {
+    throw new Error("invalid Tone song: tracks must be an array");
+  }
+  if (source.tracks.length > MAX_MASTER_SONG_TRACKS) {
+    throw new Error(`invalid Tone song: tracks exceeds maximum of ${MAX_MASTER_SONG_TRACKS}`);
+  }
+  if (source.audioTracks != null) {
+    if (!Array.isArray(source.audioTracks)) {
+      throw new Error("invalid Tone song: audioTracks must be an array");
+    }
+    if (source.audioTracks.length > MAX_MASTER_AUDIO_TRACKS) {
+      throw new Error(`invalid Tone song: audioTracks exceeds maximum of ${MAX_MASTER_AUDIO_TRACKS}`);
+    }
+    for (let i = 0; i < source.audioTracks.length; i++) {
+      const entry = source.audioTracks[i] as unknown;
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        throw new Error(`invalid Tone song: audioTracks[${i}] must be an object`);
+      }
+    }
+  }
+  if (source.tracks.length > 0) {
+    const instruments = source.tracks
+      .map((track) => (track && typeof track === "object" && typeof track.instrument === "string" ? track.instrument : ""))
+      .filter(Boolean);
+    const checked = validateSong({ ...source, customPatches: [] }, instruments, { skipFxBudget: true });
+    if (!checked.ok) {
+      throw new Error(`invalid Tone song: ${checked.errors[0]}`);
+    }
+  } else {
+    songLength(source, 16);
+  }
+}
+
 export async function masterSong(source: SongFile, options: SongMasterOptions): Promise<{ channels: Float32Array[]; before?: Float32Array[]; sampleRate: number; parts: MasterPart[]; report: SongMasterReport }> {
+  assertValidMasterSong(source);
   const { settings, voices = [], log = () => {} } = options;
   const sampleRate = EXPORT_RATE;
   const ended = options.seconds === undefined ? withEnding(source, 0) : source;

@@ -8,6 +8,7 @@
  * only, so "the bass loses 78% of its energy" is about the speaker, not the
  * compressor.
  */
+import { sanitizeCliText } from "../shared/sanitize.ts";
 import { applyGain, clampFiniteSample, integratedLoudness, limit, round } from "./dsp.ts";
 import { applyFilters, BANDS, biquad, butterworth, type Biquad, loudnessStats, mono, spectralFrames } from "./spectrum.ts";
 
@@ -234,7 +235,7 @@ export function phoneNotes(bands: BandSurvival[]): string[] {
 
 export function formatPhone(r: PhoneReport): string {
   return [
-    `wrote ${r.out} (${r.profile}: ${r.description})`,
+    `wrote ${sanitizeCliText(r.out, 512)} (${r.profile}: ${r.description})`,
     `  loudness ${r.inputLufs} → ${r.outputLufs} LUFS, true peak ${r.outputTruePeakDb} dBTP; driver compression up to ${r.compressorDb} dB, limiter ${r.limiterDb} dB`,
     `  energy the speaker reproduces: ${Math.round(r.energyKept * 100)}% of the input (before level matching)`,
     "  per band (share of the input → share of that band the speaker keeps):",

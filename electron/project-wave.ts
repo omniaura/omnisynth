@@ -179,6 +179,7 @@ export const soundsMissing = (report: LossyReport): boolean => !!(report.skipped
 
 const MAX_CHECK_SECONDS = 60;
 const MAX_CHECK_MS = 60_000;
+const MAX_SONG_TRACKS = 64;
 const CLIP_SECONDS = 16;
 /** The mix check in progress, so an export the artist asks for waits a moment instead of failing. */
 let checking: Promise<unknown> = Promise.resolve();
@@ -194,6 +195,7 @@ export async function checkMix(parent: BrowserWindow, raw: unknown): Promise<Mix
   if (typeof seconds !== "number" || !(seconds >= 1) || seconds > MAX_CHECK_SECONDS) throw Error(`Check 1–${MAX_CHECK_SECONDS} seconds.`);
   const parsed = JSON.parse(song) as { version?: unknown; tracks?: unknown };
   if (parsed?.version !== 3 || !Array.isArray(parsed.tracks)) throw Error("Expected a version 3 project.");
+  if (parsed.tracks.length > MAX_SONG_TRACKS) throw Error(`Expected a project with at most ${MAX_SONG_TRACKS} tracks.`);
   if (rendering) throw Error("Another export is running.");
   rendering = true;
   const run = (async () => {
@@ -498,6 +500,7 @@ export function parseSongExport(raw: unknown): SongExport {
     if (totalSongJsonBytes > MAX_TOTAL_SONG_JSON_BYTES) throw Error("Total export project payload is too large.");
     const parsed = JSON.parse(song) as { version?: unknown; tracks?: unknown; masterFx?: unknown };
     if (parsed?.version !== 3 || !Array.isArray(parsed.tracks)) throw Error("Expected a version 3 project.");
+    if (parsed.tracks.length > MAX_SONG_TRACKS) throw Error(`Expected a project with at most ${MAX_SONG_TRACKS} tracks.`);
     return parsed;
   };
   const seconds = Number(value.seconds);

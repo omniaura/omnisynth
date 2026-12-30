@@ -651,16 +651,35 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     return conversation.read(String(args.id ?? ""), offset);
   }
   if (name === "mix_studio") {
+    if (strudel.isUntrustedDraft()) {
+      return "Error: Imported Strudel code cannot be run or modified automatically. Ask the artist to review and click Play in OmniSynth.";
+    }
     await mixStudio(args);
     return JSON.stringify({ mix: readStudio(strudel.code()), transport: strudel.status() });
   }
-  if (name === "shape_studio") return JSON.stringify(await shapeStudio(args));
-  if (name === "studio_brief") return strudel.evaluate(studioCode(fromBrief(String(args.text ?? ""))));
+  if (name === "shape_studio") {
+    if (strudel.isUntrustedDraft()) {
+      return "Error: Imported Strudel code cannot be run or modified automatically. Ask the artist to review and click Play in OmniSynth.";
+    }
+    return JSON.stringify(await shapeStudio(args));
+  }
+  if (name === "studio_brief") {
+    if (strudel.isUntrustedDraft()) {
+      return "Error: Imported Strudel code cannot be run or replaced automatically. Ask the artist to review and click Play in OmniSynth.";
+    }
+    return strudel.evaluate(studioCode(fromBrief(String(args.text ?? ""))));
+  }
   if (name === "play_studio") {
+    if (strudel.isUntrustedDraft()) {
+      return "Error: Imported Strudel code cannot be run or replaced automatically. Ask the artist to review and click Play in OmniSynth.";
+    }
     try { return await strudel.evaluate(studioCode(args)); } catch (error) { return `Error: ${errorMessage(error)}`; }
   }
   if (name === "evaluate_strudel") {
     if (typeof args.code !== "string") return "Error: Strudel code is required.";
+    if (strudel.isUntrustedDraft()) {
+      return "Error: Imported Strudel code cannot be run or replaced automatically. Ask the artist to review and click Play in OmniSynth.";
+    }
     try { return await strudel.evaluate(args.code); } catch (error) { return `Error: ${errorMessage(error)}`; }
   }
   if (name === "set_song_title") return titleSong(args);
@@ -1118,6 +1137,9 @@ function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext
 
     case "set_visuals":
       if (typeof args.code !== "string") return "Error: visuals code must be a string";
+      if (store.visualsDraft() !== null) {
+        return "Error: Imported visuals are paused until the artist reviews and runs them in OmniSynth.";
+      }
       ctx.setVisuals(args.code);
       return `Visuals updated${args.note ? `: ${args.note}` : ""}.`;
     case "set_view":

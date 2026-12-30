@@ -8,7 +8,7 @@ import { decodeAudioFile } from "./analyze.ts";
 import { ArgError } from "./args.ts";
 import { writeOutputFileAtomic } from "./fs-safe.ts";
 import { loadInput } from "./render.ts";
-import { finishMix, masterSong, type SongMasterReport, type Voice } from "./song-master.ts";
+import { assertValidMasterSong, finishMix, masterSong, type SongMasterReport, type Voice } from "./song-master.ts";
 import { encodeWav, type BitDepth } from "./wav.ts";
 
 /** Any of these on finished audio means: master it from a request. */
@@ -101,8 +101,14 @@ export async function runSongMaster(o: {
   const input = songFile ? loadInput(file, undefined, ({ text }) => { source = text; }) : undefined;
   if (input && input.kind !== "tone") throw new ArgError("songs written in Strudel have no separate parts here. Render the song first, then master the WAV: omnisynth render song.omnisynth --out mix.wav");
   const song = input?.kind === "tone" ? input.song : undefined;
+  if (song) assertValidMasterSong(song);
   const voices = o.plan ? [] : o.voices.map(readVoice);
-  const parts = song ? masterParts(song, voices.length ? voices : (song.audioTracks ?? []).map(({ name }) => ({ name }))) : [];
+  const audioTrackNames = Array.isArray(song?.audioTracks)
+    ? song.audioTracks
+        .filter((track) => Boolean(track && typeof track === "object" && typeof (track as { name?: unknown }).name === "string"))
+        .map((track) => ({ name: track.name }))
+    : [];
+  const parts = song ? masterParts(song, voices.length ? voices : audioTrackNames) : [];
   const start = o.settings !== undefined ? readSettings(o.settings) : parseMaster(song?.mastering);
   if (o.lufs !== undefined && !(o.lufs >= LIMITS.lufs[0] && o.lufs <= LIMITS.lufs[1])) throw new ArgError(`--lufs must be between ${LIMITS.lufs.join(" and ")} here`);
   const { settings, missed, reply } = await understand(o.prompts, start, parts, o.model, log);

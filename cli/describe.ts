@@ -7,6 +7,7 @@
  * bass is missing in the intro"), not a transcription.
  */
 import { basename } from "node:path";
+import { sanitizeCliText } from "../shared/sanitize.ts";
 import { round } from "./dsp.ts";
 import { estimateKey, estimateTempo } from "./music-features.ts";
 import { lowHitPitches } from "./mixcheck.ts";
@@ -246,7 +247,7 @@ export function describePcm(channels: Float32Array[], sampleRate: number, file =
 
 export function formatDescribe(r: DescribeReport): string {
   const short: Record<Presence, string> = { none: "·", low: "low", present: "yes", strong: "STRONG" };
-  const L = [`${basename(r.file)}: ${r.summary}`, `  ${r.lufs} LUFS · key confidence ${r.keyConfidence} · tempo confidence ${r.bpmConfidence}`, `  energy per second: ${r.energySparkline}`, "", "sections (families: kick, snare/clap, hats/cymbals, bass, chords/pads, lead/melody, noise/texture; estimated from bands and transients):"];
+  const L = [`${sanitizeCliText(basename(r.file), 512)}: ${r.summary}`, `  ${r.lufs} LUFS · key confidence ${r.keyConfidence} · tempo confidence ${r.bpmConfidence}`, `  energy per second: ${r.energySparkline}`, "", "sections (families: kick, snare/clap, hats/cymbals, bass, chords/pads, lead/melody, noise/texture; estimated from bands and transients):"];
   for (const s of r.sections) {
     const fam = FAMILIES.map((f) => `${f} ${short[s.families[f]]}`).join(", ");
     L.push(`  ${s.label.padEnd(4)} ${formatTime(s.start)}–${formatTime(s.end)}  ${s.energy.padEnd(6)} ${String(s.levelDb).padStart(6)} dB  ${fam}`);

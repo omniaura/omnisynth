@@ -41,6 +41,7 @@ function createSharedBrowser() {
     initialAnswer?: { params: URLSearchParams; pending: { state: string; verifier: string; at: number; back: string } | null } | null;
     fetch?: typeof fetch;
     deleteChats?: () => Promise<void>;
+    deleteUnfinished?: () => Promise<void>;
     pauseTimeoutMs?: number;
   } = {}) {
     const tabId = nextTab++;
@@ -59,6 +60,7 @@ function createSharedBrowser() {
       localStorage: makeStorage(tabId, local, true),
       sessionStorage: makeStorage(tabId, sessionMap, false),
       deleteChats: opts.deleteChats ?? (async () => {}),
+      deleteUnfinished: opts.deleteUnfinished,
       fetch: opts.fetch,
       storageEvents: {
         addEventListener: (_t, fn) => { sListeners.add(fn); },
@@ -929,5 +931,50 @@ test("fresh arrive() aborts on cross-tab signout/switch/pause, stale initialSess
     assert.equal(viteWebSrc.includes("127.0.0.1:11434"), false, "WEB_STUDIO_CSP must not include unused 127.0.0.1:11434");
     const sessionSrc = readFileSync(join(process.cwd(), "src", "lib", "session.ts"), "utf8");
     assert.match(sessionSrc, /if \(studio && !mayPersistLocal\(\)\) return;/);
+  }
+
+  // 6. forgetWork() deletes omnisynth-unfinished IndexedDB on sign-out and cross-account switch,
+  //    fails closed if deletion rejects, and AccountSettings blocks sign-out during active recording.
+  {
+    const browser = createSharedBrowser();
+    const aliceSession = JSON.stringify({
+      token: "tok-alice",
+      expires: Date.now() + 3_600_000,
+      scope: "artifacts:app",
+      id: "user-alice",
+      handle: "alice",
+    });
+    browser.local.set(ownerKey, "user-alice");
+
+    let unfinishedDeletes = 0;
+    const tab = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      deleteUnfinished: async () => { unfinishedDeletes++; },
+    });
+    try {
+      assert.equal(await tab.runtime.arrive(), true);
+      await tab.runtime.signOut();
+      assert.equal(unfinishedDeletes, 1, "signOut() must delete omnisynth-unfinished IndexedDB");
+    } finally {
+      tab.dispose();
+    }
+
+    // Failed deleteUnfinished() must fail closed and preserve session state.
+    browser.local.set(ownerKey, "user-alice");
+    const failTab = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      deleteUnfinished: async () => { throw new Error("Unfinished DB delete failed"); },
+    });
+    try {
+      assert.equal(await failTab.runtime.arrive(), true);
+      await assert.rejects(() => failTab.runtime.signOut(), /Unfinished DB delete failed/);
+      assert.notEqual(failTab.runtime.account.session(), null, "failed deleteUnfinished() must not mark session signed out");
+      assert.equal(browser.local.get(ownerKey), "user-alice");
+    } finally {
+      failTab.dispose();
+    }
+
+    const accountSettingsSrc = readFileSync(join(process.cwd(), "src", "web", "AccountSettings.tsx"), "utf8");
+    assert.match(accountSettingsSrc, /store\.song\.recording/);
   }
 });

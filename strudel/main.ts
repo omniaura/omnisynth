@@ -26,11 +26,12 @@ import {
   type SuperdoughSoundMapLike,
   captureStrudelSoundMapBaseline,
   clearStrudelIrFetchPermits,
-  consumeStrudelIrFetch,
+  consumeArmedSuperdoughIrFetch,
   countStrudelPeriodicWaveHarmonics,
   createGlobalBaselineScrubber,
   hardenSuperdoughSoundMap,
   installSuperdoughAudioNodeLifecycleGuards,
+  installSuperdoughLoadLoggerHook,
   installStrudelFetchGuard,
   isStrudelHostFetchActive,
   lockSandboxBuiltins,
@@ -108,6 +109,7 @@ const _setInterval = setInterval.bind(globalThis);
 const _clearInterval = clearInterval.bind(globalThis);
 const _requestAnimationFrame = typeof requestAnimationFrame === "function" ? requestAnimationFrame.bind(globalThis) : null;
 const _cancelAnimationFrame = typeof cancelAnimationFrame === "function" ? cancelAnimationFrame.bind(globalThis) : null;
+const _queueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask.bind(globalThis) : null;
 const _ArrayIsArray = Array.isArray;
 const _ArrayPush = Array.prototype.push;
 const _ArrayIndexOf = Array.prototype.indexOf;
@@ -1547,6 +1549,24 @@ function installEvalTimers(): void {
     if ("webkitRequestAnimationFrame" in globalThis) defineTimer("webkitRequestAnimationFrame", scopedRaf);
     if ("webkitCancelAnimationFrame" in globalThis) defineTimer("webkitCancelAnimationFrame", scopedCancelRaf);
   }
+  if (_queueMicrotask) {
+    defineTimer("queueMicrotask", function queueMicrotask(cb: unknown) {
+      if (typeof cb !== "function") throw new _Error("Strudel queueMicrotask() requires a function callback.");
+      if (!isFrameActive()) {
+        throw new _Error("Strudel queueMicrotask() is disabled while playback is stopped.");
+      }
+      const ownerEpoch = evalEpoch;
+      _queueMicrotask(() => {
+        if (ownerEpoch !== evalEpoch || !isFrameActive()) return;
+        inUntrustedTimerDepth++;
+        try {
+          _ReflectApply(cb as () => unknown, undefined, []);
+        } finally {
+          inUntrustedTimerDepth--;
+        }
+      });
+    });
+  }
 }
 
 const initialization = initializationRaw.then(async (repl) => {
@@ -1621,6 +1641,7 @@ const initialization = initializationRaw.then(async (repl) => {
       hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
       fetchRemoteSampleMapJson: true,
       disableRemoteSamples: IS_WEB_MODE,
+      allowedSameOriginPrefix: "/strudel/",
       getSignal: () => currentEvalLoaderSignal(),
       trackPromise: gateLoaderPromise,
       beforeCall: () => {
@@ -1651,6 +1672,7 @@ const initialization = initializationRaw.then(async (repl) => {
       hapOptions: { allowMeterAnalyze: true, getSoundMap: () => capturedSoundMap },
       fetchRemoteAliasJson: true,
       disableRemoteSamples: IS_WEB_MODE,
+      allowedSameOriginPrefix: "/strudel/",
       getSignal: () => currentEvalLoaderSignal(),
       trackPromise: gateLoaderPromise,
       beforeCall: () => {
@@ -1686,11 +1708,16 @@ const initialization = initializationRaw.then(async (repl) => {
     (globalThis as Record<string, unknown>)[fnName] = wrappedFn;
     scopeOverrides[fnName] = wrappedFn;
   }
-  // Capture `@strudel/tonal`'s `resetVoicings` before `lockdownStrudelScope()` blocks it so
-  // `voicings()` (`lastVoicing`) state resets cleanly between evaluations/stops.
+  // Capture `@strudel/tonal`'s `resetVoicings` and Superdough's `setLogger` before
+  // `lockdownStrudelScope()` blocks them so voicings reset cleanly and `loadBuffer()`
+  // synchronously arms one-shot reverb IR fetch permits without leaving lingering tokens.
   const rawResetVoicings = (globalThis as Record<string, unknown>).resetVoicings;
   if (typeof rawResetVoicings === "function") {
     _resetVoicings = rawResetVoicings as () => void;
+  }
+  const baseHref = typeof location !== "undefined" ? location.href : undefined;
+  if (!IS_WEB_MODE) {
+    installSuperdoughLoadLoggerHook((globalThis as Record<string, unknown>).setLogger, { baseHref });
   }
   // Lock down REPL/scheduler/context/worklet/superdough/soundfont globals on BOTH globalThis and
   // @strudel/core's strudelScope mirror, seal Pattern/State/Hap/TimeSpan/Fraction prototypes, and
@@ -1749,13 +1776,13 @@ const initialization = initializationRaw.then(async (repl) => {
   if (!IS_WEB_MODE) {
     installStrudelFetchGuard({
       getSoundMap: () => capturedSoundMap,
-      baseHref: typeof location !== "undefined" ? location.href : undefined,
+      baseHref,
       allowedSameOriginPrefix: "/strudel/",
       allowFetch: (href) =>
         evalInFlight === 0 &&
         inQueryArcDepth === 0 &&
         inUntrustedTimerDepth === 0 &&
-        (isStrudelHostFetchActive() || consumeStrudelIrFetch(href)),
+        (isStrudelHostFetchActive() || consumeArmedSuperdoughIrFetch(href)),
       onFetchStart: () => {
         inFlightHostFetches++;
       },

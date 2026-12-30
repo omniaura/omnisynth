@@ -310,7 +310,7 @@ export async function orchestrate(opts: {
       let held = false;
       try {
         // Leave room to act on the notes; the last turns only finish.
-        const notes = name === "done" && !("__parse_error" in args) && !batchFailed && turn < maxTurns - 3 ? await opts.mixCheck?.beforeDone() : null;
+        const notes = opts.allowHistory !== false && name === "done" && !("__parse_error" in args) && !batchFailed && turn < maxTurns - 3 ? await opts.mixCheck?.beforeDone() : null;
         if (handle.cancelled) throw new Error("cancelled");
         if (notes) {
           result = notes;

@@ -128,10 +128,11 @@ export function isBlankProject(): boolean {
  * otherwise the model the artist already uses for their attachments. Nobody else gets the song.
  */
 export async function mixListener(producer: { provider: string; model: string }, tier: Tier, external = false): Promise<Listener | null> {
+  // Another app's job was approved for one provider only and must never trigger automatic mix-check listening.
+  if (external) return null;
   const ready = (id: string) => store.providers().some((p) => p.id === id && p.authenticated);
   if (!isAgentProviderId(producer.provider) && await hearsAudio(producer.provider as ProviderId, producer.model)) return { provider: producer.provider as ProviderId, model: producer.model };
-  // Another app's job was approved for one provider only.
-  if (external || store.settings.skipPerceive) return null;
+  if (store.settings.skipPerceive) return null;
   const provider = store.settings.perceiveProvider;
   if (isAgentProviderId(provider) || !ready(provider)) return null;
   const chosen = store.settings.perceiveModel;
@@ -301,14 +302,18 @@ export async function runGenerate(input?: {
     };
     // Read at each attempt: a brief written in between may have titled the song.
     const turnNote = () => [note, store.needsTitle() ? TITLE_NOTE : ""].filter(Boolean).join("\n\n");
-    const mixCheck = new MixCheck({
-      song: checkableSong, newSong, prompt,
-      listener: await mixListener({ provider, model }, perceiveTier, Boolean(input)),
-      onStatus: (text) => onEvent({ type: "status", text }),
-      onRequest: (id) => { handle.requestId = id; },
-      cancelled: () => handle.cancelled,
-      raise: (db) => editTone(() => engine.setMasterFx(raiseMaster(engine.exportSong("").masterFx ?? [], db))),
-    });
+    // External jobs block `check_mix` via EXTERNAL_JOB_BLOCKED_TOOLS and must never trigger
+    // automatic offline renders or extra multimodal mix-listening calls via `MixCheck.beforeDone()`.
+    const mixCheck = input
+      ? undefined
+      : new MixCheck({
+          song: checkableSong, newSong, prompt,
+          listener: await mixListener({ provider, model }, perceiveTier, false),
+          onStatus: (text) => onEvent({ type: "status", text }),
+          onRequest: (id) => { handle.requestId = id; },
+          cancelled: () => handle.cancelled,
+          raise: (db) => editTone(() => engine.setMasterFx(raiseMaster(engine.exportSong("").masterFx ?? [], db))),
+        });
     const shared = { mixCheck, provider: provider as ProviderId, model, prompt, ctx: toolContext, onEvent, handle, history, allowHistory: !input, onMessages: conversation.messages };
     if (agent) summary = await produceWithAgent({ ...shared, note: turnNote(), brief, attachments });
     else {

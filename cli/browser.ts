@@ -75,9 +75,15 @@ const MIME: Record<string, string> = { ".html": "text/html", ".js": "text/javasc
 
 import { sanitizedChildEnv } from "./env.ts";
 
-/** Strip API keys and tokens from the environment passed to untrusted-code Chromium child processes. */
+const BROWSER_PROXY_ENV_RE = /^(?:HTTP|HTTPS|ALL|NO|FTP|SOCKS)_PROXY$/i;
+
+/** Strip API keys, tokens, and ambient proxy vars from the environment passed to untrusted-code Chromium child processes. */
 export function sanitizedBrowserEnv(base: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  return sanitizedChildEnv(base);
+  const clean = sanitizedChildEnv(base);
+  for (const key of Object.keys(clean)) {
+    if (BROWSER_PROXY_ENV_RE.test(key)) delete clean[key];
+  }
+  return clean;
 }
 
 /** Build the Content-Security-Policy for the headless render page (no ws:/wss:, no frames/objects, https + explicit --samples http origins only). */
@@ -2460,6 +2466,9 @@ export async function openPlaywrightRenderHost(opts: HostOptions = {}): Promise<
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
         "--dns-prefetch-disable",
         "--disable-background-networking",
+        // Never allow ambient OS/env proxy settings to route Chromium's Network Service around
+        // Node's pinned sample fetch policy or DNS-blocking host-resolver-rules.
+        "--no-proxy-server",
         // All external sample fetches are intercepted and served by Node via context.route();
         // prevent Chromium's Network Service from resolving external DNS directly (e.g. via resource hints).
         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",

@@ -2444,8 +2444,11 @@ export function installWorkletAddModuleGuard(
         return;
       }
       // Validate & capture WorkletOptions.credentials once so source fetches match native behavior.
+      // For untrusted worklets, block `"include"` and force `"omit"` so untrusted code cannot
+      // attach ambient cookies to same-origin worklet probes.
       const fetchOpts = _ObjectCreate(null) as RequestInit;
       _ObjectDefineProperty(fetchOpts, "redirect", { value: "error", enumerable: true });
+      let effectiveCreds: RequestCredentials | undefined = trusted ? undefined : "omit";
       let forwardOptions: WorkletOptions | undefined = undefined;
       if (options !== undefined && options !== null) {
         const rawCreds = (options as WorkletOptions).credentials;
@@ -2455,10 +2458,17 @@ export function installWorkletAddModuleGuard(
             reject(new _TypeError(`Invalid WorkletOptions.credentials "${credsStr}" in ${label}.`));
             return;
           }
-          _ObjectDefineProperty(fetchOpts, "credentials", { value: credsStr, enumerable: true });
+          if (!trusted && credsStr === "include") {
+            reject(new _TypeError(`WorkletOptions.credentials "include" is disabled in ${label}.`));
+            return;
+          }
+          effectiveCreds = trusted ? credsStr : "omit";
           forwardOptions = _ObjectCreate(null) as WorkletOptions;
-          _ObjectDefineProperty(forwardOptions, "credentials", { value: credsStr, enumerable: true });
+          _ObjectDefineProperty(forwardOptions, "credentials", { value: effectiveCreds, enumerable: true });
         }
+      }
+      if (effectiveCreds !== undefined) {
+        _ObjectDefineProperty(fetchOpts, "credentials", { value: effectiveCreds, enumerable: true });
       }
       if (!trusted && beforeAddModuleCb) {
         try {
@@ -2758,14 +2768,26 @@ export function installWorkletAddModuleGuard(
                 const ok = _ResponseOkGet ? Boolean(_ReflectApply(_ResponseOkGet, res, [])) : res.ok;
                 const status = _ResponseStatusGet ? _Number(_ReflectApply(_ResponseStatusGet, res, [])) : res.status;
                 if (!ok) {
-                  fail(new _Error(`Worklet fetch failed (HTTP ${status}) in ${label}.`));
+                  fail(
+                    new _Error(
+                      trusted
+                        ? `Worklet fetch failed (HTTP ${status}) in ${label}.`
+                        : `Worklet fetch failed in ${label}.`,
+                    ),
+                  );
                   return;
                 }
 
                 const hdrs = _ResponseHeadersGet ? (_ReflectApply(_ResponseHeadersGet, res, []) as Headers) : res.headers;
                 const ctRaw = hdrs && _HeadersGet ? (_ReflectApply(_HeadersGet, hdrs, ["content-type"]) as string | null) : null;
                 if (!isJavaScriptMimeType(ctRaw)) {
-                  fail(new _Error(`Worklet module has non-JavaScript MIME type (${_String(ctRaw ?? "missing")}) in ${label}.`));
+                  fail(
+                    new _Error(
+                      trusted
+                        ? `Worklet module has non-JavaScript MIME type (${_String(ctRaw ?? "missing")}) in ${label}.`
+                        : `Worklet module has non-JavaScript MIME type in ${label}.`,
+                    ),
+                  );
                   return;
                 }
                 const clRaw = hdrs && _HeadersGet ? _ReflectApply(_HeadersGet, hdrs, ["content-length"]) : null;

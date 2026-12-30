@@ -7,7 +7,7 @@
 import { patches, defaults, instruments } from "../shared/voices.ts";
 import { isRetired, PALETTE } from "../src/library/palette.ts";
 import { parts, sections, styles, sketch, studioCode, fromBrief, type Sketch } from "../shared/studio.ts";
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, resolve, sep } from "node:path";
 import { analyzeFile, decodeAudioFile, decodedPcmBytes, formatAnalyze, maxDecodedBytes } from "./analyze.ts";
 import { applyFades, clampFiniteSample, integratedLoudness, round, samplePeak, toDb } from "./dsp.ts";
@@ -828,6 +828,15 @@ async function run(argv: string[]): Promise<number> {
       if (ceiling !== undefined && !(ceiling >= -60 && ceiling <= 0)) throw new ArgError("--ceiling must be between -60 and 0 dBTP");
       const wantStems = Boolean(str(flags, "stems-in"));
       if (wantStems) {
+        const outDirPrecheck = resolve(str(flags, "stems-out")!);
+        try {
+          const st = lstatSync(outDirPrecheck);
+          if (st.isSymbolicLink() || !st.isDirectory()) {
+            throw new Fail(`--stems-out must be a real directory, not a symlink or file: ${outDirPrecheck}`);
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+        }
         const mixBytes = decodedPcmBytes(audio.channels);
         const frameBytes = audio.channels[0]?.byteLength ?? 0;
         // Account for recorded plan buffers (`post`, `limEnv`, and optional exciter `harmonics`)
@@ -844,6 +853,14 @@ async function run(argv: string[]): Promise<number> {
       if (str(flags, "stems-in")) {
         const inDir = needDir(str(flags, "stems-in"), "--stems-in directory");
         const outDir = resolve(str(flags, "stems-out")!);
+        try {
+          const st = lstatSync(outDir);
+          if (st.isSymbolicLink() || !st.isDirectory()) {
+            throw new Fail(`--stems-out must be a real directory, not a symlink or file: ${outDir}`);
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+        }
         mkdirSync(outDir, { recursive: true });
         const planBytes = decodedPcmBytes(plan.post) + (plan.harmonics?.byteLength ?? 0);
         const initialStemBudget = Math.max(0, maxDecodedBytes() - decodedPcmBytes(audio.channels) - planBytes);

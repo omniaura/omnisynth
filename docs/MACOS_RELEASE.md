@@ -27,10 +27,15 @@ Development, unsigned builds, isolated QA and CLI runs skip the updater.
 The workflow requires all Apple credentials, signs and notarizes
 the Apple silicon app and DMG, verifies both distribution formats, and
 exercises both the bundled and Homebrew-installed CLI. That job leaves a draft
-with the DMG, ZIP, CLI tarball, checksums, and provenance. **package-windows**
-adds the Windows files to the same draft, and **publish** checks every checksum
-and source commit before it makes the release public. A failure on either
-platform publishes nothing. Pull requests run unsigned package QA on both.
+with the DMG, ZIP, CLI tarball, checksums (covering `provenance.json` as well),
+and provenance, and emits the `SHA256SUMS.txt` digest as a job output.
+**package-windows** runs with read-only repository permissions (no secrets and
+no release write token) and passes its verified Windows files and
+`SHA256SUMS-windows.txt` digest to **publish** as an Actions artifact.
+**publish** verifies both checksum manifests against their producing jobs'
+pinned digests, verifies every file checksum and source commit, uploads the
+verified Windows files to the draft, and makes the release public. A failure on
+either platform publishes nothing. Pull requests run unsigned package QA on both.
 
 The [direct Mac download](https://github.com/omniaura/omnisynth/releases/latest/download/OmniSynth-mac-arm64.dmg)
 tracks the latest stable release. Publish the verified DMG under both its
@@ -159,7 +164,8 @@ through emulation; there is no native Arm build.
 the CLI from cmd, PowerShell, Git Bash and a console window, checks the fuses,
 launch guards and `app.asar` integrity, drives the studio, then reinstalls and
 uninstalls. It refuses to run where OmniSynth is already installed. The Windows
-job uses no secrets.
+job uses no secrets and holds only read-only repository permissions; it hands
+the verified files and manifest digest to **publish** for upload.
 
 **The installer is not code-signed.** SmartScreen warns people until it is. The
 release therefore never installs a Windows update by itself: the app reads

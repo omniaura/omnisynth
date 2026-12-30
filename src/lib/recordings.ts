@@ -1,11 +1,11 @@
 import { createEffect, createRoot, on } from "solid-js";
 import { engine } from "../engine/engine";
-import { forgetPass, keepPieces, readPieces, unfinishedPasses } from "../engine/unfinished";
+import { closeUnfinishedDb, forgetPass, keepPieces, readPieces, unfinishedPasses } from "../engine/unfinished";
 import { errorMessage } from "../../shared/errors";
 import { store } from "../stores/app";
 import { autosave } from "./autosave";
 import { projectHistory } from "./history";
-import { fileKey, studio } from "./site";
+import { fileKey, mayPersistLocal, onStudioLeave, studio } from "./site";
 
 /**
  * Keeps a recording safe while it is being made, and puts one that was cut
@@ -21,6 +21,7 @@ export function keepRecordings(): () => void {
   const deferred = new Set<string>();
 
   async function recover(): Promise<void> {
+    if (!mayPersistLocal()) return;
     const project = autosave.id();
     if (project !== lastProject) {
       deferred.clear();
@@ -48,20 +49,28 @@ export function keepRecordings(): () => void {
 
   deck.keeper = {
     project: () => ({ id: autosave.id(), name: store.songName() }),
-    write: keepPieces,
+    write: (pass, blocks) => (mayPersistLocal() ? keepPieces(pass, blocks) : Promise.resolve()),
     // Left behind, it would only be looked at again next time.
-    forget: (id) => { void forgetPass(id).catch(() => {}); },
+    forget: (id) => { if (mayPersistLocal()) void forgetPass(id).catch(() => {}); },
     interrupted: check,
   };
-  const closing = () => deck.closing();
+  const closing = () => { if (mayPersistLocal()) deck.closing(); };
   window.addEventListener("beforeunload", closing);
   window.addEventListener("pagehide", closing);
+  const stopOnLeave = onStudioLeave(() => {
+    deck.keeper = null;
+    deck.discardRecording();
+    window.removeEventListener("beforeunload", closing);
+    window.removeEventListener("pagehide", closing);
+    closeUnfinishedDb();
+  });
   // Opening, undo and redo all end here.
   const dispose = createRoot((dispose) => {
     createEffect(on([autosave.id, projectHistory.busy], ([, busy]) => { if (!busy) check(); }));
     return dispose;
   });
   return () => {
+    stopOnLeave();
     dispose();
     deck.keeper = null;
     window.removeEventListener("beforeunload", closing);

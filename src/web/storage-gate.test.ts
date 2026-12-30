@@ -161,3 +161,117 @@ test("conversation persistence refuses writes when ownership is paused or studio
     else delete (globalThis as { indexedDB?: unknown }).indexedDB;
   }
 });
+
+test("keepRecordings gates unfinished IndexedDB writes on mayPersistLocal() and discards active recording on studio leave", async () => {
+  let idbOpens = 0;
+  let dbClosed = 0;
+  const prevIdb = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const windowListeners = new Map<string, Set<() => void>>();
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    writable: true,
+    value: {
+      addEventListener: (type: string, fn: () => void) => {
+        const set = windowListeners.get(type) ?? new Set();
+        set.add(fn);
+        windowListeners.set(type, set);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        windowListeners.get(type)?.delete(fn);
+      },
+    },
+  });
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    writable: true,
+    value: {
+      open: () => {
+        idbOpens++;
+        const req: Record<string, unknown> = {};
+        queueMicrotask(() => {
+          req.result = {
+            close: () => { dbClosed++; },
+            transaction: () => {
+              const tx: Record<string, unknown> = {
+                commit: () => {},
+                objectStore: () => ({
+                  put: () => {},
+                  add: () => {},
+                  delete: () => {},
+                  getAll: () => {
+                    const r: Record<string, unknown> = {};
+                    queueMicrotask(() => {
+                      r.result = [];
+                      (r.onsuccess as (() => void) | undefined)?.();
+                    });
+                    return r;
+                  },
+                }),
+              };
+              queueMicrotask(() => (tx.oncomplete as (() => void) | undefined)?.());
+              return tx;
+            },
+          };
+          (req.onsuccess as (() => void) | undefined)?.();
+        });
+        return req;
+      },
+    },
+  });
+
+  const { keepRecordings } = await import("../lib/recordings");
+  const { engine } = await import("../engine/engine");
+  const origDiscard = engine.deck.discardRecording.bind(engine.deck);
+  let discardCalls = 0;
+  engine.deck.discardRecording = () => {
+    discardCalls++;
+    origDiscard();
+  };
+  const makePass = (id: string) => ({
+    id,
+    createdAt: Date.now(),
+    project: "proj-1",
+    projectName: "Song 1",
+    track: "t1",
+    trackName: "Mic",
+    start: 0,
+    musicStart: 0,
+    sampleRate: 48000,
+    inputLatency: 0,
+    outputLatency: 0,
+  });
+  let disposeRecordings: (() => void) | null = null;
+  try {
+    setStudioStorageGate(() => false);
+    disposeRecordings = keepRecordings();
+    // Paused tab must not open omnisynth-unfinished during initial recover() or keeper writes.
+    await new Promise((r) => setTimeout(r, 10));
+    await engine.deck.keeper?.write(makePass("p1"), []);
+    assert.equal(idbOpens, 0, "paused studio tab must not open omnisynth-unfinished");
+
+    // Active tab opens omnisynth-unfinished on write, and studio leave detaches keeper,
+    // discards active recording, removes unload listeners, and closes the DB handle.
+    setStudioStorageGate(() => true);
+    await engine.deck.keeper?.write(makePass("p2"), []);
+    assert.equal(idbOpens, 1);
+    assert.equal(windowListeners.get("beforeunload")?.size, 1);
+    assert.equal(windowListeners.get("pagehide")?.size, 1);
+
+    notifyStudioLeave();
+    assert.equal(engine.deck.keeper, null, "studio leave must detach deck.keeper");
+    assert.equal(discardCalls, 1, "studio leave must discard any in-flight recording");
+    assert.equal(dbClosed, 1, "studio leave must close omnisynth-unfinished IndexedDB connection");
+    assert.equal(windowListeners.get("beforeunload")?.size ?? 0, 0);
+    assert.equal(windowListeners.get("pagehide")?.size ?? 0, 0);
+  } finally {
+    disposeRecordings?.();
+    engine.deck.discardRecording = origDiscard;
+    engine.deck.keeper = null;
+    setStudioStorageGate(() => true);
+    if (prevWindow) Object.defineProperty(globalThis, "window", prevWindow);
+    else delete (globalThis as { window?: unknown }).window;
+    if (prevIdb) Object.defineProperty(globalThis, "indexedDB", prevIdb);
+    else delete (globalThis as { indexedDB?: unknown }).indexedDB;
+  }
+});

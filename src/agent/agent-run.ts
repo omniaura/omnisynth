@@ -146,9 +146,9 @@ export async function executeAgentTool(runId: string, name: string, args: Record
         run.feedbackOpened = true;
       }
     } else {
-      const notes = name === "done" ? await run.mixCheck?.beforeDone() : null;
+      const notes = run.allowHistory && name === "done" ? await run.mixCheck?.beforeDone() : null;
       if (run.handle.cancelled) throw new Error("This session has ended. Stop here.");
-      result = notes ?? await executeTool(name, args, { ...run.ctx, projectToolActor: "Producer", mixCheck: run.mixCheck });
+      result = notes ?? await executeTool(name, args, { ...run.ctx, projectToolActor: "Producer", mixCheck: run.allowHistory ? run.mixCheck : undefined });
     }
   } catch (error) {
     result = `Error: ${errorMessage(error)}`;

@@ -7,6 +7,7 @@ import { bridge, chat, newRequestId } from "../agent/client";
 import { engine } from "../engine/engine";
 import { store } from "../stores/app";
 import { prepareExport } from "./export-song";
+import { projectHistory } from "./history";
 import { resolveModel } from "./run";
 import { exportProject } from "./songs";
 import { editTone } from "./tone-history";
@@ -80,6 +81,7 @@ export interface MasterWish {
 }
 
 async function start(wish: MasterWish = {}): Promise<void> {
+  projectHistory.check();
   if (busy()) throw new Error("Wait for the master that is being made.");
   const desktop = bridge();
   // Said before anything is rendered, so Producer hears it at once and opens no export screen.

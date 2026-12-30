@@ -172,9 +172,25 @@ const _AudioContextResume =
   typeof AudioContext !== "undefined" && typeof AudioContext.prototype.resume === "function"
     ? AudioContext.prototype.resume
     : undefined;
+const _BaseAudioContextStateGet =
+  typeof BaseAudioContext !== "undefined"
+    ? _ObjectGetOwnPropertyDescriptor(BaseAudioContext.prototype, "state")?.get
+    : undefined;
+const readAudioContextState = (ac: BaseAudioContext): AudioContextState =>
+  _BaseAudioContextStateGet ? (_ReflectApply(_BaseAudioContextStateGet, ac, []) as AudioContextState) : ac.state;
 const _BaseAudioContextWorkletGet =
   typeof BaseAudioContext !== "undefined"
     ? _ObjectGetOwnPropertyDescriptor(BaseAudioContext.prototype, "audioWorklet")?.get
+    : undefined;
+const _DocumentGetElementById =
+  typeof Document !== "undefined" && typeof Document.prototype.getElementById === "function"
+    ? Document.prototype.getElementById
+    : undefined;
+const _NodeParentNodeGet =
+  typeof Node !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Node.prototype, "parentNode")?.get : undefined;
+const _NodeRemoveChild =
+  typeof Node !== "undefined" && typeof Node.prototype.removeChild === "function"
+    ? Node.prototype.removeChild
     : undefined;
 // Capture the native brand-checked Event `isTrusted` getter at module load (checking Event.prototype
 // first, then a fresh `new Event("x")` instance where Chromium exposes [LegacyUnforgeable] `isTrusted`).
@@ -517,10 +533,32 @@ const superdoughNodeLifecycle = installSuperdoughAudioNodeLifecycleGuards(global
 lockWebAudioPrototypes();
 
 // Safari lets this sandboxed frame make sound only after a tap inside it. The page brings the button
-// into view when the sound is still suspended, and the waiting evaluation carries on after the tap.
-document.getElementById("start-sound")?.addEventListener("click", (event) => {
-  if (event.isTrusted && _AudioContextResume) void _ReflectApply(_AudioContextResume, getAudioContext(), []);
-});
+// into view when the sound is still suspended, and the waiting evaluation carries on only after the
+// host hides the tap overlay and acknowledges audio startup.
+const startSoundButton: HTMLElement | null = _DocumentGetElementById
+  ? (_ReflectApply(_DocumentGetElementById, document, ["start-sound"]) as HTMLElement | null)
+  : document.getElementById("start-sound");
+let startSoundActive = IS_WEB_MODE && startSoundButton !== null;
+const detachStartSoundButton = (): void => {
+  if (!startSoundButton) return;
+  try {
+    const parent = _NodeParentNodeGet ? (_ReflectApply(_NodeParentNodeGet, startSoundButton, []) as Node | null) : startSoundButton.parentNode;
+    if (parent) {
+      if (_NodeRemoveChild) _ReflectApply(_NodeRemoveChild, parent, [startSoundButton]);
+      else parent.removeChild(startSoundButton);
+    }
+  } catch {
+    /* ignore if already detached */
+  }
+};
+if (!IS_WEB_MODE) {
+  detachStartSoundButton();
+} else if (startSoundButton) {
+  scopedListeners.addHostListener(startSoundButton, "click", (event: Event) => {
+    if (!startSoundActive || !isTrustedEvent(event) || !_AudioContextResume) return;
+    _ReflectApply(_PromiseCatch, _ReflectApply(_AudioContextResume, getAudioContext(), []) as Promise<void>, [() => {}]);
+  });
+}
 
 // The web build serves this frame beside its page, on one of two addresses. Only that page may drive it.
 // location.origin comes from the address, so the sandbox does not hide it. Only self.origin is "null" here.
@@ -560,7 +598,7 @@ function setHostCps(value: number): void {
 }
 const message = (value: Record<string, unknown>) =>
   _postMessage({ channel: "omnisynth-strudel", token: FRAME_TOKEN, operation: generation, ...value }, replyOrigin);
-const state = () => ({ cycle: playing ? replHandle?.scheduler.now?.() : 0, playing, error, events, cps: replHandle?.scheduler.cps, audioContext: getAudioContext().state });
+const state = () => ({ cycle: playing ? replHandle?.scheduler.now?.() : 0, playing, error, events, cps: replHandle?.scheduler.cps, audioContext: readAudioContextState(getAudioContext()) });
 
 function validTempo(value: unknown): value is number {
   return typeof value === "number" && _isFinite(value) && value >= MIN_STRUDEL_CPS && value <= MAX_STRUDEL_CPS;
@@ -1272,6 +1310,7 @@ function clearEvalEffects(mode: "all" | "prior-only" = "all"): void {
   // Prune untrusted DOM nodes and inline handlers BEFORE advancing `evalEpoch` and draining timers
   // so any browser lifecycle callback triggered during DOM removal cannot register into the new epoch.
   scopedListeners.resetEpoch();
+  if (!startSoundActive) detachStartSoundButton();
   abortEvalLoaderFetches();
   graphicsGuards.revokeTrackedBlobUrls();
   if (mode === "all") {
@@ -1367,6 +1406,7 @@ function installEvalTimers(): void {
         } finally {
           if (isSettling) {
             scopedListeners.resetEpoch();
+            if (!startSoundActive) detachStartSoundButton();
             closeUntrustedAudioContexts();
             graphicsGuards.revokeTrackedBlobUrls();
             evalReverbGenerations = 0;
@@ -1375,6 +1415,7 @@ function installEvalTimers(): void {
               () => {
                 if (settlingEvalEpoch === ownerEpoch && activeEvalTicket === null) {
                   scopedListeners.resetEpoch();
+                  if (!startSoundActive) detachStartSoundButton();
                   closeUntrustedAudioContexts();
                   graphicsGuards.revokeTrackedBlobUrls();
                   evalReverbGenerations = 0;
@@ -1808,10 +1849,51 @@ function queryBounded(pattern: Pattern, activeCpsOverride?: number, overrideCps?
   }
 }
 
+const TAP_ACK_TIMEOUT_MS = 5_000;
+let pendingTapAck: {
+  id: number;
+  operation: number;
+  resolve: () => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+} | null = null;
+let pendingResumeCancel: ((err: Error) => void) | null = null;
+
+function cancelPendingTapWait(reason: string): void {
+  const cancelResume = pendingResumeCancel;
+  pendingResumeCancel = null;
+  if (cancelResume) cancelResume(new _Error(reason));
+  const ack = pendingTapAck;
+  pendingTapAck = null;
+  if (ack) {
+    _clearTimeout(ack.timer);
+    ack.reject(new _Error(reason));
+  }
+}
+
+function waitForTapAck(id: number, operation: number): Promise<void> {
+  if (pendingTapAck) {
+    const stale = pendingTapAck;
+    pendingTapAck = null;
+    _clearTimeout(stale.timer);
+    stale.reject(new _Error("Superseded by a newer transport command."));
+  }
+  return new _Promise<void>((resolve, reject) => {
+    const timer = _setTimeout(() => {
+      if (pendingTapAck && pendingTapAck.id === id && pendingTapAck.operation === operation) {
+        pendingTapAck = null;
+      }
+      reject(new _Error("Strudel host did not acknowledge audio start."));
+    }, TAP_ACK_TIMEOUT_MS);
+    pendingTapAck = { id, operation, resolve, reject, timer };
+  });
+}
+
 let disposal: Promise<void> | undefined;
 function dispose(): Promise<void> {
   return disposal ??= (async () => {
     generation = Number.MAX_SAFE_INTEGER;
+    cancelPendingTapWait("Strudel frame is disposing.");
     activeEvalTicket = null;
     frameStopped = true;
     clearEvalEffects("all");
@@ -1872,14 +1954,27 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
   if (_ReflectApply(_SetHas, DEV_PARENTS, [eventOrigin]) as boolean) replyOrigin = eventOrigin;
   const { id, action, code, operation, cps, allowBudgetReset } = eventData;
   if (typeof id !== "number" || !_isSafeInteger(id) || typeof operation !== "number" || !_isSafeInteger(operation)) return;
+  if (action === "tap-ack") {
+    if (pendingTapAck && pendingTapAck.id === id && pendingTapAck.operation === operation) {
+      const ack = pendingTapAck;
+      pendingTapAck = null;
+      _clearTimeout(ack.timer);
+      ack.resolve();
+    }
+    return;
+  }
   if (action === "dispose") {
+    cancelPendingTapWait("Strudel frame is disposing.");
     _ReflectApply(_PromiseThen, dispose(), [
-      () => message({ type: "disposed", id, ok: true, audioContext: getAudioContext().state }),
+      () => message({ type: "disposed", id, ok: true, audioContext: readAudioContextState(getAudioContext()) }),
       () => message({ type: "disposed", id, ok: false }),
     ]);
     return;
   }
   if (operation < generation) { message({ type: "reply", id, ok: false, error: "Superseded command." }); return; }
+  if (action === "stop" || operation > generation) {
+    cancelPendingTapWait("Superseded by a newer transport command.");
+  }
   generation = operation;
   const ticket = operation;
   // Evaluations stay serialized so stale completion can hush its own result
@@ -1947,9 +2042,43 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
         playing = false;
       };
       const ac = getAudioContext();
-      if (_AudioContextResume) await (_ReflectApply(_AudioContextResume, ac, []) as Promise<void>);
-      else await ac.resume();
-      if (ticket !== generation) throw new Error("Superseded by a newer transport command.");
+      const wasSuspended = IS_WEB_MODE && readAudioContextState(ac) !== "running";
+      const resumePromise = _AudioContextResume
+        ? (_ReflectApply(_AudioContextResume, ac, []) as Promise<void>)
+        : ac.resume();
+      _ReflectApply(_PromiseCatch, resumePromise, [() => {}]);
+      const cancelResumePromise = new _Promise<never>((_, reject) => {
+        pendingResumeCancel = reject;
+      });
+      try {
+        await _PromiseRace([resumePromise, cancelResumePromise]);
+      } catch (err) {
+        if (ticket === generation) abortFailedEval();
+        throw err;
+      } finally {
+        pendingResumeCancel = null;
+      }
+      if (ticket !== generation) throw new _Error("Superseded by a newer transport command.");
+      const acState = readAudioContextState(ac);
+      if (acState === "running") {
+        startSoundActive = false;
+        detachStartSoundButton();
+      }
+      if (wasSuspended) {
+        if (acState !== "running") {
+          abortFailedEval();
+          throw new _Error("Audio context did not start.");
+        }
+        const ackPromise = waitForTapAck(id, ticket);
+        message({ type: "tap-resumed", id, operation: ticket, state: state() });
+        try {
+          await ackPromise;
+        } catch (err) {
+          if (ticket === generation) abortFailedEval();
+          throw err;
+        }
+        if (ticket !== generation) throw new _Error("Superseded by a newer transport command.");
+      }
       if (evalInFlight > 0) {
         throw new PatternSafetyError("Previous pattern evaluation timed out and is still settling.");
       }

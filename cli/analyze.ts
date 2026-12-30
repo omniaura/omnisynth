@@ -7,6 +7,7 @@ import { closeSync, constants, fstatSync, mkdtempSync, openSync, readSync, rmSyn
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { analyzeChannels } from "../src/lib/audio-analysis.ts";
+import { sanitizeCliText } from "../shared/sanitize.ts";
 import { clampFiniteSample, integratedLoudness, rmsDb, round, samplePeak, toDb } from "./dsp.ts";
 import { directCommand, isPackagedBundledCli, resolveTrustedCliBinary, sanitizedChildEnv } from "./env.ts";
 import { estimateKey, estimateTempo } from "./music-features.ts";
@@ -445,7 +446,7 @@ export function analyzeFile(file: string, windowSec = 2): AnalyzeReport {
 
 export function formatAnalyze(r: AnalyzeReport): string {
   const lines = [
-    `${r.file}`,
+    `${sanitizeCliText(r.file, 512)}`,
     `  duration     ${r.durationSec}s @ ${r.sampleRate} Hz, ${r.channels} ch, ${r.bitDepth}-bit${r.truncated ? ` (input is longer; analyzed the first ${r.analyzedSeconds}s)` : ""}${r.decodedVia === "ffmpeg" ? " via ffmpeg" : ""}`,
     `  loudness     ${r.lufs} LUFS integrated, RMS ${r.rmsDb} dBFS, peak ${r.peakDb} dBFS${r.clippedFraction > 0 ? `, clipped ${(r.clippedFraction * 100).toFixed(3)}%` : ""}`,
     r.bpm === null ? `  tempo        unavailable (${r.durationSec < 4 ? "clip shorter than 4 s" : "no steady onsets to measure"})` : `  tempo        ≈${r.bpm} BPM (confidence ${r.bpmConfidence}${r.bpmConfidence < 0.15 ? ", low: treat as a guess" : ""}; alternative ${r.bpmAlternative})`,

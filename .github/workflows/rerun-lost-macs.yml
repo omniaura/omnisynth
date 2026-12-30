@@ -38,4 +38,5 @@ jobs:
       - name: Start runs again that never got a Mac
         env:
           GH_TOKEN: ${{ github.token }}
+          OMNISYNTH_RELEASE_MAC: ${{ vars.OMNISYNTH_RELEASE_MAC }}
         run: node scripts/rerun-lost-macs.mjs

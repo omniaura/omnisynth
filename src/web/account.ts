@@ -26,7 +26,7 @@ const EARLY_MS = 60_000;
 export interface Session { token: string; refresh?: string; expires: number; scope: string; id: string; handle: string | null }
 interface Pending { state: string; verifier: string; at: number; back: string }
 type StorageLike = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
-type BroadcastMessage = { type: "signout" } | { type: "owner"; owner: string };
+type BroadcastMessage = { type: "signout" } | { type: "owner"; owner: string } | { type: "pause" } | { type: "resume" };
 interface BroadcastChannelLike {
   postMessage(message: BroadcastMessage): void;
   addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
@@ -206,6 +206,14 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   const onChannelMessage = (event: { data: unknown }) => {
     if (tabOwner === null) return;
     const data = event.data as { type?: unknown; owner?: unknown } | null;
+    if (data?.type === "pause") {
+      persistencePaused = true;
+      return;
+    }
+    if (data?.type === "resume") {
+      if (!persistenceStopped) persistencePaused = false;
+      return;
+    }
     if (data?.type === "signout" || (data?.type === "owner" && data.owner !== tabOwner)) {
       evictTab();
     }
@@ -294,6 +302,10 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
     if (persistenceStopped) return false;
     // Nobody is signed in until the last person's work is gone.
     if (owner !== claims.sub) {
+      // Evict any open tabs belonging to the previous account BEFORE deleting IndexedDB and
+      // localStorage so they immediately close DB handles, cancel active runs, and cannot write
+      // stale data or issue authenticated requests while cleanup awaits.
+      notifyOtherTabs({ type: "owner", owner: claims.sub });
       await forgetWork();
       // Do not restore ownership if eviction happened during cleanup.
       if (persistenceStopped) return false;
@@ -341,6 +353,9 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   /** Call Ditto as the signed-in person. Any status but 401 is the caller's to handle. */
   async function request(url: string, init: RequestInit = {}, onToken?: (token: string) => void): Promise<Response> {
     if (!DITTO.has(new URL(url).origin)) throw new Error("Only Ditto may be called with this account.");
+    if (deps.isStudio && (persistencePaused || persistenceStopped)) {
+      throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
+    }
     let now = session();
     if (deps.isStudio && now && !ownsBrowser(now.id)) {
       evictTab();
@@ -349,6 +364,9 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
     // Without a refresh token there is nothing to trade, so this one is used until Ditto refuses it.
     if (now?.refresh && now.expires - Date.now() < EARLY_MS) {
       const next = await renew(now);
+      if (deps.isStudio && (persistencePaused || persistenceStopped)) {
+        throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
+      }
       if (deps.isStudio && !ownsBrowser(now.id)) {
         evictTab();
         throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
@@ -364,6 +382,9 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       });
     };
     if (now) {
+      if (deps.isStudio && (persistencePaused || persistenceStopped)) {
+        throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
+      }
       if (deps.isStudio && !ownsBrowser(now.id)) {
         evictTab();
         throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
@@ -372,6 +393,9 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       if (response.status !== 401) return response;
       const next = session() === now ? await renew(now) : session();
       if (next) {
+        if (deps.isStudio && (persistencePaused || persistenceStopped)) {
+          throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
+        }
         if (deps.isStudio && !ownsBrowser(next.id)) {
           evictTab();
           throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
@@ -389,10 +413,12 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   async function signOut(): Promise<void> {
     return signingOut ??= (async () => {
       persistencePaused = true;
+      notifyOtherTabs({ type: "pause" });
       try {
         await forgetWork();
       } catch (error) {
         persistencePaused = false;
+        notifyOtherTabs({ type: "resume" });
         throw error;
       }
       disarmTab();

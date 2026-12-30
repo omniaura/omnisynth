@@ -1,4 +1,5 @@
 import { chats } from "./chats";
+import { mayPersistLocal, onStudioLeave } from "./site";
 import { createRoot, createSignal } from "solid-js";
 import type { ChatMessage, Attachment } from "../../shared/ipc";
 import type { RunEvent } from "../agent/orchestrate";
@@ -23,10 +24,17 @@ export interface ConversationTurn {
 }
 
 let database: Promise<IDBDatabase> | undefined;
+let openedDb: IDBDatabase | undefined;
 /** Someone signed out. A turn that is still running here must not bring its chat back. */
 let removed = false;
+onStudioLeave(() => {
+  removed = true;
+  database = undefined;
+  try { openedDb?.close(); } catch { /* ignore */ }
+  openedDb = undefined;
+});
 function db(): Promise<IDBDatabase> {
-  if (removed) return Promise.reject(new Error("The chats in this browser were removed. Reload to go on."));
+  if (removed || !mayPersistLocal()) return Promise.reject(new Error("The chats in this browser were removed. Reload to go on."));
   return database ??= new Promise((resolve, reject) => {
     const request = indexedDB.open("omnisynth-conversation", 2);
     request.onupgradeneeded = (event) => {
@@ -45,8 +53,15 @@ function db(): Promise<IDBDatabase> {
       }
     };
     request.onsuccess = () => {
+      if (removed || !mayPersistLocal()) {
+        try { request.result.close(); } catch { /* ignore */ }
+        database = undefined;
+        reject(new Error("The chats in this browser were removed. Reload to go on."));
+        return;
+      }
+      openedDb = request.result;
       // Someone is signing out, here or in another tab. An open connection would hold up the deletion.
-      request.result.onversionchange = () => { removed = true; request.result.close(); };
+      request.result.onversionchange = () => { removed = true; openedDb = undefined; request.result.close(); };
       resolve(request.result);
     };
     request.onerror = () => { database = undefined; reject(request.error); };
@@ -54,7 +69,13 @@ function db(): Promise<IDBDatabase> {
 }
 
 async function write(turn: ConversationTurn): Promise<void> {
+  if (removed || !mayPersistLocal()) {
+    throw new Error("The chats in this browser were removed. Reload to go on.");
+  }
   const database = await db();
+  if (removed || !mayPersistLocal()) {
+    throw new Error("The chats in this browser were removed. Reload to go on.");
+  }
   await new Promise<void>((resolve, reject) => {
     const tx = database.transaction("turns", "readwrite");
     tx.objectStore("turns").put(turn);

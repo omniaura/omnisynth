@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { setStudioStorageGate } from "../lib/site";
+import { notifyStudioLeave, setStudioStorageGate } from "../lib/site";
 
 function installMemoryLocalStorage(seed: Record<string, string> = {}) {
   const data = new Map<string, string>(Object.entries(seed));
@@ -70,5 +70,38 @@ test("losing browser ownership blocks localStorage mutations in songs and transp
   } finally {
     setStudioStorageGate(() => true);
     storage.restore();
+  }
+});
+
+test("conversation persistence refuses writes when ownership is paused or studio leave fires without an open DB handle", async () => {
+  let idbOpens = 0;
+  const prevIdb = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    writable: true,
+    value: {
+      open: () => {
+        idbOpens++;
+        throw new Error("indexedDB.open must not be called when persistence is gated or after leave");
+      },
+    },
+  });
+  const storage = installMemoryLocalStorage();
+  try {
+    const { conversation } = await import("../lib/conversation");
+    setStudioStorageGate(() => false);
+    await assert.rejects(() => conversation.begin("private prompt", []), /could not be saved/i);
+    assert.equal(idbOpens, 0, "paused studio tab must not open IndexedDB");
+
+    // Once studio leave fires, even restoring the gate must not allow recreating the conversation DB.
+    notifyStudioLeave();
+    setStudioStorageGate(() => true);
+    await assert.rejects(() => conversation.begin("stale prompt after leave", []), /could not be saved/i);
+    assert.equal(idbOpens, 0, "evicted studio tab must never reopen or recreate omnisynth-conversation");
+  } finally {
+    setStudioStorageGate(() => true);
+    storage.restore();
+    if (prevIdb) Object.defineProperty(globalThis, "indexedDB", prevIdb);
+    else delete (globalThis as { indexedDB?: unknown }).indexedDB;
   }
 });

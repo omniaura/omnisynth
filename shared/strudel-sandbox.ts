@@ -64,9 +64,17 @@ const _StringStartsWith = String.prototype.startsWith;
 const _StringEndsWith = String.prototype.endsWith;
 const _StringSlice = String.prototype.slice;
 const _StringIndexOf = String.prototype.indexOf;
+const _StringReplace = String.prototype.replace;
 const _URL = typeof URL === "function" ? URL : null;
 const _URLHrefGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "href")?.get : undefined;
 const _URLProtocolGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "protocol")?.get : undefined;
+const _URLOriginGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "origin")?.get : undefined;
+const _URLPathnameGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "pathname")?.get : undefined;
+const _URLSearchGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "search")?.get : undefined;
+const _URLHashGet = _URL ? _ObjectGetOwnPropertyDescriptor(_URL.prototype, "hash")?.get : undefined;
+const _Request = typeof Request === "function" ? Request : null;
+const _RequestUrlGet = _Request ? _ObjectGetOwnPropertyDescriptor(_Request.prototype, "url")?.get : undefined;
+const _RequestMethodGet = _Request ? _ObjectGetOwnPropertyDescriptor(_Request.prototype, "method")?.get : undefined;
 const _PromiseResolve = Promise.resolve.bind(Promise);
 const _PromiseThen = Promise.prototype.then;
 const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : null;
@@ -6343,6 +6351,82 @@ export function lockSandboxBuiltins(opts: LockSandboxBuiltinsOptions = {}): void
     if (typeof desc.set === "function") sealFunctionObject(desc.set);
   }
 
+  // Seal cross-origin per-realm cached JS Function objects exposed on `parent` / `top` and
+  // their `.location` (postMessage, blur, focus, close, accessors, location.replace, location.href
+  // setter) so untrusted code in reused iframes cannot smuggle persistent non-configurable
+  // properties or closures across song/sketch resets.
+  const crossOriginWindowKeys: readonly PropertyKey[] = [
+    "postMessage",
+    "blur",
+    "focus",
+    "close",
+    "window",
+    "self",
+    "frames",
+    "top",
+    "parent",
+    "length",
+    "closed",
+    "opener",
+    "location",
+  ];
+  const crossOriginLocationKeys: readonly PropertyKey[] = ["replace", "href"];
+  const sealCrossOriginHostFunctions = (hostObj: unknown, fallbackKeys: readonly PropertyKey[]): void => {
+    if (!hostObj || (typeof hostObj !== "object" && typeof hostObj !== "function")) return;
+    const keysSeen = new _Set<PropertyKey>();
+    const allKeys: PropertyKey[] = [];
+    const addKey = (k: PropertyKey) => {
+      if (_ReflectApply(_SetHas, keysSeen, [k])) return;
+      _ReflectApply(_SetAdd, keysSeen, [k]);
+      allKeys[allKeys.length] = k;
+    };
+    for (let i = 0; i < fallbackKeys.length; i++) addKey(fallbackKeys[i]);
+    try {
+      const own = _ReflectOwnKeys(hostObj as object);
+      for (let i = 0; i < own.length; i++) addKey(own[i]);
+    } catch {
+      /* ignore cross-origin ownKeys errors */
+    }
+    for (let i = 0; i < allKeys.length; i++) {
+      let desc: PropertyDescriptor | undefined;
+      try {
+        desc = _ObjectGetOwnPropertyDescriptor(hostObj, allKeys[i]);
+      } catch {
+        continue;
+      }
+      if (!desc) continue;
+      if ("value" in desc && typeof desc.value === "function") {
+        sealFunctionObject(desc.value, sealedFunctionsSeen, lockedProtos);
+      }
+      if (typeof desc.get === "function") sealFunctionObject(desc.get);
+      if (typeof desc.set === "function") sealFunctionObject(desc.set);
+    }
+  };
+  const seenCrossOriginWindows = new _Set<unknown>();
+  const seenCrossOriginLocations = new _Set<unknown>();
+  for (const winKey of ["parent", "top"] as const) {
+    let otherWin: unknown;
+    try {
+      otherWin = target[winKey];
+    } catch {
+      continue;
+    }
+    if (!otherWin || otherWin === target || _ReflectApply(_SetHas, seenCrossOriginWindows, [otherWin])) continue;
+    _ReflectApply(_SetAdd, seenCrossOriginWindows, [otherWin]);
+    sealCrossOriginHostFunctions(otherWin, crossOriginWindowKeys);
+    let otherLoc: unknown;
+    try {
+      otherLoc = (otherWin as { location?: unknown }).location;
+    } catch {
+      continue;
+    }
+    if (!otherLoc || otherLoc === target.location || _ReflectApply(_SetHas, seenCrossOriginLocations, [otherLoc])) {
+      continue;
+    }
+    _ReflectApply(_SetAdd, seenCrossOriginLocations, [otherLoc]);
+    sealCrossOriginHostFunctions(otherLoc, crossOriginLocationKeys);
+  }
+
   for (const ctor of ctorsToSeal) {
     const keys = _ReflectOwnKeys(ctor);
     for (let j = 0; j < keys.length; j++) {
@@ -6897,4 +6981,183 @@ export function installSuperdoughAudioNodeLifecycleGuards(
   };
 
   return { trackBusController, registerBusNode, stopWorkletNode };
+}
+
+const BUILTIN_SOUNDFONT_ORIGIN = "https://felixroos.github.io";
+const BUILTIN_SOUNDFONT_PATH_RE = /^\/webaudiofontdata\/sound\/[A-Za-z0-9_.-]+\.js$/;
+
+function urlHrefOf(raw: string, baseHref?: string): string | null {
+  if (!_URL || typeof raw !== "string" || !raw) return null;
+  try {
+    const parsed = baseHref ? new _URL(raw, baseHref) : new _URL(raw);
+    return _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, parsed, [])) : parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function soundMapCollectionContainsHref(raw: unknown, targetHref: string, baseHref?: string): boolean {
+  const matches = (candidate: unknown): boolean => {
+    if (typeof candidate !== "string" || !candidate) return false;
+    if (urlHrefOf(candidate, baseHref) === targetHref) return true;
+    const hashEncoded = _ReflectApply(_StringReplace, candidate, ["#", "%23"]) as string;
+    return hashEncoded !== candidate && urlHrefOf(hashEncoded, baseHref) === targetHref;
+  };
+  if (typeof raw === "string") return matches(raw);
+  if (_ArrayIsArray(raw)) {
+    for (let i = 0; i < raw.length; i++) {
+      if (matches(raw[i])) return true;
+    }
+    return false;
+  }
+  if (raw && typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    const keys = _ObjectKeys(rec);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (_ReflectApply(_SetHas, UNSAFE_OBJECT_KEYS, [k])) continue;
+      const v = rec[k];
+      if (typeof v === "string") {
+        if (matches(v)) return true;
+      } else if (_ArrayIsArray(v)) {
+        for (let j = 0; j < v.length; j++) {
+          if (matches(v[j])) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Verify that a desktop Strudel `fetch()` URL is either same-origin, a built-in
+ * `@strudel/soundfonts` preset, or an exact sample/wavetable URL registered in `soundMap`.
+ */
+export function isAllowedStrudelFetchUrl(
+  rawUrl: string,
+  soundMap: SuperdoughSoundMapLike | null | undefined,
+  baseHref?: string,
+): boolean {
+  if (!_URL || typeof rawUrl !== "string" || !rawUrl || rawUrl.length > MAX_SAMPLE_URL_LENGTH) return false;
+  let parsed: URL;
+  try {
+    parsed = baseHref ? new _URL(rawUrl, baseHref) : new _URL(rawUrl);
+  } catch {
+    return false;
+  }
+  const proto = _URLProtocolGet ? _String(_ReflectApply(_URLProtocolGet, parsed, [])) : parsed.protocol;
+  if (proto !== "http:" && proto !== "https:") return false;
+  const origin = _URLOriginGet ? _String(_ReflectApply(_URLOriginGet, parsed, [])) : parsed.origin;
+  const pathname = _URLPathnameGet ? _String(_ReflectApply(_URLPathnameGet, parsed, [])) : parsed.pathname;
+  const search = _URLSearchGet ? _String(_ReflectApply(_URLSearchGet, parsed, [])) : parsed.search;
+  const hash = _URLHashGet ? _String(_ReflectApply(_URLHashGet, parsed, [])) : parsed.hash;
+  const href = _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, parsed, [])) : parsed.href;
+
+  if (baseHref) {
+    try {
+      const baseParsed = new _URL(baseHref);
+      const baseOrigin = _URLOriginGet ? _String(_ReflectApply(_URLOriginGet, baseParsed, [])) : baseParsed.origin;
+      if (baseOrigin && baseOrigin !== "null" && origin === baseOrigin) return true;
+    } catch {
+      /* ignore malformed baseHref */
+    }
+  }
+
+  if (
+    origin === BUILTIN_SOUNDFONT_ORIGIN &&
+    !search &&
+    !hash &&
+    (_ReflectApply(_RegExpTest, BUILTIN_SOUNDFONT_PATH_RE, [pathname]) as boolean) &&
+    (_ReflectApply(_StringIndexOf, pathname, [".."]) as number) === -1
+  ) {
+    return true;
+  }
+
+  if (!soundMap || typeof soundMap.get !== "function") return false;
+  const map = soundMap.get();
+  if (!map || typeof map !== "object") return false;
+  const keys = _ObjectKeys(map);
+  for (let i = 0; i < keys.length; i++) {
+    const entry = map[keys[i]];
+    const data =
+      entry && typeof entry === "object"
+        ? ((entry as { data?: Record<string, unknown> }).data as Record<string, unknown> | undefined)
+        : undefined;
+    if (!data || typeof data !== "object") continue;
+    if (data.samples !== undefined && soundMapCollectionContainsHref(data.samples, href, baseHref)) return true;
+    if (data.tables !== undefined && soundMapCollectionContainsHref(data.tables, href, baseHref)) return true;
+  }
+  return false;
+}
+
+/**
+ * Wrap `target.fetch` in desktop Strudel frames so untrusted Strudel code cannot issue raw
+ * arbitrary HTTPS `fetch()` requests bypassing `samples()` validation, while Superdough sample
+ * buffers, wavetables, built-in soundfonts, and same-origin assets continue working.
+ */
+export function installStrudelFetchGuard(opts: {
+  target?: Record<string, unknown>;
+  getSoundMap: () => SuperdoughSoundMapLike | null | undefined;
+  baseHref?: string;
+}): void {
+  const target = (opts.target ?? globalThis) as Record<string, unknown>;
+  const desc = _ObjectGetOwnPropertyDescriptor(target, "fetch");
+  const rawFetch = desc && "value" in desc ? desc.value : target.fetch;
+  if (typeof rawFetch !== "function" || (desc && desc.configurable === false)) return;
+  const origFetch = rawFetch as (input: unknown, init?: unknown) => Promise<Response>;
+
+  const rejectFetch = (message: string): Promise<never> =>
+    new Promise<never>((_, reject) => reject(new _TypeError(message)));
+
+  const guardedFetch = function (this: unknown, input: unknown, init?: unknown): Promise<Response> {
+    let rawUrl: string;
+    let method = "get";
+    if (typeof input === "string") {
+      rawUrl = input;
+    } else if (_URL && input instanceof _URL) {
+      rawUrl = _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, input, [])) : _String(input);
+    } else if (_Request && input instanceof _Request) {
+      try {
+        rawUrl = _RequestUrlGet ? _String(_ReflectApply(_RequestUrlGet, input, [])) : "";
+        const reqMethod = _RequestMethodGet ? _String(_ReflectApply(_RequestMethodGet, input, [])) : "GET";
+        method = _ReflectApply(_StringToLowerCase, reqMethod, []) as string;
+      } catch {
+        return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
+      }
+    } else {
+      return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
+    }
+
+    if (init !== undefined && init !== null) {
+      if (typeof init !== "object") {
+        return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
+      }
+      const initRec = init as { method?: unknown; body?: unknown };
+      if (initRec.body !== undefined && initRec.body !== null) {
+        return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
+      }
+      if (initRec.method !== undefined) {
+        if (typeof initRec.method !== "string") {
+          return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
+        }
+        method = _ReflectApply(_StringToLowerCase, initRec.method, []) as string;
+      }
+    }
+
+    if (method !== "get" && method !== "head") {
+      return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
+    }
+    const baseHref = opts.baseHref ?? (typeof location !== "undefined" ? location.href : undefined);
+    if (!isAllowedStrudelFetchUrl(rawUrl, opts.getSoundMap(), baseHref)) {
+      return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
+    }
+    return _ReflectApply(origFetch, target, init === undefined ? [rawUrl] : [rawUrl, init]) as Promise<Response>;
+  };
+
+  _ObjectDefineProperty(target, "fetch", {
+    value: guardedFetch,
+    writable: true,
+    configurable: true,
+    enumerable: desc?.enumerable ?? true,
+  });
 }

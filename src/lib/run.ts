@@ -16,7 +16,7 @@ import { autoTitle, TITLE_NOTE } from "./song-title";
 import { chats } from "./chats";
 import { conversation } from "./conversation";
 import { errorMessage } from "../../shared/errors";
-import { studio } from "./site";
+import { onStudioLeave, studio } from "./site";
 import type { ProviderId, ProviderInfo } from "../../shared/ipc";
 
 /**
@@ -149,6 +149,8 @@ const MUSIC_TOOLS = new Set(["add_track", "set_section_pattern", "evaluate_strud
 export function cancelRun(): void {
   activeHandle?.cancel();
 }
+
+onStudioLeave(() => cancelRun());
 
 export async function runGenerate(input?: {
   prompt: string;

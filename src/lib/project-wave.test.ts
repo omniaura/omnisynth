@@ -148,3 +148,27 @@ test("a mix check that cannot make its folder leaves the next one free to run", 
     assert.equal(await attempt(), first);
   } finally { userData = "/tmp"; }
 });
+
+test("parseSongExport and checkMix reject projects exceeding 64 tracks", async () => {
+  const tooManyTracks = JSON.stringify({
+    version: 3,
+    tracks: Array.from({ length: 65 }, (_, i) => ({ id: `t${i}` })),
+  });
+  assert.throws(
+    () =>
+      parseSongExport({
+        kind: "mix",
+        seconds: 4,
+        name: "Huge",
+        song: tooManyTracks,
+        parts: [],
+        voices: [],
+        midi: new Uint8Array(),
+      }),
+    /at most 64 tracks/,
+  );
+  await assert.rejects(
+    () => checkMix({} as never, { song: tooManyTracks, engine: "tone", seconds: 4 }),
+    /at most 64 tracks/,
+  );
+});

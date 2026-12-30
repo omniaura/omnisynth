@@ -5899,33 +5899,91 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
       const mDesc = _ObjectGetOwnPropertyDescriptor(iterProto, methodName);
       if (!mDesc || typeof mDesc.value !== "function" || mDesc.configurable === false) continue;
       const origProtoFn = mDesc.value as (...a: unknown[]) => Promise<IteratorResult<unknown>>;
+      const wrappedMethod = function (this: unknown, ...stepArgs: unknown[]) {
+        if (isActive && !isActive()) return new _Promise<IteratorResult<unknown>>(() => {});
+        const ownerEpoch = getEpoch();
+        const p = _ReflectApply(origProtoFn, this, stepArgs);
+        if (!p || (typeof p !== "object" && typeof p !== "function") || typeof (p as Promise<unknown>).then !== "function") {
+          return p;
+        }
+        return new _Promise<IteratorResult<unknown>>((resolve, reject) => {
+          safePromiseThen(
+            p,
+            (val: IteratorResult<unknown>) => {
+              if (!isCurrent(ownerEpoch)) return;
+              resolve(val);
+            },
+            (err: unknown) => {
+              if (!isCurrent(ownerEpoch)) return;
+              reject(err);
+            },
+          );
+        });
+      };
+      try {
+        if (_ObjectIsExtensible(wrappedMethod)) _ObjectPreventExtensions(wrappedMethod);
+      } catch {
+        /* ignore */
+      }
       _ObjectDefineProperty(iterProto, methodName, {
         configurable: false,
         writable: false,
         enumerable: mDesc.enumerable ?? false,
-        value(this: unknown, ...stepArgs: unknown[]) {
-          if (isActive && !isActive()) return new _Promise<IteratorResult<unknown>>(() => {});
-          const ownerEpoch = getEpoch();
-          const p = _ReflectApply(origProtoFn, this, stepArgs);
-          if (!p || (typeof p !== "object" && typeof p !== "function") || typeof (p as Promise<unknown>).then !== "function") {
-            return p;
-          }
-          return new _Promise<IteratorResult<unknown>>((resolve, reject) => {
-            safePromiseThen(
-              p,
-              (val: IteratorResult<unknown>) => {
-                if (!isCurrent(ownerEpoch)) return;
-                resolve(val);
-              },
-              (err: unknown) => {
-                if (!isCurrent(ownerEpoch)) return;
-                reject(err);
-              },
-            );
-          });
-        },
+        value: wrappedMethod,
       });
       wrappedAny = true;
+    }
+    // Lock all remaining own descriptors on `%ReadableStreamAsyncIteratorPrototype%` (such as
+    // `[Symbol.toStringTag]`) and seal the prototype itself so frames initialized while stopped
+    // (e.g., Hydra) never leave `%ReadableStreamAsyncIteratorPrototype%` extensible or mutable.
+    try {
+      const ownKeys = _ReflectOwnKeys(iterProto);
+      for (let i = 0; i < ownKeys.length; i++) {
+        const key = ownKeys[i];
+        const desc = _ObjectGetOwnPropertyDescriptor(iterProto, key);
+        if (!desc) continue;
+        if ("value" in desc && typeof desc.value === "function") {
+          try {
+            if (_ObjectIsExtensible(desc.value)) _ObjectPreventExtensions(desc.value);
+          } catch {
+            /* ignore */
+          }
+        }
+        if (typeof desc.get === "function") {
+          try {
+            if (_ObjectIsExtensible(desc.get)) _ObjectPreventExtensions(desc.get);
+          } catch {
+            /* ignore */
+          }
+        }
+        if (typeof desc.set === "function") {
+          try {
+            if (_ObjectIsExtensible(desc.set)) _ObjectPreventExtensions(desc.set);
+          } catch {
+            /* ignore */
+          }
+        }
+        if (desc.configurable !== false) {
+          if ("value" in desc) {
+            _ObjectDefineProperty(iterProto, key, {
+              value: desc.value,
+              writable: false,
+              enumerable: Boolean(desc.enumerable),
+              configurable: false,
+            });
+          } else {
+            _ObjectDefineProperty(iterProto, key, {
+              get: desc.get,
+              set: desc.set,
+              enumerable: Boolean(desc.enumerable),
+              configurable: false,
+            });
+          }
+        }
+      }
+      if (_ObjectIsExtensible(iterProto)) _ObjectPreventExtensions(iterProto);
+    } catch {
+      /* ignore exotic host iterator prototype */
     }
     if (wrappedAny) {
       _ReflectApply(_WeakSetAdd, wrappedAsyncIterProtos, [iterProto]);

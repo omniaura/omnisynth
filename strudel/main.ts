@@ -29,6 +29,7 @@ import {
   createGlobalBaselineScrubber,
   hardenSuperdoughSoundMap,
   installSuperdoughAudioNodeLifecycleGuards,
+  installStrudelFetchGuard,
   lockSandboxBuiltins,
   lockdownStrudelScope,
   materializeGuardedStrudelHaps,
@@ -276,7 +277,7 @@ const workletControl = installUntrustedFrameSandbox({
   label: "the Strudel frame",
   extraBlockedGlobals: IS_WEB_MODE
     ? ["initStrudel", "fetch", "XMLHttpRequest", ...REUSED_FRAME_BLOCKED_OBSERVERS]
-    : ["initStrudel", ...REUSED_FRAME_BLOCKED_OBSERVERS],
+    : ["initStrudel", "XMLHttpRequest", ...REUSED_FRAME_BLOCKED_OBSERVERS],
   asyncEpoch: liveAsyncEpoch,
   isTrustedWorklet: (w) => {
     if (!hostAudioContext || !_BaseAudioContextWorkletGet) return false;
@@ -1718,6 +1719,12 @@ const initialization = initializationRaw.then(async (repl) => {
   // pattern timers/listeners are revoked on every evaluation and stop.
   scopedListeners.activate();
   installEvalTimers();
+  if (!IS_WEB_MODE) {
+    installStrudelFetchGuard({
+      getSoundMap: () => capturedSoundMap,
+      baseHref: typeof location !== "undefined" ? location.href : undefined,
+    });
+  }
   installReusedFrameAsyncGuards({
     label: "Strudel",
     getEpoch: () => evalEpoch,

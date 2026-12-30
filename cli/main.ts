@@ -685,7 +685,7 @@ async function run(argv: string[]): Promise<number> {
       if (report.silent) throw new Fail(`${basename(file)} is silent; nothing to normalize`, report);
       writeOutputFileAtomic(resolve(outPath), encodeWav(audio.channels, audio.sampleRate, bitDepth as BitDepth));
       const payload = { ok: true, input: file, out: resolve(outPath), decodedVia: audio.via, sampleRate: audio.sampleRate, ...report, lufs: round(integratedLoudness(audio.channels, audio.sampleRate)), peakDb: round(toDb(samplePeak(audio.channels))) };
-      out(json, payload, () => `wrote ${payload.out}: ${report.inputLufs} → ${payload.lufs} LUFS (gain ${report.gainDb} dB, limiter ${report.limiterReductionDb} dB, trim ${report.truePeakTrimDb} dB, ${report.outputTruePeakDb} dBTP, peak ${payload.peakDb} dBFS)`);
+      out(json, payload, () => `wrote ${sanitizeCliText(payload.out, 512)}: ${report.inputLufs} → ${payload.lufs} LUFS (gain ${report.gainDb} dB, limiter ${report.limiterReductionDb} dB, trim ${report.truePeakTrimDb} dB, ${report.outputTruePeakDb} dBTP, peak ${payload.peakDb} dBFS)`);
       return 0;
     }
     case "mixcheck": {
@@ -895,8 +895,9 @@ async function run(argv: string[]): Promise<number> {
       const worse = cmp && (cmp.after.scores.headphones ?? 0) < (cmp.before.scores.headphones ?? 0);
       const payload = { ok: true, input: file, out: resolve(outPath), ...report, ...(masteredStems ? { stems: masteredStems } : {}), ...(cmp ? { mixcheck: cmp, headphonesWorse: worse } : {}) };
       out(json, payload, () => {
-        const lines = [`wrote ${payload.out} (${target}): ${report.inputLufs} → ${report.outputLufs} LUFS, true peak ${report.outputTruePeakDb} dBTP`, "changes:", ...report.changes.map((c) => `  - ${c}`), `dynamics: loudness range ${report.dynamics.lraBefore} → ${report.dynamics.lraAfter} LU · section contrast ${Number.isFinite(report.dynamics.contrastBefore) ? report.dynamics.contrastBefore : "n/a"} → ${Number.isFinite(report.dynamics.contrastAfter) ? report.dynamics.contrastAfter : "n/a"} dB · limiter budget ${report.peakBudgetDb === null ? "none (--loudness-first)" : `${report.peakBudgetDb} dB`}`, ...report.warnings.map((w) => `warning: ${w}`)];
-        if (masteredStems) lines.push(`mastered stems (32-bit float, sum to the mastered mix) in ${masteredStems.dir}: ${masteredStems.files.join(", ")}${masteredStems.harmonicsTo ? `; exciter harmonics added to ${masteredStems.harmonicsTo}` : ""}`);
+        const clean = (text: string) => sanitizeCliText(text, 512);
+        const lines = [`wrote ${clean(payload.out)} (${target}): ${report.inputLufs} → ${report.outputLufs} LUFS, true peak ${report.outputTruePeakDb} dBTP`, "changes:", ...report.changes.map((c) => `  - ${clean(c)}`), `dynamics: loudness range ${report.dynamics.lraBefore} → ${report.dynamics.lraAfter} LU · section contrast ${Number.isFinite(report.dynamics.contrastBefore) ? report.dynamics.contrastBefore : "n/a"} → ${Number.isFinite(report.dynamics.contrastAfter) ? report.dynamics.contrastAfter : "n/a"} dB · limiter budget ${report.peakBudgetDb === null ? "none (--loudness-first)" : `${report.peakBudgetDb} dB`}`, ...report.warnings.map((w) => `warning: ${clean(w)}`)];
+        if (masteredStems) lines.push(`mastered stems (32-bit float, sum to the mastered mix) in ${clean(masteredStems.dir)}: ${masteredStems.files.map(clean).join(", ")}${masteredStems.harmonicsTo ? `; exciter harmonics added to ${clean(masteredStems.harmonicsTo)}` : ""}`);
         if (cmp) {
           lines.push("mixcheck before → after:");
           lines.push(`  scores: headphones ${cmp.before.scores.headphones} → ${cmp.after.scores.headphones}, phone ${cmp.before.scores.phone} → ${cmp.after.scores.phone}`);
@@ -1109,7 +1110,7 @@ async function run(argv: string[]): Promise<number> {
       const warning = pitchResolver(String(song.key ?? "C"), String(song.scale ?? "minor"), parseTuning(song.tuning)).standard
         ? undefined
         : "MIDI keeps the note names only; set the same tuning in the program that opens this file";
-      out(json, { ok: true, path: resolve(outPath), tracks: song.tracks.length, bytes: bytes.length, ...(warning ? { warning } : {}) }, () => `${resolve(outPath)} · ${song.tracks.length} tracks${warning ? `\n  warning: ${warning}` : ""}`);
+      out(json, { ok: true, path: resolve(outPath), tracks: song.tracks.length, bytes: bytes.length, ...(warning ? { warning } : {}) }, () => `${sanitizeCliText(resolve(outPath), 512)} · ${song.tracks.length} tracks${warning ? `\n  warning: ${warning}` : ""}`);
       return 0;
     }
     case "doctor": {
@@ -1158,7 +1159,7 @@ async function run(argv: string[]): Promise<number> {
       }
       const r = await bridgeCall(name, args);
       if (!r.ok) throw new Fail(`${name} failed: ${r.error}`, r);
-      out(json, r, () => (typeof r.result === "string" ? r.result : JSON.stringify(r.result, null, 2)));
+      out(json, r, () => sanitizeCliBlock(typeof r.result === "string" ? r.result : JSON.stringify(r.result, null, 2)));
       return 0;
     }
     case "fx": {

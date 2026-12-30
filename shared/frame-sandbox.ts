@@ -5649,6 +5649,8 @@ export interface InstallReusedFrameAsyncGuardsOptions {
   isActive?: () => boolean;
   /** Also epoch-gate global `fetch()` (safe for Hydra and Strudel). Defaults to true. */
   scopeFetch?: boolean;
+  /** Optional callback notified when a scoped `fetch()` settles after its epoch ended (poisoning memoized caches). */
+  onStaleFetch?: () => void;
   /** Optional target object (defaults to `globalThis`) for unit testing. */
   target?: Record<string, unknown>;
 }
@@ -5673,7 +5675,7 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
   const isCurrent = (ownerEpoch: number): boolean =>
     getEpoch() === ownerEpoch && (isActive ? isActive() : true);
 
-  const wrapAsyncMethod = (obj: object | undefined, key: string): void => {
+  const wrapAsyncMethod = (obj: object | undefined, key: string, onStale?: () => void): void => {
     if (!obj) return;
     const desc = _ObjectGetOwnPropertyDescriptor(obj, key);
     if (!desc || typeof desc.value !== "function" || desc.configurable === false) return;
@@ -5698,11 +5700,17 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
           safePromiseThen(
             result as Promise<unknown>,
             (val: unknown) => {
-              if (!isCurrent(ownerEpoch)) return;
+              if (!isCurrent(ownerEpoch)) {
+                onStale?.();
+                return;
+              }
               resolve(val);
             },
             (err: unknown) => {
-              if (!isCurrent(ownerEpoch)) return;
+              if (!isCurrent(ownerEpoch)) {
+                onStale?.();
+                return;
+              }
               reject(err);
             },
           );
@@ -6273,7 +6281,7 @@ export function installReusedFrameAsyncGuards(opts: InstallReusedFrameAsyncGuard
   wrapStreamCtor("WritableStream", ["start", "write", "close", "abort"], [1], ["write"]);
   wrapStreamCtor("TransformStream", ["start", "transform", "flush", "cancel"], [1, 2], ["transform"]);
   if (scopeFetch) {
-    wrapAsyncMethod(target, "fetch");
+    wrapAsyncMethod(target, "fetch", opts.onStaleFetch);
   }
 }
 

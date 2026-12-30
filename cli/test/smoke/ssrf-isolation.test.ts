@@ -3452,12 +3452,7 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
           let domImplBlocked = false;
           try { document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'iframe', null); } catch { domImplBlocked = true; }
           if (!domImplBlocked) throw new Error('CLI_DOMIMPL_NOT_BLOCKED');
-          let xhrDocBlocked = false;
-          try { const x = new XMLHttpRequest(); x.responseType = 'document'; } catch { xhrDocBlocked = true; }
-          if (!xhrDocBlocked) throw new Error('CLI_XHR_DOC_NOT_BLOCKED');
-          let xhrXmlBlocked = false;
-          try { const x = new XMLHttpRequest(); void x.responseXML; } catch { xhrXmlBlocked = true; }
-          if (!xhrXmlBlocked) throw new Error('CLI_XHR_XML_NOT_BLOCKED');
+          if (typeof XMLHttpRequest !== 'undefined') throw new Error('CLI_XHR_NOT_DISABLED');
           if (window.open('about:blank') !== null) throw new Error('CLI_WINDOW_OPEN_NOT_NULL');
           if (navigator.serviceWorker !== undefined) throw new Error('CLI_SW_PRESENT');
           if (Object.getOwnPropertyDescriptor(Element.prototype, 'insertAdjacentElement')?.configurable !== false) throw new Error('CLI_INSERT_ADJ_EL_CONFIGURABLE');
@@ -3479,12 +3474,7 @@ test("CLI render host initScript blocks child-iframe WebRTC escapes, cumulative 
               if (!mb) throw new Error('CLI_HTML_METHOD_NOT_BLOCKED:' + m);
             }
           }
-          {
-            const cx = new XMLHttpRequest();
-            let ccalls = 0;
-            cx.responseType = { toString() { return ccalls++ === 0 ? 'text' : 'document'; } };
-            if (ccalls !== 1 || cx.responseType !== 'text') throw new Error('CLI_XHR_DOUBLE_COERCE');
-          }
+          // XMLHttpRequest is removed completely in the CLI render host (matching desktop strudel/main.ts).
           let cliStyleDataBlocked = false;
           try {
             const st = document.createElement('style');
@@ -3961,7 +3951,9 @@ test("Pre-existing active ServiceWorker cannot control sandbox loads (host bound
     const blockedErrors: string[] = [];
     blockedPage.on("pageerror", (err) => blockedErrors.push(err.message));
     await blockedPage.goto(`${baseOrigin}/strudel/index.html`, { waitUntil: "load" });
-    const probeBody = await blockedPage.evaluate(async () => (await fetch("/strudel/probe")).text());
+    const probePage = await blockedCtx.newPage();
+    await probePage.goto(`${baseOrigin}/strudel/probe`, { waitUntil: "load" });
+    const probeBody = await probePage.evaluate(() => document.body.textContent ?? "");
     assert.deepEqual(blockedErrors, [], "strudel sandbox must load cleanly without SW control under serviceWorkers: 'block'");
     assert.notEqual(probeBody, "SW_INTERCEPTED", "serviceWorkers: 'block' context must never allow SW fetch interception on /strudel/");
     await blockedCtx.close();
@@ -4567,9 +4559,13 @@ test("Pass 59: real Chromium render host seals FormData/FontFaceSet/document.fon
     assert.equal(surfaceCheck.symDownscaleSvgBlocked, true, "SVG Blob with <symbol> downscale micro-pattern must be rejected in Chromium");
     assert.equal(surfaceCheck.skewSvgBlocked, true, "SVG Blob with skewX(89) micro-pattern must be rejected in Chromium");
 
-    // Trigger an overlong blocked sample request and verify stats.failures entry is bounded to <= 512 chars.
+    // Trigger an overlong blocked sample request (via samples(), which uses primordial host fetch;
+    // single quotes because double quotes are Strudel mini-notation) and verify stats.failures entry is bounded.
     const longUrl = `https://example.invalid/${"a".repeat(1800)}`;
-    await host.page.evaluate((u) => fetch(u).catch(() => {}), longUrl);
+    await invokeRender(host.page, "check", {
+      code: `samples('${longUrl}'); s('sine')`,
+      cycles: 0.25,
+    });
     assert.ok(host.stats.failures.length >= 1, "blocked fetch must record a failure entry");
     for (const f of host.stats.failures) {
       assert.ok(f.length <= 512, `recordFailure entry must be bounded to <= 512 chars (got ${f.length})`);
@@ -5054,8 +5050,8 @@ test("Pass 64: real Chromium render host blocks dynamic import() (direct/eval/Fu
           if (!blocked) throw new Error('createElement(' + tag + ') was not blocked');
         }
 
-        // 2c. Previously unsealed prototypes and navigator global descriptor must be sealed/locked.
-        if (Object.isExtensible(XMLHttpRequest.prototype)) throw new Error('XMLHttpRequest.prototype is extensible');
+        // 2c. XMLHttpRequest must be disabled, and previously unsealed prototypes and navigator global descriptor must be sealed/locked.
+        if (typeof XMLHttpRequest !== 'undefined') throw new Error('XMLHttpRequest is still exposed');
         if (Object.isExtensible(Range.prototype)) throw new Error('Range.prototype is extensible');
         if (typeof OffscreenCanvas !== 'undefined' && Object.isExtensible(OffscreenCanvas.prototype)) {
           throw new Error('OffscreenCanvas.prototype is extensible');
@@ -7339,7 +7335,34 @@ test("Pass 83 (Chromium): blocks worklet Error.message ToString smuggling, seals
           }
         }
 
-        s('sine')
+        // CLI render host disables XMLHttpRequest and blocks raw fetch() during both evaluate()
+        // and queryArc(), even for URLs registered via samples().
+        {
+          if (typeof XMLHttpRequest !== 'undefined') fail('CLI_XHR_STILL_PRESENT');
+          samples({ p97probe: 'https://cdn.example.test/kit/bd.wav' });
+          let evalFetchBlocked = false;
+          try {
+            await fetch('https://cdn.example.test/kit/bd.wav');
+          } catch (e) {
+            evalFetchBlocked = /Direct fetch\\(\\) is disabled/i.test(String(e));
+          }
+          if (!evalFetchBlocked) fail('CLI_RAW_FETCH_IN_EVAL_NOT_BLOCKED');
+          let forgedUrlBlocked = false;
+          try {
+            await fetch(Object.create(URL.prototype));
+          } catch (e) {
+            forgedUrlBlocked = /Direct fetch\\(\\) is disabled/i.test(String(e));
+          }
+          if (!forgedUrlBlocked) fail('CLI_FORGED_URL_FETCH_NOT_BLOCKED');
+        }
+
+        s('sine').withValue((v) => {
+          fetch('https://cdn.example.test/kit/bd.wav').then(
+            () => { throw new Error('CLI_RAW_FETCH_IN_QUERYARC_NOT_BLOCKED'); },
+            () => {},
+          );
+          return v;
+        })
       `,
       cycles: 0.25,
     })) as { ok: boolean; error?: string | null };

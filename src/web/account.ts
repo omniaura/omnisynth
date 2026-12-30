@@ -154,10 +154,18 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
     try { return deps.localStorage?.getItem(ownerKey) ?? null; } catch { return null; }
   };
 
-  const initialSession = deps.isStudio ? parseStoredSession(readJson<unknown>(deps.sessionStorage, sessionKey)) : null;
+  const storedSession = deps.isStudio ? parseStoredSession(readJson<unknown>(deps.sessionStorage, sessionKey)) : null;
+  const initialSession = storedSession && (!deps.isStudio || readOwner() === storedSession.id) ? storedSession : null;
+  if (deps.isStudio && storedSession && !initialSession) {
+    try { deps.sessionStorage?.removeItem(sessionKey); } catch { /* ignore */ }
+  }
   const [session, writeSession] = createSignal<Session | null>(initialSession);
   /** Which account this tab belongs to (survives token expiry while working; cleared on sign-out or eviction). */
   let tabOwner: string | null = initialSession?.id ?? null;
+  /** True while an OAuth callback `arrive()` is awaiting network or cleanup work. */
+  let arriving = false;
+  let arrivingOwner: string | null = null;
+  let arrivingAborted = false;
   /** True once a session ended by itself, while someone may still be working. */
   const [ended, setEnded] = createSignal(false);
   /** True while signOut() is clearing local data or after this tab signed out / lost ownership. */
@@ -212,18 +220,24 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   }
 
   const onStorage = (event: { key: string | null; newValue: string | null }) => {
-    if (tabOwner === null) return;
+    if (tabOwner === null && !arriving) return;
+    const expectedOwner = tabOwner ?? arrivingOwner;
     // `localStorage.clear()` fires key === null; owner removal/switch fires key === ownerKey.
-    if (event.key === null || (event.key === ownerKey && event.newValue !== tabOwner)) {
-      evictTab();
+    if (event.key === null || (event.key === ownerKey && (expectedOwner === null || event.newValue !== expectedOwner))) {
+      if (tabOwner !== null) {
+        evictTab();
+      } else {
+        arrivingAborted = true;
+        persistenceStopped = true;
+      }
     }
   };
   const onChannelMessage = (event: { data: unknown }) => {
-    if (tabOwner === null) return;
     const data = event.data as { type?: unknown; owner?: unknown } | null;
     if (data?.type === "pause") {
       if (persistenceStopped || localSignOutActive) return;
       persistencePaused = true;
+      if (arriving) arrivingAborted = true;
       clearPauseTimer();
       pauseTimer = setTimeout(() => {
         pauseTimer = undefined;
@@ -236,8 +250,15 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       if (!persistenceStopped && !localSignOutActive) persistencePaused = false;
       return;
     }
-    if (data?.type === "signout" || (data?.type === "owner" && data.owner !== tabOwner)) {
-      evictTab();
+    if (tabOwner === null && !arriving) return;
+    const expectedOwner = tabOwner ?? arrivingOwner;
+    if (data?.type === "signout" || (data?.type === "owner" && (expectedOwner === null || data.owner !== expectedOwner))) {
+      if (tabOwner !== null) {
+        evictTab();
+      } else {
+        arrivingAborted = true;
+        persistenceStopped = true;
+      }
     }
   };
 
@@ -282,10 +303,12 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   }
 
   /** Remove songs, chats and settings kept in this browser. Voice recordings stay: they exist nowhere else. */
-  async function forgetWork(): Promise<void> {
+  async function forgetWork(shouldContinue?: () => boolean): Promise<boolean> {
     await (deps.deleteChats ?? deleteConversationDb)();
+    if (shouldContinue && !shouldContinue()) return false;
     // Last, because this is also how the next sign-in knows whose work was here.
     clearStoredWork(deps.localStorage);
+    return true;
   }
 
   /** Finish a sign-in that just returned to this page. Resolves to whether someone is signed in. */
@@ -305,48 +328,99 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       persistenceStopped = false;
       return true;
     }
-    if (params.has("error")) throw new Error(params.get("error") === "access_denied" ? "Sign-in was cancelled." : "Ditto could not sign you in. Try again.");
+    if (params.has("error")) {
+      const current = session();
+      if (deps.isStudio && current && !ownsBrowser(current.id)) {
+        tabOwner = null;
+        keep(null);
+      }
+      throw new Error(params.get("error") === "access_denied" ? "Sign-in was cancelled." : "Ditto could not sign you in. Try again.");
+    }
     const code = params.get("code"), age = Date.now() - (pending?.at ?? 0);
     if (!pending || !code || params.getAll("code").length !== 1 || params.getAll("state").length !== 1 || params.get("state") !== pending.state ||
-        (params.has("iss") && params.get("iss") !== API) || age < 0 || age > 600_000) throw new Error("That sign-in expired. Try again.");
-    const grant = await tokens({ grant_type: "authorization_code", code, redirect_uri: CALLBACK, code_verifier: pending.verifier })
-      .catch((error) => { throw refused(error) ? new Error("That sign-in expired. Try again.") : error instanceof DittoError ? new Error(AWAY) : error; });
-    const response = await doFetch()(API + "/userinfo", {
-      headers: { Authorization: "Bearer " + grant.token }, credentials: "omit", redirect: "error", cache: "no-store",
-      referrerPolicy: "no-referrer", signal: AbortSignal.timeout(30_000),
-    });
-    if (!response.ok) throw new DittoError(response.status);
-    const claims = await response.json() as { sub?: unknown };
-    if (typeof claims.sub !== "string" || !claims.sub) throw new Error("Unexpected answer from Ditto.");
-    const owner = readOwner();
-    const hadWork = owner !== null || hasStoredWork(deps.localStorage);
-    // A cross-tab sign-out may have evicted this tab while /userinfo was pending.
-    if (persistenceStopped) return false;
-    // Nobody is signed in until the last person's work is gone.
-    if (owner !== claims.sub) {
-      // Evict any open tabs belonging to the previous account BEFORE deleting IndexedDB and
-      // localStorage so they immediately close DB handles, cancel active runs, and cannot write
-      // stale data or issue authenticated requests while cleanup awaits.
-      notifyOtherTabs({ type: "owner", owner: claims.sub });
-      await forgetWork();
-      // Do not restore ownership if eviction happened during cleanup.
-      if (persistenceStopped) return false;
-      deps.localStorage?.setItem(ownerKey, claims.sub);
-      notifyOtherTabs({ type: "owner", owner: claims.sub });
+        (params.has("iss") && params.get("iss") !== API) || age < 0 || age > 600_000) {
+      const current = session();
+      if (deps.isStudio && current && !ownsBrowser(current.id)) {
+        tabOwner = null;
+        keep(null);
+      }
+      throw new Error("That sign-in expired. Try again.");
     }
-    if (persistenceStopped) return false;
-    tabOwner = claims.sub;
-    persistencePaused = false;
-    persistenceStopped = false;
-    setEnded(false);
-    keep({ ...grant, id: claims.sub, handle: DittoProfiles.fromUserInfo(claims) });
-    // If any prior account's work was present in storage (even if `omnisynth.owner` was missing),
-    // reload into a clean browsing context so nothing hydrated earlier can survive in memory.
-    if (owner !== claims.sub && hadWork && deps.reload) {
-      deps.reload();
-      await new Promise(() => {});
+    arriving = true;
+    arrivingOwner = null;
+    arrivingAborted = persistencePaused;
+    let switchStarted = false;
+    try {
+      const grant = await tokens({ grant_type: "authorization_code", code, redirect_uri: CALLBACK, code_verifier: pending.verifier })
+        .catch((error) => { throw refused(error) ? new Error("That sign-in expired. Try again.") : error instanceof DittoError ? new Error(AWAY) : error; });
+      if (persistenceStopped || persistencePaused || arrivingAborted) {
+        tabOwner = null;
+        keep(null);
+        return false;
+      }
+      const response = await doFetch()(API + "/userinfo", {
+        headers: { Authorization: "Bearer " + grant.token }, credentials: "omit", redirect: "error", cache: "no-store",
+        referrerPolicy: "no-referrer", signal: AbortSignal.timeout(30_000),
+      });
+      if (!response.ok) throw new DittoError(response.status);
+      const claims = await response.json() as { sub?: unknown };
+      if (typeof claims.sub !== "string" || !claims.sub) throw new Error("Unexpected answer from Ditto.");
+      arrivingOwner = claims.sub;
+      // A cross-tab sign-out, pause, or account switch may have occurred while /token or /userinfo was pending.
+      if (persistenceStopped || persistencePaused || arrivingAborted) {
+        tabOwner = null;
+        keep(null);
+        return false;
+      }
+      const owner = readOwner();
+      const hadWork = owner !== null || hasStoredWork(deps.localStorage);
+      // Nobody is signed in until the last person's work is gone.
+      if (owner !== claims.sub) {
+        // Evict any open tabs belonging to the previous account BEFORE deleting IndexedDB and
+        // localStorage so they immediately close DB handles, cancel active runs, and cannot write
+        // stale data or issue authenticated requests while cleanup awaits.
+        switchStarted = true;
+        notifyOtherTabs({ type: "owner", owner: claims.sub });
+        const wiped = await forgetWork(() => !persistenceStopped && !persistencePaused && !arrivingAborted);
+        // Do not restore ownership if sign-out, pause, or another account switch happened during cleanup.
+        if (!wiped || persistenceStopped || persistencePaused || arrivingAborted) {
+          tabOwner = null;
+          keep(null);
+          return false;
+        }
+        deps.localStorage?.setItem(ownerKey, claims.sub);
+        notifyOtherTabs({ type: "owner", owner: claims.sub });
+      }
+      if (persistenceStopped || persistencePaused || arrivingAborted) {
+        tabOwner = null;
+        keep(null);
+        return false;
+      }
+      tabOwner = claims.sub;
+      persistencePaused = false;
+      persistenceStopped = false;
+      setEnded(false);
+      keep({ ...grant, id: claims.sub, handle: DittoProfiles.fromUserInfo(claims) });
+      // If any prior account's work was present in storage (even if `omnisynth.owner` was missing),
+      // reload into a clean browsing context so nothing hydrated earlier can survive in memory.
+      if (owner !== claims.sub && hadWork && deps.reload) {
+        deps.reload();
+        await new Promise(() => {});
+      }
+      return true;
+    } catch (error) {
+      const current = session();
+      if (switchStarted || (deps.isStudio && current && !ownsBrowser(current.id))) {
+        tabOwner = null;
+        keep(null);
+        setEnded(false);
+      }
+      throw error;
+    } finally {
+      arriving = false;
+      arrivingOwner = null;
+      arrivingAborted = false;
     }
-    return true;
   }
 
   let refreshing: Promise<Session | null> | undefined;

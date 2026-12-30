@@ -24,6 +24,8 @@ import {
   userInternalOrigins,
   type CacheStats,
 } from "../samples.ts";
+import { isLoopbackIp } from "../../shared/net.ts";
+import { isLoopbackLiteralIp } from "../../shared/pinned-http.ts";
 import { PAGE_OUT, classifyRenderRoute, invokeRender, isAllowedRenderNavUrl, registerRenderPageToken, renderPageCsp, revokeRenderPageToken, sanitizedBrowserEnv, serve, type RenderPage } from "../browser.ts";
 
 test("every preset source fetches from a trusted host", () => {
@@ -100,6 +102,7 @@ test("isInternalIp covers IPv4 private/reserved and IPv6 loopback/ULA/link-local
     "169.254.169.254",
     "172.16.0.1",
     "172.31.255.254",
+    "192.88.99.1",
     "192.168.1.1",
     "198.18.0.1",
     "224.0.0.1",
@@ -116,6 +119,12 @@ test("isInternalIp covers IPv4 private/reserved and IPv6 loopback/ULA/link-local
     "64:ff9b:1::1",
     "2002:7f00:0001::1",
     "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+    "2001:10::1",
+    "2001:20::1",
+    "3fff::1",
+    "4000::1",
+    "5f00::1",
+    "8000::1",
     "fc00::1",
     "fd12:3456:789a::1",
     "fe80::1",
@@ -130,6 +139,17 @@ test("isInternalIp covers IPv4 private/reserved and IPv6 loopback/ULA/link-local
   // Fail closed on non-IP, empty, or non-canonical numeric strings.
   for (const invalid of ["", " ", "not-an-ip", "localhost", "127.1", "0177.0.0.1", "2130706433", "example.com"]) {
     assert.equal(isInternalIp(invalid), true, `non-IP ${JSON.stringify(invalid)} must fail closed`);
+  }
+  // Strict loopback classification (used by pinned-http localhost resolution):
+  // accepts canonical/expanded IPv4, IPv6, and IPv4-mapped/translated loopback, while
+  // rejecting malformed prefixes (`::ffff:127.evil`) and unspecified addresses (`0.0.0.0`, `::`).
+  for (const lo of ["127.0.0.1", "127.255.255.254", "::1", "[::1]", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1", "::ffff:7f00:1", "::ffff:0:127.0.0.1"]) {
+    assert.equal(isLoopbackIp(lo), true, `isLoopbackIp(${lo})`);
+    assert.equal(isLoopbackLiteralIp(lo), true, `isLoopbackLiteralIp(${lo})`);
+  }
+  for (const nonLo of ["", "0.0.0.0", "::", "::ffff:0.0.0.0", "::ffff:127.evil", "::ffff:127.0.0.999", "10.0.0.1", "1.1.1.1", "2606:4700:4700::1111"]) {
+    assert.equal(isLoopbackIp(nonLo), false, `isLoopbackIp(${nonLo})`);
+    assert.equal(isLoopbackLiteralIp(nonLo), false, `isLoopbackLiteralIp(${nonLo})`);
   }
 });
 

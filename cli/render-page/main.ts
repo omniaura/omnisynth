@@ -55,9 +55,13 @@ import {
   type GuardedStrudelHap,
   type SuperdoughSoundMapLike,
   captureStrudelSoundMapBaseline,
+  clearStrudelIrFetchPermits,
+  consumeStrudelIrFetch,
   createGlobalBaselineScrubber,
   hardenSuperdoughSoundMap,
+  installStrudelFetchGuard,
   installSuperdoughAudioNodeLifecycleGuards,
+  isStrudelHostFetchActive,
   lockSandboxBuiltins,
   lockdownStrudelPatternPrototype,
   lockdownStrudelScope,
@@ -67,6 +71,7 @@ import {
   resetStrudelSoundMapLoadQueue,
   sealFunctionObject,
   resetStrudelSoundMapToBaseline,
+  runWithStrudelHostFetch,
   sanitizeStrudelHapValue,
   wrapStrudelAliasBank,
   wrapStrudelSamples,
@@ -459,12 +464,16 @@ function abortCliEvalLoaderFetches(): void {
   resetStrudelSoundMapLoadQueue(webaudio.soundMap as SuperdoughSoundMapLike);
 }
 
+let hostAudioRenderActive = false;
+
 function resetCliEvalIsolation(): void {
   scopedListeners.resetEpoch();
   evalEpoch++;
   evalExecutionActive = false;
   evalActive = false;
+  hostAudioRenderActive = false;
   abortCliEvalLoaderFetches();
+  clearStrudelIrFetchPermits();
   resetStrudelCutGroups();
   drainCliEvalTimers();
   closeUntrustedCliContexts();
@@ -968,6 +977,28 @@ function init(): Promise<void> {
         /* ignore non-configurable host global */
       }
     }
+    try {
+      _ObjectDefineProperty(globalThis, "XMLHttpRequest", {
+        value: undefined,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    } catch {
+      /* ignore non-configurable host global */
+    }
+    // Restrict global `fetch` to host-initiated Superdough/soundfont audio loading during
+    // `renderVoices()` only (matching desktop `strudel/main.ts` so untrusted pattern code
+    // cannot issue raw `fetch()` calls during `evaluate()` or `queryArc()`).
+    installStrudelFetchGuard({
+      getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike,
+      baseHref: typeof location !== "undefined" ? location.href : undefined,
+      allowFetch: (href) =>
+        hostAudioRenderActive &&
+        !evalExecutionActive &&
+        inQueryArcDepth === 0 &&
+        (isStrudelHostFetchActive() || consumeStrudelIrFetch(href)),
+    });
     // Seal JS built-in constructors, prototypes (including String.prototype after miniAllStrings(),
     // Object/Array/Map/Set/WeakRef/Promise/Function/Number/RegExp/Math/JSON/Error/TypedArray),
     // and iterator prototypes before any untrusted Strudel code executes.
@@ -1388,6 +1419,7 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
   // Soundfont zones that do not decode are played from another font variant by render; say so here.
   if (fontChecks.size && !truncatedByEventCap) {
     evalActive = true;
+    hostAudioRenderActive = true;
     try {
       const ac = new _OfflineAudioContext(1, 128, 44100);
       for (const { name, note, n } of fontChecks.values()) {
@@ -1395,12 +1427,13 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
         const font = fonts[positiveIndex(n, fonts.length)];
         if (!font || note === undefined) continue;
         try {
-          await soundfonts.getFontBufferSource(font, { note }, ac);
+          await runWithStrudelHostFetch(() => soundfonts.getFontBufferSource(font, { note }, ac));
         } catch {
           warnings.push(`${name} note ${String(note)} does not decode in font variant n=${n} (${font}); render plays it from the next font variant (set .n() to choose one)`);
         }
       }
     } finally {
+      hostAudioRenderActive = false;
       evalActive = false;
     }
   }
@@ -1865,6 +1898,7 @@ const MAX_OFFLINE_RENDER_POLYPHONY = 512;
 async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { scheduled: number; stolen: number; skipped: number }> {
   _reseed?.(o.seed);
   evalActive = true;
+  hostAudioRenderActive = true;
   const duration = o.seconds + o.tail;
   const frames = _MathMax(1, _MathCeil(duration * o.sampleRate));
   const context = new _OfflineAudioContext(2, frames, o.sampleRate);
@@ -2068,6 +2102,8 @@ async function renderVoices(haps: Hap[], o: VoiceOptions): Promise<Rendered & { 
       /* ignore controller clear failure */
     }
     resetStrudelCutGroups();
+    clearStrudelIrFetchPermits();
+    hostAudioRenderActive = false;
     evalActive = false;
     activeRenderContext = null;
     activeVoiceHandleCapture = null;

@@ -9,7 +9,7 @@ import { projectHistory } from "./history";
 import { openProject, snapshot } from "./projects";
 import { openProjectFile } from "./songs";
 import { DEFAULT_VISUALS, store } from "../stores/app";
-import { mayPersistLocal, onStudioLeave } from "./site";
+import { mayPersistLocal, onStudioLeave, studio } from "./site";
 
 const sessionKey = "omnisynth.lastSession";
 // There was exactly one pre-upgrade desktop slot and one v1 transcript.
@@ -126,6 +126,9 @@ function newer(slot: string | null, file: OpenedProject): boolean {
 export async function resumeSession() {
   let readable = false;
   mayWrite = await bridge()?.projects.list().then((list) => list !== null, () => true) ?? false;
+  // If browser-studio sign-out/eviction happened before or during `projects.list()`, stop immediately
+  // so we never read another account's localStorage slot or open a project in an evicted tab.
+  if (studio && !mayPersistLocal()) return;
   connectAutosave();
   const last = localStorage.getItem(openKey);
   let file: OpenedProject | null = null;

@@ -20,7 +20,7 @@ bun.plugin({
     })),
 });
 
-const { assertExportBudget, assertNothingLost, checkMix, soundsMissing, fitAudioFrames, masterLatency, parseSongExport } = await import("../../electron/project-wave");
+const { assertExportBudget, assertNothingLost, checkMix, exportProjectWave, soundsMissing, fitAudioFrames, masterLatency, parseSongExport } = await import("../../electron/project-wave");
 
 const VALID_SONG = JSON.stringify({ version: 3, tracks: [] });
 const VALID_MIDI = new Uint8Array([0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 1, 0, 1, 1, 0xe0]);
@@ -149,7 +149,7 @@ test("a mix check that cannot make its folder leaves the next one free to run", 
   } finally { userData = "/tmp"; }
 });
 
-test("parseSongExport and checkMix reject projects exceeding 64 tracks", async () => {
+test("parseSongExport, checkMix, and exportProjectWave reject projects exceeding 64 tracks", async () => {
   const tooManyTracks = JSON.stringify({
     version: 3,
     tracks: Array.from({ length: 65 }, (_, i) => ({ id: `t${i}` })),
@@ -169,6 +169,10 @@ test("parseSongExport and checkMix reject projects exceeding 64 tracks", async (
   );
   await assert.rejects(
     () => checkMix({} as never, { song: tooManyTracks, engine: "tone", seconds: 4 }),
+    /at most 64 tracks/,
+  );
+  await assert.rejects(
+    () => exportProjectWave({} as never, tooManyTracks, 4),
     /at most 64 tracks/,
   );
 });

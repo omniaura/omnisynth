@@ -46,6 +46,7 @@ const _ObjectKeys = Object.keys;
 const _Map = Map;
 const _MapGet = Map.prototype.get;
 const _MapSet = Map.prototype.set;
+const _MapDelete = Map.prototype.delete;
 const _MapClear = Map.prototype.clear;
 const _SetClear = Set.prototype.clear;
 const _SetSizeGet = _ObjectGetOwnPropertyDescriptor(Set.prototype, "size")?.get;
@@ -77,6 +78,7 @@ const _RequestUrlGet = _Request ? _ObjectGetOwnPropertyDescriptor(_Request.proto
 const _RequestMethodGet = _Request ? _ObjectGetOwnPropertyDescriptor(_Request.prototype, "method")?.get : undefined;
 const _RequestCredentialsGet = _Request ? _ObjectGetOwnPropertyDescriptor(_Request.prototype, "credentials")?.get : undefined;
 const _AbortSignal = typeof AbortSignal === "function" ? AbortSignal : null;
+const _Promise = Promise;
 const _PromiseResolve = Promise.resolve.bind(Promise);
 const _PromiseThen = Promise.prototype.then;
 const _fetch = typeof fetch === "function" ? fetch.bind(globalThis) : null;
@@ -3219,7 +3221,9 @@ function sanitizeSoundMapEntry(
   }
   const curHapOpts = getHapOptions();
   const wantVoiceCapture =
-    typeof curHapOpts?.onVoiceHandle === "function" || typeof curHapOpts?.beforeVoiceTrigger === "function";
+    typeof curHapOpts?.onVoiceHandle === "function" ||
+    typeof curHapOpts?.beforeVoiceTrigger === "function" ||
+    typeof curHapOpts?.getSoundMap === "function";
   const isSampleEntry = Boolean(
     entryData && typeof entryData === "object" && (entryData.samples !== undefined || entryType === "sample"),
   );
@@ -3618,7 +3622,15 @@ function sanitizeSoundMapEntry(
         };
         let res: unknown;
         try {
-          res = _ReflectApply(orig, this, [t, safeVal, wrappedOnEnded, cps]);
+          if (safeVal && typeof safeVal === "object") {
+            authorizeStrudelHapIrFetches(safeVal as Record<string, unknown>, curOpts?.getSoundMap?.());
+          }
+          strudelHostFetchDepth++;
+          try {
+            res = _ReflectApply(orig, this, [t, safeVal, wrappedOnEnded, cps]);
+          } finally {
+            strudelHostFetchDepth--;
+          }
         } catch (err) {
           releaseWavetableTrigger();
           finishAdmission();
@@ -6987,6 +6999,129 @@ export function installSuperdoughAudioNodeLifecycleGuards(
 
 const BUILTIN_SOUNDFONT_ORIGIN = "https://felixroos.github.io";
 const BUILTIN_SOUNDFONT_PATH_RE = /^\/webaudiofontdata\/sound\/[A-Za-z0-9_.-]+\.js$/;
+const MAX_STRUDEL_IR_FETCH_PERMITS = 64;
+
+let strudelHostFetchDepth = 0;
+const strudelIrFetchPermits = new _Map<string, number>();
+
+/** True while executing synchronously inside a host-wrapped Superdough `soundMap` trigger. */
+export function isStrudelHostFetchActive(): boolean {
+  return strudelHostFetchDepth > 0;
+}
+
+/** Run a synchronous host callback with the internal Strudel fetch scope active. */
+export function runWithStrudelHostFetch<T>(fn: () => T): T {
+  strudelHostFetchDepth++;
+  try {
+    return fn();
+  } finally {
+    strudelHostFetchDepth--;
+  }
+}
+
+/** Clear any queued one-shot reverb IR fetch permits (invoked on evaluation reset/stop). */
+export function clearStrudelIrFetchPermits(): void {
+  _ReflectApply(_MapClear, strudelIrFetchPermits, []);
+}
+
+/** Consume a one-shot reverb IR fetch permit previously authorized for a sanitized hap. */
+export function consumeStrudelIrFetch(href: string): boolean {
+  const count = _ReflectApply(_MapGet, strudelIrFetchPermits, [href]) as number | undefined;
+  if (!count || count <= 0) return false;
+  if (count <= 1) _ReflectApply(_MapDelete, strudelIrFetchPermits, [href]);
+  else _ReflectApply(_MapSet, strudelIrFetchPermits, [href, count - 1]);
+  return true;
+}
+
+function collectSoundMapCollectionHrefs(raw: unknown, out: string[], baseHref?: string): void {
+  const pushUrl = (candidate: unknown): void => {
+    if (typeof candidate !== "string" || !candidate || out.length >= MAX_STRUDEL_IR_FETCH_PERMITS) return;
+    const direct = urlHrefOf(candidate, baseHref);
+    if (direct) out[out.length] = direct;
+    const hashEncoded = _ReflectApply(_StringReplace, candidate, ["#", "%23"]) as string;
+    if (hashEncoded !== candidate && out.length < MAX_STRUDEL_IR_FETCH_PERMITS) {
+      const encoded = urlHrefOf(hashEncoded, baseHref);
+      if (encoded && encoded !== direct) out[out.length] = encoded;
+    }
+  };
+  if (typeof raw === "string") {
+    pushUrl(raw);
+    return;
+  }
+  if (_ArrayIsArray(raw)) {
+    for (let i = 0; i < raw.length && out.length < MAX_STRUDEL_IR_FETCH_PERMITS; i++) pushUrl(raw[i]);
+    return;
+  }
+  if (raw && typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    const keys = _ObjectKeys(rec);
+    for (let i = 0; i < keys.length && out.length < MAX_STRUDEL_IR_FETCH_PERMITS; i++) {
+      const k = keys[i];
+      if (_ReflectApply(_SetHas, UNSAFE_OBJECT_KEYS, [k])) continue;
+      const v = rec[k];
+      if (typeof v === "string") pushUrl(v);
+      else if (_ArrayIsArray(v)) {
+        for (let j = 0; j < v.length && out.length < MAX_STRUDEL_IR_FETCH_PERMITS; j++) pushUrl(v[j]);
+      }
+    }
+  }
+}
+
+function authorizeIrSoundKey(
+  irKey: unknown,
+  soundMap: SuperdoughSoundMapLike | null | undefined,
+  baseHref?: string,
+): void {
+  if (typeof irKey !== "string" || !irKey || !soundMap || typeof soundMap.get !== "function") return;
+  const map = soundMap.get();
+  if (!map || typeof map !== "object") return;
+  const lowerKey = _ReflectApply(_StringToLowerCase, irKey, []) as string;
+  const entry = _ObjectHasOwn(map, irKey)
+    ? map[irKey]
+    : _ObjectHasOwn(map, lowerKey)
+      ? map[lowerKey]
+      : undefined;
+  const data =
+    entry && typeof entry === "object"
+      ? ((entry as { data?: Record<string, unknown> }).data as Record<string, unknown> | undefined)
+      : undefined;
+  if (!data || typeof data !== "object" || data.samples === undefined) return;
+  const urls: string[] = [];
+  collectSoundMapCollectionHrefs(data.samples, urls, baseHref);
+  for (let i = 0; i < urls.length; i++) {
+    const href = urls[i];
+    const existing = _ReflectApply(_MapGet, strudelIrFetchPermits, [href]) as number | undefined;
+    if (existing !== undefined) {
+      _ReflectApply(_MapSet, strudelIrFetchPermits, [href, _MathMin(existing + 1, 16)]);
+    } else if (strudelIrFetchPermits.size < MAX_STRUDEL_IR_FETCH_PERMITS) {
+      _ReflectApply(_MapSet, strudelIrFetchPermits, [href, 1]);
+    }
+  }
+}
+
+function authorizeStrudelHapIrFetches(
+  safeVal: Record<string, unknown>,
+  soundMap: SuperdoughSoundMapLike | null | undefined,
+): void {
+  if (!soundMap) return;
+  const baseHref = typeof location !== "undefined" ? location.href : undefined;
+  const topRoom = _Number(safeVal.room);
+  if (_isFinite(topRoom) && topRoom > 0 && typeof safeVal.ir === "string") {
+    authorizeIrSoundKey(safeVal.ir, soundMap, baseHref);
+  }
+  const fxList = safeVal.FX;
+  if (_ArrayIsArray(fxList)) {
+    for (let i = 0; i < fxList.length && i < MAX_STRUDEL_FX_CHAIN; i++) {
+      const fx = fxList[i];
+      if (!fx || typeof fx !== "object") continue;
+      const fxRec = fx as Record<string, unknown>;
+      const fxRoom = _Number(fxRec.room);
+      if (_isFinite(fxRoom) && fxRoom > 0 && typeof fxRec.ir === "string") {
+        authorizeIrSoundKey(fxRec.ir, soundMap, baseHref);
+      }
+    }
+  }
+}
 
 function urlHrefOf(raw: string, baseHref?: string): string | null {
   if (!_URL || typeof raw !== "string" || !raw) return null;
@@ -7032,13 +7167,15 @@ function soundMapCollectionContainsHref(raw: unknown, targetHref: string, baseHr
 }
 
 /**
- * Verify that a desktop Strudel `fetch()` URL is either same-origin, a built-in
+ * Verify that a desktop Strudel or CLI render-host `fetch()` URL is either same-origin
+ * (optionally constrained to a path prefix such as `/strudel/`), a built-in
  * `@strudel/soundfonts` preset, or an exact sample/wavetable URL registered in `soundMap`.
  */
 export function isAllowedStrudelFetchUrl(
   rawUrl: string,
   soundMap: SuperdoughSoundMapLike | null | undefined,
   baseHref?: string,
+  opts?: { allowedSameOriginPrefix?: string },
 ): boolean {
   if (!_URL || typeof rawUrl !== "string" || !rawUrl || rawUrl.length > MAX_SAMPLE_URL_LENGTH) return false;
   let parsed: URL;
@@ -7059,7 +7196,12 @@ export function isAllowedStrudelFetchUrl(
     try {
       const baseParsed = new _URL(baseHref);
       const baseOrigin = _URLOriginGet ? _String(_ReflectApply(_URLOriginGet, baseParsed, [])) : baseParsed.origin;
-      if (baseOrigin && baseOrigin !== "null" && origin === baseOrigin) return true;
+      if (baseOrigin && baseOrigin !== "null" && origin === baseOrigin) {
+        const prefix = opts?.allowedSameOriginPrefix;
+        if (!prefix || (_ReflectApply(_StringStartsWith, pathname, [prefix]) as boolean)) {
+          return true;
+        }
+      }
     } catch {
       /* ignore malformed baseHref */
     }
@@ -7093,14 +7235,20 @@ export function isAllowedStrudelFetchUrl(
 }
 
 /**
- * Wrap `target.fetch` in desktop Strudel frames so untrusted Strudel code cannot issue raw
- * arbitrary HTTPS `fetch()` requests bypassing `samples()` validation, while Superdough sample
+ * Wrap `target.fetch` in desktop Strudel frames and CLI render hosts so untrusted Strudel code
+ * cannot issue raw arbitrary HTTPS `fetch()` requests bypassing `samples()` validation (including
+ * for URLs registered inline via `samples({ k: "https://..." })`), while Superdough sample
  * buffers, wavetables, built-in soundfonts, and same-origin assets continue working.
  */
 export function installStrudelFetchGuard(opts: {
   target?: Record<string, unknown>;
   getSoundMap: () => SuperdoughSoundMapLike | null | undefined;
   baseHref?: string;
+  allowedSameOriginPrefix?: string;
+  /** Optional host-scope predicate required before permitting `fetch(href)` (blocks direct untrusted calls). */
+  allowFetch?: (href: string) => boolean;
+  onFetchStart?: () => void;
+  onFetchEnd?: () => void;
 }): void {
   const target = (opts.target ?? globalThis) as Record<string, unknown>;
   const desc = _ObjectGetOwnPropertyDescriptor(target, "fetch");
@@ -7111,7 +7259,7 @@ export function installStrudelFetchGuard(opts: {
   const origFetch = rawFetch as (input: unknown, init?: unknown) => Promise<Response>;
 
   const rejectFetch = (message: string): Promise<never> =>
-    new Promise<never>((_, reject) => reject(new _TypeError(message)));
+    new _Promise<never>((_, reject) => reject(new _TypeError(message)));
 
   const guardedFetch = function (this: unknown, input: unknown, init?: unknown): Promise<Response> {
     let rawUrl: string;
@@ -7121,7 +7269,11 @@ export function installStrudelFetchGuard(opts: {
     if (typeof input === "string") {
       rawUrl = input;
     } else if (_URL && input instanceof _URL) {
-      rawUrl = _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, input, [])) : _String(input);
+      try {
+        rawUrl = _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, input, [])) : _String(input);
+      } catch {
+        return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
+      }
     } else if (_Request && input instanceof _Request) {
       isRequestInput = true;
       try {
@@ -7175,18 +7327,50 @@ export function installStrudelFetchGuard(opts: {
       return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
     }
     const baseHref = opts.baseHref ?? (typeof location !== "undefined" ? location.href : undefined);
-    if (!isAllowedStrudelFetchUrl(rawUrl, opts.getSoundMap(), baseHref)) {
+    const resolvedHref = urlHrefOf(rawUrl, baseHref);
+    if (
+      !resolvedHref ||
+      !isAllowedStrudelFetchUrl(rawUrl, opts.getSoundMap(), baseHref, {
+        allowedSameOriginPrefix: opts.allowedSameOriginPrefix,
+      })
+    ) {
       return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
     }
-    if (init === undefined && !isRequestInput) {
-      return _ReflectApply(origFetch, target, [rawUrl]) as Promise<Response>;
+    if (opts.allowFetch && !opts.allowFetch(resolvedHref)) {
+      return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
     }
-    const safeInit: RequestInit = {
-      method: method === "head" ? "HEAD" : "GET",
-      credentials,
-      ...(safeSignal ? { signal: safeSignal } : {}),
-    };
-    return _ReflectApply(origFetch, target, [rawUrl, safeInit]) as Promise<Response>;
+    opts.onFetchStart?.();
+    let p: Promise<Response>;
+    try {
+      if (init === undefined && !isRequestInput) {
+        p = _ReflectApply(origFetch, target, [rawUrl]) as Promise<Response>;
+      } else {
+        const safeInit: RequestInit = {
+          method: method === "head" ? "HEAD" : "GET",
+          credentials,
+          ...(safeSignal ? { signal: safeSignal } : {}),
+        };
+        p = _ReflectApply(origFetch, target, [rawUrl, safeInit]) as Promise<Response>;
+      }
+    } catch (err) {
+      opts.onFetchEnd?.();
+      throw err;
+    }
+    if (opts.onFetchEnd) {
+      const done = opts.onFetchEnd;
+      let finished = false;
+      const once = () => {
+        if (finished) return;
+        finished = true;
+        done();
+      };
+      try {
+        _ReflectApply(_PromiseThen, p, [once, once]);
+      } catch {
+        once();
+      }
+    }
+    return p;
   };
 
   _ObjectDefineProperty(target, "fetch", {

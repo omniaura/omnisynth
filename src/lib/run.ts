@@ -108,13 +108,18 @@ export function resolveModel(stage: "perceive" | "orchestrate", tier: Tier = sto
 
 /** A new project where the person asked for music rather than a question. */
 export function wantsStarter(prompt: string): boolean {
-  return store.mode() === "simple" && engine.tracks.size === 0 && engine.deck.tracks.length === 0 && strudel.selected() === "tone"
+  return store.mode() === "simple"
+    && engine.tracks.size === 0
+    && engine.deck.tracks.length === 0
+    && strudel.selected() === "tone"
+    && store.visualsDraft() === null
+    && !strudel.isUntrustedDraft()
     && !/\?\s*$|^\s*(?:how|what|why|who|when|where|which|is|are|does|do\s+(?:you|i|we|they|he|she|it)\b|explain)\b/i.test(prompt);
 }
 
 /** Nothing of the artist's own is in the project yet, so whatever this run makes is a new song. */
 export function isBlankProject(): boolean {
-  if (engine.deck.tracks.length) return false;
+  if (engine.deck.tracks.length || store.visualsDraft() !== null || strudel.isUntrustedDraft()) return false;
   return strudel.selected() === "strudel" ? strudel.code().trim() === DEFAULT_STRUDEL.trim() : engine.tracks.size === 0;
 }
 

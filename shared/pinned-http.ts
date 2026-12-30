@@ -18,6 +18,7 @@ import { validateServiceBaseUrl } from "./http.ts";
 import {
   isInternalHost,
   isInternalIp,
+  isLoopbackIp,
   maxWireBytesForEncoding,
   parseResponseContentEncoding,
   readBoundedIncomingBody,
@@ -41,11 +42,7 @@ function isExplicitLoopbackHost(host: string): boolean {
 }
 
 export function isLoopbackLiteralIp(ip: string): boolean {
-  const bare = ip.trim().replace(/^\[|\]$/g, "").toLowerCase();
-  if (bare === "::1" || bare === "0:0:0:0:0:0:0:1") return true;
-  if (/^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(bare)) return true;
-  if (bare.startsWith("::ffff:127.")) return true;
-  return false;
+  return isLoopbackIp(ip);
 }
 
 /**

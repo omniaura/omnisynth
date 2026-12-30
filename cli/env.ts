@@ -90,16 +90,15 @@ function accountHome(): string {
   }
 }
 
-/** Where winget, Chocolatey, Scoop, npm and manual installs put ffmpeg and heyditto on Windows. */
+/** Where winget, Scoop, npm and manual installs put ffmpeg and heyditto on Windows. */
 export function windowsTrustedBinaryDirs(home = accountHome()): { dirs: string[]; realPrefixes: string[] } {
   const local = join(home, "AppData", "Local");
   const scoop = join(home, "scoop");
   const npm = join(home, "AppData", "Roaming", "npm");
-  const chocolatey = "C:\\ProgramData\\chocolatey";
   const ffmpeg = "C:\\Program Files\\ffmpeg";
   return {
-    dirs: [join(local, "Microsoft", "WinGet", "Links"), join(chocolatey, "bin"), join(scoop, "shims"), join(ffmpeg, "bin"), npm],
-    realPrefixes: [join(local, "Microsoft", "WinGet"), chocolatey, scoop, ffmpeg, npm],
+    dirs: [join(local, "Microsoft", "WinGet", "Links"), join(scoop, "shims"), join(ffmpeg, "bin"), npm],
+    realPrefixes: [join(local, "Microsoft", "WinGet"), scoop, ffmpeg, npm],
   };
 }
 
@@ -321,27 +320,30 @@ export function resolveTrustedCliBinary(
     const dirs = opts.trustedDirs ?? windows?.dirs ?? TRUSTED_PACKAGED_BIN_DIRS;
     const rawRealPrefixes = opts.trustedRealPrefixes ?? windows?.realPrefixes ?? TRUSTED_PACKAGED_REAL_PREFIXES;
     const names = windows ? [`${binaryName}.exe`, `${binaryName}.cmd`] : [binaryName];
+    const fold = process.platform === "win32" || process.platform === "darwin";
     const realPrefixes = rawRealPrefixes.map((prefix) => {
       let resolved = prefix;
       try {
-        resolved = realpathSync(prefix);
+        resolved = realPathCanonical(prefix);
       } catch {
         /* directory may not exist on this host */
       }
-      return resolved.endsWith(sep) ? resolved : `${resolved}${sep}`;
+      const norm = fold ? resolved.toLowerCase() : resolved;
+      return norm.endsWith(sep) ? norm : `${norm}${sep}`;
     });
     for (const candidate of dirs.flatMap((dir) => names.map((name) => join(dir, name)))) {
       if (!isTrustedBinaryDirectory(dirname(candidate))) continue;
       if (!isExecutableRegularFile(candidate, { rejectGroupWritable: true })) continue;
       let canonical: string;
       try {
-        canonical = realpathSync(candidate);
+        canonical = realPathCanonical(candidate);
       } catch {
         continue;
       }
       if (!isTrustedBinaryDirectory(dirname(canonical))) continue;
       if (!isExecutableRegularFile(canonical, { rejectGroupWritable: true })) continue;
-      if (realPrefixes.some((normalized) => canonical.startsWith(normalized))) return candidate;
+      const normCanon = fold ? canonical.toLowerCase() : canonical;
+      if (realPrefixes.some((normalized) => normCanon.startsWith(normalized))) return candidate;
     }
     return null;
   }

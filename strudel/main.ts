@@ -25,11 +25,14 @@ import {
   type StrudelVoiceTriggerMeta,
   type SuperdoughSoundMapLike,
   captureStrudelSoundMapBaseline,
+  clearStrudelIrFetchPermits,
+  consumeStrudelIrFetch,
   countStrudelPeriodicWaveHarmonics,
   createGlobalBaselineScrubber,
   hardenSuperdoughSoundMap,
   installSuperdoughAudioNodeLifecycleGuards,
   installStrudelFetchGuard,
+  isStrudelHostFetchActive,
   lockSandboxBuiltins,
   lockdownStrudelScope,
   materializeGuardedStrudelHaps,
@@ -258,6 +261,9 @@ let evalEpoch = 0;
 let activeEvalEpoch = 0;
 let settlingEvalEpoch: number | null = null;
 let frameStopped = false;
+let inUntrustedTimerDepth = 0;
+let inFlightHostFetches = 0;
+let poisonedLoadCache = false;
 let hostAudioContext: BaseAudioContext | null = null;
 const hostAudioContextReleases = new _Map<AudioContext, () => void>();
 let trackUntrustedAudioContexts = false;
@@ -1313,6 +1319,12 @@ function clearEvalEffects(mode: "all" | "prior-only" = "all"): void {
   scopedListeners.resetEpoch();
   if (!startSoundActive) detachStartSoundButton();
   abortEvalLoaderFetches();
+  clearStrudelIrFetchPermits();
+  if (inFlightHostFetches > 0) {
+    // An in-flight Superdough/soundfont fetch will be orphaned by `evalEpoch++`, leaving
+    // module-scoped `loadCache[url]` stuck as a never-resolving Promise until iframe reset.
+    poisonedLoadCache = true;
+  }
   graphicsGuards.revokeTrackedBlobUrls();
   if (mode === "all") {
     settlingEvalEpoch = null;
@@ -1403,7 +1415,12 @@ function installEvalTimers(): void {
         const isSettling = ownerEpoch === settlingEvalEpoch && activeEvalTicket === null;
         if (ownerEpoch !== evalEpoch && !isSettling) return;
         try {
-          _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
+          inUntrustedTimerDepth++;
+          try {
+            _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
+          } finally {
+            inUntrustedTimerDepth--;
+          }
         } finally {
           if (isSettling) {
             scopedListeners.resetEpoch();
@@ -1463,7 +1480,12 @@ function installEvalTimers(): void {
           _clearInterval(handle as number);
           return;
         }
-        _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
+        inUntrustedTimerDepth++;
+        try {
+          _ReflectApply(cb as (...a: unknown[]) => unknown, undefined, rest);
+        } finally {
+          inUntrustedTimerDepth--;
+        }
       }, safeDelay);
     } finally {
       pendingEvalIntervals--;
@@ -1499,7 +1521,12 @@ function installEvalTimers(): void {
         handle = _requestAnimationFrame((ts: number) => {
           _ReflectApply(_MapDelete, evalRafs, [handle]);
           if (ownerEpoch !== evalEpoch) return;
-          _ReflectApply(cb as (t: number) => unknown, undefined, [ts]);
+          inUntrustedTimerDepth++;
+          try {
+            _ReflectApply(cb as (t: number) => unknown, undefined, [ts]);
+          } finally {
+            inUntrustedTimerDepth--;
+          }
         });
       } finally {
         pendingEvalRafs--;
@@ -1723,6 +1750,18 @@ const initialization = initializationRaw.then(async (repl) => {
     installStrudelFetchGuard({
       getSoundMap: () => capturedSoundMap,
       baseHref: typeof location !== "undefined" ? location.href : undefined,
+      allowedSameOriginPrefix: "/strudel/",
+      allowFetch: (href) =>
+        evalInFlight === 0 &&
+        inQueryArcDepth === 0 &&
+        inUntrustedTimerDepth === 0 &&
+        (isStrudelHostFetchActive() || consumeStrudelIrFetch(href)),
+      onFetchStart: () => {
+        inFlightHostFetches++;
+      },
+      onFetchEnd: () => {
+        inFlightHostFetches = _MathMax(0, inFlightHostFetches - 1);
+      },
     });
   }
   installReusedFrameAsyncGuards({
@@ -1730,6 +1769,9 @@ const initialization = initializationRaw.then(async (repl) => {
     getEpoch: () => evalEpoch,
     isActive: isFrameActive,
     scopeFetch: true,
+    onStaleFetch: () => {
+      poisonedLoadCache = true;
+    },
   });
   // Seal JS built-in constructors, prototypes (including String.prototype after initStrudel's
   // miniAllStrings(), Object/Array/Map/Set/WeakRef/Promise/Function/Number/RegExp/Math/JSON/Error/TypedArray),
@@ -2015,6 +2057,9 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       if (globalScrubCorrupted) {
         throw new PatternSafetyError("Strudel sandbox globals could not be restored; frame reset required.");
       }
+      if (poisonedLoadCache) {
+        throw new PatternSafetyError("Strudel sample cache was interrupted by a reset; frame reset required.");
+      }
       error = null;
       frameStopped = false;
       // Stop any running scheduler, clear timers/listeners from earlier evaluations, reset global
@@ -2091,6 +2136,9 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       }
       if (globalScrubCorrupted) {
         throw new PatternSafetyError("Strudel sandbox globals could not be restored; frame reset required.");
+      }
+      if (poisonedLoadCache) {
+        throw new PatternSafetyError("Strudel sample cache was interrupted by a reset; frame reset required.");
       }
       if (allowBudgetReset === true && preEvalBudgetHigh) {
         throw new PatternSafetyError("Strudel audio budget exhausted by prior evaluation; frame reset required.");
@@ -2202,7 +2250,10 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       audioBudget.liveSamples() >= _MathFloor(audioBudget.maxSamples * 0.85) ||
       (_ReflectApply(_StringIndexOf, failure, ["exceeds maximum audio sample budget"]) as number) >= 0;
     const resetRequired =
-      (value instanceof PatternSafetyError && evalInFlight > 0) || globalScrubCorrupted || audioBudgetExhausted
+      (value instanceof PatternSafetyError && evalInFlight > 0) ||
+      globalScrubCorrupted ||
+      poisonedLoadCache ||
+      audioBudgetExhausted
         ? true
         : undefined;
     message({

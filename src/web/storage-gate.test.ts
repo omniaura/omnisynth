@@ -12,13 +12,13 @@ function installMemoryLocalStorage(seed: Record<string, string> = {}) {
     key: (index: number) => [...data.keys()][index] ?? null,
     get length() { return data.size; },
   };
-  const previous = (globalThis as { localStorage?: unknown }).localStorage;
-  (globalThis as { localStorage?: unknown }).localStorage = storage;
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { value: storage, configurable: true, writable: true });
   return {
     data,
     restore: () => {
-      if (previous === undefined) delete (globalThis as { localStorage?: unknown }).localStorage;
-      else (globalThis as { localStorage?: unknown }).localStorage = previous;
+      if (previous) Object.defineProperty(globalThis, "localStorage", previous);
+      else delete (globalThis as { localStorage?: unknown }).localStorage;
     },
   };
 }

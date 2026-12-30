@@ -4,8 +4,8 @@ import { chat, listModels, setBrowserKey } from "./client";
 
 test("chat() redacts the request's original token even when cleared or rotated before the response fails", async () => {
   const realFetch = globalThis.fetch;
-  const realWindow = (globalThis as { window?: unknown }).window;
-  (globalThis as { window?: unknown }).window = {};
+  const realWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { value: {}, configurable: true, writable: true });
   const original = "sk-or-v1-" + "originalSecretTokenValue123456";
   const rotated = "sk-or-v1-" + "rotatedSecretTokenValue987654";
 
@@ -44,15 +44,15 @@ test("chat() redacts the request's original token even when cleared or rotated b
   } finally {
     setBrowserKey("openrouter", "");
     globalThis.fetch = realFetch;
-    if (realWindow === undefined) delete (globalThis as { window?: unknown }).window;
-    else (globalThis as { window?: unknown }).window = realWindow;
+    if (realWindow) Object.defineProperty(globalThis, "window", realWindow);
+    else delete (globalThis as { window?: unknown }).window;
   }
 });
 
 test("listModels() redacts the request's original token even when cleared mid-flight", async () => {
   const realFetch = globalThis.fetch;
-  const realWindow = (globalThis as { window?: unknown }).window;
-  (globalThis as { window?: unknown }).window = {};
+  const realWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  Object.defineProperty(globalThis, "window", { value: {}, configurable: true, writable: true });
   const original = "tok-ditto-" + "modelsOriginalSecretValue123456";
 
   try {
@@ -73,7 +73,7 @@ test("listModels() redacts the request's original token even when cleared mid-fl
   } finally {
     setBrowserKey("ditto", "");
     globalThis.fetch = realFetch;
-    if (realWindow === undefined) delete (globalThis as { window?: unknown }).window;
-    else (globalThis as { window?: unknown }).window = realWindow;
+    if (realWindow) Object.defineProperty(globalThis, "window", realWindow);
+    else delete (globalThis as { window?: unknown }).window;
   }
 });

@@ -9,9 +9,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
 import { EXPORT_RATE, MAX_EXPORT_SECONDS, PLAY_DELAY_SECONDS } from "../shared/audio-track.ts";
-import { describeMaster, MASTER_CEILING_DB, masterParts, moveFor, songForMaster, type MasterPart, type MasterSettings } from "../shared/mastering.ts";
+import { describeMaster, MASTER_CEILING_DB, MAX_MASTER_VOICES, masterParts, moveFor, songForMaster, type MasterPart, type MasterSettings } from "../shared/mastering.ts";
 import { masterLatency, RING_SECONDS, withEnding } from "../shared/song-ending.ts";
-import { decodeAudioFile } from "./analyze.ts";
+import { decodeAudioFile, decodedPcmBytes, maxDecodedBytes } from "./analyze.ts";
 import { openRenderHost, type RenderHost } from "./browser.ts";
 import { applyGain, integratedLoudness, round } from "./dsp.ts";
 import { applyEq, master, normalizeForExport, type EqBand } from "./master.ts";
@@ -179,18 +179,44 @@ export function assertValidMasterSong(source: SongFile): void {
 export async function masterSong(source: SongFile, options: SongMasterOptions): Promise<{ channels: Float32Array[]; before?: Float32Array[]; sampleRate: number; parts: MasterPart[]; report: SongMasterReport }> {
   assertValidMasterSong(source);
   const { settings, voices = [], log = () => {} } = options;
+  if (voices.length > MAX_MASTER_VOICES) {
+    throw new Error(`too many voice recordings (maximum ${MAX_MASTER_VOICES})`);
+  }
+  const pcmBudget = maxDecodedBytes();
+  let voiceBytes = 0;
+  for (const voice of voices) {
+    voiceBytes += decodedPcmBytes(voice.channels);
+    if (voiceBytes > pcmBudget) {
+      throw new Error(`decoded voice audio exceeds maximum budget (${Math.max(1, Math.round(pcmBudget / (1024 * 1024)))} MiB)`);
+    }
+  }
   const sampleRate = EXPORT_RATE;
   const ended = options.seconds === undefined ? withEnding(source, 0) : source;
   const seconds = options.seconds ?? Math.min(MAX_EXPORT_SECONDS, songLength(source, 16).seconds + (ended === source ? 0 : RING_SECONDS));
   if (!(seconds > 0) || seconds > MAX_EXPORT_SECONDS) throw new Error("Songs up to 15 minutes can be mastered.");
   const fade = options.fade ?? (ended === source ? 0.05 : 1);
   const frames = Math.round(seconds * sampleRate);
+  const fittedStereoBytes = frames * 2 * Float32Array.BYTES_PER_ELEMENT;
+  let retainedPcmBytes = voiceBytes;
+  const reservePcm = (bytes: number): number => {
+    const remaining = pcmBudget - retainedPcmBytes;
+    if (bytes > remaining) {
+      throw new Error(`decoded audio exceeds maximum budget (${Math.max(1, Math.round(pcmBudget / (1024 * 1024)))} MiB)`);
+    }
+    return remaining;
+  };
   const { song, hits, punch } = songForMaster(ended, settings);
   const parts = masterParts(source, voices);
   const scratch = mkdtempSync(join(tmpdir(), "omnisynth-master-"));
   let host: RenderHost | undefined;
-  const render = async (what: SongFile, name: string): Promise<Float32Array[]> => {
-    if (!what.tracks.some((track) => !(track as { muted?: boolean }).muted)) return fit([], frames);
+  const render = async (what: SongFile, name: string, opts: { retain?: boolean } = {}): Promise<Float32Array[]> => {
+    const retain = opts.retain ?? true;
+    const remaining = reservePcm(fittedStereoBytes);
+    if (!what.tracks.some((track) => !(track as { muted?: boolean }).muted)) {
+      const silent = fit([], frames);
+      if (retain) retainedPcmBytes += decodedPcmBytes(silent);
+      return silent;
+    }
     host ??= await openRenderHost({ seed: 11, offline: options.offline, log });
     const file = join(scratch, `${name}.wav`);
     const made = await renderInput({ kind: "tone", song: what, source: name }, { host, out: file, seconds, start: PLAY_DELAY_SECONDS + masterLatency(what), sampleRate, bitDepth: 32, seed: 11, offline: options.offline });
@@ -202,7 +228,9 @@ export async function masterSong(source: SongFile, options: SongMasterOptions): 
       throw new Error(`This song is too big to master in one go: ${made.skippedVoices} notes would be missing${shown ? ` (${shown})` : ""}. Nothing was saved. Remove a reverb or a busy part, or shorten the song, then try again.`);
     }
     if (made.cache.failures.length) throw new Error("Some sounds in this song could not be loaded, so nothing was saved.");
-    return fit(decodeAudioFile(file, { mode: "normalize" }).channels, frames);
+    const fitted = fit(decodeAudioFile(file, { mode: "normalize", maxBytes: remaining }).channels, frames);
+    if (retain) retainedPcmBytes += decodedPcmBytes(fitted);
+    return fitted;
   };
   try {
     const changes = describeMaster(settings, parts);
@@ -210,13 +238,19 @@ export async function masterSong(source: SongFile, options: SongMasterOptions): 
     const mix = await render(song, "song");
     let before: Float32Array[] | undefined;
     if (options.before) {
-      before = song.tracks.some((track, i) => track !== ended.tracks[i]) ? await render(ended, "before") : mix.map((channel) => channel.slice());
+      if (song.tracks.some((track, i) => track !== ended.tracks[i])) {
+        before = await render(ended, "before");
+      } else {
+        reservePcm(fittedStereoBytes);
+        before = mix.map((channel) => channel.slice());
+        retainedPcmBytes += decodedPcmBytes(before);
+      }
       for (const voice of voices) addInto(before, voice.channels);
       fadeEnd(before, sampleRate, fade);
     }
     if (hits) {
       log("sharpening the hits…");
-      addInto(mix, hitLift(await render(hits, "hits"), sampleRate, punch));
+      addInto(mix, hitLift(await render(hits, "hits", { retain: false }), sampleRate, punch));
     }
     let balance: number | undefined;
     if (voices.length) {

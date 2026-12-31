@@ -9,9 +9,9 @@ import { store } from "../stores/app";
 import { prepareExport } from "./export-song";
 import { projectHistory } from "./history";
 import { resolveModel } from "./run";
-import { exportProject } from "./songs";
+import { exportProject, onProjectSwitch } from "./songs";
 import { editTone } from "./tone-history";
-import { studio } from "./site";
+import { onStudioLeave, studio } from "./site";
 
 /**
  * Masters the open song. The export screen, the producer and `omnisynth call
@@ -129,6 +129,21 @@ function cancel(): void {
   void bridge()?.files?.cancelMaster();
 }
 
+/** Clear staged mastering status, reply, report, and blob URLs on project switch or sign-out. */
+function reset(): void {
+  const wasBusy = busy();
+  turn++;
+  const old = state();
+  madeFrom = "";
+  setOpen(false);
+  setState(EMPTY);
+  for (const gone of [old.after, old.before]) if (gone) URL.revokeObjectURL(gone);
+  if (wasBusy) void bridge()?.files?.cancelMaster();
+}
+
+onProjectSwitch(() => reset());
+onStudioLeave(() => reset());
+
 /** Whether the last master is still the song as it is now. */
 const fresh = () => state().phase === "ready" && madeFrom === fingerprint();
 
@@ -145,4 +160,4 @@ function status() {
   return { state: phase, ...(message ? { error: message } : {}), ...(reply ? { reply } : {}), upToDate: fresh(), settings: current(), plan: describeMaster(current(), songParts()), parts: songParts(), ...(report ? { report } : {}) };
 }
 
-export const mastering = { state, start, cancel, save, fresh, status, busy, settings: current, parts: songParts, open, setOpen };
+export const mastering = { state, start, cancel, reset, save, fresh, status, busy, settings: current, parts: songParts, open, setOpen };

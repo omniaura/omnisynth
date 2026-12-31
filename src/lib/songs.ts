@@ -11,6 +11,19 @@ import { strudel, type StrudelProject } from "../engine/strudel";
 import { projectHistory } from "./history";
 
 const MAX_VISUALS_CHARS = 32_000;
+const projectSwitchListeners = new Set<() => void>();
+
+/** Subscribe to project replacement or undo/redo restoration so per-project transient UI/mastering state is cleared. */
+export function onProjectSwitch(listener: () => void): () => void {
+  projectSwitchListeners.add(listener);
+  return () => { projectSwitchListeners.delete(listener); };
+}
+
+function notifyProjectSwitch(): void {
+  for (const listener of [...projectSwitchListeners]) {
+    try { listener(); } catch { /* ignore listener failure during project switch */ }
+  }
+}
 
 export function isValidSongKey(key: unknown): key is string {
   return typeof key === "string" && key.startsWith("omnisynth.song.") && key.length > "omnisynth.song.".length && key.length <= 256;
@@ -96,6 +109,7 @@ async function restoreProject(snapshot: string): Promise<void> {
   store.changeChat(() => chats.open(value.localChatProject));
   autosave.setId(value.projectId);
   clearWebEditionAttribution(value.name);
+  notifyProjectSwitch();
   if (wasPlaying && !value.noAutoResume) await strudel.resumeAfterHistory().catch((error) => store.showToast(error.message));
 }
 
@@ -134,6 +148,7 @@ export async function importProject(file: ProjectFile, fallbackName: string, opt
     store.changeChat(() => chats.open(opts.localChatProject));
     autosave.opened(opts.projectId ?? crypto.randomUUID(), opts.unsaved ? null : contentOf(exportProject(name)), opts.file);
     clearWebEditionAttribution(name);
+    notifyProjectSwitch();
     const after = captureProject({ noAutoResume });
     recordEdit(before, after, restoreProject);
     return name;

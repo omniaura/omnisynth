@@ -1818,8 +1818,9 @@ test("DITTO_API_BASE and DITTO_ROUTER_BASE reject internal hosts, bridge ports, 
     assert.doesNotMatch(electronDittoSrc, /\bfetch\(/, "electron/ditto.ts must route all Ditto API/router requests through requestPinnedJson");
     const electronInferenceSrc = readFileSync(resolve(process.cwd(), "electron", "inference.ts"), "utf8");
     assert.match(electronInferenceSrc, /import \{ requestPinnedJson \} from "\.\.\/shared\/pinned-http";/);
-    assert.match(electronInferenceSrc, /if \(id === "ditto"\)[\s\S]*?requestPinnedJson\(/);
-    assert.match(electronInferenceSrc, /if \(providerId === "ditto"\)[\s\S]*?requestPinnedJson\(/);
+    assert.doesNotMatch(electronInferenceSrc, /\bfetch\(/, "electron/inference.ts must route all non-SDK provider requests through requestPinnedJson");
+    assert.match(electronInferenceSrc, /requestPinnedJson\(\{[\s\S]*?\/chat\/completions/);
+    assert.match(electronInferenceSrc, /requestPinnedJson\(\{[\s\S]*?\/models/);
   } finally {
     process.env = savedEnv;
     bridge.close();

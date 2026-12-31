@@ -20,6 +20,7 @@ export const fileKey = "omnisynth.file.";
 let studioStorageGate: () => boolean = () => true;
 let studioTakesOwnerProvider: (() => string | null) | null = null;
 const studioLeaveListeners = new Set<() => void>();
+const studioClearListeners = new Set<() => void>();
 const studioEnterListeners = new Set<() => void>();
 
 /** Register the browser-studio account ownership gate for `omnisynth.*` browser storage writes. */
@@ -55,6 +56,19 @@ export function onStudioLeave(listener: () => void): () => void {
 export function notifyStudioLeave(): void {
   for (const listener of [...studioLeaveListeners]) {
     try { listener(); } catch { /* ignore listener failure during leave */ }
+  }
+}
+
+/** Subscribe to irreversible browser-studio sign-out or cross-tab eviction so in-memory sensitive state is cleared. */
+export function onStudioClear(listener: () => void): () => void {
+  studioClearListeners.add(listener);
+  return () => { studioClearListeners.delete(listener); };
+}
+
+/** Notify hooks to purge in-memory user data after permanent sign-out or cross-tab eviction. */
+export function notifyStudioClear(): void {
+  for (const listener of [...studioClearListeners]) {
+    try { listener(); } catch { /* ignore listener failure during clear */ }
   }
 }
 

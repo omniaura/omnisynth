@@ -26,6 +26,7 @@ import {
 import type { SongMasterReport } from "../cli/song-master";
 import type { MasteredSong } from "../shared/ipc";
 import { parseMaster } from "../shared/mastering";
+import { assertBoundedJsonValue } from "../shared/loops";
 import { masterLatency } from "../shared/song-ending";
 import { decodeWav, encodeWav } from "../cli/wav";
 import {
@@ -190,6 +191,15 @@ const CLIP_SECONDS = 16;
 /** The mix check in progress, so an export the artist asks for waits a moment instead of failing. */
 let checking: Promise<unknown> = Promise.resolve();
 
+function parseBoundedSongJson(json: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(json);
+  assertBoundedJsonValue(parsed, MAX_SONG_JSON_BYTES);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw Error("Expected a version 3 project.");
+  }
+  return parsed as Record<string, unknown>;
+}
+
 /**
  * Render part of the song where nobody hears it and say how the mix measures.
  * Nothing is written outside a private folder that is removed again.
@@ -199,7 +209,7 @@ export async function checkMix(parent: BrowserWindow, raw: unknown): Promise<Mix
   if (typeof song !== "string" || Buffer.byteLength(song) > MAX_SONG_JSON_BYTES) throw Error("Expected a project up to 16 MiB.");
   if (engine !== "tone" && engine !== "strudel") throw Error("Choose tone or strudel.");
   if (typeof seconds !== "number" || !(seconds >= 1) || seconds > MAX_CHECK_SECONDS) throw Error(`Check 1–${MAX_CHECK_SECONDS} seconds.`);
-  const parsed = JSON.parse(song) as { version?: unknown; tracks?: unknown };
+  const parsed = parseBoundedSongJson(song) as { version?: unknown; tracks?: unknown };
   if (parsed?.version !== 3 || !Array.isArray(parsed.tracks)) throw Error("Expected a version 3 project.");
   if (parsed.tracks.length > MAX_SONG_TRACKS) throw Error(`Expected a project with at most ${MAX_SONG_TRACKS} tracks.`);
   if (rendering) throw Error("Another export is running.");
@@ -414,7 +424,7 @@ export async function masterSongFile(parent: BrowserWindow, raw: unknown): Promi
       const file = join(dir, `voice-${index}.wav`);
       const channels = [voice.left, voice.right].map((side) => Float32Array.from(side, (sample) => sample / 32768));
       await writeFile(file, encodeWav(channels, EXPORT_RATE, 32), { mode: 0o600 });
-      args.push("--voice", `${voice.name}=${file}`);
+      args.push(`--voice=${voice.name}=${file}`);
     }
     const { report } = JSON.parse(await runRenderer(args, dir, stopped, MAX_TOTAL_EXPORT_MS, MAX_TOTAL_EXPORT_MS)) as { report: SongMasterReport };
     if (stopped()) return null;
@@ -524,7 +534,7 @@ export function parseSongExport(raw: unknown): SongExport {
     if (bytes > MAX_SONG_JSON_BYTES) throw Error("Expected a project up to 16 MiB.");
     totalSongJsonBytes += bytes;
     if (totalSongJsonBytes > MAX_TOTAL_SONG_JSON_BYTES) throw Error("Total export project payload is too large.");
-    const parsed = JSON.parse(song) as { version?: unknown; tracks?: unknown; masterFx?: unknown };
+    const parsed = parseBoundedSongJson(song) as { version?: unknown; tracks?: unknown; masterFx?: unknown };
     if (parsed?.version !== 3 || !Array.isArray(parsed.tracks)) throw Error("Expected a version 3 project.");
     if (parsed.tracks.length > MAX_SONG_TRACKS) throw Error(`Expected a project with at most ${MAX_SONG_TRACKS} tracks.`);
     return parsed;
@@ -566,11 +576,12 @@ interface SongExport {
 
 /** Strip local-only recorded voice tracks and IndexedDB `take-*` references before embedding a project in an exported WAV. */
 export function stripProjectWaveLocalTracks(json: string): string {
-  const song = JSON.parse(json) as Record<string, unknown>;
+  const song: unknown = JSON.parse(json);
+  assertBoundedJsonValue(song, MAX_SONG_JSON_BYTES);
   if (!song || typeof song !== "object" || Array.isArray(song) || !Object.hasOwn(song, "audioTracks")) {
     return json;
   }
-  const { audioTracks: _recorded, ...portable } = song;
+  const { audioTracks: _recorded, ...portable } = song as Record<string, unknown>;
   return JSON.stringify(portable);
 }
 
@@ -581,7 +592,7 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
   if (rendering) throw Error("Another web export is running.");
   if (typeof json !== "string" || Buffer.byteLength(json) > 16 * 1024 * 1024) throw Error("Expected a project up to 16 MiB.");
   if (!Number.isInteger(cycles) || cycles < 1 || cycles > 256) throw Error("Choose 1–256 cycles.");
-  const song = JSON.parse(json);
+  const song = parseBoundedSongJson(json) as { version?: unknown; tracks?: unknown; name?: unknown; strudel?: { selected?: unknown } };
   if (song?.version !== 3 || !Array.isArray(song.tracks)) throw Error("Expected a version 3 project.");
   if (song.tracks.length > MAX_SONG_TRACKS) throw Error(`Expected a project with at most ${MAX_SONG_TRACKS} tracks.`);
   const portableJson = stripProjectWaveLocalTracks(json);

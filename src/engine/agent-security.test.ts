@@ -1993,4 +1993,65 @@ describe("renderer settings, model resolution, song persistence, and tool guards
       await strudel.restoreProject({ code: origCode, selected: origSelected, noAutoResume: origUntrusted });
     }
   });
+
+  test("Pass 102 (6): external jobs block master_song & mastering_status and project switch/sign-out resets mastering state", async () => {
+    const { EXTERNAL_JOB_BLOCKED_TOOLS, orchestrateToolsForSession } = await import("../agent/orchestrate");
+    const { mastering } = await import("../lib/mastering");
+    const { importProject } = await import("../lib/songs");
+    const { notifyStudioEnter, notifyStudioLeave } = await import("../lib/site");
+
+    // 1. Both mastering tools are excluded from external jobs.
+    assert.equal(EXTERNAL_JOB_BLOCKED_TOOLS.has("master_song"), true);
+    assert.equal(EXTERNAL_JOB_BLOCKED_TOOLS.has("mastering_status"), true);
+    const externalNames = new Set(orchestrateToolsForSession(false).map((t) => t.function.name));
+    assert.equal(externalNames.has("master_song"), false);
+    assert.equal(externalNames.has("mastering_status"), false);
+
+    // 2. mastering.reset() clears modal open state and triggers on importProject + notifyStudioLeave.
+    mastering.setOpen(true);
+    assert.equal(mastering.open(), true);
+    mastering.reset();
+    assert.equal(mastering.open(), false);
+    assert.equal(mastering.state().phase, "idle");
+    assert.equal(mastering.state().reply, "");
+    assert.equal(mastering.state().report, null);
+
+    // Switching projects resets mastering UI/state.
+    const { engine } = await import("./engine");
+    const { strudel } = await import("./strudel");
+    const origImportSong = engine.importSong.bind(engine);
+    const origStop = strudel.stop.bind(strudel);
+    engine.importSong = async () => {};
+    strudel.stop = async () => {};
+    try {
+      mastering.setOpen(true);
+      await importProject(
+        {
+          version: 3,
+          name: "Fresh Project",
+          bpm: 120,
+          tracks: [],
+          sections: [],
+          arrangement: [],
+        } as never,
+        "Fresh Project",
+        { unsaved: true },
+      );
+      assert.equal(mastering.open(), false);
+      assert.equal(mastering.state().phase, "idle");
+    } finally {
+      engine.importSong = origImportSong;
+      strudel.stop = origStop;
+    }
+
+    // Studio sign-out resets mastering UI/state.
+    try {
+      mastering.setOpen(true);
+      notifyStudioLeave();
+      assert.equal(mastering.open(), false);
+      assert.equal(mastering.state().phase, "idle");
+    } finally {
+      notifyStudioEnter();
+    }
+  });
 });

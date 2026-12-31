@@ -1,9 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { open as openFileHandle } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { errorMessage } from "../shared/errors.ts";
 import type { OpenedProject, ProjectListing, ProjectPage, ProjectSaveRequest, ProjectVersion, SavedProject } from "../shared/ipc.ts";
+import { assertBoundedJsonValue } from "../shared/loops.ts";
 import { EDITION_HANDLE_RE, MAX_EDITION_TITLE_CHARS, maxBytes, readProject } from "../shared/project.ts";
 import { writeOutputFileAtomic } from "../cli/fs-safe.ts";
 import { readRegularFileBounded } from "./ipc-guard.ts";
@@ -49,7 +50,13 @@ const SHARE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const WINDOWS_RESERVED_BASE_RE = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9\u00b2\u00b3\u00b9]|lpt[0-9\u00b2\u00b3\u00b9])(?:\.|$)/i;
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
-const withoutTime = (json: string) => { const { timestamp: _saved, ...project } = JSON.parse(json); return JSON.stringify(project); };
+const withoutTime = (json: string) => {
+  const parsed: unknown = JSON.parse(json);
+  assertBoundedJsonValue(parsed, maxBytes);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Expected a project object.");
+  const { timestamp: _saved, ...project } = parsed as Record<string, unknown>;
+  return JSON.stringify(project);
+};
 const trackCount = (json: string) => { const project = readProject(json); return project.tracks.length + (project.audioTracks?.length ?? 0); };
 
 /** A song title as a file name that macOS, Windows and Linux all accept. */
@@ -362,18 +369,84 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     return { record, forked };
   }
 
-  function finish(request: ProjectSaveRequest, tracks: number, prepared: ReturnType<typeof prepare>, temporary: string): SavedProject {
+  interface TempIdentity {
+    dev: bigint;
+    ino: bigint;
+  }
+
+  function assertTempIdentity(temporary: string, identity: TempIdentity): void {
+    const tempStat = lstatSync(temporary, { bigint: true });
+    if (!tempStat.isFile() || tempStat.dev !== identity.dev || tempStat.ino !== identity.ino) {
+      throw new Error("Temporary save file was replaced before commit.");
+    }
+  }
+
+  function removeTempSafe(temporary: string, identity?: TempIdentity): void {
+    try {
+      if (identity) {
+        const tempStat = lstatSync(temporary, { bigint: true });
+        if (!tempStat.isFile() || tempStat.dev !== identity.dev || tempStat.ino !== identity.ino) return;
+      }
+      rmSync(temporary, { force: true });
+    } catch { /* Best-effort cleanup of temp file. */ }
+  }
+
+  function finish(request: ProjectSaveRequest, tracks: number, prepared: ReturnType<typeof prepare>, temporary: string, identity: TempIdentity): SavedProject {
     const { record, forked } = prepared;
     assertCanonicalParentDir(record.path);
     assertNotSymlinkTarget(record.path);
+    assertTempIdentity(temporary, identity);
     renameSync(temporary, record.path);
     const stat = lstatSync(record.path);
     if (!stat.isFile()) throw new Error(`${basename(record.path)}: not a regular file`);
     const { mtimeMs, size } = stat;
     remember({ ...record, id: request.id, chat: request.chat, hash: digest(request.json), mtimeMs, size, tracks });
     removeVersionFileSafe(request.id, UNSAVED);
+    cleanupOrphanTemps(dirname(record.path), request.id);
     return { path: record.path, fileName: basename(record.path), savedAt: now(), ...(forked ? { forked } : {}) };
   }
+
+  const isProcessAlive = (pid: number): boolean => {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    if (pid === process.pid) return true;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "EPERM";
+    }
+  };
+
+  /** Best-effort removal of orphaned temp files left behind by crashed processes for this project id. */
+  const cleanupOrphanTemps = (dir: string, id: string): void => {
+    const prefix = `.${id}.`;
+    const suffix = ".omnisynth-saving";
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    let removed = 0;
+    for (const entry of entries) {
+      if (removed >= 32) break;
+      if (!entry.startsWith(prefix) || !entry.endsWith(suffix)) continue;
+      const body = entry.slice(prefix.length, -suffix.length);
+      const match = /^(?:now\.)?(\d+)\.[0-9a-f]{16}$/.exec(body);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      if (isProcessAlive(pid)) continue;
+      const candidate = join(dir, entry);
+      try {
+        const st = lstatSync(candidate);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        rmSync(candidate, { force: true });
+        removed++;
+      } catch {
+        /* best-effort cleanup */
+      }
+    }
+  };
 
   const CREATE = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
   const mode = (path: string) => {
@@ -382,12 +455,11 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
       return st.isFile() ? (st.mode & 0o666) : 0o600;
     } catch { return 0o600; }
   };
-  // Beside the project, because a rename is only atomic on one disk. One fixed name, so a crash leaves at most one behind.
+  // Beside the project, because a rename is only atomic on one disk. Unpredictable name + O_EXCL|O_NOFOLLOW prevents pre-creation/swap races.
   const temporaryFor = (path: string, id: string, now = false) => {
     assertCanonicalParentDir(path);
-    const temporary = join(dirname(path), `.${id}${now ? ".now" : ""}.omnisynth-saving`);
-    rmSync(temporary, { force: true });
-    return temporary;
+    const nonce = randomBytes(8).toString("hex");
+    return join(dirname(path), `.${id}${now ? ".now" : ""}.${process.pid}.${nonce}.omnisynth-saving`);
   };
 
   /** The project's own file is out of reach, so keep the work beside its versions. */
@@ -416,24 +488,28 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
       // Validate before entering rescue() so malformed or non-project payloads are never persisted as unsaved versions.
       const tracks = trackCount(request.json);
       let temporary: string | undefined;
+      let tempIdentity: TempIdentity | undefined;
       try {
         let prepared = prepare(request, tracks);
         for (;;) {
           temporary = temporaryFor(prepared.record.path, request.id);
+          tempIdentity = undefined;
           const file = await openFileHandle(temporary, CREATE, 0o600);
           try {
+            const st = await file.stat({ bigint: true });
+            tempIdentity = { dev: st.dev, ino: st.ino };
             await file.writeFile(request.json);
             await file.chmod(mode(prepared.record.path));
             await file.sync();
           } finally { await file.close(); }
-          if (replaced()) { rmSync(temporary, { force: true }); return null; }
+          if (replaced()) { removeTempSafe(temporary, tempIdentity); return null; }
           // During the write, another song or program may have put a file there. Decide again; nothing can come between this and the rename.
           prepared = prepare(request, tracks);
-          if (dirname(prepared.record.path) === dirname(temporary)) return finish(request, tracks, prepared, temporary);
-          rmSync(temporary, { force: true });
+          if (dirname(prepared.record.path) === dirname(temporary)) return finish(request, tracks, prepared, temporary, tempIdentity);
+          removeTempSafe(temporary, tempIdentity);
         }
       } catch (error) {
-        if (temporary) rmSync(temporary, { force: true });
+        if (temporary) removeTempSafe(temporary, tempIdentity);
         return rescue(request, error);
       }
     };
@@ -448,14 +524,21 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     const tracks = trackCount(request.json);
     latest.set(request.id, ++sequence);
     let temporary: string | undefined;
+    let tempIdentity: TempIdentity | undefined;
     try {
       const prepared = prepare(request, tracks);
       temporary = temporaryFor(prepared.record.path, request.id, true);
       const file = openSync(temporary, CREATE, 0o600);
-      try { writeFileSync(file, request.json); fchmodSync(file, mode(prepared.record.path)); fsyncSync(file); } finally { closeSync(file); }
-      return finish(request, tracks, prepared, temporary);
+      try {
+        const st = fstatSync(file, { bigint: true });
+        tempIdentity = { dev: st.dev, ino: st.ino };
+        writeFileSync(file, request.json);
+        fchmodSync(file, mode(prepared.record.path));
+        fsyncSync(file);
+      } finally { closeSync(file); }
+      return finish(request, tracks, prepared, temporary, tempIdentity);
     } catch (error) {
-      if (temporary) rmSync(temporary, { force: true });
+      if (temporary) removeTempSafe(temporary, tempIdentity);
       return rescue(request, error);
     }
   }

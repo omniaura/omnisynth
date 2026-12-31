@@ -48,27 +48,18 @@ async function post(
       ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
       ...(provider.headers ?? {}),
     };
-    if (id === "ditto") {
-      const pinned = await requestPinnedJson({
-        url: `${provider.baseUrl}/chat/completions`,
-        label: "DITTO_ROUTER_BASE",
-        method: "POST",
-        headers,
-        body: serializedBody,
-        maxBytes: MAX_CHAT_RESPONSE_BYTES,
-        timeoutMs: 10 * 60 * 1000,
-        signal: timeoutSignal,
-        blockedLoopbackPorts: blockedPorts,
-      });
-      return toPinnedResponse(pinned);
-    }
-    return await fetch(`${provider.baseUrl}/chat/completions`, {
+    const pinned = await requestPinnedJson({
+      url: `${provider.baseUrl}/chat/completions`,
+      label: id === "ditto" ? "DITTO_ROUTER_BASE" : `${id} provider base URL`,
       method: "POST",
       headers,
       body: serializedBody,
-      redirect: "error",
+      maxBytes: MAX_CHAT_RESPONSE_BYTES,
+      timeoutMs: 10 * 60 * 1000,
       signal: timeoutSignal,
+      blockedLoopbackPorts: blockedPorts,
     });
+    return toPinnedResponse(pinned);
   } catch (err) {
     const wrapped = new Error(redactSecrets(errorMessage(err), provider.apiKey));
     if (err instanceof Error && err.name) wrapped.name = err.name;
@@ -167,24 +158,16 @@ export async function listModels(providerId: ProviderId, opts?: InferenceRequest
       ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
       ...(provider.headers ?? {}),
     };
-    if (providerId === "ditto") {
-      const pinned = await requestPinnedJson({
-        url: `${provider.baseUrl}/models`,
-        label: "DITTO_ROUTER_BASE",
-        method: "GET",
-        headers,
-        maxBytes: MAX_MODELS_RESPONSE_BYTES,
-        timeoutMs: 10_000,
-        blockedLoopbackPorts: opts?.blockedPorts,
-      });
-      res = toPinnedResponse(pinned);
-    } else {
-      res = await fetch(`${provider.baseUrl}/models`, {
-        headers,
-        redirect: "error",
-        signal: AbortSignal.timeout(10000),
-      });
-    }
+    const pinned = await requestPinnedJson({
+      url: `${provider.baseUrl}/models`,
+      label: providerId === "ditto" ? "DITTO_ROUTER_BASE" : `${providerId} provider base URL`,
+      method: "GET",
+      headers,
+      maxBytes: MAX_MODELS_RESPONSE_BYTES,
+      timeoutMs: 10_000,
+      blockedLoopbackPorts: opts?.blockedPorts,
+    });
+    res = toPinnedResponse(pinned);
   } catch (err) {
     throw new Error(`${providerId} /models failed: ${redactSecrets(errorMessage(err), provider.apiKey)}`);
   }

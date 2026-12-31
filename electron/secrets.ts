@@ -16,20 +16,27 @@ function filePath(): string {
   return join(app.getPath("userData"), "secrets.json");
 }
 
-function readRaw(opts: { throwOnTooLarge?: boolean } = {}): Record<string, string> | null {
+function readRaw(opts: { throwOnTooLarge?: boolean; strict?: boolean } = {}): Record<string, string> | null {
   try {
     const parsed: unknown = JSON.parse(
       readRegularFileBounded(filePath(), MAX_SECRETS_FILE_BYTES, { noFollow: true, noFollowAncestors: true }).toString("utf-8"),
     );
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      if (opts.strict) throw new Error("Stored settings and secrets file is corrupted.");
+      return null;
+    }
     const out = Object.create(null) as Record<string, string>;
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
       if (!UNSAFE_SECRET_KEYS.has(k) && typeof v === "string") out[k] = v;
     }
     return out;
   } catch (err) {
-    if (opts.throwOnTooLarge && err instanceof FileTooLargeError) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+    if ((opts.throwOnTooLarge || opts.strict) && err instanceof FileTooLargeError) {
       throw new Error("Stored settings and secrets file exceeds the 1 MiB storage limit.");
+    }
+    if (opts.strict) {
+      throw err instanceof Error ? err : new Error(String(err));
     }
     return null;
   }
@@ -43,8 +50,8 @@ function writeRaw(raw: Record<string, string>): void {
   writePrivateFileAtomicNoFollow(filePath(), serialized);
 }
 
-function load(): SecretMap {
-  const raw = readRaw();
+function load(rawOverride?: Record<string, string> | null): SecretMap {
+  const raw = rawOverride === undefined ? readRaw() : rawOverride;
   const out = Object.create(null) as SecretMap;
   if (!raw) return out;
   let hasLegacyPlaintext = false;
@@ -137,7 +144,7 @@ export function updateSecrets(ops: { set?: Record<string, string>; del?: readonl
   }
   if (toSet.length === 0) {
     if (toDel.length === 0) return;
-    const raw = readRaw({ throwOnTooLarge: true });
+    const raw = readRaw({ strict: true });
     if (!raw) return;
     let changed = false;
     for (const k of toDel) {
@@ -150,8 +157,9 @@ export function updateSecrets(ops: { set?: Record<string, string>; del?: readonl
     if (changed) writeRaw(raw);
     return;
   }
-  const stored = readRaw({ throwOnTooLarge: true }) ?? (Object.create(null) as Record<string, string>);
-  const map = load();
+  const existing = readRaw({ strict: true });
+  const stored = existing ?? (Object.create(null) as Record<string, string>);
+  const map = load(existing);
   for (const k of toDel) {
     if (UNSAFE_SECRET_KEYS.has(k)) continue;
     delete map[k];

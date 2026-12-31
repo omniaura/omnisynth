@@ -1998,7 +1998,7 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     const { EXTERNAL_JOB_BLOCKED_TOOLS, orchestrateToolsForSession } = await import("../agent/orchestrate");
     const { mastering } = await import("../lib/mastering");
     const { importProject } = await import("../lib/songs");
-    const { notifyStudioLeave } = await import("../lib/site");
+    const { notifyStudioEnter, notifyStudioLeave } = await import("../lib/site");
 
     // 1. Both mastering tools are excluded from external jobs.
     assert.equal(EXTERNAL_JOB_BLOCKED_TOOLS.has("master_song"), true);
@@ -2045,9 +2045,13 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     }
 
     // Studio sign-out resets mastering UI/state.
-    mastering.setOpen(true);
-    notifyStudioLeave();
-    assert.equal(mastering.open(), false);
-    assert.equal(mastering.state().phase, "idle");
+    try {
+      mastering.setOpen(true);
+      notifyStudioLeave();
+      assert.equal(mastering.open(), false);
+      assert.equal(mastering.state().phase, "idle");
+    } finally {
+      notifyStudioEnter();
+    }
   });
 });

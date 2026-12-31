@@ -1554,7 +1554,7 @@ test("Pass 99: signOut() sets wipingKey lease before forgetWork() so newly reloa
 test("Pass 102 (7): bfcache pageshow evicts signed-out studio tabs, AccountSettings uses location.replace, and onStudioClear purges in-memory conversation state", async () => {
   const { readFileSync } = await import("node:fs");
   const { resolve } = await import("node:path");
-  const { notifyStudioClear, notifyStudioLeave, onStudioClear } = await import("../lib/site");
+  const { notifyStudioClear, notifyStudioEnter, notifyStudioLeave, onStudioClear } = await import("../lib/site");
 
   // 1. AccountSettings.tsx uses location.replace("/") rather than location.assign("/") on sign-out.
   const accountSettingsSrc = readFileSync(resolve(process.cwd(), "src", "web", "AccountSettings.tsx"), "utf8");
@@ -1640,6 +1640,7 @@ test("Pass 102 (7): bfcache pageshow evicts signed-out studio tabs, AccountSetti
     assert.equal(cleared, 1, "notifyStudioClear must trigger irreversible in-memory state purge");
   } finally {
     unsub();
+    notifyStudioEnter();
   }
   const accountSrc = readFileSync(resolve(process.cwd(), "src", "web", "account.ts"), "utf8");
   assert.match(accountSrc, /notifyStudioClear\(\)/);

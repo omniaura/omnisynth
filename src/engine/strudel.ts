@@ -681,6 +681,6 @@ onStudioClear(() => {
   setCodeSignal(DEFAULT_STRUDEL);
   setOverride(undefined);
   setSourceTempo(undefined);
-  untrustedDraft = false;
+  setUntrustedDraft(false);
   setStatus({ cycle: 0, meters: [], playing: false, error: null, events: 0, cps: 0.5, rms: 0, bands: [0, 0, 0, 0], audioContext: "uninitialized" });
 });

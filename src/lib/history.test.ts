@@ -97,3 +97,61 @@ test("pending session changes flush before an async project replacement begins",
   await history.exclusive(async () => { events.push("import"); });
   assert.deepEqual(events, ["edited", "flush", "import"]);
 });
+
+test("purge invalidates in-flight async undo, redo, and exclusive edits", async () => {
+  const history = createHistory();
+  let edits = 0;
+  history.onEdit(() => { edits++; });
+
+  // 1. In-flight async undo invalidated by purge()
+  let finishUndo!: () => void;
+  const undoGate = new Promise<void>((resolve) => { finishUndo = resolve; });
+  history.record("before", "after", async () => { await undoGate; });
+  assert.equal(history.canUndo(), true);
+  edits = 0;
+
+  const pendingUndo = history.undo();
+  history.purge();
+  finishUndo();
+  await pendingUndo;
+
+  assert.equal(history.canUndo(), false);
+  assert.equal(history.canRedo(), false);
+  assert.equal(edits, 0, "purged undo must not publish or trigger onEdit");
+
+  // 2. In-flight async redo invalidated by purge()
+  let blockRedo = false;
+  let finishRedo!: () => void;
+  const redoGate = new Promise<void>((resolve) => { finishRedo = resolve; });
+  history.record("v1", "v2", async () => { if (blockRedo) await redoGate; });
+  await history.undo();
+  assert.equal(history.canRedo(), true);
+  blockRedo = true;
+  edits = 0;
+
+  const pendingRedo = history.redo();
+  history.purge();
+  finishRedo();
+  await pendingRedo;
+
+  assert.equal(history.canUndo(), false);
+  assert.equal(history.canRedo(), false);
+  assert.equal(edits, 0, "purged redo must not publish or trigger onEdit");
+
+  // 3. In-flight async exclusive() recordEdit invalidated by purge()
+  let finishExclusive!: () => void;
+  const exclusiveGate = new Promise<void>((resolve) => { finishExclusive = resolve; });
+  edits = 0;
+
+  const pendingExclusive = history.exclusive(async (recordEdit) => {
+    await exclusiveGate;
+    recordEdit("old-user-before", "old-user-after", () => {});
+  });
+  history.purge();
+  finishExclusive();
+  await pendingExclusive;
+
+  assert.equal(history.canUndo(), false);
+  assert.equal(history.canRedo(), false);
+  assert.equal(edits, 0, "purged exclusive recordEdit must not append or trigger onEdit");
+});

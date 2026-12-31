@@ -20,6 +20,7 @@ export function createHistory() {
   const [busy, setBusy] = createSignal(false);
   let beforeExclusive: (() => void) | undefined;
   let onEdit: (() => void) | undefined;
+  let generation = 0;
   const publish = () => {
     setCounts([past.length, future.length]);
     onEdit?.();
@@ -59,10 +60,12 @@ export function createHistory() {
 
   async function exclusive<T>(work: (recordEdit: typeof append) => Promise<T>): Promise<T> {
     check();
+    const gen = generation;
     beforeExclusive?.();
     let active = true;
     const recordEdit: typeof append = (...args) => {
       if (!active) throw new Error("The project change has already finished.");
+      if (gen !== generation) return;
       append(...args);
     };
     setBusy(true);
@@ -75,9 +78,12 @@ export function createHistory() {
 
   async function move(from: Entry[], to: Entry[], direction: "undo" | "redo"): Promise<void> {
     if (busy() || from.length === 0) return;
+    const gen = generation;
     await exclusive(async () => {
+      if (gen !== generation || from.length === 0) return;
       const entry = from[from.length - 1];
       await entry[direction]();
+      if (gen !== generation) return;
       from.pop();
       to.push({ ...entry, group: undefined });
       publish();
@@ -96,6 +102,7 @@ export function createHistory() {
       publish();
     },
     purge() {
+      generation++;
       past.length = future.length = 0;
       setCounts([0, 0]);
     },

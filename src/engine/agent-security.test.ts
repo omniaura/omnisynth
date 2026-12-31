@@ -1675,6 +1675,13 @@ describe("renderer settings, model resolution, song persistence, and tool guards
         const res = await executeTool(tool, { ...args }, ctx);
         assert.match(res, /^Error: Imported Strudel code cannot be run/, `${tool} must refuse while untrustedDraft is true`);
       }
+      const selectRes = await executeTool("select_music_engine", { engine: "strudel" }, ctx);
+      assert.match(selectRes, /^Error: Imported Strudel code cannot be selected/, "select_music_engine must refuse switching to strudel while untrustedDraft is true");
+      let viewChanges = 0;
+      const viewCtx = { ...ctx, setView: () => { viewChanges++; } };
+      const viewRes = await executeTool("set_view", { view: "visualizer" }, viewCtx);
+      assert.match(viewRes, /^Error: Imported Strudel code must stay visible/, "set_view must refuse hiding an untrusted Strudel draft in visualizer view");
+      assert.equal(viewChanges, 0);
       assert.equal(evalCalls, 0);
       assert.equal(strudel.isUntrustedDraft(), true, "untrustedDraft flag must remain set after refused tool calls");
 

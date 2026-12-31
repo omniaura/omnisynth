@@ -215,14 +215,15 @@ export function restoreRedacted(next: AgentInstance, previous: AgentInstance | u
   };
 }
 
-/** True when saving would make OmniSynth run a different program or run it differently. */
+/** True when saving would make OmniSynth run a different program, run it differently, or add a new non-built-in instance. */
 export function changesExecution(next: AgentInstance, previous: AgentInstance | undefined): boolean {
   const shape = (instance: AgentInstance | undefined) => JSON.stringify([
     instance?.driver, instance?.config.binaryPath ?? "", instance?.config.homePath ?? "", instance?.config.commandArgs ?? [],
     (instance?.environment ?? []).map(({ name, value }) => [name, value]),
   ]);
+  const isNewExtraInstance = !previous && !(AGENT_DRIVERS as readonly string[]).includes(next.id);
   const custom = (instance: AgentInstance | undefined) => Boolean(instance && (instance.config.binaryPath || instance.config.homePath || instance.config.commandArgs?.length || instance.environment.length));
-  return (custom(next) || custom(previous)) && shape(next) !== shape(previous);
+  return isNewExtraInstance || ((custom(next) || custom(previous)) && shape(next) !== shape(previous));
 }
 
 export interface AgentRunRequest {

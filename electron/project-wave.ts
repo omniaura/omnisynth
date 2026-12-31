@@ -442,7 +442,7 @@ export async function cancelMaster(): Promise<void> {
 export async function saveMaster(parent: BrowserWindow, name: unknown): Promise<string | null> {
   const held = heldMaster;
   if (!held) throw Error("Master the song first.");
-  const suggested = sanitizeSuggestedFilename(typeof name === "string" ? name : "", "Song").slice(0, 80);
+  const suggested = sanitizeSuggestedFilename(typeof name === "string" ? name : "", "Song", 80);
   const { filePath } = await dialog.showSaveDialog(parent, { defaultPath: `${suggested}.wav`, filters: [{ name: "WAV audio", extensions: ["wav"] }] });
   if (!filePath || parent.isDestroyed()) return null;
   if (heldMaster !== held) throw Error("A newer master is ready. Save that one instead.");
@@ -574,7 +574,7 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
     });
     if (answer.response !== 1 || parent.isDestroyed()) return false;
     const dest = await dialog.showSaveDialog(parent, {
-      defaultPath: sanitizeSuggestedFilename(song.name, "Song").slice(0, 80) + ".omnisynth.wav",
+      defaultPath: sanitizeSuggestedFilename(song.name, "Song", 80) + ".omnisynth.wav",
       filters: [{ name: "OmniSynth project WAV", extensions: ["wav"] }],
     });
     if (dest.canceled || !dest.filePath || parent.isDestroyed()) return false;

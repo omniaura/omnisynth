@@ -23542,7 +23542,7 @@ test("Pass 172: formatGenerateConsent discloses local agent execution, SCRUBBED_
 
   const agentsSrc = readFileSync(join(process.cwd(), "electron", "agents.ts"), "utf8");
   assert.match(agentsSrc, /mkdtempSync\(join\(privateAgentWorkDirBase\(\),\s*"omnisynth-agent-check-"\)\)/);
-  assert.match(agentsSrc, /execFile\(program\.file,\s*program\.args,\s*\{\s*cwd:\s*dir,\s*env:\s*withPrivateTemp\(agentEnvironment\(env,\s*instance\),\s*dir\)/);
+  assert.match(agentsSrc, /(?:execFile|spawn)\(program\.file,\s*program\.args,\s*\{\s*cwd:\s*dir,\s*env:\s*withPrivateTemp\(agentEnvironment\(env,\s*instance\),\s*dir\)/);
   const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
   assert.match(mainSrc, /if \(app\.isPackaged && !cliMode && !qaConsentAllowed && process\.platform !== "win32"\)\s*\{\s*process\.env\.PATH = "\/usr\/bin:\/bin:\/usr\/sbin:\/sbin";\s*delete process\.env\.HOME;\s*const trustedHome = resolveTrustedUserHome\(\{\s*fallbackHome:\s*""\s*\}\);\s*if \(trustedHome\) process\.env\.HOME = trustedHome;\s*\}/);
 
@@ -23854,7 +23854,7 @@ test("Pass 92: packaged desktop Ditto/bridge env scrubbing, bridge generate budg
   const mainSrc = readFileSync(resolve("electron/main.ts"), "utf8");
   assert.match(mainSrc, /if \(app\.isPackaged && !cliMode\)\s*\{\s*for \(const key of SCRUBBED_PACKAGED_DESKTOP_ENV_VARS\)/);
   assert.match(mainSrc, /\/\^OTEL_\/i\.test\(key\)/);
-  assert.match(mainSrc, /parseSafeBase64Attachment\(entry\.data\)/);
+  assert.match(mainSrc, /parseSafeBase64Attachment\(entry\.data(?:,\s*[^)]+)?\)/);
 
   // 2. createBridgeGenerateBudget expires stale reservations after TTL so wait:false cannot permanently wedge slots.
   assert.equal(MAX_QUEUED_BRIDGE_GENERATE_TTL_MS, 15 * 60_000);

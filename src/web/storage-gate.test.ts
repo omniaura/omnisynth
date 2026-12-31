@@ -460,3 +460,154 @@ test("resumeSession recovers autosave and session watcher after a rolled-back si
     else delete (globalThis as { window?: unknown }).window;
   }
 });
+
+test("keepRecordings aborts in-flight recover() across async readPieces when studio leave fires and closeTakesDb handles pending opens", async () => {
+  const prevIdb = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const windowListeners = new Map<string, Set<() => void>>();
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    writable: true,
+    value: {
+      addEventListener: (type: string, fn: () => void) => {
+        const set = windowListeners.get(type) ?? new Set();
+        set.add(fn);
+        windowListeners.set(type, set);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        windowListeners.get(type)?.delete(fn);
+      },
+    },
+  });
+
+  const { autosave } = await import("../lib/autosave");
+  const currentProjectId = autosave.id();
+  let releasePieces: (() => void) | null = null;
+  let takesDbClosed = 0;
+  let pendingTakesReq: Record<string, unknown> | null = null;
+
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    writable: true,
+    value: {
+      open: (name: string) => {
+        const req: Record<string, unknown> = {};
+        if (name === "omnisynth-takes") {
+          pendingTakesReq = req;
+          return req;
+        }
+        queueMicrotask(() => {
+          req.result = {
+            close: () => {},
+            transaction: () => ({
+              objectStore: (storeName: string) => ({
+                getAll: () => {
+                  const r: Record<string, unknown> = {};
+                  queueMicrotask(() => {
+                    r.result = storeName === "passes"
+                      ? [{
+                          id: "pass-race-1",
+                          createdAt: Date.now(),
+                          project: currentProjectId,
+                          projectName: "Secret Song",
+                          track: "t1",
+                          trackName: "Secret Vocal",
+                          start: 0,
+                          musicStart: 0,
+                          sampleRate: 48000,
+                          inputLatency: 0,
+                          outputLatency: 0,
+                        }]
+                      : [];
+                    (r.onsuccess as (() => void) | undefined)?.();
+                  });
+                  return r;
+                },
+                index: () => ({
+                  getAll: () => {
+                    const r: Record<string, unknown> = {};
+                    releasePieces = () => {
+                      r.result = [{ pass: "pass-race-1", blocks: [{ frame: 0, channels: [new Int16Array([1000, -1000])] }] }];
+                      (r.onsuccess as (() => void) | undefined)?.();
+                    };
+                    return r;
+                  },
+                }),
+              }),
+            }),
+          };
+          (req.onsuccess as (() => void) | undefined)?.();
+        });
+        return req;
+      },
+    },
+  });
+
+  const { keepRecordings } = await import("../lib/recordings");
+  const { engine } = await import("../engine/engine");
+  const { store } = await import("../stores/app");
+  const { closeTakesDb, readTake } = await import("../engine/takes");
+  const { closeUnfinishedDb } = await import("../engine/unfinished");
+
+  closeUnfinishedDb();
+  closeTakesDb();
+  const origRecover = engine.deck.recover.bind(engine.deck);
+  const origShowToast = store.showToast;
+  let recoverCalls = 0;
+  const toasts: string[] = [];
+  engine.deck.recover = async () => {
+    recoverCalls++;
+    return true;
+  };
+  (store as unknown as { showToast: (msg: string) => void }).showToast = (msg: string) => { toasts.push(msg); };
+
+  let disposeRecordings: (() => void) | null = null;
+  try {
+    setStudioStorageGate(() => true);
+    disposeRecordings = keepRecordings();
+    // Trigger recover() directly (Solid createEffect is a no-op under Bun's server bundle).
+    engine.deck.keeper?.interrupted();
+    // Wait for recover() to reach readPieces(pass.id)
+    for (let i = 0; i < 20 && !releasePieces; i++) await new Promise((r) => setTimeout(r, 5));
+    assert.ok(releasePieces, "recover() should have paused inside readPieces()");
+
+    // Sign out while readPieces() is in flight, then let readPieces() resolve.
+    setStudioStorageGate(() => false);
+    notifyStudioLeave();
+    releasePieces!();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(recoverCalls, 0, "stale recover() must not invoke deck.recover() after studio leave");
+    assert.deepEqual(toasts, [], "stale recover() must not leak track/project names via toast after studio leave");
+
+    // Verify closeTakesDb() cancels a pending omnisynth-takes open and closes late-resolved handles.
+    const takeRead = readTake("take-1");
+    assert.notEqual(pendingTakesReq, null, "readTake should issue indexedDB.open('omnisynth-takes')");
+    closeTakesDb();
+    pendingTakesReq!.result = {
+      close: () => { takesDbClosed++; },
+      transaction: () => { throw new Error("canceled takes DB must not start a transaction"); },
+    };
+    (pendingTakesReq!.onsuccess as () => void)();
+    await assert.rejects(() => takeRead, /canceled/i);
+    assert.equal(takesDbClosed, 1, "late-resolved takes DB connection must be closed immediately");
+
+    // Verify App.tsx cancels pending onRecorded retry timers on studio leave.
+    const { readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const appSrc = readFileSync(join(process.cwd(), "src", "App.tsx"), "utf8");
+    assert.match(appSrc, /onCleanup\(onStudioLeave\(cancelPendingRecordings\)\)/, "App.tsx must cancel pending onRecorded timers on studio leave");
+    assert.match(appSrc, /if \(!mayPersistLocal\(\)\) \{ finish\(false\); return; \}/, "App.tsx onRecorded must check mayPersistLocal()");
+  } finally {
+    disposeRecordings?.();
+    engine.deck.recover = origRecover;
+    (store as unknown as { showToast: typeof origShowToast }).showToast = origShowToast;
+    closeUnfinishedDb();
+    closeTakesDb();
+    setStudioStorageGate(() => true);
+    if (prevWindow) Object.defineProperty(globalThis, "window", prevWindow);
+    else delete (globalThis as { window?: unknown }).window;
+    if (prevIdb) Object.defineProperty(globalThis, "indexedDB", prevIdb);
+    else delete (globalThis as { indexedDB?: unknown }).indexedDB;
+  }
+});

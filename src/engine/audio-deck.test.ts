@@ -14,7 +14,7 @@ import type { UnfinishedPass } from "./unfinished";
       const tx: Record<string, unknown> = { objectStore: () => ({ put: () => setTimeout(() => (tx.oncomplete as () => void)()) }) };
       return tx;
     };
-    const request: Record<string, unknown> = { result: { transaction } };
+    const request: Record<string, unknown> = { result: { transaction, close: () => {} } };
     setTimeout(() => (request.onsuccess as () => void)());
     return request;
   },

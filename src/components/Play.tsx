@@ -113,8 +113,9 @@ export default function Play() {
         await strudel.stop();
         return;
       }
-      if (shouldRevealUntrustedStrudel({ selected: strudel.selected(), isUntrustedDraft: strudel.isUntrustedDraft(), mode: store.mode() })) {
-        store.setMode("studio");
+      if (shouldRevealUntrustedStrudel({ selected: strudel.selected(), isUntrustedDraft: strudel.isUntrustedDraft(), mode: store.mode(), view: store.view() })) {
+        if (store.view() !== "studio") store.setView("studio");
+        if (store.mode() !== "studio") store.setMode("studio");
         store.showToast("Review the imported Strudel code in Studio before playing.");
         return;
       }

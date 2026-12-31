@@ -607,11 +607,12 @@ function parseAgentRun(raw: unknown): AgentRunRequest {
     runId, instanceId: value.instanceId, model,
     system: text("system", MAX_AGENT_TEXT_CHARS), prompt: text("prompt", MAX_AGENT_TEXT_CHARS),
     media: media.flatMap((item): AgentRunRequest["media"] => {
+      if (bytes >= MAX_TOTAL_ATTACHMENT_BYTES) return [];
       const entry = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
       if ((entry.kind !== "image" && entry.kind !== "audio") || typeof entry.data !== "string") return [];
       const mime = sanitizeAttachmentMime(entry.kind, typeof entry.mime === "string" ? entry.mime : "");
       if (!mime) return [];
-      const parsed = parseSafeBase64Attachment(entry.data);
+      const parsed = parseSafeBase64Attachment(entry.data, MAX_TOTAL_ATTACHMENT_BYTES - bytes);
       if (!parsed || bytes + parsed.bytes > MAX_TOTAL_ATTACHMENT_BYTES) return [];
       bytes += parsed.bytes;
       return [{ kind: entry.kind, mime, data: parsed.data }];
@@ -645,9 +646,18 @@ function registerIpc(): void {
     const [providers, agents] = await Promise.all([detectProviders(), agentProviders().catch(() => [])]);
     return [...providers, ...agents];
   });
+  let lastAgentListRefreshAt = 0;
   ipcMain.handle(IPC.agentsList, (e, refresh: unknown) => {
     assertMainFrame(e);
-    return listAgents(refresh === true);
+    let doRefresh = false;
+    if (refresh === true) {
+      const now = Date.now();
+      if (now - lastAgentListRefreshAt >= 2_000) {
+        lastAgentListRefreshAt = now;
+        doRefresh = true;
+      }
+    }
+    return listAgents(doRefresh);
   });
   ipcMain.handle(IPC.agentsSave, (e, instance: unknown) => {
     assertMainFrame(e);

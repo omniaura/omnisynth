@@ -4511,8 +4511,8 @@ function sanitizeSampleVariantValue(
       out._base = nb;
     }
     const validateNoteEntry = (entry: string): string => {
-      assertSafeCombinedSampleUrl(effectiveBase, entry, "samples() URL");
-      if (effectiveAltBase) assertSafeCombinedSampleUrl(effectiveAltBase, entry, "samples() URL");
+      assertSafeCombinedSampleUrl(effectiveBase, entry, "samples() URL", policy);
+      if (effectiveAltBase) assertSafeCombinedSampleUrl(effectiveAltBase, entry, "samples() URL", policy);
       return entry;
     };
     let totalUrls = 0;

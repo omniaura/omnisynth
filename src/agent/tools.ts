@@ -694,6 +694,9 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
   if (name === "strudel_status") return JSON.stringify({ engine: strudel.selected(), code: strudel.code(), ...strudel.status() });
   if (name === "select_music_engine") {
     if (args.engine !== "tone" && args.engine !== "strudel") return "Error: choose tone or strudel.";
+    if (args.engine === "strudel" && strudel.isUntrustedDraft()) {
+      return "Error: Imported Strudel code cannot be selected or run automatically. Ask the artist to review and select Strudel in OmniSynth.";
+    }
     await strudel.select(args.engine);
     return `Selected ${args.engine}; playback stopped, both projects preserved.`;
   }
@@ -1198,10 +1201,14 @@ function applyTool(name: string, args: Record<string, unknown>, ctx: ToolContext
       }
       ctx.setVisuals(args.code);
       return `Visuals updated${args.note ? `: ${args.note}` : ""}.`;
-    case "set_view":
+    case "set_view": {
       const view = args.view === "visualizer" ? "visualizer" : "studio";
+      if (view === "visualizer" && strudel.selected() === "strudel" && strudel.isUntrustedDraft()) {
+        return "Error: Imported Strudel code must stay visible until the artist reviews it in Studio.";
+      }
       ctx.setView(view);
       return `View: ${view}.`;
+    }
 
     case "save_song": {
       if (typeof args.name !== "string" || !args.name.trim()) return "Error: song name required";

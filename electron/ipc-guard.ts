@@ -208,11 +208,25 @@ export function createBridgeGenerateBudget(
 }
 
 /** Validate and normalize an inline base64 agent attachment payload, returning exact decoded byte length. */
-export function parseSafeBase64Attachment(raw: string): { data: string; bytes: number } | null {
+export function parseSafeBase64Attachment(
+  raw: string,
+  maxDecodedBytes?: number,
+): { data: string; bytes: number } | null {
+  if (typeof raw !== "string" || !raw) return null;
+  if (maxDecodedBytes !== undefined) {
+    if (!Number.isFinite(maxDecodedBytes) || maxDecodedBytes <= 0) return null;
+    // Bound raw string length BEFORE regex/whitespace normalization to prevent synchronous
+    // multi-megabyte main-process allocations, while leaving ample headroom for RFC 2045 line breaks.
+    const maxBase64Chars = Math.ceil(maxDecodedBytes / 3) * 4;
+    const maxEncodedChars = maxBase64Chars + Math.ceil(maxBase64Chars / 32) + 1024;
+    if (raw.length > maxEncodedChars) return null;
+  }
   const cleaned = raw.replace(/\s+/g, "");
   if (!cleaned || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) return null;
   const padding = cleaned.endsWith("==") ? 2 : cleaned.endsWith("=") ? 1 : 0;
-  return { data: cleaned, bytes: (cleaned.length / 4) * 3 - padding };
+  const bytes = (cleaned.length / 4) * 3 - padding;
+  if (maxDecodedBytes !== undefined && bytes > maxDecodedBytes) return null;
+  return { data: cleaned, bytes };
 }
 
 function readBoundedBridgeJson(

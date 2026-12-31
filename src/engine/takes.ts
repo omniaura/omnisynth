@@ -7,16 +7,55 @@ export interface Take {
   samples: Int16Array;
 }
 
-let database: Promise<IDBDatabase> | undefined;
-const open = () => database ??= new Promise<IDBDatabase>((resolve, reject) => {
-  const request = indexedDB.open("omnisynth-takes", 1);
-  request.onupgradeneeded = () => request.result.createObjectStore("takes", { keyPath: "id" });
-  request.onsuccess = () => {
-    request.result.onclose = () => { database = undefined; };
-    resolve(request.result);
-  };
-  request.onerror = () => { database = undefined; reject(request.error); };
-});
+let database: IDBDatabase | undefined;
+let opening: Promise<IDBDatabase> | undefined;
+const open = () => {
+  if (opening) return opening;
+  if (typeof indexedDB === "undefined") return Promise.reject(new Error("IndexedDB is unavailable."));
+  const attempt = new Promise<IDBDatabase>((resolve, reject) => {
+    let request: IDBOpenDBRequest;
+    try {
+      request = indexedDB.open("omnisynth-takes", 1);
+    } catch (error) {
+      opening = undefined;
+      reject(error);
+      return;
+    }
+    request.onupgradeneeded = () => request.result.createObjectStore("takes", { keyPath: "id" });
+    request.onsuccess = () => {
+      const db = request.result;
+      if (opening !== attempt) {
+        db.close?.();
+        reject(new Error("The takes database open was canceled."));
+        return;
+      }
+      database = db;
+      db.onclose = () => {
+        if (database === db) database = undefined;
+        if (opening === attempt) opening = undefined;
+      };
+      db.onversionchange = () => {
+        db.close?.();
+        if (database === db) database = undefined;
+        if (opening === attempt) opening = undefined;
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      if (opening === attempt) opening = undefined;
+      reject(request.error);
+    };
+  });
+  opening = attempt;
+  return attempt;
+};
+
+/** Close any open `omnisynth-takes` handle (e.g. on browser-studio leave or database upgrade). */
+export function closeTakesDb(): void {
+  database?.close?.();
+  database = undefined;
+  opening = undefined;
+}
 
 export async function saveTake(take: Take): Promise<void> {
   const db = await open();

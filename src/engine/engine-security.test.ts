@@ -455,7 +455,7 @@ describe("importSong validation", () => {
   });
 
   test("song key generation bounds long/empty names and collisions so save/load/delete stay consistent", async () => {
-    const prevStorage = globalThis.localStorage;
+    const prevStorageDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
     const map = new Map<string, string>();
     const stubStorage = {
       getItem: (k: string) => map.get(k) ?? null,
@@ -467,7 +467,7 @@ describe("importSong validation", () => {
         return map.size;
       },
     };
-    Object.defineProperty(globalThis, "localStorage", { value: stubStorage, configurable: true });
+    Object.defineProperty(globalThis, "localStorage", { value: stubStorage, configurable: true, writable: true });
     try {
       const { isValidSongKey, songKeyBase, deleteSong, loadSong } = await import("../lib/songs");
       const longKey = songKeyBase("a".repeat(300));
@@ -482,7 +482,8 @@ describe("importSong validation", () => {
       deleteSong("omnisynth.settings");
       assert.equal(stubStorage.getItem("omnisynth.settings"), '{"budget":"balanced"}', "deleteSong must ignore non-song keys");
     } finally {
-      Object.defineProperty(globalThis, "localStorage", { value: prevStorage, configurable: true });
+      if (prevStorageDesc) Object.defineProperty(globalThis, "localStorage", prevStorageDesc);
+      else delete (globalThis as { localStorage?: unknown }).localStorage;
     }
   });
 

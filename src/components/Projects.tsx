@@ -11,6 +11,8 @@ import DittoFiles from "./DittoFiles";
 import Icon from "./Icon";
 import Menu, { MenuItem } from "./Menu";
 import { isSongPath, maxBytes, readProject, site } from "../../shared/project";
+import { strudel } from "../engine/strudel";
+import { hasUnreviewedImportedCode } from "../lib/play-guard";
 import { store } from "../stores/app";
 import { producerUrl } from "../../shared/producer";
 import { projectHistory } from "../lib/history";
@@ -48,10 +50,18 @@ export function WebNotice() {
 }
 
 /** Carry this song to the signed-in studio, with any changes made here. */
-export async function openInStudio(): Promise<void> {
+export async function openInStudio(opts?: { toneOnly?: boolean }): Promise<void> {
   try {
-    // An untouched song keeps its own address, and with it the credit to whoever made it.
-    const link = studioLink(projectHistory.canUndo() || !isSongPath(location.pathname) ? await share() : location.href);
+    // An untouched song keeps its own address, and with it the credit to whoever made it,
+    // unless a Tone-only handoff (from Listen view) needs to strip hidden unreviewed code.
+    const hasHiddenUntrustedCode = Boolean(
+      opts?.toneOnly && hasUnreviewedImportedCode({ visualsDraft: store.visualsDraft(), isUntrustedStrudelDraft: strudel.isUntrustedDraft() }),
+    );
+    const link = studioLink(
+      projectHistory.canUndo() || !isSongPath(location.pathname) || hasHiddenUntrustedCode
+        ? await share(opts)
+        : location.href,
+    );
     if (link) location.assign(link);
   } catch (error) { store.showToast(errorMessage(error)); }
 }
@@ -210,6 +220,7 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
         "Paste a share.omnisynth.music project link. Only press Play or Run if you trust the code."}</p>
       <textarea aria-label="Project link" ref={field} readOnly={sharing()} placeholder="https://share.omnisynth.music/project/…" />
       <Show when={sharing() && store.song.audioTracks.some((track) => track.clips.length)}><p>Your recorded voice stays on this computer. The link has the beat without it.</p></Show>
+      <Show when={sharing() && hasUnreviewedImportedCode({ visualsDraft: store.visualsDraft(), isUntrustedStrudelDraft: strudel.isUntrustedDraft() })}><p>This song includes unreviewed imported visuals or Strudel code.</p></Show>
       <p role="status">{message()}</p>
       <button onClick={() => dialog.close()}>Close</button>
       <button class="btn-primary" disabled={busy()} onClick={() => void run(async () => {

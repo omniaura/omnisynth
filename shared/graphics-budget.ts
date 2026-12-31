@@ -13159,8 +13159,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         set(this: Attr, value: string) {
           // Coerce `value` to a string BEFORE reading Attr owner metadata so a hostile
           // `toString()` cannot attach a detached Attr to a <canvas>/<input>/<link>/<object>
-          // after owner checks have passed.
-          const valStr = _String(value);
+          // after owner checks have passed. Preserve WebIDL [LegacyNullToEmptyString].
+          const valStr = value === null ? "" : _String(value);
           const meta = readNativeAttrMeta(this);
           if (meta && isNativeCanvas(meta.owner) && !meta.ns && isCanvasDimAttr(meta.localName)) {
             const clamped = clampCanvasAttrValue(meta.localName, valStr);

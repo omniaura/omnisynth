@@ -402,8 +402,51 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     const { mtimeMs, size } = stat;
     remember({ ...record, id: request.id, chat: request.chat, hash: digest(request.json), mtimeMs, size, tracks });
     removeVersionFileSafe(request.id, UNSAVED);
+    cleanupOrphanTemps(dirname(record.path), request.id);
     return { path: record.path, fileName: basename(record.path), savedAt: now(), ...(forked ? { forked } : {}) };
   }
+
+  const isProcessAlive = (pid: number): boolean => {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    if (pid === process.pid) return true;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "EPERM";
+    }
+  };
+
+  /** Best-effort removal of orphaned temp files left behind by crashed processes for this project id. */
+  const cleanupOrphanTemps = (dir: string, id: string): void => {
+    const prefix = `.${id}.`;
+    const suffix = ".omnisynth-saving";
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    let removed = 0;
+    for (const entry of entries) {
+      if (removed >= 32) break;
+      if (!entry.startsWith(prefix) || !entry.endsWith(suffix)) continue;
+      const body = entry.slice(prefix.length, -suffix.length);
+      const match = /^(?:now\.)?(\d+)\.[0-9a-f]{16}$/.exec(body);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      if (isProcessAlive(pid)) continue;
+      const candidate = join(dir, entry);
+      try {
+        const st = lstatSync(candidate);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        rmSync(candidate, { force: true });
+        removed++;
+      } catch {
+        /* best-effort cleanup */
+      }
+    }
+  };
 
   const CREATE = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
   const mode = (path: string) => {

@@ -1573,6 +1573,7 @@ test("Pass 102 (7): bfcache pageshow evicts signed-out studio tabs, AccountSetti
   browser.local.set(ownerKey, "user-alice");
 
   let pageShowListener: ((event: { persisted?: boolean }) => void) | undefined;
+  let channelListener: ((event: { data: unknown }) => void) | undefined;
   let leaves = 0;
   const navUrls: string[] = [];
   const sessionMap = new Map<string, string>([["omnisynth.account", aliceSession]]);
@@ -1596,7 +1597,12 @@ test("Pass 102 (7): bfcache pageshow evicts signed-out studio tabs, AccountSetti
       addEventListener: (_t, fn) => { pageShowListener = fn; },
       removeEventListener: () => { pageShowListener = undefined; },
     },
-    createChannel: () => null,
+    createChannel: () => ({
+      postMessage: () => {},
+      addEventListener: (_t, fn) => { channelListener = fn; },
+      removeEventListener: () => { channelListener = undefined; },
+      close: () => {},
+    }),
     navigate: (url) => { navUrls.push(url); },
     onLeave: () => { leaves++; },
   });
@@ -1612,6 +1618,17 @@ test("Pass 102 (7): bfcache pageshow evicts signed-out studio tabs, AccountSetti
     firePageShow({ persisted: true });
     assert.equal(leaves, 0);
     assert.deepEqual(navUrls, []);
+
+    // Recoverable sibling sign-out pause (wipingKey lease active, same owner): bfcache pageshow preserves tab.
+    browser.local.set("omnisynth.wiping", `signout:${Date.now()}`);
+    channelListener?.({ data: { type: "pause", owner: "user-alice" } });
+    firePageShow({ persisted: true });
+    assert.equal(leaves, 0, "recoverable pause with matching owner must not evict tab on bfcache pageshow");
+    assert.deepEqual(navUrls, []);
+
+    // Resume from recoverable pause clears pause state.
+    browser.local.delete("omnisynth.wiping");
+    channelListener?.({ data: { type: "resume", owner: "user-alice" } });
 
     // Non-persisted pageshow after owner cleared: ignored.
     browser.local.delete(ownerKey);

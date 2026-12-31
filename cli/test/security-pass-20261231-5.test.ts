@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -273,6 +273,13 @@ test("Pass 102 (2,3,4): Attr/Node/HTMLElement/CharacterData setters and mutators
       const a1 = new MockAttr("width");
       a1.value = { toString() { c1.setAttributeNode(a1); return "16384"; } };
       assert.equal(a1.value, "4096");
+      // WebIDL [LegacyNullToEmptyString] on Attr.value: null clears to "", undefined stays "undefined".
+      const aNull = new MockAttr("title");
+      aNull.value = "hello";
+      aNull.value = null;
+      assert.equal(aNull.value, "");
+      aNull.value = undefined;
+      assert.equal(aNull.value, "undefined");
 
       const c2 = new MockHTMLCanvasElement();
       const a2 = new MockAttr("width");
@@ -396,6 +403,15 @@ test("Pass 102 (8,9): project-wave and project-store enforce JSON complexity bou
     const saved2 = await store.save({ id: id2, name: "SameTitle", json: JSON.stringify(makeMinimalToneSong({ name: "SameTitle" })) });
     assert.ok(saved2?.path);
     assert.notEqual(saved2!.path, deepOnDisk);
+
+    // Dead-PID orphan temp files for the saved project id are cleaned up on next save, while live-PID temps are preserved.
+    const deadOrphan = join(projectsDir, `.${id}.99999999.0123456789abcdef.omnisynth-saving`);
+    const liveTemp = join(projectsDir, `.${id}.${process.pid}.fedcba9876543210.omnisynth-saving`);
+    writeFileSync(deadOrphan, "orphan");
+    writeFileSync(liveTemp, "active");
+    await store.save({ id, name: "Clean", json: JSON.stringify(makeMinimalToneSong({ name: "Clean", bpm: 121 })) });
+    assert.equal(existsSync(deadOrphan), false, "dead-PID orphan temp file should be cleaned up on save");
+    assert.equal(existsSync(liveTemp), true, "live-PID temp file must never be removed by orphan cleanup");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -512,8 +528,8 @@ test("Pass 102 (11,12,14): CLI master caps voice count & shared PCM budget, boun
       /too many voice recordings/i,
     );
 
-    // Finding 11: aggregate decoded PCM budget across multiple voices prevents N * budget amplification.
-    process.env.OMNISYNTH_MAX_DECODED_BYTES = String(500_000); // fits 1 voice (384 KiB), rejects 2 voices (768 KiB)
+    // Finding 11: aggregate decoded PCM budget across multiple voices AND retained renders (mix + before).
+    process.env.OMNISYNTH_MAX_DECODED_BYTES = String(500_000); // fits 1 buffer (384 KiB), rejects 2 buffers (768 KiB)
     await assert.rejects(
       () =>
         runSongMaster({
@@ -527,6 +543,16 @@ test("Pass 102 (11,12,14): CLI master caps voice count & shared PCM budget, boun
           log: () => {},
         }),
       /more than this command holds in memory|exceed|limit|budget|large/i,
+    );
+    await assert.rejects(
+      () =>
+        masterSong({ ...makeMinimalToneSong(), tracks: [] } as never, {
+          settings: { lufs: -14, low: 0, high: 0, width: 1, dynamics: "balanced", parts: [], asks: [] },
+          before: true,
+          seconds: 1,
+          offline: true,
+        }),
+      /exceeds maximum budget/i,
     );
 
     // Finding 12: oversized inline JSON rejected; POSIX FIFO rejected immediately via O_NONBLOCK + fstatSync without hanging.

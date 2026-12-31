@@ -361,7 +361,11 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
 
   const onPageShow = (event: { persisted?: boolean }) => {
     if (!event?.persisted) return;
-    if (persistenceStopped || !ownsBrowser(tabOwner)) {
+    if (
+      persistenceStopped
+      || (!persistencePaused && !ownsBrowser(tabOwner))
+      || (persistencePaused && (tabOwner === null || readOwner() !== tabOwner))
+    ) {
       disarmTab();
       deps.navigate?.("/");
     }

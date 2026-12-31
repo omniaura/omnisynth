@@ -31,6 +31,10 @@ export function parseProjectLink(input: string): ParsedProjectLink {
 export function readProject(json: string): Project {
   if (new TextEncoder().encode(json).length > maxBytes) throw Error("Project exceeds 16 MB.");
   const file = JSON.parse(json);
+  const measured = measureJsonBounds(file, maxBytes);
+  if (measured === "too-large") throw Error("Project exceeds 16 MB.");
+  if (measured === "too-complex") throw Error("Project exceeds maximum JSON complexity.");
+  if (measured === "unsupported") throw Error("Expected an OmniSynth v3 project.");
   if (file?.version !== 3 || !Array.isArray(file.tracks) || !Array.isArray(file.sections) ||
       !Array.isArray(file.arrangement) || !Number.isFinite(file.bpm) ||
       (file.visuals !== undefined && (typeof file.visuals !== "string" || file.visuals.length > 32000)) ||

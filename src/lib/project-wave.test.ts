@@ -20,7 +20,7 @@ bun.plugin({
     })),
 });
 
-const { assertExportBudget, assertNothingLost, checkMix, exportProjectWave, soundsMissing, fitAudioFrames, masterLatency, parseSongExport } = await import("../../electron/project-wave");
+const { assertExportBudget, assertNothingLost, checkMix, exportProjectWave, soundsMissing, fitAudioFrames, masterLatency, parseSongExport, stripProjectWaveLocalTracks } = await import("../../electron/project-wave");
 
 const VALID_SONG = JSON.stringify({ version: 3, tracks: [] });
 const VALID_MIDI = new Uint8Array([0x4d, 0x54, 0x68, 0x64, 0, 0, 0, 6, 0, 1, 0, 1, 1, 0xe0]);
@@ -176,4 +176,21 @@ test("parseSongExport, checkMix, and exportProjectWave reject projects exceeding
     () => exportProjectWave({} as never, tooManyTracks, 4),
     /at most 64 tracks/,
   );
+});
+
+test("stripProjectWaveLocalTracks removes local audioTracks metadata and IndexedDB take IDs", () => {
+  const raw = JSON.stringify({
+    version: 3,
+    name: "Demo",
+    tracks: [],
+    audioTracks: [
+      { id: "v1", name: "Private Voice Memo", clips: [{ id: "c1", take: "take-secret-123", start: 0, length: 4 }] },
+    ],
+  });
+  const stripped = JSON.parse(stripProjectWaveLocalTracks(raw)) as Record<string, unknown>;
+  assert.equal(Object.hasOwn(stripped, "audioTracks"), false);
+  assert.equal(stripped.name, "Demo");
+
+  const withoutAudio = JSON.stringify({ version: 3, name: "Clean", tracks: [] });
+  assert.equal(stripProjectWaveLocalTracks(withoutAudio), withoutAudio);
 });

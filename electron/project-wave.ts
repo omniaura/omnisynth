@@ -564,6 +564,16 @@ interface SongExport {
   voices: Array<{ name: string; left: Int16Array; right: Int16Array }>;
 }
 
+/** Strip local-only recorded voice tracks and IndexedDB `take-*` references before embedding a project in an exported WAV. */
+export function stripProjectWaveLocalTracks(json: string): string {
+  const song = JSON.parse(json) as Record<string, unknown>;
+  if (!song || typeof song !== "object" || Array.isArray(song) || !Object.hasOwn(song, "audioTracks")) {
+    return json;
+  }
+  const { audioTracks: _recorded, ...portable } = song;
+  return JSON.stringify(portable);
+}
+
 // Use the bundled renderer with fixed arguments. Neither project data nor the
 // chosen destination belongs on a Chromium command line.
 export async function exportProjectWave(parent: BrowserWindow, json: string, cycles: number) {
@@ -574,6 +584,7 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
   const song = JSON.parse(json);
   if (song?.version !== 3 || !Array.isArray(song.tracks)) throw Error("Expected a version 3 project.");
   if (song.tracks.length > MAX_SONG_TRACKS) throw Error(`Expected a project with at most ${MAX_SONG_TRACKS} tracks.`);
+  const portableJson = stripProjectWaveLocalTracks(json);
   const useCode = song.strudel?.selected === true;
   rendering = true;
   try {
@@ -605,7 +616,7 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
     try {
       const input = join(dir, "song.omnisynth.json");
       const output = join(dir, "song.wav");
-      await writeFile(input, json, { mode: 0o600 });
+      await writeFile(input, portableJson, { mode: 0o600 });
       const args = ["render", input, "--engine", useCode ? "strudel" : "tone", "--out", output,
         "--embed-project", "--offline", "--normalize", "-16", "--seed", "11", "--json", "--quiet"];
       if (useCode) args.push("--cycles", String(cycles));

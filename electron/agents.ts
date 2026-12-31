@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
-  AGENT_DRIVERS, AGENT_ENDPOINT_URL_ENV_RE, agentProviderId, changesExecution, DRIVER_INFO, isSafeAgentConfigPath, MAX_AGENT_INSTANCES, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances,
+  AGENT_DRIVERS, agentEndpointAsUrl, agentProviderId, changesExecution, DRIVER_INFO, isAgentEndpointEnvName, isSafeAgentConfigPath, MAX_AGENT_INSTANCES, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances,
   type AgentHealth, type AgentInstance, type AgentRunRequest, type AgentStatus,
 } from "../shared/agents.ts";
 import type { ProviderInfo } from "../shared/ipc";
@@ -250,7 +250,7 @@ function assertAgentEndpointsSafe(instance: AgentInstance): void {
   const blocked = blockedLoopbackPortsProvider();
   if (!blocked.length) return;
   for (const { name, value } of instance.environment) {
-    if (value && AGENT_ENDPOINT_URL_ENV_RE.test(name) && isBlockedLoopbackPortUrl(value, blocked)) {
+    if (value && isAgentEndpointEnvName(name) && isBlockedLoopbackPortUrl(agentEndpointAsUrl(value), blocked)) {
       throw new Error(`${name} cannot target OmniSynth's local server port`);
     }
   }

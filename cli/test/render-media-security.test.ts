@@ -1336,7 +1336,7 @@ test("mixcheck and master --stems-in reject duplicate canonical stems, cap --exc
     const renderPageSrc = readFileSync(resolve(process.cwd(), "cli", "render-page", "main.ts"), "utf8");
     assert.ok(renderPageSrc.includes("MAX_LAYER_CHECK_QUERIES"), "render-page must cap total recordedLayers queries");
     assert.ok(renderPageSrc.includes("MAX_LAYER_CHECK_MS"), "render-page must cap recordedLayers wall-clock time");
-    assert.ok(renderPageSrc.includes("if (err instanceof EventCapError) break layerLoop"), "render-page must break out of recordedLayers on EventCapError");
+    assert.ok(renderPageSrc.includes("if (isEventCapError(err)) break layerLoop"), "render-page must break out of recordedLayers on EventCapError");
   } finally {
     if (savedLimit === undefined) delete process.env.OMNISYNTH_MAX_DECODED_BYTES;
     else process.env.OMNISYNTH_MAX_DECODED_BYTES = savedLimit;

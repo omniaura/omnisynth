@@ -83,6 +83,74 @@ const _ArrayIsArray = Array.isArray;
 const _MathFloor = Math.floor;
 const _Promise = Promise;
 const _PromiseThen = Promise.prototype.then;
+const _DOMExceptionMessageGet =
+  typeof DOMException === "function"
+    ? _ObjectGetOwnPropertyDescriptor(DOMException.prototype, "message")?.get
+    : undefined;
+
+/**
+ * Safely extract a bounded primitive string message from an untrusted thrown value
+ * without invoking hostile own getters, `toString()`, or `[Symbol.toPrimitive]()` traps
+ * and without returning non-string/uncloneable values (e.g. Functions or Symbols).
+ *
+ * Callers in reused sandbox frames MUST still run epoch cleanup AFTER calling this
+ * helper (or extract before cleanup) because `Object.getOwnPropertyDescriptor` can still
+ * trigger a `Proxy`'s `getOwnPropertyDescriptor` trap if the thrown value is a Proxy.
+ */
+export function safeExtractErrorMessage(
+  err: unknown,
+  fallback = "Untrusted script threw an error.",
+  maxChars = 4096,
+): string {
+  const bound = (s: string): string =>
+    s.length > maxChars ? (_ReflectApply(_StringSlice, s, [0, maxChars]) as string) : s;
+  if (typeof err === "string") return bound(err);
+  if (typeof err === "number" || typeof err === "boolean" || typeof err === "bigint") {
+    try {
+      return bound(_String(err));
+    } catch {
+      return fallback;
+    }
+  }
+  if (err === null) return "null";
+  if (err === undefined) return "undefined";
+  if (typeof err === "object") {
+    try {
+      const msgDesc = _ObjectGetOwnPropertyDescriptor(err, "message");
+      if (msgDesc && "value" in msgDesc && typeof msgDesc.value === "string") {
+        return bound(msgDesc.value);
+      }
+      // Preserve native `DOMException` messages whose `.message` lives on a WebIDL getter
+      // (native brand-check rejects Proxies with TypeError without invoking JS traps).
+      if (msgDesc === undefined && _DOMExceptionMessageGet) {
+        try {
+          const domMsg = _ReflectApply(_DOMExceptionMessageGet, err, []);
+          if (typeof domMsg === "string" && domMsg.length > 0) return bound(domMsg);
+        } catch {
+          /* not a native DOMException */
+        }
+      }
+      const nameDesc = _ObjectGetOwnPropertyDescriptor(err, "name");
+      if (nameDesc && "value" in nameDesc && typeof nameDesc.value === "string" && nameDesc.value.length > 0) {
+        return bound(nameDesc.value);
+      }
+      const proto = _ObjectGetPrototypeOf(err) as object | null;
+      if (proto && proto !== _ObjectProto) {
+        const pMsg = _ObjectGetOwnPropertyDescriptor(proto, "message");
+        if (pMsg && "value" in pMsg && typeof pMsg.value === "string" && pMsg.value.length > 0) {
+          return bound(pMsg.value);
+        }
+        const pName = _ObjectGetOwnPropertyDescriptor(proto, "name");
+        if (pName && "value" in pName && typeof pName.value === "string" && pName.value.length > 0) {
+          return bound(pName.value);
+        }
+      }
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+}
 
 /**
  * Invoke native `Promise.prototype.then` while temporarily shadowing own `constructor: undefined`
@@ -6344,9 +6412,16 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
   // collections returned by `getElementsByTagName*`/`getElementsByClassName`/`getElementsByName`
   // on persistent baseline nodes, so untrusted code cannot pin non-configurable expandos or
   // persist expandos across epochs.
+  interface BaselineDescriptorSnapshot {
+    isAccessor: boolean;
+    value: unknown;
+    writable: boolean | undefined;
+    get: (() => unknown) | undefined;
+    set: ((v: unknown) => void) | undefined;
+  }
   const guardedHostCollections = new _Set<object>();
   const initialHostCollectionKeys = new _Map<object, Set<PropertyKey>>();
-  const initialHostCollectionAccessors = new _Map<object, Set<PropertyKey>>();
+  const initialHostCollectionDescs = new _Map<object, Map<PropertyKey, BaselineDescriptorSnapshot>>();
   const baselineNodes = new _WeakSet<object>();
   const guardedDynamicCollections = new _WeakSet<object>();
   const activeDynamicCollections = new _Set<object>();
@@ -6369,7 +6444,7 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
     if (_ReflectApply(_SetHas, guardedHostCollections, [obj])) return;
     _ReflectApply(_SetAdd, guardedHostCollections, [obj]);
     const keySet = new _Set<PropertyKey>();
-    const accessorSet = new _Set<PropertyKey>();
+    const descMap = new _Map<PropertyKey, BaselineDescriptorSnapshot>();
     try {
       const keys = _ReflectOwnKeys(obj);
       for (let i = 0; i < keys.length; i++) {
@@ -6377,8 +6452,14 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
         _ReflectApply(_SetAdd, keySet, [k]);
         try {
           const desc = _ObjectGetOwnPropertyDescriptor(obj, k);
-          if (desc && (typeof desc.get === "function" || typeof desc.set === "function")) {
-            _ReflectApply(_SetAdd, accessorSet, [k]);
+          if (desc) {
+            const snap = _ObjectCreate(null) as BaselineDescriptorSnapshot;
+            snap.isAccessor = typeof desc.get === "function" || typeof desc.set === "function";
+            snap.value = desc.value;
+            snap.writable = desc.writable;
+            snap.get = desc.get;
+            snap.set = desc.set;
+            _ReflectApply(_MapSet, descMap, [k, snap]);
           }
         } catch {
           /* ignore */
@@ -6388,7 +6469,7 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
       /* ignore */
     }
     _ReflectApply(_MapSet, initialHostCollectionKeys, [obj, keySet]);
-    _ReflectApply(_MapSet, initialHostCollectionAccessors, [obj, accessorSet]);
+    _ReflectApply(_MapSet, initialHostCollectionDescs, [obj, descMap]);
   };
   const recordStyleSheetCollections = (sheet: unknown): void => {
     if (!isNonNullObject(sheet)) return;
@@ -6958,16 +7039,16 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
 
   if (typeof origDefineGetter === "function") {
     wrapMethod(targetObjectProto, "__defineGetter__", function __defineGetter__(this: unknown, prop: PropertyKey, fn: () => unknown) {
-      if (enabled && isBlockedProtoTarget(this)) {
-        throw new _TypeError(`Defining getters on global prototypes is disabled in ${label}.`);
+      if (enabled && (isBlockedProtoTarget(this) || isGuardedHostCollection(this))) {
+        throw new _TypeError(`Defining getters on global prototypes or host singletons is disabled in ${label}.`);
       }
       return _ReflectApply(origDefineGetter, this, [prop, fn]);
     });
   }
   if (typeof origDefineSetter === "function") {
     wrapMethod(targetObjectProto, "__defineSetter__", function __defineSetter__(this: unknown, prop: PropertyKey, fn: (v: unknown) => void) {
-      if (enabled && isBlockedProtoTarget(this)) {
-        throw new _TypeError(`Defining setters on global prototypes is disabled in ${label}.`);
+      if (enabled && (isBlockedProtoTarget(this) || isGuardedHostCollection(this))) {
+        throw new _TypeError(`Defining setters on global prototypes or host singletons is disabled in ${label}.`);
       }
       return _ReflectApply(origDefineSetter, this, [prop, fn]);
     });
@@ -7038,23 +7119,30 @@ export function installGlobalDefineGuard(opts: InstallGlobalDefineGuardOptions):
         if (step.done) break;
         const coll = step.value;
         const baseline = _ReflectApply(_MapGet, initialHostCollectionKeys, [coll]) as Set<PropertyKey> | undefined;
-        const baselineAccessors = _ReflectApply(_MapGet, initialHostCollectionAccessors, [coll]) as
-          | Set<PropertyKey>
+        const baselineDescs = _ReflectApply(_MapGet, initialHostCollectionDescs, [coll]) as
+          | Map<PropertyKey, BaselineDescriptorSnapshot>
           | undefined;
         try {
           const keys = _ReflectOwnKeys(coll);
           for (let i = 0; i < keys.length; i++) {
             const k = keys[i];
             if (baseline && (_ReflectApply(_SetHas, baseline, [k]) as boolean)) {
-              // Never skip untrusted accessor overrides at baseline keys (e.g. CSSStyleDeclaration
-              // properties like `document.body.style.color` or WebIDL indexed keys): if the
-              // baseline key was not originally an accessor, delete the own override to restore
-              // the native WebIDL property.
+              // Scrub any baseline key whose own descriptor was overwritten (either by a new
+              // data property value/writability override or a new/replaced accessor) so untrusted
+              // JS values/getters cannot persist across epochs on Blink legacy platform objects
+              // such as `document.body.style` or `location`.
               const desc = _ObjectGetOwnPropertyDescriptor(coll, k);
-              const isNewAccessor =
-                Boolean(desc && (typeof desc.get === "function" || typeof desc.set === "function")) &&
-                !(baselineAccessors && (_ReflectApply(_SetHas, baselineAccessors, [k]) as boolean));
-              if (!isNewAccessor) continue;
+              const baseDesc = baselineDescs
+                ? (_ReflectApply(_MapGet, baselineDescs, [k]) as BaselineDescriptorSnapshot | undefined)
+                : undefined;
+              if (!desc) continue;
+              const isAccessor = typeof desc.get === "function" || typeof desc.set === "function";
+              const modified = !baseDesc
+                ? true
+                : baseDesc.isAccessor
+                  ? !isAccessor || !_ObjectIs(desc.get, baseDesc.get) || !_ObjectIs(desc.set, baseDesc.set)
+                  : isAccessor || !_ObjectIs(desc.value, baseDesc.value) || desc.writable !== baseDesc.writable;
+              if (!modified) continue;
             }
             try {
               _ReflectDeleteProperty(coll, k);

@@ -220,8 +220,13 @@ if (cliMode) {
     delete process.env.OMNISYNTH_NEGATIVE_CACHE_SECONDS;
     delete process.env.DITTO_API_BASE;
     delete process.env.DITTO_API_URL;
+    delete process.env.DITTO_BASE_URL;
     delete process.env.DITTO_ROUTER_BASE;
     delete process.env.DITTO_CONFIG_DIR;
+    delete process.env.HEYDITTO_API_BASE;
+    delete process.env.HEYDITTO_API_URL;
+    delete process.env.HEYDITTO_BASE_URL;
+    delete process.env.HEYDITTO_CONFIG_DIR;
     scrubEnvCaseInsensitive(process.env, [
       "OMNISYNTH_FFMPEG",
       "HEYDITTO_BIN",
@@ -235,8 +240,13 @@ if (cliMode) {
       "OMNISYNTH_NEGATIVE_CACHE_SECONDS",
       "DITTO_API_BASE",
       "DITTO_API_URL",
+      "DITTO_BASE_URL",
       "DITTO_ROUTER_BASE",
       "DITTO_CONFIG_DIR",
+      "HEYDITTO_API_BASE",
+      "HEYDITTO_API_URL",
+      "HEYDITTO_BASE_URL",
+      "HEYDITTO_CONFIG_DIR",
     ]);
   }
   app.dock?.hide();

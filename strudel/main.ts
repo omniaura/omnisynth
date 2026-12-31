@@ -13,6 +13,7 @@ import {
   installReusedFrameAsyncGuards,
   installScopedEventListeners,
   installUntrustedFrameSandbox,
+  safeExtractErrorMessage,
 } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards } from "../shared/graphics-budget.ts";
 import { assertNoDynamicImport, installDynamicImportGuard } from "../shared/worklet-guard.ts";
@@ -77,7 +78,6 @@ const resetStrudelTimelines = (): void => {
 const BAND_RANGES: ReadonlyArray<readonly [number, number]> = [[1, 6], [6, 24], [24, 80], [80, 200]];
 // Capture primordials and lock down realm, graphics/WebGL/WASM, and Web Audio surfaces before untrusted Strudel code runs.
 const _Number = Number;
-const _String = String;
 const _Error = Error;
 const _isFinite = Number.isFinite;
 const _isSafeInteger = Number.isSafeInteger;
@@ -366,10 +366,17 @@ const audioBudget = installAudioAllocationGuards({
 // `lockSandboxBuiltins()` below installs override-safe `Object.prototype.then` / `Array.prototype.then`
 // locks before signaling `ready` or evaluating any untrusted Strudel code.
 
+const patternSafetyErrors = new WeakSet<object>();
+const _WeakSetAdd = WeakSet.prototype.add;
+const _WeakSetHas = WeakSet.prototype.has;
+const isPatternSafetyError = (value: unknown): boolean =>
+  typeof value === "object" && value !== null && (_ReflectApply(_WeakSetHas, patternSafetyErrors, [value]) as boolean);
+
 class PatternSafetyError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "PatternSafetyError";
+    _ReflectApply(_WeakSetAdd, patternSafetyErrors, [this]);
   }
 }
 
@@ -746,7 +753,7 @@ function guardLivePattern(pattern: Pattern): Pattern {
           }
           return haps;
         } catch (err) {
-          if (err instanceof PatternSafetyError) return trip(err.message);
+          if (isPatternSafetyError(err)) return trip(safeExtractErrorMessage(err, "Pattern exceeded safety limit."));
           throw err;
         } finally {
           inQueryArcDepth--;
@@ -1048,7 +1055,7 @@ try {
   onToggle: (value: boolean) => { playing = value; },
   onUpdateState: (value: { error?: Error }) => {
     if ((activeEvalTicket !== null && activeEvalTicket === generation) || (evalInFlight === 0 && playing)) {
-      error = value.error?.message ?? null;
+      error = value.error != null ? safeExtractErrorMessage(value.error) : null;
     }
   },
   onEvalError: (value: Error) => {
@@ -1057,7 +1064,7 @@ try {
       return;
     }
     if (activeEvalTicket !== null && activeEvalTicket === generation) {
-      error = value.message;
+      error = safeExtractErrorMessage(value);
     }
   },
   });
@@ -2200,16 +2207,20 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
           }),
         ])) as Pattern | undefined;
       } catch (err) {
+        // Extract error message and safety flag BEFORE tearing down epoch state so a hostile
+        // thrown Error/Proxy cannot run getters or traps after `clearEvalEffects("all")`.
+        const errMsg = safeExtractErrorMessage(err);
+        const isSafety = isPatternSafetyError(err);
         abortFailedEval();
         if (
           preEvalBudgetHigh &&
-          (_ReflectApply(_StringIndexOf, err instanceof _Error ? err.message : _String(err), [
+          (_ReflectApply(_StringIndexOf, errMsg, [
             "exceeds maximum audio sample budget",
           ]) as number) >= 0
         ) {
           throw new PatternSafetyError("Strudel audio budget exhausted by prior evaluation; frame reset required.");
         }
-        throw err;
+        throw isSafety ? new PatternSafetyError(errMsg) : new _Error(errMsg);
       } finally {
         if (evalTimer !== undefined) _clearTimeout(evalTimer);
         if (activeEvalTicket === ticket) activeEvalTicket = null;
@@ -2241,8 +2252,10 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       try {
         haps = queryBounded(guardedPattern, nextTempoOverride ?? nextSourceCps, nextTempoOverride);
       } catch (err) {
+        const errMsg = safeExtractErrorMessage(err);
+        const isSafety = isPatternSafetyError(err);
         abortFailedEval();
-        throw err;
+        throw isSafety ? new PatternSafetyError(errMsg) : new _Error(errMsg);
       }
       if (ticket !== generation) {
         hush();
@@ -2258,8 +2271,10 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
           if (eventData.mix !== undefined) setMix(eventData.mix, true);
           await replHandle.start();
         } catch (err) {
+          const errMsg = safeExtractErrorMessage(err);
+          const isSafety = isPatternSafetyError(err);
           abortFailedEval();
-          throw err;
+          throw isSafety ? new PatternSafetyError(errMsg) : new _Error(errMsg);
         }
       }
       if (ticket !== generation) { hush(); playing = false; message({ type: "reply", id, ok: false, error: "Superseded by a newer transport command." }); return; }
@@ -2269,7 +2284,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
     } else throw new _Error("Unknown Strudel action.");
     message({ type: "reply", id, ok: true, state: state() });
   } catch (value) {
-    const failure = value instanceof _Error ? value.message : _String(value);
+    const failure = safeExtractErrorMessage(value);
     if (ticket === generation) error = failure;
     // Only request an iframe reset when a timed-out untrusted evaluation is still settling
     // (`evalInFlight > 0` with `PatternSafetyError`) or baseline globals could not be restored,
@@ -2279,7 +2294,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       audioBudget.liveSamples() >= _MathFloor(audioBudget.maxSamples * 0.85) ||
       (_ReflectApply(_StringIndexOf, failure, ["exceeds maximum audio sample budget"]) as number) >= 0;
     const resetRequired =
-      (value instanceof PatternSafetyError && evalInFlight > 0) ||
+      (isPatternSafetyError(value) && evalInFlight > 0) ||
       globalScrubCorrupted ||
       poisonedLoadCache ||
       audioBudgetExhausted

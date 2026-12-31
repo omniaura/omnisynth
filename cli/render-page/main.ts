@@ -33,6 +33,7 @@ import {
   installScopedEventListeners,
   installUntrustedFrameSandbox,
   lockCustomElementRegistry,
+  safeExtractErrorMessage,
 } from "../../shared/frame-sandbox.ts";
 import { installStrudelTuning } from "../../shared/tuning.ts";
 import { assertSafeCssDataImages, installGraphicsAllocationGuards } from "../../shared/graphics-budget.ts";
@@ -1066,7 +1067,7 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
     const loads = await _PromiseAllSettled(pendingLoads);
     for (let i = 0; i < loads.length; i++) {
       const load = loads[i];
-      if (load.status === "rejected") pushLog(`sample bank failed to load: ${(load.reason as Error)?.message ?? load.reason}`);
+      if (load.status === "rejected") pushLog(`sample bank failed to load: ${safeExtractErrorMessage(load.reason)}`);
     }
     if (_mapSize(pPatterns)) {
       let patterns: StrudelPattern[] = [];
@@ -1093,7 +1094,7 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
     }
     return nullProto({ pattern, error: null, cps });
   } catch (error) {
-    let message = error instanceof _Error ? error.message : _String(error);
+    let message = safeExtractErrorMessage(error);
     if (/\[mini\] parse error/.test(message)) message += ' Hint: double quotes and backticks are mini-notation in Strudel; use single quotes for plain JS strings (labels, string concatenation).';
     return nullProto({ pattern: null, error: message, cps });
   } finally {
@@ -1117,10 +1118,15 @@ function soundName(value: Record<string, unknown>): string | null {
 const PROBE_SLICE_CYCLES = 1 / 32;
 const MAX_DEFAULT_SPAN_CYCLES = 250_000;
 
+const eventCapErrors = new _WeakSet<object>();
+const isEventCapError = (value: unknown): boolean =>
+  typeof value === "object" && value !== null && (_ReflectApply(_WeakSetHas, eventCapErrors, [value]) as boolean);
+
 class EventCapError extends Error {
   constructor(maxHaps: number) {
     super(`pattern produced more than ${maxHaps} events`);
     this.name = "EventCapError";
+    _ReflectApply(_WeakSetAdd, eventCapErrors, [this]);
   }
 }
 
@@ -1356,11 +1362,11 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
       }
     }
   } catch (err) {
-    if (err instanceof EventCapError) {
+    if (isEventCapError(err)) {
       queryError = `pattern produced more than ${MAX_PAGE_CHECK_HAPS} events across ${cycles} cycles`;
       truncatedByEventCap = true;
     } else {
-      queryError = err instanceof Error ? err.message : String(err);
+      queryError = safeExtractErrorMessage(err);
     }
   }
   const errors = [...(queryError ? [queryError] : []), ...[...unknown].map((n) => `sound "${n}" is not loaded (check spelling, bank, or add samples(...) / --samples)`), ...valueErrors];
@@ -1393,7 +1399,7 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
         }
         if (count === 0) warnings.push(`${layer.kind} ${layer.index} of ${layer.of}${groups.size > 1 ? ` (call ${layer.group} of ${groups.size})` : ""} produced no events in ${cycles} cycles`);
       } catch (err) {
-        if (err instanceof EventCapError) break layerLoop;
+        if (isEventCapError(err)) break layerLoop;
         /* the layer's own error surfaces in the full query */
       }
     }
@@ -2182,9 +2188,11 @@ async function renderStrudel(opts: {
     try {
       pattern = _ReflectApply(origPatternSeedFn, pattern, [opts.patternSeed]);
     } catch (error) {
+      const msg = safeExtractErrorMessage(error);
+      resetCliEvalIsolation();
       return nullProto({
         ok: false,
-        error: error instanceof _Error ? error.message : _String(error),
+        error: msg,
         logs: [...logs],
       });
     }
@@ -2224,8 +2232,9 @@ async function renderStrudel(opts: {
   try {
     haps = onsetHapsBounded(pattern, 0, endCycle, tempo, MAX_PAGE_HAPS);
   } catch (err) {
+    const msg = safeExtractErrorMessage(err);
     resetCliEvalIsolation();
-    return nullProto({ ok: false, error: err instanceof Error ? err.message : String(err), logs: [...logs] });
+    return nullProto({ ok: false, error: msg, logs: [...logs] });
   }
   // Drain and scrub any microtask chains, globals, DOM mutations, or queued side effects left by
   // untrusted Pattern queryArc callbacks before `renderVoices()` flips `evalActive = true`.
@@ -2354,7 +2363,7 @@ async function renderTone(opts: { id: string; song: SongFile; seconds: number; s
     storeResult(opts.id, { channels, sampleRate: opts.sampleRate });
     return nullProto({ ok: errors.length === 0, error: errors[0] ?? null, frames: channels[0].length, totalBars: engine.totalBars, ...(taps ? { parts: taps.levels() } : {}), ...(engine.lostNotes.size ? { lost: [...engine.lostNotes].map(([id, count]) => ({ id, count })) } : {}), logs: _ReflectApply(_arraySlice, logs, []) as string[] });
   } catch (error) {
-    return nullProto({ ok: false, error: error instanceof _Error ? error.message : _String(error), logs: _ReflectApply(_arraySlice, logs, []) as string[] });
+    return nullProto({ ok: false, error: safeExtractErrorMessage(error), logs: _ReflectApply(_arraySlice, logs, []) as string[] });
   } finally {
     Tone.Reverb.prototype.generate = generate;
     try {

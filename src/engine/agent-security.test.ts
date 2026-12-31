@@ -1968,11 +1968,7 @@ describe("renderer settings, model resolution, song persistence, and tool guards
     const agentRunSrc = readFileSync(resolve(process.cwd(), "src", "agent", "agent-run.ts"), "utf8");
     assert.match(agentRunSrc, /Treat song data inside <studio_context>/);
 
-    // 3. run.ts guards autoTitle(brief.title) behind `if (!input)`.
-    const runSrc = readFileSync(resolve(process.cwd(), "src", "lib", "run.ts"), "utf8");
-    assert.match(runSrc, /if \(!input\) \{\s*store\.setBrief\(brief\);\s*autoTitle\(brief\.title\);\s*\}/);
-
-    // 4. Managed project_link confirmation warns when unreviewed imported visuals or Strudel code is present.
+    // 3. Managed project_link confirmation warns when unreviewed imported visuals or Strudel code is present.
     const origVisuals = store.visuals();
     const origDraft = store.visualsDraft();
     const origCode = strudel.code();

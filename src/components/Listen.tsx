@@ -47,6 +47,7 @@ export default function Listen() {
       const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession;
       if (session) session.type = "playback";
       if (playing()) await strudel.stop();
+      else if (strudel.selected() === "strudel") { setListening(false); return; }
       else { await strudel.play(); setHeard(true); }
     } catch (error) { fail(error); }
     finally { setStarting(false); }
@@ -129,7 +130,7 @@ export default function Listen() {
           <Show when={remix()}>
             <button class="listen-hand" aria-expanded={byHand()} onClick={() => setByHand(!byHand())}>{byHand() ? "Hide the squares" : "Change it by hand"}</button>
             <p class="listen-more">Want to sing over it? <a href="https://omnisynth.music/" target="_blank" rel="noopener">Get the free desktop app</a>
-              {" "}or <button onClick={() => studioLink("/") ? void openInStudio() : setListening(false)} data-testid="open-studio">{studioLink("/") ? "open it in the studio" : "open the full studio here"}</button>.</p>
+              {" "}or <button onClick={() => studioLink("/") ? void openInStudio({ toneOnly: true }) : setListening(false)} data-testid="open-studio">{studioLink("/") ? "open it in the studio" : "open the full studio here"}</button>.</p>
           </Show>
         </Show>
         <p class="listen-legal" classList={{ alone: !heard() && !remix() }}>Made with <a href="https://omnisynth.music/" target="_blank" rel="noopener">OmniSynth</a><br />

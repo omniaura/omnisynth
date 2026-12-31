@@ -24,10 +24,10 @@ bun.plugin({
     })),
 });
 const { Bridge } = await import("../../electron/bridge");
-const { findBinary, listAgents, removeAgent, saveAgent, startAgent } = await import("../../electron/agents");
+const { allowAgentsInQa, cancelAllAgents, findBinary, listAgents, removeAgent, saveAgent, startAgent } = await import("../../electron/agents");
 const { setQaCredentialsIsolated } = await import("../../electron/ipc-guard");
 const { deleteSecret, getSecret, MAX_SECRETS_FILE_BYTES, setSecret } = await import("../../electron/secrets");
-const { parseAgentInstance } = await import("../../shared/agents");
+const { changesExecution, parseAgentInstance } = await import("../../shared/agents");
 
 const calls: Array<{ id: string; kind: string; name?: string; agentRun?: string }> = [];
 const bridge = new Bridge({
@@ -223,4 +223,67 @@ test("secrets store rejects writes exceeding MAX_SECRETS_FILE_BYTES and refuses 
   assert.throws(() => deleteSecret("existing.key"), /exceeds the 1 MiB storage limit/);
   // Clean up oversized file so any later test in this file sees a valid store.
   rmSync(secretsFile, { force: true });
+});
+
+test("new non-built-in agent clones require approval, concurrent listAgents(true) coalesces probes, and cancelAllAgents terminates active probes", async () => {
+  // 1. Creating a brand-new non-built-in instance ID requires approval even without custom binary/env.
+  const clone = parseAgentInstance({ id: "clone1", driver: "claudeAgent" });
+  assert.equal(changesExecution(clone, undefined), true, "new non-built-in clone must require execution approval");
+  let approvals = 0;
+  await assert.rejects(
+    () => saveAgent({ id: "clone1", driver: "claudeAgent" }, async () => { approvals++; return false; }),
+    /Not saved/,
+  );
+  assert.equal(approvals, 1, "saveAgent must prompt before persisting a new non-built-in instance");
+
+  if (process.platform === "win32") return;
+
+  // 2. Coalesce identical (driver, binary, homePath) probes across multiple instances and concurrent refresh calls.
+  const binDir = mkdtempSync(join(tmpdir(), "omnisynth-probe-bin-"));
+  chmodSync(binDir, 0o755);
+  const countFile = join(binDir, "count.txt");
+  const fakeClaude = join(binDir, "claude-probe");
+  writeFileSync(
+    fakeClaude,
+    `#!/bin/sh\necho 1 >> ${JSON.stringify(countFile)}\n/bin/sleep 0.25\necho '{"loggedIn":true}'\n`,
+    { mode: 0o755 },
+  );
+  chmodSync(fakeClaude, 0o755);
+
+  await saveAgent({ id: "probeA", driver: "claudeAgent", config: { binaryPath: fakeClaude } }, async () => true);
+  await saveAgent({ id: "probeB", driver: "claudeAgent", config: { binaryPath: fakeClaude } }, async () => true);
+  const prevPath = process.env.PATH;
+  setQaCredentialsIsolated(true);
+  allowAgentsInQa();
+  process.env.PATH = "";
+  try {
+    const [r1, r2, r3] = await Promise.all([listAgents(true), listAgents(true), listAgents(true)]);
+    assert.equal(r1.find((a) => a.id === "probeA")?.health, "ready");
+    assert.equal(r2.find((a) => a.id === "probeB")?.health, "ready");
+    assert.equal(r3.find((a) => a.id === "probeA")?.health, "ready");
+    const runs = (await import("node:fs")).readFileSync(countFile, "utf8").trim().split("\n").filter(Boolean).length;
+    assert.equal(runs, 1, `expected identical concurrent probes to coalesce to 1 spawn, got ${runs}`);
+
+    // 3. cancelAllAgents() aborts an active slow probe promptly instead of leaving it orphaned.
+    const slowClaude = join(binDir, "claude-slow");
+    writeFileSync(slowClaude, "#!/bin/sh\n/bin/sleep 5\necho '{\"loggedIn\":true}'\n", { mode: 0o755 });
+    chmodSync(slowClaude, 0o755);
+    await saveAgent({ id: "probeSlow", driver: "claudeAgent", config: { binaryPath: slowClaude } }, async () => true);
+
+    const startedAt = Date.now();
+    const pending = listAgents(true);
+    await new Promise((r) => setTimeout(r, 80));
+    cancelAllAgents();
+    const result = await pending;
+    const elapsed = Date.now() - startedAt;
+    assert.equal(result.find((a) => a.id === "probeSlow")?.health, "installed");
+    assert.ok(elapsed < 2000, `cancelAllAgents() must terminate slow health probes promptly (took ${elapsed}ms)`);
+  } finally {
+    process.env.PATH = prevPath;
+    setQaCredentialsIsolated(false);
+    await removeAgent("probeA");
+    await removeAgent("probeB");
+    await removeAgent("probeSlow");
+    rmSync(binDir, { recursive: true, force: true });
+  }
 });

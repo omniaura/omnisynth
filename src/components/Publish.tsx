@@ -2,6 +2,7 @@ import { createEffect, createSignal, For, on, Show } from "solid-js";
 import { errorMessage } from "../../shared/errors";
 import { bridge } from "../agent/client";
 import { PAGE_CHANGED, PAGE_GONE, publish, published, share, type FoundPage } from "../lib/projects";
+import { strudel } from "../engine/strudel";
 import { store } from "../stores/app";
 import { studio } from "../lib/site";
 import "./ProjectFiles.css";
@@ -23,6 +24,7 @@ export default function Publish(props: { open: boolean; close: () => void }) {
   let visit = 0;
   const link = () => snapshot() || last()?.url || "";
   const hasVoice = () => store.song.audioTracks.some((track) => track.clips.length);
+  const hasHiddenUntrustedCode = () => store.visualsDraft() !== null || (strudel.selected() === "tone" && strudel.isUntrustedDraft());
 
   async function run(task: () => Promise<void>) {
     if (busy()) return;
@@ -97,6 +99,7 @@ export default function Publish(props: { open: boolean; close: () => void }) {
       : last() ? "You’ve changed this song since you published it. Updating the page keeps its link, and everyone who opens it hears the new version."
       : `Puts the song on ${HOST} under your Ditto name. Anyone with the link can play it and make their own version.`}</p>
     <Show when={hasVoice()}><p>Your recorded voice stays {studio ? "in this browser" : "on this computer"}. The published song has the beat without it.</p></Show>
+    <Show when={hasHiddenUntrustedCode()}><p>This song includes unreviewed imported visuals or Strudel code.</p></Show>
     <Show when={choices().length}>
       <ul class="publish-choices">
         <For each={choices()}>{(page) => <li>

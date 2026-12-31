@@ -1,5 +1,5 @@
 import { app } from "electron";
-import { execFile } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -59,15 +59,76 @@ const STATUS_COMMAND: Partial<Record<AgentInstance["driver"], { args: string[]; 
   cursor: { args: ["status"], signedOut: /not logged in/i },
 };
 
-const checks = new Map<string, { at: number; health: Promise<AgentHealth> }>();
+const completedChecks = new Map<string, { at: number; health: AgentHealth }>();
+const inFlightChecks = new Map<string, Promise<AgentHealth>>();
+const activeCheckProcs = new Set<{ child: ChildProcess; dir: string; abort: () => void }>();
+const MAX_CONCURRENT_HEALTH_CHECKS = 4;
+const HEALTH_CHECK_TIMEOUT_MS = 6_000;
+const HEALTH_CHECK_MAX_BYTES = 256 * 1024;
+let activeHealthCheckSlots = 0;
+let probeEpoch = 0;
+const healthCheckQueue: Array<() => void> = [];
+
+function withHealthCheckSlot<T>(task: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const start = () => {
+      activeHealthCheckSlots++;
+      task().then(resolve, reject).finally(() => {
+        activeHealthCheckSlots--;
+        const next = healthCheckQueue.shift();
+        if (next) next();
+      });
+    };
+    if (activeHealthCheckSlots < MAX_CONCURRENT_HEALTH_CHECKS) start();
+    else healthCheckQueue.push(start);
+  });
+}
+
+function invalidateDriverChecks(driver: AgentInstance["driver"]): void {
+  const prefix = `${driver}\0`;
+  for (const key of completedChecks.keys()) {
+    if (key.startsWith(prefix)) completedChecks.delete(key);
+  }
+}
+
+function killProbeProcess(child: ChildProcess): void {
+  const pid = child.pid;
+  if (!pid) return;
+  const signal = (sig: NodeJS.Signals) => {
+    try {
+      if (process.platform === "win32") child.kill();
+      else process.kill(-pid, sig);
+    } catch {
+      try { child.kill(sig); } catch { /* already exited */ }
+    }
+  };
+  signal("SIGTERM");
+  if (process.platform !== "win32") {
+    const escalate = setTimeout(() => {
+      if (child.exitCode == null && child.signalCode == null) signal("SIGKILL");
+    }, 1500);
+    escalate.unref();
+    const clear = () => clearTimeout(escalate);
+    child.once("exit", clear);
+    child.once("close", clear);
+  }
+}
 
 function signedIn(instance: AgentInstance, binary: string, env: NodeJS.ProcessEnv): Promise<AgentHealth> {
   const command = STATUS_COMMAND[instance.driver];
   // A gateway key in the settings means the agent's own sign-in is not used.
   if (!command || instance.environment.length) return Promise.resolve("installed");
-  const cached = checks.get(instance.id);
-  if (cached && Date.now() - cached.at < HEALTH_TTL_MS) return cached.health;
-  const health = new Promise<AgentHealth>((resolve) => {
+  const key = `${instance.driver}\0${binary}\0${instance.config.homePath ?? ""}`;
+  const cached = completedChecks.get(key);
+  if (cached && Date.now() - cached.at < HEALTH_TTL_MS) return Promise.resolve(cached.health);
+  const existing = inFlightChecks.get(key);
+  if (existing) return existing;
+  const epoch = probeEpoch;
+  const health = withHealthCheckSlot(() => new Promise<AgentHealth>((resolve) => {
+    if (epoch !== probeEpoch) {
+      resolve("installed");
+      return;
+    }
     let dir = "";
     try {
       dir = mkdtempSync(join(privateAgentWorkDirBase(), "omnisynth-agent-check-"));
@@ -85,13 +146,65 @@ function signedIn(instance: AgentInstance, binary: string, env: NodeJS.ProcessEn
       resolve("installed");
       return;
     }
-    execFile(program.file, program.args, { cwd: dir, env: withPrivateTemp(agentEnvironment(env, instance), dir), windowsHide: true, timeout: 6000, maxBuffer: 256 * 1024 }, (error, stdout, stderr) => {
+    let settled = false;
+    let outputBytes = 0;
+    let stdout = "";
+    let stderr = "";
+    let child: ChildProcess;
+    try {
+      child = spawn(program.file, program.args, {
+        cwd: dir,
+        env: withPrivateTemp(agentEnvironment(env, instance), dir),
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        detached: process.platform !== "win32",
+      });
+    } catch {
       void removeWorkDir(dir);
-      if (command.signedOut.test(`${stdout}\n${stderr}`)) resolve("signin");
-      else resolve(error ? "installed" : "ready");
+      resolve("installed");
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (result: AgentHealth) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      activeCheckProcs.delete(entry);
+      void removeWorkDir(dir);
+      resolve(result);
+    };
+    const abort = () => {
+      killProbeProcess(child);
+      finish("installed");
+    };
+    const entry = { child, dir, abort };
+    activeCheckProcs.add(entry);
+    timer = setTimeout(abort, HEALTH_CHECK_TIMEOUT_MS);
+    timer.unref();
+    const capture = (which: "out" | "err") => (chunk: Buffer) => {
+      if (settled) return;
+      outputBytes += chunk.byteLength;
+      if (outputBytes > HEALTH_CHECK_MAX_BYTES) {
+        abort();
+        return;
+      }
+      const text = chunk.toString("utf8");
+      if (which === "out") stdout += text;
+      else stderr += text;
+    };
+    child.stdout?.on("data", capture("out"));
+    child.stderr?.on("data", capture("err"));
+    child.once("error", () => finish("installed"));
+    child.once("close", (code, sig) => {
+      if (command.signedOut.test(`${stdout}\n${stderr}`)) finish("signin");
+      else finish(code === 0 && !sig ? "ready" : "installed");
     });
+  })).then((result) => {
+    if (inFlightChecks.get(key) === health) inFlightChecks.delete(key);
+    if (epoch === probeEpoch) completedChecks.set(key, { at: Date.now(), health: result });
+    return result;
   });
-  checks.set(instance.id, { at: Date.now(), health });
+  inFlightChecks.set(key, health);
   return health;
 }
 
@@ -112,7 +225,7 @@ async function status(instance: AgentInstance, env: NodeJS.ProcessEnv): Promise<
 }
 
 export async function listAgents(refresh = false): Promise<AgentStatus[]> {
-  if (refresh) checks.clear();
+  if (refresh) completedChecks.clear();
   if (!disabled()) await warmLoginEnv();
   const env = environment();
   return Promise.all(all().map((instance) => status(instance, env)));
@@ -140,7 +253,7 @@ export function saveAgent(raw: unknown, approve: (instance: AgentInstance) => Pr
     const stored = load().filter((instance) => instance.id !== next.id);
     if (stored.length >= MAX_AGENT_INSTANCES) throw new Error(`OmniSynth keeps at most ${MAX_AGENT_INSTANCES} providers`);
     setSecret(STORE_KEY, JSON.stringify([...stored, next]));
-    checks.delete(next.id);
+    invalidateDriverChecks(next.driver);
   };
   const next = saveQueue.then(work, work);
   saveQueue = next.catch(() => undefined);
@@ -157,7 +270,7 @@ export function removeAgent(id: string, approve?: (instance: AgentInstance) => P
       if (next && changesExecution(next, previous) && !await approve(next)) throw new Error("Not saved");
     }
     setSecret(STORE_KEY, JSON.stringify(load().filter((instance) => instance.id !== id)));
-    checks.delete(id);
+    invalidateDriverChecks(previous.driver);
   };
   const next = saveQueue.then(work, work);
   saveQueue = next.catch(() => undefined);
@@ -166,7 +279,13 @@ export function removeAgent(id: string, approve?: (instance: AgentInstance) => P
 
 const running = new Map<string, AbortController>();
 export function cancelAgent(runId: string): void { running.get(runId)?.abort(); }
-export function cancelAllAgents(): void { for (const controller of running.values()) controller.abort(); }
+export function cancelAllAgents(): void {
+  probeEpoch++;
+  completedChecks.clear();
+  inFlightChecks.clear();
+  for (const controller of running.values()) controller.abort();
+  for (const entry of [...activeCheckProcs]) entry.abort();
+}
 
 export async function startAgent(request: AgentRunRequest, options: {
   openSession: (runId: string) => { url: string; token: string; close: () => void };
@@ -197,7 +316,7 @@ export async function startAgent(request: AgentRunRequest, options: {
     });
   } catch (error) {
     // A sign-in problem found mid-run should show in Settings straight away.
-    checks.delete(instance.id);
+    invalidateDriverChecks(instance.driver);
     throw error;
   } finally {
     session?.close();

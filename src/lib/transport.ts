@@ -25,8 +25,9 @@ export function attempt(action: () => unknown): void {
 
 export async function togglePlay(): Promise<void> {
   if (engine.isPlaying || strudel.status().playing) return strudel.pause();
-  if (shouldRevealUntrustedStrudel({ selected: strudel.selected(), isUntrustedDraft: strudel.isUntrustedDraft(), mode: store.mode() })) {
-    store.setMode("studio");
+  if (shouldRevealUntrustedStrudel({ selected: strudel.selected(), isUntrustedDraft: strudel.isUntrustedDraft(), mode: store.mode(), view: store.view() })) {
+    if (store.view() !== "studio") store.setView("studio");
+    if (store.mode() !== "studio") store.setMode("studio");
     store.showToast("Review the imported Strudel code in Studio before playing.");
     return;
   }

@@ -33,7 +33,7 @@ import { editTone } from "./lib/tone-history";
 import { errorMessage } from "../shared/errors";
 import { autosave } from "./lib/autosave";
 import { keepRecordings } from "./lib/recordings";
-import { player, studio, webBuild } from "./lib/site";
+import { mayPersistLocal, onStudioLeave, player, studio, webBuild } from "./lib/site";
 import { SessionNotice } from "./web/AccountSettings";
 
 /** Single keys in the studio, shown in the tooltip of each button. */
@@ -186,12 +186,14 @@ export default function App() {
     registerLibraryPatches();
     const pendingRecordTimers = new Set<ReturnType<typeof setTimeout>>();
     const pendingRecordResolvers = new Set<() => void>();
-    onCleanup(() => {
+    const cancelPendingRecordings = () => {
       for (const timer of pendingRecordTimers) clearTimeout(timer);
       pendingRecordTimers.clear();
       for (const cancel of pendingRecordResolvers) cancel();
       pendingRecordResolvers.clear();
-    });
+    };
+    onCleanup(cancelPendingRecordings);
+    onCleanup(onStudioLeave(cancelPendingRecordings));
     engine.deck.onRecorded = (_id, apply) => {
       // Undo or a project change may still be running; the take waits its turn.
       return new Promise<boolean>((resolve, reject) => {
@@ -206,6 +208,7 @@ export default function App() {
         pendingRecordResolvers.add(cancel);
         const place = () => {
           if (done) return;
+          if (!mayPersistLocal()) { finish(false); return; }
           if (projectHistory.busy()) {
             const timer = setTimeout(() => {
               pendingRecordTimers.delete(timer);
@@ -227,7 +230,7 @@ export default function App() {
           const project = autosave.id();
           void autosave.flush().then(() => {
             const state = autosave.current().state;
-            finish(autosave.id() === project && state !== "off" && state !== "failed");
+            finish(mayPersistLocal() && autosave.id() === project && state !== "off" && state !== "failed");
           }, () => finish(false));
         };
         place();

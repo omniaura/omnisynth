@@ -84,6 +84,57 @@ export const AGENT_ENV_BLOCKED = /^(?:DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_C
 const ENV_BLOCKED = AGENT_ENV_BLOCKED;
 const WINDOWS_RESERVED_SEGMENT_RE = /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$)(?:\.|$)/i;
 
+function parseAgentIpv4(ip: string): [number, number, number, number] | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : NaN));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return nums as [number, number, number, number];
+}
+
+function isInternalAgentIpv4([a, b, c]: [number, number, number, number]): boolean {
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8 (RFC 1918)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (RFC 6598 CGNAT)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918)
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (IETF protocol assignments)
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 (6to4 relay anycast)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC 1918)
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 (benchmarking)
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 (TEST-NET-2)
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 (TEST-NET-3)
+  if (a >= 224) return true; // multicast + reserved/broadcast
+  return false;
+}
+
+function parseAgentIpv6Words(ip: string): number[] | null {
+  let s = ip.toLowerCase();
+  const zone = s.indexOf("%");
+  if (zone >= 0) s = s.slice(0, zone);
+  const lastColon = s.lastIndexOf(":");
+  if (lastColon >= 0 && s.slice(lastColon + 1).includes(".")) {
+    const v4 = parseAgentIpv4(s.slice(lastColon + 1));
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    s = `${s.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const parsePart = (part: string) =>
+    part ? part.split(":").map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN)) : [];
+  const left = parsePart(halves[0]);
+  const right = halves.length === 2 ? parsePart(halves[1]) : [];
+  if (left.some(Number.isNaN) || right.some(Number.isNaN)) return null;
+  if (halves.length === 1) return left.length === 8 ? left : null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
 function isPrivateOrMetadataNonLoopbackHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   if (!h) return true;
@@ -95,21 +146,41 @@ function isPrivateOrMetadataNonLoopbackHost(hostname: string): boolean {
     h.endsWith(".localhost") ||
     h.endsWith(".local") ||
     h.endsWith(".internal") ||
-    h.endsWith(".localdomain")
+    h.endsWith(".localdomain") ||
+    h === "home.arpa" ||
+    h.endsWith(".home.arpa")
   ) {
     return true;
   }
-  const v4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(h);
-  if (v4) {
-    const [a, b] = [Number(v4[1]), Number(v4[2])];
-    if (a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || a >= 224) {
+  if (h.includes(":")) {
+    const w = parseAgentIpv6Words(h);
+    if (!w) return true;
+    // Fail closed to IANA Global Unicast (2000::/3): blocks ::, ULA, link-local, site-local,
+    // multicast, IPv4-mapped/translated/compatible, NAT64 (64:ff9b::/96, 64:ff9b:1::/48), etc.
+    if ((w[0] & 0xe000) !== 0x2000) return true;
+    // 6to4 (2002::/16): inspect embedded IPv4 address.
+    if (w[0] === 0x2002) {
+      return isInternalAgentIpv4([w[1] >> 8, w[1] & 0xff, w[2] >> 8, w[2] & 0xff]);
+    }
+    // Special-use sub-blocks within 2000::/3: Teredo, Documentation, Benchmarking, ORCHID/v2, RFC 9637.
+    if (
+      w[0] === 0x2001 &&
+      (w[1] === 0x0000 ||
+        w[1] === 0x0db8 ||
+        (w[1] === 0x0002 && w[2] === 0) ||
+        (w[1] & 0xfff0) === 0x0010 ||
+        (w[1] & 0xfff0) === 0x0020)
+    ) {
       return true;
     }
+    if (w[0] === 0x3fff && (w[1] & 0xf000) === 0x0000) return true;
+    return false;
   }
-  if (h.includes(":")) {
-    const firstHex = parseInt(h.split(":")[0] || "0", 16);
-    if (!Number.isFinite(firstHex) || firstHex < 0x2000 || firstHex > 0x3fff) return true;
-  }
+  // Single-label non-localhost hostnames (e.g. `metadata`, `kubernetes`, `intranet`) are internal.
+  if (!h.includes(".")) return true;
+  const v4 = parseAgentIpv4(h);
+  if (v4) return isInternalAgentIpv4(v4);
+  if (/^(?:0x[\da-f]+|\d+)(?:\.(?:0x[\da-f]+|\d+))*$/i.test(h)) return true;
   return false;
 }
 

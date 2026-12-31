@@ -189,6 +189,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   /** True while signOut() is clearing local data or after this tab signed out / lost ownership. */
   let persistencePaused = false;
   let localSignOutActive = false;
+  let signOutAborted = false;
   let persistenceStopped = false;
   let signingOut: Promise<void> | undefined;
 
@@ -238,10 +239,11 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   }
 
   const onStorage = (event: { key: string | null; newValue: string | null }) => {
-    if (tabOwner === null && !arriving) return;
+    if (tabOwner === null && !arriving && !localSignOutActive) return;
     const expectedOwner = tabOwner ?? arrivingOwner;
     // `localStorage.clear()` fires key === null; owner removal/switch fires key === ownerKey.
     if (event.key === null || (event.key === ownerKey && (expectedOwner === null || event.newValue !== expectedOwner))) {
+      if (localSignOutActive) signOutAborted = true;
       if (tabOwner !== null) {
         evictTab();
       } else {
@@ -276,9 +278,10 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       }
       return;
     }
-    if (tabOwner === null && !arriving) return;
+    if (tabOwner === null && !arriving && !localSignOutActive) return;
     const expectedOwner = tabOwner ?? arrivingOwner;
     if (data?.type === "signout" || (data?.type === "owner" && (expectedOwner === null || data.owner !== expectedOwner))) {
+      if (localSignOutActive) signOutAborted = true;
       if (tabOwner !== null) {
         evictTab();
       } else {
@@ -540,25 +543,32 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   async function signOut(): Promise<void> {
     return signingOut ??= (async () => {
       localSignOutActive = true;
+      signOutAborted = false;
       clearPauseTimer();
       persistencePaused = true;
       // Teardown local and sibling tab persistence (close IDB handles, discard active recordings,
       // cancel Producer runs, disconnect autosave) BEFORE deleting IndexedDB and localStorage.
       deps.onPause?.();
       notifyOtherTabs({ type: "pause" });
-      const heartbeat = setInterval(() => notifyOtherTabs({ type: "pause" }), Math.max(5, Math.floor(pauseTimeoutMs / 3)));
+      const heartbeat = setInterval(() => {
+        if (!signOutAborted) notifyOtherTabs({ type: "pause" });
+      }, Math.max(5, Math.floor(pauseTimeoutMs / 3)));
+      let wiped = false;
       try {
-        await forgetWork();
+        wiped = await forgetWork(() => !signOutAborted);
       } catch (error) {
         localSignOutActive = false;
         persistencePaused = false;
-        notifyOtherTabs({ type: "resume" });
-        if (!persistenceStopped && ownsBrowser(tabOwner)) deps.onEnter?.();
+        if (!signOutAborted && !persistenceStopped) {
+          notifyOtherTabs({ type: "resume" });
+          if (ownsBrowser(tabOwner)) deps.onEnter?.();
+        }
         throw error;
       } finally {
         localSignOutActive = false;
         clearInterval(heartbeat);
       }
+      if (!wiped || signOutAborted) return;
       disarmTab();
       notifyOtherTabs({ type: "signout" });
     })().finally(() => { signingOut = undefined; });

@@ -1,9 +1,15 @@
 import { execFile, type ChildProcess } from "node:child_process";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { app, dialog, type BrowserWindow } from "electron";
 import { resolveTrustedWindowsSystemRoot } from "../cli/env";
-import { assertSafeOutputDirAnchor, prepareSafeOutputDir, type SafeOutputDirAnchor, writeOutputFileAtomic } from "../cli/fs-safe";
+import {
+  assertSafeOutputDirAnchor,
+  createUniqueAnchoredSubdir,
+  prepareSafeOutputDir,
+  type SafeOutputDirAnchor,
+  writeOutputFileAtomic,
+} from "../cli/fs-safe";
 import { normalizeForExport } from "../cli/master";
 import { formatMixNotes, type MixNotes } from "../cli/mix-notes";
 import type { MixCheckResult } from "../shared/ipc";
@@ -267,6 +273,7 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
     const name = sanitizeSuggestedFilename(request.name, "Song", 80);
     const chosen = (await dialog.showOpenDialog(parent, { properties: ["openDirectory", "createDirectory"], buttonLabel: "Export here", message: "Choose where to put the folder of stems and MIDI" })).filePaths[0];
     if (!chosen || parent.isDestroyed()) return null;
+    const chosenAnchor = prepareSafeOutputDir(chosen, "export folder");
     const dir = await createPrivateWaveWorkDir();
     activeTempDir = dir;
     let aborted = false;
@@ -307,13 +314,15 @@ export async function exportSong(parent: BrowserWindow, request: SongExport): Pr
       assertExportBudget(deadline);
       normalizeForExport(mix, EXPORT_RATE, -14, -1);
       assertExportBudget(deadline);
-      let folder = join(chosen, `${name} stems`);
-      for (let n = 2; ; n++) {
-        try { await mkdir(folder, { mode: 0o700 }); break; }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST" || n > 99) throw error; folder = join(chosen, `${name} stems ${n}`); }
-      }
+      const created = createUniqueAnchoredSubdir(chosenAnchor, `${name} stems`, {
+        parentLabel: "export folder",
+        label: "stem export folder",
+        mode: 0o700,
+        maxAttempts: 99,
+      });
+      const folder = created.dir;
+      const folderAnchor = created.anchor;
       made = folder;
-      const folderAnchor = prepareSafeOutputDir(folder, "stem export folder");
       madeAnchor = folderAnchor;
       const used = new Set<string>();
       const place = (label: string, bytes: Uint8Array, extension: string) => {

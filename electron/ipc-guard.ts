@@ -1063,6 +1063,7 @@ export const PAIRED_PROVIDER_ENV_GROUPS: readonly (readonly string[])[] = [
     "ANTHROPIC_AWS_BASE_URL",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_MODEL",
   ],
   ["OPENAI_BASE_URL", "OPENAI_API_BASE", "CODEX_OSS_BASE_URL", "CODEX_URL", "OPENAI_API_KEY", "CODEX_API_KEY"],
@@ -1093,14 +1094,18 @@ export function mergeLoginEnv(
 ): NodeJS.ProcessEnv {
   const out = Object.create(null) as NodeJS.ProcessEnv;
   const shellOwnedKeys = new Set<string>();
+  const shellKeysUpper = new Set<string>();
+  for (const key of Object.keys(shellEnv)) {
+    if (shellEnv[key]) shellKeysUpper.add(key.toUpperCase());
+  }
   for (const group of PAIRED_PROVIDER_ENV_GROUPS) {
-    const ownedByShell = group.some((k) => Object.hasOwn(shellEnv, k) && Boolean(shellEnv[k]));
+    const ownedByShell = group.some((k) => shellKeysUpper.has(k.toUpperCase()));
     if (ownedByShell) {
-      for (const k of group) shellOwnedKeys.add(k);
+      for (const k of group) shellOwnedKeys.add(k.toUpperCase());
     }
   }
   for (const key of Object.keys(processEnv)) {
-    if (isUnsafeMergedEnvKey(key) || shellOwnedKeys.has(key)) continue;
+    if (isUnsafeMergedEnvKey(key) || shellOwnedKeys.has(key.toUpperCase())) continue;
     const val = processEnv[key];
     if (val !== undefined) out[key] = val;
   }
@@ -1108,8 +1113,8 @@ export function mergeLoginEnv(
     if (isUnsafeMergedEnvKey(key)) continue;
     out[key] = shellEnv[key];
   }
-  for (const key of shellOwnedKeys) {
-    if (!Object.hasOwn(shellEnv, key)) {
+  for (const key of Object.keys(out)) {
+    if (shellOwnedKeys.has(key.toUpperCase()) && !Object.hasOwn(shellEnv, key)) {
       delete out[key];
     }
   }
@@ -3206,6 +3211,8 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "OPENAI_API_BASE",
   "GOOGLE_GEMINI_BASE_URL",
   "GEMINI_BASE_URL",
+  "CURSOR_API_URL",
+  "CURSOR_BASE_URL",
   "OMNISYNTH_GEMINI_BASE",
   "OMNISYNTH_CACHE_DIR",
   "OMNISYNTH_ANALYZE_MAX_SECONDS",

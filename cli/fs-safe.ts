@@ -6,7 +6,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 const WINDOWS_RESERVED_LEAF_RE = /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$)(?:\.|$)/i;
 
@@ -100,6 +100,43 @@ export function assertSafeOutputDirAnchor(anchor: SafeOutputDirAnchor, label = "
   if (realStat.dev !== anchor.dev || realStat.ino !== anchor.ino) {
     throw new Error(`${label} was replaced after validation: ${anchor.absDir}`);
   }
+}
+
+/**
+ * Create a unique direct child directory inside a previously anchored output directory,
+ * re-verifying the parent anchor before each `mkdir` attempt and confirming the created
+ * child directory resolves directly inside the anchored parent.
+ */
+export function createUniqueAnchoredSubdir(
+  parentAnchor: SafeOutputDirAnchor,
+  baseName: string,
+  opts: { parentLabel?: string; label?: string; mode?: number; maxAttempts?: number } = {},
+): { dir: string; anchor: SafeOutputDirAnchor } {
+  const parentLabel = opts.parentLabel ?? "output directory";
+  const label = opts.label ?? "output subfolder";
+  const mode = opts.mode ?? 0o700;
+  const maxAttempts = opts.maxAttempts ?? 99;
+  assertSafeOutputDirAnchor(parentAnchor, parentLabel);
+  if (!baseName || baseName === "." || baseName === ".." || /[/\\]/.test(baseName)) {
+    throw new Error(`refusing to create unsafe ${label} name: ${baseName}`);
+  }
+  let candidate = join(parentAnchor.realDir, baseName);
+  for (let n = 2; ; n++) {
+    assertSafeOutputDirAnchor(parentAnchor, parentLabel);
+    try {
+      mkdirSync(candidate, { mode });
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || n > maxAttempts) throw error;
+      candidate = join(parentAnchor.realDir, `${baseName} ${n}`);
+    }
+  }
+  assertSafeOutputDirAnchor(parentAnchor, parentLabel);
+  const anchor = prepareSafeOutputDir(candidate, label);
+  if (normalizeDirPath(dirname(anchor.realDir)) !== normalizeDirPath(parentAnchor.realDir)) {
+    throw new Error(`${label} escaped anchored ${parentLabel}: ${candidate}`);
+  }
+  return { dir: anchor.realDir, anchor };
 }
 
 function assertSafeWindowsPathSegments(absTarget: string, displayPath: string): void {

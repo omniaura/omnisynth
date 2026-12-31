@@ -280,7 +280,8 @@ test("writeOutputFileAtomic rejects traversal outside baseAnchor before creating
 
 test("Electron FS anchoring, noFollowAncestors, scrubbed Playwright env vars, Windows uninstall anchoring, and studio-render inFlight tracking", () => {
   const waveSrc = readFileSync(join(ROOT, "electron", "project-wave.ts"), "utf8");
-  assert.match(waveSrc, /prepareSafeOutputDir\(folder,\s*"stem export folder"\)/);
+  assert.match(waveSrc, /prepareSafeOutputDir\(chosen,\s*"export folder"\)/);
+  assert.match(waveSrc, /createUniqueAnchoredSubdir\(chosenAnchor,\s*`\$\{name\} stems`,\s*\{[\s\S]*?label:\s*"stem export folder"/);
   assert.match(waveSrc, /baseAnchor:\s*folderAnchor/);
   assert.match(waveSrc, /assertSafeOutputDirAnchor\(madeAnchor,\s*"stem export folder"\)/);
 

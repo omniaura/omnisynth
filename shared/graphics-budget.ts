@@ -10815,6 +10815,45 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     return _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, rawMime, []), []) as string;
   };
 
+  const isHttpTokenCharCode = (c: number): boolean =>
+    (c >= 0x30 && c <= 0x39) ||
+    (c >= 0x41 && c <= 0x5a) ||
+    (c >= 0x61 && c <= 0x7a) ||
+    c === 0x21 ||
+    c === 0x23 ||
+    c === 0x24 ||
+    c === 0x25 ||
+    c === 0x26 ||
+    c === 0x27 ||
+    c === 0x2a ||
+    c === 0x2b ||
+    c === 0x2d ||
+    c === 0x2e ||
+    c === 0x5e ||
+    c === 0x5f ||
+    c === 0x60 ||
+    c === 0x7c ||
+    c === 0x7e;
+
+  // Chromium's Standards-Mode stylesheet loader accepts Blobs whose `type` is empty OR lacks a
+  // syntactically valid WHATWG `type/subtype` MIME essence (e.g. `"foo"`, `";"`, `";charset=utf-8"`).
+  // Treat all such Blobs as empty-MIME CSS candidates across construction, nesting, slicing, and
+  // Response/Request.prototype.blob().
+  const isEmptyOrInvalidMimeEssence = (rawMime: string): boolean => {
+    const normalized = normalizeBlobMimeType(rawMime);
+    if (!normalized) return true;
+    const semi = _ReflectApply(_StringIndexOf, normalized, [";"]) as number;
+    const rawEssence = semi >= 0 ? (_ReflectApply(_StringSlice, normalized, [0, semi]) as string) : normalized;
+    const essence = _ReflectApply(_StringTrim, rawEssence, []) as string;
+    const slash = _ReflectApply(_StringIndexOf, essence, ["/"]) as number;
+    if (slash <= 0 || slash >= essence.length - 1) return true;
+    for (let i = 0; i < essence.length; i++) {
+      if (i === slash) continue;
+      if (!isHttpTokenCharCode(_ReflectApply(_StringCharCodeAt, essence, [i]) as number)) return true;
+    }
+    return false;
+  };
+
   // CSS Syntax §3.2: an exact ASCII `@charset "<label>";` at byte 0 switches the stylesheet
   // decoder to `<label>` (e.g. `iso-2022-jp`, `shift_jis`, `windows-1252`). Reject any non-UTF-8
   // / non-ASCII `@charset` declaration fail-closed so decoder differentials cannot hide `@import`.
@@ -11057,7 +11096,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         cleanParts.length === 1 && _blobTypeGet
           ? normalizeBlobMimeType(_String(_ReflectApply(_blobTypeGet, cleanParts[0] as Blob, [])))
           : "";
-      const retypedToEmpty = normalizedMime === "" && nestedMime !== "";
+      const retypedToEmpty =
+        isEmptyOrInvalidMimeEssence(normalizedMime) && !isEmptyOrInvalidMimeEssence(nestedMime);
       if (
         !isImageOrXmlMimeType(mimeType) &&
         !isImageOrXmlMimeType(normalizedMime) &&
@@ -11128,7 +11168,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       headLen < SVG_PROBE_BYTES ? (_ReflectApply(_u8Subarray, headBuf, [0, headLen]) as Uint8Array) : headBuf;
     const headKind = classifyBlobHead(headSlice, normalizedMime);
     if (headKind === "safe") {
-      if (normalizedMime === "") {
+      if (isEmptyOrInvalidMimeEssence(normalizedMime)) {
         if (totalBytes > MAX_SVG_INSPECT_BYTES) {
           return { cleanParts, verdict: "blocked" };
         }
@@ -11299,7 +11339,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             const retypedImage =
               (ct !== undefined && (isImageOrXmlMimeType(ct) || isImageOrXmlMimeType(targetMime))) ||
               isImageOrXmlMimeType(slicedMime);
-            const retypedToEmpty = (targetMime === "" || slicedMime === "") && origMime !== "";
+            const retypedToEmpty =
+              (isEmptyOrInvalidMimeEssence(targetMime) || isEmptyOrInvalidMimeEssence(slicedMime)) &&
+              !isEmptyOrInvalidMimeEssence(origMime);
             if (
               sliced &&
               typeof sliced === "object" &&
@@ -11412,7 +11454,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               const headBytes = new _Uint8Array(headAb);
               const headKind = classifyBlobHead(headBytes, mime);
               if (headKind === "safe") {
-                if (mime === "") {
+                if (isEmptyOrInvalidMimeEssence(mime)) {
                   if (sz > MAX_SVG_INSPECT_BYTES) {
                     _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
                     return b;

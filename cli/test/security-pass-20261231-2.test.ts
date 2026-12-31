@@ -307,8 +307,9 @@ test("Pass 99: Linux defaultBridgeDir matches Electron OmniSynth casing and bloc
     trustedHome: "/home/alice",
     appDataPath: "/home/alice/.config",
   });
-  assert.equal(defaultBridgeDir("linux").endsWith("/.config/OmniSynth"), true);
-  assert.equal(linuxElectronDir.endsWith("/.config/OmniSynth"), true);
+  const expectedSuffix = join(".config", "OmniSynth");
+  assert.equal(defaultBridgeDir("linux").endsWith(expectedSuffix), true);
+  assert.equal(linuxElectronDir.endsWith(expectedSuffix), true);
 
   const prevQa = process.env.OMNISYNTH_QA_USER_DATA_DIR;
   const dir = mkdtempSync(join(tmpdir(), "omnisynth-bridge-disc-"));

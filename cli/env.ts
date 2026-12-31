@@ -67,6 +67,7 @@ export function sanitizedChildEnv(
     if (v === undefined) continue;
     if (LOADER_ENV_RE.test(k)) continue;
     if (opts.allowNames?.test(k)) {
+      if (containsUrlCredentials(v)) continue;
       out[k] = v;
       continue;
     }

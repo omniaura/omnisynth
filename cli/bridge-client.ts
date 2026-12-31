@@ -158,7 +158,20 @@ export function readDiscovery(overrideDir?: string): Discovery | null {
     const raw: unknown = JSON.parse(buf.subarray(0, total).toString("utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
     const d = raw as Discovery;
-    return isValidBridgePort(d.port) && typeof d.token === "string" && d.token.trim().length > 0 && !/[\r\n]/.test(d.token) ? d : null;
+    const validPid = typeof d.pid === "number" && Number.isInteger(d.pid) && d.pid > 0;
+    const validVersion =
+      typeof d.version === "string" &&
+      d.version.trim().length > 0 &&
+      d.version.length <= 128 &&
+      !/[\r\n]/.test(d.version);
+    return isValidBridgePort(d.port) &&
+      typeof d.token === "string" &&
+      d.token.trim().length > 0 &&
+      !/[\r\n]/.test(d.token) &&
+      validPid &&
+      validVersion
+      ? d
+      : null;
   } catch {
     return null;
   } finally {

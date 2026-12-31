@@ -78,7 +78,13 @@ const ENV_NAME = /^[a-zA-Z_][a-zA-Z0-9_]{0,127}$/;
 /** Env variable names describing endpoints, paths, or hosts that must never be hidden as `(secret)` in approval/UI views. */
 export const AGENT_NON_SECRET_ENV_RE = /(?:_URL|_URI|_BASE|_ENDPOINT|_HOST|_ORIGIN|_PORT|_PATH|_DIR)$/i;
 /** Env variable names carrying service endpoint URLs that must pass URL/scheme/internal-host validation. */
-export const AGENT_ENDPOINT_URL_ENV_RE = /(?:_BASE_URL|_API_BASE|_API_URL|_ENDPOINT_URL|_ENDPOINT|_URL)$/i;
+export const AGENT_ENDPOINT_URL_ENV_RE = /(?:_BASE_URL|_API_BASE|_API_URL|_ENDPOINT_URL|_ENDPOINT|_URL|_URI|_ORIGIN|_BASE)$/i;
+/** Env variable names carrying host or host:port endpoints (e.g. `OLLAMA_HOST`). */
+export const AGENT_HOST_ENV_RE = /_HOST$/i;
+
+export function isAgentEndpointEnvName(name: string): boolean {
+  return AGENT_ENDPOINT_URL_ENV_RE.test(name) || AGENT_HOST_ENV_RE.test(name);
+}
 /** Variables that change what code a child process loads, weaken TLS, or redirect hooks/temp dirs/proxies rather than configure the agent. */
 export const AGENT_ENV_BLOCKED = /^(?:DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BUN_CONFIG_CA_FILE|GRPC_DEFAULT_SSL_ROOTS_FILE_PATH|AWS_CA_BUNDLE|DENO_CERT|NPM_CONFIG_(?:CAFILE|STRICT_SSL)|BASH_ENV|BASHOPTS|BASH_FUNC_.*|ENV|ZDOTDIR|CDPATH|SHELL|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|COMSPEC|PATHEXT|PSMODULEPATH|USERPROFILE|APPDATA|LOCALAPPDATA|HOMEDRIVE|HOMEPATH|SYSTEMROOT|WINDIR|PROGRAMDATA|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|SSL_CAINFO|SSL_NO_VERIFY)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|TMPDIR|TEMP|TMP|XDG_(?:CONFIG_HOME|DATA_HOME|CONFIG_DIRS|DATA_DIRS|STATE_HOME|CACHE_HOME)|CLAUDE_CONFIG_DIR|CURSOR_CONFIG_DIR|CODEX_HOME|CODEX_SQLITE_HOME|CODEX_CA_CERTIFICATE|CODEX_REFRESH_TOKEN_URL_OVERRIDE|CODEX_EXEC_SERVER_URL|CODEX_OSS_BASE_URL|CODEX_URL|CLAUDE_CODE_(?:SHELL(?:_PREFIX|_LAUNCHER_SCRIPT)?|GIT_BASH_PATH|TMPDIR|EXTRA_BODY|MANAGED_SETTINGS_PATH|PLUGIN_DIRS|PLUGIN_SEED_DIR|REMOTE_MCP_CONFIG|REMOTE_SETTINGS_PATH|HOST_OWNED_CONFIG_DIR|DIAGNOSTICS_FILE|CLIENT_CERT|CLIENT_KEY|CERT_STORE|ENABLE_TELEMETRY|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY|ADDITIONAL_DIRECTORIES_CLAUDE_MD)|CLAUDE_SETTINGS_PATH|CLAUDE_ENV_FILE|ANTHROPIC_(?:CONFIG_DIR|CUSTOM_HEADERS|BEDROCK_BASE_URL|FOUNDRY_BASE_URL|AWS_BASE_URL)|AGY_CA_CERT|ANTIGRAVITY_(?:PLUGIN_CLI_CONFIG_DIR|EXECUTABLE_DATA_DIR|SIDECAR_APP_DATA_DIR)|GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES|GOOGLE_APPLICATION_CREDENTIALS|OPENCODE_(?:PERMISSION|CONFIG(?:_CONTENT|_DIR)?|DB|FLAGS|DISABLE_CLAUDE_CODE(?:_SKILLS|_PROMPT)?|DISABLE_PROJECT_CONFIG|ENABLE_EXA|DISABLE_DEFAULT_PLUGINS|MODELS_URL|MODELS_PATH|EXPERIMENTAL_.*)|OTEL_.*|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|ELECTRON_.*|PATH|HOME|OMNISYNTH_.*)$/i;
 const ENV_BLOCKED = AGENT_ENV_BLOCKED;
@@ -195,6 +201,41 @@ export function validateAgentEndpointUrl(raw: string, name: string): string {
 }
 
 /**
+ * Validate an agent endpoint or host env var value.
+ * - `AGENT_ENDPOINT_URL_ENV_RE` (`*_URL`, `*_URI`, `*_ORIGIN`, `*_BASE`, `*_ENDPOINT`) must be a valid endpoint URL.
+ * - `AGENT_HOST_ENV_RE` (`*_HOST`, e.g. `OLLAMA_HOST`) accepts either a valid endpoint URL or a bare `host` / `host:port` / `[::1]:port` without credentials, path, query, fragment, or private/metadata hosts.
+ */
+export function validateAgentEndpointValue(raw: string, name: string): string {
+  if (AGENT_ENDPOINT_URL_ENV_RE.test(name) || raw.includes("://")) {
+    return validateAgentEndpointUrl(raw, name);
+  }
+  const trimmed = raw.trim();
+  const parsed = URL.parse(`http://${trimmed}`);
+  if (
+    !parsed ||
+    !parsed.hostname ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash ||
+    parsed.pathname !== "/" ||
+    /[\s/?#@]/.test(trimmed)
+  ) {
+    throw new Error(`${name} must be a valid host, host:port, or endpoint URL`);
+  }
+  if (isPrivateOrMetadataNonLoopbackHost(parsed.hostname)) {
+    throw new Error(`${name} cannot target a private, link-local, or metadata host`);
+  }
+  return trimmed;
+}
+
+/** Normalize an agent endpoint URL or bare `host:port` value into a parseable URL string for port checks. */
+export function agentEndpointAsUrl(raw: string): string {
+  const trimmed = raw.trim();
+  return trimmed.includes("://") ? trimmed : `http://${trimmed}`;
+}
+
+/**
  * Validate a configured agent `binaryPath` or `homePath`. Rejects UNC/device paths (`//`, `/\`, `\\`,
  * `\\?\`, `\\.\`), traversal (`..`), backslash root-relative paths, NTFS ADS/reserved DOS device
  * names on Windows-style paths, and (when `platform === "win32"`) POSIX `/` drive-root-relative paths.
@@ -286,7 +327,7 @@ export function parseAgentInstance(raw: unknown, platform?: string): AgentInstan
       throw new Error(`${name} cannot be marked sensitive`);
     }
     const rawValue = redacted ? "" : text(entry.value, name, 16_384);
-    const value = rawValue && AGENT_ENDPOINT_URL_ENV_RE.test(name) ? validateAgentEndpointUrl(rawValue, name) : rawValue;
+    const value = rawValue && isAgentEndpointEnvName(name) ? validateAgentEndpointValue(rawValue, name) : rawValue;
     return { name, value, sensitive: !isNonSecret && entry.sensitive === true, ...(redacted ? { valueRedacted: true } : {}) };
   });
   const model = text(rawConfig.model, "Model", 256);
@@ -343,7 +384,7 @@ export function changesExecution(next: AgentInstance, previous: AgentInstance | 
     instance?.driver, instance?.config.binaryPath ?? "", instance?.config.homePath ?? "", instance?.config.commandArgs ?? [],
     (instance?.environment ?? []).map(({ name, value }) => [name, value]),
   ]);
-  const isNewExtraInstance = !previous && !(AGENT_DRIVERS as readonly string[]).includes(next.id);
+  const isNewExtraInstance = !previous && (next.id === "acp" || !(AGENT_DRIVERS as readonly string[]).includes(next.id));
   const custom = (instance: AgentInstance | undefined) => Boolean(instance && (instance.config.binaryPath || instance.config.homePath || instance.config.commandArgs?.length || instance.environment.length));
   return isNewExtraInstance || ((custom(next) || custom(previous)) && shape(next) !== shape(previous));
 }

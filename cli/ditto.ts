@@ -733,8 +733,22 @@ export function heydittoSubprocessEnv(base: NodeJS.ProcessEnv = process.env): Re
   const env = sanitizedChildEnv(base, { allowNames: /^(?:DITTO|HEYDITTO)_/i });
   if (isPackagedBundledCli()) {
     for (const key of Object.keys(env)) {
-      if (/^(?:DITTO_(?:API_BASE|API_URL|ROUTER_BASE|CONFIG_DIR)|XDG_CONFIG_HOME)$/i.test(key)) {
+      if (
+        /^(?:(?:DITTO|HEYDITTO)_.*(?:URL|BASE|HOST|ENDPOINT|DIR|PATH|CONFIG|HOME|PROXY)|XDG_(?:CONFIG|DATA|STATE|CACHE)_HOME|XDG_(?:CONFIG|DATA)_DIRS|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|HOMEDRIVE|HOMEPATH)$/i.test(
+          key,
+        )
+      ) {
         delete env[key];
+      }
+    }
+    const trustedHome = resolveTrustedHomeDir();
+    if (trustedHome) {
+      if (process.platform === "win32") {
+        env.USERPROFILE = trustedHome;
+        env.APPDATA = join(trustedHome, "AppData", "Roaming");
+        env.LOCALAPPDATA = join(trustedHome, "AppData", "Local");
+      } else {
+        env.HOME = trustedHome;
       }
     }
   }

@@ -1809,6 +1809,7 @@ const SENSITIVE_HOME_REL_DIRS = [
   ".antigravity",
   ".ditto",
   ".t3/userdata",
+  ".t3/secrets",
   ".config",
   ".password-store",
   ".mozilla",

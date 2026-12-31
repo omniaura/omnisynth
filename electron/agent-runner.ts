@@ -11,7 +11,7 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { directCommand, isSafeAbsolutePathDir, resolveTrustedWindowsSystemRoot, sanitizedChildEnv, windowsSystemToolEnv } from "../cli/env.ts";
-import { AGENT_ENDPOINT_URL_ENV_RE, AGENT_ENV_BLOCKED, AGENT_NON_SECRET_ENV_RE, DRIVER_INFO, isSafeAgentConfigPath, isValidAgentModel, validateAgentEndpointUrl, type AgentInstance, type AgentRunRequest } from "../shared/agents.ts";
+import { agentEndpointAsUrl, AGENT_ENV_BLOCKED, AGENT_NON_SECRET_ENV_RE, DRIVER_INFO, isAgentEndpointEnvName, isSafeAgentConfigPath, isValidAgentModel, validateAgentEndpointValue, type AgentInstance, type AgentRunRequest } from "../shared/agents.ts";
 import { redactSecrets } from "../shared/redact.ts";
 import { sanitizeCliBlock, sanitizeCliText } from "../shared/sanitize.ts";
 import { isBlockedLoopbackPortUrl, PAIRED_PROVIDER_ENV_GROUPS } from "./ipc-guard.ts";
@@ -130,7 +130,7 @@ export function agentEnvironment(
   // provider group before applying instance.environment so shell API keys cannot be exfiltrated
   // to a custom gateway unless explicitly supplied by the instance itself.
   for (const { name, value } of instance.environment) {
-    if (AGENT_ENV_BLOCKED.test(name) || !value || !AGENT_ENDPOINT_URL_ENV_RE.test(name)) continue;
+    if (AGENT_ENV_BLOCKED.test(name) || !value || !isAgentEndpointEnvName(name)) continue;
     const upper = name.toUpperCase();
     for (const group of PAIRED_PROVIDER_ENV_GROUPS) {
       if (group.includes(upper)) {
@@ -141,14 +141,14 @@ export function agentEnvironment(
 
   for (const { name, value } of instance.environment) {
     if (AGENT_ENV_BLOCKED.test(name)) continue;
-    if (value && AGENT_ENDPOINT_URL_ENV_RE.test(name)) {
+    if (value && isAgentEndpointEnvName(name)) {
       let validated: string;
       try {
-        validated = validateAgentEndpointUrl(value, name);
+        validated = validateAgentEndpointValue(value, name);
       } catch {
         continue;
       }
-      if (blockedLoopbackPorts.length && isBlockedLoopbackPortUrl(validated, blockedLoopbackPorts)) continue;
+      if (blockedLoopbackPorts.length && isBlockedLoopbackPortUrl(agentEndpointAsUrl(validated), blockedLoopbackPorts)) continue;
       setEnvCaseInsensitive(env, name, validated);
       continue;
     }

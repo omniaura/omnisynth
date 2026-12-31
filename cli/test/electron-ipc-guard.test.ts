@@ -13481,7 +13481,7 @@ test("Pass 49: MP4 stsd framing/hdlr/elst & Ogg Opus continuation parsers, UTF-8
   assert.match(launcherSrc, /^unset CDPATH$/m);
   assert.match(launcherSrc, /readlink -- "\$self"/);
   assert.match(launcherSrc, /dirname -- "\$self"/);
-  assert.match(launcherSrc, /CDPATH='' cd -- "\$\(dirname -- "\$self"\)\/\.\."/);
+  assert.match(launcherSrc, /CDPATH='' cd -- "\$\((?:\/usr\/bin\/)?dirname -- "\$self"\)\/\.\."/);
   const tmpDir = mkdtempSync(join(tmpdir(), "omnisynth-cdpath-"));
   try {
     const decoyRes = join(tmpDir, "decoy", "Contents", "Resources");
@@ -19560,7 +19560,7 @@ test("Pass 63: WebGL2/ImageData RAB TOCTOU, OCULUS_multiview MSAA billing, Audio
     const hydraCanvasSrc = readFileSync(resolve(process.cwd(), "src/components/HydraCanvas.tsx"), "utf8");
     assert.match(hydraCanvasSrc, /onResetRequired/);
     const strudelMainSrc = readFileSync(resolve(process.cwd(), "strudel/main.ts"), "utf8");
-    assert.match(strudelMainSrc, /value instanceof PatternSafetyError && evalInFlight > 0/);
+    assert.match(strudelMainSrc, /isPatternSafetyError\(value\) && evalInFlight > 0/);
     const strudelEngineSrc = readFileSync(resolve(process.cwd(), "src/engine/strudel.ts"), "utf8");
     assert.match(strudelEngineSrc, /data\.resetRequired === true && call\.operation === revision/);
   }

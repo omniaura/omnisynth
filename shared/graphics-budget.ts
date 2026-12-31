@@ -10898,18 +10898,18 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     );
   };
 
+  const isAllowedCssCharset = (declaredCharset: string | null): boolean =>
+    !declaredCharset ||
+    declaredCharset === "utf-8" ||
+    declaredCharset === "utf8" ||
+    declaredCharset === "us-ascii" ||
+    declaredCharset === "ascii" ||
+    declaredCharset === "unicode-1-1-utf-8";
+
   const inspectCssBlobPayload = (bytes: Uint8Array, mimeType: string): { ok: true } | { ok: false } => {
     if (bytes.length > MAX_SVG_INSPECT_BYTES) return { ok: false };
     if (hasUnsupportedCssAtCharset(bytes)) return { ok: false };
-    const declaredCharset = extractMimeCharset(mimeType);
-    if (
-      declaredCharset &&
-      declaredCharset !== "utf-8" &&
-      declaredCharset !== "utf8" &&
-      declaredCharset !== "us-ascii" &&
-      declaredCharset !== "ascii" &&
-      declaredCharset !== "unicode-1-1-utf-8"
-    ) {
+    if (!isAllowedCssCharset(extractMimeCharset(mimeType))) {
       return { ok: false };
     }
     // Reject UTF-16/UTF-32 BOMs, ESC (ISO-2022), and NUL bytes (BOM-less UTF-16) fail-closed.
@@ -10933,10 +10933,19 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
   };
 
-  const inspectEmptyMimeCssCandidate = (bytes: Uint8Array): { ok: true } | { ok: false } => {
+  const inspectEmptyMimeCssCandidate = (bytes: Uint8Array, mimeType = ""): { ok: true } | { ok: false } => {
+    if (!isAllowedCssCharset(extractMimeCharset(mimeType))) return { ok: false };
     if (bytes.length === 0) return { ok: true };
     if (bytes.length > MAX_SVG_INSPECT_BYTES) return { ok: false };
     if (hasUnsupportedCssAtCharset(bytes)) return { ok: false };
+    // Reject UTF-32 BOMs fail-closed before checking UTF-16LE/BE BOMs.
+    if (
+      bytes.length >= 4 &&
+      ((bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0xfe && bytes[3] === 0xff) ||
+        (bytes[0] === 0xff && bytes[1] === 0xfe && bytes[2] === 0x00 && bytes[3] === 0x00))
+    ) {
+      return { ok: false };
+    }
     let text: string | null = null;
     if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe && _sharedUtf16LeDecoder && _tdDecode) {
       try {
@@ -11098,6 +11107,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           : "";
       const retypedToEmpty =
         isEmptyOrInvalidMimeEssence(normalizedMime) && !isEmptyOrInvalidMimeEssence(nestedMime);
+      const hasDisallowedEmptyCharset =
+        isEmptyOrInvalidMimeEssence(normalizedMime) && !isAllowedCssCharset(extractMimeCharset(normalizedMime));
+      if (hasDisallowedEmptyCharset) {
+        return { cleanParts, verdict: "blocked" };
+      }
       if (
         !isImageOrXmlMimeType(mimeType) &&
         !isImageOrXmlMimeType(normalizedMime) &&
@@ -11184,7 +11198,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             off += v.byteLength;
           }
         }
-        const emptyCssCheck = inspectEmptyMimeCssCandidate(payloadBuf);
+        const emptyCssCheck = inspectEmptyMimeCssCandidate(payloadBuf, normalizedMime);
         return { cleanParts, verdict: emptyCssCheck.ok ? "safe" : "blocked" };
       }
       return { cleanParts, verdict: "safe" };
@@ -11342,7 +11356,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             const retypedToEmpty =
               (isEmptyOrInvalidMimeEssence(targetMime) || isEmptyOrInvalidMimeEssence(slicedMime)) &&
               !isEmptyOrInvalidMimeEssence(origMime);
-            if (
+            const hasDisallowedEmptyCharset =
+              (isEmptyOrInvalidMimeEssence(targetMime) && !isAllowedCssCharset(extractMimeCharset(targetMime))) ||
+              (isEmptyOrInvalidMimeEssence(slicedMime) && !isAllowedCssCharset(extractMimeCharset(slicedMime)));
+            if (sliced && typeof sliced === "object" && hasDisallowedEmptyCharset) {
+              _ReflectApply(_WeakSetAdd, blobRasterBlocked, [sliced]);
+            } else if (
               sliced &&
               typeof sliced === "object" &&
               !retypedImage &&
@@ -11464,7 +11483,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                     fullP,
                     (fullBytes: Uint8Array) => {
                       if (!isAsyncEpochCurrent(ownerEpoch)) return undefined as unknown as Blob;
-                      const check = inspectEmptyMimeCssCandidate(fullBytes);
+                      const check = inspectEmptyMimeCssCandidate(fullBytes, mime);
                       applyBlobVerdict(b, check.ok ? "safe" : "blocked");
                       return b;
                     },

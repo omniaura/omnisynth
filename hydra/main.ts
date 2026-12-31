@@ -18,6 +18,7 @@ import {
   installScopedEventListeners,
   installScopedTimers,
   installUntrustedFrameSandbox,
+  safeExtractErrorMessage,
 } from "../shared/frame-sandbox.ts";
 import { installGraphicsAllocationGuards, MAX_SURFACE_DIM, sealWebglPrototypes } from "../shared/graphics-budget.ts";
 import { createGlobalBaselineScrubber, lockSandboxBuiltins, sealFunctionObject } from "../shared/strudel-sandbox.ts";
@@ -35,7 +36,6 @@ const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ObjectIsExtensible = Object.isExtensible;
 const _ObjectPreventExtensions = Object.preventExtensions;
 const _Error = Error;
-const _String = String;
 const _StringTrim = String.prototype.trim;
 const _FunctionBind = Function.prototype.bind;
 const _Set = Set;
@@ -601,6 +601,9 @@ const runFrameLoop = (now: number) => {
   try {
     tickFrame(dt);
   } catch (err) {
+    // Extract error message BEFORE tearing down sketch state so a hostile thrown Error/Proxy
+    // cannot run getters or traps after `cleanupSketchState()` and cannot break `postMessage`.
+    const failure = safeExtractErrorMessage(err);
     // Stop and reset the offending sketch after a per-frame sandbox violation (e.g. `.out()` or
     // `output.render()` called from a uniform/update callback) so it cannot throw uncaught on
     // every 60 Hz animation frame, and report the failure once to the parent.
@@ -613,7 +616,7 @@ const runFrameLoop = (now: number) => {
         type: "result",
         id: failedId,
         ok: false,
-        error: err instanceof _Error ? err.message : _String(err),
+        error: failure,
         resetRequired: needsFrameReset() || globalScrubCorrupted || undefined,
       });
     }
@@ -875,6 +878,9 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       post({ type: "result", id: data.id, ok: true, resetRequired: needsFrameReset() || globalScrubCorrupted || undefined });
     } catch (error) {
       activeEvalId = null;
+      // Extract error message BEFORE cleanup so hostile thrown Errors/Proxies cannot persist
+      // state past `cleanupSketchState()` or throw uncloneable values into `postMessage`.
+      const failure = safeExtractErrorMessage(error);
       // Tear down any timers, rAF loops, GPU outputs/sources, DOM mutations, Blob URLs, and
       // globals installed before the sketch threw so a failed evaluation leaves no live side effects.
       cleanupSketchState();
@@ -883,7 +889,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
         type: "result",
         id: data.id,
         ok: false,
-        error: error instanceof _Error ? error.message : _String(error),
+        error: failure,
         resetRequired: needsFrameReset() || globalScrubCorrupted || undefined,
       });
     }

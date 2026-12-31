@@ -175,7 +175,7 @@ export function isInternalIp(raw: string): boolean {
 /** Loopback, private, link-local, unique-local, `.local`/`.internal` names (with or without trailing dots) and every IP literal. */
 export function isInternalHost(hostname: string): boolean {
   const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
-  if (!h || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal") || h.endsWith(".home.arpa") || !h.includes(".")) return true;
+  if (!h || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal") || h === "home.arpa" || h.endsWith(".home.arpa") || !h.includes(".")) return true;
   if (isIP(h.includes("%") ? h.slice(0, h.indexOf("%")) : h) !== 0) return true;
   return /^(?:0x[\da-f]+|\d+)(?:\.(?:0x[\da-f]+|\d+))*$/i.test(h) || h.includes(":");
 }

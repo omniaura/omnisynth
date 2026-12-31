@@ -147,6 +147,7 @@ function isPrivateOrMetadataNonLoopbackHost(hostname: string): boolean {
     h.endsWith(".local") ||
     h.endsWith(".internal") ||
     h.endsWith(".localdomain") ||
+    h === "home.arpa" ||
     h.endsWith(".home.arpa")
   ) {
     return true;

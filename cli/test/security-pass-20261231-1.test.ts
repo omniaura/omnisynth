@@ -13,6 +13,7 @@ import {
 } from "../../electron/ipc-guard.ts";
 import { agentEnvironment } from "../../electron/agent-runner.ts";
 import { validateAgentEndpointUrl, type AgentInstance } from "../../shared/agents.ts";
+import { isInternalHost } from "../../shared/net.ts";
 import { wrapStrudelSamples } from "../../shared/strudel-sandbox.ts";
 import { createUniqueAnchoredSubdir, prepareSafeOutputDir } from "../fs-safe.ts";
 
@@ -266,6 +267,7 @@ test("Pass 98: validateAgentEndpointUrl rejects single-label internal hosts, .ho
     "https://metadata/v1",
     "https://kubernetes/v1",
     "https://intranet/v1",
+    "https://home.arpa/v1",
     "https://router.home.arpa/v1",
     "https://[2002:a9fe:a9fe::1]/v1", // 6to4 -> 169.254.169.254
     "https://[2002:0a00:0001::1]/v1", // 6to4 -> 10.0.0.1
@@ -303,6 +305,10 @@ test("Pass 98: validateAgentEndpointUrl rejects single-label internal hosts, .ho
     validateAgentEndpointUrl("https://[2606:4700:4700::1111]/v1", "OPENAI_BASE_URL"),
     "https://[2606:4700:4700::1111]/v1",
   );
+  assert.equal(isInternalHost("home.arpa"), true);
+  assert.equal(isInternalHost("home.arpa."), true);
+  assert.equal(isInternalHost("router.home.arpa"), true);
+  assert.equal(isInternalHost("api.openai.com"), false);
 });
 
 test("Pass 98: createUniqueAnchoredSubdir refuses swapped/symlinked parent directory and exportSong anchors chosen dir", () => {

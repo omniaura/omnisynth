@@ -134,7 +134,7 @@ type ProjectFile = SongFile & { strudel?: { code?: string; selected?: boolean; t
 const MAX_CHORD_SYMBOLS = 256;
 const MAX_STALE_MANIFEST_BYTES = 1024 * 1024;
 
-function readRegularFileBounded(file: string, maxBytes: number, opts: { noFollow?: boolean; label?: string } = {}): string {
+export function readRegularFileBounded(file: string, maxBytes: number, opts: { noFollow?: boolean; label?: string } = {}): string {
   const label = opts.label ?? file;
   const flags =
     constants.O_RDONLY |

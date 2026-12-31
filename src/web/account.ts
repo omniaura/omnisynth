@@ -1,6 +1,6 @@
 import { createSignal } from "solid-js";
 import { DittoProfiles } from "@heyditto/sdk/profiles";
-import { STUDIO_ORIGIN, notifyStudioEnter, notifyStudioLeave, setStudioStorageGate, studio } from "../lib/site";
+import { STUDIO_ORIGIN, notifyStudioClear, notifyStudioEnter, notifyStudioLeave, setStudioStorageGate, studio } from "../lib/site";
 
 /**
  * Sign in with Ditto for the browser studio: a public client with PKCE.
@@ -38,6 +38,10 @@ interface BroadcastChannelLike {
 interface StorageEventTargetLike {
   addEventListener(type: "storage", listener: (event: { key: string | null; newValue: string | null }) => void): void;
   removeEventListener(type: "storage", listener: (event: { key: string | null; newValue: string | null }) => void): void;
+}
+interface PageShowEventTargetLike {
+  addEventListener(type: "pageshow", listener: (event: { persisted?: boolean }) => void): void;
+  removeEventListener(type: "pageshow", listener: (event: { persisted?: boolean }) => void): void;
 }
 
 export class DittoError extends Error {
@@ -154,6 +158,7 @@ export interface AccountRuntimeDeps {
   deleteUnfinished?: () => Promise<void>;
   fetch?: typeof fetch;
   storageEvents?: StorageEventTargetLike | null;
+  pageShowEvents?: PageShowEventTargetLike | null;
   createChannel?: () => BroadcastChannelLike | null;
   initialAnswer?: { params: URLSearchParams; pending: Pending | null } | null;
   navigate?: (url: string) => void;
@@ -354,8 +359,17 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
     }
   };
 
+  const onPageShow = (event: { persisted?: boolean }) => {
+    if (!event?.persisted) return;
+    if (persistenceStopped || !ownsBrowser(tabOwner)) {
+      disarmTab();
+      deps.navigate?.("/");
+    }
+  };
+
   if (deps.isStudio) {
     deps.storageEvents?.addEventListener("storage", onStorage);
+    deps.pageShowEvents?.addEventListener("pageshow", onPageShow);
     try {
       channel = deps.createChannel?.() ?? null;
       channel?.addEventListener("message", onChannelMessage);
@@ -661,6 +675,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
     clearPauseTimer();
     clearSignOutHeartbeat();
     deps.storageEvents?.removeEventListener("storage", onStorage);
+    deps.pageShowEvents?.removeEventListener("pageshow", onPageShow);
     channel?.removeEventListener("message", onChannelMessage);
     try { channel?.close(); } catch { /* ignore */ }
     channel = null;
@@ -686,13 +701,17 @@ const runtime = createAccountRuntime({
   localStorage: typeof localStorage !== "undefined" ? localStorage : null,
   sessionStorage: typeof sessionStorage !== "undefined" ? sessionStorage : null,
   storageEvents: typeof window !== "undefined" ? window : null,
+  pageShowEvents: typeof window !== "undefined" ? window : null,
   createChannel: () => typeof BroadcastChannel !== "undefined" ? new BroadcastChannel(channelName) : null,
   initialAnswer: takeAnswer(),
   navigate: (url) => { if (typeof location !== "undefined") location.replace(url); },
   reload: () => { if (typeof location !== "undefined") location.reload(); },
   onEnter: notifyStudioEnter,
   onPause: notifyStudioLeave,
-  onLeave: notifyStudioLeave,
+  onLeave: () => {
+    notifyStudioLeave();
+    notifyStudioClear();
+  },
 });
 
 setStudioStorageGate(runtime.canPersist);

@@ -13157,9 +13157,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           return _ReflectApply(origGet, this, []);
         },
         set(this: Attr, value: string) {
+          // Coerce `value` to a string BEFORE reading Attr owner metadata so a hostile
+          // `toString()` cannot attach a detached Attr to a <canvas>/<input>/<link>/<object>
+          // after owner checks have passed.
+          const valStr = _String(value);
           const meta = readNativeAttrMeta(this);
           if (meta && isNativeCanvas(meta.owner) && !meta.ns && isCanvasDimAttr(meta.localName)) {
-            const clamped = clampCanvasAttrValue(meta.localName, value);
+            const clamped = clampCanvasAttrValue(meta.localName, valStr);
             const update = prepareCanvasAttrBudget(meta.owner as object, meta.localName, clamped);
             try {
               _ReflectApply(origSet, this, [clamped]);
@@ -13171,13 +13175,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             return;
           }
           if (meta) {
-            const validated = validateElementAttrValue(meta.owner, meta.localName, value);
+            const validated = validateElementAttrValue(meta.owner, meta.localName, valStr);
             if (validated !== null) {
               _ReflectApply(origSet, this, [validated]);
               return;
             }
           }
-          _ReflectApply(origSet, this, [value]);
+          _ReflectApply(origSet, this, [valStr]);
         },
       });
     }
@@ -13201,47 +13205,57 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               } catch {
                 nodeType = -1;
               }
-              if (nodeType === 2) {
-                const meta = readNativeAttrMeta(this);
-                if (meta && isNativeCanvas(meta.owner) && !meta.ns && isCanvasDimAttr(meta.localName)) {
-                  const clamped = clampCanvasAttrValue(meta.localName, value);
-                  const update = prepareCanvasAttrBudget(meta.owner as object, meta.localName, clamped);
-                  try {
-                    _ReflectApply(origSet, this, [clamped]);
-                    update.commit();
-                  } catch (err) {
-                    update.rollback();
-                    throw err;
+              if (nodeType === 2 || nodeType === 1 || nodeType === 3 || nodeType === 4) {
+                // Coerce `value` BEFORE reading Attr owner metadata or ancestor `<style>` nodes so a
+                // hostile `toString()` cannot attach a detached Attr/Text/Element into a guarded tree
+                // after checks pass.
+                const coerced = value == null ? null : _String(value);
+                const valStr = coerced === null ? "" : coerced;
+                if (nodeType === 2) {
+                  const meta = readNativeAttrMeta(this);
+                  if (meta && isNativeCanvas(meta.owner) && !meta.ns && isCanvasDimAttr(meta.localName)) {
+                    const clamped = clampCanvasAttrValue(meta.localName, valStr);
+                    const update = prepareCanvasAttrBudget(meta.owner as object, meta.localName, clamped);
+                    try {
+                      _ReflectApply(origSet, this, [clamped]);
+                      update.commit();
+                    } catch (err) {
+                      update.rollback();
+                      throw err;
+                    }
+                    return;
                   }
+                  if (meta) {
+                    const validated = validateElementAttrValue(meta.owner, meta.localName, valStr);
+                    if (validated !== null) {
+                      _ReflectApply(origSet, this, [validated]);
+                      return;
+                    }
+                  }
+                  _ReflectApply(origSet, this, [coerced]);
                   return;
                 }
-                if (meta) {
-                  const validated = validateElementAttrValue(meta.owner, meta.localName, value == null ? "" : value);
-                  if (validated !== null) {
-                    _ReflectApply(origSet, this, [validated]);
+                if (prop === "textContent" && (nodeType === 1 || nodeType === 3 || nodeType === 4)) {
+                  const styles = collectContainingStyleNodes(this, nodeType === 1);
+                  if (styles.length > 0) {
+                    for (let i = 0; i < styles.length; i++) {
+                      assertSafeCssDataImages(buildStyleTextWithReplacement(styles[i], this, valStr), "HTMLStyleElement CSS", maxDim);
+                    }
+                    _ReflectApply(origSet, this, [valStr]);
+                    return;
+                  }
+                } else if (prop === "nodeValue" && (nodeType === 3 || nodeType === 4)) {
+                  const styles = collectContainingStyleNodes(this, false);
+                  if (styles.length > 0) {
+                    for (let i = 0; i < styles.length; i++) {
+                      assertSafeCssDataImages(buildStyleTextWithReplacement(styles[i], this, valStr), "HTMLStyleElement CSS", maxDim);
+                    }
+                    _ReflectApply(origSet, this, [valStr]);
                     return;
                   }
                 }
-              } else if (prop === "textContent" && (nodeType === 1 || nodeType === 3 || nodeType === 4)) {
-                const styles = collectContainingStyleNodes(this, nodeType === 1);
-                if (styles.length > 0) {
-                  const valStr = value == null ? "" : _String(value);
-                  for (let i = 0; i < styles.length; i++) {
-                    assertSafeCssDataImages(buildStyleTextWithReplacement(styles[i], this, valStr), "HTMLStyleElement CSS", maxDim);
-                  }
-                  _ReflectApply(origSet, this, [valStr]);
-                  return;
-                }
-              } else if (prop === "nodeValue" && (nodeType === 3 || nodeType === 4)) {
-                const styles = collectContainingStyleNodes(this, false);
-                if (styles.length > 0) {
-                  const valStr = value == null ? "" : _String(value);
-                  for (let i = 0; i < styles.length; i++) {
-                    assertSafeCssDataImages(buildStyleTextWithReplacement(styles[i], this, valStr), "HTMLStyleElement CSS", maxDim);
-                  }
-                  _ReflectApply(origSet, this, [valStr]);
-                  return;
-                }
+                _ReflectApply(origSet, this, [coerced]);
+                return;
               }
               _ReflectApply(origSet, this, [value]);
             },
@@ -13285,9 +13299,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               return _ReflectApply(origGet, this, []);
             },
             set(this: HTMLElement, value: string) {
+              // Coerce `value` BEFORE collecting ancestor `<style>` nodes so a hostile `toString()`
+              // cannot move this element into a `<style>` element after checks pass.
+              const valStr = value === null ? "" : _String(value);
               const styles = collectContainingStyleNodes(this, prop === "innerText");
               if (styles.length > 0) {
-                const valStr = value == null ? "" : _String(value);
                 for (let i = 0; i < styles.length; i++) {
                   assertSafeCssDataImages(
                     buildStyleTextWithReplacement(styles[i], this, valStr, prop === "outerText"),
@@ -13295,10 +13311,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                     maxDim,
                   );
                 }
-                _ReflectApply(origSet, this, [valStr]);
-                return;
               }
-              _ReflectApply(origSet, this, [value]);
+              _ReflectApply(origSet, this, [valStr]);
             },
           });
         }
@@ -13352,16 +13366,21 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               }
               const strIdx = m === "appendData" ? 0 : m === "insertData" ? 1 : 2;
               if (args.length > strIdx) {
-                const str = _String(args[strIdx]);
-                const cur = origDataGet ? _String(_ReflectApply(origDataGet, this, [])) : "";
+                // Coerce all arguments in WebIDL left-to-right order BEFORE reading `this.data`
+                // so hostile `valueOf()`/`toString()` hooks cannot mutate `this.data` or move the
+                // node into a `<style>` element between snapshotting `cur` and running native `origFn`.
                 let nextText: string;
                 if (m === "appendData") {
-                  nextText = cur + str;
+                  const str = _String(args[0]);
                   args[0] = str;
+                  const cur = origDataGet ? _String(_ReflectApply(origDataGet, this, [])) : "";
+                  nextText = cur + str;
                 } else if (m === "insertData") {
                   const off = _Number(args[0]) >>> 0;
+                  const str = _String(args[1]);
                   args[0] = off;
                   args[1] = str;
+                  const cur = origDataGet ? _String(_ReflectApply(origDataGet, this, [])) : "";
                   nextText =
                     (_ReflectApply(_StringSlice, cur, [0, off]) as string) +
                     str +
@@ -13369,9 +13388,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                 } else {
                   const off = _Number(args[0]) >>> 0;
                   const cnt = _Number(args[1]) >>> 0;
+                  const str = _String(args[2]);
                   args[0] = off;
                   args[1] = cnt;
                   args[2] = str;
+                  const cur = origDataGet ? _String(_ReflectApply(origDataGet, this, [])) : "";
                   nextText =
                     (_ReflectApply(_StringSlice, cur, [0, off]) as string) +
                     str +
@@ -14688,7 +14709,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const emptyNativePath2D = new NativePath2D();
     isNativePath2DObject = (v: unknown): v is Path2D => {
       if (!v || typeof v !== "object") return false;
-      if (v instanceof NativePath2D) return true;
+      // Always perform a native WebIDL brand check rather than `instanceof NativePath2D`,
+      // because `Object.create(Path2D.prototype)` satisfies `instanceof` while Blink treats it
+      // as a DOMString (`toString()`) in `new Path2D(arg0)`.
       if (origAddPathFn) {
         try {
           _ReflectApply(origAddPathFn, v, [emptyNativePath2D]);

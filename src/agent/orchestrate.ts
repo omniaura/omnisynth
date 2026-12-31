@@ -176,6 +176,8 @@ export const EXTERNAL_JOB_BLOCKED_TOOLS = new Set([
   "record_audio",
   "list_microphones",
   "check_mix",
+  "master_song",
+  "mastering_status",
   "set_view",
 ]);
 

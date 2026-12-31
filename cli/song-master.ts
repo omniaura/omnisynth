@@ -9,9 +9,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
 import { EXPORT_RATE, MAX_EXPORT_SECONDS, PLAY_DELAY_SECONDS } from "../shared/audio-track.ts";
-import { describeMaster, MASTER_CEILING_DB, masterParts, moveFor, songForMaster, type MasterPart, type MasterSettings } from "../shared/mastering.ts";
+import { describeMaster, MASTER_CEILING_DB, MAX_MASTER_VOICES, masterParts, moveFor, songForMaster, type MasterPart, type MasterSettings } from "../shared/mastering.ts";
 import { masterLatency, RING_SECONDS, withEnding } from "../shared/song-ending.ts";
-import { decodeAudioFile } from "./analyze.ts";
+import { decodeAudioFile, decodedPcmBytes, maxDecodedBytes } from "./analyze.ts";
 import { openRenderHost, type RenderHost } from "./browser.ts";
 import { applyGain, integratedLoudness, round } from "./dsp.ts";
 import { applyEq, master, normalizeForExport, type EqBand } from "./master.ts";
@@ -179,6 +179,18 @@ export function assertValidMasterSong(source: SongFile): void {
 export async function masterSong(source: SongFile, options: SongMasterOptions): Promise<{ channels: Float32Array[]; before?: Float32Array[]; sampleRate: number; parts: MasterPart[]; report: SongMasterReport }> {
   assertValidMasterSong(source);
   const { settings, voices = [], log = () => {} } = options;
+  if (voices.length > MAX_MASTER_VOICES) {
+    throw new Error(`too many voice recordings (maximum ${MAX_MASTER_VOICES})`);
+  }
+  const pcmBudget = maxDecodedBytes();
+  let voiceBytes = 0;
+  for (const voice of voices) {
+    voiceBytes += decodedPcmBytes(voice.channels);
+    if (voiceBytes > pcmBudget) {
+      throw new Error(`decoded voice audio exceeds maximum budget (${Math.max(1, Math.round(pcmBudget / (1024 * 1024)))} MiB)`);
+    }
+  }
+  const renderPcmBudget = Math.max(0, pcmBudget - voiceBytes);
   const sampleRate = EXPORT_RATE;
   const ended = options.seconds === undefined ? withEnding(source, 0) : source;
   const seconds = options.seconds ?? Math.min(MAX_EXPORT_SECONDS, songLength(source, 16).seconds + (ended === source ? 0 : RING_SECONDS));
@@ -202,7 +214,7 @@ export async function masterSong(source: SongFile, options: SongMasterOptions): 
       throw new Error(`This song is too big to master in one go: ${made.skippedVoices} notes would be missing${shown ? ` (${shown})` : ""}. Nothing was saved. Remove a reverb or a busy part, or shorten the song, then try again.`);
     }
     if (made.cache.failures.length) throw new Error("Some sounds in this song could not be loaded, so nothing was saved.");
-    return fit(decodeAudioFile(file, { mode: "normalize" }).channels, frames);
+    return fit(decodeAudioFile(file, { mode: "normalize", maxBytes: renderPcmBudget }).channels, frames);
   };
   try {
     const changes = describeMaster(settings, parts);

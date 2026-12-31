@@ -1550,3 +1550,99 @@ test("Pass 99: signOut() sets wipingKey lease before forgetWork() so newly reloa
     reloadedAlice?.dispose();
   }
 });
+
+test("Pass 102 (7): bfcache pageshow evicts signed-out studio tabs, AccountSettings uses location.replace, and onStudioClear purges in-memory conversation state", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { notifyStudioClear, notifyStudioLeave, onStudioClear } = await import("../lib/site");
+
+  // 1. AccountSettings.tsx uses location.replace("/") rather than location.assign("/") on sign-out.
+  const accountSettingsSrc = readFileSync(resolve(process.cwd(), "src", "web", "AccountSettings.tsx"), "utf8");
+  assert.match(accountSettingsSrc, /location\.replace\("\/"\)/);
+  assert.doesNotMatch(accountSettingsSrc, /location\.assign\("\/"\)/);
+
+  // 2. pageshow with persisted=true evicts a tab that no longer owns the browser, without affecting active tabs.
+  const browser = createSharedBrowser();
+  const aliceSession = JSON.stringify({
+    token: "tok-alice",
+    expires: Date.now() + 3_600_000,
+    scope: "openid profile artifacts:app",
+    id: "user-alice",
+    handle: "alice",
+  });
+  browser.local.set(ownerKey, "user-alice");
+
+  let pageShowListener: ((event: { persisted?: boolean }) => void) | undefined;
+  let leaves = 0;
+  const navUrls: string[] = [];
+  const sessionMap = new Map<string, string>([["omnisynth.account", aliceSession]]);
+  const rt = createAccountRuntime({
+    isStudio: true,
+    localStorage: {
+      getItem: (k) => browser.local.get(k) ?? null,
+      setItem: (k, v) => { browser.local.set(k, v); },
+      removeItem: (k) => { browser.local.delete(k); },
+      key: (i) => [...browser.local.keys()][i] ?? null,
+      get length() { return browser.local.size; },
+    },
+    sessionStorage: {
+      getItem: (k) => sessionMap.get(k) ?? null,
+      setItem: (k, v) => { sessionMap.set(k, v); },
+      removeItem: (k) => { sessionMap.delete(k); },
+      key: (i) => [...sessionMap.keys()][i] ?? null,
+      get length() { return sessionMap.size; },
+    },
+    pageShowEvents: {
+      addEventListener: (_t, fn) => { pageShowListener = fn; },
+      removeEventListener: () => { pageShowListener = undefined; },
+    },
+    createChannel: () => null,
+    navigate: (url) => { navUrls.push(url); },
+    onLeave: () => { leaves++; },
+  });
+
+  try {
+    assert.equal(await rt.arrive(), true);
+    const firePageShow = (event: { persisted?: boolean }) => {
+      assert.ok(pageShowListener, "studio runtime must attach a pageshow listener");
+      pageShowListener(event);
+    };
+
+    // Active owner restored from bfcache: stays active, no eviction.
+    firePageShow({ persisted: true });
+    assert.equal(leaves, 0);
+    assert.deepEqual(navUrls, []);
+
+    // Non-persisted pageshow after owner cleared: ignored.
+    browser.local.delete(ownerKey);
+    firePageShow({ persisted: false });
+    assert.equal(leaves, 0);
+    assert.deepEqual(navUrls, []);
+
+    // Persisted bfcache restoration after owner cleared (e.g. Back button after sign-out): must disarm and redirect to "/".
+    firePageShow({ persisted: true });
+    assert.equal(leaves, 1);
+    assert.equal(rt.account.session(), null);
+    assert.equal(rt.canPersist(), false);
+    assert.deepEqual(navUrls, ["/"]);
+  } finally {
+    rt.dispose();
+  }
+  assert.equal(pageShowListener, undefined, "dispose() must detach pageshow listener");
+
+  // 3. onStudioClear is distinct from reversible notifyStudioLeave and wired into account.ts onLeave + conversation.ts.
+  let cleared = 0;
+  const unsub = onStudioClear(() => { cleared++; });
+  try {
+    notifyStudioLeave();
+    assert.equal(cleared, 0, "reversible notifyStudioLeave must not trigger onStudioClear");
+    notifyStudioClear();
+    assert.equal(cleared, 1, "notifyStudioClear must trigger irreversible in-memory state purge");
+  } finally {
+    unsub();
+  }
+  const accountSrc = readFileSync(resolve(process.cwd(), "src", "web", "account.ts"), "utf8");
+  assert.match(accountSrc, /notifyStudioClear\(\)/);
+  const convSrc = readFileSync(resolve(process.cwd(), "src", "lib", "conversation.ts"), "utf8");
+  assert.match(convSrc, /onStudioClear\(/);
+});

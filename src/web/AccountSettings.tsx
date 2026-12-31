@@ -47,7 +47,7 @@ export default function AccountSettings() {
         return;
       }
       await signOut();
-      location.assign("/");
+      location.replace("/");
     } catch (error) { fail(error); }
     finally { setLeaving(false); }
   }

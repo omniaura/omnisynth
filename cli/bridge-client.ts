@@ -207,7 +207,14 @@ export async function bridgeStatus(): Promise<BridgeStatus> {
     // A bridge that is shutting down still answers /health but without its version.
     const ok = res.status >= 200 && res.status < 300;
     const running = ok && health.ok === true && health.pid === d.pid && typeof health.version === "string" && health.version === d.version;
-    return { ...base, ...info, running, health, ...(running ? {} : { stale: true, error: `bridge health check failed on port ${d.port} (HTTP ${res.status}); expected pid ${d.pid} with ok=true.` }) };
+    const safeHealth = running ? (redactSecretsDeep(health, d.token) as Record<string, unknown>) : undefined;
+    return {
+      ...base,
+      ...info,
+      running,
+      ...(safeHealth ? { health: safeHealth } : {}),
+      ...(running ? {} : { stale: true, error: `bridge health check failed on port ${d.port} (HTTP ${res.status}); expected pid ${d.pid} with ok=true.` }),
+    };
   } catch (error) {
     return { ...base, ...info, stale: true, error: `discovery file is stale (no /health on port ${d.port}): ${redactSecrets((error as Error).message, d.token)}` };
   }

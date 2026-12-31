@@ -99,7 +99,7 @@ export function groupOf(track: { id: string; name?: string; instrument?: string 
 }
 
 const MAX_MASTER_TRACKS = 64;
-const MAX_MASTER_VOICES = 32;
+export const MAX_MASTER_VOICES = 32;
 
 export function masterParts(song: Pick<SongFile, "tracks">, voices: Array<{ id?: string; name: string }> = []): MasterPart[] {
   const safeTracks = Array.isArray(song?.tracks)

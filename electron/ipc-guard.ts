@@ -31,7 +31,8 @@ import { homedir, userInfo } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, sep, win32 as win32Path, posix as posixPath } from "node:path";
 import type { ChatRequest, InferenceProviderId, ProviderId } from "../shared/ipc";
 import { resolveTrustedWindowsSystemRoot, windowsTrustedBinaryDirs } from "../cli/env.ts";
-import { assertSafePathSegment, isLoopbackServiceUrl, validateDeviceVerificationUrl, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
+import { assertSafePathSegment, isLoopbackServiceUrl, validateDeviceVerificationUrl, validateDittoExternalUrl } from "../shared/http.ts";
+import { validatePinnedServiceBaseUrl } from "../shared/pinned-http.ts";
 import {
   buildBudgetedResponse,
   createFetchMemoryBudget,
@@ -548,9 +549,10 @@ export function parseQaPort(raw: unknown): string | null {
   return Number.isInteger(port) && port >= 1 && port <= 65535 ? String(port) : null;
 }
 
-/** Validate an OpenAI-compatible or Ditto API base URL: https anywhere, or http only to loopback, with no embedded credentials or query/fragment. */
+/** Validate an OpenAI-compatible or Ditto API base URL: public https (never private/link-local/metadata/internal hosts), or http(s) only to explicit loopback, with no embedded credentials or query/fragment. */
 export function validateCustomBaseUrl(raw: unknown): string {
-  return validateServiceBaseUrl(raw, "custom base URL");
+  if (typeof raw !== "string" || !raw.trim()) throw new Error("custom base URL is required");
+  return validatePinnedServiceBaseUrl(raw, "custom base URL");
 }
 
 export const MAX_DEEP_LINK_URL_BYTES = 16 * 1024;
@@ -1058,9 +1060,12 @@ export function buildSafeLoginShellEnv(
 export const PAIRED_PROVIDER_ENV_GROUPS: readonly (readonly string[])[] = [
   [
     "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_BASE",
+    "ANTHROPIC_API_URL",
     "ANTHROPIC_BEDROCK_BASE_URL",
     "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
     "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
     "ANTHROPIC_AWS_BASE_URL",
     "ANTHROPIC_UNIX_SOCKET",
     "ANTHROPIC_AUTH_TOKEN",
@@ -1073,6 +1078,8 @@ export const PAIRED_PROVIDER_ENV_GROUPS: readonly (readonly string[])[] = [
   [
     "OPENAI_BASE_URL",
     "OPENAI_API_BASE",
+    "OPENAI_API_URL",
+    "CODEX_BASE_URL",
     "CODEX_OSS_BASE_URL",
     "CODEX_URL",
     "OPENAI_API_KEY",
@@ -1081,9 +1088,20 @@ export const PAIRED_PROVIDER_ENV_GROUPS: readonly (readonly string[])[] = [
     "OPENAI_IDENTITY_TOKEN_FILE",
     "OPENAI_IDENTITY_TOKEN_SOURCE",
   ],
-  ["GOOGLE_GEMINI_BASE_URL", "GEMINI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
+  [
+    "GOOGLE_GEMINI_BASE_URL",
+    "GOOGLE_GENAI_BASE_URL",
+    "GOOGLE_API_BASE",
+    "GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+    "GEMINI_BASE_URL",
+    "GEMINI_API_BASE",
+    "GEMINI_API_URL",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+  ],
   [
     "CURSOR_API_URL",
+    "CURSOR_API_HOST",
     "CURSOR_BASE_URL",
     "CURSOR_API_BASE_URL",
     "CURSOR_API_ENDPOINT",
@@ -3222,6 +3240,7 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "ANTHROPIC_BEDROCK_BASE_URL",
   "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
   "ANTHROPIC_FOUNDRY_BASE_URL",
+  "ANTHROPIC_FOUNDRY_RESOURCE",
   "ANTHROPIC_AWS_BASE_URL",
   "ANTHROPIC_UNIX_SOCKET",
   "CODEX_HOME",
@@ -3229,6 +3248,7 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "CODEX_CA_CERTIFICATE",
   "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
   "CODEX_EXEC_SERVER_URL",
+  "CODEX_BASE_URL",
   "CODEX_OSS_BASE_URL",
   "CODEX_URL",
   "CODEX_MANAGED_PACKAGE_ROOT",
@@ -3248,6 +3268,7 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "ANTIGRAVITY_CONTROL_IN",
   "ANTIGRAVITY_CONTROL_OUT",
   "ANTIGRAVITY_CONFIG_REL_DIR",
+  "GOOGLE_CLOUD_UNIVERSE_DOMAIN",
   "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES",
   "GOOGLE_APPLICATION_CREDENTIALS",
   "OPENCODE_CONFIG",
@@ -3317,11 +3338,19 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "PSMODULEPATH",
   "PATHEXT",
   "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_API_BASE",
+  "ANTHROPIC_API_URL",
   "OPENAI_BASE_URL",
   "OPENAI_API_BASE",
+  "OPENAI_API_URL",
   "GOOGLE_GEMINI_BASE_URL",
+  "GOOGLE_GENAI_BASE_URL",
+  "GOOGLE_API_BASE",
   "GEMINI_BASE_URL",
+  "GEMINI_API_BASE",
+  "GEMINI_API_URL",
   "CURSOR_API_URL",
+  "CURSOR_API_HOST",
   "CURSOR_BASE_URL",
   "CURSOR_API_BASE_URL",
   "CURSOR_API_ENDPOINT",

@@ -1,5 +1,5 @@
 import { chats } from "./chats";
-import { mayPersistLocal, onStudioEnter, onStudioLeave } from "./site";
+import { mayPersistLocal, onStudioClear, onStudioEnter, onStudioLeave } from "./site";
 import { createRoot, createSignal } from "solid-js";
 import type { ChatMessage, Attachment } from "../../shared/ipc";
 import type { RunEvent } from "../agent/orchestrate";
@@ -155,6 +155,16 @@ export const conversation = createRoot(() => {
 
   /** The turn whose next write is already queued; that write snapshots its latest state. */
   let queued: ConversationTurn | undefined;
+
+  onStudioClear(() => {
+    generation++;
+    active = undefined;
+    queued = undefined;
+    loaded = undefined;
+    setTurns([]);
+    setHasOlder(false);
+    setError("");
+  });
 
   function persist(): void {
     if (!active) return;

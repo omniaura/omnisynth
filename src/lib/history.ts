@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { onStudioClear } from "./site";
 
 type Entry = {
   undo: () => void | Promise<void>;
@@ -19,6 +20,7 @@ export function createHistory() {
   const [busy, setBusy] = createSignal(false);
   let beforeExclusive: (() => void) | undefined;
   let onEdit: (() => void) | undefined;
+  let generation = 0;
   const publish = () => {
     setCounts([past.length, future.length]);
     onEdit?.();
@@ -58,10 +60,12 @@ export function createHistory() {
 
   async function exclusive<T>(work: (recordEdit: typeof append) => Promise<T>): Promise<T> {
     check();
+    const gen = generation;
     beforeExclusive?.();
     let active = true;
     const recordEdit: typeof append = (...args) => {
       if (!active) throw new Error("The project change has already finished.");
+      if (gen !== generation) return;
       append(...args);
     };
     setBusy(true);
@@ -74,9 +78,12 @@ export function createHistory() {
 
   async function move(from: Entry[], to: Entry[], direction: "undo" | "redo"): Promise<void> {
     if (busy() || from.length === 0) return;
+    const gen = generation;
     await exclusive(async () => {
+      if (gen !== generation || from.length === 0) return;
       const entry = from[from.length - 1];
       await entry[direction]();
+      if (gen !== generation) return;
       from.pop();
       to.push({ ...entry, group: undefined });
       publish();
@@ -94,6 +101,11 @@ export function createHistory() {
       past.length = future.length = 0;
       publish();
     },
+    purge() {
+      generation++;
+      past.length = future.length = 0;
+      setCounts([0, 0]);
+    },
     canUndo: () => counts()[0] > 0 && !busy(),
     canRedo: () => counts()[1] > 0 && !busy(),
     undo: () => move(past, future, "undo"),
@@ -102,3 +114,4 @@ export function createHistory() {
 }
 
 export const projectHistory = createHistory();
+onStudioClear(() => projectHistory.purge());

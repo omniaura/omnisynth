@@ -272,7 +272,9 @@ export function createArtifactController<W = unknown>(deps: ArtifactControllerDe
         const publish = r.action === "publish";
         if (publish && !deps.files.signedIn) throw Error("Connect Ditto Files before publishing.");
         const title = validateArtifactTitle(r.title);
-        const data = privateProjectData(r.data);
+        const parsedData = privateProjectData(r.data) as Record<string, unknown>;
+        // Local voice recordings live only in local IndexedDB; never upload local track names or take UUIDs.
+        const { audioTracks: _recorded, ...data } = parsedData;
         const update = publish && r.update !== undefined ? validateArtifactUpdate(r.update) : undefined;
         if (update && !deps.files.updateShare) throw Error("This version of OmniSynth can’t update a published page yet.");
         const approved = await confirmWithSessionGuard(

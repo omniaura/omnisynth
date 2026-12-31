@@ -105,13 +105,19 @@ export function sanitizeToneShareProject(project: Project, defaultVisuals: strin
 }
 
 type Attribution = { handle: string; url: string; title: string };
-export async function fromLink(input: string, onEdition?: (info: Attribution) => void): Promise<Project> {
+export type PublicFetchResponse = (url: string, opts: { maxBytes: number; timeoutMs: number }) => Promise<Response>;
+
+export async function fromLink(
+  input: string,
+  onEdition?: (info: Attribution) => void,
+  opts?: { fetchResponse?: PublicFetchResponse },
+): Promise<Project> {
   const parsed = parseProjectLink(input);
   if (parsed.kind === "edition") {
     // Only the opaque ID is authoritative. Never use a path label as a credit.
     const doc = typeof window !== "undefined" && window.omnisynth
       ? await window.omnisynth.artifacts({ action:"edition", id: parsed.id })
-      : await readPublicEdition(parsed.id);
+      : await readPublicEdition(parsed.id, opts);
     const item = doc as { clientId?: string; handle?: string; format?: string; title?: string; data?: unknown };
     if (item?.clientId !== "omnisynth-15ab81" || item.format !== "music.omnisynth.project" ||
         typeof item.title !== "string" || item.title.length === 0 || item.title.length > MAX_EDITION_TITLE_CHARS ||
@@ -126,9 +132,12 @@ export async function fromLink(input: string, onEdition?: (info: Attribution) =>
     return project;
   }
   if (parsed.kind === "hosted") {
-    const response = await fetch(site + "/sets/" + parsed.id + ".omnisynth", {
-      credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(15000),
-    });
+    const hostedUrl = site + "/sets/" + parsed.id + ".omnisynth";
+    const response = opts?.fetchResponse
+      ? await opts.fetchResponse(hostedUrl, { maxBytes, timeoutMs: 15000 })
+      : await fetch(hostedUrl, {
+          credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(15000),
+        });
     if (!response.ok || !response.body) throw Error("Could not load shared project.");
     const raw = new TextDecoder().decode(await collect(response.body, maxBytes));
     let decoded: unknown;
@@ -148,12 +157,15 @@ export async function fromLink(input: string, onEdition?: (info: Attribution) =>
   return stripRemoteAudioTracks(readProject(new TextDecoder().decode(await collect(stream, maxBytes))));
 }
 
-export async function readPublicEdition(id: string) {
+export async function readPublicEdition(id: string, opts?: { fetchResponse?: PublicFetchResponse }) {
   if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw Error("Invalid share ID.");
-  const response = await fetch("https://api.heyditto.ai/app-artifacts/v1/shares/" + id, {
-    credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer",
-    signal: AbortSignal.timeout(15000),
-  });
+  const editionUrl = "https://api.heyditto.ai/app-artifacts/v1/shares/" + id;
+  const response = opts?.fetchResponse
+    ? await opts.fetchResponse(editionUrl, { maxBytes, timeoutMs: 15000 })
+    : await fetch(editionUrl, {
+        credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer",
+        signal: AbortSignal.timeout(15000),
+      });
   if (!response.ok) throw Error("Project unavailable. The producer may have revoked the link.");
   return await readBoundedResponseJson(response, maxBytes);
 }

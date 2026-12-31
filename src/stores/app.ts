@@ -8,7 +8,7 @@ import type { RunEvent } from "../agent/orchestrate";
 import { projectHistory } from "../lib/history";
 import { chats } from "../lib/chats";
 import { conversation } from "../lib/conversation";
-import { mayPersistLocal, player, webBuild } from "../lib/site";
+import { mayPersistLocal, onStudioClear, player, webBuild } from "../lib/site";
 
 /** Renderer-wide reactive state. Engine state is mirrored here via engine.onChange. */
 
@@ -237,6 +237,34 @@ export const store = createRoot(() => {
     setPrompt(p);
     storageSet(chats.draftKey(), p);
   }
+
+  onStudioClear(() => {
+    clearTimeout(toastTimer);
+    pendingSteps.clear();
+    if (stepFrame && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(stepFrame);
+      stepFrame = 0;
+    }
+    engine.clear();
+    batch(() => {
+      promptRevision++;
+      setPrompt("");
+      setAttachments([]);
+      setBrief(null);
+      setLog([]);
+      setStatus("");
+      setProviders([]);
+      setCredits(null);
+      setToast(null);
+      setEditionProducer("");
+      setPlaceholderName(null);
+      writeSongName("Untitled");
+      setVisualsSignal(DEFAULT_VISUALS);
+      setVisualsDraftSignal(null);
+      setVisualsSyncVersion((v) => v + 1);
+      setCurrentStep(reconcile({}));
+    });
+  });
 
   return {
     song,

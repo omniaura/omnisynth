@@ -1,7 +1,7 @@
 import { createSignal } from "solid-js";
 import type { ProjectSaveRequest, SavedProject } from "../../shared/ipc";
 import { errorMessage } from "../../shared/errors";
-import { studio } from "./site";
+import { onStudioClear, studio } from "./site";
 
 /** The open project as text, leaving out the time so equal songs compare equal. */
 export const contentOf = (project: object) => JSON.stringify({ ...project, timestamp: 0 });
@@ -140,6 +140,15 @@ export function createAutosave(timing: { quiet?: number; longest?: number; retry
       inFlight.clear();
       host = undefined;
     },
+    clear() {
+      cancelTimer();
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+      inFlight.clear();
+      host = undefined;
+      setKnown(new Map());
+      writeId(crypto.randomUUID());
+    },
     /** A project was opened. Until it is edited, `content` is what is already saved elsewhere. */
     opened(project: string, content: string | null, file?: { path: string; fileName: string }) {
       writeId(project);
@@ -164,3 +173,4 @@ export function createAutosave(timing: { quiet?: number; longest?: number; retry
 
 /** Over the network a save is a whole song, so it waits for a longer pause. The recovery slot covers the gap. */
 export const autosave = createAutosave(studio ? { quiet: 1500, longest: 10_000 } : {});
+onStudioClear(() => autosave.clear());

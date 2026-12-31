@@ -432,8 +432,23 @@ async function run(argv: string[]): Promise<number> {
   switch (command) {
     case "producer": {
       if (positionals.length !== 1) throw new ArgError("Expected one Ditto handle.");
-      const { producer } = await import("../shared/producer.ts");
-      const info = await producer(positionals[0]);
+      const [{ producer }, { requestPinnedJson }] = await Promise.all([
+        import("../shared/producer.ts"),
+        import("./pinned-http.ts"),
+      ]);
+      const info = await producer(positionals[0], {
+        fetchResponse: async (url, { maxBytes, timeoutMs }) => {
+          const res = await requestPinnedJson({
+            url,
+            label: "Ditto profile URL",
+            method: "GET",
+            headers: { Accept: "application/json", "User-Agent": "omnisynth-cli" },
+            maxBytes,
+            timeoutMs,
+          });
+          return new Response(res.text, { status: res.status });
+        },
+      });
       if (!info) throw Error("Producer not found.");
       out(json, info, () => [info.url, typeof info.bio === "string" ? sanitizeCliText(info.bio) : "", ...info.tracks.map(t => sanitizeCliText(t.title) + " · " + t.url)].join("\n"));
       return 0;

@@ -41,6 +41,12 @@ export function buildEvaluatorScript(fn: unknown, arg?: unknown): string {
   return `(async () => { try { return { __proto__: null, ok: true, value: await (${call}) }; } catch (error) { let msg = "page evaluation failed"; try { const raw = error && typeof error === "object" && "message" in error && error.message != null ? error.message : error; msg = typeof raw === "string" ? raw : "" + raw; } catch {} return { __proto__: null, ok: false, error: msg }; } })()`;
 }
 
+/** Sanitize untrusted render-page error strings before surfacing them to CLI callers or logs. */
+export function sanitizeRenderHostError(rawErr: unknown): string {
+  const text = typeof rawErr === "string" ? rawErr : "page evaluation failed";
+  return sanitizeCliText(text, 4000) || "page evaluation failed";
+}
+
 /** Run `fn(arg)` in the page and return its (awaited) result, preserving page-side error messages. */
 function evaluator(win: ElectronWindow): RenderPage {
   const evaluate = async (fn: unknown, arg?: unknown) => {
@@ -48,12 +54,7 @@ function evaluator(win: ElectronWindow): RenderPage {
     const script = buildEvaluatorScript(fn, arg);
     const r = (await win.webContents.executeJavaScript(script, true)) as { ok: boolean; value?: unknown; error?: string };
     if (!r || !r.ok) {
-      const rawErr = typeof r?.error === "string" ? r.error : "page evaluation failed";
-      const safeErr = rawErr
-        .replace(/[\r\n]+/g, " ")
-        .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")
-        .slice(0, 4000);
-      throw new Error(safeErr || "page evaluation failed");
+      throw new Error(sanitizeRenderHostError(r?.error));
     }
     return r.value;
   };

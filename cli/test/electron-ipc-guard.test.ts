@@ -15398,7 +15398,8 @@ test("Pass 54: CLI render/check/lint/song/electron-host/compose sanitize termina
   assert.equal(len.sections[0].id.includes("\x1b"), false);
 
   const hostSrc = readFileSync(join(process.cwd(), "cli", "electron-host.ts"), "utf8");
-  assert.match(hostSrc, /replace\(\/\[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f\]\/g/);
+  assert.match(hostSrc, /sanitizeCliText\(text, 4000\)/);
+  assert.match(hostSrc, /sanitizeRenderHostError\(r\?\.error\)/);
   const composeSrc = readFileSync(join(process.cwd(), "cli", "compose.ts"), "utf8");
   assert.match(composeSrc, /producer: \$\{safeContent\}/);
 });

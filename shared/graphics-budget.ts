@@ -1597,7 +1597,7 @@ function extractMimeCharset(mimeOrMeta: string | null | undefined): string | nul
     }
     if (key === "charset") {
       const lowerVal = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, val, []), []) as string;
-      if (!lowerVal) return "";
+      if (!lowerVal) return "__invalid__";
       if (foundCharset !== null && foundCharset !== lowerVal) {
         return "__conflicting__";
       }
@@ -10899,7 +10899,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   };
 
   const isAllowedCssCharset = (declaredCharset: string | null): boolean =>
-    !declaredCharset ||
+    declaredCharset === null ||
     declaredCharset === "utf-8" ||
     declaredCharset === "utf8" ||
     declaredCharset === "us-ascii" ||

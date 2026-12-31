@@ -184,6 +184,7 @@ export async function runGenerate(input?: {
 
   try {
     await engine.init();
+    if (handle.cancelled) throw new Error("cancelled");
     const approvedProvider = input?.approvedProvider;
     const approvedPerceiveProvider = input?.approvedPerceiveProvider;
     const approvedSkipPerceive = input?.approvedSkipPerceive;
@@ -203,9 +204,11 @@ export async function runGenerate(input?: {
     const starting = !input && wantsStarter(prompt);
     const newSong = isBlankProject();
     if (!starting) await found;
+    if (handle.cancelled) throw new Error("cancelled");
     assertApprovedProvider();
     if (thread !== chats.selected()) throw Error("Chat changed. Send again in the intended chat.");
     await conversation.begin(prompt, attachments, input ? { external: true, source: input.source } : undefined);
+    if (handle.cancelled) throw new Error("cancelled");
     if (!input) {
       if (store.promptRevision() === revision) store.setPrompt("");
       store.setAttachments(store.attachments().filter((attachment) => !attachments.includes(attachment)));
@@ -221,7 +224,10 @@ export async function runGenerate(input?: {
       const started = await playStarter(prompt, toolContext.setVisuals, !isConnected());
       if (!started.startsWith("Error")) note = STARTER_NOTE;
       else starterError = started.replace(/^Error:\s*(.)/, (_, first: string) => first.toUpperCase());
-      if (handle.cancelled) throw new Error("cancelled");
+      if (handle.cancelled) {
+        engine.stop();
+        throw new Error("cancelled");
+      }
     }
     await found;
     if (handle.cancelled) throw new Error("cancelled");
@@ -274,10 +280,11 @@ export async function runGenerate(input?: {
       if (!model) throw new Error(`No model selected for ${provider}; pick a perception model in Settings.`);
       store.pushLog({ type: "status", text: `Perceiving with ${model || provider}…` });
       brief = await perceive({ provider: provider as never, model, prompt, attachments, signal: handle });
+      if (handle.cancelled) throw new Error("cancelled");
+      if (thread !== chats.selected()) throw Error("Chat changed. Send again in the intended chat.");
       if (!input) store.setBrief(brief);
       autoTitle(brief.title);
       store.pushLog({ type: "assistant", text: `Brief: ${brief.title} — ${brief.bpm} BPM, ${brief.key} ${brief.scale}; ${brief.mood.slice(0, 3).join(", ")}` });
-      if (handle.cancelled) throw new Error("cancelled");
       store.setRunning("orchestrating");
     };
     // An earlier brief describes something else.

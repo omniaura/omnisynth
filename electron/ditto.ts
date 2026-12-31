@@ -36,6 +36,12 @@ const SECRET_ENDPOINT_ROUTER_ORIGIN = "ditto.endpointRouterOrigin";
 /** Bumped by logout and by each new login, so a stale device-login poll can't store credentials. */
 let loginGeneration = 0;
 
+let blockedLoopbackPortsProvider: () => ReadonlyArray<number | null | undefined> = () => [];
+
+export function setDittoBlockedLoopbackPorts(provider: () => ReadonlyArray<number | null | undefined>): void {
+  blockedLoopbackPortsProvider = provider;
+}
+
 export function dittoRouterBaseUrl(): string {
   return `${dittoRouterBase()}/v1`;
 }
@@ -215,6 +221,7 @@ export async function creditSnapshot(key: string): Promise<CreditSnapshot> {
       headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
       maxBytes: MAX_CREDIT_RESPONSE_BYTES,
       timeoutMs: 8000,
+      blockedLoopbackPorts: blockedLoopbackPortsProvider(),
     });
   } catch (err) {
     throw new Error(`router /v1/key failed: ${redactSecrets(errorMessage(err), key)}`);
@@ -288,6 +295,7 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
       maxBytes: MAX_DITTO_API_RESPONSE_BYTES,
       // A stalled management call must fail promptly instead of hanging login or endpoint actions.
       timeoutMs: 20_000,
+      blockedLoopbackPorts: blockedLoopbackPortsProvider(),
     });
   } catch (err) {
     if (!activeKey) throw err;

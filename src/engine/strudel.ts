@@ -4,7 +4,7 @@ import { createMemo, createRoot, createSignal } from "solid-js";
 import { bridge } from "../agent/client";
 import { engine } from "./engine";
 import { projectHistory } from "../lib/history";
-import { mayPersistLocal, player } from "../lib/site";
+import { mayPersistLocal, onStudioClear, player } from "../lib/site";
 import { beatsPerCycle, declaredBpm, DEFAULT_BEATS_PER_CYCLE } from "./strudel-tempo";
 
 export const DEFAULT_STRUDEL = `setcpm(120/4)
@@ -675,3 +675,12 @@ export async function resetStrudelDraft(): Promise<void> {
   recordProject(before);
 }
 export const strudel = { code, selected, status, captureProject, restoreProject, resumeAfterHistory, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, pause: pauseAll, reset: resetStrudelDraft, play: playSelected, select: selectEngine, isUntrustedDraft: () => untrustedDraft };
+
+onStudioClear(() => {
+  void stopStrudel().catch(() => {});
+  setCodeSignal(DEFAULT_STRUDEL);
+  setOverride(undefined);
+  setSourceTempo(undefined);
+  untrustedDraft = false;
+  setStatus({ cycle: 0, meters: [], playing: false, error: null, events: 0, cps: 0.5, rms: 0, bands: [0, 0, 0, 0], audioContext: "uninitialized" });
+});

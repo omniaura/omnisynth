@@ -22781,7 +22781,7 @@ test("Pass 88: CSS addRule split bypass, CSS null/surrogate/out-of-range hex esc
   // 5. IPC.artifacts "edition" rejects leading dot/dash handles, oversized titles, and >16 MB editions,
   // and electron/artifacts.ts routes readEdition through bounded readPublicEdition.
   const artifactsSrc = readFileSync(resolve("electron/artifacts.ts"), "utf8");
-  assert.match(artifactsSrc, /readEdition:\s*\(id\)\s*=>\s*readPublicEdition\(id\)/);
+  assert.match(artifactsSrc, /readEdition:\s*\(id\)\s*=>\s*readPublicEdition\(id(?:,\s*\{[^}]*\})?\)/);
   const makeEditionController = (doc: unknown) =>
     createArtifactController({
       files: {

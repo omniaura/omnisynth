@@ -11046,7 +11046,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       return { cleanParts: [], verdict: "safe" };
     }
     if (!isWebIdlObject(rawParts)) {
-      return { cleanParts: null, verdict: "unverified" };
+      throw new _TypeError("Blob/File parts must be an iterable sequence.");
     }
     const cleanParts: BlobPart[] = [];
     const encodedStrings: Array<Uint8Array | null> = [];
@@ -11085,11 +11085,15 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     } else {
       const iterFn = (rawParts as Record<PropertyKey, unknown>)[_SymbolIterator];
       if (typeof iterFn !== "function") {
-        return { cleanParts: null, verdict: "unverified" };
+        throw new _TypeError("Blob/File parts must be an iterable sequence.");
       }
       const iter = _ReflectApply(iterFn as () => Iterator<unknown>, rawParts, []);
+      const nextFn = iter && typeof iter === "object" ? (iter as Iterator<unknown>).next : undefined;
+      if (typeof nextFn !== "function") {
+        throw new _TypeError("Blob/File parts iterator must provide a next() method.");
+      }
       while (true) {
-        const step = iter.next();
+        const step = _ReflectApply(nextFn, iter, []) as IteratorResult<unknown>;
         if (step.done) break;
         pushPart(step.value);
       }
@@ -14525,22 +14529,28 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             }
             const rawSegments = arguments[0];
             if (rawSegments == null || (typeof rawSegments !== "object" && typeof rawSegments !== "function")) {
-              return _ReflectApply(origSetLineDash, this, arguments);
+              throw new _TypeError(`${labelPrefix}.setLineDash segments must be an iterable sequence.`);
             }
             const iterFn = (rawSegments as Record<PropertyKey, unknown>)[_SymbolIterator];
             if (typeof iterFn !== "function") {
-              return _ReflectApply(origSetLineDash, this, arguments);
+              throw new _TypeError(`${labelPrefix}.setLineDash segments must be an iterable sequence.`);
             }
             const iter = _ReflectApply(iterFn as () => Iterator<unknown>, rawSegments, []);
-            if (!iter || typeof iter.next !== "function") {
-              return _ReflectApply(origSetLineDash, this, arguments);
+            const nextFn = iter && typeof iter === "object" ? (iter as Iterator<unknown>).next : undefined;
+            if (typeof nextFn !== "function") {
+              throw new _TypeError(`${labelPrefix}.setLineDash segments iterator must provide a next() method.`);
             }
             const clean: number[] = [];
             let allValid = true;
             for (;;) {
-              const step = _ReflectApply(iter.next, iter, []) as IteratorResult<unknown>;
+              const step = _ReflectApply(nextFn, iter, []) as IteratorResult<unknown>;
               if (step.done) break;
               if (clean.length >= MAX_CANVAS_LINE_DASH_SEGMENTS) {
+                try {
+                  iter.return?.();
+                } catch {
+                  /* ignore */
+                }
                 throw new _RangeError(
                   `${labelPrefix}.setLineDash exceeds maximum segment count (${MAX_CANVAS_LINE_DASH_SEGMENTS}).`,
                 );

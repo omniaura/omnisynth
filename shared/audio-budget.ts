@@ -4830,29 +4830,34 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     }
     if (isWebIdlObject(value)) {
       const iterFn = (value as Record<PropertyKey, unknown>)[_SymbolIterator];
-      if (typeof iterFn === "function") {
-        const iter = _ReflectApply(iterFn as () => Iterator<unknown>, value, []);
-        const buf = new _Float32Array(maxLen);
-        let count = 0;
-        while (true) {
-          const step = iter.next();
-          if (step.done) break;
-          if (count >= maxLen) {
-            try {
-              iter.return?.();
-            } catch {
-              /* ignore */
-            }
-            throw new _RangeError(`${label} length exceeds maximum ${maxLen}.`);
-          }
-          buf[count++] = _Number(step.value);
-        }
-        const out = new _Float32Array(count);
-        for (let i = 0; i < count; i++) out[i] = buf[i];
-        return sealSafeSequence(out, count);
+      if (typeof iterFn !== "function") {
+        throw new _TypeError(`${label} must be an iterable sequence of numbers.`);
       }
+      const iter = _ReflectApply(iterFn as () => Iterator<unknown>, value, []);
+      const nextFn = iter && typeof iter === "object" ? (iter as Iterator<unknown>).next : undefined;
+      if (typeof nextFn !== "function") {
+        throw new _TypeError(`${label} iterator must provide a next() method.`);
+      }
+      const buf = new _Float32Array(maxLen);
+      let count = 0;
+      while (true) {
+        const step = _ReflectApply(nextFn, iter, []) as IteratorResult<unknown>;
+        if (step.done) break;
+        if (count >= maxLen) {
+          try {
+            iter.return?.();
+          } catch {
+            /* ignore */
+          }
+          throw new _RangeError(`${label} length exceeds maximum ${maxLen}.`);
+        }
+        buf[count++] = _Number(step.value);
+      }
+      const out = new _Float32Array(count);
+      for (let i = 0; i < count; i++) out[i] = buf[i];
+      return sealSafeSequence(out, count);
     }
-    return value;
+    throw new _TypeError(`${label} must be an iterable sequence of numbers.`);
   };
   const sanitizePeriodicWaveSequence = (value: unknown, label: string): unknown =>
     sanitizeFloat32Sequence(value, maxPeriodicWaveLength, label);
@@ -4882,29 +4887,34 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
     }
     if (isWebIdlObject(value)) {
       const iterFn = (value as Record<PropertyKey, unknown>)[_SymbolIterator];
-      if (typeof iterFn === "function") {
-        const iter = _ReflectApply(iterFn as () => Iterator<unknown>, value, []);
-        const buf = new _Float64Array(maxLen);
-        let count = 0;
-        while (true) {
-          const step = iter.next();
-          if (step.done) break;
-          if (count >= maxLen) {
-            try {
-              iter.return?.();
-            } catch {
-              /* ignore */
-            }
-            throw new _RangeError(`${label} length exceeds maximum ${maxLen}.`);
-          }
-          buf[count++] = _Number(step.value);
-        }
-        const out = new _Float64Array(count);
-        for (let i = 0; i < count; i++) out[i] = buf[i];
-        return sealSafeSequence(out, count);
+      if (typeof iterFn !== "function") {
+        throw new _TypeError(`${label} must be an iterable sequence of numbers.`);
       }
+      const iter = _ReflectApply(iterFn as () => Iterator<unknown>, value, []);
+      const nextFn = iter && typeof iter === "object" ? (iter as Iterator<unknown>).next : undefined;
+      if (typeof nextFn !== "function") {
+        throw new _TypeError(`${label} iterator must provide a next() method.`);
+      }
+      const buf = new _Float64Array(maxLen);
+      let count = 0;
+      while (true) {
+        const step = _ReflectApply(nextFn, iter, []) as IteratorResult<unknown>;
+        if (step.done) break;
+        if (count >= maxLen) {
+          try {
+            iter.return?.();
+          } catch {
+            /* ignore */
+          }
+          throw new _RangeError(`${label} length exceeds maximum ${maxLen}.`);
+        }
+        buf[count++] = _Number(step.value);
+      }
+      const out = new _Float64Array(count);
+      for (let i = 0; i < count; i++) out[i] = buf[i];
+      return sealSafeSequence(out, count);
     }
-    return value;
+    throw new _TypeError(`${label} must be an iterable sequence of numbers.`);
   };
 
   // --- DelayNode, createDelay, createFeedbackDelay, adjustLength, and AudioNode.channelCount/Mode ---
@@ -6549,8 +6559,12 @@ export function installAudioAllocationGuards(opts: InstallAudioGuardOptions = {}
         const iterFn = (raw as Record<PropertyKey, unknown>)[_SymbolIterator];
         if (typeof iterFn === "function") {
           const iter = _ReflectApply(iterFn as () => Iterator<unknown>, raw, []);
+          const nextFn = iter && typeof iter === "object" ? (iter as Iterator<unknown>).next : undefined;
+          if (typeof nextFn !== "function") {
+            throw new _TypeError("AudioWorkletNode outputChannelCount iterator must provide a next() method.");
+          }
           while (true) {
-            const step = iter.next();
+            const step = _ReflectApply(nextFn, iter, []) as IteratorResult<unknown>;
             if (step.done) break;
             if (list.length >= MAX_AUDIO_WORKLET_NODE_BUSES) {
               try {

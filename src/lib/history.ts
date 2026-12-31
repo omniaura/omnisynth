@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { onStudioClear } from "./site";
 
 type Entry = {
   undo: () => void | Promise<void>;
@@ -94,6 +95,10 @@ export function createHistory() {
       past.length = future.length = 0;
       publish();
     },
+    purge() {
+      past.length = future.length = 0;
+      setCounts([0, 0]);
+    },
     canUndo: () => counts()[0] > 0 && !busy(),
     canRedo: () => counts()[1] > 0 && !busy(),
     undo: () => move(past, future, "undo"),
@@ -102,3 +107,4 @@ export function createHistory() {
 }
 
 export const projectHistory = createHistory();
+onStudioClear(() => projectHistory.purge());

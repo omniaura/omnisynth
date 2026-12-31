@@ -26,6 +26,45 @@ export type Send = (url: string, init?: RequestInit) => Promise<Response>;
 type Store = Pick<Storage, "getItem" | "setItem" | "key" | "length">;
 
 const validId = (id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id);
+const requireId = (id: unknown, message = "Invalid Ditto file ID."): string => {
+  if (!validId(id)) throw new Error(message);
+  return id;
+};
+const validRevision = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+function parseKept(value: unknown): Kept | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  if (!validId(raw.file) || !validRevision(raw.revision)) return undefined;
+  if (raw.chat !== undefined && typeof raw.chat !== "string") return undefined;
+  return {
+    file: raw.file,
+    revision: raw.revision,
+    ...(raw.chat !== undefined ? { chat: raw.chat } : {}),
+  };
+}
+function parsePage(value: unknown): ProjectPage | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  if (
+    !validId(raw.shareId) ||
+    typeof raw.handle !== "string" || !raw.handle ||
+    typeof raw.title !== "string" ||
+    typeof raw.at !== "number" || !Number.isFinite(raw.at) ||
+    typeof raw.content !== "string" ||
+    (raw.revision !== undefined && !validRevision(raw.revision))
+  ) {
+    return null;
+  }
+  return {
+    shareId: raw.shareId,
+    handle: raw.handle,
+    title: raw.title,
+    at: raw.at,
+    content: raw.content,
+    ...(raw.revision !== undefined ? { revision: raw.revision } : {}),
+  };
+}
 function summary(value: unknown): Summary {
   const item = value as Summary | null;
   if (!item || !validId(item.id) || typeof item.title !== "string" || typeof item.format !== "string") throw new Error("Unexpected answer from Ditto.");
@@ -47,9 +86,10 @@ export function createFiles(send: Send, storage: Store, mayPersist: () => boolea
   };
   const ids = (prefix: string) => Array.from({ length: storage.length }, (_, i) => storage.key(i) ?? "")
     .filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length));
-  const kept = (id: string) => read<Kept>(fileKey + id);
+  const kept = (id: string) => (validId(id) ? parseKept(read<Kept>(fileKey + id)) : undefined);
   /** Answers can arrive out of order, so a file's revision only ever goes up. */
   const keep = (id: string, file: string, revision: number, chat?: string) => {
+    if (!validId(id) || !validId(file) || !validRevision(revision)) return;
     const before = kept(id);
     put(fileKey + id, { file, revision: before?.file === file ? Math.max(before.revision, revision) : revision, ...(chat ? { chat } : {}) } satisfies Kept);
   };
@@ -78,8 +118,9 @@ export function createFiles(send: Send, storage: Store, mayPersist: () => boolea
   }
 
   async function write({ id, name, json, chat }: ProjectSaveRequest): Promise<SavedProject> {
+    const projectId = requireId(id, "Invalid project ID.");
     const body = { title: titled(name), format: PROJECT, data: privateProjectData(JSON.parse(json)) };
-    const known = kept(id);
+    const known = kept(projectId);
     let saved: Summary | undefined, forked = false;
     if (known) {
       try { saved = summary(await call("/files/" + known.file, { method: "PUT", json: { ...body, ifRevision: known.revision } })); }
@@ -91,7 +132,7 @@ export function createFiles(send: Send, storage: Store, mayPersist: () => boolea
     }
     saved ??= summary(await call("/files", { method: "POST", json: body }));
     // Saving over a file raises its revision by one, should an answer ever leave it out.
-    keep(id, saved.id, saved.revision ?? (saved.id === known?.file ? known.revision + 1 : 1), chat);
+    keep(projectId, saved.id, saved.revision ?? (saved.id === known?.file ? known.revision + 1 : 1), chat);
     return { path: FOLDER, fileName: body.title, savedAt: Date.now(), ...(forked ? { forked: body.title } : {}) };
   }
 
@@ -117,6 +158,7 @@ export function createFiles(send: Send, storage: Store, mayPersist: () => boolea
     save,
     /** A closing page gets one small request. Anything else is in the recovery slot for next time. */
     saveNow(request: ProjectSaveRequest) {
+      if (!validId(request.id)) return;
       const known = kept(request.id);
       // Racing a save already on its way would make two versions of the song. This one follows it if the
       // page lives on, on a phone that only changed apps.
@@ -150,9 +192,14 @@ export function createFiles(send: Send, storage: Store, mayPersist: () => boolea
     },
     versions: async () => [],
     version: async () => null,
-    page: async (id: string): Promise<ProjectPage | null> => read<ProjectPage>(pageKey + id) ?? null,
-    async setPage(id: string, page: ProjectPage) { put(pageKey + id, page); },
-    pageIds: async () => ids(pageKey).flatMap((id) => read<ProjectPage>(pageKey + id)?.shareId ?? []),
+    page: async (id: string): Promise<ProjectPage | null> => (validId(id) ? parsePage(read<ProjectPage>(pageKey + id)) : null),
+    async setPage(id: string, page: ProjectPage) {
+      const projectId = requireId(id, "Invalid project ID.");
+      const safePage = parsePage(page);
+      if (!safePage) throw new Error("Invalid published page metadata.");
+      put(pageKey + projectId, safePage);
+    },
+    pageIds: async () => ids(pageKey).flatMap((id) => parsePage(read<ProjectPage>(pageKey + id))?.shareId ?? []),
   };
 
   /** The account's files and links, for publishing and for Ditto Files. */
@@ -163,12 +210,12 @@ export function createFiles(send: Send, storage: Store, mayPersist: () => boolea
     signOut: session.signOut,
     myHandle: async () => session.handle(),
     list,
-    open: async (id) => summary(await call("/files/" + id)),
+    open: async (id) => summary(await call("/files/" + requireId(id))),
     save: async (input) => summary(await call("/files", { method: "POST", json: input })),
     share: async (input) => summary(await call("/shares", { method: "POST", json: { ...input, visibility: "unlisted", allowRemix: true } })),
-    updateShare: async (id, input) => summary(await call("/shares/" + id, { method: "PUT", json: input })),
+    updateShare: async (id, input) => summary(await call("/shares/" + requireId(id), { method: "PUT", json: input })),
     readEdition: readPublicEdition,
-    revoke: async (id) => { await call("/shares/" + id, { method: "DELETE" }); },
+    revoke: async (id) => { await call("/shares/" + requireId(id), { method: "DELETE" }); },
   });
 
   return { projects, artifacts };

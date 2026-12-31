@@ -1,7 +1,7 @@
 import { DittoProfiles } from "@heyditto/sdk/profiles";
 import { z } from "zod";
 import { readBoundedResponseJson } from "./http.ts";
-import { EDITION_HANDLE_RE, fromLink, maxLink, parseProjectLink, site } from "./project.ts";
+import { EDITION_HANDLE_RE, fromLink, maxLink, parseProjectLink, site, type PublicFetchResponse } from "./project.ts";
 
 export const MAX_PROFILE_BYTES = 256 * 1024;
 const MAX_PROFILE_BIO_CHARS = 4000;
@@ -32,15 +32,18 @@ export function producerUrl(handle: string) {
 
 export type Feature = { title: string; bpm: number; url: string };
 
-export async function producer(input: string) {
+export async function producer(input: string, opts?: { fetchResponse?: PublicFetchResponse }) {
   const expected = DittoProfiles.handle(input);
-  const response = await fetch("https://api.heyditto.ai/app-artifacts/v1/profiles/" + expected, {
-    credentials: "omit",
-    redirect: "error",
-    cache: "no-store",
-    referrerPolicy: "no-referrer",
-    signal: AbortSignal.timeout(15000),
-  });
+  const profileUrl = "https://api.heyditto.ai/app-artifacts/v1/profiles/" + expected;
+  const response = opts?.fetchResponse
+    ? await opts.fetchResponse(profileUrl, { maxBytes: MAX_PROFILE_BYTES, timeoutMs: 15000 })
+    : await fetch(profileUrl, {
+        credentials: "omit",
+        redirect: "error",
+        cache: "no-store",
+        referrerPolicy: "no-referrer",
+        signal: AbortSignal.timeout(15000),
+      });
   if (response.status === 404) return null;
   if (!response.ok) throw new Error("Ditto profile unavailable (" + response.status + ")");
   const parsedProfile = profileSchema.parse(await readBoundedResponseJson(response, MAX_PROFILE_BYTES));
@@ -60,7 +63,7 @@ export async function producer(input: string) {
   for (const url of links.values()) {
     try {
       let credit: { handle: string; url: string; title?: string } | undefined;
-      const project = await fromLink(url, item => { credit = item; });
+      const project = await fromLink(url, item => { credit = item; }, opts);
       if (!credit?.title || DittoProfiles.handle(credit.handle) !== profile.handle) {
         items.push(null);
       } else {

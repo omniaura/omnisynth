@@ -1,5 +1,6 @@
 import { createSignal } from "solid-js";
 import { DittoProfiles } from "@heyditto/sdk/profiles";
+import { readBoundedResponseJson } from "../../shared/http";
 import { STUDIO_ORIGIN, notifyStudioClear, notifyStudioEnter, notifyStudioLeave, setStudioStorageGate, studio } from "../lib/site";
 
 /**
@@ -111,8 +112,32 @@ export function clearStoredWork(storage: StorageLike | null): void {
 }
 
 /** Only a path on this site, so a stored value can never send someone elsewhere. */
-export const safeBack = (back: unknown): string =>
-  typeof back === "string" && /^\/(?![/\\])/.test(back) && !back.startsWith("/callback") ? back : "/";
+export const safeBack = (back: unknown): string => {
+  if (typeof back !== "string" || /[\x00-\x1f\x7f]/.test(back) || !/^\/(?![/\\])/.test(back)) return "/";
+  try {
+    const url = new URL(back, STUDIO_ORIGIN);
+    if (url.origin !== STUDIO_ORIGIN || !url.pathname.startsWith("/") || url.pathname.startsWith("/callback")) return "/";
+    return url.pathname + url.search + url.hash;
+  } catch {
+    return "/";
+  }
+};
+
+const MAX_AUTH_RESPONSE_BYTES = 64 * 1024;
+
+async function readAuthObject(response: Response): Promise<Record<string, unknown>> {
+  const parsed = await readBoundedResponseJson(response, MAX_AUTH_RESPONSE_BYTES);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Unexpected answer from Ditto.");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+export function buildAuthHeaders(initHeaders: HeadersInit | undefined, token: string): Headers {
+  const headers = new Headers(initHeaders);
+  headers.set("Authorization", "Bearer " + token);
+  return headers;
+}
 
 const encode = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 const random = () => encode(crypto.getRandomValues(new Uint8Array(32)));
@@ -402,7 +427,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(30_000),
     });
     if (!response.ok) throw new DittoError(response.status);
-    const grant: Record<string, unknown> = { ...(had === undefined ? {} : { scope: had }), ...await response.json() as Record<string, unknown> };
+    const grant: Record<string, unknown> = { ...(had === undefined ? {} : { scope: had }), ...(await readAuthObject(response)) };
     if (typeof grant.access_token !== "string" || !/^[!-~]+$/.test(grant.access_token) || !/^bearer$/i.test(String(grant.token_type)) ||
         typeof grant.expires_in !== "number" || !Number.isFinite(grant.expires_in) || !(grant.expires_in > 0) || typeof grant.scope !== "string") throw new Error("Unexpected answer from Ditto.");
     if (!grant.scope.split(" ").includes(NEEDED)) throw new Error("OmniSynth needs permission to keep your songs in Ditto. Sign in again and allow it.");
@@ -452,7 +477,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
     }
     const code = params.get("code"), age = Date.now() - (pending?.at ?? 0);
     if (!pending || !code || params.getAll("code").length !== 1 || params.getAll("state").length !== 1 || params.get("state") !== pending.state ||
-        (params.has("iss") && params.get("iss") !== API) || age < 0 || age > 600_000) {
+        (params.has("iss") && (params.getAll("iss").length !== 1 || params.get("iss") !== API)) || age < 0 || age > 600_000) {
       const current = session();
       if (deps.isStudio && current && !ownsBrowser(current.id)) {
         tabOwner = null;
@@ -477,7 +502,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
         referrerPolicy: "no-referrer", signal: AbortSignal.timeout(30_000),
       });
       if (!response.ok) throw new DittoError(response.status);
-      const claims = await response.json() as { sub?: unknown };
+      const claims = await readAuthObject(response) as { sub?: unknown };
       if (typeof claims.sub !== "string" || !claims.sub) throw new Error("Unexpected answer from Ditto.");
       arrivingOwner = claims.sub;
       // A cross-tab sign-out, pause, or account switch may have occurred while /token or /userinfo was pending.
@@ -595,7 +620,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
     const send = (token: string) => {
       if (typeof onToken === "function") onToken(token);
       return doFetch()(url, {
-        ...init, headers: { ...init.headers as Record<string, string>, Authorization: "Bearer " + token },
+        ...init, headers: buildAuthHeaders(init.headers, token),
         credentials: "omit", redirect: "error", cache: "no-store", referrerPolicy: "no-referrer",
       });
     };
@@ -696,7 +721,11 @@ function takeAnswer(): { params: URLSearchParams; pending: Pending | null } | nu
   if (!studio || location.pathname !== "/callback") return null;
   const params = new URLSearchParams(location.search), pending = readJson<Pending>(sessionStorage, pendingKey);
   sessionStorage.removeItem(pendingKey);
-  history.replaceState(null, "", safeBack(pending?.back));
+  try {
+    history.replaceState(null, "", safeBack(pending?.back));
+  } catch {
+    history.replaceState(null, "", "/");
+  }
   return { params, pending };
 }
 
@@ -715,6 +744,9 @@ const runtime = createAccountRuntime({
   onLeave: () => {
     notifyStudioLeave();
     notifyStudioClear();
+    if (typeof document !== "undefined") {
+      document.getElementById("root")?.replaceChildren();
+    }
   },
 });
 

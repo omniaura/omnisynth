@@ -130,11 +130,13 @@ export default function DittoFiles() {
     if (!confirm("Replace the current song with a file from Ditto? You can undo this edit.")) return;
     const file = (await app.artifacts({ action: "open", id })) as Artifact;
     if (file.format !== PROJECT && file.format !== LOOP) throw Error("Unsupported file.");
-    const data: ReturnType<typeof exportProject> =
+    const rawData: ReturnType<typeof exportProject> =
       file.format === LOOP
         ? loopSong(file.data, file.title)
         : (readProject(JSON.stringify(file.data)) as unknown as ReturnType<typeof exportProject>);
-    if (data?.version !== 3 || !Array.isArray(data.tracks)) throw Error("Unsupported project.");
+    if (rawData?.version !== 3 || !Array.isArray(rawData.tracks)) throw Error("Unsupported project.");
+    // Strip inbound audioTracks so remote or shared Ditto Files artifacts cannot rebind local IndexedDB voice takes.
+    const { audioTracks: _recorded, ...data } = rawData;
     if (projectContainsUntrustedCode(data)) {
       if (!confirm("This private project contains code. Only load code you trust. Playback and visuals will stay stopped until you run them.")) return;
       store.setVisualsOpen(false);
@@ -143,10 +145,16 @@ export default function DittoFiles() {
     dialog.close();
   }
   async function save() {
-    const data = exportProject(title());
+    const exported = exportProject(title());
+    const hadRecordings = Boolean(exported.audioTracks?.some((track) => track.clips.length));
+    const { audioTracks: _recorded, ...data } = exported;
     const saved = await app.artifacts({ action: "save", data, title: title() });
     if (!saved) return;
-    setMessage("Saved a new private project in Ditto Files.");
+    setMessage(
+      hadRecordings
+        ? "Saved a new private project in Ditto Files. Your recordings stay on this computer."
+        : "Saved a new private project in Ditto Files.",
+    );
     await refresh();
   }
   async function publish() {

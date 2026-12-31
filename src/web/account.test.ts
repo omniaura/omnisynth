@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { DittoError, clearStoredWork, createAccountRuntime, ownerKey, parseStoredSession, refused, request, wipingKey } from "./account";
+import { DittoError, buildAuthHeaders, clearStoredWork, createAccountRuntime, ownerKey, parseStoredSession, refused, request, safeBack, wipingKey } from "./account";
+import { createFiles } from "./files";
+import { chats } from "../lib/chats";
+import { projectHistory } from "../lib/history";
+import { createAutosave } from "../lib/autosave";
+import { notifyStudioClear, notifyStudioEnter } from "../lib/site";
 
 type StorageEvent = { key: string | null; newValue: string | null };
 
@@ -1663,4 +1668,136 @@ test("Pass 102 (7): bfcache pageshow evicts signed-out studio tabs, AccountSetti
   assert.match(accountSrc, /notifyStudioClear\(\)/);
   const convSrc = readFileSync(resolve(process.cwd(), "src", "lib", "conversation.ts"), "utf8");
   assert.match(convSrc, /onStudioClear\(/);
+});
+
+test("Pass 103: safeBack control-char escape, bounded auth JSON, duplicate iss, buildAuthHeaders, Ditto Files path traversal, and complete onStudioClear purge", async () => {
+  // 1. safeBack rejects ASCII control chars, protocol-relative/backslash escapes, and /callback variants.
+  for (const bad of [
+    "/\t/evil.example",
+    "/\n/evil.example",
+    "/\r/evil.example",
+    "/\tcallback?code=1",
+    "/\x00/foo",
+    "//evil.example",
+    "/\\evil.example",
+    "/callback?code=1",
+    "https://evil.example/",
+    null,
+  ]) {
+    assert.equal(safeBack(bad), "/", `safeBack(${JSON.stringify(bad)}) must fall back to "/"`);
+  }
+  assert.equal(safeBack("/?p=1#abc"), "/?p=1#abc");
+  assert.equal(safeBack("/workstation/#p=abc"), "/workstation/#p=abc");
+
+  // 2. buildAuthHeaders preserves Headers instances/tuples and overwrites lowercase authorization.
+  const h1 = buildAuthHeaders(new Headers({ "Content-Type": "application/json", authorization: "Bearer spoofed" }), "real-tok");
+  assert.equal(h1.get("Content-Type"), "application/json");
+  assert.equal(h1.get("Authorization"), "Bearer real-tok");
+
+  const h2 = buildAuthHeaders({ authorization: "Bearer spoofed", "X-Custom": "1" }, "real-tok-2");
+  assert.equal(h2.get("Authorization"), "Bearer real-tok-2");
+  assert.equal(h2.get("X-Custom"), "1");
+
+  // 3. arrive() rejects duplicate iss params and oversized (>64 KiB) /token or /userinfo JSON.
+  const browser = createSharedBrowser();
+  const dupIssTab = browser.createTab({
+    initialAnswer: {
+      params: new URLSearchParams("code=abc&state=s1&iss=https://api.heyditto.ai&iss=https://evil.example"),
+      pending: { state: "s1", verifier: "v1", at: Date.now(), back: "/" },
+    },
+    fetch: async () => new Response(JSON.stringify({}), { status: 200 }),
+  });
+  try {
+    await assert.rejects(() => dupIssTab.runtime.arrive(), /expired/i);
+  } finally {
+    dupIssTab.runtime.dispose();
+  }
+
+  const bigTokenTab = browser.createTab({
+    initialAnswer: {
+      params: new URLSearchParams("code=abc&state=s2&iss=https://api.heyditto.ai"),
+      pending: { state: "s2", verifier: "v2", at: Date.now(), back: "/" },
+    },
+    fetch: async () => new Response(JSON.stringify({ access_token: "a".repeat(70_000), token_type: "Bearer", expires_in: 3600, scope: "artifacts:app" }), { status: 200 }),
+  });
+  try {
+    await assert.rejects(() => bigTokenTab.runtime.arrive(), /exceeded maximum size/i);
+  } finally {
+    bigTokenTab.runtime.dispose();
+  }
+
+  // 4. createFiles rejects traversal IDs on artifacts/projects and ignores tampered localStorage records.
+  const backing = new Map<string, string>();
+  backing.set("omnisynth.file.proj1", JSON.stringify({ file: "../../userinfo", revision: 1 }));
+  backing.set("omnisynth.file.proj2", JSON.stringify({ file: "valid_id", revision: 0 }));
+  backing.set("omnisynth.page.proj1", JSON.stringify({ shareId: "../evil", handle: "a", title: "t", at: 1, content: "{}" }));
+  const storage = {
+    getItem: (k: string) => backing.get(k) ?? null,
+    setItem: (k: string, v: string) => { backing.set(k, v); },
+    key: (i: number) => [...backing.keys()][i] ?? null,
+    get length() { return backing.size; },
+  };
+  const requested: Array<{ url: string; method: string }> = [];
+  const files = createFiles(
+    async (url, init) => {
+      requested.push({ url, method: init?.method ?? "GET" });
+      return new Response(JSON.stringify({ id: "fresh_1", title: "Song", format: "music.omnisynth.project", revision: 1, data: { version: 3, tracks: [] } }), { status: 200 });
+    },
+    storage,
+    () => true,
+  );
+  const art = files.artifacts({ signedIn: () => true, handle: () => "alice", signOut() {} });
+
+  for (const badId of ["../shares/victim", "../../userinfo", "a/b", "", "bad id"]) {
+    await assert.rejects(() => art.open(badId), /Invalid Ditto file ID/);
+    await assert.rejects(() => art.updateShare!(badId, { format: "music.omnisynth.project", title: "t", data: {} }), /Invalid Ditto file ID/);
+    await assert.rejects(() => art.revoke(badId), /Invalid Ditto file ID/);
+    await assert.rejects(() => files.projects.open(badId), /no longer in the list/);
+    await assert.rejects(() => files.projects.save({ id: badId, name: "S", json: JSON.stringify({ version: 3 }), chat: "c" }), /Invalid project ID/);
+  }
+  assert.equal(requested.length, 0, "rejected IDs must never issue HTTP requests");
+
+  // Tampered omnisynth.file.proj1 (`../../userinfo`) must be ignored; save must POST /files instead of PUT /files/../../userinfo.
+  await files.projects.save({ id: "proj1", name: "Song", json: JSON.stringify({ version: 3 }), chat: "c1" });
+  assert.deepEqual(requested, [{ url: "https://api.heyditto.ai/app-artifacts/v1/files", method: "POST" }]);
+
+  // Tampered omnisynth.page.proj1 must be ignored by page() and pageIds().
+  assert.equal(await files.projects.page("proj1"), null);
+  assert.deepEqual(await files.projects.pageIds(), []);
+
+  // 5. notifyStudioClear purges chats, projectHistory, autosave, and store/strudel/engine hooks.
+  const chatId = "11111111-1111-4111-8111-111111111111";
+  chats.open(chatId);
+  chats.nameFirstTurn(chatId, "Private Secret Chat Title");
+  assert.equal(chats.book().chats[0]?.title, "Private Secret Chat Title");
+
+  projectHistory.record("before", "after", () => {});
+  assert.equal(projectHistory.canUndo(), true);
+
+  const localAutosave = createAutosave();
+  localAutosave.opened("song-1", '{"secret":"data"}', { path: "Ditto", fileName: "Secret Song" });
+  assert.equal(localAutosave.current().fileName, "Secret Song");
+  localAutosave.clear();
+  assert.equal(localAutosave.current().fileName, null);
+  assert.equal(localAutosave.current().state, "new");
+
+  notifyStudioClear();
+  try {
+    assert.equal(chats.project(), "legacy");
+    assert.equal(chats.book().chats[0]?.title, "Original chat");
+    assert.equal(projectHistory.canUndo(), false);
+  } finally {
+    notifyStudioEnter();
+  }
+
+  // Static checks that store, strudel, autosave, and account.ts wire onStudioClear + #root clear.
+  const appStoreSrc = readFileSync(resolve(process.cwd(), "src", "stores", "app.ts"), "utf8");
+  assert.match(appStoreSrc, /onStudioClear\(/);
+  assert.match(appStoreSrc, /engine\.clear\(\)/);
+  const strudelSrc = readFileSync(resolve(process.cwd(), "src", "engine", "strudel.ts"), "utf8");
+  assert.match(strudelSrc, /onStudioClear\(/);
+  const autosaveSrc = readFileSync(resolve(process.cwd(), "src", "lib", "autosave.ts"), "utf8");
+  assert.match(autosaveSrc, /onStudioClear\(\(\) => autosave\.clear\(\)\)/);
+  const accountSrc2 = readFileSync(resolve(process.cwd(), "src", "web", "account.ts"), "utf8");
+  assert.match(accountSrc2, /getElementById\("root"\)\?\.replaceChildren\(\)/);
 });

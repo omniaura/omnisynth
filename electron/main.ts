@@ -19,8 +19,8 @@ import { agentProviders, allowAgentsInQa, cancelAgent, cancelAllAgents, listAgen
 import { formatAgentApprovalDetail } from "./agent-runner";
 import { DRIVER_INFO, isAgentInstanceId, isValidAgentModel, type AgentInstance, type AgentRunRequest } from "../shared/agents";
 import { cancelChat, chat, listModels } from "./inference";
-import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints, logout, readDittoSession, routerKey, useEndpoint } from "./ditto";
-import { acceptFilesReturn, runArtifactRequest } from "./artifacts";
+import { createEndpoint, creditSnapshot, deviceLogin, dittoStatus, listEndpoints, logout, readDittoSession, routerKey, setDittoBlockedLoopbackPorts, useEndpoint } from "./ditto";
+import { acceptFilesReturn, runArtifactRequest, setArtifactBlockedLoopbackPorts } from "./artifacts";
 import { deleteSecret, getSecret, setSecret, updateSecrets } from "./secrets";
 import { Bridge } from "./bridge";
 import {
@@ -661,7 +661,10 @@ async function approveAgent(instance: AgentInstance): Promise<boolean> {
 }
 
 function registerIpc(): void {
-  setAgentBlockedLoopbackPorts(() => [bridge.current?.port, qaPort ? Number(qaPort) : null]);
+  const blockedPortsProvider = () => [bridge.current?.port, qaPort ? Number(qaPort) : null];
+  setAgentBlockedLoopbackPorts(blockedPortsProvider);
+  setDittoBlockedLoopbackPorts(blockedPortsProvider);
+  setArtifactBlockedLoopbackPorts(blockedPortsProvider);
   ipcMain.on(IPC.updateStatus, (event) => {
     if (isMainFrameSender(event)) event.reply(IPC.updateStatus, updateLabel);
   });
@@ -861,11 +864,17 @@ function registerIpc(): void {
   });
   const assertPackagedQaDittoAllowed = (opts: { requireApi?: boolean; requireRouter?: boolean } = {}) => {
     let apiBase: string | undefined;
+    let sessionApiBase: string | undefined;
     let routerBase: string | undefined;
     try {
       apiBase = dittoApiBase();
     } catch {
       apiBase = undefined;
+    }
+    try {
+      sessionApiBase = readDittoSession().apiBaseUrl;
+    } catch {
+      sessionApiBase = undefined;
     }
     try {
       routerBase = dittoRouterBase();
@@ -874,7 +883,8 @@ function registerIpc(): void {
     }
     const blockedPorts = [bridge.current?.port, qaPort ? Number(qaPort) : null];
     if (
-      (opts.requireApi !== false && isBlockedLoopbackPortUrl(apiBase, blockedPorts)) ||
+      (opts.requireApi !== false &&
+        (isBlockedLoopbackPortUrl(apiBase, blockedPorts) || isBlockedLoopbackPortUrl(sessionApiBase, blockedPorts))) ||
       (opts.requireRouter !== false && isBlockedLoopbackPortUrl(routerBase, blockedPorts))
     ) {
       throw new Error("Ditto service URL cannot target OmniSynth's own local bridge or QA debugging port.");
@@ -884,11 +894,22 @@ function registerIpc(): void {
         isPackaged: app.isPackaged,
         qaPort,
         qaConsentAllowed,
-        apiBase,
+        apiBase: sessionApiBase ?? apiBase,
         routerBase,
         requireApi: opts.requireApi,
         requireRouter: opts.requireRouter,
-      })
+      }) ||
+      (sessionApiBase !== undefined &&
+        sessionApiBase !== apiBase &&
+        !isPackagedQaDittoAllowed({
+          isPackaged: app.isPackaged,
+          qaPort,
+          qaConsentAllowed,
+          apiBase,
+          routerBase,
+          requireApi: opts.requireApi,
+          requireRouter: opts.requireRouter,
+        }))
     ) {
       throw new Error("External Ditto requests are disabled in packaged QA sessions.");
     }

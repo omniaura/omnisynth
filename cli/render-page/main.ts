@@ -1399,7 +1399,7 @@ async function check(opts: { code: string; cps?: number; cycles?: number; banks?
         }
         if (count === 0) warnings.push(`${layer.kind} ${layer.index} of ${layer.of}${groups.size > 1 ? ` (call ${layer.group} of ${groups.size})` : ""} produced no events in ${cycles} cycles`);
       } catch (err) {
-        if (err instanceof EventCapError) break layerLoop;
+        if (isEventCapError(err)) break layerLoop;
         /* the layer's own error surfaces in the full query */
       }
     }

@@ -753,7 +753,7 @@ function guardLivePattern(pattern: Pattern): Pattern {
           }
           return haps;
         } catch (err) {
-          if (err instanceof PatternSafetyError) return trip(err.message);
+          if (isPatternSafetyError(err)) return trip(safeExtractErrorMessage(err, "Pattern exceeded safety limit."));
           throw err;
         } finally {
           inQueryArcDepth--;

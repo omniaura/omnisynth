@@ -86,17 +86,20 @@ export async function saveTake(take: Take): Promise<void> {
 }
 
 export async function readTake(id: string): Promise<Take | undefined> {
+  if (!mayPersistLocal()) return undefined;
   const scoped = isStudioTakesScoped();
   const owner = scoped ? currentStudioTakesOwner() : null;
   if (scoped && !owner) return undefined;
   const db = await open();
+  if (!mayPersistLocal()) return undefined;
+  if (scoped && currentStudioTakesOwner() !== owner) return undefined;
   const result = await new Promise<Take | undefined>((resolve, reject) => {
     const request = db.transaction("takes").objectStore("takes").get(id);
     request.onsuccess = () => resolve(request.result as Take | undefined);
     request.onerror = () => reject(request.error);
   });
-  if (!result) return undefined;
-  if (scoped && result.ownerId !== owner) return undefined;
+  if (!result || !mayPersistLocal()) return undefined;
+  if (scoped && (currentStudioTakesOwner() !== owner || result.ownerId !== owner)) return undefined;
   return result;
 }
 

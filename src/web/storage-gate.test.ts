@@ -581,6 +581,7 @@ test("keepRecordings aborts in-flight recover() across async readPieces when stu
     assert.deepEqual(toasts, [], "stale recover() must not leak track/project names via toast after studio leave");
 
     // Verify closeTakesDb() cancels a pending omnisynth-takes open and closes late-resolved handles.
+    setStudioStorageGate(() => true);
     const takeRead = readTake("take-1");
     assert.notEqual(pendingTakesReq, null, "readTake should issue indexedDB.open('omnisynth-takes')");
     closeTakesDb();
@@ -620,6 +621,7 @@ test("Pass 97: saveTake/readTake enforce mayPersistLocal and Browser Studio owne
   const records = new Map<string, Record<string, unknown>>();
   let openCalls = 0;
 
+  let onBeforeGetResolve: (() => void) | null = null;
   const fakeIdb = {
     open: () => {
       openCalls++;
@@ -637,6 +639,7 @@ test("Pass 97: saveTake/readTake enforce mayPersistLocal and Browser Studio owne
             get: (id: string) => {
               const r: Record<string, unknown> = {};
               queueMicrotask(() => {
+                onBeforeGetResolve?.();
                 r.result = records.get(id);
                 (r.onsuccess as (() => void) | undefined)?.();
               });
@@ -665,12 +668,13 @@ test("Pass 97: saveTake/readTake enforce mayPersistLocal and Browser Studio owne
     closeTakesDb();
     setStudioTakesOwner(() => activeOwner);
 
-    // 1. saveTake refuses when mayPersistLocal() is false without touching IndexedDB.
+    // 1. saveTake & readTake refuse when mayPersistLocal() is false without touching IndexedDB.
     setStudioStorageGate(() => false);
     await assert.rejects(
       () => saveTake({ id: "t-blocked", createdAt: Date.now(), sampleRate: 48000, samples: new Int16Array(4) }),
       /Local persistence is disabled/i,
     );
+    assert.equal(await readTake("t-blocked"), undefined, "readTake must return undefined when persistence is disabled");
     assert.equal(openCalls, 0);
     assert.equal(records.size, 0);
 
@@ -681,6 +685,18 @@ test("Pass 97: saveTake/readTake enforce mayPersistLocal and Browser Studio owne
 
     const aliceRead = await readTake("t-alice");
     assert.equal(aliceRead?.id, "t-alice");
+
+    // 2b. Account switch while IndexedDB read is pending must NOT return previous account's take.
+    onBeforeGetResolve = () => { activeOwner = "user-bob"; };
+    assert.equal(await readTake("t-alice"), undefined, "Account switch mid-read must return undefined");
+    onBeforeGetResolve = null;
+
+    // 2c. Persistence gate closing while IndexedDB read is pending must NOT return the take.
+    activeOwner = "user-alice";
+    onBeforeGetResolve = () => { setStudioStorageGate(() => false); };
+    assert.equal(await readTake("t-alice"), undefined, "Closing persistence gate mid-read must return undefined");
+    onBeforeGetResolve = null;
+    setStudioStorageGate(() => true);
 
     activeOwner = "user-bob";
     assert.equal(await readTake("t-alice"), undefined, "Account B must not read Account A's voice take");

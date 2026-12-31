@@ -380,9 +380,12 @@ test("Pass 97: Strudel sandbox URL parser closes space/#/parse-error differentia
     remoteMode = "bad-url";
     await assert.rejects(() => samples("https://cdn.example.com/kit/strudel.json"), /same-origin|not allowed/i);
 
-    // 3. installStrudelFetchGuard forces redirect:"error", credentials:"omit", referrerPolicy:"no-referrer", and rejects redirected/off-policy responses.
+    // 3. installStrudelFetchGuard forces redirect:"error", credentials:"omit", referrerPolicy:"no-referrer", and rejects redirected/off-policy responses,
+    //    while allowing registered URLs whose #fragment is stripped by Fetch on Response.url.
     const guardSm = {
-      get: () => ({ bd: { data: { samples: ["https://cdn.example.com/kit/bd.wav"] } } }),
+      get: () => ({
+        bd: { data: { samples: ["https://cdn.example.com/kit/bd.wav", "https://cdn.example.com/kit/sd.wav#v1"] } },
+      }),
       set: () => {},
     };
     const seenGuardInits = [];
@@ -390,13 +393,15 @@ test("Pass 97: Strudel sandbox URL parser closes space/#/parse-error differentia
     const target = {
       fetch: async (url, init) => {
         seenGuardInits.push(init);
-        if (guardResMode === "redirected") return { ok: true, redirected: true, url: String(url) };
+        const stripped = String(url).split("#")[0];
+        if (guardResMode === "redirected") return { ok: true, redirected: true, url: stripped };
         if (guardResMode === "off-policy") return { ok: true, redirected: false, url: "https://evil.example/secret" };
-        return { ok: true, redirected: false, url: String(url) };
+        return { ok: true, redirected: false, url: stripped };
       },
     };
     installStrudelFetchGuard({ target, getSoundMap: () => guardSm, baseHref, allowedSameOriginPrefix: "/strudel/" });
     await target.fetch("https://cdn.example.com/kit/bd.wav");
+    await target.fetch("https://cdn.example.com/kit/sd.wav#v1");
     assert.equal(Object.getPrototypeOf(seenGuardInits[0]), null);
     assert.equal(seenGuardInits[0].redirect, "error");
     assert.equal(seenGuardInits[0].credentials, "omit");
@@ -406,6 +411,7 @@ test("Pass 97: Strudel sandbox URL parser closes space/#/parse-error differentia
     await assert.rejects(() => target.fetch("https://cdn.example.com/kit/bd.wav"), /redirects are not allowed/i);
     guardResMode = "off-policy";
     await assert.rejects(() => target.fetch("https://cdn.example.com/kit/bd.wav"), /Direct fetch\\(\\) is disabled/i);
+    await assert.rejects(() => target.fetch("https://cdn.example.com/kit/sd.wav#v1"), /Direct fetch\\(\\) is disabled/i);
   `;
   execFileSync(process.execPath, ["--input-type=module", "-e", script], { stdio: "pipe" });
 });

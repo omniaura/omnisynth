@@ -519,10 +519,10 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       const response = await send(now.token);
       if (response.status !== 401) return response;
       const next = session() === now ? await renew(now) : session();
+      if (deps.isStudio && (persistencePaused || persistenceStopped)) {
+        throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
+      }
       if (next) {
-        if (deps.isStudio && (persistencePaused || persistenceStopped)) {
-          throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
-        }
         if (deps.isStudio && !ownsBrowser(next.id)) {
           evictTab();
           throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");

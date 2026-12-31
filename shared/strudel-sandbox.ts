@@ -7588,14 +7588,16 @@ export function installStrudelFetchGuard(opts: {
           isRealResponse && _ResponseUrlGet
             ? _ReflectApply(_ResponseUrlGet, res, [])
             : (res as { url?: unknown } | null | undefined)?.url;
-        if (
-          typeof resUrlRaw === "string" &&
-          resUrlRaw &&
-          !isAllowedStrudelFetchUrl(resUrlRaw, opts.getSoundMap(), baseHref, {
-            allowedSameOriginPrefix: opts.allowedSameOriginPrefix,
-          })
-        ) {
-          throw new _TypeError("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
+        if (typeof resUrlRaw === "string" && resUrlRaw) {
+          // Fetch removes URL fragments before sending network requests, so compare the
+          // fragment-stripped response URL against the already-validated `resolvedHref`.
+          const responseHash = _ReflectApply(_StringIndexOf, resUrlRaw, ["#"]) as number;
+          const requestHash = _ReflectApply(_StringIndexOf, resolvedHref, ["#"]) as number;
+          const responseTarget = responseHash >= 0 ? (_ReflectApply(_StringSlice, resUrlRaw, [0, responseHash]) as string) : resUrlRaw;
+          const requestTarget = requestHash >= 0 ? (_ReflectApply(_StringSlice, resolvedHref, [0, requestHash]) as string) : resolvedHref;
+          if (responseTarget !== requestTarget) {
+            throw new _TypeError("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
+          }
         }
         return res;
       },

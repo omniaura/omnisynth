@@ -25,7 +25,7 @@ const open = () => {
     request.onsuccess = () => {
       const db = request.result;
       if (opening !== attempt) {
-        db.close();
+        db.close?.();
         reject(new Error("The takes database open was canceled."));
         return;
       }
@@ -35,7 +35,7 @@ const open = () => {
         if (opening === attempt) opening = undefined;
       };
       db.onversionchange = () => {
-        db.close();
+        db.close?.();
         if (database === db) database = undefined;
         if (opening === attempt) opening = undefined;
       };
@@ -52,7 +52,7 @@ const open = () => {
 
 /** Close any open `omnisynth-takes` handle (e.g. on browser-studio leave or database upgrade). */
 export function closeTakesDb(): void {
-  database?.close();
+  database?.close?.();
   database = undefined;
   opening = undefined;
 }

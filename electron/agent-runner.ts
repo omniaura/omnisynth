@@ -6,14 +6,15 @@
  * No Electron imports: the protocol handling is tested directly under Node.
  */
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { accessSync, chmodSync, constants, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
+import { accessSync, chmodSync, constants, lstatSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { directCommand, isSafeAbsolutePathDir, resolveTrustedWindowsSystemRoot, sanitizedChildEnv, windowsSystemToolEnv } from "../cli/env.ts";
-import { AGENT_ENV_BLOCKED, DRIVER_INFO, isSafeAgentConfigPath, isValidAgentModel, type AgentInstance, type AgentRunRequest } from "../shared/agents.ts";
+import { AGENT_ENDPOINT_URL_ENV_RE, AGENT_ENV_BLOCKED, AGENT_NON_SECRET_ENV_RE, DRIVER_INFO, isSafeAgentConfigPath, isValidAgentModel, validateAgentEndpointUrl, type AgentInstance, type AgentRunRequest } from "../shared/agents.ts";
 import { redactSecrets } from "../shared/redact.ts";
 import { sanitizeCliBlock, sanitizeCliText } from "../shared/sanitize.ts";
+import { isBlockedLoopbackPortUrl, PAIRED_PROVIDER_ENV_GROUPS } from "./ipc-guard.ts";
 
 export const MCP_SERVER = "omnisynth";
 /** Fail-closed OpenCode policy: deny all built-in tools (bash/read/write/edit/webfetch) and allow only OmniSynth MCP tools. */
@@ -59,6 +60,8 @@ export interface AgentLaunch {
   askPermission?: (description: string) => Promise<boolean>;
   /** Private parent directory for the ephemeral run working directory (defaults to os.tmpdir() in tests). */
   workDirBase?: string;
+  /** OmniSynth's own local loopback ports (bridge/QA) that agent endpoint env vars must never target. */
+  blockedLoopbackPorts?: ReadonlyArray<number | null | undefined>;
 }
 
 type Json = Record<string, unknown>;
@@ -66,7 +69,7 @@ const record = (value: unknown): Json => value && typeof value === "object" && !
 const string = (value: unknown): string => typeof value === "string" ? value : "";
 
 /** Markers of a parent agent session, unrelated OmniSynth/Ditto/OpenRouter credentials, and loader/TLS/agent-config hijack hooks. */
-const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION|SHELL|SHELL_PREFIX|SHELL_LAUNCHER_SCRIPT|GIT_BASH_PATH|TMPDIR|EXTRA_BODY|MANAGED_SETTINGS_PATH|PLUGIN_DIRS|PLUGIN_SEED_DIR|REMOTE_MCP_CONFIG|REMOTE_SETTINGS_PATH|HOST_OWNED_CONFIG_DIR|DIAGNOSTICS_FILE|CLIENT_CERT|CLIENT_KEY|CERT_STORE|ENABLE_TELEMETRY|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY)|CLAUDE_SETTINGS_PATH|CLAUDE_ENV_FILE|ANTHROPIC_(?:CONFIG_DIR|CUSTOM_HEADERS|BEDROCK_BASE_URL|FOUNDRY_BASE_URL|AWS_BASE_URL)|CODEX_(?:SQLITE_HOME|CA_CERTIFICATE|REFRESH_TOKEN_URL_OVERRIDE|EXEC_SERVER_URL|OSS_BASE_URL|URL)|AGY_CA_CERT|ANTIGRAVITY_(?:PLUGIN_CLI_CONFIG_DIR|EXECUTABLE_DATA_DIR|SIDECAR_APP_DATA_DIR)|GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES|GOOGLE_APPLICATION_CREDENTIALS|OPENCODE_(?:PERMISSION|CONFIG(?:_CONTENT|_DIR)?|DB|FLAGS|DISABLE_CLAUDE_CODE(?:_SKILLS|_PROMPT)?)|OTEL_.*|PSMODULEPATH|PATHEXT|TMPDIR|TEMP|TMP|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|BASHOPTS|BASH_FUNC_.*|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|XDG_(?:CONFIG_HOME|DATA_HOME|CONFIG_DIRS|DATA_DIRS|STATE_HOME|CACHE_HOME))$/i;
+const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION|SHELL|SHELL_PREFIX|SHELL_LAUNCHER_SCRIPT|GIT_BASH_PATH|TMPDIR|EXTRA_BODY|MANAGED_SETTINGS_PATH|PLUGIN_DIRS|PLUGIN_SEED_DIR|REMOTE_MCP_CONFIG|REMOTE_SETTINGS_PATH|HOST_OWNED_CONFIG_DIR|DIAGNOSTICS_FILE|CLIENT_CERT|CLIENT_KEY|CERT_STORE|ENABLE_TELEMETRY|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY|ADDITIONAL_DIRECTORIES_CLAUDE_MD)|CLAUDE_SETTINGS_PATH|CLAUDE_ENV_FILE|CURSOR_CONFIG_DIR|ANTHROPIC_(?:CONFIG_DIR|CUSTOM_HEADERS|BEDROCK_BASE_URL|FOUNDRY_BASE_URL|AWS_BASE_URL)|CODEX_(?:SQLITE_HOME|CA_CERTIFICATE|REFRESH_TOKEN_URL_OVERRIDE|EXEC_SERVER_URL|OSS_BASE_URL|URL)|AGY_CA_CERT|ANTIGRAVITY_(?:PLUGIN_CLI_CONFIG_DIR|EXECUTABLE_DATA_DIR|SIDECAR_APP_DATA_DIR)|GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES|GOOGLE_APPLICATION_CREDENTIALS|OPENCODE_(?:PERMISSION|CONFIG(?:_CONTENT|_DIR)?|DB|FLAGS|DISABLE_CLAUDE_CODE(?:_SKILLS|_PROMPT)?|DISABLE_PROJECT_CONFIG|ENABLE_EXA|DISABLE_DEFAULT_PLUGINS|MODELS_URL|MODELS_PATH|EXPERIMENTAL_.*)|OTEL_.*|PSMODULEPATH|PATHEXT|TMPDIR|TEMP|TMP|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BUN_CONFIG_CA_FILE|GRPC_DEFAULT_SSL_ROOTS_FILE_PATH|AWS_CA_BUNDLE|DENO_CERT|NPM_CONFIG_(?:CAFILE|STRICT_SSL)|BASH_ENV|BASHOPTS|BASH_FUNC_.*|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|SSL_CAINFO|SSL_NO_VERIFY)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|XDG_(?:CONFIG_HOME|DATA_HOME|CONFIG_DIRS|DATA_DIRS|STATE_HOME|CACHE_HOME))$/i;
 
 const AGENT_SECRET_ENV_RE = /(?:^|_)(?:API_?KEYS?|AUTH_?TOKENS?|ACCESS_?TOKENS?|SECRETS?|PASS(?:WD|WORD)?S?|PASSPHRASES?|CREDENTIALS?|PRIVATE_?KEYS?|PRIV_?KEYS?|TOKENS?|KEYS?|PAT|JWT|COOKIES?|BEARER|AUTHORIZATION)(?:_|$)/i;
 
@@ -105,12 +108,50 @@ function setEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string, value: strin
   env[key] = value;
 }
 
-export function agentEnvironment(base: NodeJS.ProcessEnv, instance: AgentInstance, token = "", platform: string = process.platform): NodeJS.ProcessEnv {
+function deleteEnvCaseInsensitive(env: NodeJS.ProcessEnv, key: string): void {
+  const lower = key.toLowerCase();
+  for (const existing of Object.keys(env)) {
+    if (existing.toLowerCase() === lower) delete env[existing];
+  }
+}
+
+export function agentEnvironment(
+  base: NodeJS.ProcessEnv,
+  instance: AgentInstance,
+  token = "",
+  platform: string = process.platform,
+  blockedLoopbackPorts: ReadonlyArray<number | null | undefined> = [],
+): NodeJS.ProcessEnv {
   const scrubbed = sanitizedChildEnv(base, { allowNames: DRIVER_ENV_ALLOW[instance.driver] });
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(scrubbed)) if (!INHERITED.test(name)) env[name] = value;
+
+  // When an instance overrides a provider base URL, strip inherited shell credentials for that
+  // provider group before applying instance.environment so shell API keys cannot be exfiltrated
+  // to a custom gateway unless explicitly supplied by the instance itself.
+  for (const { name, value } of instance.environment) {
+    if (AGENT_ENV_BLOCKED.test(name) || !value || !AGENT_ENDPOINT_URL_ENV_RE.test(name)) continue;
+    const upper = name.toUpperCase();
+    for (const group of PAIRED_PROVIDER_ENV_GROUPS) {
+      if (group.includes(upper)) {
+        for (const member of group) deleteEnvCaseInsensitive(env, member);
+      }
+    }
+  }
+
   for (const { name, value } of instance.environment) {
     if (AGENT_ENV_BLOCKED.test(name)) continue;
+    if (value && AGENT_ENDPOINT_URL_ENV_RE.test(name)) {
+      let validated: string;
+      try {
+        validated = validateAgentEndpointUrl(value, name);
+      } catch {
+        continue;
+      }
+      if (blockedLoopbackPorts.length && isBlockedLoopbackPortUrl(validated, blockedLoopbackPorts)) continue;
+      setEnvCaseInsensitive(env, name, validated);
+      continue;
+    }
     setEnvCaseInsensitive(env, name, value);
   }
   const home = DRIVER_INFO[instance.driver].homeEnv;
@@ -125,6 +166,9 @@ export function agentEnvironment(base: NodeJS.ProcessEnv, instance: AgentInstanc
     setEnvCaseInsensitive(env, "OPENCODE_DISABLE_CLAUDE_CODE", "1");
     setEnvCaseInsensitive(env, "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS", "1");
     setEnvCaseInsensitive(env, "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT", "1");
+    setEnvCaseInsensitive(env, "OPENCODE_DISABLE_PROJECT_CONFIG", "0");
+    setEnvCaseInsensitive(env, "OPENCODE_ENABLE_EXA", "0");
+    setEnvCaseInsensitive(env, "OPENCODE_DISABLE_DEFAULT_PLUGINS", "1");
   }
   if (Object.keys(env).some((name) => PROXY_ENV_KEY_RE.test(name) && Boolean(env[name]?.trim()))) {
     const existingNoProxy = Object.entries(env).find(([k]) => k.toLowerCase() === "no_proxy")?.[1];
@@ -279,11 +323,54 @@ function isSafeDirStat(st: Stats): boolean {
   return isOwnedByCurrentOrRoot(st);
 }
 
+const MACOS_OS_SYMLINK_ANCESTORS = new Set(["/tmp", "/var", "/etc"]);
+
+function isSafeAncestorStat(st: Stats): boolean {
+  if (!st.isDirectory()) return false;
+  if (process.platform === "win32") return true;
+  if (!isOwnedByCurrentOrRoot(st)) return false;
+  const sticky = (st.mode & 0o1000) !== 0;
+  // A non-sticky world-writable ancestor lets another local user rename/swap child directories.
+  if ((st.mode & 0o002) !== 0 && !sticky) return false;
+  const isDarwinPrivilegedAdminGroup = process.platform === "darwin" && (st.gid === 0 || st.gid === 80);
+  if ((st.mode & 0o020) !== 0 && !sticky && !isDarwinPrivilegedAdminGroup) return false;
+  return true;
+}
+
+function hasSafePosixAncestors(dir: string): boolean {
+  if (process.platform === "win32") return true;
+  let cur = dirname(resolve(dir));
+  for (let depth = 0; depth < 64; depth++) {
+    let lst: Stats;
+    try {
+      lst = lstatSync(cur);
+    } catch {
+      return false;
+    }
+    if (lst.isSymbolicLink()) {
+      const isMacOsRootLink = process.platform === "darwin" && MACOS_OS_SYMLINK_ANCESTORS.has(cur);
+      if (!isMacOsRootLink && !isOwnedByCurrentOrRoot(lst)) return false;
+      try {
+        if (!isSafeAncestorStat(statSync(cur))) return false;
+      } catch {
+        return false;
+      }
+    } else if (!isSafeAncestorStat(lst)) {
+      return false;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return true;
+    cur = parent;
+  }
+  return false;
+}
+
 function safePathDir(dir: string): boolean {
   try {
     if (!isSafeDirStat(statSync(dir))) return false;
+    if (!hasSafePosixAncestors(dir)) return false;
     const canonical = realpathSync(dir);
-    return canonical === dir || isSafeDirStat(statSync(canonical));
+    return canonical === dir || (isSafeDirStat(statSync(canonical)) && hasSafePosixAncestors(canonical));
   } catch { return false; }
 }
 
@@ -365,7 +452,7 @@ export function formatAgentApprovalDetail(instance: AgentInstance): string {
   }
   if (instance.environment.length) {
     const formattedEnv = instance.environment
-      .map((item) => item.sensitive ? `${item.name}=(secret)` : `${item.name}=${clipWithNotice(item.value, 80)}`)
+      .map((item) => item.sensitive && !AGENT_NON_SECRET_ENV_RE.test(item.name) ? `${item.name}=(secret)` : `${item.name}=${clipWithNotice(item.value, 80)}`)
       .join(", ");
     lines.push(`Environment (${instance.environment.length}): ${formattedEnv}`);
   }
@@ -556,11 +643,16 @@ export async function runAgent(launch: AgentLaunch): Promise<string> {
   const timeout = AbortSignal.timeout(RUN_TIMEOUT_MS);
   try {
     const { driver } = launch.instance;
+    const blockedPorts: Array<number | null | undefined> = [...(launch.blockedLoopbackPorts ?? [])];
+    try {
+      const mcpPort = Number(new URL(launch.mcpUrl).port);
+      if (Number.isInteger(mcpPort) && mcpPort > 0) blockedPorts.push(mcpPort);
+    } catch { /* ignore invalid test URL */ }
     const start = (args: string[]) => {
       if (child) stop(child);
       const command = directCommand(launch.binary, args, launch.env.PATH);
       child = spawn(command.file, command.args, {
-        cwd: dir, env: withPrivateTemp(agentEnvironment(launch.env, launch.instance, launch.token), dir), windowsHide: true,
+        cwd: dir, env: withPrivateTemp(agentEnvironment(launch.env, launch.instance, launch.token, process.platform, blockedPorts), dir), windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32",
       });
       child.stdin.on("error", () => { /* reported by the exit handler */ });

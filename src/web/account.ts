@@ -155,6 +155,7 @@ export interface AccountRuntimeDeps {
   navigate?: (url: string) => void;
   reload?: () => void;
   onEnter?: () => void;
+  onPause?: () => void;
   onLeave?: () => void;
   /** Maximum time a sibling tab stays paused waiting for another tab's sign-out cleanup before recovering. */
   pauseTimeoutMs?: number;
@@ -253,8 +254,10 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
     const data = event.data as { type?: unknown; owner?: unknown } | null;
     if (data?.type === "pause") {
       if (persistenceStopped || localSignOutActive) return;
+      const wasPaused = persistencePaused;
       persistencePaused = true;
       if (arriving) arrivingAborted = true;
+      if (!wasPaused) deps.onPause?.();
       clearPauseTimer();
       pauseTimer = setTimeout(() => {
         pauseTimer = undefined;
@@ -455,10 +458,10 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   /** Trade the refresh token once, however many requests are waiting. A failed network keeps the session. */
   function renew(old: Session): Promise<Session | null> {
     return refreshing ??= (async () => {
-      if (!old.refresh || (deps.isStudio && !ownsBrowser(old.id))) return null;
+      if (!old.refresh || (deps.isStudio && (persistencePaused || persistenceStopped || !ownsBrowser(old.id)))) return null;
       try {
         const next = { ...old, ...await tokens({ grant_type: "refresh_token", refresh_token: old.refresh }, old.scope) };
-        if (session() !== old || (deps.isStudio && !ownsBrowser(old.id))) return null;
+        if (session() !== old || (deps.isStudio && (persistencePaused || persistenceStopped || !ownsBrowser(old.id)))) return null;
         keep(next);
         return next;
       } catch (error) {
@@ -516,10 +519,10 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       const response = await send(now.token);
       if (response.status !== 401) return response;
       const next = session() === now ? await renew(now) : session();
+      if (deps.isStudio && (persistencePaused || persistenceStopped)) {
+        throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
+      }
       if (next) {
-        if (deps.isStudio && (persistencePaused || persistenceStopped)) {
-          throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
-        }
         if (deps.isStudio && !ownsBrowser(next.id)) {
           evictTab();
           throw new DittoError(401, "Your Ditto sign-in has ended. Sign in again to go on.");
@@ -539,6 +542,9 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       localSignOutActive = true;
       clearPauseTimer();
       persistencePaused = true;
+      // Teardown local and sibling tab persistence (close IDB handles, discard active recordings,
+      // cancel Producer runs, disconnect autosave) BEFORE deleting IndexedDB and localStorage.
+      deps.onPause?.();
       notifyOtherTabs({ type: "pause" });
       const heartbeat = setInterval(() => notifyOtherTabs({ type: "pause" }), Math.max(5, Math.floor(pauseTimeoutMs / 3)));
       try {
@@ -591,6 +597,7 @@ const runtime = createAccountRuntime({
   navigate: (url) => { if (typeof location !== "undefined") location.replace(url); },
   reload: () => { if (typeof location !== "undefined") location.reload(); },
   onEnter: notifyStudioEnter,
+  onPause: notifyStudioLeave,
   onLeave: notifyStudioLeave,
 });
 

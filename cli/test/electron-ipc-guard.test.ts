@@ -19597,7 +19597,7 @@ test("Pass 63: WebGL2/ImageData RAB TOCTOU, OCULUS_multiview MSAA billing, Audio
     assert.equal(isSameConsentedAttachmentPath("/tmp/a.txt", "/private/tmp/a.txt", "linux"), false);
 
     const bridgeSrc = readFileSync(resolve(process.cwd(), "electron/bridge.ts"), "utf8");
-    assert.match(bridgeSrc, /validateBridgeAttachmentPathLexical\(p, policyOpts\)/);
+    assert.match(bridgeSrc, /validateBridgeAttachmentPathLexical\(p,\s*policyOpts(?:,\s*checkPathPolicy)?\)/);
     assert.match(bridgeSrc, /isSameConsentedAttachmentPath\(lexicalPath, check\.realPath\)/);
     assert.match(bridgeSrc, /if \(name === "omnisynth_generate"\)[\s\S]{0,600}!win \|\| win\.isDestroyed\(\) \|\| win\.webContents\.isLoading\(\)/);
 
@@ -22091,7 +22091,7 @@ test("Pass 80: buildBoundedChatBody rejects TypedArray/non-plain objects without
   assert.match(projectWaveSrc, /HOME: resolveTrustedUserHome\(\)/);
   assert.match(mainSrc, /hasActiveProjectWaveExport\(\)/);
   assert.match(mainSrc, /cleanupProjectWaveExports\(\)/);
-  assert.match(mainSrc, /ipcMain\.handle\(IPC\.filesSaveJson,[\s\S]*?readProject\(json\);[\s\S]*?writeOutputFileAtomic\(result\.filePath, json, \{ mode: 0o600 \}\)/);
+  assert.match(mainSrc, /ipcMain\.handle\(IPC\.filesSaveJson,[\s\S]*?readProject\(json\);[\s\S]*?writeOutputFileAtomic\(result\.filePath, json, \{ mode: 0o600,\s*baseDir: saveDir,\s*baseAnchor: saveAnchor \}\)/);
 });
 
 test("Pass 81: fetchPinnedPublicHttps honors request.redirect='error'|'manual' and vite.web.config.ts preserves a strict web CSP fallback", async () => {
@@ -23542,7 +23542,7 @@ test("Pass 172: formatGenerateConsent discloses local agent execution, SCRUBBED_
 
   const agentsSrc = readFileSync(join(process.cwd(), "electron", "agents.ts"), "utf8");
   assert.match(agentsSrc, /mkdtempSync\(join\(privateAgentWorkDirBase\(\),\s*"omnisynth-agent-check-"\)\)/);
-  assert.match(agentsSrc, /(?:execFile|spawn)\(program\.file,\s*program\.args,\s*\{\s*cwd:\s*dir,\s*env:\s*withPrivateTemp\(agentEnvironment\(env,\s*instance\),\s*dir\)/);
+  assert.match(agentsSrc, /(?:execFile|spawn)\(program\.file,\s*program\.args,\s*\{\s*cwd:\s*dir,\s*env:\s*withPrivateTemp\(agentEnvironment\(env,\s*instance(?:,\s*"",\s*process\.platform,\s*blockedLoopbackPortsProvider\(\))?\),\s*dir\)/);
   const mainSrc = readFileSync(join(process.cwd(), "electron", "main.ts"), "utf8");
   assert.match(mainSrc, /if \(app\.isPackaged && !cliMode && !qaConsentAllowed && process\.platform !== "win32"\)\s*\{\s*process\.env\.PATH = "\/usr\/bin:\/bin:\/usr\/sbin:\/sbin";\s*delete process\.env\.HOME;\s*const trustedHome = resolveTrustedUserHome\(\{\s*fallbackHome:\s*""\s*\}\);\s*if \(trustedHome\) process\.env\.HOME = trustedHome;\s*\}/);
 

@@ -132,10 +132,15 @@ const _clearTimeout = typeof clearTimeout === "function" ? clearTimeout.bind(glo
 const _TextDecoder = typeof TextDecoder === "function" ? TextDecoder : null;
 const _TextDecoderDecode = _TextDecoder ? _ObjectGetOwnPropertyDescriptor(_TextDecoder.prototype, "decode")?.value : undefined;
 const _JSONParse = JSON.parse;
+const _Response = typeof Response !== "undefined" ? Response : null;
 const _ResponseOkGet =
   typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "ok")?.get : undefined;
 const _ResponseStatusGet =
   typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "status")?.get : undefined;
+const _ResponseUrlGet =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "url")?.get : undefined;
+const _ResponseRedirectedGet =
+  typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "redirected")?.get : undefined;
 const _ResponseHeadersGet =
   typeof Response !== "undefined" ? _ObjectGetOwnPropertyDescriptor(Response.prototype, "headers")?.get : undefined;
 const _ResponseBodyGet =
@@ -4076,10 +4081,11 @@ function finalizeSoundMapAfterLoad(
 async function fetchBoundedRemoteJson(
   url: string,
   maxBytes: number,
-  fetchOpts?: { signal?: AbortSignal; timeoutMs?: number },
+  fetchOpts?: { signal?: AbortSignal; timeoutMs?: number; policy?: SampleUrlPolicy; label?: string },
 ): Promise<unknown> {
+  const label = fetchOpts?.label ?? "aliasBank()";
   if (!_fetch || !_TextDecoder || !_TextDecoderDecode) {
-    throw new _Error("Remote aliasBank() loading is unavailable.");
+    throw new _Error(`Remote ${label} loading is unavailable.`);
   }
   const callerSignal = fetchOpts?.signal;
   const timeoutMs =
@@ -4136,12 +4142,28 @@ async function fetchBoundedRemoteJson(
     const fetchInit = _ObjectCreate(null) as RequestInit;
     fetchInit.credentials = "omit";
     fetchInit.referrerPolicy = "no-referrer";
+    fetchInit.redirect = "error";
     if (ctrlSignal) fetchInit.signal = ctrlSignal;
     const res = await _fetch(url, fetchInit);
-    const ok = _ResponseOkGet ? _Boolean(_ReflectApply(_ResponseOkGet, res, [])) : res.ok;
-    const status = _ResponseStatusGet ? _Number(_ReflectApply(_ResponseStatusGet, res, [])) : res.status;
-    if (!ok) throw new _Error(`aliasBank() fetch failed (HTTP ${status}).`);
-    const hdrs = _ResponseHeadersGet ? (_ReflectApply(_ResponseHeadersGet, res, []) as Headers) : res.headers;
+    const isRealResponse = _Response !== null && res instanceof _Response;
+    const redirected =
+      isRealResponse && _ResponseRedirectedGet
+        ? _Boolean(_ReflectApply(_ResponseRedirectedGet, res, []))
+        : _Boolean((res as { redirected?: unknown } | null | undefined)?.redirected);
+    if (redirected) {
+      throw new _TypeError(`${label} redirects are not allowed.`);
+    }
+    const resUrlRaw =
+      isRealResponse && _ResponseUrlGet
+        ? _ReflectApply(_ResponseUrlGet, res, [])
+        : (res as { url?: unknown } | null | undefined)?.url;
+    if (typeof resUrlRaw === "string" && resUrlRaw) {
+      assertSafeSampleUrl(resUrlRaw, `${label} response URL`, fetchOpts?.policy);
+    }
+    const ok = isRealResponse && _ResponseOkGet ? _Boolean(_ReflectApply(_ResponseOkGet, res, [])) : _Boolean(res.ok);
+    const status = isRealResponse && _ResponseStatusGet ? _Number(_ReflectApply(_ResponseStatusGet, res, [])) : _Number(res.status);
+    if (!ok) throw new _Error(`${label} fetch failed (HTTP ${status}).`);
+    const hdrs = isRealResponse && _ResponseHeadersGet ? (_ReflectApply(_ResponseHeadersGet, res, []) as Headers) : res.headers;
     const clRaw = hdrs && _HeadersGet ? _ReflectApply(_HeadersGet, hdrs, ["content-length"]) : null;
     const declaredLen = clRaw != null ? _Number(clRaw) : NaN;
     if (_isFinite(declaredLen) && declaredLen > maxBytes) {
@@ -4327,10 +4349,7 @@ function resolveRemoteSampleMapUrl(
   let defaultBase: string;
   try {
     const dirUrl = new _URL(".", parsed);
-    const dirHref = _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, dirUrl, [])) : dirUrl.href;
-    defaultBase = _ReflectApply(_StringEndsWith, dirHref, ["/"])
-      ? (_ReflectApply(_StringSlice, dirHref, [0, -1]) as string)
-      : dirHref;
+    defaultBase = _URLHrefGet ? _String(_ReflectApply(_URLHrefGet, dirUrl, [])) : dirUrl.href;
   } catch {
     defaultBase = "";
   }
@@ -4342,42 +4361,77 @@ interface SampleUrlPolicy {
   allowedSameOriginPrefix?: string;
 }
 
-function assertSafeSampleUrl(rawUrl: string, label: string, policy?: SampleUrlPolicy): string {
-  const trimmed = _ReflectApply(_StringTrim, rawUrl, []) as string;
-  // Strip ASCII control characters before scheme detection to match WHATWG URL parsing.
+function normalizeWhatwgSampleUrlCandidate(rawUrl: string, label: string): string {
+  // Match WHATWG URL preprocessing: trim leading/trailing ASCII C0 + space (<= 0x20),
+  // strip interior ASCII tabs and newlines (\t, \n, \r), and reject other ASCII C0/DEL
+  // controls instead of deleting interior 0x20 spaces (which caused parser differentials).
+  let start = 0;
+  let end = rawUrl.length;
+  while (start < end && rawUrl.charCodeAt(start) <= 0x20) start++;
+  while (end > start && rawUrl.charCodeAt(end - 1) <= 0x20) end--;
   let cleaned = "";
-  for (let i = 0; i < trimmed.length; i++) {
-    const c = trimmed.charCodeAt(i);
-    if (c > 0x20 && c !== 0x7f) cleaned += trimmed[i];
+  for (let i = start; i < end; i++) {
+    const c = rawUrl.charCodeAt(i);
+    if (c === 0x09 || c === 0x0a || c === 0x0d) continue;
+    if (c < 0x20 || c === 0x7f) {
+      throw new _TypeError(`${label} contains disallowed control characters.`);
+    }
+    cleaned += rawUrl[i];
   }
-  const schemeMatch = SAMPLE_URL_SCHEME_RE.exec(cleaned);
+  return cleaned;
+}
+
+function validateParsedSampleCandidate(candidate: string, label: string, policy?: SampleUrlPolicy): void {
+  const schemeMatch = SAMPLE_URL_SCHEME_RE.exec(candidate);
   if (schemeMatch) {
     const scheme = _ReflectApply(_StringToLowerCase, schemeMatch[1], []) as string;
     if (scheme !== "http" && scheme !== "https") {
       throw new _TypeError(`${label} scheme "${scheme}:" is disabled in untrusted audio sandboxes.`);
     }
   }
-  if (_URL && cleaned) {
+  if (_URL && candidate) {
     const baseHref = policy?.baseHref;
-    const isProtoRel = _ReflectApply(_StringStartsWith, cleaned, ["//"]) as boolean;
+    const isProtoRel = _ReflectApply(_StringStartsWith, candidate, ["//"]) as boolean;
     if (baseHref || schemeMatch || isProtoRel) {
-      let parsed: URL | null = null;
+      let parsed: URL;
       try {
         parsed = baseHref
-          ? new _URL(cleaned, baseHref)
+          ? new _URL(candidate, baseHref)
           : isProtoRel
-            ? new _URL(cleaned, "https://placeholder.invalid/")
-            : new _URL(cleaned);
+            ? new _URL(candidate, "https://placeholder.invalid/")
+            : new _URL(candidate);
       } catch {
-        parsed = null;
+        throw new _TypeError(`${label} URL is invalid.`);
       }
-      if (parsed) {
-        const protocol = _URLProtocolGet ? _String(_ReflectApply(_URLProtocolGet, parsed, [])) : parsed.protocol;
-        if (protocol !== "http:" && protocol !== "https:") {
-          throw new _TypeError(`${label} scheme "${protocol}" is disabled in untrusted audio sandboxes.`);
-        }
-        assertAllowedSameOriginAndNoCredentials(parsed, baseHref, policy?.allowedSameOriginPrefix, label);
+      const protocol = _URLProtocolGet ? _String(_ReflectApply(_URLProtocolGet, parsed, [])) : parsed.protocol;
+      if (protocol !== "http:" && protocol !== "https:") {
+        throw new _TypeError(`${label} scheme "${protocol}" is disabled in untrusted audio sandboxes.`);
       }
+      assertAllowedSameOriginAndNoCredentials(parsed, baseHref, policy?.allowedSameOriginPrefix, label);
+    }
+  }
+}
+
+function assertSafeSampleUrl(rawUrl: string, label: string, policy?: SampleUrlPolicy): string {
+  const cleaned = normalizeWhatwgSampleUrlCandidate(rawUrl, label);
+  validateParsedSampleCandidate(cleaned, label, policy);
+  // Superdough encodes `#` to `%23` when fetching sample URLs (e.g. `C#4.wav`), which turns
+  // a WHATWG URL fragment into path/query syntax. Validate both first-`#` and all-`#` forms.
+  const firstHash = _ReflectApply(_StringIndexOf, cleaned, ["#"]) as number;
+  if (firstHash >= 0) {
+    const firstEncoded =
+      (_ReflectApply(_StringSlice, cleaned, [0, firstHash]) as string) +
+      "%23" +
+      (_ReflectApply(_StringSlice, cleaned, [firstHash + 1]) as string);
+    validateParsedSampleCandidate(firstEncoded, label, policy);
+    if ((_ReflectApply(_StringIndexOf, firstEncoded, ["#"]) as number) >= 0) {
+      const parts = _ReflectApply(_StringSplit, cleaned, ["#"]) as string[];
+      let allEncoded = "";
+      for (let i = 0; i < parts.length; i++) {
+        if (i > 0) allEncoded += "%23";
+        allEncoded += parts[i];
+      }
+      validateParsedSampleCandidate(allEncoded, label, policy);
     }
   }
   return rawUrl;
@@ -4389,12 +4443,7 @@ function assertSafeCombinedSampleUrl(
   label: string,
   policy?: SampleUrlPolicy,
 ): string {
-  const entryTrimmed = _ReflectApply(_StringTrim, entry, []) as string;
-  let entryClean = "";
-  for (let i = 0; i < entryTrimmed.length; i++) {
-    const c = entryTrimmed.charCodeAt(i);
-    if (c > 0x20 && c !== 0x7f) entryClean += entryTrimmed[i];
-  }
+  const entryClean = normalizeWhatwgSampleUrlCandidate(entry, label);
   const entryAbsolute =
     SAMPLE_URL_SCHEME_RE.test(entryClean) || (_ReflectApply(_StringStartsWith, entryClean, ["//"]) as boolean);
   assertSafeSampleUrl(entry, label, !baseUrl || entryAbsolute ? policy : undefined);
@@ -4655,6 +4704,8 @@ export function wrapStrudelSamples(
           fetchBoundedRemoteJson(resolved.fetchUrl, MAX_REMOTE_SAMPLE_MAP_BYTES, {
             signal: callSignal,
             timeoutMs: opts.remoteFetchTimeoutMs,
+            policy: urlPolicy,
+            label: "samples()",
           }),
           [
             (parsed: unknown) => {
@@ -4877,6 +4928,13 @@ export function wrapStrudelAliasBank(
             fetchBoundedRemoteJson(remoteUrl, MAX_REMOTE_ALIAS_JSON_BYTES, {
               signal: callSignal,
               timeoutMs: opts.remoteFetchTimeoutMs,
+              policy: {
+                baseHref:
+                  opts.baseHref ??
+                  (typeof location !== "undefined" && typeof location.href === "string" ? location.href : undefined),
+                allowedSameOriginPrefix: opts.allowedSameOriginPrefix,
+              },
+              label: "aliasBank()",
             }),
             [
               (parsed: unknown) => {
@@ -7432,8 +7490,6 @@ export function installStrudelFetchGuard(opts: {
   const guardedFetch = function (this: unknown, input: unknown, init?: unknown): Promise<Response> {
     let rawUrl: string;
     let method = "get";
-    let credentials: "omit" | "same-origin" = "same-origin";
-    let isRequestInput = false;
     if (typeof input === "string") {
       rawUrl = input;
     } else if (_URL && input instanceof _URL) {
@@ -7443,15 +7499,13 @@ export function installStrudelFetchGuard(opts: {
         return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
       }
     } else if (_Request && input instanceof _Request) {
-      isRequestInput = true;
       try {
         rawUrl = _RequestUrlGet ? _String(_ReflectApply(_RequestUrlGet, input, [])) : "";
         const reqMethod = _RequestMethodGet ? _String(_ReflectApply(_RequestMethodGet, input, [])) : "GET";
         method = _ReflectApply(_StringToLowerCase, reqMethod, []) as string;
         if (_RequestCredentialsGet) {
           const reqCreds = _String(_ReflectApply(_RequestCredentialsGet, input, []));
-          if (reqCreds === "omit") credentials = "omit";
-          else if (reqCreds !== "same-origin") {
+          if (reqCreds !== "omit" && reqCreds !== "same-origin") {
             return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
           }
         }
@@ -7476,7 +7530,6 @@ export function installStrudelFetchGuard(opts: {
         if (initCreds !== "omit" && initCreds !== "same-origin") {
           return rejectFetch("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
         }
-        credentials = initCreds;
       }
       const initMethod = initRec.method;
       if (initMethod !== undefined) {
@@ -7510,20 +7563,45 @@ export function installStrudelFetchGuard(opts: {
     opts.onFetchStart?.();
     let p: Promise<Response>;
     try {
-      if (init === undefined && !isRequestInput) {
-        p = _ReflectApply(origFetch, target, [rawUrl]) as Promise<Response>;
-      } else {
-        const safeInit: RequestInit = {
-          method: method === "head" ? "HEAD" : "GET",
-          credentials,
-          ...(safeSignal ? { signal: safeSignal } : {}),
-        };
-        p = _ReflectApply(origFetch, target, [rawUrl, safeInit]) as Promise<Response>;
-      }
+      const safeInit = _ObjectCreate(null) as RequestInit;
+      safeInit.method = method === "head" ? "HEAD" : "GET";
+      safeInit.credentials = "omit";
+      safeInit.referrerPolicy = "no-referrer";
+      safeInit.redirect = "error";
+      if (safeSignal) safeInit.signal = safeSignal;
+      p = _ReflectApply(origFetch, target, [rawUrl, safeInit]) as Promise<Response>;
     } catch (err) {
       opts.onFetchEnd?.();
       throw err;
     }
+    const validatedPromise = _ReflectApply(_PromiseThen, p, [
+      (res: Response) => {
+        const isRealResponse = _Response !== null && res instanceof _Response;
+        const redirected =
+          isRealResponse && _ResponseRedirectedGet
+            ? _Boolean(_ReflectApply(_ResponseRedirectedGet, res, []))
+            : _Boolean((res as { redirected?: unknown } | null | undefined)?.redirected);
+        if (redirected) {
+          throw new _TypeError("Direct fetch() is disabled in the Strudel frame; redirects are not allowed.");
+        }
+        const resUrlRaw =
+          isRealResponse && _ResponseUrlGet
+            ? _ReflectApply(_ResponseUrlGet, res, [])
+            : (res as { url?: unknown } | null | undefined)?.url;
+        if (typeof resUrlRaw === "string" && resUrlRaw) {
+          // Fetch removes URL fragments before sending network requests, so compare the
+          // fragment-stripped response URL against the already-validated `resolvedHref`.
+          const responseHash = _ReflectApply(_StringIndexOf, resUrlRaw, ["#"]) as number;
+          const requestHash = _ReflectApply(_StringIndexOf, resolvedHref, ["#"]) as number;
+          const responseTarget = responseHash >= 0 ? (_ReflectApply(_StringSlice, resUrlRaw, [0, responseHash]) as string) : resUrlRaw;
+          const requestTarget = requestHash >= 0 ? (_ReflectApply(_StringSlice, resolvedHref, [0, requestHash]) as string) : resolvedHref;
+          if (responseTarget !== requestTarget) {
+            throw new _TypeError("Direct fetch() is disabled in the Strudel frame; use samples() to load audio banks.");
+          }
+        }
+        return res;
+      },
+    ]) as Promise<Response>;
     if (opts.onFetchEnd) {
       const done = opts.onFetchEnd;
       let finished = false;
@@ -7533,12 +7611,12 @@ export function installStrudelFetchGuard(opts: {
         done();
       };
       try {
-        _ReflectApply(_PromiseThen, p, [once, once]);
+        _ReflectApply(_PromiseThen, validatedPromise, [once, once]);
       } catch {
         once();
       }
     }
-    return p;
+    return validatedPromise;
   };
 
   _ObjectDefineProperty(target, "fetch", {

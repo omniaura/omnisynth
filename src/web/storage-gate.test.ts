@@ -581,6 +581,7 @@ test("keepRecordings aborts in-flight recover() across async readPieces when stu
     assert.deepEqual(toasts, [], "stale recover() must not leak track/project names via toast after studio leave");
 
     // Verify closeTakesDb() cancels a pending omnisynth-takes open and closes late-resolved handles.
+    setStudioStorageGate(() => true);
     const takeRead = readTake("take-1");
     assert.notEqual(pendingTakesReq, null, "readTake should issue indexedDB.open('omnisynth-takes')");
     closeTakesDb();
@@ -607,6 +608,122 @@ test("keepRecordings aborts in-flight recover() across async readPieces when stu
     setStudioStorageGate(() => true);
     if (prevWindow) Object.defineProperty(globalThis, "window", prevWindow);
     else delete (globalThis as { window?: unknown }).window;
+    if (prevIdb) Object.defineProperty(globalThis, "indexedDB", prevIdb);
+    else delete (globalThis as { indexedDB?: unknown }).indexedDB;
+  }
+});
+
+test("Pass 97: saveTake/readTake enforce mayPersistLocal and Browser Studio ownerId isolation, and songs.ts strips audioTracks on file export/untrusted import", async () => {
+  const { setStudioStorageGate, setStudioTakesOwner } = await import("../lib/site");
+  const { closeTakesDb, readTake, saveTake } = await import("../engine/takes");
+
+  const prevIdb = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  const records = new Map<string, Record<string, unknown>>();
+  let openCalls = 0;
+
+  let onBeforeGetResolve: (() => void) | null = null;
+  const fakeIdb = {
+    open: () => {
+      openCalls++;
+      const req: Record<string, unknown> = {};
+      const db = {
+        objectStoreNames: { contains: () => true },
+        close: () => {},
+        transaction: () => {
+          const tx: Record<string, unknown> = {};
+          const storeObj = {
+            put: (val: Record<string, unknown>) => {
+              records.set(String(val.id), val);
+              queueMicrotask(() => (tx.oncomplete as (() => void) | undefined)?.());
+            },
+            get: (id: string) => {
+              const r: Record<string, unknown> = {};
+              queueMicrotask(() => {
+                onBeforeGetResolve?.();
+                r.result = records.get(id);
+                (r.onsuccess as (() => void) | undefined)?.();
+              });
+              return r;
+            },
+            delete: (id: string) => {
+              records.delete(id);
+              queueMicrotask(() => (tx.oncomplete as (() => void) | undefined)?.());
+            },
+          };
+          tx.objectStore = () => storeObj;
+          return tx;
+        },
+      };
+      queueMicrotask(() => {
+        req.result = db;
+        (req.onsuccess as (() => void) | undefined)?.();
+      });
+      return req;
+    },
+  };
+  Object.defineProperty(globalThis, "indexedDB", { configurable: true, writable: true, value: fakeIdb });
+
+  let activeOwner: string | null = "user-alice";
+  try {
+    closeTakesDb();
+    setStudioTakesOwner(() => activeOwner);
+
+    // 1. saveTake & readTake refuse when mayPersistLocal() is false without touching IndexedDB.
+    setStudioStorageGate(() => false);
+    await assert.rejects(
+      () => saveTake({ id: "t-blocked", createdAt: Date.now(), sampleRate: 48000, samples: new Int16Array(4) }),
+      /Local persistence is disabled/i,
+    );
+    assert.equal(await readTake("t-blocked"), undefined, "readTake must return undefined when persistence is disabled");
+    assert.equal(openCalls, 0);
+    assert.equal(records.size, 0);
+
+    // 2. saveTake stamps ownerId for Alice; Alice can read it back, Bob cannot, signed-out cannot, and unscoped legacy takes are hidden from scoped studio accounts.
+    setStudioStorageGate(() => true);
+    await saveTake({ id: "t-alice", createdAt: Date.now(), sampleRate: 48000, samples: new Int16Array(4) });
+    assert.equal(records.get("t-alice")?.ownerId, "user-alice");
+
+    const aliceRead = await readTake("t-alice");
+    assert.equal(aliceRead?.id, "t-alice");
+
+    // 2b. Account switch while IndexedDB read is pending must NOT return previous account's take.
+    onBeforeGetResolve = () => { activeOwner = "user-bob"; };
+    assert.equal(await readTake("t-alice"), undefined, "Account switch mid-read must return undefined");
+    onBeforeGetResolve = null;
+
+    // 2c. Persistence gate closing while IndexedDB read is pending must NOT return the take.
+    activeOwner = "user-alice";
+    onBeforeGetResolve = () => { setStudioStorageGate(() => false); };
+    assert.equal(await readTake("t-alice"), undefined, "Closing persistence gate mid-read must return undefined");
+    onBeforeGetResolve = null;
+    setStudioStorageGate(() => true);
+
+    activeOwner = "user-bob";
+    assert.equal(await readTake("t-alice"), undefined, "Account B must not read Account A's voice take");
+
+    // Pre-existing unscoped take (no ownerId) is also invisible to Browser Studio accounts.
+    records.set("t-legacy", { id: "t-legacy", createdAt: Date.now(), sampleRate: 48000, samples: new Int16Array(4) });
+    assert.equal(await readTake("t-legacy"), undefined, "Unscoped legacy take must not leak to Browser Studio accounts");
+
+    activeOwner = null;
+    assert.equal(await readTake("t-alice"), undefined, "Signed-out Browser Studio must not read takes");
+    await assert.rejects(
+      () => saveTake({ id: "t-signed-out", createdAt: Date.now(), sampleRate: 48000, samples: new Int16Array(4) }),
+      /Sign in to save recordings/i,
+    );
+
+    // 3. Static verification: host.ts wires setStudioTakesOwner, and songs.ts strips audioTracks on exportSongFile & untrusted importSongFile.
+    const { readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const hostSrc = readFileSync(join(process.cwd(), "src", "web", "host.ts"), "utf8");
+    assert.match(hostSrc, /setStudioTakesOwner\(\(\) => account\.session\(\)\?\.id \?\? null\)/);
+    const songsSrc = readFileSync(join(process.cwd(), "src", "lib", "songs.ts"), "utf8");
+    assert.match(songsSrc, /const \{ audioTracks: _recorded, \.\.\.copy \} = exported;/);
+    assert.match(songsSrc, /const file = picked\.chat \? rawFile : \(\(\) => \{ const \{ audioTracks: _recorded, \.\.\.rest \} = rawFile; return rest; \}\)\(\);/);
+  } finally {
+    closeTakesDb();
+    setStudioTakesOwner(null);
+    setStudioStorageGate(() => true);
     if (prevIdb) Object.defineProperty(globalThis, "indexedDB", prevIdb);
     else delete (globalThis as { indexedDB?: unknown }).indexedDB;
   }

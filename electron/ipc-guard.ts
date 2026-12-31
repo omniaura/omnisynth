@@ -1055,7 +1055,7 @@ export function buildSafeLoginShellEnv(
   return out;
 }
 
-const PAIRED_PROVIDER_ENV_GROUPS: readonly (readonly string[])[] = [
+export const PAIRED_PROVIDER_ENV_GROUPS: readonly (readonly string[])[] = [
   [
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_BEDROCK_BASE_URL",
@@ -1067,6 +1067,7 @@ const PAIRED_PROVIDER_ENV_GROUPS: readonly (readonly string[])[] = [
   ],
   ["OPENAI_BASE_URL", "OPENAI_API_BASE", "CODEX_OSS_BASE_URL", "CODEX_URL", "OPENAI_API_KEY", "CODEX_API_KEY"],
   ["GOOGLE_GEMINI_BASE_URL", "GEMINI_BASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
+  ["CURSOR_API_URL", "CURSOR_BASE_URL", "CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
 ];
 
 function isUnsafeMergedEnvKey(key: string): boolean {
@@ -1934,7 +1935,7 @@ export function isUnsafeWindowsPath(p: string): boolean {
   return false;
 }
 
-function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): (candidate: string) => string | null {
+export function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): (candidate: string) => string | null {
   const platform = opts.platform ?? process.platform;
   const windows = platform === "win32";
   const pathImpl = windows ? win32Path : { resolve, basename, sep };
@@ -2074,6 +2075,8 @@ function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): 
   };
 }
 
+export const MAX_BRIDGE_ATTACHMENT_PATH_CHARS = 1024;
+
 /**
  * Pure lexical pre-consent validation for bridge attachment paths. Performs NO filesystem I/O
  * (`realpathSync`, `lstatSync`, `openSync`) on the user-supplied path so pre-consent bridge/MCP
@@ -2082,9 +2085,10 @@ function buildBridgeAttachmentPolicyCheck(opts: BridgeAttachmentPolicyOptions): 
 export function validateBridgeAttachmentPathLexical(
   rawPath: unknown,
   opts: BridgeAttachmentPolicyOptions,
+  prebuiltPolicyCheck?: (candidate: string) => string | null,
 ): { ok: true; lexicalPath: string } | { ok: false; reason: string } {
-  if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0")) {
-    return { ok: false, reason: "attachment path must be a non-empty string" };
+  if (typeof rawPath !== "string" || !rawPath.trim() || rawPath.includes("\0") || rawPath.length > MAX_BRIDGE_ATTACHMENT_PATH_CHARS) {
+    return { ok: false, reason: "attachment path must be a non-empty bounded string" };
   }
   const platform = opts.platform ?? process.platform;
   const windows = platform === "win32";
@@ -2093,7 +2097,10 @@ export function validateBridgeAttachmentPathLexical(
   }
   const pathImpl = windows ? win32Path : { resolve, extname };
   const lexicalPath = pathImpl.resolve(rawPath);
-  const checkPathPolicy = buildBridgeAttachmentPolicyCheck(opts);
+  if (lexicalPath.length > MAX_BRIDGE_ATTACHMENT_PATH_CHARS) {
+    return { ok: false, reason: "attachment path exceeds maximum length" };
+  }
+  const checkPathPolicy = prebuiltPolicyCheck ?? buildBridgeAttachmentPolicyCheck(opts);
   const blocked = checkPathPolicy(lexicalPath);
   if (blocked) return { ok: false, reason: blocked };
   const ext = pathImpl.extname(lexicalPath).toLowerCase();
@@ -2966,6 +2973,8 @@ export const FATAL_PACKAGED_CHROMIUM_SWITCHES: readonly string[] = [
   "enable-blink-features",
   "disable-blink-features",
   "enable-blink-test-features",
+  "blink-settings",
+  "enable-net-benchmarking",
   "enable-experimental-web-platform-features",
   "expose-internals-for-testing",
   "enable-gpu-benchmarking",
@@ -3175,6 +3184,21 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "OPENCODE_DISABLE_CLAUDE_CODE",
   "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS",
   "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT",
+  "OPENCODE_DISABLE_PROJECT_CONFIG",
+  "OPENCODE_ENABLE_EXA",
+  "OPENCODE_DISABLE_DEFAULT_PLUGINS",
+  "OPENCODE_MODELS_URL",
+  "OPENCODE_MODELS_PATH",
+  "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
+  "CURSOR_CONFIG_DIR",
+  "BUN_CONFIG_CA_FILE",
+  "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+  "AWS_CA_BUNDLE",
+  "DENO_CERT",
+  "GIT_SSL_CAINFO",
+  "GIT_SSL_NO_VERIFY",
+  "NPM_CONFIG_CAFILE",
+  "NPM_CONFIG_STRICT_SSL",
   "PSMODULEPATH",
   "PATHEXT",
   "ANTHROPIC_BASE_URL",

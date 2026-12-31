@@ -123,10 +123,21 @@ export async function fromLink(input: string, onEdition?: (info: Attribution) =>
   }
   if (parsed.kind === "hosted") {
     const response = await fetch(site + "/sets/" + parsed.id + ".omnisynth", {
-      credentials: "omit", redirect: "error", signal: AbortSignal.timeout(15000),
+      credentials: "omit", redirect: "error", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(15000),
     });
     if (!response.ok || !response.body) throw Error("Could not load shared project.");
-    return stripRemoteAudioTracks(readProject(new TextDecoder().decode(await collect(response.body, maxBytes))));
+    const raw = new TextDecoder().decode(await collect(response.body, maxBytes));
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(raw);
+    } catch {
+      throw Error("Expected an OmniSynth project.");
+    }
+    const measured = measureJsonBounds(decoded, maxBytes);
+    if (measured === "too-large") throw Error("Project exceeds 16 MB.");
+    if (measured === "too-complex") throw Error("Project exceeds maximum JSON complexity.");
+    if (measured === "unsupported") throw Error("Expected an OmniSynth project.");
+    return stripRemoteAudioTracks(readProject(raw));
   }
   const bytes = Uint8Array.from(atob(parsed.encoded.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));

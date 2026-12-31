@@ -18,6 +18,7 @@ const studioLinks = player && import.meta.env.VITE_WEB_STUDIO === "on";
 export const fileKey = "omnisynth.file.";
 
 let studioStorageGate: () => boolean = () => true;
+let studioTakesOwnerProvider: (() => string | null) | null = null;
 const studioLeaveListeners = new Set<() => void>();
 const studioEnterListeners = new Set<() => void>();
 
@@ -25,6 +26,24 @@ const studioEnterListeners = new Set<() => void>();
 export function setStudioStorageGate(gate: () => boolean): void {
   studioStorageGate = gate;
 }
+
+/**
+ * Register the active browser-studio account ID provider for scoping recorded voice takes in
+ * `omnisynth-takes` IndexedDB so one Ditto account cannot read another account's local takes.
+ * Pass `null` to reset to unscoped desktop mode (used in unit tests).
+ */
+export function setStudioTakesOwner(provider: (() => string | null) | null): void {
+  studioTakesOwnerProvider = provider;
+}
+
+/** True when voice take reads/writes must be scoped to an authenticated Browser Studio account. */
+export const isStudioTakesScoped = (): boolean => studio || studioTakesOwnerProvider !== null;
+
+/** Active Browser Studio account ID for scoping voice takes, or `null` when signed out / unscoped. */
+export const currentStudioTakesOwner = (): string | null => {
+  const id = studioTakesOwnerProvider?.() ?? null;
+  return typeof id === "string" && id.trim() ? id.trim() : null;
+};
 
 /** Subscribe to browser-studio sign-out or cross-tab account eviction so local persistence stops immediately. */
 export function onStudioLeave(listener: () => void): () => void {

@@ -1,6 +1,6 @@
 import { execFile, type ChildProcess } from "node:child_process";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { app, dialog, type BrowserWindow } from "electron";
 import { resolveTrustedWindowsSystemRoot } from "../cli/env";
 import { assertSafeOutputDirAnchor, prepareSafeOutputDir, type SafeOutputDirAnchor, writeOutputFileAtomic } from "../cli/fs-safe";
@@ -446,7 +446,9 @@ export async function saveMaster(parent: BrowserWindow, name: unknown): Promise<
   const { filePath } = await dialog.showSaveDialog(parent, { defaultPath: `${suggested}.wav`, filters: [{ name: "WAV audio", extensions: ["wav"] }] });
   if (!filePath || parent.isDestroyed()) return null;
   if (heldMaster !== held) throw Error("A newer master is ready. Save that one instead.");
-  writeOutputFileAtomic(filePath, readRegularFileBounded(held.file, 512 * 1024 * 1024, { noFollow: true, noFollowAncestors: true }), { mode: 0o600 });
+  const saveDir = dirname(filePath);
+  const saveAnchor = prepareSafeOutputDir(saveDir, "save folder");
+  writeOutputFileAtomic(filePath, readRegularFileBounded(held.file, 512 * 1024 * 1024, { noFollow: true, noFollowAncestors: true }), { mode: 0o600, baseDir: saveDir, baseAnchor: saveAnchor });
   return filePath;
 }
 
@@ -578,6 +580,8 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
       filters: [{ name: "OmniSynth project WAV", extensions: ["wav"] }],
     });
     if (dest.canceled || !dest.filePath || parent.isDestroyed()) return false;
+    const destDir = dirname(dest.filePath);
+    const destAnchor = prepareSafeOutputDir(destDir, "export folder");
     const dir = await createPrivateWaveWorkDir();
     activeTempDir = dir;
     let aborted = false;
@@ -606,7 +610,7 @@ export async function exportProjectWave(parent: BrowserWindow, json: string, cyc
       if (aborted || parent.isDestroyed()) return false;
       if (!useCode) assertNothingLost(report, song);
       const wavBytes = readRegularFileBounded(output, 256 * 1024 * 1024, { noFollow: true, noFollowAncestors: true });
-      writeOutputFileAtomic(dest.filePath, wavBytes, { mode: 0o600 });
+      writeOutputFileAtomic(dest.filePath, wavBytes, { mode: 0o600, baseDir: destDir, baseAnchor: destAnchor });
       return true;
     } finally {
       parent.removeListener("closed", onParentClosed);

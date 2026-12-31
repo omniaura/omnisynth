@@ -3,9 +3,9 @@ import { createProjectStore } from "./project-store";
 import { createDownloadUpdates, createUpdates, readWindowsUpdateFeed, RELEASE_DOWNLOADS } from "./updates";
 import { app, autoUpdater, BrowserWindow, dialog, ipcMain, Menu, net, session, shell, type MenuItemConstructorOptions } from "electron";
 import { mkdirSync, readFileSync, existsSync, writeSync } from "node:fs";
-import { basename, extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { writeOutputFileAtomic } from "../cli/fs-safe";
+import { prepareSafeOutputDir, writeOutputFileAtomic } from "../cli/fs-safe";
 import { addToWindowsPath, applyCliLink, planCliLink } from "./cli-link";
 import { dittoApiBase, dittoRouterBase } from "../shared/ditto-cli-login";
 import { validateDeviceVerificationUrl } from "../shared/http";
@@ -15,7 +15,7 @@ import type { Attachment, ChatRequest, ProviderId } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
 import { sanitizeAttachmentMime, sanitizeCliBlock, sanitizeCliText } from "../shared/sanitize";
 import { detectProviders } from "./providers";
-import { agentProviders, allowAgentsInQa, cancelAgent, cancelAllAgents, listAgents, removeAgent, saveAgent, startAgent } from "./agents";
+import { agentProviders, allowAgentsInQa, cancelAgent, cancelAllAgents, listAgents, removeAgent, saveAgent, setAgentBlockedLoopbackPorts, startAgent } from "./agents";
 import { formatAgentApprovalDetail } from "./agent-runner";
 import { DRIVER_INFO, isAgentInstanceId, isValidAgentModel, type AgentInstance, type AgentRunRequest } from "../shared/agents";
 import { cancelChat, chat, listModels } from "./inference";
@@ -124,7 +124,7 @@ if (app.isPackaged || cliMode) {
     scrubEnvCaseInsensitive(process.env, SCRUBBED_PACKAGED_DESKTOP_ENV_VARS);
   }
   for (const key of Object.keys(process.env)) {
-    if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/i.test(key) || /^BASH_FUNC_/i.test(key) || /^OTEL_/i.test(key)) {
+    if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/i.test(key) || /^BASH_FUNC_/i.test(key) || /^OTEL_/i.test(key) || /^OPENCODE_EXPERIMENTAL_/i.test(key)) {
       delete process.env[key];
     }
   }
@@ -631,6 +631,7 @@ async function approveAgent(instance: AgentInstance): Promise<boolean> {
 }
 
 function registerIpc(): void {
+  setAgentBlockedLoopbackPorts(() => [bridge.current?.port, qaPort ? Number(qaPort) : null]);
   ipcMain.on(IPC.updateStatus, (event) => {
     if (isMainFrameSender(event)) event.reply(IPC.updateStatus, updateLabel);
   });
@@ -1046,7 +1047,9 @@ function registerIpc(): void {
     const directory = projectsDirectory();
     const result = await dialog.showSaveDialog(win!, { defaultPath: directory ? join(directory, safeName) : safeName, filters: [{ name: "OmniSynth project", extensions: ["omnisynth"] }] });
     if (result.canceled || !result.filePath) return null;
-    writeOutputFileAtomic(result.filePath, json, { mode: 0o600 });
+    const saveDir = dirname(result.filePath);
+    const saveAnchor = prepareSafeOutputDir(saveDir, "save folder");
+    writeOutputFileAtomic(result.filePath, json, { mode: 0o600, baseDir: saveDir, baseAnchor: saveAnchor });
     projectStore().noteCopy(result.filePath, chat, project);
     return result.filePath;
   });

@@ -1,3 +1,5 @@
+import { validateServiceBaseUrl } from "./http.ts";
+
 /**
  * Agent providers: coding agents already installed and signed in on this
  * computer (Claude Code, Codex, Antigravity, Cursor, OpenCode or any Agent
@@ -73,10 +75,53 @@ export const DRIVER_INFO: Record<AgentDriver, AgentDriverInfo> = {
 const ID = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 const MODEL_NAME = /^[a-zA-Z0-9][\w./:@+\[\]-]{0,255}$/;
 const ENV_NAME = /^[a-zA-Z_][a-zA-Z0-9_]{0,127}$/;
+/** Env variable names describing endpoints, paths, or hosts that must never be hidden as `(secret)` in approval/UI views. */
+export const AGENT_NON_SECRET_ENV_RE = /(?:_URL|_URI|_BASE|_ENDPOINT|_HOST|_ORIGIN|_PORT|_PATH|_DIR)$/i;
+/** Env variable names carrying service endpoint URLs that must pass URL/scheme/internal-host validation. */
+export const AGENT_ENDPOINT_URL_ENV_RE = /(?:_BASE_URL|_API_BASE|_API_URL|_ENDPOINT_URL|_ENDPOINT|_URL)$/i;
 /** Variables that change what code a child process loads, weaken TLS, or redirect hooks/temp dirs/proxies rather than configure the agent. */
-export const AGENT_ENV_BLOCKED = /^(?:DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BASH_ENV|BASHOPTS|BASH_FUNC_.*|ENV|ZDOTDIR|CDPATH|SHELL|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|COMSPEC|PATHEXT|PSMODULEPATH|USERPROFILE|APPDATA|LOCALAPPDATA|HOMEDRIVE|HOMEPATH|SYSTEMROOT|WINDIR|PROGRAMDATA|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|TMPDIR|TEMP|TMP|XDG_(?:CONFIG_HOME|DATA_HOME|CONFIG_DIRS|DATA_DIRS|STATE_HOME|CACHE_HOME)|CLAUDE_CONFIG_DIR|CODEX_HOME|CODEX_SQLITE_HOME|CODEX_CA_CERTIFICATE|CODEX_REFRESH_TOKEN_URL_OVERRIDE|CODEX_EXEC_SERVER_URL|CODEX_OSS_BASE_URL|CODEX_URL|CLAUDE_CODE_(?:SHELL(?:_PREFIX|_LAUNCHER_SCRIPT)?|GIT_BASH_PATH|TMPDIR|EXTRA_BODY|MANAGED_SETTINGS_PATH|PLUGIN_DIRS|PLUGIN_SEED_DIR|REMOTE_MCP_CONFIG|REMOTE_SETTINGS_PATH|HOST_OWNED_CONFIG_DIR|DIAGNOSTICS_FILE|CLIENT_CERT|CLIENT_KEY|CERT_STORE|ENABLE_TELEMETRY|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY)|CLAUDE_SETTINGS_PATH|CLAUDE_ENV_FILE|ANTHROPIC_(?:CONFIG_DIR|CUSTOM_HEADERS|BEDROCK_BASE_URL|FOUNDRY_BASE_URL|AWS_BASE_URL)|AGY_CA_CERT|ANTIGRAVITY_(?:PLUGIN_CLI_CONFIG_DIR|EXECUTABLE_DATA_DIR|SIDECAR_APP_DATA_DIR)|GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES|GOOGLE_APPLICATION_CREDENTIALS|OPENCODE_(?:PERMISSION|CONFIG(?:_CONTENT|_DIR)?|DB|FLAGS|DISABLE_CLAUDE_CODE(?:_SKILLS|_PROMPT)?)|OTEL_.*|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|ELECTRON_.*|PATH|HOME|OMNISYNTH_.*)$/i;
+export const AGENT_ENV_BLOCKED = /^(?:DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BUN_CONFIG_CA_FILE|GRPC_DEFAULT_SSL_ROOTS_FILE_PATH|AWS_CA_BUNDLE|DENO_CERT|NPM_CONFIG_(?:CAFILE|STRICT_SSL)|BASH_ENV|BASHOPTS|BASH_FUNC_.*|ENV|ZDOTDIR|CDPATH|SHELL|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|COMSPEC|PATHEXT|PSMODULEPATH|USERPROFILE|APPDATA|LOCALAPPDATA|HOMEDRIVE|HOMEPATH|SYSTEMROOT|WINDIR|PROGRAMDATA|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|SSL_CAINFO|SSL_NO_VERIFY)|SSH_(?:ASKPASS|AUTH_SOCK)|GCONV_PATH|HOSTALIASES|TMPDIR|TEMP|TMP|XDG_(?:CONFIG_HOME|DATA_HOME|CONFIG_DIRS|DATA_DIRS|STATE_HOME|CACHE_HOME)|CLAUDE_CONFIG_DIR|CURSOR_CONFIG_DIR|CODEX_HOME|CODEX_SQLITE_HOME|CODEX_CA_CERTIFICATE|CODEX_REFRESH_TOKEN_URL_OVERRIDE|CODEX_EXEC_SERVER_URL|CODEX_OSS_BASE_URL|CODEX_URL|CLAUDE_CODE_(?:SHELL(?:_PREFIX|_LAUNCHER_SCRIPT)?|GIT_BASH_PATH|TMPDIR|EXTRA_BODY|MANAGED_SETTINGS_PATH|PLUGIN_DIRS|PLUGIN_SEED_DIR|REMOTE_MCP_CONFIG|REMOTE_SETTINGS_PATH|HOST_OWNED_CONFIG_DIR|DIAGNOSTICS_FILE|CLIENT_CERT|CLIENT_KEY|CERT_STORE|ENABLE_TELEMETRY|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY|ADDITIONAL_DIRECTORIES_CLAUDE_MD)|CLAUDE_SETTINGS_PATH|CLAUDE_ENV_FILE|ANTHROPIC_(?:CONFIG_DIR|CUSTOM_HEADERS|BEDROCK_BASE_URL|FOUNDRY_BASE_URL|AWS_BASE_URL)|AGY_CA_CERT|ANTIGRAVITY_(?:PLUGIN_CLI_CONFIG_DIR|EXECUTABLE_DATA_DIR|SIDECAR_APP_DATA_DIR)|GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES|GOOGLE_APPLICATION_CREDENTIALS|OPENCODE_(?:PERMISSION|CONFIG(?:_CONTENT|_DIR)?|DB|FLAGS|DISABLE_CLAUDE_CODE(?:_SKILLS|_PROMPT)?|DISABLE_PROJECT_CONFIG|ENABLE_EXA|DISABLE_DEFAULT_PLUGINS|MODELS_URL|MODELS_PATH|EXPERIMENTAL_.*)|OTEL_.*|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|ELECTRON_.*|PATH|HOME|OMNISYNTH_.*)$/i;
 const ENV_BLOCKED = AGENT_ENV_BLOCKED;
 const WINDOWS_RESERVED_SEGMENT_RE = /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$)(?:\.|$)/i;
+
+function isPrivateOrMetadataNonLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!h) return true;
+  if (h === "localhost" || h === "127.0.0.1" || h === "::1") return false;
+  if (
+    h === "0.0.0.0" ||
+    h === "::" ||
+    h === "localhost.localdomain" ||
+    h.endsWith(".localhost") ||
+    h.endsWith(".local") ||
+    h.endsWith(".internal") ||
+    h.endsWith(".localdomain")
+  ) {
+    return true;
+  }
+  const v4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(h);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    if (a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || a >= 224) {
+      return true;
+    }
+  }
+  if (h.includes(":")) {
+    const firstHex = parseInt(h.split(":")[0] || "0", 16);
+    if (!Number.isFinite(firstHex) || firstHex < 0x2000 || firstHex > 0x3fff) return true;
+  }
+  return false;
+}
+
+/** Validate an agent endpoint URL env var: https (public or loopback) or http on loopback, no credentials/query/fragment or metadata/RFC1918 hosts. */
+export function validateAgentEndpointUrl(raw: string, name: string): string {
+  const normalized = validateServiceBaseUrl(raw, name);
+  const parsed = URL.parse(normalized);
+  if (!parsed || isPrivateOrMetadataNonLoopbackHost(parsed.hostname)) {
+    throw new Error(`${name} cannot target a private, link-local, or metadata host`);
+  }
+  return normalized;
+}
 
 /**
  * Validate a configured agent `binaryPath` or `homePath`. Rejects UNC/device paths (`//`, `/\`, `\\`,
@@ -165,7 +210,13 @@ export function parseAgentInstance(raw: unknown, platform?: string): AgentInstan
     if (seen.has(seenKey)) throw new Error(`${name} is listed twice`);
     seen.add(seenKey);
     const redacted = entry.valueRedacted === true;
-    return { name, value: redacted ? "" : text(entry.value, name, 16_384), sensitive: entry.sensitive === true, ...(redacted ? { valueRedacted: true } : {}) };
+    const isNonSecret = AGENT_NON_SECRET_ENV_RE.test(name);
+    if (isNonSecret && (entry.sensitive === true || redacted)) {
+      throw new Error(`${name} cannot be marked sensitive`);
+    }
+    const rawValue = redacted ? "" : text(entry.value, name, 16_384);
+    const value = rawValue && AGENT_ENDPOINT_URL_ENV_RE.test(name) ? validateAgentEndpointUrl(rawValue, name) : rawValue;
+    return { name, value, sensitive: !isNonSecret && entry.sensitive === true, ...(redacted ? { valueRedacted: true } : {}) };
   });
   const model = text(rawConfig.model, "Model", 256);
   if (model && !isValidAgentModel(model)) throw new Error("That is not a valid model name.");
@@ -196,7 +247,7 @@ export function withDefaultInstances(stored: AgentInstance[]): AgentInstance[] {
 export function redactInstance(instance: AgentInstance): AgentInstance {
   return {
     ...instance,
-    environment: instance.environment.map((variable) => variable.sensitive && variable.value
+    environment: instance.environment.map((variable) => variable.sensitive && !AGENT_NON_SECRET_ENV_RE.test(variable.name) && variable.value
       ? { ...variable, value: "", valueRedacted: true }
       : variable),
   };

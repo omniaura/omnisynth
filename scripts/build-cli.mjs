@@ -35,12 +35,12 @@ export function packageOf(file) {
   return { name, dir: parts.slice(0, i + 2 + (name.includes("/") ? 1 : 0)).join(sep) };
 }
 
-const EXCLUDED_PACKAGE_NAMES = new Set([".git", "node_modules", ".tmp", ".env", ".npmrc", ".yarnrc", ".pypirc", ".netrc", ".ds_store"]);
-const SENSITIVE_NOTICE_EXT = /\.(p8|p12|pem|key|mobileprovision|cer|crt|jks|keystore)$/i;
+const EXCLUDED_PACKAGE_NAMES = new Set([".git", "node_modules", ".tmp", ".env", ".envrc", ".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml", ".bunfig.toml", ".pypirc", ".netrc", ".ds_store"]);
+const SENSITIVE_NOTICE_EXT = /\.(p8|p12|pfx|pk8|p7b|der|pem|key|mobileprovision|cer|crt|jks|keystore)$/i;
 
 function isExcludedPackageEntry(entryName) {
   const lower = entryName.toLowerCase();
-  return EXCLUDED_PACKAGE_NAMES.has(lower) || lower.startsWith(".env.") || SENSITIVE_NOTICE_EXT.test(entryName);
+  return EXCLUDED_PACKAGE_NAMES.has(lower) || lower.startsWith(".env.") || lower.startsWith(".npmrc.") || lower.startsWith(".yarnrc.") || SENSITIVE_NOTICE_EXT.test(entryName);
 }
 
 function hasExcludedPackageSegment(relPath) {

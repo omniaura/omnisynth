@@ -1,3 +1,4 @@
+import { mayPersistLocal } from "../lib/site";
 import { MAX_ASSEMBLED_SAMPLES, type CapturedBlock } from "./recorder";
 
 const MAX_UNFINISHED_PASSES = 32;
@@ -31,6 +32,7 @@ export interface UnfinishedPass {
 let database: IDBDatabase | undefined;
 let opening: Promise<IDBDatabase> | undefined;
 const open = () => {
+  if (!mayPersistLocal()) return Promise.reject(new Error("Local persistence is disabled."));
   if (opening) return opening;
   if (typeof indexedDB === "undefined") return Promise.reject(new Error("IndexedDB is unavailable."));
   const attempt = new Promise<IDBDatabase>((resolve, reject) => {
@@ -48,8 +50,9 @@ const open = () => {
     };
     request.onsuccess = () => {
       const db = request.result;
-      if (opening !== attempt) {
-        db.close();
+      if (opening !== attempt || !mayPersistLocal()) {
+        db.close?.();
+        if (opening === attempt) opening = undefined;
         reject(new Error("The unfinished database open was canceled."));
         return;
       }
@@ -59,7 +62,7 @@ const open = () => {
         if (opening === attempt) opening = undefined;
       };
       db.onversionchange = () => {
-        db.close();
+        db.close?.();
         if (database === db) database = undefined;
         if (opening === attempt) opening = undefined;
       };
@@ -76,7 +79,7 @@ const open = () => {
 
 /** Close any open connection so deleting `omnisynth-unfinished` on sign-out never blocks. */
 export function closeUnfinishedDb(): void {
-  database?.close();
+  database?.close?.();
   database = undefined;
   opening = undefined;
 }
@@ -95,7 +98,10 @@ function put(db: IDBDatabase, pass: UnfinishedPass, blocks: CapturedBlock[]): Pr
 
 /** Once the storage is open the write is sent before this returns, so it also works while the window closes. */
 export function keepPieces(pass: UnfinishedPass, blocks: CapturedBlock[]): Promise<void> {
-  return database ? put(database, pass, blocks) : open().then((db) => put(db, pass, blocks));
+  if (!mayPersistLocal()) return Promise.resolve();
+  return database
+    ? put(database, pass, blocks)
+    : open().then((db) => (mayPersistLocal() ? put(db, pass, blocks) : undefined));
 }
 
 const answer = <T>(request: IDBRequest<T>) => new Promise<T>((resolve, reject) => {
@@ -104,7 +110,11 @@ const answer = <T>(request: IDBRequest<T>) => new Promise<T>((resolve, reject) =
 });
 
 export async function unfinishedPasses(): Promise<UnfinishedPass[]> {
-  const raw = await answer<UnfinishedPass[]>((await open()).transaction("passes").objectStore("passes").getAll());
+  if (!mayPersistLocal()) return [];
+  const db = await open();
+  if (!mayPersistLocal()) return [];
+  const raw = await answer<UnfinishedPass[]>(db.transaction("passes").objectStore("passes").getAll());
+  if (!mayPersistLocal()) return [];
   const sorted = raw.filter((pass) => pass && typeof pass === "object" && typeof pass.id === "string")
     .sort((a, b) => (Number.isFinite(a.createdAt) ? a.createdAt : 0) - (Number.isFinite(b.createdAt) ? b.createdAt : 0));
   const cutoff = Date.now() - MAX_UNFINISHED_AGE_MS;
@@ -118,7 +128,11 @@ export async function unfinishedPasses(): Promise<UnfinishedPass[]> {
 }
 
 export async function readPieces(id: string): Promise<CapturedBlock[]> {
-  const pieces = await answer<Array<{ blocks?: CapturedBlock[] }>>((await open()).transaction("pieces").objectStore("pieces").index("pass").getAll(id));
+  if (!mayPersistLocal()) return [];
+  const db = await open();
+  if (!mayPersistLocal()) return [];
+  const pieces = await answer<Array<{ blocks?: CapturedBlock[] }>>(db.transaction("pieces").objectStore("pieces").index("pass").getAll(id));
+  if (!mayPersistLocal()) return [];
   const out: CapturedBlock[] = [];
   let totalSamples = 0;
   for (const piece of pieces) {
@@ -137,7 +151,9 @@ export async function readPieces(id: string): Promise<CapturedBlock[]> {
 }
 
 export async function forgetPass(id: string): Promise<void> {
+  if (!mayPersistLocal()) return;
   const db = await open();
+  if (!mayPersistLocal()) return;
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(["passes", "pieces"], "readwrite");
     tx.oncomplete = () => resolve();

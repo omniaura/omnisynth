@@ -60,6 +60,7 @@ const _SymbolIterator = Symbol.iterator;
 const _SymbolUnscopables = typeof Symbol === "function" ? Symbol.unscopables : undefined;
 const _RegExpTest = RegExp.prototype.test;
 const _StringToLowerCase = String.prototype.toLowerCase;
+const _StringCharCodeAt = String.prototype.charCodeAt;
 const _StringSplit = String.prototype.split;
 const _StringStartsWith = String.prototype.startsWith;
 const _StringEndsWith = String.prototype.endsWith;
@@ -4367,11 +4368,11 @@ function normalizeWhatwgSampleUrlCandidate(rawUrl: string, label: string): strin
   // controls instead of deleting interior 0x20 spaces (which caused parser differentials).
   let start = 0;
   let end = rawUrl.length;
-  while (start < end && rawUrl.charCodeAt(start) <= 0x20) start++;
-  while (end > start && rawUrl.charCodeAt(end - 1) <= 0x20) end--;
+  while (start < end && (_ReflectApply(_StringCharCodeAt, rawUrl, [start]) as number) <= 0x20) start++;
+  while (end > start && (_ReflectApply(_StringCharCodeAt, rawUrl, [end - 1]) as number) <= 0x20) end--;
   let cleaned = "";
   for (let i = start; i < end; i++) {
-    const c = rawUrl.charCodeAt(i);
+    const c = _ReflectApply(_StringCharCodeAt, rawUrl, [i]) as number;
     if (c === 0x09 || c === 0x0a || c === 0x0d) continue;
     if (c < 0x20 || c === 0x7f) {
       throw new _TypeError(`${label} contains disallowed control characters.`);
@@ -4379,6 +4380,14 @@ function normalizeWhatwgSampleUrlCandidate(rawUrl: string, label: string): strin
     cleaned += rawUrl[i];
   }
   return cleaned;
+}
+
+/** True for WHATWG special-scheme authority-relative prefixes (`//`, `/\`, `\/`, `\\`). */
+function isSchemeRelativeSampleUrl(candidate: string): boolean {
+  if (candidate.length < 2) return false;
+  const c0 = _ReflectApply(_StringCharCodeAt, candidate, [0]) as number;
+  const c1 = _ReflectApply(_StringCharCodeAt, candidate, [1]) as number;
+  return (c0 === 0x2f || c0 === 0x5c) && (c1 === 0x2f || c1 === 0x5c);
 }
 
 function validateParsedSampleCandidate(candidate: string, label: string, policy?: SampleUrlPolicy): void {
@@ -4391,7 +4400,7 @@ function validateParsedSampleCandidate(candidate: string, label: string, policy?
   }
   if (_URL && candidate) {
     const baseHref = policy?.baseHref;
-    const isProtoRel = _ReflectApply(_StringStartsWith, candidate, ["//"]) as boolean;
+    const isProtoRel = isSchemeRelativeSampleUrl(candidate);
     if (baseHref || schemeMatch || isProtoRel) {
       let parsed: URL;
       try {
@@ -4445,7 +4454,7 @@ function assertSafeCombinedSampleUrl(
 ): string {
   const entryClean = normalizeWhatwgSampleUrlCandidate(entry, label);
   const entryAbsolute =
-    SAMPLE_URL_SCHEME_RE.test(entryClean) || (_ReflectApply(_StringStartsWith, entryClean, ["//"]) as boolean);
+    SAMPLE_URL_SCHEME_RE.test(entryClean) || isSchemeRelativeSampleUrl(entryClean);
   assertSafeSampleUrl(entry, label, !baseUrl || entryAbsolute ? policy : undefined);
   if (baseUrl) {
     const combined = baseUrl + entry;
@@ -4480,10 +4489,13 @@ function sanitizeSampleMapObject(
     cleanMap._base = assertSafeSampleUrl(b, "samples() _base", policy);
     topBase = b;
   }
-  let runningBase = topBase || explicitBase || "";
-  // When both top-level `_base` and an explicit `baseUrl` are provided and differ, validate entries
-  // before any nested `_base` override against BOTH bases so neither runtime precedence can split a scheme.
-  let altBase = topBase && explicitBase && topBase !== explicitBase ? explicitBase : "";
+  // Match Superdough's `samples(sampleMap, baseUrl = sampleMap._base || '')`: an explicit
+  // `baseUrl` (including `""`) overrides `sampleMap._base`, whereas `undefined` falls back to
+  // `sampleMap._base`. When both an explicit `baseUrl` and top-level `_base` are provided and
+  // differ (including `explicitBase === ""` with a decoy `_base`), validate entries before any
+  // nested `_base` override against BOTH bases so neither runtime precedence can bypass policy.
+  let runningBase = explicitBase !== undefined ? explicitBase : topBase;
+  let altBase = explicitBase !== undefined && topBase && topBase !== explicitBase ? topBase : "";
   let soundKeys = 0;
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];

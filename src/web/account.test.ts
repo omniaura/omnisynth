@@ -1267,3 +1267,136 @@ test("Pass 97b: sibling signOut rollback after paused 401 refresh preserves the 
     rt2.dispose();
   }
 });
+
+test("superseded signOut() aborts forgetWork() when another tab signs in as a new account", async () => {
+  const browser = createSharedBrowser();
+  const aliceSession = JSON.stringify({
+    token: "tok-alice",
+    expires: Date.now() + 3600_000,
+    scope: "openid profile artifacts:app",
+    id: "user-alice",
+    handle: "alice",
+  });
+  browser.local.set(ownerKey, "user-alice");
+  browser.local.set("omnisynth.song.alice", JSON.stringify({ name: "Alice" }));
+
+  let releaseDeleteChats!: () => void;
+  let deleteUnfinishedCalled = false;
+  const tab1 = browser.createTab({
+    sessionInit: { "omnisynth.account": aliceSession },
+    deleteChats: () => new Promise<void>((r) => { releaseDeleteChats = r; }),
+    deleteUnfinished: async () => { deleteUnfinishedCalled = true; },
+    pauseTimeoutMs: 120,
+  });
+
+  let tab2: ReturnType<typeof browser.createTab> | null = null;
+  try {
+    assert.equal(await tab1.runtime.arrive(), true);
+    const signOutPromise = tab1.runtime.signOut();
+
+    // While tab1 is suspended inside deleteChats(), a newly opened tab2 completes OAuth
+    // callback sign-in as user-bob before tab1's next heartbeat fires.
+    const pending = { state: "st-bob", verifier: "v-bob", at: Date.now(), back: "/" };
+    tab2 = browser.createTab({
+      initialAnswer: {
+        params: new URLSearchParams({ code: "code-bob", state: "st-bob", iss: "https://api.heyditto.ai" }),
+        pending,
+      },
+      fetch: fakeOAuthFetch("user-bob", "bob"),
+      pauseTimeoutMs: 120,
+    });
+    void tab2.runtime.arrive();
+    for (let i = 0; i < 40 && tab2.reloads() === 0; i++) await new Promise((r) => setTimeout(r, 2));
+    assert.equal(tab2.reloads(), 1, "tab2 should finish switching to Bob and trigger reload");
+    browser.local.set("omnisynth.song.bob", JSON.stringify({ name: "Bob" }));
+
+    // Now tab1's slow deleteChats() resolves — tab1 was already superseded by Bob's sign-in.
+    releaseDeleteChats();
+    await signOutPromise;
+
+    assert.equal(deleteUnfinishedCalled, false, "superseded signOut must not delete unfinished DB after eviction");
+    assert.equal(browser.local.get(ownerKey), "user-bob", "superseded signOut must not erase Bob's owner key");
+    assert.equal(
+      browser.local.get("omnisynth.song.bob"),
+      JSON.stringify({ name: "Bob" }),
+      "superseded signOut must not erase Bob's localStorage work",
+    );
+    assert.equal(tab1.runtime.canPersist(), false);
+    assert.equal(tab2.runtime.canPersist(), true, "superseded signOut must not evict Bob's active tab");
+    assert.equal(tab2.runtime.account.session()?.id, "user-bob");
+  } finally {
+    tab1.dispose();
+    tab2?.dispose();
+  }
+});
+
+test("superseded signOut() stops heartbeat pause broadcasts and never emits signout or resume after eviction", async () => {
+  const mkStore = (backing: Map<string, string>) => ({
+    getItem: (k: string) => backing.get(k) ?? null,
+    setItem: (k: string, v: string) => { backing.set(k, v); },
+    removeItem: (k: string) => { backing.delete(k); },
+    key: (i: number) => [...backing.keys()][i] ?? null,
+    get length() { return backing.size; },
+  });
+  const local = new Map<string, string>([
+    [ownerKey, "user-alice"],
+    ["omnisynth.song.alice", "{}"],
+  ]);
+  const session = new Map<string, string>([
+    [
+      "omnisynth.account",
+      JSON.stringify({
+        token: "tok-alice",
+        expires: Date.now() + 3600_000,
+        scope: "openid profile artifacts:app",
+        id: "user-alice",
+        handle: "alice",
+      }),
+    ],
+  ]);
+  const posted: Array<{ type?: string; owner?: string }> = [];
+  let onMsg: ((e: { data: unknown }) => void) | null = null;
+  let rejectChats!: (err: Error) => void;
+  let enteredAfterEvict = 0;
+
+  const rt = createAccountRuntime({
+    isStudio: true,
+    localStorage: mkStore(local),
+    sessionStorage: mkStore(session),
+    createChannel: () => ({
+      postMessage: (m) => { posted.push(m); },
+      addEventListener: (_t, fn) => { onMsg = fn; },
+      removeEventListener: () => {},
+      close: () => {},
+    }),
+    deleteChats: () => new Promise<void>((_res, rej) => { rejectChats = rej; }),
+    deleteUnfinished: async () => {},
+    onEnter: () => { enteredAfterEvict++; },
+    pauseTimeoutMs: 15,
+  });
+
+  try {
+    const signing = rt.signOut();
+    assert.deepEqual(posted, [{ type: "pause" }]);
+
+    // Another tab switches ownership to Bob while signOut() is pending.
+    local.set(ownerKey, "user-bob");
+    local.set("omnisynth.song.bob", "keep");
+    onMsg!({ data: { type: "owner", owner: "user-bob" } });
+    const countAtEvict = posted.length;
+
+    // Wait longer than multiple heartbeat intervals (15/3 = 5ms) — no more pauses may be posted.
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(posted.length, countAtEvict, "evicted signOut must stop posting pause heartbeats");
+
+    // Even if deleteChats rejects after eviction, signOut must NOT broadcast resume or call onEnter.
+    rejectChats(new Error("idb failed"));
+    await assert.rejects(() => signing, /idb failed/);
+    assert.equal(posted.length, countAtEvict, "evicted signOut must not post resume or signout");
+    assert.equal(enteredAfterEvict, 0);
+    assert.equal(local.get(ownerKey), "user-bob");
+    assert.equal(local.get("omnisynth.song.bob"), "keep");
+  } finally {
+    rt.dispose();
+  }
+});

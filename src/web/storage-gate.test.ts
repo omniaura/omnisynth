@@ -728,3 +728,152 @@ test("Pass 97: saveTake/readTake enforce mayPersistLocal and Browser Studio owne
     else delete (globalThis as { indexedDB?: unknown }).indexedDB;
   }
 });
+
+test("unfinished recording storage gates IndexedDB open/read/write/forget on mayPersistLocal() and avoids post-leave re-open", async () => {
+  const {
+    closeUnfinishedDb,
+    forgetPass,
+    keepPieces,
+    readPieces,
+    unfinishedPasses,
+  } = await import("../engine/unfinished");
+
+  let openCalls = 0;
+  let closedCalls = 0;
+  let getAllDeliver: (() => void) | null = null;
+  let openDeliver: (() => void) | null = null;
+  let deferOpen = false;
+  const fakeDb = {
+    close: () => { closedCalls++; },
+    transaction: () => ({
+      oncomplete: null as null | (() => void),
+      onabort: null,
+      onerror: null,
+      commit() { queueMicrotask(() => { this.oncomplete?.(); }); },
+      objectStore: () => ({
+        put() {},
+        add() {},
+        delete() {},
+        getAll() {
+          const req: Record<string, unknown> = {};
+          getAllDeliver = () => {
+            req.result = [
+              {
+                id: "expired-pass",
+                createdAt: 0,
+                project: "p1",
+                projectName: "P1",
+                track: "t1",
+                trackName: "T1",
+                start: 0,
+                musicStart: 0,
+                sampleRate: 48000,
+                inputLatency: 0,
+                outputLatency: 0,
+              },
+            ];
+            (req.onsuccess as (() => void) | undefined)?.();
+          };
+          return req;
+        },
+        index: () => ({
+          getAll() {
+            const req: Record<string, unknown> = {};
+            queueMicrotask(() => {
+              req.result = [];
+              (req.onsuccess as (() => void) | undefined)?.();
+            });
+            return req;
+          },
+          openKeyCursor() {
+            const req: Record<string, unknown> = {};
+            queueMicrotask(() => {
+              req.result = null;
+              (req.onsuccess as (() => void) | undefined)?.();
+            });
+            return req;
+          },
+        }),
+      }),
+    }),
+  };
+
+  const prevIdb = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+  Object.defineProperty(globalThis, "indexedDB", {
+    configurable: true,
+    writable: true,
+    value: {
+      open: () => {
+        openCalls++;
+        const req: Record<string, unknown> = {};
+        const deliver = () => {
+          req.result = fakeDb;
+          (req.onsuccess as (() => void) | undefined)?.();
+        };
+        if (deferOpen) openDeliver = deliver;
+        else queueMicrotask(deliver);
+        return req;
+      },
+    },
+  });
+
+  try {
+    closeUnfinishedDb();
+
+    // 1. When persistence is disabled, none of the unfinished helpers may open IndexedDB.
+    setStudioStorageGate(() => false);
+    await keepPieces(
+      {
+        id: "blocked",
+        createdAt: Date.now(),
+        project: "p",
+        projectName: "P",
+        track: "t",
+        trackName: "T",
+        start: 0,
+        musicStart: 0,
+        sampleRate: 48000,
+        inputLatency: 0,
+        outputLatency: 0,
+      },
+      [],
+    );
+    assert.deepEqual(await unfinishedPasses(), []);
+    assert.deepEqual(await readPieces("blocked"), []);
+    await forgetPass("blocked");
+    assert.equal(openCalls, 0, "disabled persistence gate must prevent opening omnisynth-unfinished");
+
+    // 2. If studio leaves while unfinishedPasses() getAll() is in flight with expired passes,
+    //    unfinishedPasses() must return [] without spawning forgetPass() or re-opening IndexedDB.
+    setStudioStorageGate(() => true);
+    const pendingPasses = unfinishedPasses();
+    for (let i = 0; i < 20 && !getAllDeliver; i++) await new Promise((r) => setTimeout(r, 1));
+    assert.ok(getAllDeliver, "expected getAll request to be in flight");
+    assert.equal(openCalls, 1);
+
+    setStudioStorageGate(() => false);
+    closeUnfinishedDb();
+    (getAllDeliver as () => void)();
+    assert.deepEqual(await pendingPasses, []);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(openCalls, 1, "expired stale cleanup must not re-open omnisynth-unfinished after studio leave");
+
+    // 3. If persistence flips off while indexedDB.open() is still pending, onsuccess must close db and reject.
+    deferOpen = true;
+    openDeliver = null;
+    setStudioStorageGate(() => true);
+    const pendingOpen = readPieces("in-flight-open");
+    assert.equal(openCalls, 2);
+    assert.ok(openDeliver);
+    setStudioStorageGate(() => false);
+    const closedBefore = closedCalls;
+    (openDeliver as () => void)();
+    await assert.rejects(() => pendingOpen, /canceled/i);
+    assert.equal(closedCalls, closedBefore + 1, "canceled open() must immediately close the returned IDB handle");
+  } finally {
+    closeUnfinishedDb();
+    setStudioStorageGate(() => true);
+    if (prevIdb) Object.defineProperty(globalThis, "indexedDB", prevIdb);
+    else delete (globalThis as { indexedDB?: unknown }).indexedDB;
+  }
+});

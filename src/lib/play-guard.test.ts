@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { shouldRevealUntrustedStrudel } from "./play-guard";
+import { hasUnreviewedImportedCode, shouldRevealUntrustedStrudel } from "./play-guard";
 
 test("shouldRevealUntrustedStrudel blocks hidden untrusted Strudel playback in Simple mode and Visualizer view", () => {
   assert.equal(shouldRevealUntrustedStrudel({ selected: "strudel", isUntrustedDraft: true, mode: "simple" }), true);
@@ -12,6 +12,11 @@ test("shouldRevealUntrustedStrudel blocks hidden untrusted Strudel playback in S
   assert.equal(shouldRevealUntrustedStrudel({ selected: "strudel", isUntrustedDraft: true, mode: "studio" }), false);
   assert.equal(shouldRevealUntrustedStrudel({ selected: "strudel", isUntrustedDraft: false, mode: "simple", view: "visualizer" }), false);
   assert.equal(shouldRevealUntrustedStrudel({ selected: "tone", isUntrustedDraft: true, mode: "simple", view: "visualizer" }), false);
+
+  assert.equal(hasUnreviewedImportedCode({ visualsDraft: null, isUntrustedStrudelDraft: false }), false);
+  assert.equal(hasUnreviewedImportedCode({ visualsDraft: "osc().out()", isUntrustedStrudelDraft: false }), true);
+  assert.equal(hasUnreviewedImportedCode({ visualsDraft: null, isUntrustedStrudelDraft: true }), true);
+  assert.equal(hasUnreviewedImportedCode({ visualsDraft: "osc().out()", isUntrustedStrudelDraft: true }), true);
 
   const playSrc = readFileSync(join(process.cwd(), "src", "components", "Play.tsx"), "utf8");
   const transportSrc = readFileSync(join(process.cwd(), "src", "lib", "transport.ts"), "utf8");
@@ -26,8 +31,10 @@ test("shouldRevealUntrustedStrudel blocks hidden untrusted Strudel playback in S
   assert.match(transportSrc, /store\.setView\("studio"\)/, "togglePlay must switch back to studio view before revealing untrusted Strudel code");
   assert.match(listenSrc, /openInStudio\(\{\s*toneOnly:\s*true\s*\}\)/, "Listen.tsx must strip hidden untrusted code when opening in studio");
   assert.match(listenSrc, /strudel\.selected\(\)\s*===\s*"strudel"/, "Listen.tsx toggle must refuse to play Strudel directly");
-  assert.match(projectsSrc, /hasHiddenUntrustedCode/, "openInStudio must honor toneOnly when hidden untrusted code is present");
-  assert.match(publishSrc, /hasHiddenUntrustedCode/, "Publish dialog must warn about unreviewed imported visuals or Strudel code");
+  assert.match(projectsSrc, /hasUnreviewedImportedCode/, "Projects.tsx must use hasUnreviewedImportedCode for openInStudio and Share warnings");
+  assert.doesNotMatch(projectsSrc, /strudel\.selected\(\)\s*===\s*"tone"\s*&&\s*strudel\.isUntrustedDraft\(\)/, "Share dialog must warn for any untrusted Strudel draft regardless of selected engine");
+  assert.match(publishSrc, /hasUnreviewedImportedCode/, "Publish dialog must use hasUnreviewedImportedCode for unreviewed imported visuals or Strudel code");
+  assert.doesNotMatch(publishSrc, /strudel\.selected\(\)\s*===\s*"tone"\s*&&\s*strudel\.isUntrustedDraft\(\)/, "Publish dialog must warn for any untrusted Strudel draft regardless of selected engine");
   assert.match(
     toolsSrc,
     /name === "select_music_engine"[\s\S]*?args\.engine === "strudel" && strudel\.isUntrustedDraft\(\)/,

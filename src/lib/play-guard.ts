@@ -15,3 +15,14 @@ export function shouldRevealUntrustedStrudel(opts: {
     (opts.mode !== "studio" || (opts.view !== undefined && opts.view !== "studio"))
   );
 }
+
+/**
+ * Whether the current song still carries unreviewed imported Hydra visuals or
+ * Strudel code, regardless of which music engine is currently selected.
+ */
+export function hasUnreviewedImportedCode(opts: {
+  visualsDraft: string | null;
+  isUntrustedStrudelDraft: boolean;
+}): boolean {
+  return opts.visualsDraft !== null || opts.isUntrustedStrudelDraft;
+}

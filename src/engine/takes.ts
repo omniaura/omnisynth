@@ -1,10 +1,13 @@
 /** Recorded takes: mono samples in this computer's browser storage, never in project history or links. */
+import { currentStudioTakesOwner, isStudioTakesScoped, mayPersistLocal } from "../lib/site";
 
 export interface Take {
   id: string;
   createdAt: number;
   sampleRate: number;
   samples: Int16Array;
+  /** Set in Browser Studio to isolate locally stored voice takes per Ditto account. */
+  ownerId?: string;
 }
 
 let database: IDBDatabase | undefined;
@@ -58,22 +61,43 @@ export function closeTakesDb(): void {
 }
 
 export async function saveTake(take: Take): Promise<void> {
+  if (!mayPersistLocal()) {
+    throw new Error("Local persistence is disabled.");
+  }
+  const scoped = isStudioTakesScoped();
+  const owner = scoped ? currentStudioTakesOwner() : null;
+  if (scoped && !owner) {
+    throw new Error("Sign in to save recordings.");
+  }
+  const stored: Take = scoped && owner ? { ...take, ownerId: owner } : take;
   const db = await open();
+  if (!mayPersistLocal()) {
+    throw new Error("Local persistence is disabled.");
+  }
+  if (scoped && currentStudioTakesOwner() !== owner) {
+    throw new Error("Account changed before recording could be saved.");
+  }
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction("takes", "readwrite");
-    tx.objectStore("takes").put(take);
+    tx.objectStore("takes").put(stored);
     tx.oncomplete = () => resolve();
     tx.onabort = tx.onerror = () => reject(tx.error ?? new Error("The recording could not be saved. Free some disk space and try again."));
   });
 }
 
 export async function readTake(id: string): Promise<Take | undefined> {
+  const scoped = isStudioTakesScoped();
+  const owner = scoped ? currentStudioTakesOwner() : null;
+  if (scoped && !owner) return undefined;
   const db = await open();
-  return new Promise((resolve, reject) => {
+  const result = await new Promise<Take | undefined>((resolve, reject) => {
     const request = db.transaction("takes").objectStore("takes").get(id);
     request.onsuccess = () => resolve(request.result as Take | undefined);
     request.onerror = () => reject(request.error);
   });
+  if (!result) return undefined;
+  if (scoped && result.ownerId !== owner) return undefined;
+  return result;
 }
 
 /** Highest level in each of `count` slices, 0..1, for drawing a waveform. */

@@ -3,13 +3,13 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
-  AGENT_DRIVERS, agentProviderId, changesExecution, DRIVER_INFO, isSafeAgentConfigPath, MAX_AGENT_INSTANCES, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances,
+  AGENT_DRIVERS, AGENT_ENDPOINT_URL_ENV_RE, agentProviderId, changesExecution, DRIVER_INFO, isSafeAgentConfigPath, MAX_AGENT_INSTANCES, parseAgentInstance, redactInstance, restoreRedacted, withDefaultInstances,
   type AgentHealth, type AgentInstance, type AgentRunRequest, type AgentStatus,
 } from "../shared/agents.ts";
 import type { ProviderInfo } from "../shared/ipc";
 import { directCommand } from "../cli/env.ts";
 import { agentEnvironment, findSafeAgentBinary, removeWorkDir, runAgent, withPrivateTemp } from "./agent-runner.ts";
-import { ensurePrivateDirNoFollow, isQaCredentialsIsolated, resolveTrustedUserHome } from "./ipc-guard";
+import { ensurePrivateDirNoFollow, isBlockedLoopbackPortUrl, isQaCredentialsIsolated, resolveTrustedUserHome } from "./ipc-guard";
 import { loginEnv, warmLoginEnv } from "./providers";
 import { getSecret, setSecret } from "./secrets";
 
@@ -154,7 +154,7 @@ function signedIn(instance: AgentInstance, binary: string, env: NodeJS.ProcessEn
     try {
       child = spawn(program.file, program.args, {
         cwd: dir,
-        env: withPrivateTemp(agentEnvironment(env, instance), dir),
+        env: withPrivateTemp(agentEnvironment(env, instance, "", process.platform, blockedLoopbackPortsProvider()), dir),
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
         detached: process.platform !== "win32",
@@ -240,6 +240,22 @@ export async function agentProviders(): Promise<ProviderInfo[]> {
   }));
 }
 
+let blockedLoopbackPortsProvider: () => ReadonlyArray<number | null | undefined> = () => [];
+/** Register OmniSynth's own local ports (bridge/QA) so custom agent endpoint URLs cannot target them. */
+export function setAgentBlockedLoopbackPorts(provider: () => ReadonlyArray<number | null | undefined>): void {
+  blockedLoopbackPortsProvider = provider;
+}
+
+function assertAgentEndpointsSafe(instance: AgentInstance): void {
+  const blocked = blockedLoopbackPortsProvider();
+  if (!blocked.length) return;
+  for (const { name, value } of instance.environment) {
+    if (value && AGENT_ENDPOINT_URL_ENV_RE.test(name) && isBlockedLoopbackPortUrl(value, blocked)) {
+      throw new Error(`${name} cannot target OmniSynth's local server port`);
+    }
+  }
+}
+
 let saveQueue: Promise<void> = Promise.resolve();
 
 /** `approve` shows the exact program before OmniSynth will ever run something other than a built-in agent's own command. */
@@ -249,6 +265,7 @@ export function saveAgent(raw: unknown, approve: (instance: AgentInstance) => Pr
     const previous = all().find((instance) => instance.id === parsed.id);
     if (previous && previous.driver !== parsed.driver) throw new Error("That id belongs to another provider");
     const next = restoreRedacted(parsed, previous);
+    assertAgentEndpointsSafe(next);
     if (changesExecution(next, previous) && !await approve(next)) throw new Error("Not saved");
     const stored = load().filter((instance) => instance.id !== next.id);
     if (stored.length >= MAX_AGENT_INSTANCES) throw new Error(`OmniSynth keeps at most ${MAX_AGENT_INSTANCES} providers`);
@@ -308,11 +325,13 @@ export async function startAgent(request: AgentRunRequest, options: {
     const binary = findBinary(instance, env);
     if (!binary) throw new Error(`${instance.displayName} is not installed on this computer.`);
     session = options.openSession(request.runId);
+    assertAgentEndpointsSafe(instance);
     return await runAgent({
       instance, binary, env, mcpUrl: session.url, token: session.token, signal: controller.signal,
       request: { ...request, model: request.model || instance.config.model }, onText: options.onText,
       askPermission: (description) => options.askPermission(instance, description),
       workDirBase: privateAgentWorkDirBase(),
+      blockedLoopbackPorts: blockedLoopbackPortsProvider(),
     });
   } catch (error) {
     // A sign-in problem found mid-run should show in Settings straight away.

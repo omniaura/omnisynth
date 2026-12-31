@@ -11,6 +11,7 @@ import {
   BridgeBodyBudgetError,
   BridgeBodyTimeoutError,
   BridgeBodyTooLargeError,
+  buildBridgeAttachmentPolicyCheck,
   computeInlineAttachmentBytes,
   createBridgeBodyBudget,
   createBridgeGenerateBudget,
@@ -641,11 +642,12 @@ export class Bridge {
     if (rawPaths.length > 0 && this.blockFilePathAttachments) {
       throw new BridgeAttachmentBlockedError("file-path attachments are disabled in packaged QA sessions");
     }
+    const checkPathPolicy = rawPaths.length > 0 ? buildBridgeAttachmentPolicyCheck(policyOpts) : undefined;
     for (const p of rawPaths) {
       // Pure lexical pre-consent validation (zero filesystem I/O on user paths) so pre-consent
       // requests cannot probe macOS TCC-protected directories or act as an existence oracle while
       // the app is idle, busy, or window-closed.
-      const check = validateBridgeAttachmentPathLexical(p, policyOpts);
+      const check = validateBridgeAttachmentPathLexical(p, policyOpts, checkPathPolicy);
       if (!check.ok) {
         // Return a uniform error without path names or missing/type/sensitive distinctions so
         // pre-consent requests cannot be used as a local filesystem existence or TCC oracle.

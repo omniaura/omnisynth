@@ -310,14 +310,17 @@ async function fileChatKey(path: string, json: string) {
 
 /** Save a copy wherever the person chooses. The open project keeps saving to its own file. */
 export async function exportSongFile(): Promise<void> {
-  const file = exportProject(store.songName());
-  const json = JSON.stringify(file, null, 2);
+  const exported = exportProject(store.songName());
+  const hadRecordings = Boolean(exported.audioTracks?.some((track) => track.clips.length));
+  // Recordings stay in local IndexedDB and must not leak take IDs into saved copies.
+  const { audioTracks: _recorded, ...copy } = exported;
+  const json = JSON.stringify(copy, null, 2);
   const fileName = sanitizeSongFileName(store.songName()).slice(0, -5);
   const b = bridge();
   if (b) {
     const path = await b.files.saveJson(fileName, json, chats.project(), autosave.id());
     if (path) {
-      store.showToast(file.audioTracks?.some((track) => track.clips.length) ? "Copy saved. Your recordings stay in OmniSynth on this computer and are not in the file. Use Export to save them as audio." : `Copy saved to ${path}`);
+      store.showToast(hadRecordings ? "Copy saved. Your recordings stay in OmniSynth on this computer and are not in the file. Use Export to save them as audio." : `Copy saved to ${path}`);
     }
     return;
   }
@@ -362,12 +365,14 @@ export async function importSongFile(): Promise<boolean> {
     if (!(await mayReplaceProject())) return false;
     const picked = await b.files.openJson();
     if (!picked) return false;
-    const file = readProject(picked.json);
-    // OmniSynth knows its own files by their chats. Anything else may come from a stranger.
+    const rawFile = readProject(picked.json);
+    // OmniSynth knows its own files by their chats. Anything else may come from a stranger,
+    // so strip audioTracks to prevent foreign files from resolving local IndexedDB voice takes.
+    const file = picked.chat ? rawFile : (() => { const { audioTracks: _recorded, ...rest } = rawFile; return rest; })();
     if (!picked.chat && projectContainsUntrustedCode(file) && typeof confirm === "function" &&
         !confirm("This file contains code. Playback and visuals will stay stopped until you run them. Open it?")) return false;
     // The browser reads a file but cannot save back to it, so the song is a new one.
-    const name = picked.path ? await openProjectFile(picked)
+    const name = picked.path ? await openProjectFile({ ...picked, json: picked.chat ? picked.json : JSON.stringify(file) })
       : await importProject({ ...file, visuals: file.visuals ?? DEFAULT_VISUALS, strudel: file.strudel ?? { code: "", selected: false } }, "Imported", { deferVisuals: true, noAutoResume: true });
     store.showToast(`Opened “${name}”`);
     return true;

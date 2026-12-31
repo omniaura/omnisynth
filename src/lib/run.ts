@@ -274,8 +274,10 @@ export async function runGenerate(input?: {
       if (!model) throw new Error(`No model selected for ${provider}; pick a perception model in Settings.`);
       store.pushLog({ type: "status", text: `Perceiving with ${model || provider}…` });
       brief = await perceive({ provider: provider as never, model, prompt, attachments, signal: handle });
-      if (!input) store.setBrief(brief);
-      autoTitle(brief.title);
+      if (!input) {
+        store.setBrief(brief);
+        autoTitle(brief.title);
+      }
       store.pushLog({ type: "assistant", text: `Brief: ${brief.title} — ${brief.bpm} BPM, ${brief.key} ${brief.scale}; ${brief.mood.slice(0, 3).join(", ")}` });
       if (handle.cancelled) throw new Error("cancelled");
       store.setRunning("orchestrating");

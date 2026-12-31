@@ -21,6 +21,7 @@ import { MixCheck } from "./mix-check";
 import { DEFAULT_STRUDEL, mixStudio, strudel } from "../engine/strudel";
 import { conversation } from "../lib/conversation";
 import { findSavedSongKeyByName } from "../lib/songs";
+import { hasUnreviewedImportedCode } from "../lib/play-guard";
 import { mastering } from "../lib/mastering";
 import { titleSong } from "../lib/song-title";
 import { store } from "../stores/app";
@@ -101,10 +102,15 @@ export function formatProjectToolConfirm(
   }
   if (name === "project_link" && args.managed === true && args.confirm === true) {
     const page = typeof args.page === "string" ? args.page.trim() : "";
+    const hasUnreviewed = hasUnreviewedImportedCode({
+      visualsDraft: store.visualsDraft(),
+      isUntrustedStrudelDraft: strudel.isUntrustedDraft(),
+    });
     return (
       `${actor} wants to publish the current project publicly under your Ditto handle. ` +
       (page === "new" ? "It gets a new page and link. " : page
         ? `It replaces what the published page "${page.slice(0, 128).replace(CONFIRM_CONTROL_AND_BIDI_RE, "")}" shows, and that page keeps its link. ` : "If it is already published, its page is replaced and keeps its link. ") +
+      (hasUnreviewed ? "Warning: this song includes unreviewed imported visuals or Strudel code. " : "") +
       "Anyone with the link can play and copy the whole project (including both engines, inactive tracks, samples, Strudel and visuals code). Continue?"
     );
   }

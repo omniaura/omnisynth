@@ -1,4 +1,4 @@
-import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync, type Stats } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 as win32Path } from "node:path";
 
@@ -11,7 +11,7 @@ import { delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 as 
 const SECRET_ENV_RE =
   /(?:^|_)(?:API_?KEYS?|AUTH_?TOKENS?|ACCESS_?TOKENS?|SECRETS?|PASS(?:WD|WORD)?S?|PASSPHRASES?|CREDENTIALS?|PRIVATE_?KEYS?|PRIV_?KEYS?|TOKENS?|DITTO_?KEYS?|KEYS?|PAT|JWT|COOKIES?|BEARER|AUTHORIZATION|AUTH_?CONFIG|NETRC|DSN|CONNECTION_?STRING|DATABASE_?URL|REDIS_?URL|MONGO(?:DB)?_?(?:URL|URI)|AMQP_?URL|SESSION_?(?:ID|TOKEN|COOKIE|KEY|SECRET))(?:_|$)|^(?:PGPASSWORD|PGPASSFILE|MYSQL_PWD|NPM_CONFIG__AUTH.*)$/i;
 const LOADER_ENV_RE =
-  /^(?:NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE(?:_PORTABLE)?|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|ELECTRON_(?:RUN_AS_NODE|NO_ASAR|DISABLE_SANDBOX|ENABLE_LOGGING|LOG_FILE)|PLAYWRIGHT_(?!BROWSERS_PATH$).+|PW_.*|DYLD_.*|LD_.*|SSLKEYLOGFILE|SSL_CERT_FILE|SSL_CERT_DIR|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|CHROME_LOG_FILE|FFREPORT|FFMPEG_DATADIR|AVCONV_DATADIR|BASH_ENV|BASHOPTS|BASH_FUNC_.*|CLAUDE_CODE_(?:SHELL(?:_PREFIX|_LAUNCHER_SCRIPT)?|GIT_BASH_PATH|TMPDIR|EXTRA_BODY|MANAGED_SETTINGS_PATH|PLUGIN_DIRS|PLUGIN_SEED_DIR|REMOTE_MCP_CONFIG|REMOTE_SETTINGS_PATH|HOST_OWNED_CONFIG_DIR|DIAGNOSTICS_FILE|CLIENT_CERT|CLIENT_KEY|CERT_STORE|ENABLE_TELEMETRY|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY)|CLAUDE_SETTINGS_PATH|CLAUDE_ENV_FILE|ANTHROPIC_(?:CONFIG_DIR|CUSTOM_HEADERS|BEDROCK_BASE_URL|FOUNDRY_BASE_URL|AWS_BASE_URL)|CODEX_(?:SQLITE_HOME|CA_CERTIFICATE|REFRESH_TOKEN_URL_OVERRIDE|EXEC_SERVER_URL|OSS_BASE_URL|URL)|AGY_CA_CERT|ANTIGRAVITY_(?:PLUGIN_CLI_CONFIG_DIR|EXECUTABLE_DATA_DIR|SIDECAR_APP_DATA_DIR)|GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES|GOOGLE_APPLICATION_CREDENTIALS|OPENCODE_(?:PERMISSION|CONFIG(?:_CONTENT|_DIR)?|DB|FLAGS|DISABLE_CLAUDE_CODE(?:_SKILLS|_PROMPT)?)|OTEL_.*|PSMODULEPATH|PATHEXT|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)|SSH_ASKPASS|SSH_AUTH_SOCK|SSH_AGENT_PID|GPG_AGENT_INFO|GCONV_PATH|HOSTALIASES|DOCKER_HOST|DOCKER_CERT_PATH|KUBECONFIG)$/i;
+  /^(?:NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE(?:_PORTABLE)?|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|ELECTRON_(?:RUN_AS_NODE|NO_ASAR|DISABLE_SANDBOX|ENABLE_LOGGING|LOG_FILE)|PLAYWRIGHT_(?!BROWSERS_PATH$).+|PW_.*|DYLD_.*|LD_.*|SSLKEYLOGFILE|SSL_CERT_FILE|SSL_CERT_DIR|OPENSSL_(?:CONF|MODULES|ENGINES)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|BUN_CONFIG_CA_FILE|GRPC_DEFAULT_SSL_ROOTS_FILE_PATH|AWS_CA_BUNDLE|DENO_CERT|NPM_CONFIG_(?:CAFILE|STRICT_SSL)|CHROME_LOG_FILE|FFREPORT|FFMPEG_DATADIR|AVCONV_DATADIR|BASH_ENV|BASHOPTS|BASH_FUNC_.*|CLAUDE_CODE_(?:SHELL(?:_PREFIX|_LAUNCHER_SCRIPT)?|GIT_BASH_PATH|TMPDIR|EXTRA_BODY|MANAGED_SETTINGS_PATH|PLUGIN_DIRS|PLUGIN_SEED_DIR|REMOTE_MCP_CONFIG|REMOTE_SETTINGS_PATH|HOST_OWNED_CONFIG_DIR|DIAGNOSTICS_FILE|CLIENT_CERT|CLIENT_KEY|CERT_STORE|ENABLE_TELEMETRY|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY|ADDITIONAL_DIRECTORIES_CLAUDE_MD)|CLAUDE_SETTINGS_PATH|CLAUDE_ENV_FILE|CURSOR_CONFIG_DIR|ANTHROPIC_(?:CONFIG_DIR|CUSTOM_HEADERS|BEDROCK_BASE_URL|FOUNDRY_BASE_URL|AWS_BASE_URL)|CODEX_(?:SQLITE_HOME|CA_CERTIFICATE|REFRESH_TOKEN_URL_OVERRIDE|EXEC_SERVER_URL|OSS_BASE_URL|URL)|AGY_CA_CERT|ANTIGRAVITY_(?:PLUGIN_CLI_CONFIG_DIR|EXECUTABLE_DATA_DIR|SIDECAR_APP_DATA_DIR)|GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES|GOOGLE_APPLICATION_CREDENTIALS|OPENCODE_(?:PERMISSION|CONFIG(?:_CONTENT|_DIR)?|DB|FLAGS|DISABLE_CLAUDE_CODE(?:_SKILLS|_PROMPT)?|DISABLE_PROJECT_CONFIG|ENABLE_EXA|DISABLE_DEFAULT_PLUGINS|MODELS_URL|MODELS_PATH|EXPERIMENTAL_.*)|OTEL_.*|PSMODULEPATH|PATHEXT|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PERL5OPT|PERL5LIB|PERLLIB|RUBYOPT|RUBYLIB|BUN_OPTIONS|DENO_DIR|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|SSL_CAINFO|SSL_NO_VERIFY)|SSH_ASKPASS|SSH_AUTH_SOCK|SSH_AGENT_PID|GPG_AGENT_INFO|GCONV_PATH|HOSTALIASES|DOCKER_HOST|DOCKER_CERT_PATH|KUBECONFIG)$/i;
 
 /** Linear-time detector for `<scheme>://<userinfo>@` substrings (avoids regex backtracking on long values). */
 function containsUrlCredentials(value: string): boolean {
@@ -238,6 +238,53 @@ function isExecutableRegularFile(filePath: string, opts: { rejectGroupWritable?:
   }
 }
 
+const MACOS_OS_SYMLINK_ANCESTORS = new Set(["/tmp", "/var", "/etc"]);
+
+function isSafePosixAncestorDir(st: Stats): boolean {
+  if (!st.isDirectory()) return false;
+  if (process.platform === "win32") return true;
+  if (typeof process.getuid === "function") {
+    const uid = process.getuid();
+    if (st.uid !== 0 && st.uid !== uid) return false;
+  }
+  const sticky = (st.mode & 0o1000) !== 0;
+  if ((st.mode & 0o002) !== 0 && !sticky) return false;
+  const isDarwinPrivilegedAdminGroup = process.platform === "darwin" && (st.gid === 0 || st.gid === 80);
+  if ((st.mode & 0o020) !== 0 && !sticky && !isDarwinPrivilegedAdminGroup) return false;
+  return true;
+}
+
+function hasSafePosixAncestors(dirPath: string): boolean {
+  if (process.platform === "win32") return true;
+  let cur = dirname(resolve(dirPath));
+  for (let depth = 0; depth < 64; depth++) {
+    let lst: Stats;
+    try {
+      lst = lstatSync(cur);
+    } catch {
+      return false;
+    }
+    if (lst.isSymbolicLink()) {
+      const isMacOsRootLink = process.platform === "darwin" && MACOS_OS_SYMLINK_ANCESTORS.has(cur);
+      if (!isMacOsRootLink && typeof process.getuid === "function") {
+        const uid = process.getuid();
+        if (lst.uid !== 0 && lst.uid !== uid) return false;
+      }
+      try {
+        if (!isSafePosixAncestorDir(statSync(cur))) return false;
+      } catch {
+        return false;
+      }
+    } else if (!isSafePosixAncestorDir(lst)) {
+      return false;
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return true;
+    cur = parent;
+  }
+  return false;
+}
+
 function isTrustedBinaryDirectory(dirPath: string): boolean {
   try {
     const st = statSync(dirPath);
@@ -253,6 +300,7 @@ function isTrustedBinaryDirectory(dirPath: string): boolean {
       const uid = process.getuid();
       if (st.uid !== 0 && st.uid !== uid) return false;
     }
+    if (!hasSafePosixAncestors(dirPath)) return false;
     return true;
   } catch {
     return false;

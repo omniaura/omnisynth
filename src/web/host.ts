@@ -4,6 +4,9 @@ import { cancelChat, chat, listModels } from "../agent/client";
 import { account, request, signOut } from "./account";
 import { createFiles } from "./files";
 import { webAddress } from "./address";
+import { setStudioTakesOwner } from "../lib/site";
+
+setStudioTakesOwner(() => account.session()?.id ?? null);
 
 /**
  * What the desktop app gives the studio, given here by the browser and the

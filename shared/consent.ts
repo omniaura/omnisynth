@@ -17,6 +17,12 @@ export function formatGenerateConsent(
   hasTracks: boolean,
 ): string {
   const clean = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, " ");
+  const clipMiddle = (s: string, max: number) => {
+    if (s.length <= max) return s;
+    const head = Math.floor((max - 1) * 0.45);
+    const tail = max - 1 - head;
+    return `${s.slice(0, head)}…${s.slice(-tail)}`;
+  };
   const source =
     typeof args.source === "string" && args.source.trim()
       ? `${clean(args.source.trim().slice(0, 60))} (${via})`
@@ -36,8 +42,8 @@ export function formatGenerateConsent(
       : fullPrompt || "(attachments only)";
   const uniquePaths = [...new Set(args.attachmentPaths ?? [])];
   const files: string[] = [
-    ...uniquePaths.map((p) => `  • ${clean(p)}`),
-    ...(args.inlineAttachments ?? []).map((a) => `  • ${clean(a.name?.trim() || "attachment")} (${clean(a.kind?.trim() || "file")}, inline)`),
+    ...uniquePaths.map((p) => `  • ${clipMiddle(clean(p), 140)}`),
+    ...(args.inlineAttachments ?? []).map((a) => `  • ${clipMiddle(clean(a.name?.trim() || "attachment"), 80)} (${clean((a.kind?.trim() || "file").slice(0, 24))}, inline)`),
   ];
   const separatePerceive = !agentName && files.length > 0 && perceiveProviderName && perceiveProviderName !== providerName;
   const recipient = agentName
@@ -62,5 +68,5 @@ export function formatGenerateConsent(
       : separatePerceive
         ? `generate music with your AI provider (using ${perceiveProviderName} to analyze attachments). This may use credits.`
         : "generate music with your AI provider. This may use credits.";
-  return `${source} asks OmniSynth to ${action}\n\nPrompt: "${prompt}"${filesBlock}${replaces}\n\nAllow?`;
+  return `${source} asks OmniSynth to ${action}${replaces}\n\nPrompt: "${prompt}"${filesBlock}\n\nAllow?`;
 }

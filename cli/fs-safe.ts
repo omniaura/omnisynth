@@ -102,10 +102,17 @@ export function assertSafeOutputDirAnchor(anchor: SafeOutputDirAnchor, label = "
   }
 }
 
-function assertSafeWindowsLeaf(absTarget: string, displayPath: string): void {
+function assertSafeWindowsPathSegments(absTarget: string, displayPath: string): void {
   const leaf = basename(absTarget);
   if (!leaf || leaf.includes(":") || /[.\s]$/.test(leaf) || WINDOWS_RESERVED_LEAF_RE.test(leaf)) {
     throw new Error(`refusing to write unsafe Windows filename: ${displayPath}`);
+  }
+  const rest = /^[a-zA-Z]:[\\/]/.test(absTarget) ? absTarget.slice(2) : absTarget;
+  for (const seg of rest.split(/[\\/]/)) {
+    if (!seg) continue;
+    if (seg.includes(":") || /[.\s]$/.test(seg) || WINDOWS_RESERVED_LEAF_RE.test(seg)) {
+      throw new Error(`refusing to write unsafe Windows filename: ${displayPath}`);
+    }
   }
 }
 
@@ -171,7 +178,7 @@ export function writeOutputFileAtomic(
     assertInsideBaseDir(abs, opts.baseDir, targetPath);
   }
   if (process.platform === "win32" || opts.windowsSafety) {
-    assertSafeWindowsLeaf(abs, targetPath);
+    assertSafeWindowsPathSegments(abs, targetPath);
   }
   mkdirSync(parent, { recursive: true });
   if (opts.baseAnchor !== undefined) {

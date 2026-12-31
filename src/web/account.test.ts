@@ -1059,3 +1059,118 @@ test("rolled-back signOut() invokes onEnter locally and in sibling tabs on resum
     tabB.dispose();
   }
 });
+
+test("Pass 97: signOut invokes onPause locally and in sibling tabs before forgetWork, and renew() aborts during sign-out pause", async () => {
+  let releaseForget!: () => void;
+  const forgetGate = new Promise<void>((resolve) => { releaseForget = resolve; });
+
+  const aliceSession = JSON.stringify({
+    token: "tok-alice",
+    refresh: "ref-alice",
+    expires: Date.now() + 3_600_000,
+    scope: "artifacts:app",
+    id: "user-alice",
+    handle: "alice",
+  });
+
+  let releaseRefresh!: () => void;
+  const refreshGate = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+  let tokenPostCalls = 0;
+
+  const mkStore = (m: Map<string, string>) => ({
+    getItem: (k: string) => m.get(k) ?? null,
+    setItem: (k: string, v: string) => { m.set(k, v); },
+    removeItem: (k: string) => { m.delete(k); },
+    key: (i: number) => [...m.keys()][i] ?? null,
+    get length() { return m.size; },
+  });
+
+  const listeners = new Set<(event: { data: unknown }) => void>();
+  const makeChannel = () => {
+    const mine = new Set<(event: { data: unknown }) => void>();
+    return {
+      postMessage: (data: unknown) => {
+        for (const fn of [...listeners]) {
+          if (!mine.has(fn)) fn({ data });
+        }
+      },
+      addEventListener: (_: "message", fn: (event: { data: unknown }) => void) => {
+        listeners.add(fn);
+        mine.add(fn);
+      },
+      removeEventListener: (_: "message", fn: (event: { data: unknown }) => void) => {
+        listeners.delete(fn);
+        mine.delete(fn);
+      },
+      close: () => {
+        for (const fn of mine) listeners.delete(fn);
+        mine.clear();
+      },
+    };
+  };
+
+  const localMap = new Map<string, string>([[ownerKey, "user-alice"]]);
+  const sess1 = new Map<string, string>([["omnisynth.account", aliceSession]]);
+  const sess2 = new Map<string, string>([["omnisynth.account", aliceSession]]);
+  const order: string[] = [];
+
+  const rt1 = createAccountRuntime({
+    isStudio: true,
+    localStorage: mkStore(localMap),
+    sessionStorage: mkStore(sess1),
+    createChannel: makeChannel,
+    onPause: () => order.push("rt1:pause"),
+    onLeave: () => order.push("rt1:leave"),
+    deleteChats: async () => {
+      order.push("forgetWork");
+      await forgetGate;
+    },
+    deleteUnfinished: async () => {},
+  });
+  const rt2 = createAccountRuntime({
+    isStudio: true,
+    localStorage: mkStore(localMap),
+    sessionStorage: mkStore(sess2),
+    createChannel: makeChannel,
+    onPause: () => order.push("rt2:pause"),
+    onLeave: () => order.push("rt2:leave"),
+    fetch: (async (url: string | URL) => {
+      if (String(url).endsWith("/token")) {
+        tokenPostCalls++;
+        await refreshGate;
+        return new Response(
+          JSON.stringify({ access_token: "tok-refreshed", refresh_token: "ref-2", token_type: "Bearer", expires_in: 3600, scope: "artifacts:app" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 401 });
+    }) as unknown as typeof fetch,
+  });
+
+  try {
+    assert.equal(await rt1.arrive(), true);
+    assert.equal(await rt2.arrive(), true);
+
+    // Start a request on rt2 that receives 401 and begins a /token refresh.
+    const inflightReq = rt2.request("https://api.heyditto.ai/app-artifacts/v1/files");
+    for (let i = 0; i < 30 && tokenPostCalls === 0; i++) await new Promise((r) => setTimeout(r, 2));
+    assert.equal(tokenPostCalls, 1, "rt2 should have started /token refresh");
+
+    // Now rt1 begins signOut(): both rt1 and rt2 must receive onPause BEFORE forgetWork runs!
+    const signingOut = rt1.signOut();
+    assert.deepEqual(order.slice(0, 3), ["rt1:pause", "rt2:pause", "forgetWork"]);
+
+    // Let rt2's in-flight /token refresh resolve while paused: renew() must refuse to persist the refreshed token.
+    releaseRefresh();
+    await assert.rejects(() => inflightReq, /sign-in has ended/i);
+    assert.equal(sess2.get("omnisynth.account")?.includes("tok-refreshed") ?? false, false, "paused tab must not overwrite session with refreshed token");
+
+    // Complete signOut().
+    releaseForget();
+    await signingOut;
+    assert.deepEqual(order, ["rt1:pause", "rt2:pause", "forgetWork", "rt1:leave", "rt2:leave"]);
+  } finally {
+    rt1.dispose();
+    rt2.dispose();
+  }
+});

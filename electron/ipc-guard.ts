@@ -2286,7 +2286,14 @@ export function extractBundledCliArgs(
   cliFlag = "--omnisynth-cli",
 ): string[] {
   const MAX_CLI_ARGS = 4096;
-  const hasEnvCount = Object.hasOwn(env, "OMNISYNTH_CLI_ARGC") && typeof env.OMNISYNTH_CLI_ARGC === "string";
+  const idx = argv.indexOf(cliFlag);
+  // The Windows launchers pass `--omnisynth-cli -- <args>`, so Chromium stops reading switches
+  // and explicit `--` argv must take precedence over any inherited `OMNISYNTH_CLI_ARGC`.
+  const hasExplicitArgvDelimiter = idx >= 0 && argv[idx + 1] === "--";
+  const hasEnvCount =
+    !hasExplicitArgvDelimiter &&
+    Object.hasOwn(env, "OMNISYNTH_CLI_ARGC") &&
+    typeof env.OMNISYNTH_CLI_ARGC === "string";
   const rawCount = hasEnvCount ? env.OMNISYNTH_CLI_ARGC!.trim() : "";
   const out: string[] = [];
   let tooManyArgs = false;
@@ -2303,15 +2310,16 @@ export function extractBundledCliArgs(
   }
   delete env.OMNISYNTH_CLI_ARGC;
   for (const key of Object.keys(env)) {
-    if (key.startsWith("OMNISYNTH_CLI_ARG_")) delete env[key];
+    const upper = key.toUpperCase();
+    if (upper === "OMNISYNTH_CLI_ARGC" || upper.startsWith("OMNISYNTH_CLI_ARG_")) {
+      delete env[key];
+    }
   }
   if (hasEnvCount) {
     if (tooManyArgs) throw new RangeError(`CLI argument count exceeds ${MAX_CLI_ARGS}`);
     return out;
   }
-  const idx = argv.indexOf(cliFlag);
-  // The Windows launchers put `--` after the flag, so Chromium stops reading switches there.
-  const start = argv[idx + 1] === "--" ? idx + 2 : idx + 1;
+  const start = hasExplicitArgvDelimiter ? idx + 2 : idx + 1;
   const argCount = idx >= 0 ? argv.length - start : 0;
   if (argCount > MAX_CLI_ARGS) throw new RangeError(`CLI argument count exceeds ${MAX_CLI_ARGS}`);
   return idx >= 0 ? argv.slice(start) : [];

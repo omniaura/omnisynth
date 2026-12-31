@@ -12,6 +12,7 @@ import {
   type PinnedLookupFn,
   type PinnedRequestFn,
 } from "../shared/pinned-http.ts";
+import { defaultBridgeDir } from "../shared/bridge-discovery.ts";
 import { readDiscovery } from "./bridge-client.ts";
 
 export {
@@ -24,8 +25,12 @@ export {
 };
 
 function blockedCliPorts(): number[] {
-  const bridgePort = readDiscovery()?.port;
-  return bridgePort !== undefined ? [bridgePort] : [];
+  const ports = new Set<number>();
+  const activePort = readDiscovery()?.port;
+  if (activePort !== undefined) ports.add(activePort);
+  const defaultPort = readDiscovery(defaultBridgeDir())?.port;
+  if (defaultPort !== undefined) ports.add(defaultPort);
+  return [...ports];
 }
 
 /**

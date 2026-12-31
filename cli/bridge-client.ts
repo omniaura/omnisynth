@@ -132,8 +132,8 @@ function requestLocalBridge(opts: {
   });
 }
 
-export function readDiscovery(): Discovery | null {
-  const path = discoveryPath();
+export function readDiscovery(overrideDir?: string): Discovery | null {
+  const path = discoveryPath(overrideDir);
   let fd: number | undefined;
   try {
     if (hasUnsafeSymlinkAncestor(path)) return null;

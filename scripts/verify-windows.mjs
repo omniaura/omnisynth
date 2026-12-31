@@ -97,6 +97,17 @@ $text | Set-Content -LiteralPath $env:QA_SCREEN -Encoding UTF8
     assert.match(direct(["--omnisynth-cli", "--", "--version"], { [name]: value }).stderr, /refusing disallowed TLS\/proxy environment variable/, name);
     assert.equal(ok(cmd(`"${cmdLauncher}" --version`, { [name]: value }), name), pkg.version, `The launcher must clear ${name}`);
   }
+  assert.equal(
+    ok(
+      spawnSync(
+        bash,
+        ["-c", 'omnisynth_cli_argc=1 omnisynth_cli_arg_0=no-such-command sslkeylogfile="$QA_KEYLOG" node_tls_reject_unauthorized=0 "$(cygpath "$QA_FILE")" --version'],
+        { encoding: "utf8", env: { ...process.env, QA_FILE: join(resources, "bin", "omnisynth"), QA_KEYLOG: join(root, "keys.log") }, timeout: 60_000 },
+      ),
+      "Git Bash case-insensitive env scrub",
+    ),
+    pkg.version,
+  );
   assert.equal(existsSync(join(root, "keys.log")), false);
 
   step("a modified app.asar does not start");

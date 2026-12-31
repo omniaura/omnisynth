@@ -13666,7 +13666,8 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
   }
 
   if (typeof CSSStyleSheet !== "undefined") {
-    const sheetProto = CSSStyleSheet.prototype;
+    const NativeCSSStyleSheet = CSSStyleSheet;
+    const sheetProto = NativeCSSStyleSheet.prototype;
     for (const method of ["insertRule", "replace", "replaceSync"] as const) {
       const desc = _ObjectGetOwnPropertyDescriptor(sheetProto, method);
       if (!desc || typeof desc.value !== "function" || desc.configurable === false) continue;
@@ -13746,11 +13747,68 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
         },
       });
     }
+    const NativeMediaList = typeof MediaList !== "undefined" ? MediaList : undefined;
+    const mediaListTextGet = NativeMediaList
+      ? _ObjectGetOwnPropertyDescriptor(NativeMediaList.prototype, "mediaText")?.get
+      : undefined;
+    const isNativeMediaList = (v: unknown): boolean => {
+      if (!v || typeof v !== "object" || !mediaListTextGet) return false;
+      try {
+        _ReflectApply(mediaListTextGet, v, []);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const GuardedCSSStyleSheet: typeof CSSStyleSheet = new _Proxy(NativeCSSStyleSheet, {
+      construct(target, argArray, newTarget): CSSStyleSheet {
+        const nt = newTarget === GuardedCSSStyleSheet ? target : newTarget;
+        if (argArray.length === 0 || argArray[0] === undefined || argArray[0] === null) {
+          return _ReflectConstruct(target, [], nt) as CSSStyleSheet;
+        }
+        const rawInit = argArray[0];
+        if (!isWebIdlObject(rawInit)) {
+          throw new _TypeError("Failed to construct 'CSSStyleSheet': parameter 1 is not of type 'CSSStyleSheetInit'.");
+        }
+        const initRec = rawInit as Record<string, unknown>;
+        if (initRec.baseURL !== undefined) {
+          throw new _RangeError("CSSStyleSheet baseURL option is disabled in untrusted frames.");
+        }
+        const safeInit = _ObjectCreate(null) as Record<string, unknown>;
+        const rawMedia = initRec.media;
+        if (rawMedia !== undefined) {
+          safeInit.media = isNativeMediaList(rawMedia) ? rawMedia : _String(rawMedia);
+        }
+        const rawDisabled = initRec.disabled;
+        if (rawDisabled !== undefined) {
+          safeInit.disabled = Boolean(rawDisabled);
+        }
+        return _ReflectConstruct(target, [safeInit], nt) as CSSStyleSheet;
+      },
+    });
+    const ctorDesc = _ObjectGetOwnPropertyDescriptor(sheetProto, "constructor");
+    if (!ctorDesc || ctorDesc.configurable !== false) {
+      _ObjectDefineProperty(sheetProto, "constructor", {
+        value: GuardedCSSStyleSheet,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
+    const globalDesc = _ObjectGetOwnPropertyDescriptor(globalThis, "CSSStyleSheet");
+    if (!globalDesc || globalDesc.configurable !== false) {
+      _ObjectDefineProperty(globalThis, "CSSStyleSheet", {
+        value: GuardedCSSStyleSheet,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    }
     // Seal CSSStyleSheet and CSSStyleSheet.prototype so untrusted code cannot define
     // `CSSStyleSheet.prototype.then` to intercept `sheet.replace()` Promise resolution
     // across epoch resets.
     sealPlatformObject(sheetProto);
-    sealPlatformObject(CSSStyleSheet);
+    sealPlatformObject(NativeCSSStyleSheet);
   }
 
   if (typeof CSSGroupingRule !== "undefined") {

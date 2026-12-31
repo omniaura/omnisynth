@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { DittoError, clearStoredWork, createAccountRuntime, ownerKey, parseStoredSession, refused, request } from "./account";
+import { DittoError, clearStoredWork, createAccountRuntime, ownerKey, parseStoredSession, refused, request, wipingKey } from "./account";
 
 type StorageEvent = { key: string | null; newValue: string | null };
 
@@ -1398,5 +1398,155 @@ test("superseded signOut() stops heartbeat pause broadcasts and never emits sign
     assert.equal(local.get("omnisynth.song.bob"), "keep");
   } finally {
     rt.dispose();
+  }
+});
+
+test("Pass 99: arrive() account switch synchronously locks ownerKey/wipingKey before forgetWork() so reloaded or no-BroadcastChannel tabs cannot leak chats", async () => {
+  const browser = createSharedBrowser();
+  const aliceSession = JSON.stringify({
+    token: "tok-alice",
+    expires: Date.now() + 3_600_000,
+    scope: "openid profile artifacts:app",
+    id: "user-alice",
+    handle: "alice",
+  });
+  browser.local.set(ownerKey, "user-alice");
+
+  const chatsDb: string[] = ["alice-old-turn"];
+  let unfinishedHit!: () => void;
+  const unfinishedReached = new Promise<void>((r) => { unfinishedHit = r; });
+  let releaseUnfinished!: () => void;
+  const unfinishedGate = new Promise<void>((r) => { releaseUnfinished = r; });
+
+  // Open an existing Alice tab with BroadcastChannel unavailable (storage events only).
+  let noBcStorageListener: ((e: StorageEvent) => void) | null = null;
+  let noBcLeaves = 0;
+  const noBcSession = new Map<string, string>([["omnisynth.account", aliceSession]]);
+  const tabNoBc = createAccountRuntime({
+    isStudio: true,
+    localStorage: {
+      getItem: (k) => browser.local.get(k) ?? null,
+      setItem: (k, v) => { browser.local.set(k, v); },
+      removeItem: (k) => { browser.local.delete(k); },
+      key: (i) => [...browser.local.keys()][i] ?? null,
+      get length() { return browser.local.size; },
+    },
+    sessionStorage: {
+      getItem: (k) => noBcSession.get(k) ?? null,
+      setItem: (k, v) => { noBcSession.set(k, v); },
+      removeItem: (k) => { noBcSession.delete(k); },
+      key: (i) => [...noBcSession.keys()][i] ?? null,
+      get length() { return noBcSession.size; },
+    },
+    storageEvents: {
+      addEventListener: (_t, fn) => { noBcStorageListener = fn; },
+      removeEventListener: () => { noBcStorageListener = null; },
+    },
+    createChannel: () => null,
+    onLeave: () => { noBcLeaves++; },
+  });
+
+  const tabBob = browser.createTab({
+    initialAnswer: oauthCallback("state-bob-lock"),
+    fetch: fakeOAuthFetch("user-bob", "bob"),
+    deleteChats: async () => {
+      chatsDb.length = 0;
+      // Forward the synchronous ownerKey="" storage event to the no-BC tab as real browsers do.
+      noBcStorageListener?.({ key: ownerKey, newValue: browser.local.get(ownerKey) ?? null });
+    },
+    deleteUnfinished: async () => {
+      unfinishedHit();
+      await unfinishedGate;
+    },
+  });
+
+  let reloadedAlice: ReturnType<typeof browser.createTab> | null = null;
+  let reloadedAliceEnters = 0;
+  try {
+    assert.equal(await tabNoBc.arrive(), true);
+    assert.equal(tabNoBc.canPersist(), true);
+
+    const bobArriving = tabBob.runtime.arrive();
+    await unfinishedReached;
+
+    // While deleteUnfinished is still pending (after deleteChats already ran):
+    // 1. ownerKey is already invalidated and wipingKey is set.
+    assert.equal(browser.local.get(ownerKey), "");
+    assert.equal(browser.local.get(wipingKey), "switch:user-bob");
+    // 2. Existing no-BroadcastChannel Alice tab is already evicted.
+    assert.equal(tabNoBc.canPersist(), false);
+    assert.equal(noBcLeaves, 1);
+    // 3. A newly booted/reloaded Alice tab carrying sessionStorage cannot resurrect Alice or write chats.
+    reloadedAlice = browser.createTab({
+      sessionInit: { "omnisynth.account": aliceSession },
+      onEnter: () => { reloadedAliceEnters++; },
+    });
+    assert.equal(reloadedAlice.runtime.account.session(), null);
+    assert.equal(reloadedAlice.runtime.canPersist(), false);
+    assert.equal(await reloadedAlice.runtime.arrive(), false);
+    assert.equal(reloadedAliceEnters, 0);
+    if (reloadedAlice.runtime.canPersist()) chatsDb.push("alice-leaked-turn");
+
+    releaseUnfinished();
+    for (let i = 0; i < 50 && tabBob.reloads() === 0; i++) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(tabBob.reloads(), 1);
+    assert.equal(browser.local.get(ownerKey), "user-bob");
+    assert.equal(browser.local.has(wipingKey), false);
+    assert.deepEqual(chatsDb, [], "Account B must not inherit Account A chats written during forgetWork");
+    void bobArriving;
+  } finally {
+    releaseUnfinished?.();
+    tabNoBc.dispose();
+    tabBob.dispose();
+    reloadedAlice?.dispose();
+  }
+});
+
+test("Pass 99: signOut() sets wipingKey lease before forgetWork() so newly reloaded tabs cannot persist chats and rollback clears it", async () => {
+  const browser = createSharedBrowser();
+  const aliceSession = JSON.stringify({
+    token: "tok-alice",
+    expires: Date.now() + 3_600_000,
+    scope: "openid profile artifacts:app",
+    id: "user-alice",
+    handle: "alice",
+  });
+  browser.local.set(ownerKey, "user-alice");
+
+  let unfinishedHit!: () => void;
+  const unfinishedReached = new Promise<void>((r) => { unfinishedHit = r; });
+  let rejectUnfinished!: (err: Error) => void;
+  const unfinishedGate = new Promise<void>((_res, rej) => { rejectUnfinished = rej; });
+
+  const tab1 = browser.createTab({
+    sessionInit: { "omnisynth.account": aliceSession },
+    deleteUnfinished: async () => {
+      unfinishedHit();
+      await unfinishedGate;
+    },
+    pauseTimeoutMs: 120,
+  });
+
+  let reloadedAlice: ReturnType<typeof browser.createTab> | null = null;
+  try {
+    assert.equal(await tab1.runtime.arrive(), true);
+    const signing = tab1.runtime.signOut();
+    await unfinishedReached;
+
+    assert.ok(browser.local.has(wipingKey), "signOut() must set wipingKey synchronously before forgetWork()");
+    // A newly booted/reloaded Alice tab during signOut() must not treat itself as active or persist.
+    reloadedAlice = browser.createTab({ sessionInit: { "omnisynth.account": aliceSession } });
+    assert.equal(reloadedAlice.runtime.account.session(), null);
+    assert.equal(reloadedAlice.runtime.canPersist(), false);
+    assert.equal(await reloadedAlice.runtime.arrive(), false);
+
+    // If signOut() fails and rolls back, wipingKey is cleared and tab1 recovers.
+    rejectUnfinished(new Error("idb busy"));
+    await assert.rejects(() => signing, /idb busy/);
+    assert.equal(browser.local.has(wipingKey), false, "rolled-back signOut() must remove wipingKey");
+    assert.equal(tab1.runtime.canPersist(), true);
+  } finally {
+    tab1.dispose();
+    reloadedAlice?.dispose();
   }
 });

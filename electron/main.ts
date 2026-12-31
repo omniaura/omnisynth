@@ -207,7 +207,7 @@ if (cliMode) {
       configurable: false,
       enumerable: false,
     });
-    // Prevent env-controlled binary, cache, endpoint, and budget overrides under signed OmniSynth.app.
+    // Prevent env-controlled binary, cache, endpoint, Ditto, and budget overrides under signed OmniSynth.app.
     delete process.env.OMNISYNTH_FFMPEG;
     delete process.env.HEYDITTO_BIN;
     delete process.env.OMNISYNTH_CHROMIUM;
@@ -218,6 +218,26 @@ if (cliMode) {
     delete process.env.OMNISYNTH_MAX_RENDER_STEREO_BYTES;
     delete process.env.OMNISYNTH_FFMPEG_TIMEOUT_MS;
     delete process.env.OMNISYNTH_NEGATIVE_CACHE_SECONDS;
+    delete process.env.DITTO_API_BASE;
+    delete process.env.DITTO_API_URL;
+    delete process.env.DITTO_ROUTER_BASE;
+    delete process.env.DITTO_CONFIG_DIR;
+    scrubEnvCaseInsensitive(process.env, [
+      "OMNISYNTH_FFMPEG",
+      "HEYDITTO_BIN",
+      "OMNISYNTH_CHROMIUM",
+      "OMNISYNTH_CACHE_DIR",
+      "OMNISYNTH_GEMINI_BASE",
+      "OMNISYNTH_ANALYZE_MAX_SECONDS",
+      "OMNISYNTH_MAX_DECODED_BYTES",
+      "OMNISYNTH_MAX_RENDER_STEREO_BYTES",
+      "OMNISYNTH_FFMPEG_TIMEOUT_MS",
+      "OMNISYNTH_NEGATIVE_CACHE_SECONDS",
+      "DITTO_API_BASE",
+      "DITTO_API_URL",
+      "DITTO_ROUTER_BASE",
+      "DITTO_CONFIG_DIR",
+    ]);
   }
   app.dock?.hide();
   app.commandLine.appendSwitch("log-level", "3");

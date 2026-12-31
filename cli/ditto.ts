@@ -729,9 +729,21 @@ export async function chat(
   throw lastError ?? new Error("Ditto Router request failed");
 }
 
+export function heydittoSubprocessEnv(base: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const env = sanitizedChildEnv(base, { allowNames: /^(?:DITTO|HEYDITTO)_/i });
+  if (isPackagedBundledCli()) {
+    for (const key of Object.keys(env)) {
+      if (/^(?:DITTO_(?:API_BASE|API_URL|ROUTER_BASE|CONFIG_DIR)|XDG_CONFIG_HOME)$/i.test(key)) {
+        delete env[key];
+      }
+    }
+  }
+  return env;
+}
+
 function run(bin: string, args: string[], timeoutMs = 60_000): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const env = sanitizedChildEnv(process.env, { allowNames: /^(?:DITTO|HEYDITTO)_/i });
+    const env = heydittoSubprocessEnv(process.env);
     let command: { file: string; args: string[] };
     try {
       command = directCommand(bin, args);

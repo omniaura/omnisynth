@@ -610,9 +610,9 @@ function stop(child: ChildProcessWithoutNullStreams): void {
   }
 }
 
-/** Agents lose the caller's TEMP; on Windows they would then write to the Windows folder, so give them their private folder. */
+/** Agents lose the caller's TEMP/TMPDIR; point them at their private per-run folder so they stay off shared temp directories. */
 export function withPrivateTemp(env: NodeJS.ProcessEnv, dir: string): NodeJS.ProcessEnv {
-  return process.platform === "win32" ? { ...env, TEMP: dir, TMP: dir } : env;
+  return process.platform === "win32" ? { ...env, TEMP: dir, TMP: dir } : { ...env, TMPDIR: dir };
 }
 
 /** Delete an agent's private folder. Windows refuses while a stopped process still holds it, so wait for the exit. */

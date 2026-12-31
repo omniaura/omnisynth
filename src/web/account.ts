@@ -20,6 +20,8 @@ const pendingKey = "omnisynth.signin";
 const sessionKey = "omnisynth.account";
 /** Whose projects and chats this browser holds. */
 export const ownerKey = "omnisynth.owner";
+/** Cross-tab wipe lock set synchronously before async IndexedDB cleanup begins. */
+export const wipingKey = "omnisynth.wiping";
 const channelName = "omnisynth.account";
 const EARLY_MS = 60_000;
 
@@ -97,9 +99,11 @@ export function hasStoredWork(storage: StorageLike | null): boolean {
  */
 export function clearStoredWork(storage: StorageLike | null): void {
   if (!storage) return;
-  const keys = storageKeys(storage).filter((key) => key.startsWith("omnisynth.") && key !== ownerKey);
+  const hadWiping = storage.getItem(wipingKey) !== null;
+  const keys = storageKeys(storage).filter((key) => key.startsWith("omnisynth.") && key !== ownerKey && key !== wipingKey);
   for (const key of keys) storage.removeItem(key);
   storage.removeItem(ownerKey);
+  if (hadWiping) storage.removeItem(wipingKey);
 }
 
 /** Only a path on this site, so a stored value can never send someone elsewhere. */
@@ -171,9 +175,25 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   const readOwner = (): string | null => {
     try { return deps.localStorage?.getItem(ownerKey) ?? null; } catch { return null; }
   };
+  const readWipingUntil = (): number | "switch" | null => {
+    try {
+      const raw = deps.localStorage?.getItem(wipingKey);
+      if (raw === null || raw === undefined) return null;
+      if (raw === "switch" || raw.startsWith("switch:")) return "switch";
+      const until = Number(raw);
+      return Number.isFinite(until) ? until : "switch";
+    } catch {
+      return null;
+    }
+  };
+  const isWiping = (): boolean => {
+    const state = readWipingUntil();
+    if (state === null) return false;
+    return state === "switch" || state > Date.now();
+  };
 
   const storedSession = deps.isStudio ? parseStoredSession(readJson<unknown>(deps.sessionStorage, sessionKey)) : null;
-  const initialSession = storedSession && (!deps.isStudio || readOwner() === storedSession.id) ? storedSession : null;
+  const initialSession = storedSession && (!deps.isStudio || (readOwner() === storedSession.id && !isWiping())) ? storedSession : null;
   if (deps.isStudio && storedSession && !initialSession) {
     try { deps.sessionStorage?.removeItem(sessionKey); } catch { /* ignore */ }
   }
@@ -191,6 +211,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   let localSignOutActive = false;
   let signOutAborted = false;
   let persistenceStopped = false;
+  let disposed = false;
   let signingOut: Promise<void> | undefined;
 
   const account = { session, ended, canSpend: () => session()?.scope.split(" ").includes(SPEND) ?? false };
@@ -201,7 +222,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
     writeSession(next);
   }
 
-  const ownsBrowser = (id: string | null): boolean => !deps.isStudio || (id !== null && readOwner() === id);
+  const ownsBrowser = (id: string | null): boolean => !deps.isStudio || (id !== null && readOwner() === id && !isWiping());
 
   function canPersist(): boolean {
     if (!deps.isStudio) return true;
@@ -211,11 +232,49 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
 
   let channel: BroadcastChannelLike | null = null;
   let pauseTimer: ReturnType<typeof setTimeout> | undefined;
+  let signOutHeartbeat: ReturnType<typeof setInterval> | undefined;
   function clearPauseTimer(): void {
     if (pauseTimer !== undefined) {
       clearTimeout(pauseTimer);
       pauseTimer = undefined;
     }
+  }
+  function clearSignOutHeartbeat(): void {
+    if (signOutHeartbeat !== undefined) {
+      clearInterval(signOutHeartbeat);
+      signOutHeartbeat = undefined;
+    }
+  }
+  function schedulePauseRecovery(delayMs = pauseTimeoutMs): void {
+    clearPauseTimer();
+    pauseTimer = setTimeout(() => {
+      pauseTimer = undefined;
+      if (disposed || persistenceStopped || localSignOutActive) return;
+      const wiping = readWipingUntil();
+      if (wiping === "switch") return;
+      if (wiping !== null && wiping > Date.now()) {
+        schedulePauseRecovery(Math.min(pauseTimeoutMs, Math.max(1, wiping - Date.now())));
+        return;
+      }
+      const wasPaused = persistencePaused;
+      persistencePaused = false;
+      if (wasPaused && ownsBrowser(tabOwner)) deps.onEnter?.();
+    }, delayMs);
+  }
+  function pauseForWipe(): void {
+    if (persistenceStopped || localSignOutActive) return;
+    const wasPaused = persistencePaused;
+    persistencePaused = true;
+    if (arriving) arrivingAborted = true;
+    if (!wasPaused) deps.onPause?.();
+    schedulePauseRecovery();
+  }
+  function resumeFromWipe(): void {
+    clearPauseTimer();
+    if (persistenceStopped || localSignOutActive) return;
+    const wasPaused = persistencePaused;
+    persistencePaused = false;
+    if (wasPaused && ownsBrowser(tabOwner)) deps.onEnter?.();
   }
   function notifyOtherTabs(message: BroadcastMessage): void {
     try { channel?.postMessage(message); } catch { /* channel unavailable or closed */ }
@@ -223,6 +282,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
 
   function disarmTab(): void {
     clearPauseTimer();
+    clearSignOutHeartbeat();
     localSignOutActive = false;
     persistenceStopped = true;
     persistencePaused = false;
@@ -239,6 +299,25 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   }
 
   const onStorage = (event: { key: string | null; newValue: string | null }) => {
+    if (event.key === wipingKey) {
+      if (event.newValue !== null) {
+        if (event.newValue === "switch" || event.newValue.startsWith("switch:")) {
+          if (localSignOutActive) {
+            signOutAborted = true;
+            if (tabOwner !== null) evictTab();
+            else persistenceStopped = true;
+          } else if (arriving && event.newValue !== (arrivingOwner ? `switch:${arrivingOwner}` : "switch")) {
+            arrivingAborted = true;
+            persistenceStopped = true;
+          }
+          return;
+        }
+        if (tabOwner !== null || arriving) pauseForWipe();
+      } else {
+        resumeFromWipe();
+      }
+      return;
+    }
     if (tabOwner === null && !arriving && !localSignOutActive) return;
     const expectedOwner = tabOwner ?? arrivingOwner;
     // `localStorage.clear()` fires key === null; owner removal/switch fires key === ownerKey.
@@ -255,27 +334,11 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
   const onChannelMessage = (event: { data: unknown }) => {
     const data = event.data as { type?: unknown; owner?: unknown } | null;
     if (data?.type === "pause") {
-      if (persistenceStopped || localSignOutActive) return;
-      const wasPaused = persistencePaused;
-      persistencePaused = true;
-      if (arriving) arrivingAborted = true;
-      if (!wasPaused) deps.onPause?.();
-      clearPauseTimer();
-      pauseTimer = setTimeout(() => {
-        pauseTimer = undefined;
-        if (!persistenceStopped && !localSignOutActive) {
-          persistencePaused = false;
-          if (ownsBrowser(tabOwner)) deps.onEnter?.();
-        }
-      }, pauseTimeoutMs);
+      pauseForWipe();
       return;
     }
     if (data?.type === "resume") {
-      clearPauseTimer();
-      if (!persistenceStopped && !localSignOutActive) {
-        persistencePaused = false;
-        if (ownsBrowser(tabOwner)) deps.onEnter?.();
-      }
+      resumeFromWipe();
       return;
     }
     if (tabOwner === null && !arriving && !localSignOutActive) return;
@@ -406,13 +469,20 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
         return false;
       }
       const owner = readOwner();
+      const wiping = isWiping();
       const hadWork = owner !== null || hasStoredWork(deps.localStorage);
+      const needsWipe = owner !== claims.sub || wiping;
       // Nobody is signed in until the last person's work is gone.
-      if (owner !== claims.sub) {
-        // Evict any open tabs belonging to the previous account BEFORE deleting IndexedDB and
-        // localStorage so they immediately close DB handles, cancel active runs, and cannot write
-        // stale data or issue authenticated requests while cleanup awaits.
+      if (needsWipe) {
+        // Synchronously invalidate `omnisynth.owner` and set `omnisynth.wiping` BEFORE deleting
+        // IndexedDB/localStorage so sibling tabs (even without BroadcastChannel) and newly booted
+        // or reloaded tabs carrying the prior account's sessionStorage are evicted immediately and
+        // cannot recreate `omnisynth-conversation` while async cleanup runs.
         switchStarted = true;
+        try {
+          deps.localStorage?.setItem(ownerKey, "");
+          deps.localStorage?.setItem(wipingKey, `switch:${claims.sub}`);
+        } catch { /* ignore */ }
         notifyOtherTabs({ type: "owner", owner: claims.sub });
         const wiped = await forgetWork(() => !persistenceStopped && !persistencePaused && !arrivingAborted);
         // Do not restore ownership if sign-out, pause, or another account switch happened during cleanup.
@@ -437,7 +507,7 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       deps.onEnter?.();
       // If any prior account's work was present in storage (even if `omnisynth.owner` was missing),
       // reload into a clean browsing context so nothing hydrated earlier can survive in memory.
-      if (owner !== claims.sub && hadWork && deps.reload) {
+      if (needsWipe && hadWork && deps.reload) {
         deps.reload();
         await new Promise(() => {});
       }
@@ -545,37 +615,51 @@ export function createAccountRuntime(deps: AccountRuntimeDeps) {
       localSignOutActive = true;
       signOutAborted = false;
       clearPauseTimer();
+      clearSignOutHeartbeat();
       persistencePaused = true;
+      // Set a short-lived wipe lease in localStorage BEFORE tearing down IndexedDB so newly
+      // booted/reloaded tabs and tabs without BroadcastChannel immediately see the wipe in progress.
+      try {
+        deps.localStorage?.setItem(wipingKey, String(Date.now() + pauseTimeoutMs));
+      } catch { /* ignore */ }
       // Teardown local and sibling tab persistence (close IDB handles, discard active recordings,
       // cancel Producer runs, disconnect autosave) BEFORE deleting IndexedDB and localStorage.
       deps.onPause?.();
       notifyOtherTabs({ type: "pause" });
-      const heartbeat = setInterval(() => {
-        if (!signOutAborted) notifyOtherTabs({ type: "pause" });
+      signOutHeartbeat = setInterval(() => {
+        if (!signOutAborted && !disposed) {
+          try {
+            deps.localStorage?.setItem(wipingKey, String(Date.now() + pauseTimeoutMs));
+          } catch { /* ignore */ }
+          notifyOtherTabs({ type: "pause" });
+        }
       }, Math.max(5, Math.floor(pauseTimeoutMs / 3)));
       let wiped = false;
       try {
-        wiped = await forgetWork(() => !signOutAborted);
+        wiped = await forgetWork(() => !signOutAborted && !disposed);
       } catch (error) {
         localSignOutActive = false;
         persistencePaused = false;
-        if (!signOutAborted && !persistenceStopped) {
+        if (!signOutAborted && !persistenceStopped && !disposed) {
+          try { deps.localStorage?.removeItem(wipingKey); } catch { /* ignore */ }
           notifyOtherTabs({ type: "resume" });
           if (ownsBrowser(tabOwner)) deps.onEnter?.();
         }
         throw error;
       } finally {
         localSignOutActive = false;
-        clearInterval(heartbeat);
+        clearSignOutHeartbeat();
       }
-      if (!wiped || signOutAborted) return;
+      if (!wiped || signOutAborted || disposed) return;
       disarmTab();
       notifyOtherTabs({ type: "signout" });
     })().finally(() => { signingOut = undefined; });
   }
 
   function dispose(): void {
+    disposed = true;
     clearPauseTimer();
+    clearSignOutHeartbeat();
     deps.storageEvents?.removeEventListener("storage", onStorage);
     channel?.removeEventListener("message", onChannelMessage);
     try { channel?.close(); } catch { /* ignore */ }

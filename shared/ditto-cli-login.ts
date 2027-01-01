@@ -56,11 +56,43 @@ export function hasUnsafeSymlinkAncestor(filePath: string, opts: { allowMissing?
   return false;
 }
 
+/**
+ * Return `value` only when it is a non-empty, control-char-free absolute directory path
+ * without UNC/device prefixes (`//`, `\\`) or `..` traversal segments. Per the XDG Base
+ * Directory Specification, relative XDG paths must be ignored rather than redirecting
+ * config/cache state into the current working directory.
+ */
+export function resolveAbsoluteEnvDir(
+  value: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  if (typeof value !== "string" || !value || /[\u0000-\u001f\u007f]/.test(value)) return undefined;
+  if (/^[/\\]{2}|^\\/.test(value)) return undefined;
+  const isWinAbs = /^[A-Za-z]:[\\/]/.test(value);
+  const isPosixAbs = value.startsWith("/");
+  if (platform === "win32" ? !isWinAbs : !isPosixAbs) return undefined;
+  const rest = isWinAbs ? value.slice(2) : value;
+  for (const seg of rest.split(/[\\/]/)) {
+    if (seg === "..") return undefined;
+    if (platform === "win32") {
+      // Win32 path normalization strips trailing spaces/dots, turning `.. `, `...`, or `.. .` into traversal.
+      const trimmed = seg.replace(/[ .]+$/, "");
+      if (seg.replace(/ +$/, "") === ".." || (seg.length >= 2 && trimmed === "" && seg.includes(".."))) {
+        return undefined;
+      }
+    }
+  }
+  return value;
+}
+
 export function heydittoConfigDir(): string {
   if (isPackagedBundledCli()) {
     return join(resolveTrustedHomeDir(), ".config", "heyditto", "cli");
   }
-  return process.env.DITTO_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(resolveTrustedHomeDir(), ".config"), "heyditto", "cli");
+  const explicit = resolveAbsoluteEnvDir(process.env.DITTO_CONFIG_DIR);
+  if (explicit) return explicit;
+  const xdgConfig = resolveAbsoluteEnvDir(process.env.XDG_CONFIG_HOME);
+  return join(xdgConfig || join(resolveTrustedHomeDir(), ".config"), "heyditto", "cli");
 }
 
 export function readHeydittoCliConfig(): HeydittoCliConfig | undefined {

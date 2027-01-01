@@ -12,7 +12,7 @@ import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { join, resolve, sep } from "node:path";
-import { hasUnsafeSymlinkAncestor, resolveTrustedHomeDir } from "../shared/ditto-cli-login.ts";
+import { hasUnsafeSymlinkAncestor, resolveAbsoluteEnvDir, resolveTrustedHomeDir } from "../shared/ditto-cli-login.ts";
 import {
   createFetchMemoryBudget,
   isInternalHost,
@@ -85,10 +85,12 @@ export function resolveBanks(names: string[]): string[] {
 }
 
 export function cacheDir(): string {
-  if (!isPackagedBundledCli() && process.env.OMNISYNTH_CACHE_DIR) return process.env.OMNISYNTH_CACHE_DIR;
-  const cacheBase = !isPackagedBundledCli() && process.env.XDG_CACHE_HOME
-    ? process.env.XDG_CACHE_HOME
-    : join(resolveTrustedHomeDir(), ".cache");
+  if (!isPackagedBundledCli()) {
+    const explicit = resolveAbsoluteEnvDir(process.env.OMNISYNTH_CACHE_DIR);
+    if (explicit) return explicit;
+  }
+  const xdgCache = !isPackagedBundledCli() ? resolveAbsoluteEnvDir(process.env.XDG_CACHE_HOME) : undefined;
+  const cacheBase = xdgCache ?? join(resolveTrustedHomeDir(), ".cache");
   return join(cacheBase, "omnisynth", "samples");
 }
 

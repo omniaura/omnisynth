@@ -2,6 +2,7 @@ use crate::engine::{Change, Controller, Pattern};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
+    ffi::OsString,
     fs::{self, OpenOptions},
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -312,20 +313,56 @@ pub struct Bridge {
     thread: Option<thread::JoinHandle<()>>,
 }
 
-pub fn data_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/OmniSynth Bevy Slice")
-    } else if cfg!(target_os = "windows") {
-        PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("OmniSynth Bevy Slice")
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"))
-            .join("omnisynth-bevy-slice")
+fn non_empty_absolute_path(val: Option<OsString>) -> Option<PathBuf> {
+    let raw = val?;
+    if raw.is_empty() {
+        return None;
     }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return None;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(path)
+}
+
+fn resolve_data_dir_from(
+    home: Option<OsString>,
+    appdata: Option<OsString>,
+    xdg_config_home: Option<OsString>,
+) -> Result<PathBuf, String> {
+    if cfg!(target_os = "macos") {
+        let home = non_empty_absolute_path(home).ok_or_else(|| {
+            "HOME must be set to an absolute path (or pass --data-dir)".to_string()
+        })?;
+        Ok(home.join("Library/Application Support/OmniSynth Bevy Slice"))
+    } else if cfg!(target_os = "windows") {
+        let appdata = non_empty_absolute_path(appdata).ok_or_else(|| {
+            "APPDATA must be set to an absolute path (or pass --data-dir)".to_string()
+        })?;
+        Ok(appdata.join("OmniSynth Bevy Slice"))
+    } else {
+        if let Some(xdg) = non_empty_absolute_path(xdg_config_home) {
+            return Ok(xdg.join("omnisynth-bevy-slice"));
+        }
+        let home = non_empty_absolute_path(home).ok_or_else(|| {
+            "HOME or an absolute XDG_CONFIG_HOME must be set (or pass --data-dir)".to_string()
+        })?;
+        Ok(home.join(".config").join("omnisynth-bevy-slice"))
+    }
+}
+
+pub fn data_dir() -> Result<PathBuf, String> {
+    resolve_data_dir_from(
+        std::env::var_os("HOME"),
+        std::env::var_os("APPDATA"),
+        std::env::var_os("XDG_CONFIG_HOME"),
+    )
 }
 
 /// Constant-time comparison so response timing does not reveal bearer token bytes.
@@ -393,6 +430,12 @@ pub(crate) fn reject_symlink_output_path(path: &Path) -> std::io::Result<()> {
 }
 
 fn create_private_dir(directory: &Path) -> std::io::Result<()> {
+    if !directory.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing relative bridge data directory",
+        ));
+    }
     let normalized = normalize_lexical_path(directory);
     reject_symlink_ancestors(&normalized)?;
     if let Ok(meta) = fs::symlink_metadata(&normalized)
@@ -1622,5 +1665,50 @@ mod tests {
         drop(drippers);
         drop(bridge);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_data_dir_fails_closed_and_create_private_dir_rejects_relative() {
+        // Unset, empty, relative, or traversal env values must fail closed instead of falling back to CWD.
+        assert!(resolve_data_dir_from(None, None, None).is_err());
+        assert!(
+            resolve_data_dir_from(
+                Some(OsString::from("")),
+                Some(OsString::from("")),
+                Some(OsString::from("")),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_data_dir_from(
+                Some(OsString::from("relative/home")),
+                Some(OsString::from("relative\\appdata")),
+                Some(OsString::from("relative/xdg")),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_data_dir_from(
+                Some(OsString::from("/tmp/../etc")),
+                Some(OsString::from("C:\\Users\\..\\evil")),
+                Some(OsString::from("/tmp/../xdg")),
+            )
+            .is_err()
+        );
+
+        let abs_root = std::env::temp_dir();
+        let resolved = resolve_data_dir_from(
+            Some(abs_root.as_os_str().to_os_string()),
+            Some(abs_root.as_os_str().to_os_string()),
+            Some(OsString::from("relative/xdg")),
+        )
+        .expect("absolute home/appdata should succeed even when XDG_CONFIG_HOME is relative");
+        assert!(resolved.is_absolute());
+        assert!(resolved.starts_with(&abs_root));
+
+        let err = create_private_dir(Path::new("relative-bridge-dir")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let err_dot = create_private_dir(Path::new(".")).unwrap_err();
+        assert_eq!(err_dot.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

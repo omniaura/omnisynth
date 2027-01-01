@@ -13,7 +13,6 @@ import { randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,6 +30,7 @@ import {
   WORKLET_LOCKDOWN_PRELUDE,
 } from "../shared/worklet-guard.ts";
 import { sanitizeCliText } from "../shared/sanitize.ts";
+import { resolveAbsoluteEnvDir, resolveTrustedHomeDir } from "../shared/ditto-cli-login.ts";
 import { clampFiniteSample } from "./dsp.ts";
 import { cachedFetch, MAX_CACHE_STATS_ENTRIES, renderUrlPolicy, userHttpOrigins, userInternalOrigins, type CacheStats } from "./samples.ts";
 
@@ -2463,7 +2463,15 @@ export function playwrightChromium(): { version: string | null; revision: string
   const browsers = (JSON.parse(readFileSync(join(pkg, "browsers.json"), "utf8")) as { browsers: Array<{ name: string; revision: string }> }).browsers;
   const revision = browsers.find((b) => b.name === PLAYWRIGHT_BROWSER)?.revision ?? null;
   const env = process.env.PLAYWRIGHT_BROWSERS_PATH;
-  const base = env && env !== "0" ? env : process.platform === "darwin" ? join(homedir(), "Library", "Caches", "ms-playwright") : process.platform === "win32" ? join(process.env.LOCALAPPDATA ?? homedir(), "ms-playwright") : join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "ms-playwright");
+  const trustedHome = resolveTrustedHomeDir();
+  const base =
+    env && env !== "0"
+      ? env
+      : process.platform === "darwin"
+        ? join(trustedHome, "Library", "Caches", "ms-playwright")
+        : process.platform === "win32"
+          ? join(resolveAbsoluteEnvDir(process.env.LOCALAPPDATA) ?? trustedHome, "ms-playwright")
+          : join(resolveAbsoluteEnvDir(process.env.XDG_CACHE_HOME) ?? join(trustedHome, ".cache"), "ms-playwright");
   const dir = revision ? join(env === "0" ? join(pkg, ".local-browsers") : base, `${PLAYWRIGHT_BROWSER.replaceAll("-", "_")}-${revision}`) : null;
   return { version, revision, dir, installed: Boolean(dir && existsSync(join(dir, "INSTALLATION_COMPLETE"))) };
 }

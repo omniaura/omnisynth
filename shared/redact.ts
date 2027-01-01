@@ -140,8 +140,76 @@ function redactUrlUserinfo(text: string): string {
   return copyFrom === 0 ? text : out + text.slice(copyFrom);
 }
 
+/**
+ * Redact PEM-encoded private key blocks (`-----BEGIN ... PRIVATE KEY-----`)
+ * in strictly linear O(N) time without regex backtracking, including truncated
+ * blocks that lack a closing `-----END ... PRIVATE KEY-----` footer.
+ */
+function redactPemPrivateKeys(text: string): string {
+  if (!text.includes("-----BEGIN ") || !text.includes("PRIVATE KEY-----")) return text;
+  const nextEndByLabel = new Map<string, number>();
+  let out = "";
+  let copyFrom = 0;
+  let searchFrom = 0;
+  while (searchFrom < text.length) {
+    const start = text.indexOf("-----BEGIN ", searchFrom);
+    if (start < 0) break;
+    const headerEnd = text.indexOf("-----", start + 11);
+    if (headerEnd < 0) break;
+    const label = text.slice(start + 11, headerEnd);
+    if (!/^[A-Z0-9 ]{0,40}PRIVATE KEY$/.test(label)) {
+      searchFrom = start + 11;
+      continue;
+    }
+    const afterHeader = headerEnd + 5;
+    const nextBegin = text.indexOf("-----BEGIN ", afterHeader);
+    const endMarker = `-----END ${label}-----`;
+    let candidateEnd = nextEndByLabel.get(label);
+    if (candidateEnd === undefined || (candidateEnd >= 0 && candidateEnd < afterHeader)) {
+      candidateEnd = text.indexOf(endMarker, afterHeader);
+      nextEndByLabel.set(label, candidateEnd);
+    }
+    const endIdx = candidateEnd >= 0 && (nextBegin < 0 || candidateEnd < nextBegin) ? candidateEnd : -1;
+    let blockEnd: number;
+    if (endIdx >= 0) {
+      blockEnd = endIdx + endMarker.length;
+    } else {
+      // Truncated private key: scrub contiguous base64/PEM/whitespace/escaped-newline payload
+      // without consuming a following PEM block or intervening diagnostic text.
+      let p = afterHeader;
+      const limit = nextBegin >= 0 ? nextBegin : text.length;
+      while (p < limit) {
+        const c = text.charCodeAt(p);
+        if (
+          (c >= 0x41 && c <= 0x5a) ||
+          (c >= 0x61 && c <= 0x7a) ||
+          (c >= 0x30 && c <= 0x39) ||
+          c === 0x2b ||
+          c === 0x2f ||
+          c === 0x3d ||
+          c === 0x2d ||
+          c === 0x0a ||
+          c === 0x0d ||
+          c === 0x20 ||
+          c === 0x09 ||
+          c === 0x5c
+        ) {
+          p++;
+        } else {
+          break;
+        }
+      }
+      blockEnd = p;
+    }
+    out += text.slice(copyFrom, start) + "[redacted]";
+    copyFrom = blockEnd;
+    searchFrom = blockEnd;
+  }
+  return copyFrom === 0 ? text : out + text.slice(copyFrom);
+}
+
 const SECRET_KV_NAMES =
-  "x-goog-api-key|x-api-key|api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|id[-_]?token|client[-_]?secret|api[-_]?secret|secret[-_]?key|private[-_]?key|password|passwd";
+  "x-goog-api-key|x-api-key|x-auth-token|x-access-token|x-session-token|api[-_]?key|api[-_]?token|access[-_]?token|refresh[-_]?token|auth[-_]?token|id[-_]?token|session[-_]?token|oauth[-_]?token|client[-_]?secret|api[-_]?secret|secret[-_]?key|private[-_]?key|proxy[-_]?authorization|set[-_]?cookie|cookie|password|passwd";
 const SECRET_KV_DQ_RE = new RegExp(`(["']?)\\b(${SECRET_KV_NAMES})\\1\\s*([:=])\\s*"(?:\\\\.|[^"\\\\\\r\\n]){4,}"`, "gi");
 const SECRET_KV_SQ_RE = new RegExp(`(["']?)\\b(${SECRET_KV_NAMES})\\1\\s*([:=])\\s*'(?:\\\\.|[^'\\\\\\r\\n]){4,}'`, "gi");
 const SECRET_KV_UNQUOTED_RE = new RegExp(
@@ -162,7 +230,12 @@ export function redactSecrets(text: string, ...keys: Array<string | undefined>):
     const trimmed = key.trim();
     if (trimmed.length < 4 || trimmed === "ollama") continue;
     out = out.split(trimmed).join("[redacted]");
+    const encoded = encodeURIComponent(trimmed);
+    if (encoded !== trimmed) {
+      out = out.split(encoded).join("[redacted]");
+    }
   }
+  out = redactPemPrivateKeys(out);
   out = redactUrlUserinfo(out);
   return out
     .replace(
@@ -178,27 +251,39 @@ export function redactSecrets(text: string, ...keys: Array<string | undefined>):
       /\b((?:Proxy-)?Authorization\s*[:=]\s*(?:Bearer|Basic|Token|Api[-_]?Key)\s+)[^\s"',;}{]{6,}/gi,
       "$1[redacted]",
     )
+    .replace(/(^|[\r\n])((?:Set-)?Cookie[ \t]*:[ \t]*)[^\r\n]{4,}/gi, "$1$2[redacted]")
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/:=-]{8,}/gi, "$1 [redacted]")
     .replace(/\b(Token|Api[-_]?Key)\s+(?=[A-Za-z0-9._~+/:=-]*[\d_.:/+=])[A-Za-z0-9._~+/:=-]{8,}/gi, "$1 [redacted]")
     .replace(SECRET_KV_DQ_RE, '$1$2$1$3 "[redacted]"')
     .replace(SECRET_KV_SQ_RE, "$1$2$1$3 '[redacted]'")
     .replace(SECRET_KV_UNQUOTED_RE, "$1$2$1$3 [redacted]")
-    .replace(/([?&](?:api[-_]?key|access_token|refresh_token|auth_token|id_token|token|client_secret|secret)=)[^&#\s"'<>]{8,}/gi, "$1[redacted]")
-    // For bare `key=` query params, avoid corrupting musical keys like `?key=Am` or `?key=F-sharp-minor`:
-    // redact only credential-shaped values (known key prefixes, >=8 chars containing a digit, or >=24 unbroken token chars, including percent escapes).
+    .replace(
+      /([?&](?:api[-_]?key|api_token|x-goog-api-key|access_token|refresh_token|auth_token|id_token|token|client_secret|secret|password|x-amz-signature|x-amz-security-token|x-amz-credential)=)[^&#\s"'<>]{8,}/gi,
+      "$1[redacted]",
+    )
+    // For bare `key=` and `code=` query params, avoid corrupting musical keys (`?key=Am`, `?key=F-sharp-minor`)
+    // or short diagnostic identifiers (`?code=release-2027`): redact only credential-shaped values.
     .replace(
       /([?&]key=)(?:AIza[0-9A-Za-z_-]{16,}|(?=[A-Za-z0-9._~+/=%-]*\d)[A-Za-z0-9._~+/=%-]{8,}|[A-Za-z0-9+/=%]{24,})/gi,
+      "$1[redacted]",
+    )
+    .replace(
+      /([?&]code=)(?:(?=[A-Za-z0-9._~+/=%-]*\d)(?=[A-Za-z0-9._~+/=%-]*[A-Za-z])[A-Za-z0-9._~+/=%-]{16,}|[A-Za-z0-9._~+/=%]{24,})/gi,
       "$1[redacted]",
     )
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
     .replace(/\b(?:ditto|sk|or|dk|ek|rk|pk)[-_][A-Za-z0-9_-]{12,}\b/g, "[redacted]")
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted]")
     .replace(/\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g, "[redacted]")
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[redacted]")
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "[redacted]")
+    .replace(/\bya29\.[A-Za-z0-9._-]{20,}\b/g, "[redacted]")
+    .replace(/\b(?:hf|gsk|r8)_[A-Za-z0-9]{16,}\b/g, "[redacted]")
     .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted]");
 }
 
 const SECRET_OBJECT_KEY_RE =
-  /^(?:x[-_]?goog[-_]?api[-_]?key|x[-_]?api[-_]?key|api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|id[-_]?token|client[-_]?secret|api[-_]?secret|secret[-_]?key|private[-_]?key|authorization|password|passwd|secret|token)$/i;
+  /^(?:x[-_]?goog[-_]?api[-_]?key|x[-_]?api[-_]?key|x[-_]?auth[-_]?token|x[-_]?access[-_]?token|x[-_]?session[-_]?token|api[-_]?key|api[-_]?token|access[-_]?token|refresh[-_]?token|auth[-_]?token|id[-_]?token|session[-_]?token|oauth[-_]?token|client[-_]?secret|api[-_]?secret|secret[-_]?key|private[-_]?key|proxy[-_]?authorization|authorization|set[-_]?cookie|cookie|password|passwd|secret|token)$/i;
 
 /**
  * Recursively redact all string values and secret-named object keys inside a

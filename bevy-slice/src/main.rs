@@ -345,7 +345,7 @@ fn update(
 }
 
 fn run() -> Result<(), String> {
-    let mut data_dir = bridge::data_dir();
+    let mut data_dir: Option<PathBuf> = None;
     let mut offline = false;
     let mut screenshot = None;
     let mut exit_after = None;
@@ -354,7 +354,9 @@ fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--data-dir" => data_dir = PathBuf::from(args.next().ok_or("--data-dir needs a path")?),
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(args.next().ok_or("--data-dir needs a path")?))
+            }
             "--offline-audio" => offline = true,
             "--screenshot" => {
                 screenshot = Some(PathBuf::from(
@@ -426,6 +428,10 @@ fn run() -> Result<(), String> {
         live = Some(stream);
         label = description;
     }
+    let data_dir = match data_dir {
+        Some(dir) => dir,
+        None => bridge::data_dir()?,
+    };
     let bridge = bridge::Bridge::start(control.clone(), &data_dir)?;
     println!("Native slice ready; discovery: {}", bridge.path.display());
     let stopping = Arc::new(AtomicBool::new(false));

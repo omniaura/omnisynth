@@ -3158,12 +3158,13 @@ export class AudioEngine {
     this.emitChange();
   }
 
-  clear(): void {
+  clear(options?: { purgeUnsavedTakes?: boolean }): void {
     this.stop();
     this.loopRange = null;
     this.masterGain = MASTER_GAIN;
     if (this.master) this.master.gain.value = MASTER_GAIN;
-    this.deck.load([]);
+    if (options?.purgeUnsavedTakes) this.deck.purge();
+    else this.deck.load([]);
     this.mastering = null;
     this.mods.clear();
     this.mods.macros.clear();

@@ -40,7 +40,26 @@ async function post(
   const timeoutSignal = AbortSignal.any([signal, AbortSignal.timeout(10 * 60 * 1000)]);
   try {
     if (id === "ditto" && provider.baseUrl === ROUTER_BASE) {
-      return await createRouter(provider.apiKey ?? "").postSerialized(serializedBody, timeoutSignal);
+      const pinnedTransport: typeof fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const sdkHeaders: Record<string, string> = {};
+        new Headers(init?.headers).forEach((value, key) => {
+          sdkHeaders[key] = value;
+        });
+        const pinned = await requestPinnedJson({
+          url,
+          label: "DITTO_ROUTER_BASE",
+          method: init?.method ?? "POST",
+          headers: sdkHeaders,
+          body: typeof init?.body === "string" ? init.body : serializedBody,
+          maxBytes: MAX_CHAT_RESPONSE_BYTES,
+          timeoutMs: 10 * 60 * 1000,
+          signal: init?.signal ?? timeoutSignal,
+          blockedLoopbackPorts: blockedPorts,
+        });
+        return toPinnedResponse(pinned);
+      };
+      return await createRouter(provider.apiKey ?? "", pinnedTransport).postSerialized(serializedBody, timeoutSignal);
     }
     const headers: Record<string, string> = {
       "Content-Type": "application/json",

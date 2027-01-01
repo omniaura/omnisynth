@@ -17,6 +17,7 @@ import {
   fft,
   detectOnsets,
   filtered,
+  filteredRmsEnvelope,
   formatHz,
   formatTime,
   loudnessStats,
@@ -1063,25 +1064,18 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
     }
     // Stems that no longer sum to this mix (mastered, re-rendered or edited since) make stem
     // findings unreliable: the mix stays authoritative and the report says so.
-    const sum = channels.map((c, ch) => {
-      const out = new Float32Array(c.length);
-      for (const st of stems) {
-        const src = st.channels[ch] ?? st.channels[0];
-        for (let i = 0; i < src.length && i < out.length; i += 4) {
-          out[i] = clampFiniteSample(out[i] + clampFiniteSample(src[i]));
-        }
-      }
-      return out;
-    });
     let xy = 0;
     let xx = 0;
     let yy = 0;
     for (let ch = 0; ch < channels.length; ch++) {
       const a = channels[ch];
-      const b = sum[ch];
       for (let i = 0; i < a.length; i += 4) {
         const av = clampFiniteSample(a[i]);
-        const bv = clampFiniteSample(b[i]);
+        let bv = 0;
+        for (const st of stems) {
+          const src = st.channels[ch] ?? st.channels[0];
+          if (i < src.length) bv = clampFiniteSample(bv + clampFiniteSample(src[i]));
+        }
         xy += av * bv;
         xx += av * av;
         yy += bv * bv;
@@ -1328,7 +1322,8 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
   let phone: MixcheckReport["phone"];
   {
     const p = phoneProfile(profileId);
-    const surv = bandSurvival(channels, sr, p);
+    const phoneMono = phoneLinear([m], sr, p)[0];
+    const surv = bandSurvival([m], sr, p, [phoneMono]);
     const lowShare = surv.bands[0].inputShare + surv.bands[1].inputShare;
     const lowKept = lowShare > 0 ? (surv.bands[0].kept * surv.bands[0].inputShare + surv.bands[1].kept * surv.bands[1].inputShare) / lowShare : 1;
     phone = { profile: p.id, bands: surv.bands, energyKept: surv.totalKept };
@@ -1353,10 +1348,10 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
     // heard only through its beater/click and upper harmonics, mostly 1–4 kHz. Two measures at
     // each kick: the rise of the phone mix in 1–4 kHz (and in 300 Hz–1 kHz for body), and, with
     // a drum stem, the kick transient's level against the whole phone mix in 1–4 kHz.
-    const phoneMono = mono(phoneLinear(channels, sr, p));
-    const band = (x: Float32Array, lo: number, hi: number) => filtered(x, [...butterworth("highpass", lo, sr, 4), ...butterworth("lowpass", hi, sr, 4)]);
-    const clickEnv = rmsEnvelope(band(phoneMono, 1000, 4000), sr, 5, 10);
-    const bodyEnv = rmsEnvelope(band(phoneMono, 300, 1000), sr, 5, 10);
+    const bandEnv = (x: Float32Array, lo: number, hi: number) =>
+      filteredRmsEnvelope(x, [...butterworth("highpass", lo, sr, 4), ...butterworth("lowpass", hi, sr, 4)], sr, 5, 10);
+    const clickEnv = bandEnv(phoneMono, 1000, 4000);
+    const bodyEnv = bandEnv(phoneMono, 300, 1000);
     // The verdict comes from the mix (low-band hits in the mix); a kick stem adds the kick-only ratio.
     const kickSrc = lowEnd.kickStem ? stems.find((s) => s.name === lowEnd.kickStem) : undefined;
     const kickTimes = lowOnsets.map((o) => o.t);
@@ -1384,7 +1379,7 @@ export function mixcheck(mix: AudioInput, opts: MixcheckOptions = {}): MixcheckR
       let kickToMixDb: number | undefined;
       if (kickSrc && stemKickTimes.length > 0) {
         // Kick-only signal: the drum stem's hits that start in the low band, 1–4 kHz through the phone, 30 ms after each kick.
-        const kEnv = rmsEnvelope(band(mono(phoneLinear(kickSrc.channels, sr, p)), 1000, 4000), sr, 5, 10);
+        const kEnv = bandEnv(phoneLinear([mono(kickSrc.channels)], sr, p)[0], 1000, 4000);
         kickToMixDb = round(median(stemKickTimes.map((t0) => {
           const k = peakAfter(kEnv, t0);
           const mx = peakAfter(clickEnv, t0);

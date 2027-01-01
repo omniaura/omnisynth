@@ -694,6 +694,16 @@ export class AudioDeck {
     this.host.changed();
   }
 
+  /** Discard any active recording and purge all in-memory takes (including unsaved takes) and pass IDs on studio sign-out/eviction. */
+  purge(): void {
+    this.discardRecording();
+    this.takes.clear();
+    this.unsaved.clear();
+    this.missing.clear();
+    this.handled.clear();
+    this.load([]);
+  }
+
   /** Whether this session already took care of a stored recording, or still is. */
   handles(id: string): boolean { return this.handled.has(id); }
 

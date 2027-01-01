@@ -245,7 +245,7 @@ export const store = createRoot(() => {
       cancelAnimationFrame(stepFrame);
       stepFrame = 0;
     }
-    engine.clear();
+    engine.clear({ purgeUnsavedTakes: true });
     batch(() => {
       promptRevision++;
       setPrompt("");

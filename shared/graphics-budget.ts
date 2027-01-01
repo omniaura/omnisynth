@@ -10977,19 +10977,19 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
   };
 
-  const classifyBlobHead = (
+  const classifyBlobNeeds = (
     headBytes: Uint8Array,
-    mimeType: string,
-  ): "safe" | "svg" | "raster" | "css" => {
-    const lowerMime = _ReflectApply(_StringToLowerCase, _ReflectApply(_StringTrim, mimeType, []), []) as string;
-    const isSvgOrXml = isXmlMimeType(lowerMime);
+    normalizedMime: string,
+  ): { needsCss: boolean; needsEmptyMimeCss: boolean; needsSvg: boolean; needsRaster: boolean } => {
+    const isSvgOrXml = isXmlMimeType(normalizedMime);
     const isNonSvgImageMime =
-      (_ReflectApply(_StringStartsWith, lowerMime, ["image/"]) as boolean) && !isSvgOrXml;
-    if (isRasterImageSignature(headBytes)) return "raster";
-    if (isSvgOrXml || looksLikeSvgOrXml(headBytes)) return "svg";
-    if (isCssMimeType(lowerMime)) return "css";
-    if (isNonSvgImageMime) return "raster";
-    return "safe";
+      (_ReflectApply(_StringStartsWith, normalizedMime, ["image/"]) as boolean) && !isSvgOrXml;
+    return {
+      needsCss: isCssMimeType(normalizedMime),
+      needsEmptyMimeCss: isEmptyOrInvalidMimeEssence(normalizedMime),
+      needsSvg: isSvgOrXml || looksLikeSvgOrXml(headBytes),
+      needsRaster: isRasterImageSignature(headBytes) || isNonSvgImageMime,
+    };
   };
 
   const nativeEolIsCrlf = (() => {
@@ -11184,30 +11184,12 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     const normalizedMime = normalizeBlobMimeType(mimeType);
     const headSlice =
       headLen < SVG_PROBE_BYTES ? (_ReflectApply(_u8Subarray, headBuf, [0, headLen]) as Uint8Array) : headBuf;
-    const headKind = classifyBlobHead(headSlice, normalizedMime);
-    if (headKind === "safe") {
-      if (isEmptyOrInvalidMimeEssence(normalizedMime)) {
-        if (totalBytes > MAX_SVG_INSPECT_BYTES) {
-          return { cleanParts, verdict: "blocked" };
-        }
-        let payloadBuf: Uint8Array;
-        if (byteViews.length === 1) {
-          payloadBuf = byteViews[0];
-        } else {
-          payloadBuf = new _Uint8Array(totalBytes);
-          let off = 0;
-          for (let i = 0; i < byteViews.length; i++) {
-            const v = byteViews[i];
-            _ReflectApply(_u8Set, payloadBuf, [v, off]);
-            off += v.byteLength;
-          }
-        }
-        const emptyCssCheck = inspectEmptyMimeCssCandidate(payloadBuf, normalizedMime);
-        return { cleanParts, verdict: emptyCssCheck.ok ? "safe" : "blocked" };
-      }
+    const needs = classifyBlobNeeds(headSlice, normalizedMime);
+    const needsFullPayload = needs.needsCss || needs.needsEmptyMimeCss || needs.needsSvg;
+    if (!needsFullPayload && !needs.needsRaster) {
       return { cleanParts, verdict: "safe" };
     }
-    if (headKind === "svg" || headKind === "css") {
+    if (needsFullPayload) {
       if (totalBytes > MAX_SVG_INSPECT_BYTES) {
         return { cleanParts, verdict: "blocked" };
       }
@@ -11223,8 +11205,19 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           off += v.byteLength;
         }
       }
-      const check = headKind === "css" ? inspectCssBlobPayload(payloadBuf, mimeType) : inspectSvgPayload(payloadBuf, mimeType);
-      return { cleanParts, verdict: check.ok ? "safe" : "blocked" };
+      if (needs.needsCss && !inspectCssBlobPayload(payloadBuf, normalizedMime).ok) {
+        return { cleanParts, verdict: "blocked" };
+      }
+      if (needs.needsEmptyMimeCss && !inspectEmptyMimeCssCandidate(payloadBuf, normalizedMime).ok) {
+        return { cleanParts, verdict: "blocked" };
+      }
+      if (needs.needsSvg && !inspectSvgPayload(payloadBuf, normalizedMime).ok) {
+        return { cleanParts, verdict: "blocked" };
+      }
+      if (needs.needsRaster && (totalBytes > MAX_IMAGE_BLOB_BYTES || !isRasterBytesWithinLimit(payloadBuf, false).ok)) {
+        return { cleanParts, verdict: "blocked" };
+      }
+      return { cleanParts, verdict: "safe" };
     }
     if (totalBytes > MAX_IMAGE_BLOB_BYTES) {
       return { cleanParts, verdict: "blocked" };
@@ -11475,32 +11468,13 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             (headAb: ArrayBuffer) => {
               if (!isAsyncEpochCurrent(ownerEpoch)) return undefined as unknown as Blob;
               const headBytes = new _Uint8Array(headAb);
-              const headKind = classifyBlobHead(headBytes, mime);
-              if (headKind === "safe") {
-                if (isEmptyOrInvalidMimeEssence(mime)) {
-                  if (sz > MAX_SVG_INSPECT_BYTES) {
-                    _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
-                    return b;
-                  }
-                  const fullP = readBoundedBlobForInspect(b, MAX_SVG_INSPECT_BYTES, label);
-                  return safePromiseThen(
-                    fullP,
-                    (fullBytes: Uint8Array) => {
-                      if (!isAsyncEpochCurrent(ownerEpoch)) return undefined as unknown as Blob;
-                      const check = inspectEmptyMimeCssCandidate(fullBytes, mime);
-                      applyBlobVerdict(b, check.ok ? "safe" : "blocked");
-                      return b;
-                    },
-                    () => {
-                      _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
-                      return isAsyncEpochCurrent(ownerEpoch) ? b : (undefined as unknown as Blob);
-                    },
-                  ) as Promise<Blob>;
-                }
+              const needs = classifyBlobNeeds(headBytes, mime);
+              const needsFullPayload = needs.needsCss || needs.needsEmptyMimeCss || needs.needsSvg;
+              if (!needsFullPayload && !needs.needsRaster) {
                 _ReflectApply(_WeakSetAdd, blobRasterSafe, [b]);
                 return b;
               }
-              if (headKind === "svg" || headKind === "css") {
+              if (needsFullPayload) {
                 if (sz > MAX_SVG_INSPECT_BYTES) {
                   _ReflectApply(_WeakSetAdd, blobRasterBlocked, [b]);
                   return b;
@@ -11510,8 +11484,14 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
                   fullP,
                   (fullBytes: Uint8Array) => {
                     if (!isAsyncEpochCurrent(ownerEpoch)) return undefined as unknown as Blob;
-                    const check = headKind === "css" ? inspectCssBlobPayload(fullBytes, mime) : inspectSvgPayload(fullBytes, mime);
-                    applyBlobVerdict(b, check.ok ? "safe" : "blocked");
+                    let ok = true;
+                    if (needs.needsCss && !inspectCssBlobPayload(fullBytes, mime).ok) ok = false;
+                    if (ok && needs.needsEmptyMimeCss && !inspectEmptyMimeCssCandidate(fullBytes, mime).ok) ok = false;
+                    if (ok && needs.needsSvg && !inspectSvgPayload(fullBytes, mime).ok) ok = false;
+                    if (ok && needs.needsRaster && (sz > MAX_IMAGE_BLOB_BYTES || !isRasterBytesWithinLimit(fullBytes, false).ok)) {
+                      ok = false;
+                    }
+                    applyBlobVerdict(b, ok ? "safe" : "blocked");
                     return b;
                   },
                   () => {

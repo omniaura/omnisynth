@@ -677,7 +677,18 @@ export async function resetStrudelDraft(): Promise<void> {
 export const strudel = { code, selected, status, captureProject, restoreProject, resumeAfterHistory, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, pause: pauseAll, reset: resetStrudelDraft, play: playSelected, select: selectEngine, isUntrustedDraft: () => untrustedDraft };
 
 onStudioClear(() => {
-  void stopStrudel().catch(() => {});
+  runningScore = "";
+  suspendedSince = null;
+  showTap(false);
+  setEvaluating(false);
+  if (frame) {
+    resetFrame(frame, revision, new Error("Studio session cleared."), true);
+  } else {
+    removeListener();
+    frameToken = null;
+    ready = null;
+  }
+  revision++;
   setCodeSignal(DEFAULT_STRUDEL);
   setOverride(undefined);
   setSourceTempo(undefined);

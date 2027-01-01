@@ -14,7 +14,7 @@ import { errorMessage } from "../shared/errors";
 import type { Attachment, ChatRequest, ProviderId } from "../shared/ipc";
 import { IPC } from "../shared/ipc";
 import { sanitizeAttachmentMime, sanitizeCliBlock, sanitizeCliText } from "../shared/sanitize";
-import { detectProviders } from "./providers";
+import { detectProviders, setProviderBlockedLoopbackPorts } from "./providers";
 import { agentProviders, allowAgentsInQa, cancelAgent, cancelAllAgents, listAgents, removeAgent, saveAgent, setAgentBlockedLoopbackPorts, startAgent } from "./agents";
 import { formatAgentApprovalDetail } from "./agent-runner";
 import { DRIVER_INFO, isAgentInstanceId, isValidAgentModel, type AgentInstance, type AgentRunRequest } from "../shared/agents";
@@ -665,6 +665,7 @@ function registerIpc(): void {
   setAgentBlockedLoopbackPorts(blockedPortsProvider);
   setDittoBlockedLoopbackPorts(blockedPortsProvider);
   setArtifactBlockedLoopbackPorts(blockedPortsProvider);
+  setProviderBlockedLoopbackPorts(blockedPortsProvider);
   ipcMain.on(IPC.updateStatus, (event) => {
     if (isMainFrameSender(event)) event.reply(IPC.updateStatus, updateLabel);
   });

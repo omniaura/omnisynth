@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import * as Tone from "tone";
 import { AudioDeck, isValidStoredTake, type DeckHost, type RecordingKeeper } from "./audio-deck";
+import { closeTakesDb } from "./takes";
 import type { CapturedBlock, Input } from "./recorder";
 import type { UnfinishedPass } from "./unfinished";
 
@@ -523,5 +524,72 @@ test("AudioDeck.discardRecording cancels pending openMicrophone start, stops pla
     } finally {
       ctx.createBuffer = origCreateBuffer;
     }
+  }
+});
+
+test("AudioDeck.purge() clears unsaved voice takes and handled pass IDs that load([]) preserves", async () => {
+  const host = createFakeHost();
+  const mic = createFakeInput();
+  const samples = new Int16Array(4_800).fill(2048);
+  mic.handle.finish = () => ({
+    sampleRate: 48_000,
+    start: 0,
+    inputLatency: 0,
+    samples,
+    truncated: false,
+  });
+
+  const ctx = Tone.getContext() as unknown as { createBuffer: (c: number, len: number, sr: number) => unknown };
+  const origCreateBuffer = ctx.createBuffer;
+  const origIdb = (globalThis as { indexedDB?: unknown }).indexedDB;
+  ctx.createBuffer = (_c: number, len: number) => {
+    const data = new Float32Array(len);
+    return { getChannelData: () => data, duration: len / 48_000, sampleRate: 48_000, length: len };
+  };
+  // Force saveTake() to fail so the recorded clip is kept in memory as an unsaved take.
+  closeTakesDb();
+  (globalThis as { indexedDB?: unknown }).indexedDB = {
+    open: () => {
+      const req: Record<string, unknown> = { error: new Error("quota exceeded") };
+      setTimeout(() => (req.onerror as () => void)());
+      return req;
+    },
+  };
+  try {
+    const deck = new AudioDeck(host, { openInput: async () => mic.handle });
+    const track = deck.add("Voice");
+    await deck.record(track.id, { countIn: 0 });
+    deck.onStop();
+    await new Promise((r) => setTimeout(r, 25));
+
+    assert.equal(deck.tracks[0].clips.length, 1, "clip should be placed in memory even when saveTake fails");
+    const takeId = deck.tracks[0].clips[0].take;
+    const priv = deck as unknown as {
+      takes: Map<string, unknown>;
+      unsaved: Set<string>;
+      missing: Set<string>;
+      handled: Set<string>;
+    };
+    priv.handled.add("pass-1");
+    assert.equal(priv.takes.has(takeId), true);
+    assert.equal(priv.unsaved.has(takeId), true);
+    assert.equal(deck.handles("pass-1"), true);
+
+    // Normal load([]) keeps unsaved takes for undo/redo.
+    deck.load([]);
+    assert.equal(priv.takes.has(takeId), true, "load([]) preserves unsaved takes for undo/redo");
+    assert.equal(priv.unsaved.has(takeId), true);
+
+    // purge() (called on irreversible studio sign-out/eviction) wipes all unsaved takes and pass IDs.
+    deck.purge();
+    assert.equal(priv.takes.size, 0, "purge() must clear takes map including unsaved takes");
+    assert.equal(priv.unsaved.size, 0, "purge() must clear unsaved set");
+    assert.equal(priv.missing.size, 0, "purge() must clear missing set");
+    assert.equal(priv.handled.size, 0, "purge() must clear handled pass IDs");
+    assert.equal(deck.handles("pass-1"), false);
+  } finally {
+    closeTakesDb();
+    ctx.createBuffer = origCreateBuffer;
+    (globalThis as { indexedDB?: unknown }).indexedDB = origIdb;
   }
 });

@@ -4,7 +4,7 @@
  * the measured mastering chain. The desktop export and `omnisynth master
  * song.omnisynth` both come through here, so they produce the same file.
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SongFile } from "../src/engine/engine.ts";
@@ -13,11 +13,11 @@ import { describeMaster, MASTER_CEILING_DB, MAX_MASTER_VOICES, masterParts, move
 import { masterLatency, RING_SECONDS, withEnding } from "../shared/song-ending.ts";
 import { decodeAudioFile, decodedPcmBytes, maxDecodedBytes } from "./analyze.ts";
 import { openRenderHost, type RenderHost } from "./browser.ts";
-import { applyGain, integratedLoudness, round } from "./dsp.ts";
+import { applyGain, clampFiniteSample, integratedLoudness, round } from "./dsp.ts";
 import { applyEq, master, normalizeForExport, type EqBand } from "./master.ts";
 import { applyFx } from "./mixchain.ts";
 import { renderInput, songLength, validateSong } from "./render.ts";
-import { butterworth, filtered, mono } from "./spectrum.ts";
+import { applyFiltersChunk, butterworth, createFilterState } from "./spectrum.ts";
 
 export interface Voice { id?: string; name: string; channels: Float32Array[] }
 
@@ -34,37 +34,76 @@ export interface SongMasterReport {
 }
 
 /**
- * Lift the start of every hit and leave its body alone: the gain follows how
- * far a fast envelope runs ahead of a slow one. Returns only what was added.
+ * Accumulate transient lift from `source` into `target` in place (O(1) extra memory).
+ * Supports `target === source` because each sample `i` is read before it is updated.
  */
-export function hitLift(channels: Float32Array[], sampleRate: number, amount: number): Float32Array[] {
+function addHitLiftInto(target: Float32Array[], source: Float32Array[], sampleRate: number, amount: number): void {
   const rise = (ms: number) => 1 - Math.exp(-1000 / (ms * sampleRate));
   const fastUp = rise(0.3), slowUp = rise(15), fall = rise(60), glide = rise(0.5);
-  const frames = channels[0]?.length ?? 0;
-  const out = channels.map(() => new Float32Array(frames));
+  const frames = Math.min(target[0]?.length ?? 0, source[0]?.length ?? 0);
   let fast = 0, slow = 0, gain = 0;
   for (let i = 0; i < frames; i++) {
     let level = 0;
-    for (const channel of channels) level = Math.max(level, Math.abs(channel[i]));
+    for (const channel of source) level = Math.max(level, Math.abs(channel[i]));
     fast += (level - fast) * (level > fast ? fastUp : fall);
     slow += (level - slow) * (level > slow ? slowUp : fall);
     const ahead = fast > 1e-4 ? 20 * Math.log10(fast / Math.max(slow, fast / 16)) : 0;
     // Up to 7 dB, reached smoothly so the change of gain is not a click of its own.
     gain += (10 ** (Math.min(7, ahead * 0.7) * Math.max(0, Math.min(1, amount)) / 20) - 1 - gain) * glide;
-    for (let c = 0; c < channels.length; c++) out[c][i] = channels[c][i] * gain;
+    for (let c = 0; c < target.length; c++) {
+      const from = source[c] ?? source[0];
+      if (from) target[c][i] += from[i] * gain;
+    }
   }
+}
+
+/**
+ * Lift the start of every hit and leave its body alone: the gain follows how
+ * far a fast envelope runs ahead of a slow one. Returns only what was added.
+ */
+export function hitLift(channels: Float32Array[], sampleRate: number, amount: number): Float32Array[] {
+  const frames = channels[0]?.length ?? 0;
+  const out = channels.map(() => new Float32Array(frames));
+  addHitLiftInto(out, channels, sampleRate, amount);
   return out;
+}
+
+function mixMonoChunk(channels: Float32Array[], start: number, len: number, out: Float32Array): void {
+  if (channels.length === 0 || len === 0) {
+    out.fill(0, 0, len);
+    return;
+  }
+  if (channels.length === 1) {
+    const c = channels[0];
+    for (let i = 0; i < len; i++) out[i] = clampFiniteSample(c[start + i]);
+    return;
+  }
+  const inv = 1 / channels.length;
+  for (let i = 0; i < len; i++) {
+    let sum = 0;
+    for (let ch = 0; ch < channels.length; ch++) sum += clampFiniteSample(channels[ch][start + i]);
+    out[i] = sum * inv;
+  }
 }
 
 /** How loud singing is against the music in the range where words live, only while someone sings. */
 export function vocalBalance(voice: Float32Array[], music: Float32Array[], sampleRate: number): number | null {
-  const band = [...butterworth("highpass", 300, sampleRate, 2), ...butterworth("lowpass", 5000, sampleRate, 2)];
-  const sung = filtered(mono(voice), band), played = filtered(mono(music), band);
+  const total = Math.min(voice[0]?.length ?? 0, music[0]?.length ?? 0);
   const block = Math.round(sampleRate * 0.4);
+  if (block <= 0 || total < block) return null;
+  const band = [...butterworth("highpass", 300, sampleRate, 2), ...butterworth("lowpass", 5000, sampleRate, 2)];
+  const voiceState = createFilterState(band);
+  const musicState = createFilterState(band);
+  const sung = new Float32Array(block);
+  const played = new Float32Array(block);
   const levels: Array<[number, number]> = [];
-  for (let from = 0; from + block <= Math.min(sung.length, played.length); from += block) {
+  for (let from = 0; from + block <= total; from += block) {
+    mixMonoChunk(voice, from, block, sung);
+    applyFiltersChunk(sung, band, voiceState, block);
+    mixMonoChunk(music, from, block, played);
+    applyFiltersChunk(played, band, musicState, block);
     let v = 0, m = 0;
-    for (let i = from; i < from + block; i++) { v += sung[i] ** 2; m += played[i] ** 2; }
+    for (let i = 0; i < block; i++) { v += sung[i] ** 2; m += played[i] ** 2; }
     levels.push([v / block, m / block]);
   }
   const loudest = levels.reduce((most, [v]) => Math.max(most, v), 0);
@@ -93,6 +132,15 @@ function fit(channels: Float32Array[], frames: number): Float32Array[] {
     if (from) out.set(from.subarray(0, frames));
     return out;
   });
+}
+
+function fitInto(target: Float32Array[], channels: Float32Array[], frames: number): void {
+  for (let side = 0; side < 2; side++) {
+    const out = target[side];
+    out.fill(0);
+    const from = channels[side] ?? channels[0];
+    if (from) out.set(from.subarray(0, frames));
+  }
 }
 
 function fadeEnd(channels: Float32Array[], sampleRate: number, seconds: number): void {
@@ -208,6 +256,7 @@ export async function masterSong(source: SongFile, options: SongMasterOptions): 
   const { song, hits, punch } = songForMaster(ended, settings);
   const parts = masterParts(source, voices);
   const scratch = mkdtempSync(join(tmpdir(), "omnisynth-master-"));
+  if (process.platform !== "win32") chmodSync(scratch, 0o700);
   let host: RenderHost | undefined;
   const render = async (what: SongFile, name: string, opts: { retain?: boolean } = {}): Promise<Float32Array[]> => {
     const retain = opts.retain ?? true;
@@ -228,7 +277,14 @@ export async function masterSong(source: SongFile, options: SongMasterOptions): 
       throw new Error(`This song is too big to master in one go: ${made.skippedVoices} notes would be missing${shown ? ` (${shown})` : ""}. Nothing was saved. Remove a reverb or a busy part, or shorten the song, then try again.`);
     }
     if (made.cache.failures.length) throw new Error("Some sounds in this song could not be loaded, so nothing was saved.");
-    const fitted = fit(decodeAudioFile(file, { mode: "normalize", maxBytes: remaining }).channels, frames);
+    const decoded = decodeAudioFile(file, { mode: "normalize", maxBytes: remaining }).channels;
+    let fitted: Float32Array[];
+    if (decoded.length === 2 && decoded[0].length === frames && decoded[1].length === frames) {
+      fitted = decoded;
+    } else {
+      reservePcm(decodedPcmBytes(decoded) + fittedStereoBytes);
+      fitted = fit(decoded, frames);
+    }
     if (retain) retainedPcmBytes += decodedPcmBytes(fitted);
     return fitted;
   };
@@ -250,19 +306,32 @@ export async function masterSong(source: SongFile, options: SongMasterOptions): 
     }
     if (hits) {
       log("sharpening the hits…");
-      addInto(mix, hitLift(await render(hits, "hits", { retain: false }), sampleRate, punch));
+      addHitLiftInto(mix, await render(hits, "hits", { retain: false }), sampleRate, punch);
     }
     let balance: number | undefined;
     if (voices.length) {
+      reservePcm(fittedStereoBytes);
       const all = fit([], frames);
+      retainedPcmBytes += decodedPcmBytes(all);
+      let sung: Float32Array[] | undefined;
       for (const voice of voices) {
         const move = moveFor(settings, { id: voice.id ?? voice.name, name: voice.name, group: "vocals" });
-        const sung = fit(voice.channels, frames);
+        if (!move.bright && !move.punch) {
+          addInto(all, voice.channels, move.gain ? 10 ** (move.gain / 20) : 1);
+          continue;
+        }
+        if (!sung) {
+          reservePcm(fittedStereoBytes);
+          sung = fit([], frames);
+          retainedPcmBytes += decodedPcmBytes(sung);
+        }
+        fitInto(sung, voice.channels, frames);
         if (move.bright) applyEq(sung, sampleRate, [{ type: "highshelf", hz: 4500, db: move.bright }]);
         if (move.gain) applyGain(sung, 10 ** (move.gain / 20));
-        if (move.punch) addInto(sung, hitLift(sung, sampleRate, move.punch));
+        if (move.punch) addHitLiftInto(sung, sung, sampleRate, move.punch);
         addInto(all, sung);
       }
+      if (sung) retainedPcmBytes -= decodedPcmBytes(sung);
       const measured = vocalBalance(all, mix, sampleRate);
       const asked = settings.parts.some((move) => move.gain && (move.part === "vocals" || voices.some((voice) => move.part === voice.id || move.part === voice.name)));
       let lift = 0;
@@ -274,6 +343,7 @@ export async function masterSong(source: SongFile, options: SongMasterOptions): 
         }
       }
       addInto(mix, all, 10 ** (lift / 20));
+      retainedPcmBytes -= decodedPcmBytes(all);
     }
     fadeEnd(mix, sampleRate, fade);
     if (!Number.isFinite(integratedLoudness(mix, sampleRate))) throw new Error("There is nothing to hear in this song.");

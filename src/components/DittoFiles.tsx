@@ -9,7 +9,7 @@ import { projectHistory } from "../lib/history";
 import { LOOP, PROJECT, names, loopSong, projectLoop, type Loop } from "../../shared/loops";
 import { editionLink, readProject } from "../../shared/project";
 import { producerUrl } from "../../shared/producer";
-import { studio } from "../lib/site";
+import { onStudioClear, studio } from "../lib/site";
 import { mayReplaceProject } from "../lib/songs";
 import { openListedProject } from "../lib/project-files";
 import "./DittoFiles.css";
@@ -44,6 +44,19 @@ export default function DittoFiles() {
     });
   }
   const [preview, setPreview] = createSignal<Loop>();
+  onCleanup(onStudioClear(() => {
+    revealLink = false;
+    if (dialog?.open) dialog.close();
+    setBusy(false);
+    setDisabled(false);
+    setConnected(false);
+    setPending(false);
+    setMessage("");
+    setItems([]);
+    setProfile("");
+    setLink("");
+    setPreview(undefined);
+  }));
   const title = () => (store.songName().trim() || "Untitled").slice(0, 80);
   async function refresh() {
     const state = await app.artifacts({ action: "status" });

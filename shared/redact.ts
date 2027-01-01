@@ -257,8 +257,12 @@ function redactPemPrivateKeys(text: string): string {
 }
 
 const SECRET_KV_NAMES =
-  "x-goog-api-key|x-api-key|x-auth-token|x-access-token|x-session-token|api[-_]?key|api[-_]?token|access[-_]?token|refresh[-_]?token|auth[-_]?token|id[-_]?token|session[-_]?token|oauth[-_]?token|client[-_]?secret|api[-_]?secret|secret[-_]?key|private[-_]?key|proxy[-_]?authorization|set[-_]?cookie|cookie|password|passwd";
+  "x-goog-api-key|x-api-key|x-auth-token|x-access-token|x-session-token|api[-_]?key|api[-_]?token|access[-_]?token|refresh[-_]?token|auth[-_]?token|id[-_]?token|session[-_]?token|session[-_]?id|oauth[-_]?token|client[-_]?secret|api[-_]?secret|secret[-_]?key|private[-_]?key|proxy[-_]?authorization|set[-_]?cookie|cookie|password|passwd";
 const SECRET_KV_DQ_RE = new RegExp(`(["']?)\\b(${SECRET_KV_NAMES})\\1\\s*([:=])\\s*"(?:\\\\.|[^"\\\\\\r\\n]){4,}"`, "gi");
+const SECRET_KV_ESCAPED_DQ_RE = new RegExp(
+  `(\\\\")\\b(${SECRET_KV_NAMES})\\\\"\\s*([:=])\\s*\\\\"(?:[^"\\\\\\r\\n]|\\\\(?!")){4,}\\\\"`,
+  "gi",
+);
 const SECRET_KV_SQ_RE = new RegExp(`(["']?)\\b(${SECRET_KV_NAMES})\\1\\s*([:=])\\s*'(?:\\\\.|[^'\\\\\\r\\n]){4,}'`, "gi");
 const SECRET_KV_UNQUOTED_RE = new RegExp(
   `(["']?)\\b(${SECRET_KV_NAMES})\\1\\s*([:=])\\s*[A-Za-z0-9._~+/:!@$%=-]{8,}`,
@@ -287,6 +291,10 @@ export function redactSecrets(text: string, ...keys: Array<string | undefined>):
   out = redactUrlUserinfo(out);
   return out
     .replace(
+      /\b((?:Proxy-)?Authorization\\"\s*[:=]\s*\\")((?:Bearer|Basic|Token|Api[-_]?Key|Digest)[ \t]+)(?:[^"\\\r\n]|\\(?!")){4,}\\"/gi,
+      '$1$2[redacted]\\"',
+    )
+    .replace(
       /\b((?:Proxy-)?Authorization["']?\s*[:=]\s*")((?:Bearer|Basic|Token|Api[-_]?Key|Digest)[ \t]+)(?:\\.|[^\s"\\\r\n])(?:\\.|[^"\\\r\n]){3,}"/gi,
       '$1$2[redacted]"',
     )
@@ -300,13 +308,18 @@ export function redactSecrets(text: string, ...keys: Array<string | undefined>):
       "$1[redacted]",
     )
     .replace(/(^|[\r\n])((?:Set-)?Cookie[ \t]*:[ \t]*)[^\r\n]{4,}/gi, "$1$2[redacted]")
+    .replace(
+      /\b((?:Set-)?Cookie[ \t]*:[ \t]*)(?!\[redacted\])[^=\s"'\r\n;,{}]+=[^\r\n"'{}]+/gi,
+      "$1[redacted]",
+    )
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/:=-]{8,}/gi, "$1 [redacted]")
     .replace(/\b(Token|Api[-_]?Key)\s+(?=[A-Za-z0-9._~+/:=-]*[\d_.:/+=])[A-Za-z0-9._~+/:=-]{8,}/gi, "$1 [redacted]")
+    .replace(SECRET_KV_ESCAPED_DQ_RE, '$1$2\\"$3\\"[redacted]\\"')
     .replace(SECRET_KV_DQ_RE, '$1$2$1$3 "[redacted]"')
     .replace(SECRET_KV_SQ_RE, "$1$2$1$3 '[redacted]'")
     .replace(SECRET_KV_UNQUOTED_RE, "$1$2$1$3 [redacted]")
     .replace(
-      /([?&](?:api[-_]?key|api_token|x-goog-api-key|access_token|refresh_token|auth_token|id_token|token|client_secret|secret|password|x-amz-signature|x-amz-security-token|x-amz-credential)=)[^&#\s"'<>]{8,}/gi,
+      /([?&](?:api[-_]?key|api_token|x-goog-api-key|access_token|refresh_token|auth_token|id_token|session[-_]?id|token|client_secret|secret|password|x-amz-signature|x-amz-security-token|x-amz-credential)=)[^&#\s"'<>]{8,}/gi,
       "$1[redacted]",
     )
     // For bare `key=` and `code=` query params, avoid corrupting musical keys (`?key=Am`, `?key=F-sharp-minor`)
@@ -331,7 +344,7 @@ export function redactSecrets(text: string, ...keys: Array<string | undefined>):
 }
 
 const SECRET_OBJECT_KEY_RE =
-  /^(?:x[-_]?goog[-_]?api[-_]?key|x[-_]?api[-_]?key|x[-_]?auth[-_]?token|x[-_]?access[-_]?token|x[-_]?session[-_]?token|api[-_]?key|api[-_]?token|access[-_]?token|refresh[-_]?token|auth[-_]?token|id[-_]?token|session[-_]?token|oauth[-_]?token|client[-_]?secret|api[-_]?secret|secret[-_]?key|private[-_]?key|proxy[-_]?authorization|authorization|set[-_]?cookie|cookie|password|passwd|secret|token)$/i;
+  /^(?:x[-_]?goog[-_]?api[-_]?key|x[-_]?api[-_]?key|x[-_]?auth[-_]?token|x[-_]?access[-_]?token|x[-_]?session[-_]?token|api[-_]?key|api[-_]?token|access[-_]?token|refresh[-_]?token|auth[-_]?token|id[-_]?token|session[-_]?token|session[-_]?id|oauth[-_]?token|client[-_]?secret|api[-_]?secret|secret[-_]?key|private[-_]?key|proxy[-_]?authorization|authorization|set[-_]?cookie|cookie|password|passwd|secret|token)$/i;
 
 /**
  * Recursively redact all string values and secret-named object keys inside a

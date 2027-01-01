@@ -3389,6 +3389,45 @@ export function hardenHydraRuntime(
     origGlslFnDesc && typeof origGlslFnDesc.value === "function"
       ? (origGlslFnDesc.value as (this: object, output?: unknown) => unknown)
       : null;
+  const origCompileFnDesc = glslSourceProto ? resolvePrototypeDataDescriptor(glslSourceProto, "compile") : null;
+  const origCompileFn =
+    origCompileFnDesc && typeof origCompileFnDesc.value === "function"
+      ? (origCompileFnDesc.value as (this: object, ...args: unknown[]) => unknown)
+      : null;
+  // Gate `GlslSource.prototype.glsl` and `GlslSource.prototype.compile` so untrusted sketches
+  // cannot bypass `guardedGlslOut`'s `snapshotSafeHydraGraph()`, compilation caps, trusted-transform
+  // checks, or lifecycle gates by calling `.glsl()` or `.compile()` directly.
+  let inHostGlslCompile = 0;
+  let activeHostCompileSnap: object | null = null;
+  const clearGeneratorCurrentFunctions = (receiver: object): void => {
+    if (generatorRec && typeof generatorRec === "object") {
+      currentFunctionsSlot = [];
+      try {
+        generatorRec.currentFunctions = [];
+      } catch {
+        /* ignore */
+      }
+    } else {
+      const synthRef = (receiver as { synth?: { currentFunctions?: unknown[] } }).synth;
+      if (synthRef && typeof synthRef === "object") synthRef.currentFunctions = [];
+    }
+  };
+  const guardedGlslFn = origGlslFn
+    ? function glsl(this: object, ...args: unknown[]) {
+        if (inHostGlslCompile <= 0 || this !== activeHostCompileSnap) {
+          throw new _TypeError("Hydra GlslSource.glsl() cannot be called directly in this sandboxed frame.");
+        }
+        return _ReflectApply(origGlslFn, this, args);
+      }
+    : null;
+  const guardedCompileFn = origCompileFn
+    ? function compile(this: object, ...args: unknown[]) {
+        if (inHostGlslCompile <= 0 || this !== activeHostCompileSnap) {
+          throw new _TypeError("Hydra GlslSource.compile() cannot be called directly in this sandboxed frame.");
+        }
+        return _ReflectApply(origCompileFn, this, args);
+      }
+    : null;
   const guardedGlslOut = origGlslOut
     ? function out(this: object, output?: unknown) {
         if (!inHostResetSketch) {
@@ -3465,20 +3504,21 @@ export function hardenHydraRuntime(
           // Compile passes on the getter-free snapshot BEFORE arming `allowedOutputTarget` so
           // hostile getters on `this` cannot swap in an exponential DAG (TOCTOU), inject unwrapped
           // callbacks, or call `o0.render(...)` directly during compilation.
-          // Propagate compilation and validation failures to hydra/main.ts so evaluate() reports `{ ok: false }`.
-          const passes = _ReflectApply(origGlslFn, snap, [target]);
+          // Clear `currentFunctions` both before and after compilation (including on throw) so
+          // pre-populated untrusted entries are never visible during compilation or left behind.
+          clearGeneratorCurrentFunctions(this);
+          const prevCompileSnap = activeHostCompileSnap;
+          activeHostCompileSnap = snap;
+          inHostGlslCompile++;
+          let passes: unknown;
+          try {
+            passes = _ReflectApply(origGlslFn, snap, [target]);
+          } finally {
+            inHostGlslCompile--;
+            activeHostCompileSnap = prevCompileSnap;
+            clearGeneratorCurrentFunctions(this);
+          }
           if (_isArray(passes)) {
-            if (generatorRec && typeof generatorRec === "object") {
-              currentFunctionsSlot = [];
-              try {
-                generatorRec.currentFunctions = [];
-              } catch {
-                /* ignore */
-              }
-            } else {
-              const synthRef = (this as { synth?: { currentFunctions?: unknown[] } }).synth;
-              if (synthRef && typeof synthRef === "object") synthRef.currentFunctions = [];
-            }
             const prevTarget = allowedOutputTarget;
             allowedOutputTarget = target;
             try {
@@ -3489,24 +3529,55 @@ export function hardenHydraRuntime(
             return;
           }
         }
+        clearGeneratorCurrentFunctions(this);
         const prevTarget = allowedOutputTarget;
+        const prevCompileSnap = activeHostCompileSnap;
         allowedOutputTarget = target;
+        activeHostCompileSnap = snap;
+        inHostGlslCompile++;
         try {
           return _ReflectApply(origGlslOut, snap, [target]);
         } finally {
+          inHostGlslCompile--;
+          activeHostCompileSnap = prevCompileSnap;
           allowedOutputTarget = prevTarget;
+          clearGeneratorCurrentFunctions(this);
         }
       }
     : null;
-  if (glslSourceProto && glslSourceProto !== Object.prototype && guardedGlslOut) {
-    const outDesc = _ObjectGetOwnPropertyDescriptor(glslSourceProto, "out");
-    if (!outDesc || outDesc.configurable !== false) {
-      _ObjectDefineProperty(glslSourceProto, "out", {
-        configurable: false,
-        writable: false,
-        enumerable: outDesc?.enumerable ?? false,
-        value: guardedGlslOut,
-      });
+  if (glslSourceProto && glslSourceProto !== Object.prototype) {
+    if (guardedGlslOut) {
+      const outDesc = _ObjectGetOwnPropertyDescriptor(glslSourceProto, "out");
+      if (!outDesc || outDesc.configurable !== false) {
+        _ObjectDefineProperty(glslSourceProto, "out", {
+          configurable: false,
+          writable: false,
+          enumerable: outDesc?.enumerable ?? false,
+          value: guardedGlslOut,
+        });
+      }
+    }
+    if (guardedGlslFn) {
+      const glslDesc = _ObjectGetOwnPropertyDescriptor(glslSourceProto, "glsl");
+      if (!glslDesc || glslDesc.configurable !== false) {
+        _ObjectDefineProperty(glslSourceProto, "glsl", {
+          configurable: false,
+          writable: false,
+          enumerable: glslDesc?.enumerable ?? false,
+          value: guardedGlslFn,
+        });
+      }
+    }
+    if (guardedCompileFn) {
+      const compileDesc = _ObjectGetOwnPropertyDescriptor(glslSourceProto, "compile");
+      if (!compileDesc || compileDesc.configurable !== false) {
+        _ObjectDefineProperty(glslSourceProto, "compile", {
+          configurable: false,
+          writable: false,
+          enumerable: compileDesc?.enumerable ?? false,
+          value: guardedCompileFn,
+        });
+      }
     }
   }
 

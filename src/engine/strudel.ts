@@ -68,9 +68,10 @@ const [evaluating, setEvaluating] = createSignal(false);
 // True while the active Strudel draft originated from an unexecuted external import
 // (Ditto Files, local `.omnisynth`, or share link), preventing Undo/Redo from auto-running it.
 // Persisted alongside `omnisynth.strudel.code` so large/unrecoverable sessions cannot drop it on restart.
-let untrustedDraft = storageGet(UNTRUSTED_DRAFT_KEY) === "1";
+// Stored as a SolidJS signal so Publish and Share warnings update reactively across project imports.
+const [untrustedDraft, setUntrustedDraftSignal] = createSignal(storageGet(UNTRUSTED_DRAFT_KEY) === "1");
 function setUntrustedDraft(value: boolean): void {
-  untrustedDraft = value;
+  setUntrustedDraftSignal(value);
   if (value) storageSet(UNTRUSTED_DRAFT_KEY, "1");
   else storageRemove(UNTRUSTED_DRAFT_KEY);
 }
@@ -491,7 +492,7 @@ function captureProject(): StrudelProject {
 }
 
 function captureHistorySnapshot(): StrudelHistorySnapshot {
-  return untrustedDraft ? { ...captureProject(), noAutoResume: true } : captureProject();
+  return untrustedDraft() ? { ...captureProject(), noAutoResume: true } : captureProject();
 }
 
 export function setStrudelCode(value: string, group?: object): void {
@@ -509,7 +510,7 @@ function recordProject(before: StrudelHistorySnapshot, group?: object, replay = 
 
 async function restoreProject(value: StrudelHistorySnapshot, replay = false): Promise<void> {
   const wasPlaying = engine.isPlaying || status().playing;
-  const session = replay && !value.noAutoResume && !untrustedDraft && value.selected && status().playing && !evaluating() && readStudio(value.code);
+  const session = replay && !value.noAutoResume && !untrustedDraft() && value.selected && status().playing && !evaluating() && readStudio(value.code);
   if (session && runningScore === dryScore(session) && JSON.stringify(value.tempo) === JSON.stringify(override())) {
     writeCode(value.code);
     writeOverride(readTempo(value.tempo));
@@ -723,7 +724,7 @@ export async function resetStrudelDraft(): Promise<void> {
   setUntrustedDraft(false);
   recordProject(before);
 }
-export const strudel = { code, selected, status, captureProject, restoreProject, resumeAfterHistory, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, pause: pauseAll, reset: resetStrudelDraft, play: playSelected, select: selectEngine, isUntrustedDraft: () => untrustedDraft };
+export const strudel = { code, selected, status, captureProject, restoreProject, resumeAfterHistory, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, pause: pauseAll, reset: resetStrudelDraft, play: playSelected, select: selectEngine, isUntrustedDraft: untrustedDraft };
 
 function cancelStrudelBootstrap(err: Error): void {
   const abortInit = cancelInit;

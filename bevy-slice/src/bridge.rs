@@ -313,19 +313,60 @@ pub struct Bridge {
     thread: Option<thread::JoinHandle<()>>,
 }
 
+fn has_disallowed_path_syntax(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if path
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|&b| b < 0x20 || b == 0x7f)
+        {
+            return true;
+        }
+    }
+    if let Some(s) = path.to_str() {
+        if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return true;
+        }
+        // Reject UNC (`\\server\share`, `//server/share`), verbatim (`\\?\...`), and device-namespace (`\\.\...`) prefixes.
+        if s.starts_with("\\\\") || s.starts_with("//") {
+            return true;
+        }
+        if cfg!(target_os = "windows") {
+            for seg in s.split(['\\', '/']) {
+                let trimmed = seg.trim_end_matches([' ', '.']);
+                if seg.trim_end_matches(' ') == ".."
+                    || (seg.len() >= 2 && trimmed.is_empty() && seg.contains(".."))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => return true,
+            #[cfg(windows)]
+            std::path::Component::Prefix(prefix) => {
+                if !matches!(prefix.kind(), std::path::Prefix::Disk(_)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn non_empty_absolute_path(val: Option<OsString>) -> Option<PathBuf> {
     let raw = val?;
     if raw.is_empty() {
         return None;
     }
     let path = PathBuf::from(raw);
-    if !path.is_absolute() {
-        return None;
-    }
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
+    if !path.is_absolute() || has_disallowed_path_syntax(&path) {
         return None;
     }
     Some(path)
@@ -386,6 +427,12 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
 /// Reject parent-directory traversal (`..`) and symlinked ancestor components along `path`
 /// (permitting macOS top-level OS links `/tmp`, `/var`, and `/etc` so `std::env::temp_dir()` works on macOS).
 pub(crate) fn reject_symlink_ancestors(path: &Path) -> std::io::Result<()> {
+    if has_disallowed_path_syntax(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing unsafe traversal, control-character, UNC, or device-namespace path",
+        ));
+    }
     let normalized = normalize_lexical_path(path);
     let mut cur = PathBuf::new();
     for component in normalized.components() {
@@ -430,10 +477,10 @@ pub(crate) fn reject_symlink_output_path(path: &Path) -> std::io::Result<()> {
 }
 
 fn create_private_dir(directory: &Path) -> std::io::Result<()> {
-    if !directory.is_absolute() {
+    if !directory.is_absolute() || has_disallowed_path_syntax(directory) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "Refusing relative bridge data directory",
+            "Refusing relative, traversal, UNC, or device-namespace bridge data directory",
         ));
     }
     let normalized = normalize_lexical_path(directory);
@@ -1710,5 +1757,34 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         let err_dot = create_private_dir(Path::new(".")).unwrap_err();
         assert_eq!(err_dot.kind(), std::io::ErrorKind::InvalidInput);
+
+        // UNC, verbatim UNC, device-namespace, and control-char paths must be rejected.
+        for unsafe_path in [
+            r"\\attacker\share\appdata",
+            r"\\?\UNC\attacker\share",
+            r"\\.\pipe\omnisynth",
+            "//attacker/share/appdata",
+            "/tmp/bad\npath",
+        ] {
+            assert!(
+                resolve_data_dir_from(
+                    Some(OsString::from(unsafe_path)),
+                    Some(OsString::from(unsafe_path)),
+                    Some(OsString::from(unsafe_path)),
+                )
+                .is_err(),
+                "resolve_data_dir_from must reject {unsafe_path:?}"
+            );
+            assert_eq!(
+                create_private_dir(Path::new(unsafe_path)).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput,
+                "create_private_dir must reject {unsafe_path:?}"
+            );
+            assert_eq!(
+                reject_symlink_ancestors(Path::new(unsafe_path)).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput,
+                "reject_symlink_ancestors must reject {unsafe_path:?}"
+            );
+        }
     }
 }

@@ -46,4 +46,57 @@ test("shouldRevealUntrustedStrudel blocks hidden untrusted Strudel playback in S
     "set_view must refuse hiding an untrusted Strudel draft behind visualizer view",
   );
   assert.match(orchestrateSrc, /EXTERNAL_JOB_BLOCKED_TOOLS\s*=\s*new Set\(\[[\s\S]*?"set_view"/, "external jobs must block set_view");
+  assert.match(projectsSrc, /<dialog\s+ref=\{dialog\}\s+onClose=\{\(\)\s*=>\s*setSharing\(false\)\}/, "Share dialog must reset sharing signal onClose");
+});
+
+test("strudel.isUntrustedDraft is a reactive SolidJS signal so Publish and Share unreviewed-code memos update across imports", async () => {
+  const strudelSrc = readFileSync(join(process.cwd(), "src", "engine", "strudel.ts"), "utf8");
+  assert.match(
+    strudelSrc,
+    /const\s+\[untrustedDraft,\s*setUntrustedDraftSignal\]\s*=\s*createSignal\(/,
+    "untrustedDraft must be stored in a SolidJS createSignal so Publish/Share warnings react to imports",
+  );
+  assert.match(
+    strudelSrc,
+    /isUntrustedDraft:\s*untrustedDraft\b/,
+    "strudel.isUntrustedDraft must expose the SolidJS signal accessor directly",
+  );
+
+  const { strudel } = await import("../engine/strudel");
+  assert.equal(strudel.isUntrustedDraft(), false);
+  await strudel.restoreProject({ code: 'note("c3").s("sawtooth")', selected: false, noAutoResume: true }, false);
+  assert.equal(strudel.isUntrustedDraft(), true);
+  await strudel.restoreProject({ code: 'note("c3")', selected: false, noAutoResume: false }, false);
+  assert.equal(strudel.isUntrustedDraft(), false);
+
+  // Under Bun, also verify live SolidJS browser-condition reactivity (node/bun default exports Solid's non-reactive SSR stub).
+  if (typeof (globalThis as { Bun?: unknown }).Bun !== "undefined") {
+    const { execFileSync } = await import("node:child_process");
+    const out = execFileSync(
+      process.execPath,
+      [
+        "--conditions=browser",
+        "-e",
+        [
+          'import { createMemo, createRoot } from "solid-js";',
+          'import { strudel } from "./src/engine/strudel.ts";',
+          'import { hasUnreviewedImportedCode } from "./src/lib/play-guard.ts";',
+          "let dispose, memo;",
+          "const seen = [];",
+          "createRoot((d) => { dispose = d; memo = createMemo(() => { const v = hasUnreviewedImportedCode({ visualsDraft: null, isUntrustedStrudelDraft: strudel.isUntrustedDraft() }); seen.push(v); return v; }); seen.push(memo()); });",
+          'await strudel.restoreProject({ code: "note(\\"c3\\")", selected: false, noAutoResume: true }, false);',
+          "const afterImport = memo();",
+          'await strudel.restoreProject({ code: "note(\\"c3\\")", selected: false, noAutoResume: false }, false);',
+          "const afterClear = memo();",
+          "dispose();",
+          "console.log(JSON.stringify({ afterImport, afterClear, seen }));",
+        ].join(" "),
+      ],
+      { cwd: process.cwd(), encoding: "utf8" },
+    );
+    const jsonLine = out.trim().split(/\r?\n/).at(-1) ?? "";
+    const parsed = JSON.parse(jsonLine) as { afterImport: boolean; afterClear: boolean; seen: boolean[] };
+    assert.equal(parsed.afterImport, true, "browser-condition SolidJS memo must flip to true on untrusted Strudel import");
+    assert.equal(parsed.afterClear, false, "browser-condition SolidJS memo must flip back to false when cleared");
+  }
 });

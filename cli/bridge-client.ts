@@ -6,10 +6,9 @@
  */
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { discoveryPath } from "../shared/bridge-discovery.ts";
-import { hasUnsafeSymlinkAncestor } from "../shared/ditto-cli-login.ts";
+import { hasUnsafeSymlinkAncestor, resolveAbsoluteEnvDir, resolveTrustedHomeDir } from "../shared/ditto-cli-login.ts";
 import { assertSafePathSegment } from "../shared/http.ts";
 import { redactSecrets, redactSecretsDeep } from "../shared/redact.ts";
 
@@ -43,10 +42,11 @@ export interface BridgeStatus {
 }
 
 function installedApp(): string | null {
+  const home = resolveTrustedHomeDir();
   const candidates = process.platform === "darwin"
-    ? ["/Applications/OmniSynth.app", `${process.env.HOME}/Applications/OmniSynth.app`]
+    ? ["/Applications/OmniSynth.app", join(home, "Applications", "OmniSynth.app")]
     : process.platform === "win32"
-      ? [join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "Programs", "omnisynth", "OmniSynth.exe")]
+      ? [join(resolveAbsoluteEnvDir(process.env.LOCALAPPDATA, "win32") || join(home, "AppData", "Local"), "Programs", "omnisynth", "OmniSynth.exe")]
       : [];
   return candidates.find((p) => existsSync(p)) ?? null;
 }

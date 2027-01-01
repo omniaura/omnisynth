@@ -1674,7 +1674,7 @@ describe("importSong validation", () => {
     const strudelSrc = readFileSync(resolve(process.cwd(), "src/engine/strudel.ts"), "utf8");
     const songsSrc = readFileSync(resolve(process.cwd(), "src/lib/songs.ts"), "utf8");
     assert.match(strudelSrc, /const UNTRUSTED_DRAFT_KEY = "omnisynth\.strudel\.untrusted";/);
-    assert.match(strudelSrc, /let untrustedDraft = storageGet\(UNTRUSTED_DRAFT_KEY\) === "1";/);
+    assert.match(strudelSrc, /const \[untrustedDraft, setUntrustedDraftSignal\] = createSignal\(storageGet\(UNTRUSTED_DRAFT_KEY\) === "1"\);/);
     assert.match(strudelSrc, /function setUntrustedDraft\(value: boolean\): void/);
     assert.match(strudelSrc, /function captureHistorySnapshot\(\): StrudelHistorySnapshot/);
     assert.match(strudelSrc, /const blockAutoResume = value\.noAutoResume === true;/);

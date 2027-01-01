@@ -73,7 +73,7 @@ export function ensureRenderPage(log: (m: string) => void = () => {}): Promise<v
 
 const MIME: Record<string, string> = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".json": "application/json", ".wasm": "application/wasm" };
 
-import { sanitizedChildEnv } from "./env.ts";
+import { resolvePlaywrightBrowsersPath, resolveSafeChromiumPath, sanitizedChildEnv } from "./env.ts";
 
 const BROWSER_PROXY_ENV_RE = /^(?:HTTP|HTTPS|ALL|NO|FTP|SOCKS)_PROXY$/i;
 
@@ -2442,7 +2442,7 @@ export interface HostOptions {
 }
 
 function chromiumPath(): string | undefined {
-  return process.env.OMNISYNTH_CHROMIUM || undefined;
+  return resolveSafeChromiumPath(process.env.OMNISYNTH_CHROMIUM);
 }
 
 const PLAYWRIGHT_BROWSER = "chromium-headless-shell";
@@ -2462,7 +2462,7 @@ export function playwrightChromium(): { version: string | null; revision: string
   const version = (JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")) as { version: string }).version;
   const browsers = (JSON.parse(readFileSync(join(pkg, "browsers.json"), "utf8")) as { browsers: Array<{ name: string; revision: string }> }).browsers;
   const revision = browsers.find((b) => b.name === PLAYWRIGHT_BROWSER)?.revision ?? null;
-  const env = process.env.PLAYWRIGHT_BROWSERS_PATH;
+  const env = resolvePlaywrightBrowsersPath(process.env.PLAYWRIGHT_BROWSERS_PATH);
   const trustedHome = resolveTrustedHomeDir();
   const base =
     env && env !== "0"
@@ -2538,7 +2538,7 @@ export function installPlaywrightChromium(log: (m: string) => void = (m) => proc
 
 /** Open a render host on the best renderer available to this runtime. */
 export async function openRenderHost(opts: HostOptions = {}): Promise<RenderHost> {
-  if (inElectronMain() && !process.env.OMNISYNTH_CHROMIUM) {
+  if (inElectronMain() && !chromiumPath()) {
     const { openElectronRenderHost } = await import("./electron-host.ts");
     return openElectronRenderHost(opts);
   }

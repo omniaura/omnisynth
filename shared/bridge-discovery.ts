@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { resolveTrustedHomeDir } from "./ditto-cli-login.ts";
+import { resolveAbsoluteEnvDir, resolveTrustedHomeDir } from "./ditto-cli-login.ts";
 
 /**
  * Canonical OS default profile directory where OmniSynth writes its bridge
@@ -24,7 +24,7 @@ export function defaultBridgeDir(platform: NodeJS.Platform = process.platform): 
 export function bridgeDir(overrideDir?: string): string {
   const explicit = typeof overrideDir === "string" ? overrideDir.trim() : "";
   if (explicit) return explicit;
-  const envDir = process.env.OMNISYNTH_QA_USER_DATA_DIR?.trim();
+  const envDir = resolveAbsoluteEnvDir(process.env.OMNISYNTH_QA_USER_DATA_DIR?.trim());
   if (envDir) return envDir;
   return defaultBridgeDir();
 }

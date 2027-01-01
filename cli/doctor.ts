@@ -6,7 +6,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { PAGE_OUT, ROOT, inElectronMain, playwrightChromium } from "./browser.ts";
-import { resolveTrustedCliBinary } from "./env.ts";
+import { resolveSafeChromiumPath, resolveTrustedCliBinary } from "./env.ts";
 import { cacheDir } from "./samples.ts";
 
 export interface DoctorReport {
@@ -43,8 +43,12 @@ export function doctorReport(version: string): DoctorReport {
   const source = existsSync(join(ROOT, "cli", "render-page"));
   if (!built && !source) problems.push(`render page missing at ${PAGE_OUT}`);
   let renderer: DoctorReport["renderer"];
-  const custom = process.env.OMNISYNTH_CHROMIUM;
-  if (custom) {
+  const rawCustom = process.env.OMNISYNTH_CHROMIUM;
+  const custom = resolveSafeChromiumPath(rawCustom);
+  if (rawCustom && !custom) {
+    renderer = { kind: "custom", path: rawCustom, ready: false };
+    problems.push("OMNISYNTH_CHROMIUM must be an absolute local path without traversal");
+  } else if (custom) {
     renderer = { kind: "custom", path: custom, ready: existsSync(custom) };
     if (!renderer.ready) problems.push(`OMNISYNTH_CHROMIUM points at a missing file: ${custom}`);
   } else if (electron) {

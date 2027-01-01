@@ -31,8 +31,11 @@ export default function ProjectFiles(props: { view: "open" | "versions" | null; 
   const [error, setError] = createSignal("");
 
   let shown = 0;
+  let sessionGen = 0;
+  const activeSession = (session: number) => session === sessionGen && (!studio || mayPersistLocal());
   const activeTurn = (turn: number) => turn === shown && (!studio || mayPersistLocal());
   function resetView() {
+    sessionGen++;
     shown++;
     if (dialog?.open) dialog.close();
     setProjects([]);
@@ -43,19 +46,20 @@ export default function ProjectFiles(props: { view: "open" | "versions" | null; 
     setError("");
     props.close();
   }
-  onCleanup(() => { shown++; });
+  onCleanup(() => { sessionGen++; shown++; });
   onCleanup(onStudioLeave(resetView));
   onCleanup(onStudioClear(resetView));
 
-  async function run(task: (turn: number) => Promise<unknown>) {
+  async function run(task: (turn: number, session: number) => Promise<unknown>) {
     if (busy() || projectHistory.busy()) return;
     const turn = shown;
+    const session = sessionGen;
     if (!activeTurn(turn)) return;
     setBusy(true);
     setError("");
-    try { await task(turn); }
+    try { await task(turn, session); }
     catch (reason) { if (activeTurn(turn)) setError(plain(reason)); }
-    finally { if (turn === shown) setBusy(false); }
+    finally { if (session === sessionGen) setBusy(false); }
   }
   createEffect(on(() => props.view, (view) => {
     // The menu can switch lists while one is loading. Only the latest may fill the dialog.
@@ -77,10 +81,10 @@ export default function ProjectFiles(props: { view: "open" | "versions" | null; 
     };
     void load().catch((reason) => { if (activeTurn(turn)) setError(plain(reason)); }).finally(() => { if (turn === shown) setLoading(false); });
   }));
-  const replace = (open: () => Promise<unknown>) => run(async (turn) => {
+  const replace = (open: () => Promise<unknown>) => run(async (turn, session) => {
     if (!(await mayReplaceProject()) || !activeTurn(turn)) return;
     await open();
-    if (activeTurn(turn)) props.close();
+    if (activeSession(session)) props.close();
   });
 
   return <dialog ref={dialog} class="project-files" data-testid="project-files" onClose={() => { if (!dialog.open) props.close(); }} onKeyDown={(event) => event.stopPropagation()}>
@@ -107,7 +111,7 @@ export default function ProjectFiles(props: { view: "open" | "versions" | null; 
       <p>OmniSynth keeps these while it saves “{store.songName()}”. Going back to one can be undone.</p>
       <ul>
         <For each={versions()}>{(item) => <li>
-          <button disabled={busy()} onClick={() => void run(async (turn) => { await restoreVersion(item.version); if (!activeTurn(turn)) return; props.close(); store.showToast(`Back to the version from ${when(item.savedAt)}`); })}>
+          <button disabled={busy()} onClick={() => void run(async (_turn, session) => { await restoreVersion(item.version); if (!activeSession(session)) return; props.close(); store.showToast(`Back to the version from ${when(item.savedAt)}`); })}>
             <strong>{when(item.savedAt)}{item.version === "unsaved" ? " · could not be saved to the file" : ""}</strong><small>{item.name} · {parts(item.tracks)}</small>
           </button>
         </li>}</For>
@@ -116,7 +120,7 @@ export default function ProjectFiles(props: { view: "open" | "versions" | null; 
     </Show>
     <Show when={error()}><p class="error" role="alert">{error()}</p></Show>
     <footer>
-      <Show when={props.view === "open"}><button disabled={busy()} onClick={() => void run(async (turn) => { if (await importSongFile() && activeTurn(turn)) props.close(); })}>Choose a file…</button></Show>
+      <Show when={props.view === "open"}><button disabled={busy()} onClick={() => void run(async (_turn, session) => { if (await importSongFile() && activeSession(session)) props.close(); })}>Choose a file…</button></Show>
       <button onClick={() => props.close()}>Close</button>
     </footer>
   </dialog>;

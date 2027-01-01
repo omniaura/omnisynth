@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -271,6 +271,16 @@ test("project-store coalesces pending saves, bounds pending distinct projects/by
     assert.equal(list3[0].name, "Heavy Version");
     assert.equal(list3[5].name, "Heavy Version");
     assert.ok(performance.now() - t0 < 200, "fully cached versions() scan must be fast");
+
+    // Rewriting a version file with different same-length JSON while preserving mtime must invalidate cache via ctimeNs/ino.
+    const targetVerFile = join(verDir, `${list3[0].version}.omnisynth`);
+    const origStat = lstatSync(targetVerFile);
+    const updatedVer = makeSong("Fresh Version", "C".repeat(14 * 1024 * 1024));
+    assert.equal(Buffer.byteLength(updatedVer), Buffer.byteLength(bigVer));
+    writeFileSync(targetVerFile, updatedVer);
+    utimesSync(targetVerFile, origStat.atime, origStat.mtime);
+    const listAfterRewrite = store.versions(verId);
+    assert.equal(listAfterRewrite[0].name, "Fresh Version", "same-size rewrite with preserved mtime must not return stale cached name");
 
     // 5. list() does not grow records unboundedly beyond MAX_RECORDS (1000) across rotating project files.
     const rotRoot = mkdtempSync(join(tmpdir(), "omnisynth-sec-list-"));

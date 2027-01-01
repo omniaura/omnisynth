@@ -157,7 +157,10 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
   let activeSaveId: string | null = null;
   let draining = false;
   let sequence = 0;
-  const versionMetaCache = new Map<string, { mtimeMs: number; size: number; name: string; tracks: number }>();
+  const versionMetaCache = new Map<
+    string,
+    { dev: bigint; ino: bigint; ctimeNs: bigint; mtimeNs: bigint; size: bigint; name: string; tracks: number }
+  >();
 
   try {
     const saved: unknown = JSON.parse(readRegularFileBounded(registry, 4 * 1024 * 1024, { noFollow: true, noFollowAncestors: true }).toString("utf8"));
@@ -261,6 +264,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     return dir;
   }
   function removeVersionFileSafe(id: string, name: string): void {
+    versionMetaCache.delete(`${id}:${name}`);
     try {
       const dir = assertSafeVersionsDir(id, false);
       const target = join(dir, name + EXTENSION);
@@ -280,6 +284,7 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     return readRegularFileBounded(join(dir, version + EXTENSION), maxBytes, { noFollow: true, noFollowAncestors: true }).toString("utf8");
   };
   function writeVersionFile(id: string, version: string, json: string) {
+    versionMetaCache.delete(`${id}:${version}`);
     const dir = assertSafeVersionsDir(id, true);
     writeOutputFileAtomic(join(dir, version + EXTENSION), json, { mode: 0o600, baseDir: options.dataDir });
   }
@@ -732,19 +737,27 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
       const add = (dir: string, version: string, savedAt: number) => {
         try {
           const filePath = join(dir, version + EXTENSION);
-          const st = lstatSync(filePath);
-          if (st.isSymbolicLink() || !st.isFile() || st.size > maxBytes) return;
+          const st = lstatSync(filePath, { bigint: true });
+          const sizeBytes = Number(st.size);
+          if (st.isSymbolicLink() || !st.isFile() || sizeBytes > maxBytes) return;
           const cacheKey = `${id}:${version}`;
           const cached = versionMetaCache.get(cacheKey);
-          if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+          if (
+            cached &&
+            cached.dev === st.dev &&
+            cached.ino === st.ino &&
+            cached.ctimeNs === st.ctimeNs &&
+            cached.mtimeNs === st.mtimeNs &&
+            cached.size === st.size
+          ) {
             found.push({ version, savedAt, name: cached.name, tracks: cached.tracks });
             return;
           }
-          if (scannedBytes + st.size > MAX_VERSIONS_SCAN_BYTES) {
+          if (scannedBytes + sizeBytes > MAX_VERSIONS_SCAN_BYTES) {
             found.push({ version, savedAt, name: "Untitled", tracks: 0 });
             return;
           }
-          scannedBytes += st.size;
+          scannedBytes += sizeBytes;
           const project = readProject(readVersionFile(id, version));
           const name = typeof project.name === "string" ? project.name.slice(0, 200) : "Untitled";
           const tracks = project.tracks.length + (project.audioTracks?.length ?? 0);
@@ -752,7 +765,15 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
             const oldestKey = versionMetaCache.keys().next().value;
             if (oldestKey !== undefined) versionMetaCache.delete(oldestKey);
           }
-          versionMetaCache.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, name, tracks });
+          versionMetaCache.set(cacheKey, {
+            dev: st.dev,
+            ino: st.ino,
+            ctimeNs: st.ctimeNs,
+            mtimeNs: st.mtimeNs,
+            size: st.size,
+            name,
+            tracks,
+          });
           found.push({ version, savedAt, name, tracks });
         } catch { /* Skip a version that can't be read. */ }
       };

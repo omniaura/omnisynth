@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { estimateEncodedAudioSamples } from "../../shared/audio-budget.ts";
 import { sanitizeStrudelHapValue } from "../../shared/strudel-sandbox.ts";
 import { REUSED_FRAME_BLOCKED_OBSERVERS } from "../../shared/frame-sandbox.ts";
@@ -256,9 +255,15 @@ test("REUSED_FRAME_BLOCKED_OBSERVERS and sandbox lock down ScrollTimeline, ViewT
   // Exercise installUntrustedFrameSandbox live in an isolated child process against mock
   // Animation / CSSAnimation / CSSTransition / AnimationTimeline / DocumentTimeline /
   // ScrollTimeline / ViewTimeline globals.
-  const frameSandboxPath = fileURLToPath(new URL("../../shared/frame-sandbox.ts", import.meta.url));
+  const frameSandboxUrl = new URL("../../shared/frame-sandbox.ts", import.meta.url).href;
   const probeScript = `
     import assert from "node:assert/strict";
+    // Let Node 22's lazy undici llhttp WebAssembly initialization settle before
+    // installUntrustedFrameSandbox() deletes globalThis.WebAssembly.
+    if (typeof fetch === "function") {
+      try { await fetch("http://127.0.0.1:1", { signal: AbortSignal.timeout(50) }); } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 50));
     class MockAnimationTimeline { play() { return "native-play"; } }
     class MockDocumentTimeline extends MockAnimationTimeline {}
     class MockScrollTimeline extends MockAnimationTimeline {}
@@ -290,7 +295,7 @@ test("REUSED_FRAME_BLOCKED_OBSERVERS and sandbox lock down ScrollTimeline, ViewT
       CSSAnimation: MockCSSAnimation,
       CSSTransition: MockCSSTransition,
     });
-    const mod = await import(${JSON.stringify(frameSandboxPath)});
+    const mod = await import(${JSON.stringify(frameSandboxUrl)});
     mod.installUntrustedFrameSandbox({
       label: "test-sandbox",
       extraBlockedGlobals: [...mod.REUSED_FRAME_BLOCKED_OBSERVERS],

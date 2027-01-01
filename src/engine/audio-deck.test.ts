@@ -593,3 +593,28 @@ test("AudioDeck.purge() clears unsaved voice takes and handled pass IDs that loa
     (globalThis as { indexedDB?: unknown }).indexedDB = origIdb;
   }
 });
+
+test("AudioDeck.purge() forgets the active recording pass from keeper so recovery cannot resurrect it", async () => {
+  const host = createFakeHost();
+  const mic = createFakeInput();
+  const written: string[] = [];
+  const forgotten: string[] = [];
+  const deck = new AudioDeck(host, { openInput: async () => mic.handle });
+  deck.keeper = {
+    project: () => ({ id: "proj-1", name: "Song" }),
+    write: async (pass) => { written.push(pass.id); },
+    forget: (id) => { forgotten.push(id); },
+    interrupted: () => {},
+  };
+  const track = deck.add("Voice");
+  await deck.record(track.id, { countIn: 0 });
+  const activePassId = (deck as unknown as { pass: { id: string } | null }).pass?.id;
+  assert.ok(activePassId, "recording should have an active pass");
+  // Simulate persisted recovery chunks written before sign-out/eviction.
+  deck.closing();
+  assert.ok(written.includes(activePassId), "closing() should write active pass pieces to keeper");
+
+  deck.purge();
+  assert.equal(deck.state().recording, null, "purge() must end active recording");
+  assert.deepEqual(forgotten, [activePassId], "purge() must forget the active recording pass from keeper");
+});

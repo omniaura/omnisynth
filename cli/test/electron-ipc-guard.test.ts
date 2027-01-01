@@ -12922,7 +12922,7 @@ test("Pass 48: MP4 vide multi-entry stsd & tx3g VisualSampleEntry child scan, SV
       // and resetEpoch must cancel live animations via primordial Animation.prototype.cancel even if shadowed.
       let animFired = 0;
       let rpFired = 0;
-      liveAnim.cancel = () => {};
+      Object.defineProperty(liveAnim, "cancel", { value: () => {} });
       liveAnim.onfinish = () => { animFired++; };
       fakeRemote.onconnect = () => { rpFired++; };
       const wrappedAnimFn = finishHandler;

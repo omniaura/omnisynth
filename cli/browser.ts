@@ -242,18 +242,20 @@ export function initScript(seed: number): string {
       if (_isExtensible(fn)) _preventExtensions(fn);
     } catch {}
   };
-  const _sealBlockedProto = (proto) => {
+  const _sealBlockedProto = (proto, scrubConstructor = true) => {
     if (!proto || typeof proto !== "object") return;
-    const ctorDesc = _getOwnProp(proto, "constructor");
-    if (!ctorDesc || ctorDesc.configurable !== false) {
-      try {
-        _defineProperty(proto, "constructor", {
-          value: undefined,
-          writable: false,
-          configurable: false,
-          enumerable: false,
-        });
-      } catch {}
+    if (scrubConstructor) {
+      const ctorDesc = _getOwnProp(proto, "constructor");
+      if (!ctorDesc || ctorDesc.configurable !== false) {
+        try {
+          _defineProperty(proto, "constructor", {
+            value: undefined,
+            writable: false,
+            configurable: false,
+            enumerable: false,
+          });
+        } catch {}
+      }
     }
     const keys = _reflectOwnKeys(proto);
     for (let i = 0; i < keys.length; i++) {
@@ -420,6 +422,30 @@ export function initScript(seed: number): string {
       const hlIterProto = hlIter && typeof hlIter === "object" ? Object.getPrototypeOf(hlIter) : null;
       if (hlIterProto && hlIterProto !== Object.prototype) {
         _sealBlockedProto(hlIterProto);
+      }
+    }
+  } catch {}
+  // Disable AnimationTimeline.prototype.play and seal DocumentTimeline / AnimationTimeline /
+  // ScrollTimeline / ViewTimeline prototypes for early-boot parity with shared/frame-sandbox.ts.
+  try {
+    if (typeof AnimationTimeline === "function" && AnimationTimeline.prototype) {
+      const atPlayDesc = _getOwnProp(AnimationTimeline.prototype, "play");
+      if (atPlayDesc && atPlayDesc.configurable !== false) {
+        try {
+          _defineProperty(AnimationTimeline.prototype, "play", {
+            configurable: false,
+            writable: false,
+            enumerable: atPlayDesc.enumerable !== undefined ? atPlayDesc.enumerable : true,
+            value() { throw new Error("AnimationTimeline.play is disabled in the render host."); },
+          });
+        } catch {}
+      }
+      _sealBlockedProto(AnimationTimeline.prototype, false);
+    }
+    for (const tlName of ["DocumentTimeline", "ScrollTimeline", "ViewTimeline"]) {
+      const tlCtor = globalThis[tlName];
+      if (typeof tlCtor === "function" && tlCtor.prototype) {
+        _sealBlockedProto(tlCtor.prototype);
       }
     }
   } catch {}

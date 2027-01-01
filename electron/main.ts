@@ -124,7 +124,7 @@ if (app.isPackaged || cliMode) {
     scrubEnvCaseInsensitive(process.env, SCRUBBED_PACKAGED_DESKTOP_ENV_VARS);
   }
   for (const key of Object.keys(process.env)) {
-    if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/i.test(key) || /^BASH_FUNC_/i.test(key) || /^OTEL_/i.test(key) || /^OPENCODE_EXPERIMENTAL_/i.test(key)) {
+    if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/i.test(key) || /^BASH_FUNC_/i.test(key) || /^OTEL_/i.test(key) || /^OPENCODE_EXPERIMENTAL_/i.test(key) || /^BUN_/i.test(key)) {
       delete process.env[key];
     }
   }

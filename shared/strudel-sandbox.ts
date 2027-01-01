@@ -2458,42 +2458,75 @@ export function sanitizeStrudelHapValue(
   let fxCount = 0;
   const hapModBudget = { remaining: MAX_STRUDEL_HAP_MODULATORS };
   const hapWorkletBudget = { remaining: MAX_STRUDEL_HAP_WORKLETS };
-  const rawSoundName =
-    typeof explicitSoundName === "string" && explicitSoundName
-      ? explicitSoundName
-      : _ObjectHasOwn(out, "s") && typeof out.s === "string"
-        ? out.s
-        : _ObjectHasOwn(out, "sound") && typeof out.sound === "string"
-          ? out.sound
-          : "";
-  const rawBank = _ObjectHasOwn(out, "bank") && typeof out.bank === "string" && out.bank ? `${out.bank}_` : "";
-  const effectiveSoundKey = rawSoundName ? (rawBank ? `${rawBank}${rawSoundName}` : rawSoundName) : "";
-  const effectiveSoundLower = effectiveSoundKey
-    ? (_ReflectApply(_StringToLowerCase, effectiveSoundKey, []) as string)
-    : "";
-  let isWavetableSound = _ReflectApply(_StringStartsWith, effectiveSoundLower, ["wt_"]) as boolean;
-  if (!isWavetableSound && effectiveSoundKey) {
-    const smMap = opts?.getSoundMap?.()?.get?.();
-    if (smMap && typeof smMap === "object") {
-      const entry =
-        (_ObjectHasOwn(smMap, effectiveSoundKey) ? smMap[effectiveSoundKey] : undefined) ??
-        (_ObjectHasOwn(smMap, effectiveSoundLower) ? smMap[effectiveSoundLower] : undefined);
-      if (
-        entry &&
+  const stripVariant = (raw: string): string => {
+    const parts = _ReflectApply(_StringSplit, raw, [":"]) as string[];
+    return parts[0] ?? "";
+  };
+  const smMapRaw = opts?.getSoundMap?.()?.get?.();
+  const smMap = smMapRaw && typeof smMapRaw === "object" ? (smMapRaw as Record<string, unknown>) : undefined;
+  const isWavetableMapEntry = (key: string): boolean => {
+    if (!smMap || !key) return false;
+    const lower = _ReflectApply(_StringToLowerCase, key, []) as string;
+    const entry =
+      (_ObjectHasOwn(smMap, key) ? smMap[key] : undefined) ??
+      (_ObjectHasOwn(smMap, lower) ? smMap[lower] : undefined);
+    return Boolean(
+      entry &&
         typeof entry === "object" &&
         _ObjectHasOwn(entry, "data") &&
         (entry as { data?: unknown }).data &&
         typeof (entry as { data?: unknown }).data === "object" &&
         _ObjectHasOwn((entry as { data: Record<string, unknown> }).data, "type") &&
-        (entry as { data: Record<string, unknown> }).data.type === "wavetable"
-      ) {
-        isWavetableSound = true;
+        (entry as { data: Record<string, unknown> }).data.type === "wavetable",
+    );
+  };
+  let effectiveSoundKey = "";
+  let fallbackSoundKey = "";
+  if (typeof explicitSoundName === "string" && explicitSoundName) {
+    // `explicitSoundName` is already the resolved soundMap trigger key; never prepend `out.bank`.
+    effectiveSoundKey = stripVariant(explicitSoundName);
+  } else {
+    const rawSoundName =
+      _ObjectHasOwn(out, "s") && typeof out.s === "string"
+        ? stripVariant(out.s)
+        : _ObjectHasOwn(out, "sound") && typeof out.sound === "string"
+          ? stripVariant(out.sound)
+          : "";
+    const rawBank = _ObjectHasOwn(out, "bank") && typeof out.bank === "string" && out.bank ? `${out.bank}_` : "";
+    if (rawSoundName) {
+      if (rawBank) {
+        const banked = `${rawBank}${rawSoundName}`;
+        const bankedLower = _ReflectApply(_StringToLowerCase, banked, []) as string;
+        const hasBanked = Boolean(smMap && (_ObjectHasOwn(smMap, banked) || _ObjectHasOwn(smMap, bankedLower)));
+        if (hasBanked) {
+          effectiveSoundKey = banked;
+        } else {
+          // When the banked sound is absent (or soundMap is unavailable), Superdough falls back
+          // to the unbanked sound name; check both banked and unbanked names conservatively.
+          effectiveSoundKey = rawSoundName;
+          fallbackSoundKey = banked;
+        }
+      } else {
+        effectiveSoundKey = rawSoundName;
       }
     }
   }
+  const effectiveSoundLower = effectiveSoundKey
+    ? (_ReflectApply(_StringToLowerCase, effectiveSoundKey, []) as string)
+    : "";
+  const fallbackSoundLower = fallbackSoundKey
+    ? (_ReflectApply(_StringToLowerCase, fallbackSoundKey, []) as string)
+    : "";
+  const isWavetableSound =
+    (_ReflectApply(_StringStartsWith, effectiveSoundLower, ["wt_"]) as boolean) ||
+    (_ReflectApply(_StringStartsWith, fallbackSoundLower, ["wt_"]) as boolean) ||
+    isWavetableMapEntry(effectiveSoundKey) ||
+    isWavetableMapEntry(fallbackSoundKey);
+  const isSupersawSound = effectiveSoundLower === "supersaw" || fallbackSoundLower === "supersaw";
+  const isPulseSound = effectiveSoundLower === "pulse" || fallbackSoundLower === "pulse";
   // Charge worklet-backed synth sources (`supersaw`, `pulse`, `wt_*` and aliased wavetable entries)
   // plus wavetable position/warp LFOs and orbit `djf` against the shared hap budget.
-  if (effectiveSoundLower === "supersaw") {
+  if (isSupersawSound) {
     hapWorkletBudget.remaining = _MathMax(0, hapWorkletBudget.remaining - 1);
   } else if (isWavetableSound) {
     hapWorkletBudget.remaining = _MathMax(0, hapWorkletBudget.remaining - 1);
@@ -2515,7 +2548,7 @@ export function sanitizeStrudelHapValue(
         }
       }
     }
-  } else if (effectiveSoundLower === "pulse") {
+  } else if (isPulseSound) {
     const pulseCost =
       (_ObjectHasOwn(out, "pwrate") && out.pwrate !== undefined) ||
       (_ObjectHasOwn(out, "pwsweep") && out.pwsweep !== undefined)

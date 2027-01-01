@@ -967,10 +967,99 @@ function init(): Promise<void> {
     });
     // Disable reused-frame observers/animation/idle APIs inside init() (after Playwright's
     // openPage() waitForFunction has completed, which needs MutationObserver, and before any
-    // untrusted Strudel code can ever execute).
+    // untrusted Strudel code can ever execute). Seal each constructor's prototype and scrub
+    // `.constructor` BEFORE removing the global so any surfaced instance cannot resurrect the
+    // constructor or smuggle cross-epoch expandos.
     lockCustomElementRegistry("the render host");
+    const deferredOnHandlerGlobals = new Set(["Animation", "CSSAnimation", "CSSTransition", "FileReader"]);
     for (let i = 0; i < REUSED_FRAME_BLOCKED_OBSERVERS.length; i++) {
       const k = REUSED_FRAME_BLOCKED_OBSERVERS[i];
+      try {
+        const ctor = (globalThis as Record<string, unknown>)[k];
+        const proto =
+          typeof ctor === "function" ? ((ctor as { prototype?: Record<string, unknown> }).prototype ?? null) : null;
+        if (proto && typeof proto === "object") {
+          const skipOn = deferredOnHandlerGlobals.has(k);
+          const ctorDesc = Object.getOwnPropertyDescriptor(proto, "constructor");
+          if (!ctorDesc || ctorDesc.configurable !== false) {
+            try {
+              _ObjectDefineProperty(proto, "constructor", {
+                value: undefined,
+                writable: false,
+                configurable: false,
+                enumerable: false,
+              });
+            } catch {
+              /* ignore */
+            }
+          }
+          for (const pk of Reflect.ownKeys(proto)) {
+            if (skipOn && typeof pk === "string" && pk.length > 2 && pk.startsWith("on")) continue;
+            const pd = Object.getOwnPropertyDescriptor(proto, pk);
+            if (!pd) continue;
+            for (const fn of [pd.value, pd.get, pd.set]) {
+              if (typeof fn !== "function") continue;
+              try {
+                for (const fk of Reflect.ownKeys(fn)) {
+                  const fd = Object.getOwnPropertyDescriptor(fn, fk);
+                  if (!fd || fd.configurable === false) continue;
+                  if ("get" in fd || "set" in fd) {
+                    _ObjectDefineProperty(fn, fk, {
+                      configurable: false,
+                      enumerable: fd.enumerable ?? false,
+                      get: fd.get,
+                      set: fd.set,
+                    });
+                  } else {
+                    _ObjectDefineProperty(fn, fk, {
+                      configurable: false,
+                      writable: false,
+                      enumerable: fd.enumerable ?? false,
+                      value: fd.value,
+                    });
+                  }
+                }
+                const fpDesc = Object.getOwnPropertyDescriptor(fn, "prototype");
+                if (
+                  fpDesc &&
+                  "value" in fpDesc &&
+                  fpDesc.value &&
+                  typeof fpDesc.value === "object" &&
+                  Object.isExtensible(fpDesc.value)
+                ) {
+                  Object.preventExtensions(fpDesc.value);
+                }
+                if (Object.isExtensible(fn)) Object.preventExtensions(fn);
+              } catch {
+                /* ignore */
+              }
+            }
+            if (pd.configurable === false) continue;
+            try {
+              if ("get" in pd || "set" in pd) {
+                _ObjectDefineProperty(proto, pk, {
+                  configurable: false,
+                  enumerable: pd.enumerable ?? false,
+                  get: pd.get,
+                  set: pd.set,
+                });
+              } else {
+                _ObjectDefineProperty(proto, pk, {
+                  configurable: false,
+                  writable: false,
+                  enumerable: pd.enumerable ?? false,
+                  value: pd.value,
+                });
+              }
+            } catch {
+              /* ignore */
+            }
+          }
+          if (Object.isExtensible(proto)) Object.preventExtensions(proto);
+        }
+      } catch {
+        /* ignore */
+      }
       try {
         _ObjectDefineProperty(globalThis, k, {
           value: undefined,

@@ -74,6 +74,13 @@ export function resolveAbsoluteEnvDir(
   const rest = isWinAbs ? value.slice(2) : value;
   for (const seg of rest.split(/[\\/]/)) {
     if (seg === "..") return undefined;
+    if (platform === "win32") {
+      // Win32 path normalization strips trailing spaces/dots, turning `.. `, `...`, or `.. .` into traversal.
+      const trimmed = seg.replace(/[ .]+$/, "");
+      if (seg.replace(/ +$/, "") === ".." || (seg.length >= 2 && trimmed === "" && seg.includes(".."))) {
+        return undefined;
+      }
+    }
   }
   return value;
 }

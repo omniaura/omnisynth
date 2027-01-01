@@ -147,7 +147,7 @@ function redactUrlUserinfo(text: string): string {
  */
 function redactPemPrivateKeys(text: string): string {
   if (!text.includes("-----BEGIN ") || !text.includes("PRIVATE KEY-----")) return text;
-  const missingEndLabels = new Set<string>();
+  const nextEndByLabel = new Map<string, number>();
   let out = "";
   let copyFrom = 0;
   let searchFrom = 0;
@@ -162,19 +162,23 @@ function redactPemPrivateKeys(text: string): string {
       continue;
     }
     const afterHeader = headerEnd + 5;
-    let endIdx = -1;
+    const nextBegin = text.indexOf("-----BEGIN ", afterHeader);
     const endMarker = `-----END ${label}-----`;
-    if (!missingEndLabels.has(label)) {
-      endIdx = text.indexOf(endMarker, afterHeader);
-      if (endIdx < 0) missingEndLabels.add(label);
+    let candidateEnd = nextEndByLabel.get(label);
+    if (candidateEnd === undefined || (candidateEnd >= 0 && candidateEnd < afterHeader)) {
+      candidateEnd = text.indexOf(endMarker, afterHeader);
+      nextEndByLabel.set(label, candidateEnd);
     }
+    const endIdx = candidateEnd >= 0 && (nextBegin < 0 || candidateEnd < nextBegin) ? candidateEnd : -1;
     let blockEnd: number;
     if (endIdx >= 0) {
       blockEnd = endIdx + endMarker.length;
     } else {
-      // Truncated private key: scrub contiguous base64/PEM/whitespace/escaped-newline payload.
+      // Truncated private key: scrub contiguous base64/PEM/whitespace/escaped-newline payload
+      // without consuming a following PEM block or intervening diagnostic text.
       let p = afterHeader;
-      while (p < text.length) {
+      const limit = nextBegin >= 0 ? nextBegin : text.length;
+      while (p < limit) {
         const c = text.charCodeAt(p);
         if (
           (c >= 0x41 && c <= 0x5a) ||
@@ -254,13 +258,17 @@ export function redactSecrets(text: string, ...keys: Array<string | undefined>):
     .replace(SECRET_KV_SQ_RE, "$1$2$1$3 '[redacted]'")
     .replace(SECRET_KV_UNQUOTED_RE, "$1$2$1$3 [redacted]")
     .replace(
-      /([?&](?:api[-_]?key|api_token|x-goog-api-key|access_token|refresh_token|auth_token|id_token|token|client_secret|secret|password|x-amz-signature|x-amz-security-token|x-amz-credential|code)=)[^&#\s"'<>]{8,}/gi,
+      /([?&](?:api[-_]?key|api_token|x-goog-api-key|access_token|refresh_token|auth_token|id_token|token|client_secret|secret|password|x-amz-signature|x-amz-security-token|x-amz-credential)=)[^&#\s"'<>]{8,}/gi,
       "$1[redacted]",
     )
-    // For bare `key=` query params, avoid corrupting musical keys like `?key=Am` or `?key=F-sharp-minor`:
-    // redact only credential-shaped values (known key prefixes, >=8 chars containing a digit, or >=24 unbroken token chars, including percent escapes).
+    // For bare `key=` and `code=` query params, avoid corrupting musical keys (`?key=Am`, `?key=F-sharp-minor`)
+    // or short diagnostic identifiers (`?code=release-2027`): redact only credential-shaped values.
     .replace(
       /([?&]key=)(?:AIza[0-9A-Za-z_-]{16,}|(?=[A-Za-z0-9._~+/=%-]*\d)[A-Za-z0-9._~+/=%-]{8,}|[A-Za-z0-9+/=%]{24,})/gi,
+      "$1[redacted]",
+    )
+    .replace(
+      /([?&]code=)(?:(?=[A-Za-z0-9._~+/=%-]*\d)(?=[A-Za-z0-9._~+/=%-]*[A-Za-z])[A-Za-z0-9._~+/=%-]{16,}|[A-Za-z0-9._~+/=%]{24,})/gi,
       "$1[redacted]",
     )
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted]")

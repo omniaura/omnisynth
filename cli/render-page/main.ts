@@ -874,8 +874,16 @@ function init(): Promise<void> {
     // Visual-only methods are already locked as no-ops returning `this` by lockdownStrudelScope().
     core.register("cpm", function (value: number, pat: { _fast(n: number): unknown }) {
       const n = _Number(value);
-      const factor = n / 60 / cps;
-      if (!_isFinite(factor) || factor <= 0 || factor > MAX_PAGE_CPS / MIN_STRUDEL_CPS) {
+      const effectiveCps = n / 60;
+      const factor = effectiveCps / cps;
+      if (
+        !_isFinite(effectiveCps) ||
+        effectiveCps < MIN_STRUDEL_CPS ||
+        effectiveCps > MAX_PAGE_CPS ||
+        !_isFinite(factor) ||
+        factor <= 0 ||
+        factor > MAX_PAGE_CPS / MIN_STRUDEL_CPS
+      ) {
         throw new _Error(`Invalid cpm factor: ${value}`);
       }
       return pat._fast(factor);

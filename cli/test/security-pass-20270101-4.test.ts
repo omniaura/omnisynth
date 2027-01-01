@@ -486,6 +486,7 @@ test("Pass 109 (6 & 7): sanitizeStrudelHapValue orders ir/bank/s stripping befor
   //    evalExecutionActive check in proto.p, and maxCps/maxDurationSeconds/cps passed to materializeGuardedStrudelHaps.
   const renderPageSrc = readFileSync(new URL("../render-page/main.ts", import.meta.url), "utf8");
   assert.match(renderPageSrc, /lastRejectedCps/);
+  assert.match(renderPageSrc, /effectiveCps\s*<\s*MIN_STRUDEL_CPS\s*\|\|\s*effectiveCps\s*>\s*MAX_PAGE_CPS/);
   assert.match(renderPageSrc, /!evalExecutionActive \|\| !core\.isPattern\(this\)/);
   assert.match(renderPageSrc, /maxCps:\s*MAX_PAGE_CPS/);
   assert.match(renderPageSrc, /maxDurationSeconds:\s*MAX_STRUDEL_VOICE_DURATION_SECONDS/);
@@ -644,7 +645,7 @@ test("Pass 109 (8–11): OpenCode, Google/Gemini/GCE, OpenSSL, npm, proxy, edito
   ]) {
     assert.equal(AGENT_NON_SECRET_ENV_RE.test(visible), true, `${visible} must not be masked as (secret)`);
   }
-  for (const maskable of ["CUSTOM_PROXY", "CUSTOM_GATEWAY", "CUSTOM_ARGS", "CUSTOM_OPTIONS", "NPM_CONFIG__AUTHTOKEN"]) {
+  for (const maskable of ["CUSTOM_PROXY", "CUSTOM_GATEWAY", "CUSTOM_ARGS", "CUSTOM_OPTIONS", "NPM_CONFIG__AUTHTOKEN", "NETRC"]) {
     assert.equal(AGENT_NON_SECRET_ENV_RE.test(maskable), false, `${maskable} must remain maskable as (secret)`);
   }
 });
@@ -670,7 +671,8 @@ test("Pass 109 (12): redactSecrets and redactSecretsDeep cover cookies, auth hea
     `Set-Cookie: session=anothersecret456; HttpOnly`,
     `Proxy-Authorization: Bearer proxysecret987654`,
     `X-Auth-Token: authtoken987654`,
-    `url=https://example.com/cb?code=oauthcode123456&x-amz-signature=sig1234567890abcdef&api_token=tok12345678`,
+    `url=https://example.com/cb?code=oauthcode12345678&x-amz-signature=sig1234567890abcdef&api_token=tok12345678`,
+    `diag=https://example.test/build?code=release-2027`,
     `tokens: ${ghPat} ${slackTok} ${googleOauth} ${hfTok} ${groqTok} ${repTok}`,
     `encoded: https://api.example.com/?k=${encodedExplicit}`,
     `pem:\n${pemKey}\nafter`,
@@ -682,7 +684,7 @@ test("Pass 109 (12): redactSecrets and redactSecretsDeep cover cookies, auth hea
     "anothersecret456",
     "proxysecret987654",
     "authtoken987654",
-    "oauthcode123456",
+    "oauthcode12345678",
     "sig1234567890abcdef",
     "tok12345678",
     ghPat,
@@ -696,15 +698,30 @@ test("Pass 109 (12): redactSecrets and redactSecretsDeep cover cookies, auth hea
   ]) {
     assert.ok(!redacted.includes(leaked), `redacted output must not contain ${leaked}`);
   }
+  assert.ok(redacted.includes("code=release-2027"), "short diagnostic ?code= value must not be over-redacted");
   assert.ok(redacted.includes("after"), "text after PEM block must be preserved");
 
-  // Unclosed/repeated PEM headers must run in linear time (no ReDoS).
-  const hostilePem = "-----BEGIN PRIVATE KEY-----AAAA!".repeat(4000);
+  // Truncated PEM block before a later PEM block must not swallow intervening diagnostic text.
+  const twoPems = [
+    "-----BEGIN RSA PRIVATE KEY-----\nMIIEtruncatedBody!",
+    "diagnostic: keep-this-line",
+    "-----BEGIN RSA PRIVATE KEY-----\nMIIEsecondKeyBody\n-----END RSA PRIVATE KEY-----",
+    "tail: also-keep",
+  ].join("\n");
+  const twoPemsOut = redactSecrets(twoPems);
+  assert.ok(!twoPemsOut.includes("MIIEtruncatedBody"));
+  assert.ok(!twoPemsOut.includes("MIIEsecondKeyBody"));
+  assert.ok(twoPemsOut.includes("diagnostic: keep-this-line"), "diagnostic text between PEM blocks must be preserved");
+  assert.ok(twoPemsOut.includes("tail: also-keep"));
+
+  // Unclosed/repeated PEM headers (even with a trailing footer at the end) must run in linear time (no ReDoS).
+  const hostilePem = "-----BEGIN PRIVATE KEY-----AAAA!".repeat(4000) + "-----BEGIN PRIVATE KEY-----BBBB-----END PRIVATE KEY-----";
   const t0 = performance.now();
   const pemOut = redactSecrets(hostilePem);
   const elapsed = performance.now() - t0;
   assert.ok(elapsed < 200, `unclosed PEM redaction must be O(N) (<200ms), took ${elapsed.toFixed(1)}ms`);
   assert.ok(!pemOut.includes("AAAA"));
+  assert.ok(!pemOut.includes("BBBB"));
 
   const deep = redactSecretsDeep({
     cookie: "sid=secret123",
@@ -734,6 +751,9 @@ test("Pass 109 (13 & 14): standalone CLI ignores relative/traversal XDG and cach
   assert.equal(resolveAbsoluteEnvDir("/tmp/ok\0bad", "darwin"), undefined);
   assert.equal(resolveAbsoluteEnvDir("/tmp/valid-dir", "darwin"), "/tmp/valid-dir");
   assert.equal(resolveAbsoluteEnvDir("relative\\dir", "win32"), undefined);
+  assert.equal(resolveAbsoluteEnvDir("C:\\Users\\x\\.. \\cache", "win32"), undefined);
+  assert.equal(resolveAbsoluteEnvDir("C:\\Users\\x\\...\\cache", "win32"), undefined);
+  assert.equal(resolveAbsoluteEnvDir("C:\\Users\\x\\.. .\\cache", "win32"), undefined);
   assert.equal(resolveAbsoluteEnvDir("C:\\Users\\test\\cache", "win32"), "C:\\Users\\test\\cache");
 
   const prevDitto = process.env.DITTO_CONFIG_DIR;

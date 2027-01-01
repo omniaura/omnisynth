@@ -3839,7 +3839,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               allSamplesChecked = false;
               break;
             }
-            if (scannedAacBytes + sLen > b.length) {
+            if (scannedAacBytes + sLen > b.length || totalStreamScannedBytes + sLen > b.length) {
               allSamplesChecked = false;
               break;
             }
@@ -3875,6 +3875,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               }
             }
             scannedAacBytes += sLen;
+            totalStreamScannedBytes += sLen;
             sPos += sLen;
           }
         }
@@ -3994,11 +3995,15 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       const hasChunkTable =
         curTrack.chunkOffsets !== null || curTrack.stscRuns !== null || curTrack.chunkTableInvalid;
       if (hasChunkTable) {
-        const flacRanges = resolveTrackChunkRanges(curTrack, b.length, effectiveStszEntryCount, effectiveStszBytes);
+        const flacRanges =
+          totalStreamScannedBytes + effectiveStszBytes > b.length
+            ? null
+            : resolveTrackChunkRanges(curTrack, b.length - totalStreamScannedBytes, effectiveStszEntryCount, effectiveStszBytes);
         if (!flacRanges) {
           const worstFlacPackets = _MathCeil(effectivePackets * worstFlacFrameSamples);
           flacTrackSamples = _MathMax(flacTrackSamples, worstFlacPackets);
         } else {
+          totalStreamScannedBytes += effectiveStszBytes;
           // Scan each referenced chunk range individually so repeated `stco` offsets pointing at
           // the same compressed FLAC silence frame are billed on every reference.
           let flacRangeSamples = 0;

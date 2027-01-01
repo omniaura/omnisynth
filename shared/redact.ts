@@ -140,13 +140,25 @@ function redactUrlUserinfo(text: string): string {
   return copyFrom === 0 ? text : out + text.slice(copyFrom);
 }
 
+const PEM_ARMOR_HEADERS = [
+  "proc-type:",
+  "dek-info:",
+  "version:",
+  "comment:",
+  "hash:",
+  "charset:",
+  "messageid:",
+] as const;
+
 /**
- * Redact PEM-encoded private key blocks (`-----BEGIN ... PRIVATE KEY-----`)
+ * Redact PEM-encoded private key blocks (`-----BEGIN ... PRIVATE KEY-----`) and
+ * PGP armored private key blocks (`-----BEGIN PGP PRIVATE KEY BLOCK-----`)
  * in strictly linear O(N) time without regex backtracking, including truncated
- * blocks that lack a closing `-----END ... PRIVATE KEY-----` footer.
+ * blocks (with or without RFC 1421 / RFC 4880 armor headers) that lack a closing
+ * `-----END ...-----` footer.
  */
 function redactPemPrivateKeys(text: string): string {
-  if (!text.includes("-----BEGIN ") || !text.includes("PRIVATE KEY-----")) return text;
+  if (!text.includes("-----BEGIN ") || !text.includes("PRIVATE KEY")) return text;
   const nextEndByLabel = new Map<string, number>();
   let out = "";
   let copyFrom = 0;
@@ -157,7 +169,7 @@ function redactPemPrivateKeys(text: string): string {
     const headerEnd = text.indexOf("-----", start + 11);
     if (headerEnd < 0) break;
     const label = text.slice(start + 11, headerEnd);
-    if (!/^[A-Z0-9 ]{0,40}PRIVATE KEY$/.test(label)) {
+    if (!/^[A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?$/.test(label)) {
       searchFrom = start + 11;
       continue;
     }
@@ -174,10 +186,46 @@ function redactPemPrivateKeys(text: string): string {
     if (endIdx >= 0) {
       blockEnd = endIdx + endMarker.length;
     } else {
-      // Truncated private key: scrub contiguous base64/PEM/whitespace/escaped-newline payload
-      // without consuming a following PEM block or intervening diagnostic text.
+      // Truncated private key: skip optional RFC 1421 / RFC 4880 armor header lines
+      // (e.g. `Proc-Type:`, `DEK-Info:`, `Version:`), then scrub contiguous base64/PEM/
+      // whitespace/escaped-newline payload without consuming a following PEM block or
+      // intervening diagnostic text.
       let p = afterHeader;
       const limit = nextBegin >= 0 ? nextBegin : text.length;
+      const skipLineBreaksAndSpaces = () => {
+        while (p < limit) {
+          const c = text.charCodeAt(p);
+          if (c === 0x0a || c === 0x0d || c === 0x20 || c === 0x09) {
+            p++;
+          } else if (
+            c === 0x5c &&
+            p + 1 < limit &&
+            (text.charCodeAt(p + 1) === 0x6e /* n */ || text.charCodeAt(p + 1) === 0x72 /* r */)
+          ) {
+            p += 2;
+          } else {
+            break;
+          }
+        }
+      };
+      skipLineBreaksAndSpaces();
+      while (p < limit) {
+        const prefix = text.slice(p, Math.min(limit, p + 12)).toLowerCase();
+        if (!PEM_ARMOR_HEADERS.some((h) => prefix.startsWith(h))) break;
+        while (p < limit) {
+          const c = text.charCodeAt(p);
+          if (c === 0x0a || c === 0x0d) break;
+          if (
+            c === 0x5c &&
+            p + 1 < limit &&
+            (text.charCodeAt(p + 1) === 0x6e || text.charCodeAt(p + 1) === 0x72)
+          ) {
+            break;
+          }
+          p++;
+        }
+        skipLineBreaksAndSpaces();
+      }
       while (p < limit) {
         const c = text.charCodeAt(p);
         if (

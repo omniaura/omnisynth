@@ -263,11 +263,15 @@ export class AudioDeck {
   }
 
   private async prepare(): Promise<void> {
+    const generation = this.generation;
+    const discardGeneration = this.discardGeneration;
     const wanted = new Set(this.tracks.flatMap((track) => track.clips.map((clip) => clip.take)));
     let loaded = false;
     for (const id of wanted) {
+      if (this.generation !== generation || this.discardGeneration !== discardGeneration) return;
       if (this.takes.has(id) || this.missing.has(id)) continue;
       const take = await readTake(id).catch(() => undefined);
+      if (this.generation !== generation || this.discardGeneration !== discardGeneration) return;
       if (isValidStoredTake(take)) {
         try {
           this.keep(take);
@@ -279,6 +283,7 @@ export class AudioDeck {
         this.missing.add(id);
       }
     }
+    if (this.generation !== generation || this.discardGeneration !== discardGeneration) return;
     if (loaded && this.host.playing()) this.reschedule();
     this.host.changed();
   }
@@ -306,7 +311,12 @@ export class AudioDeck {
     if (frames * 2 > MAX_TOTAL_VOICE_SAMPLES) {
       throw new Error("Recorded voices exceed the export size limit.");
     }
+    const generation = this.generation;
+    const discardGeneration = this.discardGeneration;
     await this.prepare();
+    if (this.generation !== generation || this.discardGeneration !== discardGeneration) {
+      throw new Error("The song changed during export.");
+    }
     const track = this.tracks.find((item) => item.id === id);
     if (!track) throw new Error(`no recorded track "${id}"`);
     if (track.clips.some((clip) => !this.takes.has(clip.take))) throw new Error(`“${track.name}” has a recording that is not on this computer.`);
@@ -321,6 +331,9 @@ export class AudioDeck {
     // Once only: an export is one pass of the song, and what follows it is the ending.
     for (const clip of track.clips) this.voice(context, gain, clip, tempo.seconds(0, clip.start), 0);
     const buffer = await context.startRendering();
+    if (this.generation !== generation || this.discardGeneration !== discardGeneration) {
+      throw new Error("The song changed during export.");
+    }
     const whole = (channel: Float32Array) => Int16Array.from(channel, (value) => Math.round(Math.max(-1, Math.min(1, value)) * 32767));
     return { left: whole(buffer.getChannelData(0)), right: whole(buffer.getChannelData(1)) };
   }
@@ -752,8 +765,26 @@ export class AudioDeck {
     if (this.tracks.some((track) => track.clips.some((clip) => clip.take === pass.id))) {
       // The song was saved with it, but closing may have come before the audio was.
       if (capture && !existingValid) await saveTake(takeOf(pass.id, capture));
+      if (discardGeneration !== this.discardGeneration) {
+        this.handled.delete(pass.id);
+        return false;
+      }
+      if (generation !== this.generation) {
+        this.handled.delete(pass.id);
+        this.keeper?.interrupted();
+        return false;
+      }
       this.missing.delete(pass.id);
       await this.prepare();
+      if (discardGeneration !== this.discardGeneration) {
+        this.handled.delete(pass.id);
+        return false;
+      }
+      if (generation !== this.generation) {
+        this.handled.delete(pass.id);
+        this.keeper?.interrupted();
+        return false;
+      }
       this.keeper?.forget(pass.id);
       return false;
     }
@@ -811,24 +842,35 @@ export class AudioDeck {
     try { await saveTake(take); }
     catch {
       stored = false;
-      const unsavedBytes = () => {
-        let total = 0;
-        for (const id of this.unsaved) {
-          const entry = this.takes.get(id);
-          if (entry) total += entry.samples.byteLength * 3; // Int16Array + decoded Float32 AudioBuffer
+      if (pass.discardGeneration !== this.discardGeneration) {
+        const referenced = this.tracks.some((t) => t.clips.some((c) => c.take === take.id));
+        if (!referenced) {
+          this.takes.delete(take.id);
+          this.unsaved.delete(take.id);
         }
-        return total;
-      };
-      const newBytes = take.samples.byteLength * 3;
-      while (this.unsaved.size >= MAX_UNSAVED_TAKES || (this.unsaved.size > 0 && unsavedBytes() + newBytes > MAX_UNSAVED_TAKE_BYTES)) {
-        const oldest = this.unsaved.values().next().value;
-        if (oldest === undefined) break;
-        this.unsaved.delete(oldest);
-        const referenced = this.tracks.some((t) => t.clips.some((c) => c.take === oldest));
-        if (!referenced) this.takes.delete(oldest);
+        this.handled.delete(pass.id);
+        return false;
       }
-      this.unsaved.add(take.id);
-      this.onProblem("This take could not be saved to disk. It will be lost when OmniSynth closes.");
+      if (pass.generation === this.generation) {
+        const unsavedBytes = () => {
+          let total = 0;
+          for (const id of this.unsaved) {
+            const entry = this.takes.get(id);
+            if (entry) total += entry.samples.byteLength * 3; // Int16Array + decoded Float32 AudioBuffer
+          }
+          return total;
+        };
+        const newBytes = take.samples.byteLength * 3;
+        while (this.unsaved.size >= MAX_UNSAVED_TAKES || (this.unsaved.size > 0 && unsavedBytes() + newBytes > MAX_UNSAVED_TAKE_BYTES)) {
+          const oldest = this.unsaved.values().next().value;
+          if (oldest === undefined) break;
+          this.unsaved.delete(oldest);
+          const referenced = this.tracks.some((t) => t.clips.some((c) => c.take === oldest));
+          if (!referenced) this.takes.delete(oldest);
+        }
+        this.unsaved.add(take.id);
+        this.onProblem("This take could not be saved to disk. It will be lost when OmniSynth closes.");
+      }
     }
     let added = false;
     let saved: boolean | void = false;

@@ -9820,6 +9820,37 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
   };
 
+  const sealSafeArray = <T>(items: T[]): T[] => {
+    const count = items.length;
+    _ObjectDefineProperty(items, _SymbolIterator, {
+      configurable: false,
+      writable: false,
+      enumerable: false,
+      value() {
+        let idx = 0;
+        const iter = _ObjectCreate(null) as { next: () => { value: T | undefined; done: boolean } };
+        iter.next = () => {
+          const res = _ObjectCreate(null) as { value: T | undefined; done: boolean };
+          if (idx < count) {
+            res.value = items[idx++];
+            res.done = false;
+          } else {
+            res.value = undefined;
+            res.done = true;
+          }
+          return res;
+        };
+        return iter;
+      },
+    });
+    return items;
+  };
+  const sealSafeArrayCopy = <T>(items: readonly T[]): T[] => {
+    const copy: T[] = [];
+    for (let i = 0; i < items.length; i++) pushArr(copy, items[i]);
+    return sealSafeArray(copy);
+  };
+
   const extractSafeTransferList = (rawTransfer: unknown, label: string): unknown[] | undefined => {
     if (rawTransfer === undefined || rawTransfer === null) return undefined;
     const out: unknown[] = [];
@@ -10300,9 +10331,11 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           _ReflectApply(_SetAdd, transferSet, [safeTransfer![i]]);
         }
         const snapshot = materializeTransferSafeSnapshot(value, transferSet, label);
+        const transferOpts = _ObjectCreate(null) as { transfer: unknown[] };
+        transferOpts.transfer = sealSafeArrayCopy(safeTransfer!);
         const pair = _ReflectApply(origStructuredClone, globalThis, [
           [snapshot, safeTransfer],
-          { transfer: safeTransfer },
+          transferOpts,
         ]) as [unknown, unknown[]];
         const cloned = pair[0];
         const transferredList = _ArrayIsArray(pair[1]) ? pair[1] : [];
@@ -10332,7 +10365,9 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
       const cloned = _ReflectApply(origStructuredClone, globalThis, [value]);
       const outBuffers = inspectClonedGraph(cloned, label, forPostMessage);
       if (safeTransfer && safeTransfer.length > 0) {
-        _ReflectApply(origStructuredClone, globalThis, [null, { transfer: safeTransfer }]);
+        const transferOpts = _ObjectCreate(null) as { transfer: unknown[] };
+        transferOpts.transfer = sealSafeArray(safeTransfer);
+        _ReflectApply(origStructuredClone, globalThis, [null, transferOpts]);
       }
       return { cloned, outTransfer: outBuffers };
     };
@@ -10485,7 +10520,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               return _ReflectApply(
                 origMpPost,
                 targetPort,
-                outTransfer.length > 0 ? [cloned, outTransfer] : [cloned],
+                outTransfer.length > 0 ? [cloned, sealSafeArray(outTransfer)] : [cloned],
               );
             } finally {
               if (workletSlotReserved && !workletSent && workletCountKey) {
@@ -10534,15 +10569,15 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
             true,
           );
           if (usedOptionsObj) {
-            const cleanPostOpts: { targetOrigin?: string; transfer?: unknown[] } = {};
+            const cleanPostOpts = _ObjectCreate(null) as { targetOrigin?: string; transfer?: unknown[] };
             if (targetOrigin !== undefined) cleanPostOpts.targetOrigin = targetOrigin;
-            if (outTransfer.length > 0) cleanPostOpts.transfer = outTransfer;
+            if (outTransfer.length > 0) cleanPostOpts.transfer = sealSafeArray(outTransfer);
             return _ReflectApply(origWinPost, this, [cloned, cleanPostOpts]);
           }
           const fwd: unknown[] = [cloned];
           if (targetOrigin !== undefined) {
-            fwd[fwd.length] = targetOrigin;
-            if (outTransfer.length > 0) fwd[fwd.length] = outTransfer;
+            setArrElem(fwd, fwd.length, targetOrigin);
+            if (outTransfer.length > 0) setArrElem(fwd, fwd.length, sealSafeArray(outTransfer));
           }
           return _ReflectApply(origWinPost, this, fwd);
         },
@@ -13928,31 +13963,6 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
 
   // Guard Web Animations (`Element.prototype.animate`, `new KeyframeEffect(...)`, `KeyframeEffect.prototype.setKeyframes`)
   // so keyframe CSS values cannot inject oversized `data:` raster image URLs.
-  const sealSafeArray = <T>(items: T[]): T[] => {
-    const count = items.length;
-    _ObjectDefineProperty(items, _SymbolIterator, {
-      configurable: false,
-      writable: false,
-      enumerable: false,
-      value() {
-        let idx = 0;
-        const iter = _ObjectCreate(null) as { next: () => { value: T | undefined; done: boolean } };
-        iter.next = () => {
-          const res = _ObjectCreate(null) as { value: T | undefined; done: boolean };
-          if (idx < count) {
-            res.value = items[idx++];
-            res.done = false;
-          } else {
-            res.value = undefined;
-            res.done = true;
-          }
-          return res;
-        };
-        return iter;
-      },
-    });
-    return items;
-  };
   const sanitizeAnimationKeyframes = (raw: unknown, label: string): unknown => {
     if (!isWebIdlObject(raw)) return raw;
     const sanitizeVal = (key: string, val: unknown): unknown => {
@@ -14287,7 +14297,7 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
           pushArr(arr, _Number(item));
         }
       }
-      return arr;
+      return sealSafeArray(arr);
     }
     const cleanPt = _ObjectCreate(null) as Record<string, unknown>;
     if (rec.x !== undefined) cleanPt.x = _Number(rec.x);

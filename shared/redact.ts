@@ -1,4 +1,113 @@
 /**
+ * Redact credentialed URL userinfo (`<scheme>://<userinfo>@<host>`) in strictly
+ * linear O(N) time without regex backtracking. Preserves path handles such as
+ * `https://omnisynth.app/@handle` (where `/` precedes `@`) and short non-secret
+ * SSH usernames such as `ssh://git@github.com/...`.
+ */
+function redactUrlUserinfo(text: string): string {
+  if (!text.includes("://") || !text.includes("@")) return text;
+  let out = "";
+  let copyFrom = 0;
+  let searchFrom = 0;
+  while (searchFrom < text.length) {
+    const sep = text.indexOf("://", searchFrom);
+    if (sep < 0) break;
+    searchFrom = sep + 3;
+    if (sep === 0) continue;
+    let schemePos = sep - 1;
+    let hasAlpha = false;
+    while (schemePos >= 0) {
+      const c = text.charCodeAt(schemePos);
+      const isAlpha = (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a);
+      const isSchemeCont = isAlpha || (c >= 0x30 && c <= 0x39) || c === 0x2b || c === 0x2d || c === 0x2e;
+      if (!isSchemeCont) break;
+      if (isAlpha) hasAlpha = true;
+      schemePos--;
+    }
+    if (!hasAlpha) continue;
+    const authStart = sep + 3;
+    let p = authStart;
+    let lastAtBeforeDelim = -1;
+    let lastAtAfterDelim = -1;
+    let firstDelim = -1;
+    let firstColon = -1;
+    let sawDelimAfterAt = false;
+    while (p < text.length) {
+      const c = text.charCodeAt(p);
+      if (c === 0x40 /* @ */) {
+        if (firstDelim < 0) {
+          lastAtBeforeDelim = p;
+        } else if (!sawDelimAfterAt) {
+          lastAtAfterDelim = p;
+        }
+      } else if (c === 0x3a /* : */ && firstColon < 0) {
+        firstColon = p;
+      } else if (c === 0x3f /* ? */ || c === 0x23 /* # */) {
+        if (firstDelim < 0) {
+          firstDelim = p;
+        } else if (lastAtAfterDelim >= 0) {
+          sawDelimAfterAt = true;
+        }
+      } else if (
+        c === 0x2f /* / */ ||
+        c === 0x22 /* " */ ||
+        c === 0x27 /* ' */ ||
+        c === 0x3c /* < */ ||
+        c === 0x3e /* > */ ||
+        c <= 0x20 ||
+        c === 0x7f
+      ) {
+        break;
+      }
+      p++;
+    }
+    let targetAt = -1;
+    if (lastAtBeforeDelim > authStart) {
+      const userinfo = text.slice(authStart, lastAtBeforeDelim);
+      if (userinfo.includes(":") || userinfo.length >= 8) {
+        targetAt = lastAtBeforeDelim;
+      }
+    } else if (lastAtAfterDelim > authStart && firstDelim >= 0) {
+      // No `@` appeared before `?`/`#`. Redact only when it looks like a `user:pass` credential
+      // containing raw `?`/`#` (e.g. `https://user:p#ss@host`), not an ordinary `host:port?email=a@b`.
+      if (firstColon >= authStart && firstColon < firstDelim) {
+        const beforeDelim = text.slice(authStart, firstDelim);
+        const beforeColon = text.slice(authStart, firstColon);
+        const afterColon = text.slice(firstColon + 1, firstDelim);
+        const isIpv6Host = /^\[[0-9A-Fa-f:.]+\](?::\d{1,5})?$/.test(beforeDelim);
+        const isPort = /^\d{1,5}$/.test(afterColon) && Number(afterColon) <= 65535;
+        const isValidHost = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(beforeColon);
+        const looksLikeQueryParam =
+          text.charCodeAt(firstDelim) === 0x3f /* ? */ &&
+          text.slice(firstDelim + 1, lastAtAfterDelim).includes("=");
+        const isHostPort =
+          isIpv6Host ||
+          (isPort &&
+            isValidHost &&
+            (beforeColon.includes(".") || beforeColon.toLowerCase() === "localhost" || looksLikeQueryParam));
+        if (!isHostPort) {
+          targetAt = lastAtAfterDelim;
+        }
+      }
+    }
+    if (targetAt <= authStart) continue;
+    out += text.slice(copyFrom, authStart) + "[redacted]";
+    copyFrom = targetAt;
+    searchFrom = targetAt + 1;
+  }
+  return copyFrom === 0 ? text : out + text.slice(copyFrom);
+}
+
+const SECRET_KV_NAMES =
+  "x-goog-api-key|x-api-key|api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|id[-_]?token|client[-_]?secret|api[-_]?secret|secret[-_]?key|private[-_]?key|password|passwd";
+const SECRET_KV_DQ_RE = new RegExp(`(["']?)\\b(${SECRET_KV_NAMES})\\1\\s*([:=])\\s*"(?:\\\\.|[^"\\\\\\r\\n]){4,}"`, "gi");
+const SECRET_KV_SQ_RE = new RegExp(`(["']?)\\b(${SECRET_KV_NAMES})\\1\\s*([:=])\\s*'(?:\\\\.|[^'\\\\\\r\\n]){4,}'`, "gi");
+const SECRET_KV_UNQUOTED_RE = new RegExp(
+  `(["']?)\\b(${SECRET_KV_NAMES})\\1\\s*([:=])\\s*[A-Za-z0-9._~+/:!@$%=-]{8,}`,
+  "gi",
+);
+
+/**
  * Redact API keys, bearer tokens, and common credential patterns from error
  * messages before they reach stderr, logs, IPC replies, or UI toasts.
  * Pure JS (no Node built-ins) so it works identically in CLI, Electron main,
@@ -12,20 +121,34 @@ export function redactSecrets(text: string, ...keys: Array<string | undefined>):
     if (trimmed.length < 4 || trimmed === "ollama") continue;
     out = out.split(trimmed).join("[redacted]");
   }
+  out = redactUrlUserinfo(out);
   return out
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]")
     .replace(
-      /(["']?)\b(x-goog-api-key|x-api-key|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|api[-_]?secret)\1\s*([:=])\s*(["']?)[A-Za-z0-9._~+/=-]{8,}\4/gi,
-      "$1$2$1$3 $4[redacted]$4",
+      /\b((?:Proxy-)?Authorization["']?\s*[:=]\s*")((?:Bearer|Basic|Token|Api[-_]?Key|Digest)\s+)(?:\\.|[^"\\\r\n]){4,}"/gi,
+      '$1$2[redacted]"',
     )
-    .replace(/(https?:\/\/)([^/\s@"'<>:]+):([^/\s@"'<>]+)@/gi, "$1[redacted]@")
-    .replace(/([?&](?:api[-_]?key|access_token|refresh_token|auth_token|token|client_secret|secret)=)[^&#\s"'<>]{8,}/gi, "$1[redacted]")
+    .replace(
+      /\b((?:Proxy-)?Authorization["']?\s*[:=]\s*')((?:Bearer|Basic|Token|Api[-_]?Key|Digest)\s+)(?:\\.|[^'\\\r\n]){4,}'/gi,
+      "$1$2[redacted]'",
+    )
+    .replace(/\b((?:Proxy-)?Authorization\s*[:=]\s*Digest\s+)[^\r\n}{;]{6,}/gi, "$1[redacted]")
+    .replace(
+      /\b((?:Proxy-)?Authorization\s*[:=]\s*(?:Bearer|Basic|Token|Api[-_]?Key)\s+)[^\s"',;}{]{6,}/gi,
+      "$1[redacted]",
+    )
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/:=-]{8,}/gi, "$1 [redacted]")
+    .replace(/\b(Token|Api[-_]?Key)\s+(?=[A-Za-z0-9._~+/:=-]*[\d_.:/+=])[A-Za-z0-9._~+/:=-]{8,}/gi, "$1 [redacted]")
+    .replace(SECRET_KV_DQ_RE, '$1$2$1$3 "[redacted]"')
+    .replace(SECRET_KV_SQ_RE, "$1$2$1$3 '[redacted]'")
+    .replace(SECRET_KV_UNQUOTED_RE, "$1$2$1$3 [redacted]")
+    .replace(/([?&](?:api[-_]?key|access_token|refresh_token|auth_token|id_token|token|client_secret|secret)=)[^&#\s"'<>]{8,}/gi, "$1[redacted]")
     // For bare `key=` query params, avoid corrupting musical keys like `?key=Am` or `?key=F-sharp-minor`:
     // redact only credential-shaped values (known key prefixes, >=8 chars containing a digit, or >=24 unbroken token chars, including percent escapes).
     .replace(
       /([?&]key=)(?:AIza[0-9A-Za-z_-]{16,}|(?=[A-Za-z0-9._~+/=%-]*\d)[A-Za-z0-9._~+/=%-]{8,}|[A-Za-z0-9+/=%]{24,})/g,
       "$1[redacted]",
     )
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
     .replace(/\b(?:ditto|sk|or|dk|ek|rk|pk)[-_][A-Za-z0-9_-]{12,}\b/g, "[redacted]")
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[redacted]")
     .replace(/\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g, "[redacted]")

@@ -618,3 +618,217 @@ test("AudioDeck.purge() forgets the active recording pass from keeper so recover
   assert.equal(deck.state().recording, null, "purge() must end active recording");
   assert.deepEqual(forgotten, [activePassId], "purge() must forget the active recording pass from keeper");
 });
+
+test("AudioDeck.prepare() discards stale in-flight readTake() results after purge() and project-switch load()", async () => {
+  const ctx = Tone.getContext() as unknown as { createBuffer: (c: number, len: number, sr: number) => unknown };
+  const origCreateBuffer = ctx.createBuffer;
+  const origIdb = (globalThis as { indexedDB?: unknown }).indexedDB;
+  ctx.createBuffer = (_c: number, len: number, sr: number) => {
+    const data = new Float32Array(len);
+    return { getChannelData: () => data, duration: len / sr, sampleRate: sr, length: len };
+  };
+
+  let pendingGets: Array<{ id: string; resolve: (val: unknown) => void }> = [];
+  closeTakesDb();
+  (globalThis as { indexedDB?: unknown }).indexedDB = {
+    open: () => {
+      const transaction = () => ({
+        objectStore: () => ({
+          get: (id: string) => {
+            const req: Record<string, unknown> = {};
+            pendingGets.push({
+              id,
+              resolve: (val: unknown) => {
+                req.result = val;
+                (req.onsuccess as (() => void) | undefined)?.();
+              },
+            });
+            return req;
+          },
+        }),
+      });
+      const request: Record<string, unknown> = { result: { transaction, close: () => {} } };
+      queueMicrotask(() => (request.onsuccess as () => void)());
+      return request;
+    },
+  };
+
+  try {
+    const clip1 = { id: "c1", take: "take-a1", start: 0, offset: 0, duration: 1 };
+    const clip2 = { id: "c2", take: "take-a2", start: 1, offset: 0, duration: 1 };
+    const songATracks = [{ id: "at1", name: "Voice A", volume: 0, pan: 0, muted: false, solo: false, clips: [clip1, clip2] }];
+
+    // Case 1: purge() (sign-out/eviction) while readTake("take-a1") is in-flight.
+    {
+      pendingGets = [];
+      const host = createFakeHost();
+      const deck = new AudioDeck(host);
+      deck.load(songATracks);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(pendingGets.length, 1, "prepare() should be awaiting readTake('take-a1')");
+      assert.equal(pendingGets[0].id, "take-a1");
+
+      const changedBefore = host.changedCount;
+      deck.purge();
+      const changedAfterPurge = host.changedCount;
+      assert.ok(changedAfterPurge > changedBefore);
+
+      pendingGets[0].resolve({
+        id: "take-a1",
+        createdAt: Date.now(),
+        sampleRate: 44_100,
+        samples: new Int16Array(4_410).fill(4096),
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      assert.equal(deck.waveform(clip1, 4), null, "stale prepare() must not re-insert take-a1 after purge()");
+      assert.equal(deck.isMissing(clip1), false, "stale prepare() must not populate missing with take-a1 after purge()");
+      assert.equal(deck.isMissing(clip2), false, "stale prepare() must not iterate to take-a2 after purge()");
+      assert.equal(pendingGets.length, 1, "stale prepare() must not issue readTake('take-a2') after purge()");
+      assert.equal(host.changedCount, changedAfterPurge, "stale prepare() must not emit host.changed() after purge()");
+    }
+
+    // Case 2: load([]) (project switch / undo) while readTake("take-a1") is in-flight.
+    {
+      pendingGets = [];
+      const host = createFakeHost();
+      const deck = new AudioDeck(host);
+      deck.load(songATracks);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(pendingGets.length, 1);
+
+      deck.load([]);
+      const changedAfterSwitch = host.changedCount;
+
+      pendingGets[0].resolve({
+        id: "take-a1",
+        createdAt: Date.now(),
+        sampleRate: 44_100,
+        samples: new Int16Array(4_410).fill(4096),
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      assert.equal(deck.waveform(clip1, 4), null, "stale prepare() must not re-insert Song A take after switching to Song B");
+      assert.equal(deck.isMissing(clip2), false, "stale prepare() must not mark Song A takes missing on Song B");
+      assert.equal(pendingGets.length, 1, "stale prepare() must stop before fetching Song A's second take");
+      assert.equal(host.changedCount, changedAfterSwitch, "stale prepare() must not emit host.changed() after project switch");
+    }
+  } finally {
+    closeTakesDb();
+    ctx.createBuffer = origCreateBuffer;
+    (globalThis as { indexedDB?: unknown }).indexedDB = origIdb;
+  }
+});
+
+test("AudioDeck.settle() suppresses unsaved retention and error toasts when saveTake() rejects after purge()", async () => {
+  const host = createFakeHost();
+  const mic = createFakeInput();
+  mic.handle.finish = () => ({
+    sampleRate: 48_000,
+    start: 0,
+    inputLatency: 0,
+    samples: new Int16Array(4_800).fill(4096),
+    truncated: false,
+  });
+  const ctx = Tone.getContext() as unknown as { createBuffer: (c: number, len: number, sr: number) => unknown };
+  const origCreateBuffer = ctx.createBuffer;
+  const origIdb = (globalThis as { indexedDB?: unknown }).indexedDB;
+  ctx.createBuffer = (_c: number, len: number, sr: number) => {
+    const data = new Float32Array(len);
+    return { getChannelData: () => data, duration: len / sr, sampleRate: sr, length: len };
+  };
+
+  let failPut!: () => void;
+  closeTakesDb();
+  (globalThis as { indexedDB?: unknown }).indexedDB = {
+    open: () => {
+      const transaction = () => {
+        const tx: Record<string, unknown> = {
+          error: new Error("aborted during sign-out"),
+          objectStore: () => ({
+            put: () => {
+              failPut = () => (tx.onabort as (() => void) | undefined)?.();
+            },
+          }),
+        };
+        return tx;
+      };
+      const request: Record<string, unknown> = { result: { transaction, close: () => {} } };
+      queueMicrotask(() => (request.onsuccess as () => void)());
+      return request;
+    },
+  };
+
+  try {
+    const problems: string[] = [];
+    const deck = new AudioDeck(host, { openInput: async () => mic.handle });
+    deck.onProblem = (msg) => problems.push(msg);
+    const track = deck.add("Voice");
+    await deck.record(track.id, { countIn: 0 });
+    deck.onStop();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(failPut, "saveTake() transaction should be pending");
+
+    // Sign-out/eviction purges deck while saveTake() is in flight, then the IDB transaction aborts.
+    deck.purge();
+    failPut();
+    await new Promise((r) => setTimeout(r, 15));
+
+    const priv = deck as unknown as { takes: Map<string, unknown>; unsaved: Set<string>; handled: Set<string> };
+    assert.equal(priv.takes.size, 0, "aborted saveTake after purge() must not leave take in memory");
+    assert.equal(priv.unsaved.size, 0, "aborted saveTake after purge() must not repopulate unsaved set");
+    assert.equal(priv.handled.size, 0, "aborted saveTake after purge() must clear handled pass ID");
+    assert.deepEqual(problems, [], "aborted saveTake after purge() must not emit error toasts");
+  } finally {
+    closeTakesDb();
+    ctx.createBuffer = origCreateBuffer;
+    (globalThis as { indexedDB?: unknown }).indexedDB = origIdb;
+  }
+});
+
+test("AudioDeck.render() rejects if load() or purge() mutates the deck while OfflineAudioContext.startRendering() is pending", async () => {
+  const origOffline = (globalThis as { OfflineAudioContext?: unknown }).OfflineAudioContext;
+  let resolveRender!: (buf: { getChannelData: (ch: number) => Float32Array }) => void;
+
+  class FakeOfflineAudioContext {
+    destination = {};
+    createStereoPanner() {
+      return { pan: { value: 0 }, connect() { return this; } };
+    }
+    createGain() {
+      return {
+        gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {} },
+        connect() { return this; },
+      };
+    }
+    createBufferSource() {
+      return { buffer: null, connect() {}, start() {} };
+    }
+    startRendering() {
+      return new Promise<{ getChannelData: (ch: number) => Float32Array }>((resolve) => {
+        resolveRender = resolve;
+      });
+    }
+  }
+  (globalThis as { OfflineAudioContext?: unknown }).OfflineAudioContext = FakeOfflineAudioContext;
+
+  try {
+    for (const action of ["load", "purge"] as const) {
+      const host = createFakeHost();
+      const deck = new AudioDeck(host);
+      const track = deck.add("Voice");
+
+      const renderPromise = deck.render(track.id, 1, 48_000);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(resolveRender, `OfflineAudioContext.startRendering() should be pending (${action})`);
+
+      if (action === "load") deck.load([]);
+      else deck.purge();
+
+      resolveRender({ getChannelData: () => new Float32Array(48_000) });
+      await assert.rejects(renderPromise, /The song changed during export\./);
+    }
+  } finally {
+    (globalThis as { OfflineAudioContext?: unknown }).OfflineAudioContext = origOffline;
+  }
+});

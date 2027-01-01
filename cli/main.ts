@@ -363,7 +363,11 @@ export function safeJsonStringify(value: unknown): string {
 }
 
 function out(json: boolean, value: unknown, text: () => string): void {
-  process.stdout.write(json ? safeJsonStringify(value) + "\n" : sanitizeCliBlock(text()) + "\n");
+  process.stdout.write(
+    json
+      ? safeJsonStringify(redactSecretsDeep(value)) + "\n"
+      : redactSecrets(sanitizeCliBlock(text())) + "\n",
+  );
 }
 
 function needFile(path: string | undefined, what: string): string {

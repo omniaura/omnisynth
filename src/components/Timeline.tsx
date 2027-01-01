@@ -5,6 +5,7 @@ import { barStart, placeAt } from "../../shared/transport";
 import { engine, type TrackState } from "../engine/engine";
 import { stepsPerBar } from "../engine/patterns";
 import { projectHistory } from "../lib/history";
+import { mayPersistLocal, onStudioClear, onStudioLeave } from "../lib/site";
 import { computePartPitchRange, notePitch } from "../lib/timeline-pitch";
 import { editTone } from "../lib/tone-history";
 import { attempt, recorder } from "../lib/transport";
@@ -127,7 +128,15 @@ export default function Timeline(props: { simple?: boolean }) {
     return recording() ? Math.max(lap, Math.ceil((position() + 1) / shape().length) * shape().length) : lap;
   });
 
+  let disposed = false;
+  let monitorSeq = 0;
+  let trackAddSeq = 0;
+
   createEffect(() => {
+    if (props.simple) {
+      monitorSeq++;
+      trackAddSeq++;
+    }
     if (props.simple && song.monitoring) void engine.deck.setMonitor(false);
   });
 
@@ -138,9 +147,21 @@ export default function Timeline(props: { simple?: boolean }) {
     const { refresh } = recorder;
     refresh();
     navigator.mediaDevices?.addEventListener("devicechange", refresh);
+    const cancelPending = () => {
+      monitorSeq++;
+      trackAddSeq++;
+      void engine.deck.setMonitor(false);
+    };
+    const stopLeave = onStudioLeave(cancelPending);
+    const stopClear = onStudioClear(cancelPending);
     onCleanup(() => {
+      disposed = true;
+      monitorSeq++;
+      trackAddSeq++;
       cancelAnimationFrame(frame);
       navigator.mediaDevices?.removeEventListener("devicechange", refresh);
+      stopLeave();
+      stopClear();
       void engine.deck.setMonitor(false);
     });
   });
@@ -192,9 +213,26 @@ export default function Timeline(props: { simple?: boolean }) {
         <div class="input-level" role="meter" aria-label="Microphone level" aria-valuemin="0" aria-valuemax="1" aria-valuenow={Number(level().toFixed(2))}><i classList={{ hot: level() > 0.98 }} style={{ width: `${Math.sqrt(level()) * 100}%` }} /></div>
       </Show>
       <Show when={!props.simple}>
-        <button class="btn-ghost small" classList={{ active: song.monitoring }} aria-pressed={song.monitoring} title="Use headphones, or it will feed back" disabled={recording()} onClick={() => { const on = !song.monitoring; void engine.init().then(() => engine.deck.setMonitor(on, device())).catch((error) => store.showToast(errorMessage(error))); }}>Hear myself</button>
+        <button class="btn-ghost small" classList={{ active: song.monitoring }} aria-pressed={song.monitoring} title="Use headphones, or it will feed back" disabled={recording()} onClick={() => {
+          const on = !song.monitoring;
+          const seq = ++monitorSeq;
+          void engine.init().then(() => {
+            if (disposed || props.simple || seq !== monitorSeq || !mayPersistLocal()) return;
+            return engine.deck.setMonitor(on, device());
+          }).catch((error) => {
+            if (!disposed && seq === monitorSeq) store.showToast(errorMessage(error));
+          });
+        }}>Hear myself</button>
         <span class="spacer" />
-        <button class="btn-ghost small" disabled={projectHistory.busy()} onClick={() => { void engine.init().then(() => editTone(() => engine.deck.add())).catch((error) => store.showToast(errorMessage(error))); }}>+ Voice track</button>
+        <button class="btn-ghost small" disabled={projectHistory.busy()} onClick={() => {
+          const seq = ++trackAddSeq;
+          void engine.init().then(() => {
+            if (disposed || props.simple || seq !== trackAddSeq || projectHistory.busy() || !mayPersistLocal()) return;
+            editTone(() => engine.deck.add());
+          }).catch((error) => {
+            if (!disposed && seq === trackAddSeq) store.showToast(errorMessage(error));
+          });
+        }}>+ Voice track</button>
       </Show>
       <Show when={recording()}><span class="recording-tip">Headphones keep the beat out of your take.</span></Show>
     </div>

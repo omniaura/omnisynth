@@ -832,3 +832,127 @@ test("AudioDeck.render() rejects if load() or purge() mutates the deck while Off
     (globalThis as { OfflineAudioContext?: unknown }).OfflineAudioContext = origOffline;
   }
 });
+
+test("AudioEngine.play() cancels when stop(), clear(), or importSong() runs while init() is pending", async () => {
+  const { AudioEngine } = await import("./engine");
+
+  for (const action of ["stop", "clear", "importSong"] as const) {
+    const eng = Object.create(AudioEngine.prototype) as InstanceType<typeof AudioEngine>;
+    const priv = eng as unknown as {
+      started: boolean;
+      isPlaying: boolean;
+      playGeneration: number;
+      tracks: Map<string, unknown>;
+      loopRange: unknown;
+      masterGain: number;
+      master: unknown;
+      mastering: unknown;
+      masterFxConfig: unknown[];
+      masterFxBudget: Record<string, number>;
+      mods: { clear: () => void; macros: Map<string, number>; stop: () => void };
+      deck: { purge: () => void; load: (raw: unknown) => void; onStop: () => void };
+      init: (startAudio?: boolean) => Promise<void>;
+      begin: (countInBars?: number) => void;
+      emitChange: () => void;
+    };
+    let resolveInit!: () => void;
+    let beginCalls = 0;
+    priv.started = false;
+    priv.isPlaying = false;
+    priv.playGeneration = 0;
+    priv.tracks = new Map();
+    priv.loopRange = null;
+    priv.masterGain = 0.5;
+    priv.master = null;
+    priv.mastering = null;
+    priv.masterFxConfig = [];
+    priv.masterFxBudget = { effects: 0, reverbs: 0, reverbSeconds: 0, worklets: 0 };
+    priv.mods = { clear() {}, macros: new Map(), stop() {} };
+    priv.deck = { purge() {}, load() {}, onStop() {} };
+    priv.emitChange = () => {};
+    priv.init = () => new Promise<void>((resolve) => { resolveInit = resolve; });
+    priv.begin = () => {
+      beginCalls++;
+      priv.isPlaying = true;
+    };
+
+    const playPromise = eng.play(1);
+    assert.ok(resolveInit, `play() should be awaiting init() (${action})`);
+
+    if (action === "stop") {
+      eng.stop();
+      resolveInit();
+    } else if (action === "clear") {
+      // Simulate clear() invalidating playGeneration via stop() before init() resolves.
+      eng.stop();
+      priv.deck.purge();
+      resolveInit();
+    } else {
+      // Simulate importSong() bumping playGeneration before awaiting init(false).
+      priv.playGeneration++;
+      resolveInit();
+    }
+
+    await playPromise;
+    assert.equal(beginCalls, 0, `begin() must not execute after ${action}() cancels an in-flight play()`);
+    assert.equal(priv.isPlaying, false, `isPlaying must remain false after ${action}() cancels play()`);
+  }
+});
+
+test("AudioDeck.record() stops host playback if pass is discarded while host.play() is pending, and snapshotToken() advances on mutations", async () => {
+  const host = createFakeHost();
+  const mic = createFakeInput();
+  let resolvePlay!: (musicStart: number) => void;
+  let playing = false;
+  let stopCalls = 0;
+  host.playing = () => playing;
+  host.stop = () => {
+    stopCalls++;
+    playing = false;
+  };
+  host.play = () => new Promise<number>((resolve) => {
+    resolvePlay = (t) => {
+      playing = true;
+      resolve(t);
+    };
+  });
+
+  const deck = new AudioDeck(host, { openInput: async () => mic.handle });
+  const t0 = deck.snapshotToken();
+  const track = deck.add("Voice");
+
+  const recPromise = deck.record(track.id, { countIn: 1 });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(resolvePlay, "record() should be awaiting host.play()");
+
+  deck.discardRecording();
+  const t1 = deck.snapshotToken();
+  assert.notEqual(t1, t0, "discardRecording() must advance snapshotToken()");
+
+  // Late host.play() settlement after discardRecording() must immediately re-stop the host.
+  resolvePlay(1.25);
+  await recPromise;
+  assert.equal(playing, false, "host playback must be stopped if pass was discarded while host.play() was pending");
+  assert.ok(stopCalls >= 2, "discardRecording() and late host.play() cleanup must both stop playback");
+
+  deck.load([]);
+  const t2 = deck.snapshotToken();
+  assert.notEqual(t2, t1, "load() must advance snapshotToken()");
+  deck.purge();
+  const t3 = deck.snapshotToken();
+  assert.notEqual(t3, t2, "purge() must advance snapshotToken()");
+});
+
+test("transport.ts and Timeline.tsx cancel pending recording/monitor/voice-track starts on studio leave, clear, or unmount", () => {
+  const transportSrc = readFileSync(join(process.cwd(), "src", "lib", "transport.ts"), "utf8");
+  assert.match(transportSrc, /onStudioLeave\(\(\) => \{\s*sessionGen\+\+;/);
+  assert.match(transportSrc, /onStudioClear\(\(\) => \{\s*sessionGen\+\+;/);
+  assert.match(transportSrc, /if \(gen !== sessionGen \|\| !mayPersistLocal\(\) \|\| projectHistory\.busy\(\)\) return;/);
+  assert.match(transportSrc, /if \(gen !== sessionGen \|\| !mayPersistLocal\(\)\) \{\s*engine\.deck\.discardRecording\(\);\s*return;\s*\}/);
+
+  const timelineSrc = readFileSync(join(process.cwd(), "src", "components", "Timeline.tsx"), "utf8");
+  assert.match(timelineSrc, /const stopLeave = onStudioLeave\(cancelPending\);/);
+  assert.match(timelineSrc, /const stopClear = onStudioClear\(cancelPending\);/);
+  assert.match(timelineSrc, /if \(disposed \|\| props\.simple \|\| seq !== monitorSeq \|\| !mayPersistLocal\(\)\) return;/);
+  assert.match(timelineSrc, /if \(disposed \|\| props\.simple \|\| seq !== trackAddSeq \|\| projectHistory\.busy\(\) \|\| !mayPersistLocal\(\)\) return;/);
+});

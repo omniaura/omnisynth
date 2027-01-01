@@ -93,6 +93,13 @@ test("renderer export pre-validates duration/voice limits, avoids 64x mix JSON d
   // prepareExport must render voices sequentially instead of Promise.all(voices.map(...)).
   const exportSrc = readFileSync(join(process.cwd(), "src", "lib", "export-song.ts"), "utf8");
   assert.equal(exportSrc.includes("Promise.all(voices.map"), false, "prepareExport must not concurrently render all voices with Promise.all");
+  assert.match(exportSrc, /onProjectSwitch\(\(\) => \{ exportGen\+\+; \}\);/);
+  assert.match(exportSrc, /onStudioLeave\(\(\) => \{ exportGen\+\+; \}\);/);
+  assert.match(exportSrc, /onStudioClear\(\(\) => \{ exportGen\+\+; \}\);/);
+  assert.match(exportSrc, /const deckToken = engine\.deck\.snapshotToken\(\);/);
+  assert.match(exportSrc, /tempoOf\(songShape\(song\), song\.bpm\)\.seconds\(0, effectiveBeats\)/);
+  assert.equal(exportSrc.includes("engine.deck.tempo().seconds("), false, "prepareExport must compute seconds from the snapshotted song, not live deck tempo");
+  assert.match(exportSrc, /return \{ source: song, name: initialName,/);
 });
 
 test("withEnding bounds malformed timeSignature, extreme BPM, and prototype subdivision keys", () => {

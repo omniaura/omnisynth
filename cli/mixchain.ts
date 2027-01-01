@@ -151,20 +151,44 @@ function findBlockMixDirective(code: string): string | undefined {
 }
 
 const MIX_TAG = "@mix";
+const SAMPLES_TAG = "@samples";
+const LINE_MIX_RE = /(?:^|[ \t])\/\/[ \t]*@mix[ \t]+[^\r\n]*/gm;
 
 /**
- * Strip all `/* @mix ... *\/` block directives—including arbitrarily nested
- * reconstructions like `/* /* @mix {} *\/ @mix {} *\/` or `/* @mi/* @mix {} *\/x {} *\/`—in
- * strictly linear O(N) worst-case time using a single-pass character stack.
+ * Strip `/* @mix ... *\/` block directives, `// @mix ...` line directives, and
+ * (when `stripSamples` is true) `// @samples ...` line directives—including
+ * arbitrarily nested and interleaved reconstructions such as
+ * `/*\n///* @mix {} *\/ @mix x\n@mix {} *\/`—in strictly linear O(N) worst-case
+ * time using a single-pass character stack.
  */
-function stripBlockMixDirectives(src: string): string {
+function stripDirectivesSinglePass(src: string, stripSamples: boolean): string {
   const chars: string[] = [];
+  const newlines: number[] = [];
+  const nonWs: number[] = [];
   const openStack: Array<{ start: number; wsEnd: number; stage: number }> = [];
+  const slashStack: Array<{
+    mixStart: number;
+    samplesStart: number;
+    slashEnd: number;
+    wsEnd: number;
+    stage: number; // 0 = horiz ws, 1 = "@", 2..4 = "@mix", 12..18 = "@samples", -1 = failed
+  }> = [];
   let activeMixStart = -1;
+  let activeLineKind: 0 | 1 | 2 = 0; // 1 = // @mix, 2 = // @samples
+  let activeLineStart = -1;
 
   const isWs = (ch: string): boolean => /\s/.test(ch);
+  const isHorizWs = (ch: string): boolean => ch === " " || ch === "\t";
 
-  const recomputeTopStage = (): void => {
+  const truncateChars = (targetLen: number): void => {
+    chars.length = targetLen;
+    while (newlines.length > 0 && newlines[newlines.length - 1] >= targetLen) newlines.pop();
+    while (nonWs.length > 0 && nonWs[nonWs.length - 1] >= targetLen) nonWs.pop();
+    while (openStack.length > 0 && openStack[openStack.length - 1].start >= targetLen) openStack.pop();
+    while (slashStack.length > 0 && slashStack[slashStack.length - 1].slashEnd > targetLen) slashStack.pop();
+  };
+
+  const recomputeTopOpen = (): void => {
     if (openStack.length === 0) return;
     const top = openStack[openStack.length - 1];
     if (top.wsEnd > chars.length) top.wsEnd = chars.length;
@@ -201,17 +225,124 @@ function stripBlockMixDirectives(src: string): string {
     }
   };
 
+  const recomputeTopSlash = (): void => {
+    if (slashStack.length === 0) return;
+    const top = slashStack[slashStack.length - 1];
+    if (top.wsEnd > chars.length) top.wsEnd = chars.length;
+    if (top.wsEnd < top.slashEnd) top.wsEnd = top.slashEnd;
+    let i = top.wsEnd;
+    while (i < chars.length && isHorizWs(chars[i])) i++;
+    top.wsEnd = i;
+    if (i === chars.length) {
+      top.stage = 0;
+      return;
+    }
+    if (chars[i] !== "@") {
+      top.stage = -1;
+      return;
+    }
+    i++;
+    if (i === chars.length) {
+      top.stage = 1;
+      return;
+    }
+    if (chars[i] === "m") {
+      let stage = 2;
+      i++;
+      while (stage < 4 && i < chars.length) {
+        if (chars[i] !== MIX_TAG[stage]) {
+          top.stage = -1;
+          return;
+        }
+        stage++;
+        i++;
+      }
+      if (stage < 4) {
+        top.stage = stage;
+        return;
+      }
+      if (i === chars.length) {
+        top.stage = 4;
+        return;
+      }
+      if (isHorizWs(chars[i])) {
+        activeLineKind = 1;
+        activeLineStart = top.mixStart;
+        slashStack.pop();
+      } else {
+        top.stage = -1;
+      }
+      return;
+    }
+    if (stripSamples && top.samplesStart >= 0 && chars[i] === "s") {
+      let stage = 2;
+      i++;
+      while (stage < 8 && i < chars.length) {
+        if (chars[i] !== SAMPLES_TAG[stage]) {
+          top.stage = -1;
+          return;
+        }
+        stage++;
+        i++;
+      }
+      if (stage < 8) {
+        top.stage = 10 + stage;
+        return;
+      }
+      if (i === chars.length) {
+        top.stage = 18;
+        return;
+      }
+      if (isHorizWs(chars[i])) {
+        activeLineKind = 2;
+        activeLineStart = top.samplesStart;
+        slashStack.pop();
+      } else {
+        top.stage = -1;
+      }
+      return;
+    }
+    top.stage = -1;
+  };
+
   for (let idx = 0; idx < src.length; idx++) {
     const ch = src[idx];
+
+    if (activeLineKind !== 0) {
+      if (ch !== "\n" && ch !== "\r") continue;
+      const kind = activeLineKind;
+      truncateChars(activeLineStart);
+      activeLineKind = 0;
+      activeLineStart = -1;
+      recomputeTopOpen();
+      if (activeMixStart === -1) recomputeTopSlash();
+      if (kind === 2) {
+        // Match `(?:\r?\n|$)` for `// @samples`: consume `\n` or `\r\n`, leave bare `\r`.
+        if (ch === "\n") continue;
+        if (ch === "\r" && idx + 1 < src.length && src[idx + 1] === "\n") {
+          idx++;
+          continue;
+        }
+      }
+      // Fall through so preserved `\n` / `\r` is processed against the truncated prefix.
+    }
+
     const prev = chars.length > 0 ? chars[chars.length - 1] : "";
+    const pos = chars.length;
     chars.push(ch);
     const len = chars.length;
+    if (ch === "\n" || ch === "\r") {
+      newlines.push(pos);
+    } else if (!isHorizWs(ch)) {
+      nonWs.push(pos);
+    }
 
     if (activeMixStart !== -1) {
       if (prev === "*" && ch === "/" && len >= activeMixStart + 4) {
-        chars.length = activeMixStart;
+        truncateChars(activeMixStart);
         activeMixStart = -1;
-        recomputeTopStage();
+        recomputeTopOpen();
+        if (activeMixStart === -1) recomputeTopSlash();
       }
       continue;
     }
@@ -219,6 +350,7 @@ function stripBlockMixDirectives(src: string): string {
     if (prev === "/" && ch === "*") {
       // If `/*/` occurred, the previous `*` was not an opener; pushing `len - 2` handles `/*` cleanly.
       openStack.push({ start: len - 2, wsEnd: len, stage: 0 });
+      if (slashStack.length > 0) slashStack[slashStack.length - 1].stage = -1;
       continue;
     }
 
@@ -226,7 +358,24 @@ function stripBlockMixDirectives(src: string): string {
       const top = openStack[openStack.length - 1];
       if (len >= top.start + 4) {
         openStack.pop();
-        recomputeTopStage();
+        recomputeTopOpen();
+        if (activeMixStart === -1 && slashStack.length > 0) slashStack[slashStack.length - 1].stage = -1;
+        continue;
+      }
+    }
+
+    if (prev === "/" && ch === "/") {
+      const beforeSlash = len >= 3 ? chars[len - 3] : "";
+      const validLinePrefix = len === 2 || beforeSlash === "\n" || beforeSlash === "\r" || isHorizWs(beforeSlash);
+      if (validLinePrefix) {
+        const mixStart = len >= 3 && isHorizWs(beforeSlash) ? len - 3 : len - 2;
+        const lineStart = newlines.length > 0 ? newlines[newlines.length - 1] + 1 : 0;
+        // Exclude the two slashes just pushed onto `nonWs` at `len - 2` and `len - 1`.
+        const prevNonWs = nonWs.length >= 3 ? nonWs[nonWs.length - 3] : -1;
+        const samplesStart = stripSamples && prevNonWs < lineStart ? lineStart : -1;
+        if (slashStack.length > 0) slashStack[slashStack.length - 1].stage = -1;
+        slashStack.push({ mixStart, samplesStart, slashEnd: len, wsEnd: len, stage: 0 });
+        if (openStack.length > 0) openStack[openStack.length - 1].stage = -1;
         continue;
       }
     }
@@ -252,6 +401,60 @@ function stripBlockMixDirectives(src: string): string {
         }
       }
     }
+
+    if (activeMixStart === -1 && slashStack.length > 0) {
+      const top = slashStack[slashStack.length - 1];
+      if (top.stage === 0) {
+        if (isHorizWs(ch)) {
+          top.wsEnd = len;
+        } else if (ch === "@") {
+          top.stage = 1;
+        } else {
+          top.stage = -1;
+        }
+      } else if (top.stage === 1) {
+        if (ch === "m") {
+          top.stage = 2;
+        } else if (stripSamples && top.samplesStart >= 0 && ch === "s") {
+          top.stage = 12;
+        } else {
+          top.stage = -1;
+        }
+      } else if (top.stage >= 2 && top.stage < 4) {
+        top.stage = ch === MIX_TAG[top.stage] ? top.stage + 1 : -1;
+      } else if (top.stage === 4) {
+        if (isHorizWs(ch)) {
+          activeLineKind = 1;
+          activeLineStart = top.mixStart;
+          slashStack.pop();
+        } else {
+          top.stage = -1;
+        }
+      } else if (top.stage >= 12 && top.stage < 18) {
+        top.stage = ch === SAMPLES_TAG[top.stage - 10] ? top.stage + 1 : -1;
+      } else if (top.stage === 18) {
+        if (isHorizWs(ch)) {
+          activeLineKind = 2;
+          activeLineStart = top.samplesStart;
+          slashStack.pop();
+        } else {
+          top.stage = -1;
+        }
+      }
+    }
+  }
+
+  if (activeLineKind !== 0) {
+    truncateChars(activeLineStart);
+  }
+  if (activeMixStart !== -1) {
+    // An unclosed `/* @mix ...` reached EOF without `*/`, so no block directive can exist inside
+    // its tail; strip any line directives inside the unclosed tail in a single linear pass.
+    const head = chars.slice(0, activeMixStart).join("");
+    let tail = chars.slice(activeMixStart).join("");
+    if (stripSamples) tail = stripDirectiveBanks(tail);
+    tail = tail.replace(LINE_MIX_RE, "");
+    return head + tail;
   }
 
   return chars.join("");
@@ -259,35 +462,20 @@ function stripBlockMixDirectives(src: string): string {
 
 /**
  * Remove all `/* @mix ... *\/` block directives and `// @mix ...` line directives
- * from untrusted Strudel code in linear time per pass (iterated until fixed point so
- * interleaved block/line comments cannot reconstruct a directive).
+ * from untrusted Strudel code in strictly linear O(N) worst-case time, including
+ * arbitrarily nested or interleaved block/line reconstructions.
  */
 export function stripDirectiveMix(code: string): string {
-  const stripOnce = (src: string): string =>
-    stripBlockMixDirectives(src).replace(/(?:^|[ \t])\/\/[ \t]*@mix[ \t]+[^\r\n]*/gm, "");
-  let cur = code;
-  for (;;) {
-    const next = stripOnce(cur);
-    if (next === cur) break;
-    cur = next;
-  }
-  return cur;
+  return stripDirectivesSinglePass(code, false);
 }
 
 /**
  * Strip both `// @samples ...` and `// @mix ...` / `/* @mix ... *\/` directives
- * together to a joint fixed point so interleaved directives (such as
- * `/* @mix *\/ // @samples https://...` or `/*\n// @samples x\n@mix {} *\/`)
- * cannot reconstruct one directive after the other is removed.
+ * together in strictly linear O(N) worst-case time so interleaved directives
+ * cannot reconstruct one directive after the other is removed or trigger O(N^2) work.
  */
 export function stripComposeDirectives(code: string): string {
-  let cur = code;
-  for (;;) {
-    const next = stripDirectiveMix(stripDirectiveBanks(cur));
-    if (next === cur) break;
-    cur = next;
-  }
-  return cur;
+  return stripDirectivesSinglePass(code, true);
 }
 
 /** `// @mix {json}` on one line, or a `/* @mix {json} *\/` block. */

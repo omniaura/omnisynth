@@ -1,9 +1,10 @@
-import { createEffect, createSignal, For, on, Show } from "solid-js";
+import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { errorMessage } from "../../shared/errors";
 import type { ProjectListing, ProjectVersion } from "../../shared/ipc";
 import { listProjects, listVersions, openListedProject, restoreVersion } from "../lib/project-files";
 import { importSongFile, listSongs, loadSong, mayReplaceProject, type SavedSong } from "../lib/songs";
 import { projectHistory } from "../lib/history";
+import { mayPersistLocal, onStudioClear, onStudioLeave, studio } from "../lib/site";
 import { store } from "../stores/app";
 import "./ProjectFiles.css";
 
@@ -29,14 +30,33 @@ export default function ProjectFiles(props: { view: "open" | "versions" | null; 
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal("");
 
-  async function run(task: () => Promise<unknown>) {
+  let shown = 0;
+  const activeTurn = (turn: number) => turn === shown && (!studio || mayPersistLocal());
+  function resetView() {
+    shown++;
+    if (dialog?.open) dialog.close();
+    setProjects([]);
+    setSongs([]);
+    setVersions([]);
+    setBusy(false);
+    setLoading(false);
+    setError("");
+    props.close();
+  }
+  onCleanup(() => { shown++; });
+  onCleanup(onStudioLeave(resetView));
+  onCleanup(onStudioClear(resetView));
+
+  async function run(task: (turn: number) => Promise<unknown>) {
     if (busy() || projectHistory.busy()) return;
+    const turn = shown;
+    if (!activeTurn(turn)) return;
     setBusy(true);
     setError("");
-    try { await task(); } catch (reason) { setError(plain(reason)); }
-    finally { setBusy(false); }
+    try { await task(turn); }
+    catch (reason) { if (activeTurn(turn)) setError(plain(reason)); }
+    finally { if (turn === shown) setBusy(false); }
   }
-  let shown = 0;
   createEffect(on(() => props.view, (view) => {
     // The menu can switch lists while one is loading. Only the latest may fill the dialog.
     const turn = ++shown;
@@ -48,19 +68,19 @@ export default function ProjectFiles(props: { view: "open" | "versions" | null; 
     const load = async () => {
       if (view === "versions") {
         const found = await listVersions();
-        if (turn === shown) setVersions(found);
+        if (activeTurn(turn)) setVersions(found);
         return;
       }
       setSongs(listSongs());
       const found = await listProjects();
-      if (turn === shown) setProjects(found);
+      if (activeTurn(turn)) setProjects(found);
     };
-    void load().catch((reason) => { if (turn === shown) setError(plain(reason)); }).finally(() => { if (turn === shown) setLoading(false); });
+    void load().catch((reason) => { if (activeTurn(turn)) setError(plain(reason)); }).finally(() => { if (turn === shown) setLoading(false); });
   }));
-  const replace = (open: () => Promise<unknown>) => run(async () => {
-    if (!(await mayReplaceProject())) return;
+  const replace = (open: () => Promise<unknown>) => run(async (turn) => {
+    if (!(await mayReplaceProject()) || !activeTurn(turn)) return;
     await open();
-    props.close();
+    if (activeTurn(turn)) props.close();
   });
 
   return <dialog ref={dialog} class="project-files" data-testid="project-files" onClose={() => { if (!dialog.open) props.close(); }} onKeyDown={(event) => event.stopPropagation()}>
@@ -87,7 +107,7 @@ export default function ProjectFiles(props: { view: "open" | "versions" | null; 
       <p>OmniSynth keeps these while it saves “{store.songName()}”. Going back to one can be undone.</p>
       <ul>
         <For each={versions()}>{(item) => <li>
-          <button disabled={busy()} onClick={() => void run(async () => { await restoreVersion(item.version); props.close(); store.showToast(`Back to the version from ${when(item.savedAt)}`); })}>
+          <button disabled={busy()} onClick={() => void run(async (turn) => { await restoreVersion(item.version); if (!activeTurn(turn)) return; props.close(); store.showToast(`Back to the version from ${when(item.savedAt)}`); })}>
             <strong>{when(item.savedAt)}{item.version === "unsaved" ? " · could not be saved to the file" : ""}</strong><small>{item.name} · {parts(item.tracks)}</small>
           </button>
         </li>}</For>
@@ -96,7 +116,7 @@ export default function ProjectFiles(props: { view: "open" | "versions" | null; 
     </Show>
     <Show when={error()}><p class="error" role="alert">{error()}</p></Show>
     <footer>
-      <Show when={props.view === "open"}><button disabled={busy()} onClick={() => void run(async () => { if (await importSongFile()) props.close(); })}>Choose a file…</button></Show>
+      <Show when={props.view === "open"}><button disabled={busy()} onClick={() => void run(async (turn) => { if (await importSongFile() && activeTurn(turn)) props.close(); })}>Choose a file…</button></Show>
       <button onClick={() => props.close()}>Close</button>
     </footer>
   </dialog>;

@@ -188,7 +188,11 @@ export function createFiles(send: Send, storage: Store, mayPersist: () => boolea
       if (item.format !== PROJECT) throw new Error("Unsupported file.");
       const local = known ? id : localId(item.id, item.revision ?? 1), chat = kept(local)?.chat;
       keep(local, item.id, item.revision ?? 1, chat);
-      return { id: local, path: FOLDER, fileName: item.title, json: JSON.stringify(item.data), ...(chat ? { chat } : {}) };
+      // Strip any inbound audioTracks so remote cloud projects cannot rebind local IndexedDB voice takes.
+      const inbound = item.data && typeof item.data === "object" && !Array.isArray(item.data)
+        ? (() => { const { audioTracks: _recorded, ...rest } = item.data as Record<string, unknown>; return rest; })()
+        : item.data;
+      return { id: local, path: FOLDER, fileName: item.title, json: JSON.stringify(inbound), ...(chat ? { chat } : {}) };
     },
     versions: async () => [],
     version: async () => null,

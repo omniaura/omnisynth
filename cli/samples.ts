@@ -843,5 +843,5 @@ export function directiveBanks(code: string): string[] {
 
 /** Strip `// @samples ...` directive lines so model-written code cannot inject arbitrary sample URLs. */
 export function stripDirectiveBanks(code: string): string {
-  return code.replace(/^[ \t]*\/\/[ \t]*@samples[ \t]+[^\r\n]*(?:\r?\n|$)/gm, "");
+  return code.replace(/^[ \t]*\/\/[ \t]*@samples[ \t]+[^\r\n\u2028\u2029]*(?:\r?\n|[\u2028\u2029]|$)/gm, "");
 }

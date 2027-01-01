@@ -123,7 +123,7 @@ export async function chat(req: ChatRequest): Promise<ChatResponse> {
     const text = await readBoundedResponseText(res);
     const problem = signedIn && !res.ok ? dittoProblem(res.status, text) : null;
     if (problem) throw new Error(problem);
-    if (!res.ok) throw new Error(`${req.provider}: HTTP ${res.status} ${redactSecrets(text, ...secrets.all()).slice(0, 500)}`);
+    if (!res.ok) throw new Error(`${req.provider}: HTTP ${res.status} ${redactSecrets(text.slice(0, 4096), ...secrets.all()).slice(0, 500)}`);
     const data = JSON.parse(text) as { choices?: Array<{ message: ChatResponse["message"]; finish_reason?: string }> };
     const choice = data.choices?.[0];
     if (!choice?.message) throw new Error(`${req.provider} returned no choices`);

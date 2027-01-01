@@ -144,7 +144,7 @@ export async function chat(req: ChatRequest, opts?: InferenceRequestOptions): Pr
       } catch {
         /* raw */
       }
-      throw new Error(`${req.provider} ${req.model}: HTTP ${res.status} - ${redactSecrets(detail, provider.apiKey).slice(0, 500)}`);
+      throw new Error(`${req.provider} ${req.model}: HTTP ${res.status} - ${redactSecrets(detail.slice(0, 4096), provider.apiKey).slice(0, 500)}`);
     }
     let data: {
       id?: string;
@@ -155,7 +155,7 @@ export async function chat(req: ChatRequest, opts?: InferenceRequestOptions): Pr
     try {
       data = JSON.parse(text) as typeof data;
     } catch {
-      throw new Error(`${req.provider} ${req.model}: invalid JSON response (HTTP ${res.status}) - ${redactSecrets(text, provider.apiKey).slice(0, 300)}`);
+      throw new Error(`${req.provider} ${req.model}: invalid JSON response (HTTP ${res.status}) - ${redactSecrets(text.slice(0, 4096), provider.apiKey).slice(0, 300)}`);
     }
     const choice = data.choices?.[0];
     if (!choice?.message) throw new Error(`${req.provider} returned no choices`);

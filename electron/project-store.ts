@@ -44,6 +44,10 @@ const MAX_VERSIONS = 60;
 const MAX_RECORDS = 1000;
 const MAX_LISTED = 500;
 const MAX_PAGES = 5000;
+const MAX_PENDING_SAVE_PROJECTS = 8;
+const MAX_PENDING_SAVE_BYTES = 32 * 1024 * 1024;
+const MAX_VERSION_META_CACHE = 500;
+const MAX_VERSIONS_SCAN_BYTES = 64 * 1024 * 1024;
 const MAX_FREE_PATH_ATTEMPTS = 10_000;
 const MAX_PROJECT_NAME_CHARS = 4096;
 const SHARE_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -139,8 +143,21 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
   const registry = join(options.dataDir, "project-files.json");
   const records = new Map<string, FileRecord>();
   const latest = new Map<string, number>();
+  const pendingById = new Map<
+    string,
+    {
+      request: ProjectSaveRequest;
+      bytes: number;
+      turn: number;
+      resolve: (value: SavedProject | null) => void;
+      reject: (reason: unknown) => void;
+    }
+  >();
+  let pendingBytes = 0;
+  let activeSaveId: string | null = null;
+  let draining = false;
   let sequence = 0;
-  let queue: Promise<unknown> = Promise.resolve();
+  const versionMetaCache = new Map<string, { mtimeMs: number; size: number; name: string; tracks: number }>();
 
   try {
     const saved: unknown = JSON.parse(readRegularFileBounded(registry, 4 * 1024 * 1024, { noFollow: true, noFollowAncestors: true }).toString("utf8"));
@@ -185,13 +202,24 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     writeOutputFileAtomic(pagesFile, JSON.stringify([...pages]), { mode: 0o600, baseDir: options.dataDir });
   }
 
+  function evictRecords(keep?: Set<string>) {
+    if (records.size <= MAX_RECORDS) return;
+    // Files that were only listed (no hash) go first: they are found again by listing.
+    const oldest = [...records.values()].sort((a, b) => Number(a.hash !== "") - Number(b.hash !== ""));
+    let excess = records.size - MAX_RECORDS;
+    for (const { id } of oldest) {
+      if (excess <= 0) break;
+      if (keep?.has(id)) continue;
+      records.delete(id);
+      excess--;
+    }
+  }
+
   function remember(record: FileRecord) {
     records.delete(record.id);
     for (const other of records.values()) if (other.path === record.path) records.delete(other.id);
     records.set(record.id, record);
-    // Files that were only listed (no hash) go first: they are found again by listing.
-    const oldest = [...records.values()].sort((a, b) => Number(a.hash !== "") - Number(b.hash !== ""));
-    for (const { id } of oldest.slice(0, Math.max(0, records.size - MAX_RECORDS))) if (id !== record.id) records.delete(id);
+    evictRecords(new Set([record.id]));
     writeOutputFileAtomic(registry, JSON.stringify([...records.values()]), { mode: 0o600, baseDir: options.dataDir });
   }
 
@@ -477,52 +505,109 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     return { id: request.id, name: request.name, json: request.json, chat: typeof request.chat === "string" && CHAT.test(request.chat) ? request.chat : undefined };
   }
 
-  /** Save in the background. A newer save of the same project replaces one that has not finished. */
+  async function executeSave(request: ProjectSaveRequest, turn: number): Promise<SavedProject | null> {
+    const replaced = () => latest.get(request.id) !== turn;
+    if (replaced()) return null;
+    // Validate before entering rescue() so malformed or non-project payloads are never persisted as unsaved versions.
+    const tracks = trackCount(request.json);
+    let temporary: string | undefined;
+    let tempIdentity: TempIdentity | undefined;
+    try {
+      let prepared = prepare(request, tracks);
+      for (;;) {
+        temporary = temporaryFor(prepared.record.path, request.id);
+        tempIdentity = undefined;
+        const file = await openFileHandle(temporary, CREATE, 0o600);
+        try {
+          const st = await file.stat({ bigint: true });
+          tempIdentity = { dev: st.dev, ino: st.ino };
+          await file.writeFile(request.json);
+          await file.chmod(mode(prepared.record.path));
+          await file.sync();
+        } finally { await file.close(); }
+        if (replaced()) { removeTempSafe(temporary, tempIdentity); return null; }
+        // During the write, another song or program may have put a file there. Decide again; nothing can come between this and the rename.
+        prepared = prepare(request, tracks);
+        if (dirname(prepared.record.path) === dirname(temporary)) return finish(request, tracks, prepared, temporary, tempIdentity);
+        removeTempSafe(temporary, tempIdentity);
+      }
+    } catch (error) {
+      if (temporary) removeTempSafe(temporary, tempIdentity);
+      return rescue(request, error);
+    }
+  }
+
+  async function drainSaves(): Promise<void> {
+    try {
+      while (pendingById.size > 0) {
+        const firstKey = pendingById.keys().next().value;
+        if (firstKey === undefined) break;
+        const entry = pendingById.get(firstKey)!;
+        pendingById.delete(firstKey);
+        pendingBytes = Math.max(0, pendingBytes - entry.bytes);
+        activeSaveId = entry.request.id;
+        try {
+          entry.resolve(await executeSave(entry.request, entry.turn));
+        } catch (error) {
+          entry.reject(error);
+        } finally {
+          activeSaveId = null;
+          if (!pendingById.has(entry.request.id) && latest.get(entry.request.id) === entry.turn) {
+            latest.delete(entry.request.id);
+          }
+        }
+      }
+    } finally {
+      draining = false;
+      if (pendingById.size > 0) {
+        draining = true;
+        void Promise.resolve().then(drainSaves);
+      }
+    }
+  }
+
+  /** Save in the background. A newer save of the same project immediately supersedes one still waiting. */
   function save(value: unknown): Promise<SavedProject | null> {
     const request = check(value);
+    const bytes = Buffer.byteLength(request.json);
+    const prev = pendingById.get(request.id);
+    const nextBytes = pendingBytes - (prev?.bytes ?? 0) + bytes;
+    if ((!prev && pendingById.size >= MAX_PENDING_SAVE_PROJECTS) || nextBytes > MAX_PENDING_SAVE_BYTES) {
+      throw new Error("Too many saves are waiting.");
+    }
     const turn = ++sequence;
     latest.set(request.id, turn);
-    const work = async (): Promise<SavedProject | null> => {
-      const replaced = () => latest.get(request.id) !== turn;
-      if (replaced()) return null;
-      // Validate before entering rescue() so malformed or non-project payloads are never persisted as unsaved versions.
-      const tracks = trackCount(request.json);
-      let temporary: string | undefined;
-      let tempIdentity: TempIdentity | undefined;
-      try {
-        let prepared = prepare(request, tracks);
-        for (;;) {
-          temporary = temporaryFor(prepared.record.path, request.id);
-          tempIdentity = undefined;
-          const file = await openFileHandle(temporary, CREATE, 0o600);
-          try {
-            const st = await file.stat({ bigint: true });
-            tempIdentity = { dev: st.dev, ino: st.ino };
-            await file.writeFile(request.json);
-            await file.chmod(mode(prepared.record.path));
-            await file.sync();
-          } finally { await file.close(); }
-          if (replaced()) { removeTempSafe(temporary, tempIdentity); return null; }
-          // During the write, another song or program may have put a file there. Decide again; nothing can come between this and the rename.
-          prepared = prepare(request, tracks);
-          if (dirname(prepared.record.path) === dirname(temporary)) return finish(request, tracks, prepared, temporary, tempIdentity);
-          removeTempSafe(temporary, tempIdentity);
-        }
-      } catch (error) {
-        if (temporary) removeTempSafe(temporary, tempIdentity);
-        return rescue(request, error);
+    if (prev) {
+      pendingById.delete(request.id);
+      pendingBytes = Math.max(0, pendingBytes - prev.bytes);
+      prev.resolve(null);
+    }
+    return new Promise<SavedProject | null>((resolve, reject) => {
+      pendingById.set(request.id, { request, bytes, turn, resolve, reject });
+      pendingBytes += bytes;
+      if (!draining) {
+        draining = true;
+        void Promise.resolve().then(drainSaves);
       }
-    };
-    const next = queue.then(work, work);
-    queue = next.catch(() => {});
-    return next;
+    });
   }
 
   /** Save before the window closes. Any save still in the background gives way to this one. */
   function saveNow(value: unknown): SavedProject {
     const request = check(value);
     const tracks = trackCount(request.json);
-    latest.set(request.id, ++sequence);
+    const prev = pendingById.get(request.id);
+    if (prev) {
+      pendingById.delete(request.id);
+      pendingBytes = Math.max(0, pendingBytes - prev.bytes);
+      prev.resolve(null);
+    }
+    const turn = ++sequence;
+    if (activeSaveId === request.id) {
+      latest.set(request.id, turn);
+    } else {
+      latest.delete(request.id);
+    }
     let temporary: string | undefined;
     let tempIdentity: TempIdentity | undefined;
     try {
@@ -603,15 +688,19 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
           return stat.isFile() ? [{ path, modifiedAt: stat.mtimeMs, size: stat.size }] : [];
         } catch { return []; }
       }).sort((a, b) => b.modifiedAt - a.modifiedAt).slice(0, MAX_LISTED);
-      return found.map(({ path, modifiedAt, size }) => {
+      const listedIds = new Set<string>();
+      const out = found.map(({ path, modifiedAt, size }) => {
         let record = [...records.values()].find((item) => item.path === path);
         if (!record) {
           // An empty hash matches nothing, so opening it reads the file afresh.
           record = { id: randomUUID(), path, auto: false, hash: "", mtimeMs: 0, size, tracks: 0, keptAt: 0 };
           records.set(record.id, record);
         }
+        listedIds.add(record.id);
         return { id: record.id, fileName: basename(path), folder: dirname(path), modifiedAt };
       });
+      evictRecords(listedIds);
+      return out;
     },
 
     page(id: unknown): ProjectPage | null {
@@ -639,10 +728,32 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
     versions(id: unknown): ProjectVersion[] {
       if (typeof id !== "string" || !ID.test(id)) throw new Error("Unknown project.");
       const found: ProjectVersion[] = [];
-      const add = (version: string, savedAt: number) => {
+      let scannedBytes = 0;
+      const add = (dir: string, version: string, savedAt: number) => {
         try {
+          const filePath = join(dir, version + EXTENSION);
+          const st = lstatSync(filePath);
+          if (st.isSymbolicLink() || !st.isFile() || st.size > maxBytes) return;
+          const cacheKey = `${id}:${version}`;
+          const cached = versionMetaCache.get(cacheKey);
+          if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+            found.push({ version, savedAt, name: cached.name, tracks: cached.tracks });
+            return;
+          }
+          if (scannedBytes + st.size > MAX_VERSIONS_SCAN_BYTES) {
+            found.push({ version, savedAt, name: "Untitled", tracks: 0 });
+            return;
+          }
+          scannedBytes += st.size;
           const project = readProject(readVersionFile(id, version));
-          found.push({ version, savedAt, name: typeof project.name === "string" ? project.name.slice(0, 200) : "Untitled", tracks: project.tracks.length + (project.audioTracks?.length ?? 0) });
+          const name = typeof project.name === "string" ? project.name.slice(0, 200) : "Untitled";
+          const tracks = project.tracks.length + (project.audioTracks?.length ?? 0);
+          if (versionMetaCache.size >= MAX_VERSION_META_CACHE) {
+            const oldestKey = versionMetaCache.keys().next().value;
+            if (oldestKey !== undefined) versionMetaCache.delete(oldestKey);
+          }
+          versionMetaCache.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, name, tracks });
+          found.push({ version, savedAt, name, tracks });
         } catch { /* Skip a version that can't be read. */ }
       };
       try {
@@ -650,9 +761,9 @@ export function createProjectStore(options: { dataDir: string; projectsDir: () =
         const unsaved = join(dir, UNSAVED + EXTENSION);
         try {
           const st = lstatSync(unsaved);
-          if (st.isFile()) add(UNSAVED, st.mtimeMs);
+          if (st.isFile()) add(dir, UNSAVED, st.mtimeMs);
         } catch { /* No unsaved rescue file. */ }
-        for (const version of versionNames(id)) add(version, Number(version));
+        for (const version of versionNames(id)) add(dir, version, Number(version));
       } catch { /* No valid versions directory yet. */ }
       return found;
     },

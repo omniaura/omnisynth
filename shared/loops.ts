@@ -150,10 +150,10 @@ export function assertBoundedJsonValue(value: unknown, maxBytes: number, maxStep
   if (measured === "unsupported") throw Error("Unsupported JSON payload.");
 }
 
-/** Use the same JSON representation as a local project. Electron IPC keeps
- * optional undefined properties that the Files SDK cannot accept as JSON.
- * Bounds serialized UTF-8 byte cost BEFORE calling JSON.stringify so DAG or
- * control-character amplification cannot OOM the main process. */
+/** Use the same JSON representation as a local project, stripped of local-only `audioTracks`
+ * metadata/IndexedDB take UUIDs before cloud persistence. Electron IPC keeps optional undefined
+ * properties that the Files SDK cannot accept as JSON. Bounds serialized UTF-8 byte cost BEFORE
+ * calling JSON.stringify so DAG or control-character amplification cannot OOM the main process. */
 export function privateProjectData(data: unknown) {
   if (!data || typeof data !== "object" || Array.isArray(data) || !Object.hasOwn(data, "version") || (data as { version?: unknown }).version !== 3) {
     throw Error("Unsupported project.");
@@ -164,7 +164,9 @@ export function privateProjectData(data: unknown) {
   if (measured === "unsupported") throw Error("Unsupported project.");
   const json = JSON.stringify(data);
   if (new TextEncoder().encode(json).length > MAX_PRIVATE_PROJECT_BYTES) throw Error("Project exceeds 1 MB.");
-  return JSON.parse(json);
+  const parsed = JSON.parse(json);
+  delete parsed.audioTracks;
+  return parsed;
 }
 
 export const names = ["lead", "bass", "hat", "kick"] as const;

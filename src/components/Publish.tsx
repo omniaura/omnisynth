@@ -1,11 +1,12 @@
-import { createEffect, createSignal, For, on, Show } from "solid-js";
+import { createEffect, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { errorMessage } from "../../shared/errors";
 import { bridge } from "../agent/client";
 import { PAGE_CHANGED, PAGE_GONE, publish, published, share, type FoundPage } from "../lib/projects";
+import { onProjectSwitch } from "../lib/songs";
 import { strudel } from "../engine/strudel";
 import { hasUnreviewedImportedCode } from "../lib/play-guard";
 import { store } from "../stores/app";
-import { studio } from "../lib/site";
+import { mayPersistLocal, onStudioClear, onStudioLeave, studio } from "../lib/site";
 import "./ProjectFiles.css";
 
 const HOST = "share.omnisynth.music";
@@ -23,58 +24,81 @@ export default function Publish(props: { open: boolean; close: () => void }) {
   const [message, setMessage] = createSignal("");
   /** Changes when the window closes, so an unfinished sign-in never publishes later. */
   let visit = 0;
+  const activeVisit = (ticket: number) => ticket === visit && (!studio || mayPersistLocal());
+  function resetDialog() {
+    visit++;
+    if (dialog?.open) dialog.close();
+    setSnapshot("");
+    setLast(null);
+    setChoices([]);
+    setKept(null);
+    setBusy(false);
+    setMessage("");
+    props.close();
+  }
+  onCleanup(() => { visit++; });
+  onCleanup(onProjectSwitch(resetDialog));
+  onCleanup(onStudioLeave(resetDialog));
+  onCleanup(onStudioClear(resetDialog));
   const link = () => snapshot() || last()?.url || "";
   const hasVoice = () => store.song.audioTracks.some((track) => track.clips.length);
   const hasUnreviewedCode = () => hasUnreviewedImportedCode({ visualsDraft: store.visualsDraft(), isUntrustedStrudelDraft: strudel.isUntrustedDraft() });
 
-  async function run(task: () => Promise<void>) {
+  async function run(task: (ticket: number) => Promise<void>) {
     if (busy()) return;
+    const ticket = visit;
+    if (!activeVisit(ticket)) return;
     setBusy(true);
     setMessage("");
-    try { await task(); }
+    try { await task(ticket); }
     catch (error) {
+      if (!activeVisit(ticket)) return;
       const reason = errorMessage(error).replace(/^Error invoking remote method '[^']*': (?:Error: )?/, "");
       setMessage(reason.includes("(403)") ? "Set a public username in Ditto, then publish again." : reason === "Publication cancelled." ? "" : reason);
-    } finally { setBusy(false); }
+    } finally { if (ticket === visit) setBusy(false); }
   }
   createEffect(on(() => props.open, (open) => {
-    if (!open) { if (dialog.open) dialog.close(); return; }
-    visit++;
+    if (!open) { visit++; if (dialog.open) dialog.close(); return; }
+    const ticket = ++visit;
     setSnapshot("");
     setLast(null);
     setChoices([]);
     setKept(null);
     setMessage("");
     if (!dialog.open) dialog.showModal();
-    void published().then(setLast, () => {});
+    void published().then((info) => { if (activeVisit(ticket)) setLast(info); }, () => {});
   }));
 
   async function signIn(ticket: number): Promise<boolean> {
     const app = bridge()!;
     const status = await app.artifacts({ action: "status" });
+    if (!activeVisit(ticket)) return false;
     if (status === true) return true;
     if (status === "disabled") throw new Error("Publishing is turned off in this copy of OmniSynth.");
     await app.artifacts({ action: "begin" });
+    if (!activeVisit(ticket)) return false;
     setMessage("Approve OmniSynth in your browser, then come back here.");
     for (;;) {
       await new Promise((resolve) => setTimeout(resolve, 900));
-      if (ticket !== visit) return false;
+      if (!activeVisit(ticket)) return false;
       const progress = await app.artifacts({ action: "progress" });
+      if (!activeVisit(ticket)) return false;
       if (progress === "connected") return true;
       if (progress !== "waiting") throw new Error("Sign-in ended. Publish again to retry.");
     }
   }
-  const send = (to?: string) => run(async () => {
-    const ticket = visit;
-    if (!(await signIn(ticket)) || ticket !== visit) return;
+  const send = (to?: string) => run(async (ticket) => {
+    if (!(await signIn(ticket)) || !activeVisit(ticket)) return;
     setMessage("");
     const result = await publish(to);
-    if (ticket !== visit) return;
+    if (!activeVisit(ticket)) return;
     setChoices("choose" in result ? result.choose : []);
     setKept("kept" in result ? result.kept : null);
     if (!("url" in result)) return;
     setSnapshot("");
-    setLast(await published());
+    const latest = await published();
+    if (!activeVisit(ticket)) return;
+    setLast(latest);
     copy(result.updated ? "Updated. The link is the same, and it is copied." : "Published. The link is copied.");
   });
   function copy(done = "Copied link") {
@@ -118,8 +142,10 @@ export default function Publish(props: { open: boolean; close: () => void }) {
     <p role="status">{message()}</p>
     <div class="publish-actions">
       <Show when={!snapshot()}>
-        <button class="publish-snapshot" disabled={busy()} title="The link holds the song itself. It needs no account and can't be taken back." onClick={() => void run(async () => {
-          setSnapshot(await share());
+        <button class="publish-snapshot" disabled={busy()} title="The link holds the song itself. It needs no account and can't be taken back." onClick={() => void run(async (ticket) => {
+          const url = await share();
+          if (!activeVisit(ticket)) return;
+          setSnapshot(url);
           setMessage("This link holds the song itself, without your name. It can’t be taken back.");
         })}>Get a link without publishing</button>
       </Show>

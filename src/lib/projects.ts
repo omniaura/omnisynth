@@ -3,6 +3,7 @@ import type { PageKept, ProjectPage } from "../../shared/ipc";
 import { PROJECT } from "../../shared/loops";
 import { autosave, contentOf } from "./autosave";
 import { importProject, exportProject } from "./songs";
+import { mayPersistLocal, studio } from "./site";
 import { DEFAULT_VISUALS, store } from "../stores/app";
 
 export const snapshot = () => exportProject(store.songName());
@@ -45,9 +46,16 @@ async function unclaimed(title: string): Promise<FoundPage[]> {
 export async function publish(to?: string): Promise<PublishResult> {
   if (!window.omnisynth) throw Error("Publish from desktop OmniSynth with Ditto Files connected.");
   const { artifacts, projects } = window.omnisynth;
-  const id = autosave.id(), data = shareable(), content = await fingerprint();
+  const id = autosave.id(), data = shareable();
+  const checkCurrent = () => {
+    if (autosave.id() !== id || (studio && !mayPersistLocal())) throw Error("Publication cancelled.");
+  };
+  checkCurrent();
+  const content = await fingerprint();
+  checkCurrent();
   const title = (store.songName().trim() || "Untitled").slice(0, 80);
   const page = await projects?.page(id) ?? null;
+  checkCurrent();
   let update: { shareId: string; revision?: number } | undefined;
   let link: Pick<ProjectPage, "handle" | "title"> | null = null;
   if (to === undefined && page) {
@@ -55,6 +63,7 @@ export async function publish(to?: string): Promise<PublishResult> {
     link = page;
   } else if (to !== "new") {
     const found = await unclaimed(title);
+    checkCurrent();
     if (to === undefined) { if (found.length) return { choose: found }; }
     else if (page?.shareId === to || found.some((item) => item.shareId === to)) {
       update = { shareId: to };
@@ -63,6 +72,7 @@ export async function publish(to?: string): Promise<PublishResult> {
   }
   const item = await artifacts({ action: "publish", title, data, ...(update ? { update } : {}) }) as
     { handle?: string; title: string; shareId: string; revision?: number } | PageKept | undefined;
+  checkCurrent();
   if (!item) throw Error("Publication cancelled.");
   if ("kept" in item) return item;
   const handle = link?.handle ?? item.handle, name = link?.title ?? item.title;

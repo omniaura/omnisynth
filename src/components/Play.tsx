@@ -123,7 +123,8 @@ export default function Play() {
     }
     catch (error) { store.showToast(errorMessage(error)); }
   }
-  onCleanup(() => setRecording(false));
+  let recordingThread = "";
+  onCleanup(() => { recordingThread = ""; setRecording(false); });
 
   const Prompt = (props: { placeholder: string; action: string }) => <form class="play-prompt" onSubmit={(event) => { event.preventDefault(); send(); }}>
     <For each={store.attachments()}>{(item) => <div class="play-attached"><span>{item.kind === "audio" ? "♫" : "▣"} {item.name}</span>
@@ -136,8 +137,11 @@ export default function Play() {
         if (!event.repeat) send();
       }} />
     <div class="play-actions">
-      <Microphone label="Hum it" active={setRecording} attach={async (file) => {
-        const thread = chats.selected();
+      <Microphone label="Hum it" active={(active) => {
+        if (active) recordingThread = chats.selected();
+        setRecording(active);
+      }} attach={async (file) => {
+        const thread = recordingThread || chats.selected();
         const attachment = await fileToAttachment(file, attachmentRoom());
         if (!attachment) throw new Error("That recording is too large to add to this message");
         if (thread !== chats.selected()) return;

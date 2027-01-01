@@ -9,7 +9,7 @@ import { projectHistory } from "../lib/history";
 import { LOOP, PROJECT, names, loopSong, projectLoop, type Loop } from "../../shared/loops";
 import { editionLink, readProject } from "../../shared/project";
 import { producerUrl } from "../../shared/producer";
-import { onStudioClear, studio } from "../lib/site";
+import { mayPersistLocal, onStudioClear, onStudioLeave, studio } from "../lib/site";
 import { mayReplaceProject } from "../lib/songs";
 import { openListedProject } from "../lib/project-files";
 import "./DittoFiles.css";
@@ -44,7 +44,10 @@ export default function DittoFiles() {
     });
   }
   const [preview, setPreview] = createSignal<Loop>();
-  onCleanup(onStudioClear(() => {
+  let sessionGen = 0;
+  const activeSession = (gen: number) => gen === sessionGen && (!studio || mayPersistLocal());
+  function resetSession() {
+    sessionGen++;
     revealLink = false;
     if (dialog?.open) dialog.close();
     setBusy(false);
@@ -56,10 +59,15 @@ export default function DittoFiles() {
     setProfile("");
     setLink("");
     setPreview(undefined);
-  }));
+  }
+  onCleanup(onStudioLeave(resetSession));
+  onCleanup(onStudioClear(resetSession));
+  onCleanup(() => { sessionGen++; });
   const title = () => (store.songName().trim() || "Untitled").slice(0, 80);
-  async function refresh() {
+  async function refresh(gen = sessionGen) {
+    if (!activeSession(gen)) return;
     const state = await app.artifacts({ action: "status" });
+    if (!activeSession(gen)) return;
     if (state === "disabled") {
       setProfile("");
       setDisabled(true);
@@ -69,26 +77,33 @@ export default function DittoFiles() {
     }
     setDisabled(false);
     const progress = state === true ? "connected" : await app.artifacts({ action: "progress" });
+    if (!activeSession(gen)) return;
     const signed = progress === "connected";
     setConnected(signed);
     setPending(progress === "waiting");
     if (!signed) setProfile("");
     if (signed) {
       const handle = await app.artifacts({action:"handle"}).catch(() => null);
+      if (!activeSession(gen)) return;
       setProfile("");
       if (typeof handle === "string" && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(handle)) setProfile(handle);
     }
     setItems([]);
-    if (signed) setItems(await app.artifacts({ action: "list" }) as ArtifactSummary[]);
+    if (signed) {
+      const listed = await app.artifacts({ action: "list" }) as ArtifactSummary[];
+      if (!activeSession(gen)) return;
+      setItems(listed);
+    }
   }
   createEffect(() => {
     if (!pending() || busy()) return;
     let stopped = false;
     let timer: number;
     let failures = 0;
+    const gen = sessionGen;
     async function check() {
       const progress = await app.artifacts({ action: "progress" }).catch(() => null);
-      if (stopped) return;
+      if (stopped || !activeSession(gen)) return;
       if (progress === null) {
         if (++failures < 4) timer = window.setTimeout(check, 900 * failures);
         else setMessage("Couldn’t check sign-in. Reopen Ditto Files to check again.");
@@ -100,7 +115,7 @@ export default function DittoFiles() {
         return;
       }
       setPending(false);
-      if (progress === "connected") void run(refresh);
+      if (progress === "connected") void run(() => refresh(gen));
       else setMessage("Sign-in ended. Start again to reconnect.");
     }
     timer = window.setTimeout(check, 300);
@@ -108,14 +123,18 @@ export default function DittoFiles() {
   });
   async function run(fn: () => Promise<void>) {
     if (busy()) return;
+    const gen = sessionGen;
+    if (!activeSession(gen)) return;
     setBusy(true);
     setMessage("");
     try {
       await fn();
     } catch (err) {
+      if (!activeSession(gen)) return;
       const text = err instanceof Error ? err.message : "Unable to complete the request.";
       setMessage(text.includes("(403)") ? "Set a public handle in Ditto before sharing." : text);
       const state = await app.artifacts({ action: "status" }).catch(() => false);
+      if (!activeSession(gen)) return;
       if (state === "disabled") {
         setDisabled(true);
         setProfile("");
@@ -128,20 +147,26 @@ export default function DittoFiles() {
         setItems([]);
       }
     } finally {
-      setBusy(false);
-      selectLink();
+      if (gen === sessionGen) {
+        setBusy(false);
+        if (activeSession(gen)) selectLink();
+      }
     }
   }
   async function open(id: string) {
+    const gen = sessionGen;
+    if (!activeSession(gen)) return;
     if (studio && items().some((item) => item.id === id && item.format === PROJECT && !item.shareId)) {
       // The studio keeps saving to this file, so it opens as itself and not as a copy.
-      if (!(await mayReplaceProject())) return;
+      if (!(await mayReplaceProject()) || !activeSession(gen)) return;
       await openListedProject(id);
-      dialog.close();
+      if (activeSession(gen)) dialog.close();
       return;
     }
     if (!confirm("Replace the current song with a file from Ditto? You can undo this edit.")) return;
+    if (!activeSession(gen)) return;
     const file = (await app.artifacts({ action: "open", id })) as Artifact;
+    if (!activeSession(gen)) return;
     if (file.format !== PROJECT && file.format !== LOOP) throw Error("Unsupported file.");
     const rawData: ReturnType<typeof exportProject> =
       file.format === LOOP
@@ -152,32 +177,37 @@ export default function DittoFiles() {
     const { audioTracks: _recorded, ...data } = rawData;
     if (projectContainsUntrustedCode(data)) {
       if (!confirm("This private project contains code. Only load code you trust. Playback and visuals will stay stopped until you run them.")) return;
+      if (!activeSession(gen)) return;
       store.setVisualsOpen(false);
     }
     await importProject(data, file.title, { deferVisuals: true, noAutoResume: true });
-    dialog.close();
+    if (activeSession(gen)) dialog.close();
   }
   async function save() {
+    const gen = sessionGen;
+    if (!activeSession(gen)) return;
     const exported = exportProject(title());
     const hadRecordings = Boolean(exported.audioTracks?.some((track) => track.clips.length));
     const { audioTracks: _recorded, ...data } = exported;
     const saved = await app.artifacts({ action: "save", data, title: title() });
-    if (!saved) return;
+    if (!saved || !activeSession(gen)) return;
     setMessage(
       hadRecordings
         ? "Saved a new private project in Ditto Files. Your recordings stay on this computer."
         : "Saved a new private project in Ditto Files.",
     );
-    await refresh();
+    await refresh(gen);
   }
   async function publish() {
+    const gen = sessionGen;
+    if (!activeSession(gen)) return;
     const result = (await app.artifacts({ action: "share", title: title(), data: preview() })) as
       | ArtifactSummary
       | undefined;
-    if (!result?.shareId) return;
+    if (!result?.shareId || !activeSession(gen)) return;
     showLink("https://share.omnisynth.music/s/" + result.shareId);
     setPreview(undefined);
-    await refresh();
+    await refresh(gen);
   }
   return (
     <>

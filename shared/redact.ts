@@ -166,14 +166,14 @@ export function redactSecrets(text: string, ...keys: Array<string | undefined>):
   out = redactUrlUserinfo(out);
   return out
     .replace(
-      /\b((?:Proxy-)?Authorization["']?\s*[:=]\s*")((?:Bearer|Basic|Token|Api[-_]?Key|Digest)\s+)(?:\\.|[^"\\\r\n]){4,}"/gi,
+      /\b((?:Proxy-)?Authorization["']?\s*[:=]\s*")((?:Bearer|Basic|Token|Api[-_]?Key|Digest)[ \t]+)(?:\\.|[^\s"\\\r\n])(?:\\.|[^"\\\r\n]){3,}"/gi,
       '$1$2[redacted]"',
     )
     .replace(
-      /\b((?:Proxy-)?Authorization["']?\s*[:=]\s*')((?:Bearer|Basic|Token|Api[-_]?Key|Digest)\s+)(?:\\.|[^'\\\r\n]){4,}'/gi,
+      /\b((?:Proxy-)?Authorization["']?\s*[:=]\s*')((?:Bearer|Basic|Token|Api[-_]?Key|Digest)[ \t]+)(?:\\.|[^\s'\\\r\n])(?:\\.|[^'\\\r\n]){3,}'/gi,
       "$1$2[redacted]'",
     )
-    .replace(/\b((?:Proxy-)?Authorization\s*[:=]\s*Digest\s+)[^\r\n}{;]{6,}/gi, "$1[redacted]")
+    .replace(/\b((?:Proxy-)?Authorization\s*[:=]\s*Digest[ \t]+)[^\s\r\n}{;][^\r\n}{;]{5,}/gi, "$1[redacted]")
     .replace(
       /\b((?:Proxy-)?Authorization\s*[:=]\s*(?:Bearer|Basic|Token|Api[-_]?Key)\s+)[^\s"',;}{]{6,}/gi,
       "$1[redacted]",

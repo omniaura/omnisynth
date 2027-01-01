@@ -174,6 +174,11 @@ export class AudioDeck {
     return { audioTracks: this.tracks.map((track) => ({ ...track, clips: track.clips.map((clip) => ({ ...clip })) })), metronome: this.metronome, monitoring: this.monitoring, recording: this.pass && { track: this.pass.track, start: this.pass.start } };
   }
 
+  /** Opaque monotonic token invalidated whenever tracks are reloaded, purged, or discarded. */
+  snapshotToken(): string {
+    return `${this.generation}:${this.discardGeneration}`;
+  }
+
   // --- Tracks ---
   add(name = "Voice", id?: string): AudioTrack {
     if (this.tracks.length >= MAX_AUDIO_TRACKS) throw new Error(`A song can have ${MAX_AUDIO_TRACKS} recorded tracks`);
@@ -643,8 +648,10 @@ export class AudioDeck {
     if (this.keeper) pass.timer = setInterval(() => this.keepPieces(pass), KEEP_EVERY_MS);
     try {
       const musicStart = await this.host.play(options.countIn ?? 1);
-      // The microphone may have disconnected while the song was starting.
-      if (this.pass !== pass) return;
+      // The microphone may have disconnected or recording may have been discarded while the song was starting.
+      if (this.pass !== pass) {
+        return;
+      }
       pass.musicStart = musicStart;
       // Without this the pieces kept so far could not be placed.
       this.keepPieces(pass, true);

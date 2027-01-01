@@ -13306,6 +13306,20 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
     }
 
     if (typeof HTMLElement !== "undefined") {
+      const stripCrLfPrimordial = (text: string): string => {
+        let out = "";
+        let start = 0;
+        for (let i = 0; i < text.length; i++) {
+          const ch = _ReflectApply(_StringCharCodeAt, text, [i]) as number;
+          if (ch === 0x0a || ch === 0x0d) {
+            if (i > start) out += _ReflectApply(_StringSlice, text, [start, i]) as string;
+            start = i + 1;
+          }
+        }
+        if (start === 0) return text;
+        if (start < text.length) out += _ReflectApply(_StringSlice, text, [start]) as string;
+        return out;
+      };
       for (const prop of ["innerText", "outerText"] as const) {
         const tDesc = _ObjectGetOwnPropertyDescriptor(HTMLElement.prototype, prop);
         if (tDesc?.get && tDesc.set && tDesc.configurable !== false) {
@@ -13323,12 +13337,24 @@ export function installGraphicsAllocationGuards(opts: InstallGraphicsGuardOption
               const valStr = value === null ? "" : _String(value);
               const styles = collectContainingStyleNodes(this, prop === "innerText");
               if (styles.length > 0) {
+                // Blink's `innerText`/`outerText` setter converts CR/LF into `<br>` elements,
+                // which `HTMLStyleElement` skips with zero characters when concatenating direct
+                // Text children, fusing split tokens (e.g. `fil\nter:` -> `filter:`). Validate
+                // both verbatim and newline-collapsed text.
+                const collapsed = stripCrLfPrimordial(valStr);
                 for (let i = 0; i < styles.length; i++) {
                   assertSafeCssDataImages(
                     buildStyleTextWithReplacement(styles[i], this, valStr, prop === "outerText"),
                     "HTMLStyleElement CSS",
                     maxDim,
                   );
+                  if (collapsed !== valStr) {
+                    assertSafeCssDataImages(
+                      buildStyleTextWithReplacement(styles[i], this, collapsed, prop === "outerText"),
+                      "HTMLStyleElement CSS",
+                      maxDim,
+                    );
+                  }
                 }
               }
               _ReflectApply(origSet, this, [valStr]);

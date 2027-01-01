@@ -15,9 +15,15 @@ import { bridge } from "../agent/client";
 import { engine, type SongFile } from "../engine/engine";
 import { strudel } from "../engine/strudel";
 import { store } from "../stores/app";
-import { exportProject } from "./songs";
+import { onStudioClear, onStudioLeave } from "./site";
+import { exportProject, onProjectSwitch } from "./songs";
 
 export { withEnding };
+
+let exportGen = 0;
+onProjectSwitch(() => { exportGen++; });
+onStudioLeave(() => { exportGen++; });
+onStudioClear(() => { exportGen++; });
 
 /** Turns the open song into a finished WAV, or stems and MIDI for another DAW. */
 
@@ -105,16 +111,25 @@ export function buildExportParts(
 export async function prepareExport(kind: "mix" | "stems") {
   if (strudel.selected() === "strudel") throw new Error("Songs written in Strudel export from Ditto Files → Export an audio mix.");
   if (engine.deck.state().recording) throw new Error("Stop recording first.");
-  const song = exportProject(store.songName());
+  const initialName = store.songName();
+  const gen = exportGen;
+  const deckToken = engine.deck.snapshotToken();
+  const assertUnchanged = () => {
+    if (gen !== exportGen || engine.deck.snapshotToken() !== deckToken || strudel.selected() === "strudel") {
+      throw new Error("The song changed during export.");
+    }
+  };
+  const song = exportProject(initialName);
   const { parts, voices } = audible(song);
   if (!parts.length && !voices.length) throw new Error("There is nothing to export yet. Add a part or turn one on.");
   await strudel.stop();
+  assertUnchanged();
   // A song without sections is one short loop; give it a few times around.
   const loop = layout(songShape(song)).length;
   const beats = song.arrangement.length || voices.length ? songBeats(song) : loop * Math.max(1, Math.ceil(64 / loop));
   const ending = withEnding(song, beats);
   const effectiveBeats = exportDurationBeats(song, ending, beats);
-  const seconds = engine.deck.tempo().seconds(0, effectiveBeats) + (ending === song ? 0 : RING_SECONDS);
+  const seconds = tempoOf(songShape(song), song.bpm).seconds(0, effectiveBeats) + (ending === song ? 0 : RING_SECONDS);
   validateExportLimits(seconds, voices.length, EXPORT_RATE);
   const songJson = only(ending, parts, false);
   const songBytes = utf8ByteLength(songJson);
@@ -131,19 +146,26 @@ export async function prepareExport(kind: "mix" | "stems") {
   const renderedVoices: Array<{ name: string; left: Int16Array; right: Int16Array }> = [];
   let totalVoiceSamples = 0;
   for (const id of voices) {
+    assertUnchanged();
     const track = song.audioTracks!.find((item) => item.id === id)!;
     const rendered = await engine.deck.render(id, seconds, EXPORT_RATE);
+    assertUnchanged();
     totalVoiceSamples += rendered.left.length + rendered.right.length;
     if (totalVoiceSamples > MAX_TOTAL_VOICE_SAMPLES) throw new Error("Recorded voices exceed the export size limit.");
     renderedVoices.push({ name: track.name, ...rendered });
   }
-  return { source: song, name: store.songName(), seconds, fade: ending === song ? 0.05 : 1, song: songJson, parts: exportParts, voices: renderedVoices };
+  return { source: song, name: initialName, seconds, fade: ending === song ? 0.05 : 1, song: songJson, parts: exportParts, voices: renderedVoices };
 }
 
 /** A folder of stems and MIDI for another music app. */
 export async function exportStems(): Promise<string | null> {
   const desktop = bridge();
   if (!desktop) throw new Error("Export needs the OmniSynth desktop app.");
+  const gen = exportGen;
+  const deckToken = engine.deck.snapshotToken();
   const { source, ...request } = await prepareExport("stems");
+  if (gen !== exportGen || engine.deck.snapshotToken() !== deckToken) {
+    throw new Error("The song changed during export.");
+  }
   return desktop.files.exportSong({ kind: "stems", ...request, midi: songToMidi(source) });
 }

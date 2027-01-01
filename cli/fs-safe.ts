@@ -6,7 +6,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const WINDOWS_RESERVED_LEAF_RE = /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$)(?:\.|$)/i;
 
@@ -140,6 +140,9 @@ export function createUniqueAnchoredSubdir(
 }
 
 function assertSafeWindowsPathSegments(absTarget: string, displayPath: string): void {
+  if (/^\\\\[.?]\\/.test(absTarget)) {
+    throw new Error(`refusing to write unsafe Windows device path: ${displayPath}`);
+  }
   const leaf = basename(absTarget);
   if (!leaf || leaf.includes(":") || /[.\s]$/.test(leaf) || WINDOWS_RESERVED_LEAF_RE.test(leaf)) {
     throw new Error(`refusing to write unsafe Windows filename: ${displayPath}`);
@@ -170,12 +173,47 @@ function assertNotSymlinkOrSpecial(targetPath: string, displayPath: string): num
   return st.mode & 0o777;
 }
 
-function assertInsideBaseDir(absTarget: string, baseDir: string, displayPath: string): void {
-  const absBase = resolve(baseDir);
-  const rel = relative(absBase, absTarget);
-  if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || resolve(absBase, rel) !== absTarget) {
+export function assertLexicalPathInsideBase(
+  absTarget: string,
+  baseDir: string,
+  displayPath: string,
+  pathApi: {
+    relative: (from: string, to: string) => string;
+    resolve: (...paths: string[]) => string;
+    isAbsolute: (p: string) => boolean;
+    sep: string;
+  } = { relative, resolve, isAbsolute, sep },
+): string {
+  const absBase = pathApi.resolve(baseDir);
+  const resolvedTarget = pathApi.resolve(absTarget);
+  const rel = pathApi.relative(absBase, resolvedTarget);
+  if (
+    !rel ||
+    rel === "." ||
+    rel === ".." ||
+    rel.startsWith(`..${pathApi.sep}`) ||
+    pathApi.isAbsolute(rel) ||
+    /^[a-zA-Z]:/.test(rel) ||
+    rel.startsWith("\\\\") ||
+    rel.startsWith("//")
+  ) {
     throw new Error(`refusing to write outside base directory: ${displayPath}`);
   }
+  const rejoined = pathApi.resolve(absBase, rel);
+  const fold = pathApi.sep === "\\" || process.platform === "win32" || process.platform === "darwin";
+  const normTarget = fold ? resolvedTarget.toLowerCase() : resolvedTarget;
+  const normRejoined = fold ? rejoined.toLowerCase() : rejoined;
+  const normBase = fold ? absBase.toLowerCase() : absBase;
+  const prefix = normBase.endsWith(pathApi.sep) ? normBase : `${normBase}${pathApi.sep}`;
+  if (normRejoined !== normTarget || !normTarget.startsWith(prefix)) {
+    throw new Error(`refusing to write outside base directory: ${displayPath}`);
+  }
+  return rel;
+}
+
+function assertInsideBaseDir(absTarget: string, baseDir: string, displayPath: string): void {
+  const absBase = resolve(baseDir);
+  const rel = assertLexicalPathInsideBase(absTarget, absBase, displayPath);
   // Check every path component strictly below baseDir (without walking into OS-level
   // ancestors like /var -> /private/var or /tmp -> /private/tmp on macOS).
   const parts = rel.split(sep);

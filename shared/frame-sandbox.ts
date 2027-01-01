@@ -2527,6 +2527,45 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     }
     return out;
   };
+  const flattenInsertedStyleItems = (
+    inserted: readonly unknown[],
+  ): { items: unknown[]; movedNodes: unknown[] } => {
+    const items: unknown[] = [];
+    const movedNodes: unknown[] = [];
+    const removeFromItems = (node: unknown) => {
+      let write = 0;
+      for (let k = 0; k < items.length; k++) {
+        if (items[k] !== node) items[write++] = items[k];
+      }
+      items.length = write;
+    };
+    for (let i = 0; i < inserted.length; i++) {
+      const item = inserted[i];
+      if (typeof item === "string") {
+        items[items.length] = item;
+        continue;
+      }
+      const nt = getNodeTypeSafe(item);
+      if (nt === 11 && origNodeFirstChildGet && origNodeNextSiblingGet) {
+        let child = _ReflectApply(origNodeFirstChildGet, item, []);
+        while (child) {
+          if (!hasInList(movedNodes, child)) {
+            movedNodes[movedNodes.length] = child;
+            items[items.length] = child;
+          }
+          child = _ReflectApply(origNodeNextSiblingGet, child, []);
+        }
+      } else if (nt > 0) {
+        if (hasInList(movedNodes, item)) {
+          removeFromItems(item);
+        } else {
+          movedNodes[movedNodes.length] = item;
+        }
+        items[items.length] = item;
+      }
+    }
+    return { items, movedNodes };
+  };
   const computeResultingStyleText = (
     styleRoot: unknown,
     targetContainer: unknown,
@@ -2537,13 +2576,22 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     if (!origNodeFirstChildGet || !origNodeNextSiblingGet) {
       throw new _Error(`HTMLStyleElement CSS inspection is unavailable in ${label}.`);
     }
+    const { items, movedNodes } = flattenInsertedStyleItems(inserted);
     if (styleRoot !== targetContainer) {
       // Mutating a descendant of <style> does not add direct children to <style>,
       // but moving any existing direct Text child of <style> into that descendant removes it from <style>.
-      return computeStyleTextOmittingNodes(styleRoot, inserted);
+      return computeStyleTextOmittingNodes(styleRoot, movedNodes);
     }
     let ins = "";
-    for (let i = 0; i < inserted.length; i++) ins += readDirectStyleInsertText(inserted[i]);
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (typeof item === "string") {
+        ins += item;
+      } else {
+        const nt = getNodeTypeSafe(item);
+        if (nt === 3 || nt === 4) ins += readCharNodeText(item);
+      }
+    }
     if (mode === "replaceChildren") return ins;
     let out = "";
     const appendDirect = (item: unknown) => {
@@ -2558,13 +2606,13 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
       out += ins;
       let cur = _ReflectApply(origNodeFirstChildGet, styleRoot, []);
       while (cur) {
-        if (!hasInList(inserted, cur)) appendDirect(cur);
+        if (!hasInList(movedNodes, cur)) appendDirect(cur);
         cur = _ReflectApply(origNodeNextSiblingGet, cur, []);
       }
     } else if (mode === "append" || mode === "appendChild") {
       let cur = _ReflectApply(origNodeFirstChildGet, styleRoot, []);
       while (cur) {
-        if (!hasInList(inserted, cur)) appendDirect(cur);
+        if (!hasInList(movedNodes, cur)) appendDirect(cur);
         cur = _ReflectApply(origNodeNextSiblingGet, cur, []);
       }
       out += ins;
@@ -2576,16 +2624,16 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
           if (mode === "insertBefore" || mode === "before") {
             out += ins;
             placed = true;
-            if (!hasInList(inserted, cur)) appendDirect(cur);
+            if (!hasInList(movedNodes, cur)) appendDirect(cur);
           } else if (mode === "after") {
-            if (!hasInList(inserted, cur)) appendDirect(cur);
+            if (!hasInList(movedNodes, cur)) appendDirect(cur);
             out += ins;
             placed = true;
           } else if (mode === "replaceChild" || mode === "replaceWith" || mode === "removeChild") {
             out += ins;
             placed = true;
           }
-        } else if (!hasInList(inserted, cur)) {
+        } else if (!hasInList(movedNodes, cur)) {
           appendDirect(cur);
         }
         cur = _ReflectApply(origNodeNextSiblingGet, cur, []);

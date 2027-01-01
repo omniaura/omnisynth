@@ -941,9 +941,15 @@ export class AudioEngine {
 
   /** Audio-clock time at which the current playback began. */
   private startedAt = 0;
+  /** Monotonic counter invalidated on stop/clear/importSong so in-flight async play() calls cannot resurrect playback. */
+  private playGeneration = 0;
 
   async play(countInBars = 0): Promise<void> {
+    // Asking a playing song to play must not jump back to the start.
+    if (this.isPlaying) return;
+    const gen = ++this.playGeneration;
     await this.init();
+    if (this.playGeneration !== gen) return;
     // Recordings load when a part is added, so this is normally instant. If one is slow, the
     // song starts and that part joins in: silence would be worse.
     const recorded = [...this.tracks.values()].flatMap((t) => {
@@ -961,6 +967,7 @@ export class AudioEngine {
       const all = Promise.all(recorded);
       await (Tone.getContext().isOffline ? all : Promise.race([all, new Promise((done) => setTimeout(done, OUTPUT_WAIT_MS))]));
     }
+    if (this.playGeneration !== gen) return;
     // Asking a playing song to play must not jump back to the start.
     if (this.isPlaying) return;
     this.begin(countInBars);
@@ -1176,6 +1183,7 @@ export class AudioEngine {
   }
 
   stop(): void {
+    this.playGeneration++;
     if (!this.started) return;
     const transport = Tone.getTransport();
     transport.stop();
@@ -2998,6 +3006,7 @@ export class AudioEngine {
     if (totalImportFx.worklets > MAX_TOTAL_WORKLETS) {
       throw new Error(`song exceeds maximum of ${MAX_TOTAL_WORKLETS} live AudioWorklet nodes (${totalImportFx.worklets})`);
     }
+    this.playGeneration++;
     await this.init(false);
     this.stop();
     this.mods.clear();

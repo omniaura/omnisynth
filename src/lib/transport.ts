@@ -7,7 +7,7 @@ import { strudel } from "../engine/strudel";
 import { store } from "../stores/app";
 import { projectHistory } from "./history";
 import { shouldRevealUntrustedStrudel } from "./play-guard";
-import { mayPersistLocal, onStudioClear } from "./site";
+import { mayPersistLocal, onStudioClear, onStudioLeave } from "./site";
 import { editTone } from "./tone-history";
 
 /** What the transport buttons, the keyboard and the tools do. */
@@ -74,8 +74,15 @@ const [inputs, setInputs] = createSignal<InputDevice[]>([]);
 const [device, setDevice] = createSignal(remembered());
 const [armed, setArmed] = createSignal("");
 const [starting, setStarting] = createSignal(false);
+let sessionGen = 0;
+
+onStudioLeave(() => {
+  sessionGen++;
+  setStarting(false);
+});
 
 onStudioClear(() => {
+  sessionGen++;
   setInputs([]);
   setDevice("");
   setArmed("");
@@ -86,7 +93,12 @@ export const recorder = {
   inputs, device, starting, arm: setArmed,
   /** The recorded track the next take goes onto. */
   target: () => store.song.audioTracks.find((track) => track.id === armed()) ?? store.song.audioTracks[0],
-  refresh(): void { void listInputs().then(setInputs).catch(() => undefined); },
+  refresh(): void {
+    const gen = sessionGen;
+    void listInputs().then((list) => {
+      if (gen === sessionGen) setInputs(list);
+    }).catch(() => undefined);
+  },
   choose(id: string): void {
     setDevice(id);
     if (mayPersistLocal()) {
@@ -96,11 +108,14 @@ export const recorder = {
   },
   async toggle(): Promise<void> {
     if (store.song.recording) return strudel.pause();
-    if (starting() || projectHistory.busy()) return;
+    if (starting() || projectHistory.busy() || !mayPersistLocal()) return;
+    const gen = sessionGen;
     setStarting(true);
     try {
       if (!hasPlayhead()) await strudel.select("tone");
+      if (gen !== sessionGen || !mayPersistLocal() || projectHistory.busy()) return;
       await engine.init();
+      if (gen !== sessionGen || !mayPersistLocal() || projectHistory.busy()) return;
       const before = recorder.target()?.id;
       const id = before ?? editTone(() => engine.deck.add()).id;
       setArmed(id);
@@ -108,15 +123,21 @@ export const recorder = {
       try { await engine.deck.record(id, { device: known ? device() : "", countIn: 1 }); }
       catch (error) {
         // Do not leave an empty track behind when the microphone could not be used.
-        if (!before) await projectHistory.undo();
+        if (!before && gen === sessionGen && mayPersistLocal()) await projectHistory.undo();
         throw error;
       }
+      if (gen !== sessionGen || !mayPersistLocal()) {
+        engine.deck.discardRecording();
+        return;
+      }
       // Names are only available once the microphone has been allowed.
-      setInputs(await listInputs());
+      const list = await listInputs();
+      if (gen === sessionGen && mayPersistLocal()) setInputs(list);
     } catch (error) {
+      if (gen !== sessionGen) return;
       const name = error instanceof DOMException ? error.name : "";
       store.showToast(name === "NotAllowedError" ? "OmniSynth can’t use the microphone. Allow it in System Settings → Privacy & Security → Microphone."
         : name === "NotFoundError" || name === "OverconstrainedError" ? "No microphone found. Connect one and try again." : errorMessage(error));
-    } finally { setStarting(false); }
+    } finally { if (gen === sessionGen) setStarting(false); }
   },
 };

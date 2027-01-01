@@ -32,6 +32,7 @@ function redactUrlUserinfo(text: string): string {
     let firstDelim = -1;
     let firstColon = -1;
     let sawDelimAfterAt = false;
+    let stoppedAtSlash = false;
     while (p < text.length) {
       const c = text.charCodeAt(p);
       if (c === 0x40 /* @ */) {
@@ -57,21 +58,49 @@ function redactUrlUserinfo(text: string): string {
         c <= 0x20 ||
         c === 0x7f
       ) {
+        if (c === 0x2f /* / */) stoppedAtSlash = true;
         break;
       }
       p++;
     }
+    const looksLikeAuthorityHost = (segment: string): boolean => {
+      if (!segment) return false;
+      if (/^\[[0-9A-Fa-f:.]+\](?::\d{1,5})?$/.test(segment)) return true;
+      const colonIdx = segment.indexOf(":");
+      const host = colonIdx >= 0 ? segment.slice(0, colonIdx) : segment;
+      if (colonIdx >= 0) {
+        const port = segment.slice(colonIdx + 1);
+        if (!/^\d{1,5}$/.test(port) || Number(port) > 65535) return false;
+      }
+      if (!/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(host)) return false;
+      return host.includes(".") || host.toLowerCase() === "localhost";
+    };
     let targetAt = -1;
     if (lastAtBeforeDelim > authStart) {
       const userinfo = text.slice(authStart, lastAtBeforeDelim);
       if (userinfo.includes(":") || userinfo.length >= 8) {
         targetAt = lastAtBeforeDelim;
+        // If another `@` appears after `?`/`#` (e.g. `https://user:p@ss?foo@api.example.com/v1`),
+        // extend redaction to `lastAtAfterDelim` unless the segment between the two `@`s is an
+        // actual host followed by a query/fragment email without a post-`@` path.
+        if (lastAtAfterDelim > lastAtBeforeDelim && firstDelim > lastAtBeforeDelim) {
+          const betweenAtAndDelim = text.slice(lastAtBeforeDelim + 1, firstDelim);
+          const isPreservedQueryOrFrag =
+            !stoppedAtSlash &&
+            looksLikeAuthorityHost(betweenAtAndDelim) &&
+            (text.charCodeAt(firstDelim) === 0x23 /* # */ ||
+              text.slice(firstDelim + 1, lastAtAfterDelim).includes("="));
+          if (!isPreservedQueryOrFrag) {
+            targetAt = lastAtAfterDelim;
+          }
+        }
       }
     } else if (lastAtAfterDelim > authStart && firstDelim >= 0) {
-      // No `@` appeared before `?`/`#`. Redact only when it looks like a `user:pass` credential
-      // containing raw `?`/`#` (e.g. `https://user:p#ss@host`), not an ordinary `host:port?email=a@b`.
+      // No `@` appeared before `?`/`#`. Redact when it looks like a `user:pass` or single-token
+      // credential containing raw `?`/`#` (e.g. `https://user:p#ss@host`, `https://alice.smith:12345#secret@host/v1`,
+      // `https://mySuperSecretToken#x@host/v1`), while preserving ordinary `host:port?email=a@b` and `host#email@b`.
+      const beforeDelim = text.slice(authStart, firstDelim);
       if (firstColon >= authStart && firstColon < firstDelim) {
-        const beforeDelim = text.slice(authStart, firstDelim);
         const beforeColon = text.slice(authStart, firstColon);
         const afterColon = text.slice(firstColon + 1, firstDelim);
         const isIpv6Host = /^\[[0-9A-Fa-f:.]+\](?::\d{1,5})?$/.test(beforeDelim);
@@ -81,11 +110,24 @@ function redactUrlUserinfo(text: string): string {
           text.charCodeAt(firstDelim) === 0x3f /* ? */ &&
           text.slice(firstDelim + 1, lastAtAfterDelim).includes("=");
         const isHostPort =
-          isIpv6Host ||
-          (isPort &&
-            isValidHost &&
-            (beforeColon.includes(".") || beforeColon.toLowerCase() === "localhost" || looksLikeQueryParam));
+          !stoppedAtSlash &&
+          (isIpv6Host ||
+            (isPort &&
+              isValidHost &&
+              (beforeColon.includes(".") || beforeColon.toLowerCase() === "localhost" || looksLikeQueryParam)));
         if (!isHostPort) {
+          targetAt = lastAtAfterDelim;
+        }
+      } else if (beforeDelim.length >= 8 && !looksLikeAuthorityHost(beforeDelim)) {
+        const afterAt = text.slice(lastAtAfterDelim + 1, p);
+        const hasQueryParam =
+          text.charCodeAt(firstDelim) === 0x3f /* ? */ &&
+          text.slice(firstDelim + 1, lastAtAfterDelim).includes("=");
+        const singleLabelMatch = /^([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)(?::(\d{1,5}))?$/.exec(afterAt);
+        const looksLikeSingleLabelHost =
+          singleLabelMatch !== null &&
+          (singleLabelMatch[2] === undefined || Number(singleLabelMatch[2]) <= 65535);
+        if (stoppedAtSlash || looksLikeAuthorityHost(afterAt) || (!hasQueryParam && looksLikeSingleLabelHost)) {
           targetAt = lastAtAfterDelim;
         }
       }
@@ -145,7 +187,7 @@ export function redactSecrets(text: string, ...keys: Array<string | undefined>):
     // For bare `key=` query params, avoid corrupting musical keys like `?key=Am` or `?key=F-sharp-minor`:
     // redact only credential-shaped values (known key prefixes, >=8 chars containing a digit, or >=24 unbroken token chars, including percent escapes).
     .replace(
-      /([?&]key=)(?:AIza[0-9A-Za-z_-]{16,}|(?=[A-Za-z0-9._~+/=%-]*\d)[A-Za-z0-9._~+/=%-]{8,}|[A-Za-z0-9+/=%]{24,})/g,
+      /([?&]key=)(?:AIza[0-9A-Za-z_-]{16,}|(?=[A-Za-z0-9._~+/=%-]*\d)[A-Za-z0-9._~+/=%-]{8,}|[A-Za-z0-9+/=%]{24,})/gi,
       "$1[redacted]",
     )
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted]")

@@ -177,13 +177,15 @@ test("Pass 110 (2): Runtime, TLS, package-index, and loader env hooks are blocke
   }
 });
 
-test("Pass 110 (3): AGENT_SECRET_ENV_RE strips inherited *_AUTH, *_AUTH_CONFIG, *_AUTH_HEADER, *_SESSION_ID, *_DSN, and *_CONNECTION_STRING on endpoint override and redacts them in explainFailure", () => {
+test("Pass 110 (3): AGENT_SECRET_ENV_RE strips inherited *_AUTH, *_AUTH_CONFIG, *_AUTH_HEADER, *_SESSION_ID, *_DSN, *_CONNECTION_STRING, and service/DB URLs on endpoint override and redacts them in explainFailure", () => {
   const fakeAuth = ["auth", "secret", "99887766"].join("-");
   const fakeAuthCfg = ["cfg", "secret", "55443322"].join("-");
   const fakeAuthHeader = ["Bearer", "hdrsecret112233"].join(" ");
   const fakeSessionId = ["sess", "secret", "abcdef12"].join("-");
   const fakeDsn = ["dsn", "secret", "xyz98765"].join("-");
   const fakeConn = ["conn", "secret", "qwerty99"].join("-");
+  const fakeDbUrl = "https://db.internal.example/prod-" + "998877";
+  const fakeWebhookUrl = "https://hooks.example.com/services/" + "T00/B00/xyzSecret";
 
   const baseEnv: NodeJS.ProcessEnv = {
     PATH: "/usr/bin:/bin",
@@ -193,6 +195,8 @@ test("Pass 110 (3): AGENT_SECRET_ENV_RE strips inherited *_AUTH, *_AUTH_CONFIG, 
     CLAUDE_SESSION_ID: fakeSessionId,
     ANTHROPIC_DSN: fakeDsn,
     ANTHROPIC_CONNECTION_STRING: fakeConn,
+    ANTHROPIC_DATABASE_URL: fakeDbUrl,
+    CLAUDE_WEBHOOK_URL: fakeWebhookUrl,
     CLAUDE_AUTH_MODE: "standard-mode",
   };
 
@@ -207,17 +211,17 @@ test("Pass 110 (3): AGENT_SECRET_ENV_RE strips inherited *_AUTH, *_AUTH_CONFIG, 
 
   // Without endpoint override, collectAgentSecrets gathers all inherited driver secrets for redaction.
   const collected = collectAgentSecrets({ instance: baseInst, env: baseEnv, token: "" });
-  for (const s of [fakeAuth, fakeAuthCfg, fakeAuthHeader, fakeSessionId, fakeDsn, fakeConn]) {
+  for (const s of [fakeAuth, fakeAuthCfg, fakeAuthHeader, fakeSessionId, fakeDsn, fakeConn, fakeDbUrl, fakeWebhookUrl]) {
     assert.ok(collected.includes(s), `collectAgentSecrets must include ${s}`);
   }
   assert.ok(!collected.includes("standard-mode"), "non-secret CLAUDE_AUTH_MODE must not be collected as a secret");
 
   const explained = explainFailure(
     baseInst,
-    `failed auth=${fakeAuth} cfg=${fakeAuthCfg} hdr=${fakeAuthHeader} sid=${fakeSessionId} dsn=${fakeDsn} conn=${fakeConn} mode=standard-mode`,
+    `failed auth=${fakeAuth} cfg=${fakeAuthCfg} hdr=${fakeAuthHeader} sid=${fakeSessionId} dsn=${fakeDsn} conn=${fakeConn} db=${fakeDbUrl} hook=${fakeWebhookUrl} mode=standard-mode`,
     collected,
   );
-  for (const s of [fakeAuth, fakeAuthCfg, fakeAuthHeader, fakeSessionId, fakeDsn, fakeConn]) {
+  for (const s of [fakeAuth, fakeAuthCfg, fakeAuthHeader, fakeSessionId, fakeDsn, fakeConn, fakeDbUrl, fakeWebhookUrl]) {
     assert.ok(!explained.includes(s), `explainFailure must redact ${s}`);
   }
   assert.ok(explained.includes("mode=standard-mode"), "non-secret diagnostic value must be preserved");
@@ -234,6 +238,8 @@ test("Pass 110 (3): AGENT_SECRET_ENV_RE strips inherited *_AUTH, *_AUTH_CONFIG, 
   assert.equal(overrideEnv.CLAUDE_SESSION_ID, undefined);
   assert.equal(overrideEnv.ANTHROPIC_DSN, undefined);
   assert.equal(overrideEnv.ANTHROPIC_CONNECTION_STRING, undefined);
+  assert.equal(overrideEnv.ANTHROPIC_DATABASE_URL, undefined);
+  assert.equal(overrideEnv.CLAUDE_WEBHOOK_URL, undefined);
   assert.equal(overrideEnv.CLAUDE_AUTH_MODE, "standard-mode");
   assert.equal(overrideEnv.ANTHROPIC_BASE_URL, "https://gateway.example.com/v1");
 });

@@ -7,7 +7,7 @@ import { strudel } from "../engine/strudel";
 import { store } from "../stores/app";
 import { projectHistory } from "./history";
 import { shouldRevealUntrustedStrudel } from "./play-guard";
-import { mayPersistLocal } from "./site";
+import { mayPersistLocal, onStudioClear } from "./site";
 import { editTone } from "./tone-history";
 
 /** What the transport buttons, the keyboard and the tools do. */
@@ -74,6 +74,13 @@ const [inputs, setInputs] = createSignal<InputDevice[]>([]);
 const [device, setDevice] = createSignal(remembered());
 const [armed, setArmed] = createSignal("");
 const [starting, setStarting] = createSignal(false);
+
+onStudioClear(() => {
+  setInputs([]);
+  setDevice("");
+  setArmed("");
+  setStarting(false);
+});
 
 export const recorder = {
   inputs, device, starting, arm: setArmed,

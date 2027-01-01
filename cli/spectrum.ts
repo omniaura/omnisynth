@@ -154,12 +154,24 @@ export function linkwitzRiley(kind: "lowpass" | "highpass", freq: number, sample
 
 const MAX_BIQUAD_FINITE_SAMPLE = 1e12;
 
-/** Filter in place through a cascade (transposed direct form II, float64 state). */
-export function applyFilters(x: Float32Array, filters: Biquad[]): Float32Array {
-  for (const f of filters) {
-    let z1 = 0;
-    let z2 = 0;
-    for (let i = 0; i < x.length; i++) {
+/** Per-section transposed direct form II state for streaming biquad cascades. */
+export interface FilterState {
+  z1: Float64Array;
+  z2: Float64Array;
+}
+
+export function createFilterState(filters: Biquad[]): FilterState {
+  return { z1: new Float64Array(filters.length), z2: new Float64Array(filters.length) };
+}
+
+/** Filter the first `length` samples of `x` in place, carrying state across consecutive chunks. */
+export function applyFiltersChunk(x: Float32Array, filters: Biquad[], state: FilterState, length = x.length): Float32Array {
+  const n = Math.min(length, x.length);
+  for (let s = 0; s < filters.length; s++) {
+    const f = filters[s];
+    let z1 = state.z1[s];
+    let z2 = state.z2[s];
+    for (let i = 0; i < n; i++) {
       const raw = x[i];
       const v = Number.isFinite(raw)
         ? raw > MAX_BIQUAD_FINITE_SAMPLE
@@ -179,8 +191,15 @@ export function applyFilters(x: Float32Array, filters: Biquad[]): Float32Array {
             : y
         : 0;
     }
+    state.z1[s] = z1;
+    state.z2[s] = z2;
   }
   return x;
+}
+
+/** Filter in place through a cascade (transposed direct form II, float64 state). */
+export function applyFilters(x: Float32Array, filters: Biquad[]): Float32Array {
+  return applyFiltersChunk(x, filters, createFilterState(filters), x.length);
 }
 
 /** A filtered copy. */
@@ -579,6 +598,60 @@ export function tilt(levels: number[]): Tilt {
 export const MAX_RMS_ENVELOPE_STEPS = 7_200_000;
 /** Maximum onset records returned by `detectOnsets()` to prevent V8 heap OOM on crafted low-rate WAVs. */
 export const MAX_DETECT_ONSETS = 250_000;
+
+/** Compute `rmsEnvelope(filtered(x, filters), sampleRate, stepMs, winMs)` in O(chunk) memory. */
+export function filteredRmsEnvelope(
+  x: Float32Array,
+  filters: Biquad[],
+  sampleRate: number,
+  stepMs = 1,
+  winMs = 2,
+): Float32Array {
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0 || !Number.isFinite(stepMs) || stepMs <= 0 || x.length === 0) {
+    return new Float32Array(0);
+  }
+  const step = Math.max(1, Math.round((stepMs / 1000) * sampleRate));
+  const win = Math.min(x.length, Math.max(1, Math.round((winMs / 1000) * sampleRate)));
+  const count = Math.floor(x.length / step);
+  if (count > MAX_RMS_ENVELOPE_STEPS) {
+    throw new Error(`audio duration exceeds maximum envelope analysis budget (${MAX_RMS_ENVELOPE_STEPS} steps)`);
+  }
+  const out = new Float32Array(count);
+  if (count === 0) return out;
+  const chunk = Math.max(win, step * 64, 4096);
+  const buf = new Float32Array(chunk + Math.max(0, win - 1));
+  const state = createFilterState(filters);
+  let bufStart = 0;
+  let filteredEnd = 0;
+  for (let k = 0; k < count; k++) {
+    const a = k * step;
+    const b = Math.min(x.length, a + win);
+    while (filteredEnd < b) {
+      const keepStart = Math.min(a, filteredEnd);
+      const keepLen = filteredEnd - keepStart;
+      if (keepStart > bufStart && keepLen > 0) {
+        buf.copyWithin(0, keepStart - bufStart, filteredEnd - bufStart);
+      }
+      bufStart = keepStart;
+      const room = buf.length - keepLen;
+      const take = Math.min(room, x.length - filteredEnd);
+      if (take <= 0) break;
+      const slice = buf.subarray(keepLen, keepLen + take);
+      slice.set(x.subarray(filteredEnd, filteredEnd + take));
+      applyFiltersChunk(slice, filters, state, take);
+      filteredEnd += take;
+    }
+    let sum = 0;
+    const lo = a - bufStart;
+    const hi = b - bufStart;
+    for (let i = lo; i < hi; i++) {
+      const s = clampFiniteSample(buf[i]);
+      sum += s * s;
+    }
+    out[k] = Math.sqrt(Math.max(0, sum) / Math.max(1, b - a));
+  }
+  return out;
+}
 
 /** RMS envelope in `stepMs` steps over a `winMs` window. Returns values per step with O(1) auxiliary memory. */
 export function rmsEnvelope(x: Float32Array, sampleRate: number, stepMs = 1, winMs = 2): Float32Array {

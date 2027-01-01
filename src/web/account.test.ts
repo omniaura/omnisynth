@@ -1793,7 +1793,7 @@ test("Pass 103: safeBack control-char escape, bounded auth JSON, duplicate iss, 
   // Static checks that store, strudel, autosave, and account.ts wire onStudioClear + #root clear.
   const appStoreSrc = readFileSync(resolve(process.cwd(), "src", "stores", "app.ts"), "utf8");
   assert.match(appStoreSrc, /onStudioClear\(/);
-  assert.match(appStoreSrc, /engine\.clear\(\)/);
+  assert.match(appStoreSrc, /engine\.clear\(\{\s*purgeUnsavedTakes:\s*true\s*\}\)/);
   const strudelSrc = readFileSync(resolve(process.cwd(), "src", "engine", "strudel.ts"), "utf8");
   assert.match(strudelSrc, /onStudioClear\([\s\S]*?setUntrustedDraft\(false\)/);
   assert.doesNotMatch(strudelSrc, /onStudioClear\([\s\S]*?\buntrustedDraft\s*=\s*false/);

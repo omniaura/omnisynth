@@ -691,7 +691,18 @@ export class AudioDeck {
     this.input?.handle.monitor(false);
     this.input?.handle.finish();
     this.closeMicrophone();
+    if (pass) this.keeper?.forget(pass.id);
     this.host.changed();
+  }
+
+  /** Discard any active recording (forgetting any persisted keeper pass) and purge all in-memory takes and pass IDs on studio sign-out/eviction. */
+  purge(): void {
+    this.discardRecording();
+    this.takes.clear();
+    this.unsaved.clear();
+    this.missing.clear();
+    this.handled.clear();
+    this.load([]);
   }
 
   /** Whether this session already took care of a stored recording, or still is. */

@@ -100,17 +100,22 @@ export interface CacheEntry {
   release?: () => void;
 }
 
-function keyFor(url: string): { dir: string; file: string; meta: string } {
+const WINDOWS_RESERVED_HOST_RE = /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$)(?:\.|$)/i;
+
+export function cacheKeyForUrl(url: string): { dir: string; file: string; meta: string } {
   const u = new URL(url);
   if (u.protocol !== "http:" && u.protocol !== "https:") throw new PolicyError(`unsupported asset protocol: ${u.protocol}`);
   if (u.username || u.password) throw new PolicyError(`embedded credentials are not allowed in asset URL: ${u.origin}${u.pathname}`);
   const hash = createHash("sha256").update(url).digest("hex").slice(0, 32);
   const root = resolve(cacheDir());
-  const hostSegment = u.hostname.toLowerCase().replace(/[^a-z0-9.-]/g, "_").replace(/\.{2,}/g, "_").replace(/^\.+|\.+$/g, "") || "_";
+  const rawHostSegment = u.hostname.toLowerCase().replace(/[^a-z0-9.-]/g, "_").replace(/\.{2,}/g, "_").replace(/^\.+|\.+$/g, "") || "_";
+  const hostSegment = WINDOWS_RESERVED_HOST_RE.test(rawHostSegment) ? `_${rawHostSegment}` : rawHostSegment;
   const dir = resolve(root, hostSegment);
   if (!dir.startsWith(root + sep)) throw new PolicyError(`invalid cache directory for host: ${u.hostname}`);
   return { dir, file: join(dir, hash), meta: join(dir, `${hash}.json`) };
 }
+
+const keyFor = cacheKeyForUrl;
 
 /** Maximum size of a cache metadata or negative-cache JSON sidecar (64 KiB). */
 const MAX_CACHE_META_BYTES = 64 * 1024;

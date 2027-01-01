@@ -21,11 +21,12 @@ import { exportStems } from "../lib/export-song";
 import { mastering } from "../lib/mastering";
 import Master from "./Master";
 import { errorMessage } from "../../shared/errors";
-import { player, studio, studioLink, webBuild as web } from "../lib/site";
+import { onStudioClear, player, studio, studioLink, webBuild as web } from "../lib/site";
 
 // Retain an interrupted import in the dialog, never in a share field.
 // Drop the fragment so pasting the same URL fires hashchange again.
 let pendingImport = "";
+onStudioClear(() => { pendingImport = ""; });
 function clearCredit() {
   store.setEditionProducer("");
   if (!web) return;

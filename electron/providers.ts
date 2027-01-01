@@ -6,7 +6,7 @@ import { execFile } from "node:child_process";
 import type { InferenceProviderId, ProviderId, ProviderInfo } from "../shared/ipc";
 import { isSafeAbsolutePathDir } from "../cli/env";
 import { readBoundedResponseJson } from "../shared/http";
-import { buildLoginEnvCommand, buildSafeLoginShellEnv, isQaCredentialsIsolated, isValidProviderId, mergeLoginEnv, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveClaudeCodeGateway, resolveCodexEnvKeyName, resolveSafeLoginShell, resolveTrustedUserHome, validateCustomBaseUrl } from "./ipc-guard";
+import { buildLoginEnvCommand, buildSafeLoginShellEnv, isBlockedLoopbackPortUrl, isQaCredentialsIsolated, isValidProviderId, mergeLoginEnv, parseCodexConfig, parseEnvNullSeparated, readRegularFileBounded, resolveClaudeCodeGateway, resolveCodexEnvKeyName, resolveSafeLoginShell, resolveTrustedUserHome, validateCustomBaseUrl } from "./ipc-guard";
 import { getSecret, hasRawSecretEntry, setSecret } from "./secrets";
 import { dittoRouterBaseUrl, hasMatchingEndpointKey, readDittoSession, routerKey } from "./ditto";
 
@@ -14,6 +14,12 @@ export const OPENROUTER_URL = "https://openrouter.ai/api/v1";
 export const OLLAMA_URL = "http://127.0.0.1:11434/v1";
 const MAX_PROVIDER_CONFIG_BYTES = 1024 * 1024;
 const MAX_OLLAMA_TAGS_BYTES = 2 * 1024 * 1024;
+
+let blockedLoopbackPortsProvider: () => ReadonlyArray<number | null | undefined> = () => [];
+
+export function setProviderBlockedLoopbackPorts(provider: () => ReadonlyArray<number | null | undefined>): void {
+  blockedLoopbackPortsProvider = provider;
+}
 
 /** Resolved credentials for a provider: where to send requests and how to sign them. */
 export interface ResolvedProvider {
@@ -236,6 +242,10 @@ function opencodeProvider(): ProviderInfo {
 async function ollamaProvider(): Promise<ProviderInfo> {
   if (isQaCredentialsIsolated()) {
     return { id: "ollama", label: "Ollama (local)", baseUrl: OLLAMA_URL, authenticated: false, note: "Isolated QA profile" };
+  }
+  const blockedPorts = blockedLoopbackPortsProvider();
+  if (blockedPorts.length && isBlockedLoopbackPortUrl(OLLAMA_URL, blockedPorts)) {
+    return { id: "ollama", label: "Ollama (local)", baseUrl: OLLAMA_URL, authenticated: false, note: "Ollama port conflicts with OmniSynth local service" };
   }
   try {
     const res = await fetch("http://127.0.0.1:11434/api/tags", { redirect: "error", signal: AbortSignal.timeout(800) });

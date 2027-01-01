@@ -1,5 +1,6 @@
 import { createSignal, onCleanup, Show } from "solid-js";
 import { voiceFile } from "../lib/microphone";
+import { onStudioLeave } from "../lib/site";
 import { store } from "../stores/app";
 
 export default function Microphone(props: { label?: string; active: (value: boolean) => void; attach: (file: File) => Promise<void> }) {
@@ -8,6 +9,7 @@ export default function Microphone(props: { label?: string; active: (value: bool
   let cancel: (() => void) | undefined;
   let finish: (() => void) | undefined;
   onCleanup(() => cancel?.());
+  onCleanup(onStudioLeave(() => cancel?.()));
 
   async function start() {
     if (phase() !== "idle") return;

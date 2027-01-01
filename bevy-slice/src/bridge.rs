@@ -346,15 +346,14 @@ fn has_disallowed_path_syntax(path: &Path) -> bool {
         }
     }
     for component in path.components() {
-        match component {
-            std::path::Component::ParentDir => return true,
-            #[cfg(windows)]
-            std::path::Component::Prefix(prefix) => {
-                if !matches!(prefix.kind(), std::path::Prefix::Disk(_)) {
-                    return true;
-                }
-            }
-            _ => {}
+        if matches!(component, std::path::Component::ParentDir) {
+            return true;
+        }
+        #[cfg(windows)]
+        if let std::path::Component::Prefix(prefix) = component
+            && !matches!(prefix.kind(), std::path::Prefix::Disk(_))
+        {
+            return true;
         }
     }
     false
@@ -1776,12 +1775,16 @@ mod tests {
                 "resolve_data_dir_from must reject {unsafe_path:?}"
             );
             assert_eq!(
-                create_private_dir(Path::new(unsafe_path)).unwrap_err().kind(),
+                create_private_dir(Path::new(unsafe_path))
+                    .unwrap_err()
+                    .kind(),
                 std::io::ErrorKind::InvalidInput,
                 "create_private_dir must reject {unsafe_path:?}"
             );
             assert_eq!(
-                reject_symlink_ancestors(Path::new(unsafe_path)).unwrap_err().kind(),
+                reject_symlink_ancestors(Path::new(unsafe_path))
+                    .unwrap_err()
+                    .kind(),
                 std::io::ErrorKind::InvalidInput,
                 "reject_symlink_ancestors must reject {unsafe_path:?}"
             );

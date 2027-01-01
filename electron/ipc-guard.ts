@@ -31,6 +31,7 @@ import { homedir, userInfo } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, sep, win32 as win32Path, posix as posixPath } from "node:path";
 import type { ChatRequest, InferenceProviderId, ProviderId } from "../shared/ipc";
 import { resolveTrustedWindowsSystemRoot, windowsTrustedBinaryDirs } from "../cli/env.ts";
+import { resolveAbsoluteEnvDir } from "../shared/ditto-cli-login.ts";
 import { assertSafePathSegment, isLoopbackServiceUrl, validateDeviceVerificationUrl, validateDittoExternalUrl } from "../shared/http.ts";
 import { validatePinnedServiceBaseUrl } from "../shared/pinned-http.ts";
 import {
@@ -1064,13 +1065,16 @@ export const PAIRED_PROVIDER_ENV_GROUPS: readonly (readonly string[])[] = [
     "ANTHROPIC_API_URL",
     "ANTHROPIC_BEDROCK_BASE_URL",
     "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
     "ANTHROPIC_FOUNDRY_BASE_URL",
     "ANTHROPIC_FOUNDRY_RESOURCE",
+    "ANTHROPIC_FOUNDRY_API_KEY",
     "ANTHROPIC_AWS_BASE_URL",
     "ANTHROPIC_UNIX_SOCKET",
     "ANTHROPIC_IDENTITY_TOKEN_FILE",
     "ANTHROPIC_AUTH_TOKEN",
     "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_BASE_URL",
     "CLAUDE_CODE_CLIENT_DATA_URL",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
@@ -3233,6 +3237,7 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "CLAUDE_CODE_HOST_CREDS_FILE",
   "CLAUDE_CODE_PLUGIN_CACHE_DIR",
   "CLAUDE_CODE_LAUNCH_FOLDER_PLUGINS_TRUSTED",
+  "CLAUDE_CODE_BASE_URL",
   "CLAUDE_CODE_CUSTOM_OAUTH_URL",
   "CLAUDE_CODE_MODEL_CATALOG_URL",
   "CLAUDE_CODE_CLIENT_DATA_URL",
@@ -3254,6 +3259,7 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "ANTHROPIC_CUSTOM_HEADERS",
   "ANTHROPIC_BEDROCK_BASE_URL",
   "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+  "ANTHROPIC_VERTEX_BASE_URL",
   "ANTHROPIC_FOUNDRY_BASE_URL",
   "ANTHROPIC_FOUNDRY_RESOURCE",
   "ANTHROPIC_AWS_BASE_URL",
@@ -3296,6 +3302,8 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "GEMINI_CLI_IDE_SERVER_PORT",
   "GEMINI_CLI_IDE_WORKSPACE_PATH",
   "GEMINI_CLI_HOME",
+  "GEMINI_SYSTEM_MD",
+  "GEMINI_WRITE_SYSTEM_MD",
   "OPENCODE_CONFIG",
   "OPENCODE_CONFIG_CONTENT",
   "OPENCODE_CONFIG_DIR",
@@ -3442,15 +3450,33 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "PIP_TRUSTED_HOST",
   "PIP_INDEX_URL",
   "PIP_EXTRA_INDEX_URL",
+  "PIP_PROXY",
+  "PIP_FIND_LINKS",
+  "PIP_CLIENT_CERT",
   "UV_CONFIG_FILE",
   "UV_INSECURE_HOST",
   "UV_INDEX_URL",
   "UV_EXTRA_INDEX_URL",
   "UV_DEFAULT_INDEX",
+  "UV_INDEX",
   "UV_NATIVE_TLS",
+  "UV_PYTHON_INSTALL_MIRROR",
+  "YARN_ENABLE_STRICT_SSL",
+  "YARN_CA_FILE_PATH",
+  "YARN_HTTP_PROXY",
+  "YARN_HTTPS_PROXY",
+  "YARN_NPM_REGISTRY_SERVER",
+  "YARN_RC_FILENAME",
+  "CLOUDSDK_PROXY_ADDRESS",
+  "CLOUDSDK_PROXY_TYPE",
+  "CLOUDSDK_PROXY_PORT",
+  "DOCKER_CONFIG",
+  "DOCKER_TLS_VERIFY",
   "JAVA_TOOL_OPTIONS",
   "_JAVA_OPTIONS",
   "JDK_JAVA_OPTIONS",
+  "IBM_JAVA_OPTIONS",
+  "CLASSPATH",
   "DOTNET_STARTUP_HOOKS",
   "DOTNET_ADDITIONAL_DEPS",
   "COR_ENABLE_PROFILING",
@@ -3464,6 +3490,12 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "RUSTC_WRAPPER",
   "RUSTC_WORKSPACE_WRAPPER",
   "CARGO_HOME",
+  "CARGO_BUILD_RUSTC",
+  "CARGO_BUILD_RUSTC_WRAPPER",
+  "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+  "CARGO_HTTP_CAINFO",
+  "CARGO_HTTP_CHECK_REVOKE",
+  "CARGO_HTTP_PROXY",
   "RUSTUP_HOME",
   "GOENV",
   "GOFLAGS",
@@ -3474,6 +3506,10 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "GLIBC_TUNABLES",
   "GTK_MODULES",
   "GTK3_MODULES",
+  "GTK_IM_MODULE_FILE",
+  "GDK_PIXBUF_MODULE_FILE",
+  "GTK_PATH",
+  "GIO_EXTRA_MODULES",
   "QT_PLUGIN_PATH",
   "G_MODULE_PATH",
   "RES_OPTIONS",
@@ -3509,7 +3545,11 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "PERL5DB_CMD",
   "RUBYOPT",
   "RUBYLIB",
+  "RUBYPATH",
+  "DLN_LIBRARY_PATH",
   "BUNDLE_GEMFILE",
+  "BUNDLE_APP_CONFIG",
+  "BUNDLE_USER_CONFIG",
   "GEM_HOME",
   "GEM_PATH",
   "GCONV_PATH",
@@ -3530,6 +3570,8 @@ export const SCRUBBED_PACKAGED_ENV_VARS: readonly string[] = [
   "GIT_INDEX_FILE",
   "GIT_OBJECT_DIRECTORY",
   "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_PROXY_COMMAND",
   "GIT_EXTERNAL_DIFF",
   "GIT_ASKPASS",
   "SSH_ASKPASS",
@@ -3607,9 +3649,14 @@ export function hardenPackagedWindowsEnv(
     seen.add(norm);
     pathEntries.push(dir);
   }
+  const rawTemp = Object.entries(env).find(([k]) => k.toLowerCase() === "temp")?.[1];
+  const rawTmp = Object.entries(env).find(([k]) => k.toLowerCase() === "tmp")?.[1];
+  const validTemp = resolveAbsoluteEnvDir(rawTemp, "win32");
+  const validTmp = resolveAbsoluteEnvDir(rawTmp, "win32");
   scrubEnvCaseInsensitive(env, [
     "PSModulePath", "PATHEXT", "PATH", "SystemRoot", "windir", "SystemDrive", "ComSpec",
     "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOME", "HOMEDRIVE", "HOMEPATH", "ProgramData",
+    "TEMP", "TMP",
   ]);
   const systemDrive = systemRoot.slice(0, 2);
   setEnvKeyCaseInsensitive(env, "SystemRoot", systemRoot);
@@ -3619,6 +3666,9 @@ export function hardenPackagedWindowsEnv(
   setEnvKeyCaseInsensitive(env, "ComSpec", win32Path.join(sys32, "cmd.exe"));
   setEnvKeyCaseInsensitive(env, "PATHEXT", ".COM;.EXE;.BAT;.CMD");
   setEnvKeyCaseInsensitive(env, "PATH", pathEntries.join(";"));
+  const fallbackTemp = home ? win32Path.join(home, "AppData", "Local", "Temp") : win32Path.join(systemRoot, "Temp");
+  setEnvKeyCaseInsensitive(env, "TEMP", validTemp ?? fallbackTemp);
+  setEnvKeyCaseInsensitive(env, "TMP", validTmp ?? validTemp ?? fallbackTemp);
   if (home) {
     setEnvKeyCaseInsensitive(env, "USERPROFILE", home);
     setEnvKeyCaseInsensitive(env, "APPDATA", win32Path.join(home, "AppData", "Roaming"));

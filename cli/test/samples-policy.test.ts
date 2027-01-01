@@ -263,10 +263,11 @@ test("cachedFetch blocks DNS resolution to internal IPs, blocks redirects, caps 
 });
 
 test("sanitizedBrowserEnv strips secret env vars and renderPageCsp + serve enforce Host and block WebSockets", async () => {
+  const validPwDir = process.platform === "win32" ? "C:\\pw" : "/tmp/pw";
   const cleaned = sanitizedBrowserEnv({
     PATH: "/usr/bin",
     HOME: "/tmp/h",
-    PLAYWRIGHT_BROWSERS_PATH: "/tmp/pw",
+    PLAYWRIGHT_BROWSERS_PATH: validPwDir,
     DITTO_API_KEY: "dk_fake_" + "123",
     OMNISYNTH_DITTO_KEY: "ek_fake_" + "456",
     GEMINI_API_KEY: "AIza_fake_" + "789",
@@ -296,7 +297,7 @@ test("sanitizedBrowserEnv strips secret env vars and renderPageCsp + serve enfor
     https_proxy: "http://127.0.0.1:8080",
   });
   assert.equal(cleaned.PATH, "/usr/bin");
-  assert.equal(cleaned.PLAYWRIGHT_BROWSERS_PATH, "/tmp/pw");
+  assert.equal(cleaned.PLAYWRIGHT_BROWSERS_PATH, validPwDir);
   for (const k of [
     "DITTO_API_KEY",
     "OMNISYNTH_DITTO_KEY",

@@ -19,6 +19,7 @@ import { ArgError, bool, bpmToCps, formatHelp, list, num, parseArgs, parseMeter,
 import { bridgeCall, bridgeGenerate, bridgeState, bridgeStatus, bridgeTools } from "./bridge-client.ts";
 import { inElectronMain, installPlaywrightChromium, invokeRender, openRenderHost, playwrightChromium } from "./browser.ts";
 import { doctorReport, formatDoctor } from "./doctor.ts";
+import { resolveSafeChromiumPath } from "./env.ts";
 import { FX_NOTES, FX_USAGE, formatFx, formatFxTypes, fxCall } from "./fx.ts";
 import { FX_TYPES } from "../src/engine/fx.ts";
 import { compose } from "./compose.ts";
@@ -1154,8 +1155,9 @@ async function run(argv: string[]): Promise<number> {
       return r.ok ? 0 : 1;
     }
     case "setup": {
-      if (inElectronMain() || process.env.OMNISYNTH_CHROMIUM) {
-        out(json, { ok: true, downloaded: false }, () => "nothing to set up: this install renders with " + (process.env.OMNISYNTH_CHROMIUM ? "OMNISYNTH_CHROMIUM" : "the OmniSynth app's built-in Chromium"));
+      const customChromium = resolveSafeChromiumPath(process.env.OMNISYNTH_CHROMIUM);
+      if (inElectronMain() || customChromium) {
+        out(json, { ok: true, downloaded: false }, () => "nothing to set up: this install renders with " + (customChromium ? "OMNISYNTH_CHROMIUM" : "the OmniSynth app's built-in Chromium"));
         return 0;
       }
       const before = playwrightChromium();

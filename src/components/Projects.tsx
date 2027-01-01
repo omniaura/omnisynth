@@ -221,7 +221,7 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
       <Show when={exportError()}><p class="error" role="alert">{exportError()}</p></Show>
       <button disabled={Boolean(exporting())} onClick={() => exporter.close()}>Close</button>
     </dialog>
-    <dialog ref={dialog} onKeyDown={e => e.stopPropagation()}>
+    <dialog ref={dialog} onClose={() => setSharing(false)} onKeyDown={e => e.stopPropagation()}>
       <h2>{sharing() ? "Share this song" : "Import share link"}</h2>
       <p>{sharing() ? "Anyone with the link can play it in a browser, take it apart and make their own version. The link is a permanent copy and cannot be taken back." :
         "Paste a share.omnisynth.music project link. Only press Play or Run if you trust the code."}</p>

@@ -243,9 +243,11 @@ test("REUSED_FRAME_BLOCKED_OBSERVERS and sandbox lock down ScrollTimeline, ViewT
   assert.ok(REUSED_FRAME_BLOCKED_OBSERVERS.includes("ScrollTimeline"));
   assert.ok(REUSED_FRAME_BLOCKED_OBSERVERS.includes("ViewTimeline"));
 
-  // Verify cli/render-page/main.ts and cli/browser.ts parity markers.
+  // Verify cli/render-page/main.ts and cli/browser.ts parity markers (including sealing method/accessor functions).
   const renderPageSrc = readFileSync(new URL("../render-page/main.ts", import.meta.url), "utf8");
   assert.match(renderPageSrc, /deferredOnHandlerGlobals/);
+  assert.match(renderPageSrc, /for \(const fn of \[pd\.value, pd\.get, pd\.set\]\)/);
+  assert.match(renderPageSrc, /Object\.preventExtensions\(fn\)/);
   assert.match(renderPageSrc, /Object\.preventExtensions\(proto\)/);
 
   const browserSrc = readFileSync(new URL("../browser.ts", import.meta.url), "utf8");
@@ -307,6 +309,7 @@ test("REUSED_FRAME_BLOCKED_OBSERVERS and sandbox lock down ScrollTimeline, ViewT
     assert.equal(globalThis.CSSTransition, undefined);
     assert.throws(() => savedProtos.AnimationTimeline.play(), /AnimationTimeline\\.play is disabled/);
     assert.equal(Object.isExtensible(savedProtos.AnimationTimeline), false);
+    assert.equal(Object.isExtensible(savedProtos.Animation.cancel), false, "Animation.prototype.cancel must be non-extensible");
     for (const key of ["DocumentTimeline", "ScrollTimeline", "ViewTimeline", "Animation", "CSSAnimation", "CSSTransition"]) {
       const p = savedProtos[key];
       assert.equal(Object.isExtensible(p), false, key + ".prototype must be non-extensible");
@@ -396,22 +399,41 @@ test("Bun runtime, Claude Code remote/FD/auth, and OpenCode TCP/PTY env vars are
   assert.ok(PAIRED_PROVIDER_ENV_GROUPS[0].includes("CLAUDE_CODE_CLIENT_DATA_URL"));
   assert.ok(PAIRED_PROVIDER_ENV_GROUPS[0].includes("ANTHROPIC_IDENTITY_TOKEN_FILE"));
 
-  // 4. AGENT_NON_SECRET_ENV_RE never masks execution/routing hooks as `(secret)`, while preserving real secrets.
+  // 4. AGENT_NON_SECRET_ENV_RE never masks execution/loader hooks as `(secret)`, while preserving credential-capable names.
   for (const nonSecret of [
     "BUN_INSPECT_PRELOAD",
     "CUSTOM_PRELOAD",
+    "CUSTOM_INSPECT",
     "CUSTOM_CONNECT_TO",
+    "CUSTOM_EXECUTABLE",
     "CUSTOM_FILE_DESCRIPTOR",
     "CUSTOM_ENV_VAR",
     "CUSTOM_HELPER",
     "CUSTOM_WRAPPER",
-    "CUSTOM_GATEWAY",
   ]) {
     assert.equal(AGENT_NON_SECRET_ENV_RE.test(nonSecret), true, `${nonSecret} must not be masked as (secret)`);
   }
-  for (const secret of ["CUSTOM_API_KEY", "MY_PROXY_TOKEN", "GATEWAY_SECRET"]) {
+  for (const secret of [
+    "CUSTOM_API_KEY",
+    "MY_PROXY_TOKEN",
+    "GATEWAY_SECRET",
+    "ACME_HEADERS",
+    "CUSTOM_PROXY",
+    "CUSTOM_GATEWAY",
+    "CUSTOM_ARGS",
+    "CUSTOM_OPTIONS",
+  ]) {
     assert.equal(AGENT_NON_SECRET_ENV_RE.test(secret), false, `${secret} should remain maskable as (secret)`);
   }
+  // Sensitive credential-bearing ACME_HEADERS entry must still parse and be accepted.
+  const headerInst = parseAgentInstance({
+    id: "test-sensitive-headers",
+    label: "Headers",
+    driver: "opencode",
+    config: { command: "opencode", args: [] },
+    environment: [{ name: "ACME_HEADERS", value: "Authorization: Bearer example-token", sensitive: true }],
+  });
+  assert.equal(headerInst.environment[0]?.sensitive, true);
 
   // 5. electron/main.ts dynamic scrub loop and CLI launchers scrub BUN_* variables.
   const mainSrc = readFileSync(new URL("../../electron/main.ts", import.meta.url), "utf8");

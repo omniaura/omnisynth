@@ -78,6 +78,7 @@
   },
   "patchedDependencies": {
     "standardized-audio-context@25.3.77": "patches/standardized-audio-context@25.3.77.patch",
-    "tone@15.1.22": "patches/tone@15.1.22.patch"
+    "tone@15.1.22": "patches/tone@15.1.22.patch",
+    "@strudel/tonal@1.2.6": "patches/@strudel%2Ftonal@1.2.6.patch"
   }
 }

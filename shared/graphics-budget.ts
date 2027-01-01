@@ -2215,6 +2215,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
     callerMinScale: number;
     callerStrokeWidth: number;
     ownerIds: string[];
+    ownerEntries: Array<{ id: string; relScale: number; relMinScale: number }>;
     markerIds: string[];
     markerMidIds: string[];
     paintIds: string[];
@@ -3473,11 +3474,22 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
       const rawHrefs = attrs.href;
       if (rawHrefs) {
         const ownerIds: string[] = [];
+        const ownerEntries: Array<{ id: string; relScale: number; relMinScale: number }> = [];
         for (let s = 0; s < openStack.length; s++) {
           const ancIds = openStack[s].ids;
-          for (let ai = 0; ai < ancIds.length; ai++) pushArr(ownerIds, ancIds[ai]);
+          const ancScale = openStack[s].cumScale > 0 ? openStack[s].cumScale : 1;
+          const ancMinScale = openStack[s].minScale > 0 ? openStack[s].minScale : 1;
+          const relScale = _MathMax(1, nextCumScale / ancScale);
+          const relMinScale = _MathMin(1, nextMinScale / ancMinScale);
+          for (let ai = 0; ai < ancIds.length; ai++) {
+            pushArr(ownerIds, ancIds[ai]);
+            pushArr(ownerEntries, { id: ancIds[ai], relScale, relMinScale });
+          }
         }
-        for (let ei = 0; ei < elemIds.length; ei++) pushArr(ownerIds, elemIds[ei]);
+        for (let ei = 0; ei < elemIds.length; ei++) {
+          pushArr(ownerIds, elemIds[ei]);
+          pushArr(ownerEntries, { id: elemIds[ei], relScale: 1, relMinScale: 1 });
+        }
         for (let hi = 0; hi < rawHrefs.length; hi++) {
           const decodedHref = decodeXmlAttrEntities(rawHrefs[hi]);
           const extracted = extractSvgLocalFragment(decodedHref, "SVG <use> href");
@@ -3506,6 +3518,7 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
                 callerMinScale: _MathMin(1, nextMinScale),
                 callerStrokeWidth: _MathMax(1, nextStrokeWidth),
                 ownerIds,
+                ownerEntries,
                 markerIds: nextInheritedMarkerIds,
                 markerMidIds: nextInheritedMarkerMidIds,
                 paintIds: nextInheritedPaintIds,
@@ -4304,44 +4317,89 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
   // `<g marker-mid="url(#m)"><use href="#pathG"/></g>` (including transitive `<use>` chains)
   // inherit the target subtree's minimum scale, maximum scale, stroke-width, and vertex weight.
   if (useInheritedRefs.length > 0) {
-    const resolveSubtreeStats = (
-      rootId: string,
-    ): { minRelScale: number; maxRelScale: number; maxStroke: number; maxVertices: number } => {
-      let minRelScale = 1;
-      let maxRelScale = 1;
-      let maxStroke = 1;
-      let maxVertices = 1;
-      const visited = new _Set<string>();
-      const walk = (id: string, curMin: number, curMax: number, depth: number) => {
-        if (depth > 32 || (_ReflectApply(_SetHas, visited, [id]) as boolean)) return;
-        _ReflectApply(_SetAdd, visited, [id]);
-        const st = _ReflectApply(_MapGet, idDescendantStats, [id]) as
-          | { minRelScale: number; maxRelScale: number; maxStroke: number; maxVertices: number }
-          | undefined;
-        if (st) {
-          const effMin = curMin * st.minRelScale;
-          const effMax = curMax * st.maxRelScale;
-          if (_isFinite(effMin) && effMin < minRelScale) minRelScale = effMin;
-          if (_isFinite(effMax) && effMax > maxRelScale) maxRelScale = effMax;
-          if (_isFinite(st.maxStroke) && st.maxStroke > maxStroke) maxStroke = st.maxStroke;
-          if (st.maxVertices > maxVertices) maxVertices = st.maxVertices;
-        }
-        const targets = _ReflectApply(_MapGet, edges, [id]) as
-          | Array<{ targetId: string; edgeScale: number; edgeMinScale: number }>
-          | undefined;
-        if (targets) {
-          for (let ti = 0; ti < targets.length; ti++) {
-            const e = targets[ti];
-            walk(e.targetId, curMin * e.edgeMinScale, curMax * e.edgeScale, depth + 1);
+    // Compute bottom-up DP subtree stats across the reference DAG so diamond DAGs
+    // (where a node is reached through both an unscaled decoy path and a scaled path)
+    // accurately capture the worst-case min/max scale, stroke-width, and vertex weight
+    // in O(V + E) time before any synthetic owner -> paint/marker edges are added.
+    type SubtreeStats = { minRelScale: number; maxRelScale: number; maxStroke: number; maxVertices: number };
+    const subtreeMemo = new _Map<string, SubtreeStats>();
+    const subtreeVisiting = new _Set<string>();
+    const resolveSubtreeStats = (id: string, depth = 0): SubtreeStats => {
+      if (depth > 128 || (_ReflectApply(_SetHas, subtreeVisiting, [id]) as boolean)) {
+        return {
+          minRelScale: 0,
+          maxRelScale: MAX_SVG_TRANSFORM_SCALE + 1,
+          maxStroke: MAX_SVG_TRANSFORM_SCALE + 1,
+          maxVertices: MAX_SVG_USE_EXPANSION + 1,
+        };
+      }
+      const cached = _ReflectApply(_MapGet, subtreeMemo, [id]) as SubtreeStats | undefined;
+      if (cached) return cached;
+      _ReflectApply(_SetAdd, subtreeVisiting, [id]);
+      const st = _ReflectApply(_MapGet, idDescendantStats, [id]) as SubtreeStats | undefined;
+      let minRelScale = st && _isFinite(st.minRelScale) ? _MathMin(1, st.minRelScale) : 1;
+      let maxRelScale = st && _isFinite(st.maxRelScale) ? _MathMax(1, st.maxRelScale) : 1;
+      let maxStroke = st && _isFinite(st.maxStroke) ? _MathMax(1, st.maxStroke) : 1;
+      let maxVertices = st ? _MathMax(1, st.maxVertices) : 1;
+      const targets = _ReflectApply(_MapGet, edges, [id]) as
+        | Array<{ targetId: string; edgeScale: number; edgeMinScale: number }>
+        | undefined;
+      if (targets) {
+        for (let ti = 0; ti < targets.length; ti++) {
+          const e = targets[ti];
+          const child = resolveSubtreeStats(e.targetId, depth + 1);
+          const edgeMin = e.edgeMinScale * child.minRelScale;
+          const edgeMax = e.edgeScale * child.maxRelScale;
+          if (_isFinite(edgeMin) && edgeMin < minRelScale) minRelScale = edgeMin;
+          if (!_isFinite(edgeMax) || edgeMax > MAX_SVG_TRANSFORM_SCALE) {
+            maxRelScale = MAX_SVG_TRANSFORM_SCALE + 1;
+          } else if (edgeMax > maxRelScale) {
+            maxRelScale = edgeMax;
           }
+          if (_isFinite(child.maxStroke) && child.maxStroke > maxStroke) maxStroke = child.maxStroke;
+          if (child.maxVertices > maxVertices) maxVertices = child.maxVertices;
         }
-      };
-      walk(rootId, 1, 1, 0);
-      return { minRelScale, maxRelScale, maxStroke, maxVertices };
+      }
+      _ReflectApply(_SetDelete, subtreeVisiting, [id]);
+      const out: SubtreeStats = { minRelScale, maxRelScale, maxStroke, maxVertices };
+      _ReflectApply(_MapSet, subtreeMemo, [id, out]);
+      return out;
+    };
+    const resolvedStats: SubtreeStats[] = [];
+    for (let ui = 0; ui < useInheritedRefs.length; ui++) {
+      pushArr(resolvedStats, resolveSubtreeStats(useInheritedRefs[ui].targetId, 0));
+    }
+    const upsertOwnerInheritedEdge = (
+      ownerId: string,
+      targetId: string,
+      edgeScale: number,
+      edgeMinScale: number,
+      weight: number,
+      markerStrokeScale: number,
+    ): void => {
+      hasRefEdges = true;
+      let list = _ReflectApply(_MapGet, edges, [ownerId]) as
+        | Array<{ targetId: string; edgeScale: number; edgeMinScale: number; weight: number; markerStrokeScale: number; isPatternHref?: boolean }>
+        | undefined;
+      if (!list) {
+        list = [];
+        _ReflectApply(_MapSet, edges, [ownerId, list]);
+      }
+      for (let ei = 0; ei < list.length; ei++) {
+        const existing = list[ei];
+        if (existing.targetId === targetId && !existing.isPatternHref) {
+          if (edgeScale > existing.edgeScale) existing.edgeScale = edgeScale;
+          if (edgeMinScale < existing.edgeMinScale) existing.edgeMinScale = edgeMinScale;
+          if (weight > existing.weight) existing.weight = weight;
+          if (markerStrokeScale > existing.markerStrokeScale) existing.markerStrokeScale = markerStrokeScale;
+          return;
+        }
+      }
+      pushArr(list, { targetId, edgeScale, edgeMinScale, weight, markerStrokeScale, isPatternHref: false });
     };
     for (let ui = 0; ui < useInheritedRefs.length; ui++) {
       const ref = useInheritedRefs[ui];
-      const st = resolveSubtreeStats(ref.targetId);
+      const st = resolvedStats[ui];
       const effMin = _MathMin(1, ref.callerMinScale * st.minRelScale);
       const effMax = _MathMax(1, ref.callerScale * st.maxRelScale);
       const effStroke = _MathMax(1, ref.callerStrokeWidth, st.maxStroke);
@@ -4355,29 +4413,65 @@ function inspectSvgComplexityAndBounds(text: string): { ok: true } | { ok: false
           hasRefEdges = true;
           pushArr(topUseTargets, { targetId: pid, callerScale: effMax, callerMinScale: effMin, weight: 1, markerStrokeScale: 1 });
         }
+        for (let oi = 0; oi < ref.ownerEntries.length; oi++) {
+          const owner = ref.ownerEntries[oi];
+          upsertOwnerInheritedEdge(
+            owner.id,
+            pid,
+            _MathMax(1, owner.relScale * st.maxRelScale),
+            _MathMin(1, owner.relMinScale * st.minRelScale),
+            1,
+            1,
+          );
+        }
       }
       if (st.maxVertices > 1 || effStroke > ref.callerStrokeWidth || effMax > ref.callerScale) {
+        const midWeight = _MathMin(st.maxVertices, MAX_SVG_USE_EXPANSION + 1);
         for (let mi = 0; mi < ref.markerMidIds.length; mi++) {
+          const mid = ref.markerMidIds[mi];
           hasRefEdges = true;
           pushArr(topUseTargets, {
-            targetId: ref.markerMidIds[mi],
+            targetId: mid,
             callerScale: effMax,
             callerMinScale: effMin,
-            weight: _MathMin(st.maxVertices, MAX_SVG_USE_EXPANSION + 1),
+            weight: midWeight,
             markerStrokeScale: effStroke,
           });
+          for (let oi = 0; oi < ref.ownerEntries.length; oi++) {
+            const owner = ref.ownerEntries[oi];
+            upsertOwnerInheritedEdge(
+              owner.id,
+              mid,
+              _MathMax(1, owner.relScale * st.maxRelScale),
+              _MathMin(1, owner.relMinScale * st.minRelScale),
+              midWeight,
+              effStroke,
+            );
+          }
         }
       }
       if (effStroke > ref.callerStrokeWidth || effMax > ref.callerScale) {
         for (let mi = 0; mi < ref.markerIds.length; mi++) {
+          const mid = ref.markerIds[mi];
           hasRefEdges = true;
           pushArr(topUseTargets, {
-            targetId: ref.markerIds[mi],
+            targetId: mid,
             callerScale: effMax,
             callerMinScale: effMin,
             weight: 1,
             markerStrokeScale: effStroke,
           });
+          for (let oi = 0; oi < ref.ownerEntries.length; oi++) {
+            const owner = ref.ownerEntries[oi];
+            upsertOwnerInheritedEdge(
+              owner.id,
+              mid,
+              _MathMax(1, owner.relScale * st.maxRelScale),
+              _MathMin(1, owner.relMinScale * st.minRelScale),
+              1,
+              effStroke,
+            );
+          }
         }
       }
     }

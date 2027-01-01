@@ -672,6 +672,7 @@ console.warn = (...args: unknown[]) => {
 // --- Strudel scope (mirrors @strudel/core repl's injected helpers) ---
 let cps = 0.5;
 let cpsLocked = false;
+let lastRejectedCps: number | undefined;
 /** setMaxPolyphony(n) from the code; offline renders otherwise never steal voices. */
 let userPolyphony: number | undefined;
 /** setMeter(11, 8) / setMeter("11/8") from the code: only used to report bpm. */
@@ -719,13 +720,21 @@ let initialized: Promise<void> | null = null;
 function init(): Promise<void> {
   return (initialized ??= (async () => {
     mini.miniAllStrings();
+    const applyCps = (next: number) => {
+      if (!evalExecutionActive || cpsLocked) return;
+      if (!_isFinite(next) || next < MIN_STRUDEL_CPS || next > MAX_PAGE_CPS) {
+        lastRejectedCps = next;
+        return;
+      }
+      cps = next;
+    };
     const extras = {
       setcps: (v: unknown) => {
-        if (evalExecutionActive && !cpsLocked) cps = unpure(v);
+        applyCps(unpure(v));
         return core.silence;
       },
       setcpm: (v: unknown) => {
-        if (evalExecutionActive && !cpsLocked) cps = unpure(v) / 60;
+        applyCps(unpure(v) / 60);
         return core.silence;
       },
       hush: () => {
@@ -846,6 +855,7 @@ function init(): Promise<void> {
       },
     });
     proto.p = function (this: StrudelPattern, id: string | number) {
+      if (!evalExecutionActive || !core.isPattern(this)) return core.silence;
       let key = _String(id);
       if (key.startsWith("_") || key.endsWith("_")) return core.silence;
       if (key.includes("$")) key = `${key}${anonymousIndex++}`;
@@ -863,7 +873,12 @@ function init(): Promise<void> {
     }
     // Visual-only methods are already locked as no-ops returning `this` by lockdownStrudelScope().
     core.register("cpm", function (value: number, pat: { _fast(n: number): unknown }) {
-      return pat._fast(value / 60 / cps);
+      const n = _Number(value);
+      const factor = n / 60 / cps;
+      if (!_isFinite(factor) || factor <= 0 || factor > MAX_PAGE_CPS / MIN_STRUDEL_CPS) {
+        throw new _Error(`Invalid cpm factor: ${value}`);
+      }
+      return pat._fast(factor);
     });
     core.setTime(() => 0);
     const _resetTimelines =
@@ -1133,6 +1148,7 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
   resetScope();
   cps = 0.5;
   cpsLocked = false;
+  lastRejectedCps = undefined;
   userPolyphony = undefined;
   userMeter = undefined;
   recordedLayers = [];
@@ -1178,6 +1194,9 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
     } else if (eachTransform) pattern = eachTransform(pattern);
     for (let i = 0; i < allTransforms.length; i++) pattern = allTransforms[i](pattern);
     if (!core.isPattern(pattern)) return nullProto({ pattern: null, error: "Code did not produce a Strudel pattern. End with a pattern expression (e.g. stack(...)) or use $: labels.", cps });
+    if (lastRejectedCps !== undefined) {
+      return nullProto({ pattern: null, error: `Invalid tempo: cps=${lastRejectedCps}. Use setcpm(BPM/4) or setcps(n) between ${MIN_STRUDEL_CPS.toFixed(4)} and ${MAX_PAGE_CPS} cps.`, cps: lastRejectedCps });
+    }
     if (!_isFinite(cps) || cps < MIN_STRUDEL_CPS || cps > MAX_PAGE_CPS) {
       return nullProto({ pattern: null, error: `Invalid tempo: cps=${cps}. Use setcpm(BPM/4) or setcps(n) between ${MIN_STRUDEL_CPS.toFixed(4)} and ${MAX_PAGE_CPS} cps.`, cps });
     }
@@ -1193,14 +1212,17 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
 }
 
 function soundName(value: Record<string, unknown>): string | null {
-  let s = value.s ?? value.sound;
+  const sCand = typeof value.s === "string" && value.s.split(":")[0] ? value.s : undefined;
+  const soundCand = typeof value.sound === "string" && value.sound.split(":")[0] ? value.sound : undefined;
+  let s: unknown = sCand ?? soundCand;
   if (s == null) {
     if (value.note != null || value.freq != null || value.n != null) s = "triangle";
     else return null;
   }
   let name = String(s);
   if (name.includes(":")) name = name.split(":")[0];
-  if (value.bank) name = `${value.bank}_${name}`;
+  if (!name) return null;
+  if (typeof value.bank === "string" && value.bank) name = `${value.bank}_${name}`;
   return name.toLowerCase();
 }
 
@@ -1320,6 +1342,9 @@ function onsetHapsBounded(pattern: StrudelPattern, begin: number, end: number, c
           maxHaps: probeCap,
           maxRawHaps: _MathMax(perSliceProbeCap * 2, 16384),
           onlyOnsets: true,
+          maxCps: MAX_PAGE_CPS,
+          maxDurationSeconds: MAX_STRUDEL_VOICE_DURATION_SECONDS,
+          cps: cpsValue,
           hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
         });
         if (!probeMat.ok) {
@@ -1335,6 +1360,9 @@ function onsetHapsBounded(pattern: StrudelPattern, begin: number, end: number, c
         maxHaps: remaining,
         maxRawHaps: _MathMax(remaining * 4, 16384),
         onlyOnsets: true,
+        maxCps: MAX_PAGE_CPS,
+        maxDurationSeconds: MAX_STRUDEL_VOICE_DURATION_SECONDS,
+        cps: cpsValue,
         hapOptions: { getSoundMap: () => webaudio.soundMap as SuperdoughSoundMapLike },
       });
       if (!mat.ok) {

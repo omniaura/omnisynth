@@ -1,0 +1,135 @@
+diff --git a/tonal.mjs b/tonal.mjs
+index 951f0f7e6d9281e6f61add70017591132089e371..be526c30ba7ecd201b8487f4bd73f73ff6ad3f7d 100644
+--- a/tonal.mjs
++++ b/tonal.mjs
+@@ -19,7 +19,14 @@ import { stepInNamedScale, nearestNumberIndex } from './tonleiter.mjs';
+ 
+ const octavesInterval = (octaves) => (octaves <= 0 ? -1 : 1) + octaves * 7 + 'P';
+ 
++const MAX_SCALE_NAME_CHARS = 128;
++const MAX_SCALE_OFFSET_STEPS = 1024;
++const MAX_SCALE_CACHE_ENTRIES = 256;
++
+ function getScale(scaleName) {
++  if (typeof scaleName !== 'string' || scaleName.length > MAX_SCALE_NAME_CHARS) {
++    throw new Error('Invalid scale name');
++  }
+   scaleName = scaleName.replaceAll(':', ' ');
+   const scale = Scale.get(scaleName);
+   const { tonic, empty } = scale;
+@@ -50,8 +57,11 @@ function scaleOffset(scale, offset, note) {
+   let { notes } = getScale(scale);
+   notes = notes.map((note) => Note.get(note).pc); // use only pc!
+   offset = Number(offset);
+-  if (isNaN(offset)) {
+-    throw new Error(`scale offset "${offset}" not a number`);
++  if (!Number.isFinite(offset)) {
++    throw new Error(`scale offset "${offset}" not a finite number`);
++  }
++  if (Math.abs(offset) > MAX_SCALE_OFFSET_STEPS) {
++    throw new Error(`scale offset "${offset}" exceeds maximum range (${MAX_SCALE_OFFSET_STEPS})`);
+   }
+   const { pc: fromPc, oct = 3 } = Note.get(note);
+   const noteIndex = notes.indexOf(fromPc);
+@@ -206,20 +216,30 @@ function _convertStepToNumberAndOffset(step) {
+   return [asNumber, offset];
+ }
+ 
+-let scaleToMidisAndNotes = {};
++const scaleToMidisAndNotes = new Map();
++export function resetTonalScaleCache() {
++  scaleToMidisAndNotes.clear();
++}
+ // Finds the nearest scale note to `note`
+ function _getNearestScaleNote(scaleName, note, preferHigher = true) {
++  if (typeof scaleName !== 'string' || scaleName.length > MAX_SCALE_NAME_CHARS) {
++    throw new Error('Invalid scale name');
++  }
+   let noteMidi = typeof note === 'string' ? noteToMidi(note) : note;
+-  if (scaleToMidisAndNotes[scaleName] === undefined) {
++  let cached = scaleToMidisAndNotes.get(scaleName);
++  if (cached === undefined) {
+     const { intervals, tonic } = getScale(scaleName);
+     const { pc } = Note.get(tonic);
+     const expandedIntervals = intervals.concat('8P'); // add the octave for wrapping
+     const sNotes = expandedIntervals.map((interval) => Note.transpose(pc + '0', interval));
+     const sMidi = sNotes.map(noteToMidi);
+-    // Cache
+-    scaleToMidisAndNotes[scaleName] = [sMidi, sNotes];
++    cached = [sMidi, sNotes];
++    if (scaleToMidisAndNotes.size >= MAX_SCALE_CACHE_ENTRIES) {
++      scaleToMidisAndNotes.clear();
++    }
++    scaleToMidisAndNotes.set(scaleName, cached);
+   }
+-  const [scaleMidis, scaleNotes] = scaleToMidisAndNotes[scaleName];
++  const [scaleMidis, scaleNotes] = cached;
+   const rootMidi = scaleMidis[0];
+   const octaveDiff = Math.floor((noteMidi - rootMidi) / 12);
+   const alignedMidis = scaleMidis.map((m) => m + 12 * octaveDiff);
+diff --git a/tonleiter.mjs b/tonleiter.mjs
+index 233129641762358467a96db11ed9ed218cda2914..3ae9cd58ae3ebdb2c1a34dda4664677b40053bbe 100644
+--- a/tonleiter.mjs
++++ b/tonleiter.mjs
+@@ -98,19 +98,34 @@ export function nearestNumberIndex(target, numbers, preferHigher) {
+   return bestIndex;
+ }
+ 
+-let scaleSteps = {}; // [scaleName]: semitones[]
++const MAX_SCALE_STEPS_CACHE_ENTRIES = 256;
++const MAX_SCALE_STEPS_NAME_CHARS = 128;
++const scaleSteps = new Map(); // [scaleName]: semitones[]
++
++export function resetScaleStepsCache() {
++  scaleSteps.clear();
++}
+ 
+ export function stepInNamedScale(step, scale, anchor, preferHigher) {
++  if (typeof scale !== 'string' || scale.length > MAX_SCALE_STEPS_NAME_CHARS) {
++    return null;
++  }
+   const [root, scaleName] = Scale.tokenize(scale);
+   const rootMidi = x2midi(root);
+   const rootChroma = midi2chroma(rootMidi);
+-  if (!scaleSteps[scaleName]) {
++  let steps = scaleSteps.get(scaleName);
++  if (!steps) {
+     const { intervals } = Scale.get(`C ${scaleName}`);
+-    // cache result
+-    scaleSteps[scaleName] = intervals.map(step2semitones);
++    if (!intervals || intervals.length === 0) {
++      return null;
++    }
++    steps = intervals.map(step2semitones);
++    if (scaleSteps.size >= MAX_SCALE_STEPS_CACHE_ENTRIES) {
++      scaleSteps.clear();
++    }
++    scaleSteps.set(scaleName, steps);
+   }
+-  const steps = scaleSteps[scaleName];
+-  if (!steps) {
++  if (!steps || steps.length === 0) {
+     return null;
+   }
+   let transpose = rootMidi;
+diff --git a/voicings.mjs b/voicings.mjs
+index d81911e01f8d97c1ce596a66958cd989626cde85..e2a97c61c2861f775176a93399dd84dcdbfe45db 100644
+--- a/voicings.mjs
++++ b/voicings.mjs
+@@ -5,7 +5,8 @@ This program is free software: you can redistribute it and/or modify it under th
+ */
+ 
+ import { stack, register, silence, logger } from '@strudel/core';
+-import { renderVoicing } from './tonleiter.mjs';
++import { renderVoicing, resetScaleStepsCache } from './tonleiter.mjs';
++import { resetTonalScaleCache } from './tonal.mjs';
+ import _voicings from 'chord-voicings';
+ import { complex, simple } from './ireal.mjs';
+ const { dictionaryVoicing, minTopNoteDiff } = _voicings.default || _voicings; // parcel module resolution fuckup
+@@ -248,4 +249,6 @@ registerVoicings('ireal-ext', complex);
+ export function resetVoicings() {
+   lastVoicing = undefined;
+   setDefaultVoicings('ireal');
++  resetScaleStepsCache();
++  resetTonalScaleCache();
+ }

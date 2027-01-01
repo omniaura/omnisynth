@@ -10,7 +10,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
-import { dittoApiBase, dittoRouterBase, hasUnsafeSymlinkAncestor, readHeydittoCliConfig, resolveTrustedHomeDir } from "../shared/ditto-cli-login.ts";
+import { dittoApiBase, dittoRouterBase, hasUnsafeSymlinkAncestor, readHeydittoCliConfig, resolveAbsoluteEnvDir, resolveTrustedHomeDir } from "../shared/ditto-cli-login.ts";
 import { assertMatchingDittoOrigins, assertSafePathSegment, DEFAULT_DITTO_API_ORIGIN, DEFAULT_DITTO_ROUTER_ORIGIN, validateDittoExternalUrl, validateServiceBaseUrl } from "../shared/http.ts";
 import { redactSecrets } from "../shared/redact.ts";
 import { sanitizeCliText } from "../shared/sanitize.ts";
@@ -48,9 +48,8 @@ interface EndpointCacheFile {
 }
 
 function endpointCachePath(): string {
-  const configBase = !isPackagedBundledCli() && process.env.XDG_CONFIG_HOME
-    ? process.env.XDG_CONFIG_HOME
-    : join(resolveTrustedHomeDir(), ".config");
+  const xdgConfig = !isPackagedBundledCli() ? resolveAbsoluteEnvDir(process.env.XDG_CONFIG_HOME) : undefined;
+  const configBase = xdgConfig ?? join(resolveTrustedHomeDir(), ".config");
   return join(configBase, "omnisynth", "cli-endpoint.json");
 }
 

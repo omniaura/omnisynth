@@ -700,6 +700,8 @@ export const BLOCKED_STRUDEL_GLOBALS: readonly string[] = [
   "addVoicings",
   "registerVoicings",
   "resetVoicings",
+  "resetTonalScaleCache",
+  "resetScaleStepsCache",
   "setDefaultVoicings",
   "setVoicingRange",
   // Live voicing dictionaries & global state mutators (persisting across desktop/CLI evals)
@@ -1573,24 +1575,28 @@ export function lockdownStrudelScope(opts: StrudelLockdownOptions = {}): void {
 function normalizeSoundKey(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw) return null;
   const parts = _ReflectApply(_StringSplit, raw, [":"]) as string[];
-  return _ReflectApply(_StringToLowerCase, parts[0] ?? "", []) as string;
+  const base = parts[0] ?? "";
+  if (!base) return null;
+  return _ReflectApply(_StringToLowerCase, base, []) as string;
 }
 
 function resolveEffectiveSoundName(value: Record<string, unknown>, explicitSoundName?: string): string | null {
   if (explicitSoundName) {
     return normalizeSoundKey(explicitSoundName);
   }
-  const raw = _ObjectHasOwn(value, "s")
-    ? value.s
-    : _ObjectHasOwn(value, "sound")
-      ? value.sound
-      : undefined;
-  const hasNote = _ObjectHasOwn(value, "note") && value.note != null;
-  const hasFreq = _ObjectHasOwn(value, "freq") && value.freq != null;
-  const hasN = _ObjectHasOwn(value, "n") && value.n != null;
-  const key = raw == null
-    ? (hasNote || hasFreq || hasN ? "triangle" : null)
-    : normalizeSoundKey(raw);
+  let key: string | null = null;
+  if (_ObjectHasOwn(value, "s") && value.s != null) {
+    key = normalizeSoundKey(value.s);
+  }
+  if (!key && _ObjectHasOwn(value, "sound") && value.sound != null) {
+    key = normalizeSoundKey(value.sound);
+  }
+  if (!key) {
+    const hasNote = _ObjectHasOwn(value, "note") && value.note != null;
+    const hasFreq = _ObjectHasOwn(value, "freq") && value.freq != null;
+    const hasN = _ObjectHasOwn(value, "n") && value.n != null;
+    key = hasNote || hasFreq || hasN ? "triangle" : null;
+  }
   const bank = _ObjectHasOwn(value, "bank") ? value.bank : undefined;
   if (bank && !(key && _ReflectApply(_SetHas, SYNTH_PARTIAL_SOUNDS, [key]))) return null;
   return key;
@@ -2455,6 +2461,41 @@ export function sanitizeStrudelHapValue(
     shadowUndefined(out, BLOCKED_STRUDEL_HAP_KEYS[i]);
   }
 
+  // Validate and strip invalid/overlong/prototype-inherited `ir`, `bank`, `s`, and `sound`
+  // BEFORE computing `hapWorkletBudget` so an invalid `s` (e.g. >128 chars or prototype-inherited)
+  // cannot mask a valid `sound` (e.g. `wt_*` or `pulse`) during worklet budget accounting.
+  const sm = opts?.getSoundMap?.();
+  if (_ObjectHasOwn(out, "ir") && out.ir !== undefined) {
+    if (
+      typeof out.ir !== "string" ||
+      out.ir.length > MAX_SOUNDMAP_KEY_LENGTH ||
+      isSoundInheritedFromPrototype(out.ir, sm)
+    ) {
+      deleteAndShadow(out, "ir");
+    }
+  }
+  if (_ObjectHasOwn(out, "bank") && out.bank !== undefined) {
+    if (typeof out.bank !== "string" || out.bank.length > MAX_SOUNDMAP_KEY_LENGTH) {
+      deleteAndShadow(out, "bank");
+    }
+  }
+  const bankPrefix = _ObjectHasOwn(out, "bank") && typeof out.bank === "string" && out.bank ? `${out.bank}_` : "";
+  for (const sKey of ["s", "sound"] as const) {
+    if (_ObjectHasOwn(out, sKey) && out[sKey] !== undefined) {
+      if (typeof out[sKey] !== "string" || (out[sKey] as string).length > MAX_SOUNDMAP_KEY_LENGTH) {
+        deleteAndShadow(out, sKey);
+      } else if (sm) {
+        const rawSound = out[sKey] as string;
+        if (
+          isSoundInheritedFromPrototype(rawSound, sm) ||
+          (bankPrefix && isSoundInheritedFromPrototype(`${bankPrefix}${rawSound}`, sm))
+        ) {
+          deleteAndShadow(out, sKey);
+        }
+      }
+    }
+  }
+
   let fxCount = 0;
   const hapModBudget = { remaining: MAX_STRUDEL_HAP_MODULATORS };
   const hapWorkletBudget = { remaining: MAX_STRUDEL_HAP_WORKLETS };
@@ -2462,7 +2503,7 @@ export function sanitizeStrudelHapValue(
     const parts = _ReflectApply(_StringSplit, raw, [":"]) as string[];
     return parts[0] ?? "";
   };
-  const smMapRaw = opts?.getSoundMap?.()?.get?.();
+  const smMapRaw = sm?.get?.();
   const smMap = smMapRaw && typeof smMapRaw === "object" ? (smMapRaw as Record<string, unknown>) : undefined;
   const isWavetableMapEntry = (key: string): boolean => {
     if (!smMap || !key) return false;
@@ -2486,13 +2527,10 @@ export function sanitizeStrudelHapValue(
     // `explicitSoundName` is already the resolved soundMap trigger key; never prepend `out.bank`.
     effectiveSoundKey = stripVariant(explicitSoundName);
   } else {
-    const rawSoundName =
-      _ObjectHasOwn(out, "s") && typeof out.s === "string"
-        ? stripVariant(out.s)
-        : _ObjectHasOwn(out, "sound") && typeof out.sound === "string"
-          ? stripVariant(out.sound)
-          : "";
-    const rawBank = _ObjectHasOwn(out, "bank") && typeof out.bank === "string" && out.bank ? `${out.bank}_` : "";
+    const sCand = _ObjectHasOwn(out, "s") && typeof out.s === "string" ? stripVariant(out.s) : "";
+    const soundCand = _ObjectHasOwn(out, "sound") && typeof out.sound === "string" ? stripVariant(out.sound) : "";
+    const rawSoundName = sCand || soundCand;
+    const rawBank = bankPrefix;
     if (rawSoundName) {
       if (rawBank) {
         const banked = `${rawBank}${rawSoundName}`;
@@ -2725,38 +2763,6 @@ export function sanitizeStrudelHapValue(
   }
   if (_ObjectHasOwn(out, "irbegin") && out.irbegin !== undefined) {
     out.irbegin = clampFinite(out.irbegin, 0, 1, 0);
-  }
-
-  const sm = opts?.getSoundMap?.();
-  if (_ObjectHasOwn(out, "ir") && out.ir !== undefined) {
-    if (
-      typeof out.ir !== "string" ||
-      out.ir.length > MAX_SOUNDMAP_KEY_LENGTH ||
-      isSoundInheritedFromPrototype(out.ir, sm)
-    ) {
-      deleteAndShadow(out, "ir");
-    }
-  }
-  if (_ObjectHasOwn(out, "bank") && out.bank !== undefined) {
-    if (typeof out.bank !== "string" || out.bank.length > MAX_SOUNDMAP_KEY_LENGTH) {
-      deleteAndShadow(out, "bank");
-    }
-  }
-  const bankPrefix = _ObjectHasOwn(out, "bank") && typeof out.bank === "string" && out.bank ? `${out.bank}_` : "";
-  for (const sKey of ["s", "sound"] as const) {
-    if (_ObjectHasOwn(out, sKey) && out[sKey] !== undefined) {
-      if (typeof out[sKey] !== "string" || (out[sKey] as string).length > MAX_SOUNDMAP_KEY_LENGTH) {
-        deleteAndShadow(out, sKey);
-      } else if (sm) {
-        const rawSound = out[sKey] as string;
-        if (
-          isSoundInheritedFromPrototype(rawSound, sm) ||
-          (bankPrefix && isSoundInheritedFromPrototype(`${bankPrefix}${rawSound}`, sm))
-        ) {
-          deleteAndShadow(out, sKey);
-        }
-      }
-    }
   }
 
   const effectiveSound = resolveEffectiveSoundName(out, explicitSoundName);

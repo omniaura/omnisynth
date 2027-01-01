@@ -28,14 +28,18 @@ function redactUrlUserinfo(text: string): string {
     const authStart = sep + 3;
     let p = authStart;
     let lastAt = -1;
+    let firstDelim = -1;
+    let firstColon = -1;
     while (p < text.length) {
       const c = text.charCodeAt(p);
       if (c === 0x40 /* @ */) {
         lastAt = p;
+      } else if (c === 0x3a /* : */ && firstColon < 0) {
+        firstColon = p;
+      } else if ((c === 0x3f /* ? */ || c === 0x23 /* # */) && firstDelim < 0) {
+        firstDelim = p;
       } else if (
         c === 0x2f /* / */ ||
-        c === 0x3f /* ? */ ||
-        c === 0x23 /* # */ ||
         c === 0x22 /* " */ ||
         c === 0x27 /* ' */ ||
         c === 0x3c /* < */ ||
@@ -49,7 +53,17 @@ function redactUrlUserinfo(text: string): string {
     }
     if (lastAt <= authStart) continue;
     const userinfo = text.slice(authStart, lastAt);
-    if (!userinfo.includes(":") && userinfo.length < 8) continue;
+    if (firstDelim >= 0 && firstDelim < lastAt) {
+      // A `?` or `#` appeared before `@`. Redact only when it looks like a `user:pass` credential
+      // containing raw `?`/`#` (e.g. `https://user:p#ss@host`), not a normal query/fragment
+      // containing an email address (`https://example.com:8080?email=alice@example.com`).
+      if (firstColon < 0 || firstColon > firstDelim) continue;
+      const beforeColon = text.slice(authStart, firstColon);
+      const afterColon = text.slice(firstColon + 1, firstDelim);
+      if (beforeColon.includes(".") && /^\d+$/.test(afterColon)) continue;
+    } else if (!userinfo.includes(":") && userinfo.length < 8) {
+      continue;
+    }
     out += text.slice(copyFrom, authStart) + "[redacted]";
     copyFrom = lastAt;
     searchFrom = lastAt + 1;

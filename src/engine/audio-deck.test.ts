@@ -785,3 +785,50 @@ test("AudioDeck.settle() suppresses unsaved retention and error toasts when save
     (globalThis as { indexedDB?: unknown }).indexedDB = origIdb;
   }
 });
+
+test("AudioDeck.render() rejects if load() or purge() mutates the deck while OfflineAudioContext.startRendering() is pending", async () => {
+  const origOffline = (globalThis as { OfflineAudioContext?: unknown }).OfflineAudioContext;
+  let resolveRender!: (buf: { getChannelData: (ch: number) => Float32Array }) => void;
+
+  class FakeOfflineAudioContext {
+    destination = {};
+    createStereoPanner() {
+      return { pan: { value: 0 }, connect() { return this; } };
+    }
+    createGain() {
+      return {
+        gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {} },
+        connect() { return this; },
+      };
+    }
+    createBufferSource() {
+      return { buffer: null, connect() {}, start() {} };
+    }
+    startRendering() {
+      return new Promise<{ getChannelData: (ch: number) => Float32Array }>((resolve) => {
+        resolveRender = resolve;
+      });
+    }
+  }
+  (globalThis as { OfflineAudioContext?: unknown }).OfflineAudioContext = FakeOfflineAudioContext;
+
+  try {
+    for (const action of ["load", "purge"] as const) {
+      const host = createFakeHost();
+      const deck = new AudioDeck(host);
+      const track = deck.add("Voice");
+
+      const renderPromise = deck.render(track.id, 1, 48_000);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(resolveRender, `OfflineAudioContext.startRendering() should be pending (${action})`);
+
+      if (action === "load") deck.load([]);
+      else deck.purge();
+
+      resolveRender({ getChannelData: () => new Float32Array(48_000) });
+      await assert.rejects(renderPromise, /The song changed during export\./);
+    }
+  } finally {
+    (globalThis as { OfflineAudioContext?: unknown }).OfflineAudioContext = origOffline;
+  }
+});

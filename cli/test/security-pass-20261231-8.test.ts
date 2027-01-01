@@ -164,6 +164,8 @@ test("redactSecrets covers expanded auth schemes, non-HTTP/single-token URL user
   const apiKeyHeader = ["ak", "9876543210xy"].join("_");
   const digestResp = ["deadbeef", "12345678"].join("");
   const pgPass = ["s3cr3t", "p4ss999"].join("");
+  const hashDelimPass = ["p#ss", "Word99"].join("");
+  const queryDelimPass = ["p?ss", "Word88"].join("");
   const emptyUserPass = ["emptyUser", "Secret99"].join("");
   const singleUrlTok = ["ghp_url", "Token12345678"].join("");
   const jwt = [
@@ -181,12 +183,17 @@ test("redactSecrets covers expanded auth schemes, non-HTTP/single-token URL user
     `Authorization: Digest username="alice", response="${digestResp}"`,
     JSON.stringify({ Authorization: `Digest username="alice", response="${digestResp}"` }),
     `postgres://appuser:${pgPass}@db.internal:5432/app`,
+    `https://user:${hashDelimPass}@secret.internal/v1`,
+    `https://user:${queryDelimPass}@secret.internal/v1`,
     `https://:${emptyUserPass}@proxy.example.com/v1`,
     `https://${singleUrlTok}@github.com/org/repo.git`,
     `session=${jwt}`,
     JSON.stringify({ password: specialPass, api_key: escapedKey, key: "C minor" }),
     "Token generation failed",
     "https://omnisynth.app/@peyton",
+    "https://example.com?email=alice@example.com",
+    "https://example.com:8080?email=alice@example.com",
+    "https://example.com#contact@example.com",
     "ssh://git@github.com/omniaura/omnisynth.git",
     "https://docs.example.com/scales?key=F-sharp-minor",
   ].join("\n");
@@ -198,6 +205,8 @@ test("redactSecrets covers expanded auth schemes, non-HTTP/single-token URL user
     apiKeyHeader,
     digestResp,
     pgPass,
+    hashDelimPass,
+    queryDelimPass,
     emptyUserPass,
     singleUrlTok,
     jwt,
@@ -209,6 +218,9 @@ test("redactSecrets covers expanded auth schemes, non-HTTP/single-token URL user
   }
   assert.match(redacted, /Token generation failed/, "benign English prose starting with 'Token' must be preserved");
   assert.match(redacted, /https:\/\/omnisynth\.app\/@peyton/, "OmniSynth /@handle URLs must be preserved");
+  assert.match(redacted, /https:\/\/example\.com\?email=alice@example\.com/, "ordinary query string with email must be preserved");
+  assert.match(redacted, /https:\/\/example\.com:8080\?email=alice@example\.com/, "host:port query string with email must be preserved");
+  assert.match(redacted, /https:\/\/example\.com#contact@example\.com/, "ordinary URL fragment with @ must be preserved");
   assert.match(redacted, /ssh:\/\/git@github\.com\/omniaura\/omnisynth\.git/, "short ssh://git@ URLs must be preserved");
   assert.match(redacted, /"key":"C minor"/, "musical JSON key property must be preserved");
   assert.match(redacted, /key=F-sharp-minor/, "musical query key param must be preserved");

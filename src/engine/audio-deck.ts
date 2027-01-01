@@ -331,6 +331,9 @@ export class AudioDeck {
     // Once only: an export is one pass of the song, and what follows it is the ending.
     for (const clip of track.clips) this.voice(context, gain, clip, tempo.seconds(0, clip.start), 0);
     const buffer = await context.startRendering();
+    if (this.generation !== generation || this.discardGeneration !== discardGeneration) {
+      throw new Error("The song changed during export.");
+    }
     const whole = (channel: Float32Array) => Int16Array.from(channel, (value) => Math.round(Math.max(-1, Math.min(1, value)) * 32767));
     return { left: whole(buffer.getChannelData(0)), right: whole(buffer.getChannelData(1)) };
   }

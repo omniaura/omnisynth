@@ -164,6 +164,7 @@ test("redactSecrets covers expanded auth schemes, non-HTTP/single-token URL user
   const apiKeyHeader = ["ak", "9876543210xy"].join("_");
   const digestResp = ["deadbeef", "12345678"].join("");
   const pgPass = ["s3cr3t", "p4ss999"].join("");
+  const numPass = ["9876", "5432"].join("");
   const hashDelimPass = ["p#ss", "Word99"].join("");
   const queryDelimPass = ["p?ss", "Word88"].join("");
   const emptyUserPass = ["emptyUser", "Secret99"].join("");
@@ -183,7 +184,9 @@ test("redactSecrets covers expanded auth schemes, non-HTTP/single-token URL user
     `Authorization: Digest username="alice", response="${digestResp}"`,
     JSON.stringify({ Authorization: `Digest username="alice", response="${digestResp}"` }),
     `postgres://appuser:${pgPass}@db.internal:5432/app`,
+    `https://svc.acme:${numPass}@db.internal?owner=dev@acme.com`,
     `https://user:${hashDelimPass}@secret.internal/v1`,
+    `https://user:${hashDelimPass}@secret.internal?owner=dev@acme.com`,
     `https://user:${queryDelimPass}@secret.internal/v1`,
     `https://:${emptyUserPass}@proxy.example.com/v1`,
     `https://${singleUrlTok}@github.com/org/repo.git`,
@@ -205,6 +208,7 @@ test("redactSecrets covers expanded auth schemes, non-HTTP/single-token URL user
     apiKeyHeader,
     digestResp,
     pgPass,
+    numPass,
     hashDelimPass,
     queryDelimPass,
     emptyUserPass,
@@ -216,6 +220,8 @@ test("redactSecrets covers expanded auth schemes, non-HTTP/single-token URL user
   ]) {
     assert.equal(redacted.includes(secret), false, `redactSecrets leaked ${secret} in:\n${redacted}`);
   }
+  assert.match(redacted, /https:\/\/\[redacted\]@db\.internal\?owner=dev@acme\.com/, "authority credentials before query email must be redacted while preserving query");
+  assert.match(redacted, /https:\/\/\[redacted\]@secret\.internal\?owner=dev@acme\.com/, "raw # in password before query email must be redacted while preserving query");
   assert.match(redacted, /Token generation failed/, "benign English prose starting with 'Token' must be preserved");
   assert.match(redacted, /https:\/\/omnisynth\.app\/@peyton/, "OmniSynth /@handle URLs must be preserved");
   assert.match(redacted, /https:\/\/example\.com\?email=alice@example\.com/, "ordinary query string with email must be preserved");

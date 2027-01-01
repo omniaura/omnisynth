@@ -165,6 +165,7 @@ test("redactSecrets covers expanded auth schemes, non-HTTP/single-token URL user
   const digestResp = ["deadbeef", "12345678"].join("");
   const pgPass = ["s3cr3t", "p4ss999"].join("");
   const numPass = ["9876", "5432"].join("");
+  const numHashPass = ["1234", "pass99"].join("#");
   const hashDelimPass = ["p#ss", "Word99"].join("");
   const queryDelimPass = ["p?ss", "Word88"].join("");
   const emptyUserPass = ["emptyUser", "Secret99"].join("");
@@ -186,6 +187,7 @@ test("redactSecrets covers expanded auth schemes, non-HTTP/single-token URL user
     `postgres://appuser:${pgPass}@db.internal:5432/app`,
     `https://svc.acme:${numPass}@db.internal?owner=dev@acme.com`,
     `https://user:${hashDelimPass}@secret.internal/v1`,
+    `https://user:${numHashPass}@secret.internal/v1`,
     `https://user:${hashDelimPass}@secret.internal?owner=dev@acme.com`,
     `https://user:${queryDelimPass}@secret.internal/v1`,
     `https://:${emptyUserPass}@proxy.example.com/v1`,
@@ -196,6 +198,8 @@ test("redactSecrets covers expanded auth schemes, non-HTTP/single-token URL user
     "https://omnisynth.app/@peyton",
     "https://example.com?email=alice@example.com",
     "https://example.com:8080?email=alice@example.com",
+    "https://jenkins:8080?owner=dev@acme.com",
+    "https://[::1]:8080?owner=dev@acme.com",
     "https://example.com#contact@example.com",
     "ssh://git@github.com/omniaura/omnisynth.git",
     "https://docs.example.com/scales?key=F-sharp-minor",
@@ -209,6 +213,7 @@ test("redactSecrets covers expanded auth schemes, non-HTTP/single-token URL user
     digestResp,
     pgPass,
     numPass,
+    numHashPass,
     hashDelimPass,
     queryDelimPass,
     emptyUserPass,
@@ -226,6 +231,8 @@ test("redactSecrets covers expanded auth schemes, non-HTTP/single-token URL user
   assert.match(redacted, /https:\/\/omnisynth\.app\/@peyton/, "OmniSynth /@handle URLs must be preserved");
   assert.match(redacted, /https:\/\/example\.com\?email=alice@example\.com/, "ordinary query string with email must be preserved");
   assert.match(redacted, /https:\/\/example\.com:8080\?email=alice@example\.com/, "host:port query string with email must be preserved");
+  assert.match(redacted, /https:\/\/jenkins:8080\?owner=dev@acme\.com/, "single-label host:port query string with email must be preserved");
+  assert.match(redacted, /https:\/\/\[::1\]:8080\?owner=dev@acme\.com/, "IPv6 host:port query string with email must be preserved");
   assert.match(redacted, /https:\/\/example\.com#contact@example\.com/, "ordinary URL fragment with @ must be preserved");
   assert.match(redacted, /ssh:\/\/git@github\.com\/omniaura\/omnisynth\.git/, "short ssh://git@ URLs must be preserved");
   assert.match(redacted, /"key":"C minor"/, "musical JSON key property must be preserved");

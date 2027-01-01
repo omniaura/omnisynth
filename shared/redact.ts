@@ -71,12 +71,20 @@ function redactUrlUserinfo(text: string): string {
       // No `@` appeared before `?`/`#`. Redact only when it looks like a `user:pass` credential
       // containing raw `?`/`#` (e.g. `https://user:p#ss@host`), not an ordinary `host:port?email=a@b`.
       if (firstColon >= authStart && firstColon < firstDelim) {
+        const beforeDelim = text.slice(authStart, firstDelim);
         const beforeColon = text.slice(authStart, firstColon);
         const afterColon = text.slice(firstColon + 1, firstDelim);
+        const isIpv6Host = /^\[[0-9A-Fa-f:.]+\](?::\d{1,5})?$/.test(beforeDelim);
+        const isPort = /^\d{1,5}$/.test(afterColon) && Number(afterColon) <= 65535;
+        const isValidHost = /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(beforeColon);
+        const looksLikeQueryParam =
+          text.charCodeAt(firstDelim) === 0x3f /* ? */ &&
+          text.slice(firstDelim + 1, lastAtAfterDelim).includes("=");
         const isHostPort =
-          (beforeColon.includes(".") || beforeColon.toLowerCase() === "localhost") &&
-          /^\d{1,5}$/.test(afterColon) &&
-          Number(afterColon) <= 65535;
+          isIpv6Host ||
+          (isPort &&
+            isValidHost &&
+            (beforeColon.includes(".") || beforeColon.toLowerCase() === "localhost" || looksLikeQueryParam));
         if (!isHostPort) {
           targetAt = lastAtAfterDelim;
         }

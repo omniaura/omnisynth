@@ -650,7 +650,6 @@ export class AudioDeck {
       const musicStart = await this.host.play(options.countIn ?? 1);
       // The microphone may have disconnected or recording may have been discarded while the song was starting.
       if (this.pass !== pass) {
-        if (!this.pass && this.host.playing()) this.host.stop();
         return;
       }
       pass.musicStart = musicStart;

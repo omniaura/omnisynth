@@ -78,6 +78,7 @@ let sessionGen = 0;
 
 onStudioLeave(() => {
   sessionGen++;
+  setStarting(false);
 });
 
 onStudioClear(() => {

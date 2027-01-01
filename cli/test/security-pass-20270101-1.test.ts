@@ -131,6 +131,16 @@ test("redactSecrets redacts complex URL userinfo with @/?/# and case-insensitive
       "mySuperSecretToken99",
     ],
     [
+      `https://${["token12345678", "y"].join("?")}@intranet`,
+      "https://[redacted]@intranet",
+      "token12345678",
+    ],
+    [
+      `https://${["token12345678", "y"].join("?")}@intranet:8080`,
+      "https://[redacted]@intranet:8080",
+      "token12345678",
+    ],
+    [
       `https://api.example.com/v1?KEY=${upperQueryKey}`,
       "https://api.example.com/v1?KEY=[redacted]",
       upperQueryKey,
@@ -147,6 +157,7 @@ test("redactSecrets redacts complex URL userinfo with @/?/# and case-insensitive
   for (const benign of [
     "https://omnisynth.app/@peyton",
     "https://example.com?email=alice@example.com",
+    "https://intranet?email=dev@acme",
     "https://example.com:8080?email=alice@example.com",
     "https://jenkins:8080?owner=dev@acme.com",
     "https://[::1]:8080?owner=dev@acme.com",

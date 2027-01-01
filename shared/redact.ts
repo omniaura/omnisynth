@@ -120,7 +120,14 @@ function redactUrlUserinfo(text: string): string {
         }
       } else if (beforeDelim.length >= 8 && !looksLikeAuthorityHost(beforeDelim)) {
         const afterAt = text.slice(lastAtAfterDelim + 1, p);
-        if (stoppedAtSlash || looksLikeAuthorityHost(afterAt)) {
+        const hasQueryParam =
+          text.charCodeAt(firstDelim) === 0x3f /* ? */ &&
+          text.slice(firstDelim + 1, lastAtAfterDelim).includes("=");
+        const singleLabelMatch = /^([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)(?::(\d{1,5}))?$/.exec(afterAt);
+        const looksLikeSingleLabelHost =
+          singleLabelMatch !== null &&
+          (singleLabelMatch[2] === undefined || Number(singleLabelMatch[2]) <= 65535);
+        if (stoppedAtSlash || looksLikeAuthorityHost(afterAt) || (!hasQueryParam && looksLikeSingleLabelHost)) {
           targetAt = lastAtAfterDelim;
         }
       }

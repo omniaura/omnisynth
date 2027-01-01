@@ -899,7 +899,7 @@ test("AudioEngine.play() cancels when stop(), clear(), or importSong() runs whil
   }
 });
 
-test("AudioDeck.record() stops host playback if pass is discarded while host.play() is pending, and snapshotToken() advances on mutations", async () => {
+test("AudioDeck.record() does not stop subsequent playback when a discarded pass settles late, and snapshotToken() advances on mutations", async () => {
   const host = createFakeHost();
   const mic = createFakeInput();
   let resolvePlay!: (musicStart: number) => void;
@@ -912,7 +912,6 @@ test("AudioDeck.record() stops host playback if pass is discarded while host.pla
   };
   host.play = () => new Promise<number>((resolve) => {
     resolvePlay = (t) => {
-      playing = true;
       resolve(t);
     };
   });
@@ -928,12 +927,14 @@ test("AudioDeck.record() stops host playback if pass is discarded while host.pla
   deck.discardRecording();
   const t1 = deck.snapshotToken();
   assert.notEqual(t1, t0, "discardRecording() must advance snapshotToken()");
+  assert.equal(stopCalls, 1, "discardRecording() must stop playback once");
 
-  // Late host.play() settlement after discardRecording() must immediately re-stop the host.
+  // Simulate new playback starting after discardRecording() while the discarded pass's play() is still pending.
+  playing = true;
   resolvePlay(1.25);
   await recPromise;
-  assert.equal(playing, false, "host playback must be stopped if pass was discarded while host.play() was pending");
-  assert.ok(stopCalls >= 2, "discardRecording() and late host.play() cleanup must both stop playback");
+  assert.equal(playing, true, "stale discarded record() settlement must not stop subsequent playback");
+  assert.equal(stopCalls, 1, "stale discarded record() settlement must not invoke host.stop() again");
 
   deck.load([]);
   const t2 = deck.snapshotToken();
@@ -945,7 +946,7 @@ test("AudioDeck.record() stops host playback if pass is discarded while host.pla
 
 test("transport.ts and Timeline.tsx cancel pending recording/monitor/voice-track starts on studio leave, clear, or unmount", () => {
   const transportSrc = readFileSync(join(process.cwd(), "src", "lib", "transport.ts"), "utf8");
-  assert.match(transportSrc, /onStudioLeave\(\(\) => \{\s*sessionGen\+\+;/);
+  assert.match(transportSrc, /onStudioLeave\(\(\) => \{\s*sessionGen\+\+;\s*setStarting\(false\);/);
   assert.match(transportSrc, /onStudioClear\(\(\) => \{\s*sessionGen\+\+;/);
   assert.match(transportSrc, /if \(gen !== sessionGen \|\| !mayPersistLocal\(\) \|\| projectHistory\.busy\(\)\) return;/);
   assert.match(transportSrc, /if \(gen !== sessionGen \|\| !mayPersistLocal\(\)\) \{\s*engine\.deck\.discardRecording\(\);\s*return;\s*\}/);

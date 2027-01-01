@@ -64,7 +64,7 @@ export default function ProjectFiles(props: { view: "open" | "versions" | null; 
   createEffect(on(() => props.view, (view) => {
     // The menu can switch lists while one is loading. Only the latest may fill the dialog.
     const turn = ++shown;
-    if (!view) { if (dialog.open) dialog.close(); return; }
+    if (!view) { sessionGen++; setBusy(false); if (dialog.open) dialog.close(); return; }
     setProjects([]); setSongs([]); setVersions([]);
     if (!dialog.open) dialog.showModal();
     setError("");

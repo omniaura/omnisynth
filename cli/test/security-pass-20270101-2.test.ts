@@ -376,6 +376,7 @@ test("renderer and Studio components enforce untrusted code gating, audioTracks 
   const projectFilesTsx = readFileSync(join(process.cwd(), "src/components/ProjectFiles.tsx"), "utf8");
   assert.match(projectFilesTsx, /onCleanup\(onStudioLeave\(resetView\)\)/);
   assert.match(projectFilesTsx, /activeTurn\(turn\)/);
+  assert.match(projectFilesTsx, /if \(!view\) \{ sessionGen\+\+; setBusy\(false\);/);
 
   const publishTsx = readFileSync(join(process.cwd(), "src/components/Publish.tsx"), "utf8");
   assert.match(publishTsx, /onCleanup\(onProjectSwitch\(resetDialog\)\)/);

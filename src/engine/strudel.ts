@@ -4,7 +4,7 @@ import { createMemo, createRoot, createSignal } from "solid-js";
 import { bridge } from "../agent/client";
 import { engine } from "./engine";
 import { projectHistory } from "../lib/history";
-import { mayPersistLocal, onStudioClear, player } from "../lib/site";
+import { mayPersistLocal, onStudioClear, onStudioLeave, player } from "../lib/site";
 import { beatsPerCycle, declaredBpm, DEFAULT_BEATS_PER_CYCLE } from "./strudel-tempo";
 
 export const DEFAULT_STRUDEL = `setcpm(120/4)
@@ -77,6 +77,7 @@ function setUntrustedDraft(value: boolean): void {
 const [status, setStatus] = createSignal({ cycle: 0, meters: [] as number[], playing: false, error: null as string | null, events: 0, cps: 0.5, rms: 0, bands: [0, 0, 0, 0], audioContext: "uninitialized" });
 let frame: HTMLIFrameElement | null = null;
 let ready: Promise<void> | null = null;
+let cancelInit: ((reason: Error) => void) | null = null;
 let origin = "";
 let frameToken: string | null = null;
 let nextID = 0;
@@ -197,10 +198,23 @@ function showTap(show: boolean): void {
   }
 }
 
+function isStudioSessionPaused(): boolean {
+  return !player && !mayPersistLocal();
+}
+
 async function initialize(): Promise<void> {
+  if (isStudioSessionPaused()) throw new Error("Studio session is paused.");
   if (ready) return ready;
-  ready = (async () => {
+  const bootState: { iframe: HTMLIFrameElement | null; cancel: ((reason: Error) => void) | null } = {
+    iframe: null,
+    cancel: null,
+  };
+  let bootPromise: Promise<void> | null = null;
+  bootPromise = (async () => {
     const info = await bridge()?.bridge.info();
+    if (ready !== bootPromise || isStudioSessionPaused()) {
+      throw new Error("Strudel initialization was cancelled.");
+    }
     const web = import.meta.env.MODE === "web";
     if (!web && !info?.port) throw new Error("Strudel needs the OmniSynth desktop bridge.");
     const url = web ? "/workstation/strudel/index.html" : `http://127.0.0.1:${info!.port}/strudel/index.html`;
@@ -213,11 +227,16 @@ async function initialize(): Promise<void> {
     frame.style.cssText = FRAME_HIDDEN;
     frame.setAttribute("aria-hidden", "true");
     const iframe = frame;
+    bootState.iframe = iframe;
     await new Promise<void>((resolve, reject) => {
       let initSettled = false;
+      const clearInitCancel = () => {
+        if (cancelInit === bootState.cancel) cancelInit = null;
+      };
       const timer = setTimeout(() => {
         if (initSettled) return;
         initSettled = true;
+        clearInitCancel();
         window.removeEventListener("message", receive);
         iframe.removeEventListener("load", onFrameLoad);
         reject(new Error("Strudel engine did not initialize."));
@@ -229,6 +248,7 @@ async function initialize(): Promise<void> {
           if (initSettled) return;
           initSettled = true;
           clearTimeout(timer);
+          clearInitCancel();
           frameToken = token;
           resolve();
         },
@@ -236,12 +256,13 @@ async function initialize(): Promise<void> {
           if (initSettled) return;
           initSettled = true;
           clearTimeout(timer);
+          clearInitCancel();
           window.removeEventListener("message", receive);
           iframe.removeEventListener("load", onFrameLoad);
           reject(new Error(`Strudel engine failed to initialize: ${errMsg}`));
         },
         onMeter: (data) => {
-          if (data.operation !== revision) return;
+          if (data.operation !== revision || isStudioSessionPaused()) return;
           update(data);
           if (!web) return;
           if (data.audioContext === "running") heard = iframe;
@@ -250,7 +271,7 @@ async function initialize(): Promise<void> {
           showTap(tap.show);
         },
         onTapResumed: (data) => {
-          if (!web || frame !== iframe || data.operation !== revision) return;
+          if (!web || frame !== iframe || data.operation !== revision || isStudioSessionPaused()) return;
           if (typeof data.id !== "number" || !Number.isSafeInteger(data.id)) return;
           const call = pending.get(data.id);
           if (!call || call.operation !== revision) return;
@@ -308,6 +329,7 @@ async function initialize(): Promise<void> {
         if (!initSettled) {
           initSettled = true;
           clearTimeout(timer);
+          clearInitCancel();
           window.removeEventListener("message", receive);
           iframe.removeEventListener("load", onFrameLoad);
           reject(navErr);
@@ -320,6 +342,16 @@ async function initialize(): Promise<void> {
         // parent-controlled `src` with a new one-time handshake.
         resetFrame(iframe, revision, navErr, true);
       });
+      bootState.cancel = (reason: Error) => {
+        if (initSettled) return;
+        initSettled = true;
+        clearTimeout(timer);
+        clearInitCancel();
+        window.removeEventListener("message", receive);
+        iframe.removeEventListener("load", onFrameLoad);
+        reject(reason);
+      };
+      cancelInit = bootState.cancel;
       iframe.addEventListener("load", onFrameLoad);
       window.addEventListener("message", receive);
       removeListener = () => {
@@ -330,21 +362,32 @@ async function initialize(): Promise<void> {
       document.body.append(iframe);
     });
   })();
-  try { await ready; }
+  ready = bootPromise;
+  try { await bootPromise; }
   catch (error) {
-    removeListener();
-    suspendedSince = null;
-    if (heard === frame) heard = null;
-    frame?.remove();
-    frame = null;
-    frameToken = null;
-    ready = null;
+    if (cancelInit === bootState.cancel) cancelInit = null;
+    if (bootState.iframe && frame === bootState.iframe) {
+      removeListener();
+      if (heard === bootState.iframe) heard = null;
+      bootState.iframe.remove();
+      frame = null;
+      frameToken = null;
+    } else if (bootState.iframe) {
+      bootState.iframe.remove();
+    }
+    if (ready === bootPromise) {
+      suspendedSince = null;
+      ready = null;
+    }
     throw error;
   }
 }
 
 function resetFrame(ownedFrame: HTMLIFrameElement | null, operation: number, reason: Error, immediate = false): void {
   if (!ownedFrame || frame !== ownedFrame || revision !== operation) return;
+  const abortInit = cancelInit;
+  cancelInit = null;
+  abortInit?.(reason);
   suspendedSince = null;
   if (heard === ownedFrame) heard = null;
   ownedFrame.style.cssText = FRAME_HIDDEN;
@@ -505,6 +548,7 @@ async function applyTempo(value: TempoOverride | undefined): Promise<void> {
 }
 
 export async function setStrudelTempo(bpm: number): Promise<void> {
+  if (isStudioSessionPaused()) throw new Error("Studio session is paused.");
   if (!Number.isFinite(bpm) || bpm < 40 || bpm > 300) throw new Error("BPM must be between 40 and 300.");
   if (evaluating()) throw new Error("Wait for Strudel to finish evaluating before adjusting tempo.");
   await projectHistory.exclusive(async (recordEdit) => {
@@ -533,6 +577,7 @@ export async function stopStrudel(): Promise<void> {
   if (revision === ticket) setStatus((state) => ({ ...state, playing: false, rms: 0, bands: [0, 0, 0, 0] }));
 }
 export async function evaluateStrudel(value = code()): Promise<string> {
+  if (isStudioSessionPaused()) throw new Error("Studio session is paused.");
   projectHistory.check();
   const before = captureHistorySnapshot();
   writeCode(value);
@@ -550,6 +595,7 @@ function dryScore(s: Sketch) {
 let runningScore = "";
 
 export async function shapeStudio(change: Record<string, unknown>) {
+  if (isStudioSessionPaused()) throw new Error("Studio session is paused.");
   projectHistory.check();
   const current = readStudio(code());
   if (!current || selected() !== "strudel" || evaluating()) throw Error("Select a Studio sketch first.");
@@ -562,6 +608,7 @@ export async function shapeStudio(change: Record<string, unknown>) {
 }
 
 export function mixStudio(change: Pick<Partial<Sketch>, "levels" | "mute" | "solo">, group?: object) {
+  if (isStudioSessionPaused()) return Promise.reject(new Error("Studio session is paused."));
   projectHistory.check();
   const current = readStudio(code());
   if (!current || selected() !== "strudel" || evaluating()) throw Error("Select a Studio sketch first.");
@@ -576,6 +623,7 @@ export function mixStudio(change: Pick<Partial<Sketch>, "levels" | "mute" | "sol
 }
 
 async function runCode(): Promise<string> {
+  if (isStudioSessionPaused()) throw new Error("Studio session is paused.");
   const value = code();
   const session = readStudio(value);
   const source = session ? dryScore(session) : value;
@@ -632,6 +680,7 @@ async function runCode(): Promise<string> {
   }
 }
 export async function selectEngine(value: "tone" | "strudel"): Promise<void> {
+  if (isStudioSessionPaused()) return;
   projectHistory.check();
   const before = captureHistorySnapshot();
   engine.stop();
@@ -676,19 +725,48 @@ export async function resetStrudelDraft(): Promise<void> {
 }
 export const strudel = { code, selected, status, captureProject, restoreProject, resumeAfterHistory, getTempo, setTempo: setStrudelTempo, evaluating, setCode: setStrudelCode, evaluate: evaluateStrudel, stop: stopAll, pause: pauseAll, reset: resetStrudelDraft, play: playSelected, select: selectEngine, isUntrustedDraft: () => untrustedDraft };
 
-onStudioClear(() => {
-  runningScore = "";
-  suspendedSince = null;
-  showTap(false);
-  setEvaluating(false);
-  if (frame) {
-    resetFrame(frame, revision, new Error("Studio session cleared."), true);
-  } else {
+function cancelStrudelBootstrap(err: Error): void {
+  const abortInit = cancelInit;
+  cancelInit = null;
+  abortInit?.(err);
+  if (!frame) {
+    for (const call of pending.values()) {
+      clearTimeout(call.timer);
+      call.reject(err);
+    }
+    pending.clear();
     removeListener();
     frameToken = null;
     ready = null;
   }
+}
+
+onStudioLeave(() => {
+  const err = new Error("Studio session paused.");
+  runningScore = "";
+  suspendedSince = null;
+  showTap(false);
+  setEvaluating(false);
+  cancelStrudelBootstrap(err);
+  if (frame) {
+    resetFrame(frame, revision, err, true);
+  }
   revision++;
+  setStatus((state) => ({ ...state, playing: false, rms: 0, bands: [0, 0, 0, 0] }));
+});
+
+onStudioClear(() => {
+  const err = new Error("Studio session cleared.");
+  runningScore = "";
+  suspendedSince = null;
+  showTap(false);
+  setEvaluating(false);
+  cancelStrudelBootstrap(err);
+  if (frame) {
+    resetFrame(frame, revision, err, true);
+  }
+  revision++;
+  setSelected("tone");
   setCodeSignal(DEFAULT_STRUDEL);
   setOverride(undefined);
   setSourceTempo(undefined);

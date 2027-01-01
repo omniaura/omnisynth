@@ -544,6 +544,8 @@ export const REUSED_FRAME_BLOCKED_OBSERVERS: readonly string[] = [
   "CSSAnimation",
   "CSSTransition",
   "DocumentTimeline",
+  "ScrollTimeline",
+  "ViewTimeline",
   "FileReader",
   "FileReaderSync",
 ];
@@ -1101,7 +1103,46 @@ export function installUntrustedFrameSandbox(opts: UntrustedFrameSandboxOptions 
     sealCapturedProto(_capturedFontFaceProto, true);
   }
   sealCapturedProto(_capturedDocumentTimelineProto, true);
-  sealCapturedProto(_capturedAnimationTimelineProto, false);
+  if (_capturedAnimationTimelineProto) {
+    const playDesc = _ObjectGetOwnPropertyDescriptor(_capturedAnimationTimelineProto, "play");
+    if (playDesc && playDesc.configurable !== false) {
+      try {
+        _ObjectDefineProperty(_capturedAnimationTimelineProto, "play", {
+          configurable: false,
+          writable: false,
+          enumerable: playDesc.enumerable ?? true,
+          value() {
+            throw new _Error(`AnimationTimeline.play is disabled in ${label}.`);
+          },
+        });
+      } catch {
+        /* ignore */
+      }
+    }
+    sealCapturedProto(_capturedAnimationTimelineProto, false);
+  }
+  for (const tlName of ["ScrollTimeline", "ViewTimeline"] as const) {
+    const tlCtor = (globalThis as Record<string, unknown>)[tlName];
+    const tlProto =
+      typeof tlCtor === "function" ? ((tlCtor as { prototype?: Record<string, unknown> }).prototype ?? null) : null;
+    if (tlProto && typeof tlProto === "object") {
+      sealCapturedProto(tlProto, true);
+    }
+  }
+  if (animationBlockedByExtra) {
+    // Seal Animation / CSSAnimation / CSSTransition prototypes (scrubbing `.constructor` while
+    // preserving `on*` handlers until `installScopedEventListeners()` wraps and locks them)
+    // BEFORE `REUSED_FRAME_BLOCKED_OBSERVERS` deletes their global constructors.
+    sealCapturedProto(_capturedAnimationProto, true, true);
+    for (const animName of ["CSSAnimation", "CSSTransition"] as const) {
+      const animCtor = (globalThis as Record<string, unknown>)[animName];
+      const animProto =
+        typeof animCtor === "function" ? ((animCtor as { prototype?: Record<string, unknown> }).prototype ?? null) : null;
+      if (animProto && typeof animProto === "object") {
+        sealCapturedProto(animProto, true, true);
+      }
+    }
+  }
   // Lock & seal SharedStorage / IdleDetector / Generic Sensor / WebAuthn / FedCM / Capture /
   // Push / BackgroundFetch / Presentation / Observable constructors and prototypes BEFORE deleting
   // their globals so static or prototype methods cannot invoke unkillable cross-epoch browser-IPC

@@ -1014,8 +1014,15 @@ function scanFlacFrameSamples(
     if (hdrEnd >= lim) continue;
     if (flacCrc8(b, p, hdrEnd) !== b[hdrEnd]) continue;
 
+    const effFrameSr = frameSr || streamSampleRate;
+    if (!_isFinite(effFrameSr) || effFrameSr < 1000 || effFrameSr > 384000) {
+      return {
+        ok: false,
+        reason: `decoded FLAC frames exceed maximum audio sample budget (${maxSamples} samples): unsupported frame sample rate (${effFrameSr} Hz)`,
+      };
+    }
     const frameChannels = chCode <= 7 ? chCode + 1 : 2;
-    const scale = resampleScale(frameSr || streamSampleRate, targetSampleRate);
+    const scale = resampleScale(effFrameSr, targetSampleRate);
     frameSamples += _MathCeil(blockSize * frameChannels * scale);
     if (!_isFinite(frameSamples) || frameSamples > maxSamples) {
       return { ok: false, reason: `decoded FLAC frames exceed maximum audio sample budget (${maxSamples} samples)` };
@@ -3137,6 +3144,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
 
             let entryCodecSampleRate = 0;
             let codecHasExplicitCh = false;
+            let layoutHasExplicitCh = false;
             let entryHasEsds = false;
             let entryIsStreamParsedMp3 = false;
             let entryHasAlacConfig = false;
@@ -3175,7 +3183,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   return false;
                 } else if (match4(b, cPos + 4, 0x73, 0x72, 0x61, 0x74)) {
                   // SamplingRateBox (srat, ISO 14496-12 §12.2.3.2): 4B version/flags + u32be sampling_rate.
-                  // FFmpeg mov_read_srat unconditionally overrides st->codecpar->sample_rate.
+                  // Only valid as a direct non-metadata child of AudioSampleEntry.
+                  if (cInMetadata || cDepth > 0) return false;
                   if (cBodyStart + 8 > cBodyEnd) return false;
                   const srat = u32be(b, cBodyStart + 4);
                   if (srat < 1000 || srat > 384000) return false;
@@ -3183,6 +3192,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   entryCodecSampleRate = entryCodecSampleRate > 0 ? _MathMin(entryCodecSampleRate, srat) : srat;
                 } else if (match4(b, cPos + 4, 0x63, 0x68, 0x61, 0x6e)) {
                   // QuickTime Channel Layout Box (`chan`): 4B FullBox + u32be tag + u32be bitmap + u32be numDescriptions.
+                  if (cInMetadata) return false;
                   if (cBodyStart + 16 > cBodyEnd) return false;
                   const layoutTag = u32be(b, cBodyStart + 4);
                   const bitmap = u32be(b, cBodyStart + 8);
@@ -3206,10 +3216,11 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   if (chanCh >= 1) {
                     track.hasAudioIndicators = true;
                     track.channels = _MathMax(track.channels, chanCh);
-                    codecHasExplicitCh = true;
+                    layoutHasExplicitCh = true;
                   }
                 } else if (match4(b, cPos + 4, 0x63, 0x68, 0x6e, 0x6c)) {
                   // ISO/IEC 14496-12 ChannelLayout Box (`chnl`): 4B FullBox (version 0) + u8 stream_structure.
+                  if (cInMetadata) return false;
                   if (cBodyStart + 5 > cBodyEnd || b[cBodyStart] !== 0) return false;
                   const streamStruct = b[cBodyStart + 4];
                   if ((streamStruct & ~3) !== 0) return false;
@@ -3253,9 +3264,11 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   if (chnlCh >= 1) {
                     track.hasAudioIndicators = true;
                     track.channels = _MathMax(track.channels, chnlCh);
-                    codecHasExplicitCh = true;
+                    layoutHasExplicitCh = true;
                   }
                 } else if (match4(b, cPos + 4, 0x65, 0x73, 0x64, 0x73)) {
+                  // Reject metadata-nested or foreign `esds` (only valid on mp4a/.mp3/mp4v) fail-closed.
+                  if (cInMetadata || !(isMp4a || isMp3 || isMp4v)) return false;
                   if (!isMp4v) track.hasAudioIndicators = true;
                   // Reject duplicate `esds` boxes inside the same sample entry fail-closed so a
                   // decoy AAC `esds` cannot mask a second MP3/non-AAC `esds` (e.g. inside `sinf`).
@@ -3278,6 +3291,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                     track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, esds.maxSamplesPerPacket);
                   }
                 } else if (match4(b, cPos + 4, 0x64, 0x4f, 0x70, 0x73)) {
+                  // Reject metadata-nested or foreign `dOps` (only valid on Opus) fail-closed.
+                  if (cInMetadata || !isOpus) return false;
                   track.hasAudioIndicators = true;
                   // OpusSpecificBox (dOps): version (1B), OutputChannelCount (1B), PreSkip (2B), InputSampleRate (4B), ...
                   if (cBodyStart + 11 > cBodyEnd) return false;
@@ -3288,6 +3303,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   entryCodecSampleRate = entryCodecSampleRate > 0 ? _MathMin(entryCodecSampleRate, 48000) : 48000;
                   track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 5760);
                 } else if (match4(b, cPos + 4, 0x64, 0x66, 0x4c, 0x61)) {
+                  // Reject metadata-nested or foreign `dfLa` (only valid on fLaC) fail-closed.
+                  if (cInMetadata || !isFlac) return false;
                   track.hasAudioIndicators = true;
                   track.isFlac = true;
                   // FLACSpecificBox (dfLa): 4B FullBox header + 4B metadata header + 34B STREAMINFO.
@@ -3301,9 +3318,11 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   track.channels = _MathMax(track.channels, flCh);
                   codecHasExplicitCh = true;
                   entryCodecSampleRate = entryCodecSampleRate > 0 ? _MathMin(entryCodecSampleRate, flSr) : flSr;
-                  track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, maxBlock >= 16 ? maxBlock : 65535);
+                  track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, maxBlock >= 16 ? maxBlock : 65536);
                   track.flacDeclaredSamples = _MathMax(track.flacDeclaredSamples, flTotal);
                 } else if (match4(b, cPos + 4, 0x61, 0x6c, 0x61, 0x63)) {
+                  // Reject metadata-nested or foreign `alac` config box (only valid on alac) fail-closed.
+                  if (cInMetadata || !isAlac) return false;
                   track.hasAudioIndicators = true;
                   entryHasAlacConfig = true;
                   // ALACSpecificConfig (24B): u32be frameLength, u8 compatibleVersion, u8 bitDepth,
@@ -3353,7 +3372,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             }
 
             if (pcmBps > 0) {
-              if (ch === 0 && !codecHasExplicitCh) {
+              if (ch === 0 && !layoutHasExplicitCh) {
                 track.stsdInvalid = true;
                 entryPos = entryEnd;
                 continue;
@@ -3442,11 +3461,17 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 entryCodecSampleRate = entryCodecSampleRate > 0 ? _MathMin(entryCodecSampleRate, 8000) : 8000;
               }
             }
-            // Compute each stsd entry's own effective sample rate (codec/srat overrides only that
-            // entry's header rate) before taking the track-wide minimum, so an earlier entry with
-            // a high srat/esds rate cannot mask a later entry with a lower header rate or 0 rate.
+            // Compute each stsd entry's own effective sample rate conservatively (taking the
+            // minimum when both header `sr` and codec/`srat` rates are present so a higher child
+            // rate cannot raise a lower AudioSampleEntry rate) before taking the track-wide minimum.
             const entryEffectiveSr =
-              entryCodecSampleRate >= 1000 ? entryCodecSampleRate : sr >= 1000 ? sr : 0;
+              sr >= 1000 && entryCodecSampleRate >= 1000
+                ? _MathMin(sr, entryCodecSampleRate)
+                : entryCodecSampleRate >= 1000
+                  ? entryCodecSampleRate
+                  : sr >= 1000
+                    ? sr
+                    : 0;
             if (entryEffectiveSr >= 1000) {
               track.effectiveSampleRate =
                 track.effectiveSampleRate > 0 ? _MathMin(track.effectiveSampleRate, entryEffectiveSr) : entryEffectiveSr;
@@ -3909,9 +3934,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
       // chunks (many chunk offsets pointing to the same high-expansion FLAC silence frame in `mdat`)
       // or multi-entry `elst` short-segment packet replay.
       // Resolve the track's own chunk ranges: if chunks alias beyond container bytes or cannot be
-      // resolved cleanly, fall back to worst-case per-packet FLAC expansion (65535 * 8ch @ 8kHz).
+      // resolved cleanly, fall back to worst-case per-packet FLAC expansion (65536 * 8ch @ 1kHz).
       let flacTrackSamples = trackSamples;
-      const worstFlacFrameSamples = _MathCeil(65535 * 8 * resampleScale(8000, targetSampleRate));
+      const worstFlacFrameSamples = _MathCeil(65536 * 8 * resampleScale(1000, targetSampleRate));
       const hasChunkTable =
         curTrack.chunkOffsets !== null || curTrack.stscRuns !== null || curTrack.chunkTableInvalid;
       if (hasChunkTable) {

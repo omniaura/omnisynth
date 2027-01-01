@@ -101,14 +101,18 @@ test("Pass 111 (1): Hydra GlslSource.prototype.glsl()/compile() cannot be called
   let sketchActive = true;
   const runtime = hardenHydraRuntime(hydra as never, synth, { isActive: () => sketchActive });
 
-  const osc = synth.osc as () => {
-    add: (other: unknown) => unknown;
+  const osc = synth.osc as (freq?: number) => {
+    add: (other: unknown) => ReturnType<typeof osc>;
+    modulate: (other: unknown) => ReturnType<typeof osc>;
+    layer: (other: unknown) => ReturnType<typeof osc>;
     out: (target?: unknown) => void;
     glsl: () => unknown;
     compile: (transforms?: unknown) => unknown;
     transforms: Array<Record<string, unknown>>;
     synth: { currentFunctions: unknown[] };
   };
+  const noise = synth.noise as (scale?: number) => ReturnType<typeof osc>;
+  const shape = synth.shape as (sides?: number) => ReturnType<typeof osc>;
 
   // Pre-populated generator.currentFunctions must be cleared BEFORE origGlslFn runs during `.out()`.
   generator.currentFunctions = [{ name: "injected_pre_out", glsl: "/* untrusted */" }];
@@ -120,6 +124,13 @@ test("Pass 111 (1): Hydra GlslSource.prototype.glsl()/compile() cannot be called
     "generator.currentFunctions must be cleared before shader compilation",
   );
   assert.equal(generator.currentFunctions.length, 0, "generator.currentFunctions must remain empty after .out()");
+
+  // Legitimate nested Hydra chains (add/modulate/layer inlining nested GlslSource snapshots) must compile cleanly.
+  const compilesBeforeNested = compiledCount;
+  osc().add(osc(10)).out(o0);
+  assert.equal(compiledCount, compilesBeforeNested + 1, "nested osc().add(osc(10)).out(o0) must compile");
+  osc().add(osc(10).modulate(noise(3))).layer(shape(4)).out(o0);
+  assert.equal(compiledCount, compilesBeforeNested + 2, "multi-level nested Hydra chain must compile");
 
   // Direct `.glsl()` and `.compile()` calls must be blocked (preventing exponential DAG / cyclic DoS bypasses).
   let dag = osc();
@@ -163,10 +174,10 @@ test("Pass 111 (1): Hydra GlslSource.prototype.glsl()/compile() cannot be called
     /cannot be called directly/i,
     "resetSketch() must preserve guarded compile() on rebuilt sourceClass.prototype",
   );
-  // Legitimate .out(o0) continues working after resetSketch().
+  // Legitimate nested .out(o0) continues working after resetSketch().
   const compilesBeforeSecondOut = compiledCount;
-  freshOsc().out(o0);
-  assert.equal(compiledCount, compilesBeforeSecondOut + 1, "legitimate .out(o0) must still work after resetSketch()");
+  freshOsc().add(freshOsc(10)).out(o0);
+  assert.equal(compiledCount, compilesBeforeSecondOut + 1, "legitimate nested .out(o0) must still work after resetSketch()");
 });
 
 test("Pass 111 (2): explainFailure preserves newlines during redaction and redactSecrets scrubs inline cookies, JSON-escaped headers, and session_id", () => {

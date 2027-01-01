@@ -3160,7 +3160,7 @@ export function hardenHydraRuntime(
   // Deep-snapshot and validate a GlslSource's transform DAG BEFORE calling `origGlslFn` / `generateGlsl`
   // so hostile getters on `this.transforms`, `step.transform`, `step.userArgs`, or nested `GlslSource`
   // args cannot swap in forged/oversized transforms or an exponential DAG during compilation (TOCTOU).
-  const snapshotSafeHydraGraph = (rootTransforms: unknown): unknown[] => {
+  const snapshotSafeHydraGraph = (rootTransforms: unknown, compileReceivers?: Set<object>): unknown[] => {
     let visits = 0;
     const walk = (transforms: unknown, depth: number): unknown[] => {
       if (depth > MAX_HYDRA_GRAPH_DEPTH) {
@@ -3310,6 +3310,9 @@ export function hardenHydraRuntime(
                 );
                 defineCloneField("synth", hydra.generator ?? (arg as { synth?: unknown }).synth);
                 _ObjectPreventExtensions(nestedClone);
+                if (compileReceivers) {
+                  _ReflectApply(_SetAdd, compileReceivers, [nestedClone]);
+                }
                 clonedArgs[ai] = nestedClone;
                 continue;
               }
@@ -3398,7 +3401,13 @@ export function hardenHydraRuntime(
   // cannot bypass `guardedGlslOut`'s `snapshotSafeHydraGraph()`, compilation caps, trusted-transform
   // checks, or lifecycle gates by calling `.glsl()` or `.compile()` directly.
   let inHostGlslCompile = 0;
-  let activeHostCompileSnap: object | null = null;
+  let activeHostCompileReceivers: Set<object> | null = null;
+  const isAllowedHostCompileReceiver = (receiver: unknown): boolean =>
+    inHostGlslCompile > 0 &&
+    activeHostCompileReceivers !== null &&
+    receiver !== null &&
+    typeof receiver === "object" &&
+    Boolean(_ReflectApply(_SetHas, activeHostCompileReceivers, [receiver]));
   const clearGeneratorCurrentFunctions = (receiver: object): void => {
     if (generatorRec && typeof generatorRec === "object") {
       currentFunctionsSlot = [];
@@ -3414,7 +3423,7 @@ export function hardenHydraRuntime(
   };
   const guardedGlslFn = origGlslFn
     ? function glsl(this: object, ...args: unknown[]) {
-        if (inHostGlslCompile <= 0 || this !== activeHostCompileSnap) {
+        if (!isAllowedHostCompileReceiver(this)) {
           throw new _TypeError("Hydra GlslSource.glsl() cannot be called directly in this sandboxed frame.");
         }
         return _ReflectApply(origGlslFn, this, args);
@@ -3422,7 +3431,7 @@ export function hardenHydraRuntime(
     : null;
   const guardedCompileFn = origCompileFn
     ? function compile(this: object, ...args: unknown[]) {
-        if (inHostGlslCompile <= 0 || this !== activeHostCompileSnap) {
+        if (!isAllowedHostCompileReceiver(this)) {
           throw new _TypeError("Hydra GlslSource.compile() cannot be called directly in this sandboxed frame.");
         }
         return _ReflectApply(origCompileFn, this, args);
@@ -3478,7 +3487,9 @@ export function hardenHydraRuntime(
           throw new _TypeError("Hydra GlslSource defaultUniforms cannot be replaced in this sandboxed frame.");
         }
         const rawTransforms = (this as { transforms?: unknown }).transforms;
-        const safeTransforms = rawTransforms !== undefined ? snapshotSafeHydraGraph(rawTransforms) : undefined;
+        const compileReceivers = new _Set<object>();
+        const safeTransforms =
+          rawTransforms !== undefined ? snapshotSafeHydraGraph(rawTransforms, compileReceivers) : undefined;
         // Always build a getter-free snapshot so hostile getters on `this` (including a `transforms`
         // getter returning `undefined` on first read and forged transforms on second read) cannot
         // bypass `snapshotSafeHydraGraph()` inside `origGlslFn` or `origGlslOut`.
@@ -3500,6 +3511,7 @@ export function hardenHydraRuntime(
         );
         defineSnapField("synth", hydra.generator ?? (this as { synth?: unknown }).synth);
         _ObjectPreventExtensions(snap);
+        _ReflectApply(_SetAdd, compileReceivers, [snap]);
         if (origGlslFn && wrappedOutRender) {
           // Compile passes on the getter-free snapshot BEFORE arming `allowedOutputTarget` so
           // hostile getters on `this` cannot swap in an exponential DAG (TOCTOU), inject unwrapped
@@ -3507,15 +3519,15 @@ export function hardenHydraRuntime(
           // Clear `currentFunctions` both before and after compilation (including on throw) so
           // pre-populated untrusted entries are never visible during compilation or left behind.
           clearGeneratorCurrentFunctions(this);
-          const prevCompileSnap = activeHostCompileSnap;
-          activeHostCompileSnap = snap;
+          const prevCompileReceivers = activeHostCompileReceivers;
+          activeHostCompileReceivers = compileReceivers;
           inHostGlslCompile++;
           let passes: unknown;
           try {
             passes = _ReflectApply(origGlslFn, snap, [target]);
           } finally {
             inHostGlslCompile--;
-            activeHostCompileSnap = prevCompileSnap;
+            activeHostCompileReceivers = prevCompileReceivers;
             clearGeneratorCurrentFunctions(this);
           }
           if (_isArray(passes)) {
@@ -3531,15 +3543,15 @@ export function hardenHydraRuntime(
         }
         clearGeneratorCurrentFunctions(this);
         const prevTarget = allowedOutputTarget;
-        const prevCompileSnap = activeHostCompileSnap;
+        const prevCompileReceivers = activeHostCompileReceivers;
         allowedOutputTarget = target;
-        activeHostCompileSnap = snap;
+        activeHostCompileReceivers = compileReceivers;
         inHostGlslCompile++;
         try {
           return _ReflectApply(origGlslOut, snap, [target]);
         } finally {
           inHostGlslCompile--;
-          activeHostCompileSnap = prevCompileSnap;
+          activeHostCompileReceivers = prevCompileReceivers;
           allowedOutputTarget = prevTarget;
           clearGeneratorCurrentFunctions(this);
         }

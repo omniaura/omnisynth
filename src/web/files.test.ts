@@ -192,3 +192,35 @@ test("in-flight file saves do not write back to localStorage after sign-out disa
   await inflight;
   assert.equal(storage.length, 0);
 });
+
+test("cloud project saves strip local audioTracks and cloud opens strip inbound audioTracks", async () => {
+  const server = ditto(), storage = memory();
+  const { projects } = createFiles(server.send, storage);
+  const withVoice = JSON.stringify({
+    version: 3,
+    bpm: 118,
+    tracks: [],
+    audioTracks: [{ id: "at-1", name: "Private Vocal", clips: [{ id: "c-1", takeId: "take-secret-uuid" }] }],
+  });
+  await projects.save({ id: "a", name: "Vocal Song", json: withVoice });
+  const stored = server.files.get("file-1")!.data as Record<string, unknown>;
+  assert.equal("audioTracks" in stored, false, "save() must strip audioTracks before uploading to Ditto cloud");
+
+  // Closing saveNow() must also strip audioTracks before uploading.
+  projects.saveNow({ id: "a", name: "Vocal Song", json: withVoice });
+  for (let i = 0; i < 400 && server.files.get("file-1")!.revision < 2; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  const storedNow = server.files.get("file-1")!.data as Record<string, unknown>;
+  assert.equal("audioTracks" in storedNow, false, "saveNow() must strip audioTracks before uploading to Ditto cloud");
+
+  // Remote cloud project containing injected audioTracks must be stripped on open().
+  server.files.set("remote-1", {
+    title: "Injected",
+    data: { version: 3, bpm: 120, tracks: [], audioTracks: [{ id: "at-x", clips: [{ takeId: "victim-take" }] }] } as unknown as { bpm: number },
+    revision: 1,
+  });
+  const opened = await projects.open("remote-1");
+  const parsed = JSON.parse(opened!.json) as Record<string, unknown>;
+  assert.equal("audioTracks" in parsed, false, "open() must strip inbound audioTracks from remote cloud projects");
+});

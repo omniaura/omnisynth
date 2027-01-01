@@ -232,7 +232,7 @@ export async function creditSnapshot(key: string): Promise<CreditSnapshot> {
   try {
     body = JSON.parse(text) as { data?: Record<string, unknown> };
   } catch {
-    throw new Error(`router /v1/key returned invalid JSON: ${redactSecrets(text, key).slice(0, 200)}`);
+    throw new Error(`router /v1/key returned invalid JSON: ${redactSecrets(text.slice(0, 4096), key).slice(0, 200)}`);
   }
   const d = body.data ?? {};
   const num = (v: unknown) => (typeof v === "number" ? v : null);

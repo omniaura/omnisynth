@@ -2370,8 +2370,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     elstTotalEntries: number;
     elstNonEmptyEntries: number;
     channels: number;
-    sampleRate: number;
-    codecSampleRate: number;
+    effectiveSampleRate: number;
+    hasEntryWithoutSampleRate: boolean;
     maxSamplesPerPacket: number;
     flacDeclaredSamples: number;
     isFlac: boolean;
@@ -2719,8 +2719,8 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
           elstTotalEntries: 0,
           elstNonEmptyEntries: 0,
           channels: 2,
-          sampleRate: 0,
-          codecSampleRate: 0,
+          effectiveSampleRate: 0,
+          hasEntryWithoutSampleRate: false,
           maxSamplesPerPacket: 0,
           flacDeclaredSamples: 0,
           isFlac: false,
@@ -3133,9 +3133,9 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 entryPos = entryEnd;
                 continue;
               }
-              track.sampleRate = track.sampleRate > 0 ? _MathMin(track.sampleRate, sr) : sr;
             }
 
+            let entryCodecSampleRate = 0;
             let codecHasExplicitCh = false;
             let entryHasEsds = false;
             let entryIsStreamParsedMp3 = false;
@@ -3180,7 +3180,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   const srat = u32be(b, cBodyStart + 4);
                   if (srat < 1000 || srat > 384000) return false;
                   track.hasAudioIndicators = true;
-                  track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, srat) : srat;
+                  entryCodecSampleRate = entryCodecSampleRate > 0 ? _MathMin(entryCodecSampleRate, srat) : srat;
                 } else if (match4(b, cPos + 4, 0x63, 0x68, 0x61, 0x6e)) {
                   // QuickTime Channel Layout Box (`chan`): 4B FullBox + u32be tag + u32be bitmap + u32be numDescriptions.
                   if (cBodyStart + 16 > cBodyEnd) return false;
@@ -3272,7 +3272,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                     codecHasExplicitCh = true;
                   }
                   if (esds.sampleRate !== undefined) {
-                    track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, esds.sampleRate) : esds.sampleRate;
+                    entryCodecSampleRate = entryCodecSampleRate > 0 ? _MathMin(entryCodecSampleRate, esds.sampleRate) : esds.sampleRate;
                   }
                   if (esds.maxSamplesPerPacket !== undefined) {
                     track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, esds.maxSamplesPerPacket);
@@ -3285,7 +3285,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   if (opCh < 1 || opCh > 32) return false;
                   track.channels = _MathMax(track.channels, opCh);
                   codecHasExplicitCh = true;
-                  track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 48000) : 48000;
+                  entryCodecSampleRate = entryCodecSampleRate > 0 ? _MathMin(entryCodecSampleRate, 48000) : 48000;
                   track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 5760);
                 } else if (match4(b, cPos + 4, 0x64, 0x66, 0x4c, 0x61)) {
                   track.hasAudioIndicators = true;
@@ -3300,7 +3300,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   if (flCh < 1 || flCh > 8 || flSr < 1000 || flSr > 384000) return false;
                   track.channels = _MathMax(track.channels, flCh);
                   codecHasExplicitCh = true;
-                  track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, flSr) : flSr;
+                  entryCodecSampleRate = entryCodecSampleRate > 0 ? _MathMin(entryCodecSampleRate, flSr) : flSr;
                   track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, maxBlock >= 16 ? maxBlock : 65535);
                   track.flacDeclaredSamples = _MathMax(track.flacDeclaredSamples, flTotal);
                 } else if (match4(b, cPos + 4, 0x61, 0x6c, 0x61, 0x63)) {
@@ -3329,7 +3329,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                   if (alacFrameLen < 1 || alacCh < 1 || alacCh > 8 || alacSr < 1000 || alacSr > 384000) return false;
                   track.channels = _MathMax(track.channels, alacCh);
                   codecHasExplicitCh = true;
-                  track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, alacSr) : alacSr;
+                  entryCodecSampleRate = entryCodecSampleRate > 0 ? _MathMin(entryCodecSampleRate, alacSr) : alacSr;
                   track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, alacFrameLen);
                 } else if (match4(b, cPos + 4, 0x77, 0x61, 0x76, 0x65)) {
                   track.hasAudioIndicators = true;
@@ -3390,12 +3390,12 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
                 track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 2048);
-                track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
+                entryCodecSampleRate = entryCodecSampleRate > 0 ? _MathMin(entryCodecSampleRate, 8000) : 8000;
               }
             } else if (isOpus) {
               track.hasNonStreamParsedCodec = true;
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 5760);
-              track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 48000) : 48000;
+              entryCodecSampleRate = entryCodecSampleRate > 0 ? _MathMin(entryCodecSampleRate, 48000) : 48000;
               if (!codecHasExplicitCh) track.channels = _MathMax(track.channels, 8);
             } else if (isFlac) {
               track.isFlac = true;
@@ -3403,7 +3403,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
                 track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 65535);
-                track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
+                entryCodecSampleRate = entryCodecSampleRate > 0 ? _MathMin(entryCodecSampleRate, 8000) : 8000;
               }
             } else if (isAlac) {
               track.hasNonStreamParsedCodec = true;
@@ -3415,14 +3415,14 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 4096);
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
-                track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
+                entryCodecSampleRate = entryCodecSampleRate > 0 ? _MathMin(entryCodecSampleRate, 8000) : 8000;
               }
             } else if (isAc3) {
               track.isStreamParsedAc3 = true;
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 1536);
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
-                track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
+                entryCodecSampleRate = entryCodecSampleRate > 0 ? _MathMin(entryCodecSampleRate, 8000) : 8000;
               }
             } else if (isMp3) {
               track.isStreamParsedMp3 = true;
@@ -3431,7 +3431,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
                 // `.mp3` sample entries without `esds` (or with forged stsd sampleRate) can carry
                 // MPEG-1/2/2.5 frames at down to 8 kHz stereo; bound conservatively against resampling OOM.
                 track.channels = _MathMax(track.channels, 2);
-                track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
+                entryCodecSampleRate = entryCodecSampleRate > 0 ? _MathMin(entryCodecSampleRate, 8000) : 8000;
                 track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 2304);
               }
             } else {
@@ -3439,8 +3439,19 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
               track.maxSamplesPerPacket = _MathMax(track.maxSamplesPerPacket, 4096);
               if (!codecHasExplicitCh) {
                 track.channels = _MathMax(track.channels, 8);
-                track.codecSampleRate = track.codecSampleRate > 0 ? _MathMin(track.codecSampleRate, 8000) : 8000;
+                entryCodecSampleRate = entryCodecSampleRate > 0 ? _MathMin(entryCodecSampleRate, 8000) : 8000;
               }
+            }
+            // Compute each stsd entry's own effective sample rate (codec/srat overrides only that
+            // entry's header rate) before taking the track-wide minimum, so an earlier entry with
+            // a high srat/esds rate cannot mask a later entry with a lower header rate or 0 rate.
+            const entryEffectiveSr =
+              entryCodecSampleRate >= 1000 ? entryCodecSampleRate : sr >= 1000 ? sr : 0;
+            if (entryEffectiveSr >= 1000) {
+              track.effectiveSampleRate =
+                track.effectiveSampleRate > 0 ? _MathMin(track.effectiveSampleRate, entryEffectiveSr) : entryEffectiveSr;
+            } else {
+              track.hasEntryWithoutSampleRate = true;
             }
             entryPos = entryEnd;
           }
@@ -3625,17 +3636,18 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
     if (curTrack.elstTicks > 0 && mvhdTimescale <= 0) {
       return { ok: false, reason: "MP4 edit list missing movie timescale" };
     }
-    if (curTrack.codecSampleRate === 0 && curTrack.sampleRate === 0 && curTrack.mdhdTimescale > 0 && curTrack.mdhdTimescale < 1000) {
+    if (
+      (curTrack.effectiveSampleRate === 0 || curTrack.hasEntryWithoutSampleRate) &&
+      curTrack.mdhdTimescale > 0 &&
+      curTrack.mdhdTimescale < 1000
+    ) {
       return { ok: false, reason: "MP4 audio track has unsupported sample rate" };
     }
-    const sr =
-      curTrack.codecSampleRate >= 1000
-        ? curTrack.codecSampleRate
-        : curTrack.sampleRate >= 1000
-          ? curTrack.sampleRate
-          : curTrack.mdhdTimescale >= 1000
-            ? curTrack.mdhdTimescale
-            : targetSampleRate;
+    let sr = curTrack.effectiveSampleRate >= 1000 ? curTrack.effectiveSampleRate : 0;
+    if ((sr === 0 || curTrack.hasEntryWithoutSampleRate) && curTrack.mdhdTimescale >= 1000) {
+      sr = sr > 0 ? _MathMin(sr, curTrack.mdhdTimescale) : curTrack.mdhdTimescale;
+    }
+    if (sr === 0) sr = targetSampleRate;
     const scale = resampleScale(sr, targetSampleRate);
     const outRate = _MathMax(sr, targetSampleRate);
     let sec = 0;

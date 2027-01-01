@@ -152,7 +152,7 @@ function findBlockMixDirective(code: string): string | undefined {
 
 const MIX_TAG = "@mix";
 const SAMPLES_TAG = "@samples";
-const LINE_MIX_RE = /(?:^|[ \t])\/\/[ \t]*@mix[ \t]+[^\r\n]*/gm;
+const LINE_MIX_RE = /(?:^|[ \t])\/\/[ \t]*@mix[ \t]+[^\r\n\u2028\u2029]*/gm;
 
 /**
  * Strip `/* @mix ... *\/` block directives, `// @mix ...` line directives, and
@@ -179,6 +179,8 @@ function stripDirectivesSinglePass(src: string, stripSamples: boolean): string {
 
   const isWs = (ch: string): boolean => /\s/.test(ch);
   const isHorizWs = (ch: string): boolean => ch === " " || ch === "\t";
+  // Match JavaScript / RegExp `/m` line terminators (`\n`, `\r`, U+2028 LS, U+2029 PS).
+  const isLineTerm = (ch: string): boolean => ch === "\n" || ch === "\r" || ch === "\u2028" || ch === "\u2029";
 
   const truncateChars = (targetLen: number): void => {
     chars.length = targetLen;
@@ -309,7 +311,7 @@ function stripDirectivesSinglePass(src: string, stripSamples: boolean): string {
     const ch = src[idx];
 
     if (activeLineKind !== 0) {
-      if (ch !== "\n" && ch !== "\r") continue;
+      if (!isLineTerm(ch)) continue;
       const kind = activeLineKind;
       truncateChars(activeLineStart);
       activeLineKind = 0;
@@ -317,21 +319,21 @@ function stripDirectivesSinglePass(src: string, stripSamples: boolean): string {
       recomputeTopOpen();
       if (activeMixStart === -1) recomputeTopSlash();
       if (kind === 2) {
-        // Match `(?:\r?\n|$)` for `// @samples`: consume `\n` or `\r\n`, leave bare `\r`.
-        if (ch === "\n") continue;
+        // Match `(?:\r?\n|[\u2028\u2029]|$)` for `// @samples`: consume `\n`, `\r\n`, `\u2028`, `\u2029`; leave bare `\r`.
+        if (ch === "\n" || ch === "\u2028" || ch === "\u2029") continue;
         if (ch === "\r" && idx + 1 < src.length && src[idx + 1] === "\n") {
           idx++;
           continue;
         }
       }
-      // Fall through so preserved `\n` / `\r` is processed against the truncated prefix.
+      // Fall through so preserved line terminator is processed against the truncated prefix.
     }
 
     const prev = chars.length > 0 ? chars[chars.length - 1] : "";
     const pos = chars.length;
     chars.push(ch);
     const len = chars.length;
-    if (ch === "\n" || ch === "\r") {
+    if (isLineTerm(ch)) {
       newlines.push(pos);
     } else if (!isHorizWs(ch)) {
       nonWs.push(pos);
@@ -366,7 +368,7 @@ function stripDirectivesSinglePass(src: string, stripSamples: boolean): string {
 
     if (prev === "/" && ch === "/") {
       const beforeSlash = len >= 3 ? chars[len - 3] : "";
-      const validLinePrefix = len === 2 || beforeSlash === "\n" || beforeSlash === "\r" || isHorizWs(beforeSlash);
+      const validLinePrefix = len === 2 || isLineTerm(beforeSlash) || isHorizWs(beforeSlash);
       if (validLinePrefix) {
         const mixStart = len >= 3 && isHorizWs(beforeSlash) ? len - 3 : len - 2;
         const lineStart = newlines.length > 0 ? newlines[newlines.length - 1] + 1 : 0;

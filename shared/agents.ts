@@ -203,7 +203,7 @@ export function validateAgentEndpointUrl(raw: string, name: string): string {
 /**
  * Validate an agent endpoint or host env var value.
  * - `AGENT_ENDPOINT_URL_ENV_RE` (`*_URL`, `*_URI`, `*_ORIGIN`, `*_BASE`, `*_ENDPOINT`) must be a valid endpoint URL.
- * - `AGENT_HOST_ENV_RE` (`*_HOST`, e.g. `OLLAMA_HOST`) accepts either a valid endpoint URL or a bare `host` / `host:port` / `[::1]:port` without credentials, path, query, fragment, or private/metadata hosts.
+ * - `AGENT_HOST_ENV_RE` (`*_HOST`, e.g. `OLLAMA_HOST`) accepts either a valid endpoint URL (`https://` for remote hosts or `http(s)://` for loopback) or a bare loopback `host[:port]` (`localhost`, `127.0.0.1`, `[::1]`) without credentials, path, backslash, query, or fragment.
  */
 export function validateAgentEndpointValue(raw: string, name: string): string {
   if (AGENT_ENDPOINT_URL_ENV_RE.test(name) || raw.includes("://")) {
@@ -219,12 +219,12 @@ export function validateAgentEndpointValue(raw: string, name: string): string {
     parsed.search ||
     parsed.hash ||
     parsed.pathname !== "/" ||
-    /[\s/?#@]/.test(trimmed)
+    /[\s\\/?#@]/.test(trimmed)
   ) {
-    throw new Error(`${name} must be a valid host, host:port, or endpoint URL`);
+    throw new Error(`${name} must be a valid loopback host[:port] or endpoint URL`);
   }
-  if (isPrivateOrMetadataNonLoopbackHost(parsed.hostname)) {
-    throw new Error(`${name} cannot target a private, link-local, or metadata host`);
+  if (parsed.hostname !== "localhost" && parsed.hostname !== "127.0.0.1" && parsed.hostname !== "[::1]") {
+    throw new Error(`${name} must use https:// for non-loopback hosts (or host[:port] on localhost/127.0.0.1/[::1])`);
   }
   return trimmed;
 }

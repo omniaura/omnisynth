@@ -3,7 +3,7 @@ import { isAgentProviderId } from "../../shared/agents";
 import { errorMessage } from "../../shared/errors";
 import type { MasteredSong, ProviderId } from "../../shared/ipc";
 import { defaultMaster, describeMaster, engineerMessages, masterParts, parseMaster, readEngineer, readWords, type MasterPart, type MasterSettings } from "../../shared/mastering";
-import { bridge, chat, newRequestId } from "../agent/client";
+import { bridge, cancelChat, chat, newRequestId } from "../agent/client";
 import { engine } from "../engine/engine";
 import { store } from "../stores/app";
 import { prepareExport } from "./export-song";
@@ -39,6 +39,7 @@ const [open, setOpen] = createSignal(false);
 let madeFrom = "";
 /** Changes with every start and cancel, so an older run never writes over a newer one. */
 let turn = 0;
+let activeRequestId: string | undefined;
 
 const current = (): MasterSettings => engine.mastering ?? defaultMaster();
 const songParts = (): MasterPart[] => masterParts({ tracks: [...engine.tracks.values()].map((track) => track.config) }, engine.deck.tracks.filter((track) => track.clips.length).map(({ name }) => ({ name })));
@@ -56,13 +57,17 @@ async function askEngineer(words: string, parts: MasterPart[]): Promise<{ settin
   if (isAgentProviderId(provider) || !store.providers().some((item) => item.id === provider && item.authenticated)) return null;
   const { report } = state();
   const heard = report ? [`${report.lufs} LUFS`, ...(report.vocalBalanceDb === undefined ? [] : [`vocals ${report.vocalBalanceDb} dB against the music`]), ...report.changes].join("; ") : undefined;
+  const requestId = newRequestId();
+  activeRequestId = requestId;
   try {
-    const { message } = await chat({ provider: provider as ProviderId, model, messages: engineerMessages(words, current(), parts, heard), requestId: newRequestId(), max_tokens: 4000 });
+    const { message } = await chat({ provider: provider as ProviderId, model, messages: engineerMessages(words, current(), parts, heard), requestId, max_tokens: 4000 });
     const text = typeof message.content === "string" ? message.content : (message.content ?? []).map((part) => part.type === "text" ? part.text : "").join("");
     return readEngineer(text, words, current(), parts) ?? "failed";
   } catch (error) {
     console.warn("mastering request read without a model:", errorMessage(error));
     return "failed";
+  } finally {
+    if (activeRequestId === requestId) activeRequestId = undefined;
   }
 }
 
@@ -125,7 +130,10 @@ async function start(wish: MasterWish = {}): Promise<void> {
 function cancel(): void {
   if (!busy()) return;
   turn++;
+  const reqId = activeRequestId;
+  activeRequestId = undefined;
   setState({ ...state(), phase: state().after ? "ready" : "idle", message: "" });
+  if (reqId) void cancelChat(reqId).catch(() => {});
   void bridge()?.files?.cancelMaster();
 }
 
@@ -133,11 +141,14 @@ function cancel(): void {
 function reset(): void {
   const wasBusy = busy();
   turn++;
+  const reqId = activeRequestId;
+  activeRequestId = undefined;
   const old = state();
   madeFrom = "";
   setOpen(false);
   setState(EMPTY);
   for (const gone of [old.after, old.before]) if (gone) URL.revokeObjectURL(gone);
+  if (reqId) void cancelChat(reqId).catch(() => {});
   if (wasBusy) void bridge()?.files?.cancelMaster();
 }
 

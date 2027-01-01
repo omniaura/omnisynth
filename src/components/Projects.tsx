@@ -1,7 +1,7 @@
 import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import { bridge } from "../agent/client";
 import { fresh, openProject, paste, share } from "../lib/projects";
-import { exportSongFile, mayReplaceProject } from "../lib/songs";
+import { exportSongFile, mayReplaceProject, projectContainsUntrustedCode } from "../lib/songs";
 import { saveProjectNow } from "../lib/project-files";
 import { autosave } from "../lib/autosave";
 import ProjectFiles from "./ProjectFiles";
@@ -196,7 +196,13 @@ export default function Projects(props: { simple?: boolean; empty?: boolean }) {
       picker.value = "";
       if (file && confirm("Replace this project? You can undo to return to it.")) void run(async () => {
         if (file.size > maxBytes) throw Error("Project exceeds 16 MB.");
-        await openProject(readProject(await file.text()));
+        // Strip inbound audioTracks so foreign project files cannot rebind local IndexedDB voice takes.
+        const { audioTracks: _recorded, ...fileData } = readProject(await file.text());
+        if (projectContainsUntrustedCode(fileData)) {
+          if (!confirm("This project file contains code. Only open files you trust. Playback and visuals will stay stopped until you run them.")) return;
+          store.setVisualsOpen(false);
+        }
+        await openProject(fileData);
         clearCredit();
       });
     }} />

@@ -1,5 +1,5 @@
 import type { OpenedProject } from "../../shared/ipc";
-import { mayPersistLocal, webBuild } from "./site";
+import { mayPersistLocal, onStudioClear, onStudioLeave, studio, webBuild } from "./site";
 import { autosave, contentOf } from "./autosave";
 import { chats } from "./chats";
 import { isSongPath, readProject } from "../../shared/project";
@@ -12,6 +12,10 @@ import { projectHistory } from "./history";
 
 const MAX_VISUALS_CHARS = 32_000;
 const projectSwitchListeners = new Set<() => void>();
+let studioGen = 0;
+onStudioLeave(() => { studioGen++; });
+onStudioClear(() => { studioGen++; });
+const studioAborted = (gen: number) => gen !== studioGen || (studio && !mayPersistLocal());
 
 /** Subscribe to project replacement or undo/redo restoration so per-project transient UI/mastering state is cleared. */
 export function onProjectSwitch(listener: () => void): () => void {
@@ -96,20 +100,33 @@ function checkReplacement(next?: string, fromProducer = false) {
 }
 
 async function restoreProject(snapshot: string): Promise<void> {
+  const gen = studioGen;
+  if (studioAborted(gen)) return;
   const value = JSON.parse(snapshot);
   checkReplacement(value.localChatProject);
   const wasPlaying = engine.isPlaying || strudel.status().playing;
   await strudel.stop();
+  if (studioAborted(gen)) return;
   await engine.restoreEditState(value.tone);
+  if (studioAborted(gen)) {
+    engine.clear({ purgeUnsavedTakes: true });
+    return;
+  }
   await strudel.restoreProject(
     value.noAutoResume === true ? { ...value.strudel, noAutoResume: true } : value.strudel,
   );
+  if (studioAborted(gen)) {
+    engine.clear({ purgeUnsavedTakes: true });
+    void strudel.stop().catch(() => {});
+    return;
+  }
   store.syncProjectVisuals(value.visuals, typeof value.visualsDraft === "string" ? value.visualsDraft : null);
   store.setSongName(value.name, false);
   store.changeChat(() => chats.open(value.localChatProject));
   autosave.setId(value.projectId);
   clearWebEditionAttribution(value.name);
   notifyProjectSwitch();
+  if (studioAborted(gen)) return;
   if (wasPlaying && !value.noAutoResume) await strudel.resumeAfterHistory().catch((error) => store.showToast(error.message));
 }
 
@@ -122,10 +139,17 @@ export async function importProject(file: ProjectFile, fallbackName: string, opt
   }
   const name = typeof file.name === "string" && file.name.trim() ? file.name.trim().slice(0, MAX_SONG_NAME_CHARS) : fallbackName;
   return projectHistory.exclusive(async (recordEdit) => {
+    const gen = studioGen;
+    if (studioAborted(gen)) return name;
     checkReplacement(opts.localChatProject, opts.fromProducer);
     const before = captureProject();
     await strudel.stop();
+    if (studioAborted(gen)) return name;
     await engine.importSong(file);
+    if (studioAborted(gen)) {
+      engine.clear({ purgeUnsavedTakes: true });
+      return name;
+    }
     const validCode = typeof file.strudel?.code === "string" && file.strudel.code.length <= 32000;
     if (typeof file.strudel?.code === "string" && !validCode) store.showToast(`Strudel code from "${name}" could not be loaded.`);
     const noAutoResume = opts.noAutoResume === true && validCode && file.strudel!.code.trim().length > 0;
@@ -135,6 +159,11 @@ export async function importProject(file: ProjectFile, fallbackName: string, opt
       tempo: validCode ? file.strudel?.tempo : undefined,
       noAutoResume,
     });
+    if (studioAborted(gen)) {
+      engine.clear({ purgeUnsavedTakes: true });
+      void strudel.stop().catch(() => {});
+      return name;
+    }
     if (typeof file.visuals === "string") {
       if (opts.deferVisuals && file.visuals.trim() !== "" && file.visuals.trim() !== DEFAULT_VISUALS.trim()) {
         store.syncProjectVisuals(DEFAULT_VISUALS, file.visuals);

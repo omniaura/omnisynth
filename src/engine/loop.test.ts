@@ -91,4 +91,13 @@ test("privateProjectData rejects DAG amplification, cycles, arrays, non-own vers
   const song = loopSong(loop, "Safe");
   (song.tracks[0] as unknown as { instrument: unknown }).instrument = 12345;
   assert.doesNotThrow(() => projectLoop(song));
+
+  // privateProjectData strips local-only audioTracks (voice track names / IndexedDB take UUIDs)
+  const withVoice = {
+    ...loopSong(loop, "With Voice"),
+    audioTracks: [{ id: "t1", name: "Secret Vocal", clips: [{ id: "c1", takeId: "take-uuid-123" }] }],
+  };
+  const sanitized = privateProjectData(withVoice) as Record<string, unknown>;
+  assert.equal(Object.hasOwn(sanitized, "audioTracks"), false);
+  assert.equal(Object.hasOwn(withVoice, "audioTracks"), true, "input object must not be mutated");
 });

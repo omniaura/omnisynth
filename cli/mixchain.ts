@@ -150,40 +150,121 @@ function findBlockMixDirective(code: string): string | undefined {
   return undefined;
 }
 
+const MIX_TAG = "@mix";
+
+/**
+ * Strip all `/* @mix ... *\/` block directives—including arbitrarily nested
+ * reconstructions like `/* /* @mix {} *\/ @mix {} *\/` or `/* @mi/* @mix {} *\/x {} *\/`—in
+ * strictly linear O(N) worst-case time using a single-pass character stack.
+ */
+function stripBlockMixDirectives(src: string): string {
+  const chars: string[] = [];
+  const openStack: Array<{ start: number; wsEnd: number; stage: number }> = [];
+  let activeMixStart = -1;
+
+  const isWs = (ch: string): boolean => /\s/.test(ch);
+
+  const recomputeTopStage = (): void => {
+    if (openStack.length === 0) return;
+    const top = openStack[openStack.length - 1];
+    if (top.wsEnd > chars.length) top.wsEnd = chars.length;
+    if (top.wsEnd < top.start + 2) top.wsEnd = top.start + 2;
+    let i = top.wsEnd;
+    while (i < chars.length && isWs(chars[i])) i++;
+    top.wsEnd = i;
+    if (i === chars.length) {
+      top.stage = 0;
+      return;
+    }
+    let stage = 0;
+    while (stage < 4 && i < chars.length) {
+      if (chars[i] !== MIX_TAG[stage]) {
+        top.stage = -1;
+        return;
+      }
+      stage++;
+      i++;
+    }
+    if (stage < 4) {
+      top.stage = stage;
+      return;
+    }
+    if (i === chars.length) {
+      top.stage = 4;
+      return;
+    }
+    if (isWs(chars[i])) {
+      activeMixStart = top.start;
+      openStack.pop();
+    } else {
+      top.stage = -1;
+    }
+  };
+
+  for (let idx = 0; idx < src.length; idx++) {
+    const ch = src[idx];
+    const prev = chars.length > 0 ? chars[chars.length - 1] : "";
+    chars.push(ch);
+    const len = chars.length;
+
+    if (activeMixStart !== -1) {
+      if (prev === "*" && ch === "/" && len >= activeMixStart + 4) {
+        chars.length = activeMixStart;
+        activeMixStart = -1;
+        recomputeTopStage();
+      }
+      continue;
+    }
+
+    if (prev === "/" && ch === "*") {
+      // If `/*/` occurred, the previous `*` was not an opener; pushing `len - 2` handles `/*` cleanly.
+      openStack.push({ start: len - 2, wsEnd: len, stage: 0 });
+      continue;
+    }
+
+    if (prev === "*" && ch === "/" && openStack.length > 0) {
+      const top = openStack[openStack.length - 1];
+      if (len >= top.start + 4) {
+        openStack.pop();
+        recomputeTopStage();
+        continue;
+      }
+    }
+
+    if (openStack.length > 0) {
+      const top = openStack[openStack.length - 1];
+      if (top.stage === 0) {
+        if (isWs(ch)) {
+          top.wsEnd = len;
+        } else if (ch === "@") {
+          top.stage = 1;
+        } else {
+          top.stage = -1;
+        }
+      } else if (top.stage > 0 && top.stage < 4) {
+        top.stage = ch === MIX_TAG[top.stage] ? top.stage + 1 : -1;
+      } else if (top.stage === 4) {
+        if (isWs(ch)) {
+          activeMixStart = top.start;
+          openStack.pop();
+        } else {
+          top.stage = -1;
+        }
+      }
+    }
+  }
+
+  return chars.join("");
+}
+
 /**
  * Remove all `/* @mix ... *\/` block directives and `// @mix ...` line directives
  * from untrusted Strudel code in linear time per pass (iterated until fixed point so
- * nested comments cannot reconstruct a directive).
+ * interleaved block/line comments cannot reconstruct a directive).
  */
 export function stripDirectiveMix(code: string): string {
-  const stripOnce = (src: string): string => {
-    let out = "";
-    let pos = 0;
-    while (pos < src.length) {
-      const start = src.indexOf("/*", pos);
-      if (start < 0) {
-        out += src.slice(pos);
-        break;
-      }
-      let i = start + 2;
-      while (i < src.length && /\s/.test(src[i])) i++;
-      if (src.startsWith("@mix", i)) {
-        const afterTag = i + 4;
-        const sep = src[afterTag];
-        if (sep !== undefined && /\s/.test(sep)) {
-          const end = src.indexOf("*/", afterTag + 1);
-          if (end >= 0) {
-            out += src.slice(pos, start);
-            pos = end + 2;
-            continue;
-          }
-        }
-      }
-      out += src.slice(pos, start + 2);
-      pos = start + 2;
-    }
-    return out.replace(/(?:^|[ \t])\/\/[ \t]*@mix[ \t]+[^\r\n]*/gm, "");
-  };
+  const stripOnce = (src: string): string =>
+    stripBlockMixDirectives(src).replace(/(?:^|[ \t])\/\/[ \t]*@mix[ \t]+[^\r\n]*/gm, "");
   let cur = code;
   for (;;) {
     const next = stripOnce(cur);

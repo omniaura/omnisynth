@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { estimateEncodedAudioSamples } from "../../shared/audio-budget.ts";
 import { inspectSvgPayload } from "../../shared/graphics-budget.ts";
@@ -326,17 +327,15 @@ test("Pass 109 (3): SVG diamond-DAG and inherited <use> ownerIds propagate worst
 test("Pass 109 (4 & 5): @strudel/tonal bounds scaleOffset (no Infinity/huge freeze) and caps/resets tonal caches", async () => {
   // Bundle @strudel/tonal/tonal.mjs + voicings.mjs in-memory with a lightweight @strudel/core stub
   // so Node can execute the real patched ESM modules without pulling in browser-only @kabelsalat/web.
-  const tonalEntry = new URL("../../node_modules/@strudel/tonal/tonal.mjs", import.meta.url).pathname;
-  const tonleiterEntry = new URL("../../node_modules/@strudel/tonal/tonleiter.mjs", import.meta.url).pathname;
-  const voicingsEntry = new URL("../../node_modules/@strudel/tonal/voicings.mjs", import.meta.url).pathname;
+  const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
   const built = await build({
     stdin: {
       contents: `
-        export * from ${JSON.stringify(tonalEntry)};
-        export { stepInNamedScale, resetScaleStepsCache } from ${JSON.stringify(tonleiterEntry)};
-        export { resetVoicings } from ${JSON.stringify(voicingsEntry)};
+        export * from "./node_modules/@strudel/tonal/tonal.mjs";
+        export { stepInNamedScale, resetScaleStepsCache } from "./node_modules/@strudel/tonal/tonleiter.mjs";
+        export { resetVoicings } from "./node_modules/@strudel/tonal/voicings.mjs";
       `,
-      resolveDir: process.cwd(),
+      resolveDir: repoRoot,
       loader: "js",
     },
     bundle: true,

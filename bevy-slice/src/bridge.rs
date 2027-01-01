@@ -337,12 +337,14 @@ fn resolve_data_dir_from(
     xdg_config_home: Option<OsString>,
 ) -> Result<PathBuf, String> {
     if cfg!(target_os = "macos") {
-        let home = non_empty_absolute_path(home)
-            .ok_or_else(|| "HOME must be set to an absolute path (or pass --data-dir)".to_string())?;
+        let home = non_empty_absolute_path(home).ok_or_else(|| {
+            "HOME must be set to an absolute path (or pass --data-dir)".to_string()
+        })?;
         Ok(home.join("Library/Application Support/OmniSynth Bevy Slice"))
     } else if cfg!(target_os = "windows") {
-        let appdata = non_empty_absolute_path(appdata)
-            .ok_or_else(|| "APPDATA must be set to an absolute path (or pass --data-dir)".to_string())?;
+        let appdata = non_empty_absolute_path(appdata).ok_or_else(|| {
+            "APPDATA must be set to an absolute path (or pass --data-dir)".to_string()
+        })?;
         Ok(appdata.join("OmniSynth Bevy Slice"))
     } else {
         if let Some(xdg) = non_empty_absolute_path(xdg_config_home) {
@@ -1666,7 +1668,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_data_dir_fails_closed_on_missing_empty_or_relative_env_and_create_private_dir_rejects_relative() {
+    fn resolve_data_dir_fails_closed_and_create_private_dir_rejects_relative() {
         // Unset, empty, relative, or traversal env values must fail closed instead of falling back to CWD.
         assert!(resolve_data_dir_from(None, None, None).is_err());
         assert!(

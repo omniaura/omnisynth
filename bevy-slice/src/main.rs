@@ -354,7 +354,9 @@ fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--data-dir" => data_dir = Some(PathBuf::from(args.next().ok_or("--data-dir needs a path")?)),
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(args.next().ok_or("--data-dir needs a path")?))
+            }
             "--offline-audio" => offline = true,
             "--screenshot" => {
                 screenshot = Some(PathBuf::from(

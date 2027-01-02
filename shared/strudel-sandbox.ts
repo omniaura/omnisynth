@@ -11,6 +11,7 @@
 import { postHostWorkletStop } from "./audio-budget.ts";
 
 const _Number = Number;
+const _BigInt = BigInt;
 const _String = String;
 const _Boolean = Boolean;
 const _Error = Error;
@@ -722,6 +723,7 @@ export const BLOCKED_STRUDEL_GLOBALS: readonly string[] = [
   "registerSoundfonts",
   "resetSoundfontCaches",
   // Sample-map fetchers, buffer loaders, global sound/effect registries, and loggers
+  "setPatternQueryBudgetHook",
   "fetchSampleMap",
   "loadBuffer",
   "resetSamplerCaches",
@@ -7678,4 +7680,64 @@ export function installStrudelFetchGuard(opts: {
     configurable: true,
     enumerable: desc?.enumerable ?? true,
   });
+}
+
+/**
+ * Create a brand-checked, exact BigInt `TimeSpan.prototype.spanCycles` cycle
+ * count estimator. Using exact `Fraction` `{s, n, d}` BigInt arithmetic instead
+ * of float64 `valueOf()` subtraction prevents IEEE 754 cancellation bypasses
+ * (e.g. `s("bd").early(1e25).fast(1e7)` where `Number(end) - Number(begin) === 0`)
+ * and rejects getter-based or spoofed `begin`/`end` objects fail-closed.
+ */
+export function createExactTimeSpanEstimator(
+  TimeSpanCtor: (new (begin: number, end: number) => unknown) | undefined,
+): (span: unknown, cap: number) => number {
+  let fractionProto: object | null = null;
+  if (typeof TimeSpanCtor === "function") {
+    try {
+      const sample = new TimeSpanCtor(0, 1);
+      const beginDesc =
+        sample && typeof sample === "object" ? _ObjectGetOwnPropertyDescriptor(sample, "begin") : undefined;
+      if (beginDesc && !beginDesc.get && !beginDesc.set && beginDesc.value && typeof beginDesc.value === "object") {
+        fractionProto = _ObjectGetPrototypeOf(beginDesc.value);
+      }
+    } catch {
+      fractionProto = null;
+    }
+  }
+
+  const readExactFraction = (val: unknown): { s: bigint; n: bigint; d: bigint } | null => {
+    if (typeof val !== "object" || val === null || fractionProto === null) return null;
+    if (_ObjectGetPrototypeOf(val) !== fractionProto) return null;
+    const sd = _ObjectGetOwnPropertyDescriptor(val, "s");
+    const nd = _ObjectGetOwnPropertyDescriptor(val, "n");
+    const dd = _ObjectGetOwnPropertyDescriptor(val, "d");
+    if (!sd || !nd || !dd) return null;
+    if (sd.get || sd.set || nd.get || nd.set || dd.get || dd.set) return null;
+    if (typeof sd.value !== "bigint" || typeof nd.value !== "bigint" || typeof dd.value !== "bigint") return null;
+    if (dd.value <= 0n || nd.value < 0n || (sd.value !== 1n && sd.value !== -1n)) return null;
+    return { s: sd.value, n: nd.value, d: dd.value };
+  };
+
+  return (span: unknown, cap: number): number => {
+    if (typeof span !== "object" || span === null || !_isFinite(cap) || cap < 1) return Infinity;
+    const bd = _ObjectGetOwnPropertyDescriptor(span, "begin");
+    const ed = _ObjectGetOwnPropertyDescriptor(span, "end");
+    if (!bd || !ed || bd.get || bd.set || ed.get || ed.set) return Infinity;
+    const b = readExactFraction(bd.value);
+    const e = readExactFraction(ed.value);
+    if (!b || !e) return Infinity;
+    const bNum = b.s * b.n;
+    const eNum = e.s * e.n;
+    const lhs = bNum * e.d;
+    const rhs = eNum * b.d;
+    if (lhs >= rhs) return 1;
+    const diffNum = rhs - lhs;
+    const diffDen = b.d * e.d;
+    const ceilDiff = (diffNum + diffDen - 1n) / diffDen;
+    const est = ceilDiff + 1n;
+    const safeCap = _MathFloor(cap);
+    if (est > _BigInt(safeCap)) return Infinity;
+    return _Number(est);
+  };
 }

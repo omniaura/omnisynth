@@ -1,0 +1,844 @@
+diff --git a/dist/fraction.js b/dist/fraction.js
+index 816d5db079ecc25687ccf37b33a7ce09fcc565d7..e02946da056f25475e0f52f24f1d5cad861b9fa4 100644
+--- a/dist/fraction.js
++++ b/dist/fraction.js
+@@ -44,6 +44,27 @@ const MAX_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
+ // Example: 1/7 = 0.(142857) has 6 repeating decimal places.
+ // If MAX_CYCLE_LEN gets reduced, long cycles will not be detected and toString() only gets the first 10 digits
+ const MAX_CYCLE_LEN = 2000;
++const MAX_FRACTION_MAGNITUDE = C_ONE << BigInt(2048);
++const MAX_FRACTION_STRING_LEN = 256;
++const MAX_FACTORIZE_INPUT = BigInt(1000000000000);
++const MAX_FACTORIZE_STEPS = 50000;
++const MAX_POW_EXPONENT = BigInt(256);
++const MAX_ROUND_PLACES = 64;
++const MAX_TOSTRING_DEC = 1024;
++const MAX_CONTINUED_TERMS = 2048;
++
++function assertSafeFractionMagnitude(n, d) {
++  const absN = n < C_ZERO ? -n : n;
++  const absD = d < C_ZERO ? -d : d;
++  if (absN > MAX_FRACTION_MAGNITUDE || absD > MAX_FRACTION_MAGNITUDE) {
++    throw new RangeError("Fraction magnitude exceeds safety limit.");
++  }
++}
++
++function approxBitLength(x) {
++  const absX = x < C_ZERO ? -x : x;
++  return absX <= C_ONE ? C_ONE : BigInt(absX.toString(16).length * 4);
++}
+ 
+ // Parsed data to avoid calling "new" all the time
+ const P = {
+@@ -72,6 +93,7 @@ function newFraction(n, d) {
+   if (d === C_ZERO) {
+     throw DivisionByZero();
+   }
++  assertSafeFractionMagnitude(n, d);
+ 
+   const f = Object.create(Fraction.prototype);
+   f["s"] = n < C_ZERO ? -C_ONE : C_ONE;
+@@ -87,6 +109,9 @@ function newFraction(n, d) {
+ 
+ const FACTORSTEPS = [C_TWO * C_TWO, C_TWO, C_TWO * C_TWO, C_TWO, C_TWO * C_TWO, C_TWO * C_THREE, C_TWO, C_TWO * C_THREE]; // repeats
+ function factorize(n) {
++  if (n > MAX_FACTORIZE_INPUT) {
++    throw new RangeError("Fraction factorization input exceeds safety limit.");
++  }
+ 
+   const factors = Object.create(null);
+   if (n <= C_ONE) {
+@@ -102,7 +127,10 @@ function factorize(n) {
+ 
+   // 30-wheel trial division: test only residues coprime to 2*3*5
+   // Residue step pattern after 5: 7,11,13,17,19,23,29,31, ...
+-  for (let si = 0, p = C_TWO + C_FIVE; p * p <= n;) {
++  for (let si = 0, steps = 0, p = C_TWO + C_FIVE; p * p <= n;) {
++    if (++steps > MAX_FACTORIZE_STEPS) {
++      throw new RangeError("Fraction factorization step limit exceeded.");
++    }
+     while (n % p === C_ZERO) { add(p); n /= p; }
+     p += FACTORSTEPS[si];
+     si = (si + 1) & 7; // fast modulo 8
+@@ -139,7 +167,8 @@ const parse = function (p1, p2) {
+       d = BigInt(p2);
+     }
+ 
+-    s = n * d;
++    assertSafeFractionMagnitude(n, d);
++    s = (n < C_ZERO) === (d < C_ZERO) ? C_ONE : -C_ONE;
+ 
+   } else if (typeof p1 === "object") {
+     if ("d" in p1 && "n" in p1) {
+@@ -156,10 +185,11 @@ const parse = function (p1, p2) {
+     } else {
+       throw InvalidParameter();
+     }
+-    s = n * d;
++    assertSafeFractionMagnitude(n, d);
++    s = (n < C_ZERO) === (d < C_ZERO) ? C_ONE : -C_ONE;
+   } else if (typeof p1 === "number") {
+ 
+-    if (isNaN(p1)) {
++    if (!Number.isFinite(p1)) {
+       throw InvalidParameter();
+     }
+ 
+@@ -184,7 +214,7 @@ const parse = function (p1, p2) {
+         p1 /= z;
+       }
+ 
+-      // Using Farey Sequences
++      // Using O(log N) accelerated Farey Sequences (exact bit-for-bit match with unit steps)
+ 
+       while (B <= N && D <= N) {
+         let M = (A + C) / (B + D);
+@@ -205,11 +235,31 @@ const parse = function (p1, p2) {
+         } else {
+ 
+           if (p1 > M) {
+-            A += C;
+-            B += D;
++            const denom = C - p1 * D;
++            const maxStep = Math.floor((N - B) / D);
++            let k = denom <= 0 ? maxStep : Math.min(maxStep, Math.floor((p1 * B - A) / denom));
++            if (k > 1) {
++              while (k > 1 && !((A + k * C) / (B + k * D) < p1)) {
++                k = Math.max(1, Math.floor(k / 2));
++              }
++            } else {
++              k = 1;
++            }
++            A += k * C;
++            B += k * D;
+           } else {
+-            C += A;
+-            D += B;
++            const denom = p1 * B - A;
++            const maxStep = Math.floor((N - D) / B);
++            let k = denom <= 0 ? maxStep : Math.min(maxStep, Math.floor((C - p1 * D) / denom));
++            if (k > 1) {
++              while (k > 1 && !((C + k * A) / (D + k * B) > p1)) {
++                k = Math.max(1, Math.floor(k / 2));
++              }
++            } else {
++              k = 1;
++            }
++            C += k * A;
++            D += k * B;
+           }
+ 
+           if (B > N) {
+@@ -226,6 +276,9 @@ const parse = function (p1, p2) {
+     }
+ 
+   } else if (typeof p1 === "string") {
++    if (p1.length > MAX_FRACTION_STRING_LEN) {
++      throw new RangeError("Fraction string length exceeds safety limit.");
++    }
+ 
+     let ndx = 0;
+ 
+@@ -296,6 +349,7 @@ const parse = function (p1, p2) {
+   if (d === C_ZERO) {
+     throw DivisionByZero();
+   }
++  assertSafeFractionMagnitude(n, d);
+ 
+   P["s"] = s < C_ZERO ? -C_ONE : C_ONE;
+   P["n"] = n < C_ZERO ? -n : n;
+@@ -581,6 +635,18 @@ Fraction.prototype = {
+     // Trivial case when exp is an integer
+ 
+     if (P['d'] === C_ONE) {
++      if (P['n'] > MAX_POW_EXPONENT) {
++        throw new RangeError("Fraction exponent exceeds safety limit.");
++      }
++      if (P['n'] > C_ONE) {
++        const exp = P['n'];
++        if (
++          (this["n"] > C_ONE && approxBitLength(this["n"]) * exp > BigInt(2048)) ||
++          (this["d"] > C_ONE && approxBitLength(this["d"]) * exp > BigInt(2048))
++        ) {
++          throw new RangeError("Fraction exponentiation exceeds safety limit.");
++        }
++      }
+ 
+       if (P['s'] < C_ZERO) {
+         return newFraction((this['s'] * this["d"]) ** P['n'], this["n"] ** P['n']);
+@@ -615,7 +681,11 @@ Fraction.prototype = {
+       if (N[k] % P['d'] === C_ZERO) {
+         N[k] /= P['d'];
+       } else return null;
++      if (N[k] > MAX_POW_EXPONENT || approxBitLength(BigInt(k)) * N[k] > BigInt(2048)) {
++        throw new RangeError("Fraction exponentiation exceeds safety limit.");
++      }
+       n *= BigInt(k) ** N[k];
++      assertSafeFractionMagnitude(n, d);
+     }
+ 
+     for (let k in D) {
+@@ -625,7 +695,11 @@ Fraction.prototype = {
+       if (D[k] % P['d'] === C_ZERO) {
+         D[k] /= P['d'];
+       } else return null;
++      if (D[k] > MAX_POW_EXPONENT || approxBitLength(BigInt(k)) * D[k] > BigInt(2048)) {
++        throw new RangeError("Fraction exponentiation exceeds safety limit.");
++      }
+       d *= BigInt(k) ** D[k];
++      assertSafeFractionMagnitude(n, d);
+     }
+ 
+     if (P['s'] < C_ZERO) {
+@@ -785,8 +859,11 @@ Fraction.prototype = {
+    * Ex: new Fraction('4.(3)').ceil() => (5 / 1)
+    **/
+   "ceil": function (places) {
+-
+-    places = C_TEN ** BigInt(places || 0);
++    const p = places === undefined ? 0 : Number(places);
++    if (!Number.isInteger(p) || p < 0 || p > MAX_ROUND_PLACES) {
++      throw new RangeError("Fraction rounding places must be an integer between 0 and 64.");
++    }
++    places = C_TEN ** BigInt(p);
+ 
+     return newFraction(ifloor(this["s"] * places * this["n"] / this["d"]) +
+       (places * this["n"] % this["d"] > C_ZERO && this["s"] >= C_ZERO ? C_ONE : C_ZERO),
+@@ -799,8 +876,11 @@ Fraction.prototype = {
+    * Ex: new Fraction('4.(3)').floor() => (4 / 1)
+    **/
+   "floor": function (places) {
+-
+-    places = C_TEN ** BigInt(places || 0);
++    const p = places === undefined ? 0 : Number(places);
++    if (!Number.isInteger(p) || p < 0 || p > MAX_ROUND_PLACES) {
++      throw new RangeError("Fraction rounding places must be an integer between 0 and 64.");
++    }
++    places = C_TEN ** BigInt(p);
+ 
+     return newFraction(ifloor(this["s"] * places * this["n"] / this["d"]) -
+       (places * this["n"] % this["d"] > C_ZERO && this["s"] < C_ZERO ? C_ONE : C_ZERO),
+@@ -813,8 +893,11 @@ Fraction.prototype = {
+    * Ex: new Fraction('4.(3)').round() => (4 / 1)
+    **/
+   "round": function (places) {
+-
+-    places = C_TEN ** BigInt(places || 0);
++    const p = places === undefined ? 0 : Number(places);
++    if (!Number.isInteger(p) || p < 0 || p > MAX_ROUND_PLACES) {
++      throw new RangeError("Fraction rounding places must be an integer between 0 and 64.");
++    }
++    places = C_TEN ** BigInt(p);
+ 
+     /* Derivation:
+ 
+@@ -893,6 +976,10 @@ Fraction.prototype = {
+    * Ex: new Fraction("100.'91823'").toString() => "100.(91823)"
+    **/
+   'toString': function (dec = 15) {
++    const dLim = Number(dec);
++    if (!Number.isInteger(dLim) || dLim < 0 || dLim > MAX_TOSTRING_DEC) {
++      throw new RangeError("Fraction toString precision must be an integer between 0 and 1024.");
++    }
+ 
+     let N = this["n"];
+     let D = this["d"];
+@@ -926,7 +1013,7 @@ Fraction.prototype = {
+       }
+       str += ")";
+     } else {
+-      for (let i = dec; N && i--;) {
++      for (let i = dLim; N && i--;) {
+         str += ifloor(N / D);
+         N %= D;
+         N *= C_TEN;
+@@ -1004,6 +1091,9 @@ Fraction.prototype = {
+     const res = [];
+ 
+     while (b) {
++      if (res.length >= MAX_CONTINUED_TERMS) {
++        throw new RangeError("Fraction continued fraction exceeds safety limit.");
++      }
+       res.push(ifloor(a / b));
+       const t = a % b;
+       a = b;
+@@ -1013,6 +1103,9 @@ Fraction.prototype = {
+   },
+ 
+   "simplify": function (eps = 1e-3) {
++    if (typeof eps !== "number" || !Number.isFinite(eps) || eps <= 0 || eps < 1e-15) {
++      throw new RangeError("Fraction simplify epsilon must be a finite number >= 1e-15.");
++    }
+ 
+     // Continued fractions give best approximations for a max denominator,
+     // generally outperforming mediants in denominator–accuracy trade-offs.
+diff --git a/dist/fraction.mjs b/dist/fraction.mjs
+index f6267c42c9f9bf6fef2a2415fb596178cd216589..817f9652dbdc434773111a6784d15b398de72da0 100644
+--- a/dist/fraction.mjs
++++ b/dist/fraction.mjs
+@@ -44,6 +44,27 @@ const MAX_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
+ // Example: 1/7 = 0.(142857) has 6 repeating decimal places.
+ // If MAX_CYCLE_LEN gets reduced, long cycles will not be detected and toString() only gets the first 10 digits
+ const MAX_CYCLE_LEN = 2000;
++const MAX_FRACTION_MAGNITUDE = C_ONE << BigInt(2048);
++const MAX_FRACTION_STRING_LEN = 256;
++const MAX_FACTORIZE_INPUT = BigInt(1000000000000);
++const MAX_FACTORIZE_STEPS = 50000;
++const MAX_POW_EXPONENT = BigInt(256);
++const MAX_ROUND_PLACES = 64;
++const MAX_TOSTRING_DEC = 1024;
++const MAX_CONTINUED_TERMS = 2048;
++
++function assertSafeFractionMagnitude(n, d) {
++  const absN = n < C_ZERO ? -n : n;
++  const absD = d < C_ZERO ? -d : d;
++  if (absN > MAX_FRACTION_MAGNITUDE || absD > MAX_FRACTION_MAGNITUDE) {
++    throw new RangeError("Fraction magnitude exceeds safety limit.");
++  }
++}
++
++function approxBitLength(x) {
++  const absX = x < C_ZERO ? -x : x;
++  return absX <= C_ONE ? C_ONE : BigInt(absX.toString(16).length * 4);
++}
+ 
+ // Parsed data to avoid calling "new" all the time
+ const P = {
+@@ -72,6 +93,7 @@ function newFraction(n, d) {
+   if (d === C_ZERO) {
+     throw DivisionByZero();
+   }
++  assertSafeFractionMagnitude(n, d);
+ 
+   const f = Object.create(Fraction.prototype);
+   f["s"] = n < C_ZERO ? -C_ONE : C_ONE;
+@@ -87,6 +109,9 @@ function newFraction(n, d) {
+ 
+ const FACTORSTEPS = [C_TWO * C_TWO, C_TWO, C_TWO * C_TWO, C_TWO, C_TWO * C_TWO, C_TWO * C_THREE, C_TWO, C_TWO * C_THREE]; // repeats
+ function factorize(n) {
++  if (n > MAX_FACTORIZE_INPUT) {
++    throw new RangeError("Fraction factorization input exceeds safety limit.");
++  }
+ 
+   const factors = Object.create(null);
+   if (n <= C_ONE) {
+@@ -102,7 +127,10 @@ function factorize(n) {
+ 
+   // 30-wheel trial division: test only residues coprime to 2*3*5
+   // Residue step pattern after 5: 7,11,13,17,19,23,29,31, ...
+-  for (let si = 0, p = C_TWO + C_FIVE; p * p <= n;) {
++  for (let si = 0, steps = 0, p = C_TWO + C_FIVE; p * p <= n;) {
++    if (++steps > MAX_FACTORIZE_STEPS) {
++      throw new RangeError("Fraction factorization step limit exceeded.");
++    }
+     while (n % p === C_ZERO) { add(p); n /= p; }
+     p += FACTORSTEPS[si];
+     si = (si + 1) & 7; // fast modulo 8
+@@ -139,7 +167,8 @@ const parse = function (p1, p2) {
+       d = BigInt(p2);
+     }
+ 
+-    s = n * d;
++    assertSafeFractionMagnitude(n, d);
++    s = (n < C_ZERO) === (d < C_ZERO) ? C_ONE : -C_ONE;
+ 
+   } else if (typeof p1 === "object") {
+     if ("d" in p1 && "n" in p1) {
+@@ -156,10 +185,11 @@ const parse = function (p1, p2) {
+     } else {
+       throw InvalidParameter();
+     }
+-    s = n * d;
++    assertSafeFractionMagnitude(n, d);
++    s = (n < C_ZERO) === (d < C_ZERO) ? C_ONE : -C_ONE;
+   } else if (typeof p1 === "number") {
+ 
+-    if (isNaN(p1)) {
++    if (!Number.isFinite(p1)) {
+       throw InvalidParameter();
+     }
+ 
+@@ -184,7 +214,7 @@ const parse = function (p1, p2) {
+         p1 /= z;
+       }
+ 
+-      // Using Farey Sequences
++      // Using O(log N) accelerated Farey Sequences (exact bit-for-bit match with unit steps)
+ 
+       while (B <= N && D <= N) {
+         let M = (A + C) / (B + D);
+@@ -205,11 +235,31 @@ const parse = function (p1, p2) {
+         } else {
+ 
+           if (p1 > M) {
+-            A += C;
+-            B += D;
++            const denom = C - p1 * D;
++            const maxStep = Math.floor((N - B) / D);
++            let k = denom <= 0 ? maxStep : Math.min(maxStep, Math.floor((p1 * B - A) / denom));
++            if (k > 1) {
++              while (k > 1 && !((A + k * C) / (B + k * D) < p1)) {
++                k = Math.max(1, Math.floor(k / 2));
++              }
++            } else {
++              k = 1;
++            }
++            A += k * C;
++            B += k * D;
+           } else {
+-            C += A;
+-            D += B;
++            const denom = p1 * B - A;
++            const maxStep = Math.floor((N - D) / B);
++            let k = denom <= 0 ? maxStep : Math.min(maxStep, Math.floor((C - p1 * D) / denom));
++            if (k > 1) {
++              while (k > 1 && !((C + k * A) / (D + k * B) > p1)) {
++                k = Math.max(1, Math.floor(k / 2));
++              }
++            } else {
++              k = 1;
++            }
++            C += k * A;
++            D += k * B;
+           }
+ 
+           if (B > N) {
+@@ -226,6 +276,9 @@ const parse = function (p1, p2) {
+     }
+ 
+   } else if (typeof p1 === "string") {
++    if (p1.length > MAX_FRACTION_STRING_LEN) {
++      throw new RangeError("Fraction string length exceeds safety limit.");
++    }
+ 
+     let ndx = 0;
+ 
+@@ -296,6 +349,7 @@ const parse = function (p1, p2) {
+   if (d === C_ZERO) {
+     throw DivisionByZero();
+   }
++  assertSafeFractionMagnitude(n, d);
+ 
+   P["s"] = s < C_ZERO ? -C_ONE : C_ONE;
+   P["n"] = n < C_ZERO ? -n : n;
+@@ -581,6 +635,18 @@ Fraction.prototype = {
+     // Trivial case when exp is an integer
+ 
+     if (P['d'] === C_ONE) {
++      if (P['n'] > MAX_POW_EXPONENT) {
++        throw new RangeError("Fraction exponent exceeds safety limit.");
++      }
++      if (P['n'] > C_ONE) {
++        const exp = P['n'];
++        if (
++          (this["n"] > C_ONE && approxBitLength(this["n"]) * exp > BigInt(2048)) ||
++          (this["d"] > C_ONE && approxBitLength(this["d"]) * exp > BigInt(2048))
++        ) {
++          throw new RangeError("Fraction exponentiation exceeds safety limit.");
++        }
++      }
+ 
+       if (P['s'] < C_ZERO) {
+         return newFraction((this['s'] * this["d"]) ** P['n'], this["n"] ** P['n']);
+@@ -615,7 +681,11 @@ Fraction.prototype = {
+       if (N[k] % P['d'] === C_ZERO) {
+         N[k] /= P['d'];
+       } else return null;
++      if (N[k] > MAX_POW_EXPONENT || approxBitLength(BigInt(k)) * N[k] > BigInt(2048)) {
++        throw new RangeError("Fraction exponentiation exceeds safety limit.");
++      }
+       n *= BigInt(k) ** N[k];
++      assertSafeFractionMagnitude(n, d);
+     }
+ 
+     for (let k in D) {
+@@ -625,7 +695,11 @@ Fraction.prototype = {
+       if (D[k] % P['d'] === C_ZERO) {
+         D[k] /= P['d'];
+       } else return null;
++      if (D[k] > MAX_POW_EXPONENT || approxBitLength(BigInt(k)) * D[k] > BigInt(2048)) {
++        throw new RangeError("Fraction exponentiation exceeds safety limit.");
++      }
+       d *= BigInt(k) ** D[k];
++      assertSafeFractionMagnitude(n, d);
+     }
+ 
+     if (P['s'] < C_ZERO) {
+@@ -785,8 +859,11 @@ Fraction.prototype = {
+    * Ex: new Fraction('4.(3)').ceil() => (5 / 1)
+    **/
+   "ceil": function (places) {
+-
+-    places = C_TEN ** BigInt(places || 0);
++    const p = places === undefined ? 0 : Number(places);
++    if (!Number.isInteger(p) || p < 0 || p > MAX_ROUND_PLACES) {
++      throw new RangeError("Fraction rounding places must be an integer between 0 and 64.");
++    }
++    places = C_TEN ** BigInt(p);
+ 
+     return newFraction(ifloor(this["s"] * places * this["n"] / this["d"]) +
+       (places * this["n"] % this["d"] > C_ZERO && this["s"] >= C_ZERO ? C_ONE : C_ZERO),
+@@ -799,8 +876,11 @@ Fraction.prototype = {
+    * Ex: new Fraction('4.(3)').floor() => (4 / 1)
+    **/
+   "floor": function (places) {
+-
+-    places = C_TEN ** BigInt(places || 0);
++    const p = places === undefined ? 0 : Number(places);
++    if (!Number.isInteger(p) || p < 0 || p > MAX_ROUND_PLACES) {
++      throw new RangeError("Fraction rounding places must be an integer between 0 and 64.");
++    }
++    places = C_TEN ** BigInt(p);
+ 
+     return newFraction(ifloor(this["s"] * places * this["n"] / this["d"]) -
+       (places * this["n"] % this["d"] > C_ZERO && this["s"] < C_ZERO ? C_ONE : C_ZERO),
+@@ -813,8 +893,11 @@ Fraction.prototype = {
+    * Ex: new Fraction('4.(3)').round() => (4 / 1)
+    **/
+   "round": function (places) {
+-
+-    places = C_TEN ** BigInt(places || 0);
++    const p = places === undefined ? 0 : Number(places);
++    if (!Number.isInteger(p) || p < 0 || p > MAX_ROUND_PLACES) {
++      throw new RangeError("Fraction rounding places must be an integer between 0 and 64.");
++    }
++    places = C_TEN ** BigInt(p);
+ 
+     /* Derivation:
+ 
+@@ -893,6 +976,10 @@ Fraction.prototype = {
+    * Ex: new Fraction("100.'91823'").toString() => "100.(91823)"
+    **/
+   'toString': function (dec = 15) {
++    const dLim = Number(dec);
++    if (!Number.isInteger(dLim) || dLim < 0 || dLim > MAX_TOSTRING_DEC) {
++      throw new RangeError("Fraction toString precision must be an integer between 0 and 1024.");
++    }
+ 
+     let N = this["n"];
+     let D = this["d"];
+@@ -926,7 +1013,7 @@ Fraction.prototype = {
+       }
+       str += ")";
+     } else {
+-      for (let i = dec; N && i--;) {
++      for (let i = dLim; N && i--;) {
+         str += ifloor(N / D);
+         N %= D;
+         N *= C_TEN;
+@@ -1004,6 +1091,9 @@ Fraction.prototype = {
+     const res = [];
+ 
+     while (b) {
++      if (res.length >= MAX_CONTINUED_TERMS) {
++        throw new RangeError("Fraction continued fraction exceeds safety limit.");
++      }
+       res.push(ifloor(a / b));
+       const t = a % b;
+       a = b;
+@@ -1013,6 +1103,9 @@ Fraction.prototype = {
+   },
+ 
+   "simplify": function (eps = 1e-3) {
++    if (typeof eps !== "number" || !Number.isFinite(eps) || eps <= 0 || eps < 1e-15) {
++      throw new RangeError("Fraction simplify epsilon must be a finite number >= 1e-15.");
++    }
+ 
+     // Continued fractions give best approximations for a max denominator,
+     // generally outperforming mediants in denominator–accuracy trade-offs.
+diff --git a/package.json b/package.json
+index 03f7986b1b5b50a2682ed5bf8ab552ba4b324f7c..3a5b6472a2747580abbf8955cafa4e0f26d066a5 100644
+--- a/package.json
++++ b/package.json
+@@ -26,7 +26,7 @@
+   "private": false,
+   "main": "./dist/fraction.js",
+   "module": "./dist/fraction.mjs",
+-  "browser": "./dist/fraction.min.js",
++  "browser": "./dist/fraction.mjs",
+   "unpkg": "./dist/fraction.min.js",
+   "types": "./fraction.d.mts",
+   "exports": {
+@@ -37,7 +37,7 @@
+       },
+       "import": "./dist/fraction.mjs",
+       "require": "./dist/fraction.js",
+-      "browser": "./dist/fraction.min.js"
++      "browser": "./dist/fraction.mjs"
+     },
+     "./package.json": "./package.json"
+   },
+diff --git a/src/fraction.js b/src/fraction.js
+index 4292c48b7afd859aaf97a97d6973837e9370166c..03e0194477227747d24ce361c79076e09199982d 100644
+--- a/src/fraction.js
++++ b/src/fraction.js
+@@ -50,6 +50,27 @@ const MAX_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
+ // Example: 1/7 = 0.(142857) has 6 repeating decimal places.
+ // If MAX_CYCLE_LEN gets reduced, long cycles will not be detected and toString() only gets the first 10 digits
+ const MAX_CYCLE_LEN = 2000;
++const MAX_FRACTION_MAGNITUDE = C_ONE << BigInt(2048);
++const MAX_FRACTION_STRING_LEN = 256;
++const MAX_FACTORIZE_INPUT = BigInt(1000000000000);
++const MAX_FACTORIZE_STEPS = 50000;
++const MAX_POW_EXPONENT = BigInt(256);
++const MAX_ROUND_PLACES = 64;
++const MAX_TOSTRING_DEC = 1024;
++const MAX_CONTINUED_TERMS = 2048;
++
++function assertSafeFractionMagnitude(n, d) {
++  const absN = n < C_ZERO ? -n : n;
++  const absD = d < C_ZERO ? -d : d;
++  if (absN > MAX_FRACTION_MAGNITUDE || absD > MAX_FRACTION_MAGNITUDE) {
++    throw new RangeError("Fraction magnitude exceeds safety limit.");
++  }
++}
++
++function approxBitLength(x) {
++  const absX = x < C_ZERO ? -x : x;
++  return absX <= C_ONE ? C_ONE : BigInt(absX.toString(16).length * 4);
++}
+ 
+ // Parsed data to avoid calling "new" all the time
+ const P = {
+@@ -78,6 +99,7 @@ function newFraction(n, d) {
+   if (d === C_ZERO) {
+     throw DivisionByZero();
+   }
++  assertSafeFractionMagnitude(n, d);
+ 
+   const f = Object.create(Fraction.prototype);
+   f["s"] = n < C_ZERO ? -C_ONE : C_ONE;
+@@ -93,6 +115,9 @@ function newFraction(n, d) {
+ 
+ const FACTORSTEPS = [C_TWO * C_TWO, C_TWO, C_TWO * C_TWO, C_TWO, C_TWO * C_TWO, C_TWO * C_THREE, C_TWO, C_TWO * C_THREE]; // repeats
+ function factorize(n) {
++  if (n > MAX_FACTORIZE_INPUT) {
++    throw new RangeError("Fraction factorization input exceeds safety limit.");
++  }
+ 
+   const factors = Object.create(null);
+   if (n <= C_ONE) {
+@@ -108,7 +133,10 @@ function factorize(n) {
+ 
+   // 30-wheel trial division: test only residues coprime to 2*3*5
+   // Residue step pattern after 5: 7,11,13,17,19,23,29,31, ...
+-  for (let si = 0, p = C_TWO + C_FIVE; p * p <= n;) {
++  for (let si = 0, steps = 0, p = C_TWO + C_FIVE; p * p <= n;) {
++    if (++steps > MAX_FACTORIZE_STEPS) {
++      throw new RangeError("Fraction factorization step limit exceeded.");
++    }
+     while (n % p === C_ZERO) { add(p); n /= p; }
+     p += FACTORSTEPS[si];
+     si = (si + 1) & 7; // fast modulo 8
+@@ -145,7 +173,8 @@ const parse = function (p1, p2) {
+       d = BigInt(p2);
+     }
+ 
+-    s = n * d;
++    assertSafeFractionMagnitude(n, d);
++    s = (n < C_ZERO) === (d < C_ZERO) ? C_ONE : -C_ONE;
+ 
+   } else if (typeof p1 === "object") {
+     if ("d" in p1 && "n" in p1) {
+@@ -162,10 +191,11 @@ const parse = function (p1, p2) {
+     } else {
+       throw InvalidParameter();
+     }
+-    s = n * d;
++    assertSafeFractionMagnitude(n, d);
++    s = (n < C_ZERO) === (d < C_ZERO) ? C_ONE : -C_ONE;
+   } else if (typeof p1 === "number") {
+ 
+-    if (isNaN(p1)) {
++    if (!Number.isFinite(p1)) {
+       throw InvalidParameter();
+     }
+ 
+@@ -190,7 +220,7 @@ const parse = function (p1, p2) {
+         p1 /= z;
+       }
+ 
+-      // Using Farey Sequences
++      // Using O(log N) accelerated Farey Sequences (exact bit-for-bit match with unit steps)
+ 
+       while (B <= N && D <= N) {
+         let M = (A + C) / (B + D);
+@@ -211,11 +241,31 @@ const parse = function (p1, p2) {
+         } else {
+ 
+           if (p1 > M) {
+-            A += C;
+-            B += D;
++            const denom = C - p1 * D;
++            const maxStep = Math.floor((N - B) / D);
++            let k = denom <= 0 ? maxStep : Math.min(maxStep, Math.floor((p1 * B - A) / denom));
++            if (k > 1) {
++              while (k > 1 && !((A + k * C) / (B + k * D) < p1)) {
++                k = Math.max(1, Math.floor(k / 2));
++              }
++            } else {
++              k = 1;
++            }
++            A += k * C;
++            B += k * D;
+           } else {
+-            C += A;
+-            D += B;
++            const denom = p1 * B - A;
++            const maxStep = Math.floor((N - D) / B);
++            let k = denom <= 0 ? maxStep : Math.min(maxStep, Math.floor((C - p1 * D) / denom));
++            if (k > 1) {
++              while (k > 1 && !((C + k * A) / (D + k * B) > p1)) {
++                k = Math.max(1, Math.floor(k / 2));
++              }
++            } else {
++              k = 1;
++            }
++            C += k * A;
++            D += k * B;
+           }
+ 
+           if (B > N) {
+@@ -232,6 +282,9 @@ const parse = function (p1, p2) {
+     }
+ 
+   } else if (typeof p1 === "string") {
++    if (p1.length > MAX_FRACTION_STRING_LEN) {
++      throw new RangeError("Fraction string length exceeds safety limit.");
++    }
+ 
+     let ndx = 0;
+ 
+@@ -302,6 +355,7 @@ const parse = function (p1, p2) {
+   if (d === C_ZERO) {
+     throw DivisionByZero();
+   }
++  assertSafeFractionMagnitude(n, d);
+ 
+   P["s"] = s < C_ZERO ? -C_ONE : C_ONE;
+   P["n"] = n < C_ZERO ? -n : n;
+@@ -587,6 +641,18 @@ Fraction.prototype = {
+     // Trivial case when exp is an integer
+ 
+     if (P['d'] === C_ONE) {
++      if (P['n'] > MAX_POW_EXPONENT) {
++        throw new RangeError("Fraction exponent exceeds safety limit.");
++      }
++      if (P['n'] > C_ONE) {
++        const exp = P['n'];
++        if (
++          (this["n"] > C_ONE && approxBitLength(this["n"]) * exp > BigInt(2048)) ||
++          (this["d"] > C_ONE && approxBitLength(this["d"]) * exp > BigInt(2048))
++        ) {
++          throw new RangeError("Fraction exponentiation exceeds safety limit.");
++        }
++      }
+ 
+       if (P['s'] < C_ZERO) {
+         return newFraction((this['s'] * this["d"]) ** P['n'], this["n"] ** P['n']);
+@@ -621,7 +687,11 @@ Fraction.prototype = {
+       if (N[k] % P['d'] === C_ZERO) {
+         N[k] /= P['d'];
+       } else return null;
++      if (N[k] > MAX_POW_EXPONENT || approxBitLength(BigInt(k)) * N[k] > BigInt(2048)) {
++        throw new RangeError("Fraction exponentiation exceeds safety limit.");
++      }
+       n *= BigInt(k) ** N[k];
++      assertSafeFractionMagnitude(n, d);
+     }
+ 
+     for (let k in D) {
+@@ -631,7 +701,11 @@ Fraction.prototype = {
+       if (D[k] % P['d'] === C_ZERO) {
+         D[k] /= P['d'];
+       } else return null;
++      if (D[k] > MAX_POW_EXPONENT || approxBitLength(BigInt(k)) * D[k] > BigInt(2048)) {
++        throw new RangeError("Fraction exponentiation exceeds safety limit.");
++      }
+       d *= BigInt(k) ** D[k];
++      assertSafeFractionMagnitude(n, d);
+     }
+ 
+     if (P['s'] < C_ZERO) {
+@@ -791,8 +865,11 @@ Fraction.prototype = {
+    * Ex: new Fraction('4.(3)').ceil() => (5 / 1)
+    **/
+   "ceil": function (places) {
+-
+-    places = C_TEN ** BigInt(places || 0);
++    const p = places === undefined ? 0 : Number(places);
++    if (!Number.isInteger(p) || p < 0 || p > MAX_ROUND_PLACES) {
++      throw new RangeError("Fraction rounding places must be an integer between 0 and 64.");
++    }
++    places = C_TEN ** BigInt(p);
+ 
+     return newFraction(ifloor(this["s"] * places * this["n"] / this["d"]) +
+       (places * this["n"] % this["d"] > C_ZERO && this["s"] >= C_ZERO ? C_ONE : C_ZERO),
+@@ -805,8 +882,11 @@ Fraction.prototype = {
+    * Ex: new Fraction('4.(3)').floor() => (4 / 1)
+    **/
+   "floor": function (places) {
+-
+-    places = C_TEN ** BigInt(places || 0);
++    const p = places === undefined ? 0 : Number(places);
++    if (!Number.isInteger(p) || p < 0 || p > MAX_ROUND_PLACES) {
++      throw new RangeError("Fraction rounding places must be an integer between 0 and 64.");
++    }
++    places = C_TEN ** BigInt(p);
+ 
+     return newFraction(ifloor(this["s"] * places * this["n"] / this["d"]) -
+       (places * this["n"] % this["d"] > C_ZERO && this["s"] < C_ZERO ? C_ONE : C_ZERO),
+@@ -819,8 +899,11 @@ Fraction.prototype = {
+    * Ex: new Fraction('4.(3)').round() => (4 / 1)
+    **/
+   "round": function (places) {
+-
+-    places = C_TEN ** BigInt(places || 0);
++    const p = places === undefined ? 0 : Number(places);
++    if (!Number.isInteger(p) || p < 0 || p > MAX_ROUND_PLACES) {
++      throw new RangeError("Fraction rounding places must be an integer between 0 and 64.");
++    }
++    places = C_TEN ** BigInt(p);
+ 
+     /* Derivation:
+ 
+@@ -899,6 +982,10 @@ Fraction.prototype = {
+    * Ex: new Fraction("100.'91823'").toString() => "100.(91823)"
+    **/
+   'toString': function (dec = 15) {
++    const dLim = Number(dec);
++    if (!Number.isInteger(dLim) || dLim < 0 || dLim > MAX_TOSTRING_DEC) {
++      throw new RangeError("Fraction toString precision must be an integer between 0 and 1024.");
++    }
+ 
+     let N = this["n"];
+     let D = this["d"];
+@@ -932,7 +1019,7 @@ Fraction.prototype = {
+       }
+       str += ")";
+     } else {
+-      for (let i = dec; N && i--;) {
++      for (let i = dLim; N && i--;) {
+         str += ifloor(N / D);
+         N %= D;
+         N *= C_TEN;
+@@ -1010,6 +1097,9 @@ Fraction.prototype = {
+     const res = [];
+ 
+     while (b) {
++      if (res.length >= MAX_CONTINUED_TERMS) {
++        throw new RangeError("Fraction continued fraction exceeds safety limit.");
++      }
+       res.push(ifloor(a / b));
+       const t = a % b;
+       a = b;
+@@ -1019,6 +1109,9 @@ Fraction.prototype = {
+   },
+ 
+   "simplify": function (eps = 1e-3) {
++    if (typeof eps !== "number" || !Number.isFinite(eps) || eps <= 0 || eps < 1e-15) {
++      throw new RangeError("Fraction simplify epsilon must be a finite number >= 1e-15.");
++    }
+ 
+     // Continued fractions give best approximations for a max denominator,
+     // generally outperforming mediants in denominator–accuracy trade-offs.

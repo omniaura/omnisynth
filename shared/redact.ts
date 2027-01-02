@@ -159,7 +159,6 @@ const PEM_ARMOR_HEADERS = [
  */
 function redactPemPrivateKeys(text: string): string {
   if (!text.includes("-----BEGIN ") || !text.includes("PRIVATE KEY")) return text;
-  const nextEndByLabel = new Map<string, number>();
   let out = "";
   let copyFrom = 0;
   let searchFrom = 0;
@@ -176,15 +175,24 @@ function redactPemPrivateKeys(text: string): string {
     const afterHeader = headerEnd + 5;
     const nextBegin = text.indexOf("-----BEGIN ", afterHeader);
     const endMarker = `-----END ${label}-----`;
-    let candidateEnd = nextEndByLabel.get(label);
-    if (candidateEnd === undefined || (candidateEnd >= 0 && candidateEnd < afterHeader)) {
+    // Bound the closing footer search strictly to the current block window `[afterHeader, nextBegin)`
+    // (+5 bytes for a shared `-----END ...-----BEGIN ...` boundary) so distinct unclosed PEM headers
+    // never scan past the next header and total work stays strictly O(N) with O(1) memory.
+    let candidateEnd: number;
+    if (nextBegin < 0) {
       candidateEnd = text.indexOf(endMarker, afterHeader);
-      nextEndByLabel.set(label, candidateEnd);
+    } else {
+      const localEnd = text.slice(afterHeader, Math.min(text.length, nextBegin + 5)).indexOf(endMarker);
+      candidateEnd = localEnd >= 0 ? afterHeader + localEnd : -1;
     }
     const endIdx = candidateEnd >= 0 && (nextBegin < 0 || candidateEnd < nextBegin) ? candidateEnd : -1;
     let blockEnd: number;
     if (endIdx >= 0) {
       blockEnd = endIdx + endMarker.length;
+      // Preserve a shared `-----` delimiter for the immediately following `-----BEGIN ...` header.
+      if (nextBegin >= 0 && blockEnd > nextBegin) {
+        blockEnd = nextBegin;
+      }
     } else {
       // Truncated private key: skip optional RFC 1421 / RFC 4880 armor header lines
       // (e.g. `Proc-Type:`, `DEK-Info:`, `Version:`), then scrub contiguous base64/PEM/

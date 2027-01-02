@@ -52,6 +52,7 @@ import {
   MAX_STRUDEL_VOICE_DURATION_SECONDS,
   MIN_STRUDEL_CPS,
   countStrudelPeriodicWaveHarmonics,
+  createExactTimeSpanEstimator,
   type GlobalBaselineScrubber,
   type GuardedStrudelHap,
   type SuperdoughSoundMapLike,
@@ -1196,11 +1197,18 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
   evalExecutionActive = true;
   try {
     recording = true;
+    const prevEvalOpBudget = activeOpBudget;
+    const prevEvalBudgetErr = activeBudgetError;
+    activeOpBudget = 250_000;
+    activeBudgetError = null;
     let pattern: StrudelPattern;
     try {
       assertNoDynamicImport(code, "the render host");
       ({ pattern } = (await core.evaluate(code, transpilerModule.transpiler)) as { pattern: StrudelPattern });
+      if (activeBudgetError) throw activeBudgetError;
     } finally {
+      activeOpBudget = prevEvalOpBudget;
+      activeBudgetError = prevEvalBudgetErr;
       recording = false;
     }
     const loads = await _PromiseAllSettled(pendingLoads);
@@ -1291,20 +1299,37 @@ let spanGuardInstalled = false;
 function installTimeSpanBudgetGuard(): void {
   if (spanGuardInstalled) return;
   spanGuardInstalled = true;
+  const setQueryBudgetHook = (core as unknown as { setPatternQueryBudgetHook?: (fn: (cost: number) => boolean) => void })
+    .setPatternQueryBudgetHook;
+  if (typeof setQueryBudgetHook === "function") {
+    _ReflectApply(setQueryBudgetHook, undefined, [
+      (cost: number) => {
+        if (activeOpBudget === null) return false;
+        activeOpBudget -= cost;
+        if (activeOpBudget < 0) {
+          const err = new EventCapError(activeCapMaxHaps);
+          activeBudgetError = err;
+          throw err;
+        }
+        return true;
+      },
+    ]);
+  }
   const tsProto = core.TimeSpan?.prototype as Record<string, unknown> | undefined;
   if (!tsProto) return;
+  const estimateSpanCycles = createExactTimeSpanEstimator(
+    core.TimeSpan as unknown as new (begin: number, end: number) => unknown,
+  );
   const desc = _ObjectGetOwnPropertyDescriptor(tsProto, "spanCycles");
   if (desc?.get) {
     const origGet = desc.get;
     _ObjectDefineProperty(tsProto, "spanCycles", {
       configurable: false,
       enumerable: desc.enumerable ?? false,
-      get(this: { begin?: { valueOf(): number }; end?: { valueOf(): number } }) {
-        const beginVal = this.begin ? _Number(this.begin.valueOf()) : 0;
-        const endVal = this.end ? _Number(this.end.valueOf()) : 0;
-        const diff = endVal - beginVal;
-        const est = !_isFinite(diff) ? Infinity : diff <= 0 ? 1 : _MathCeil(diff) + 1;
+      get(this: unknown) {
         const singleCap = activeSpanBudget !== null ? activeSingleSpanCap : MAX_DEFAULT_SPAN_CYCLES;
+        const cap = activeSpanBudget !== null ? _MathMin(singleCap, activeSpanBudget) : singleCap;
+        const est = estimateSpanCycles(this, cap);
         if (!_isFinite(est) || est > singleCap || (activeSpanBudget !== null && est > activeSpanBudget)) {
           const err = new EventCapError(activeCapMaxHaps);
           if (activeSpanBudget !== null) activeBudgetError = err;

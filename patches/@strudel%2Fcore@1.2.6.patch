@@ -1,5 +1,8 @@
+diff --git a/node_modules/@strudel/core/.bun-tag-3699905333e09a3d b/.bun-tag-3699905333e09a3d
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
 diff --git a/dist/index.mjs b/dist/index.mjs
-index 345c62f..a695a22 100644
+index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac63b28476 100644
 --- a/dist/index.mjs
 +++ b/dist/index.mjs
 @@ -74,7 +74,21 @@ const nh = (t, e) => bt(Math.round(sn(t ?? 0, 0)), e), sh = (t) => {
@@ -25,7 +28,87 @@ index 345c62f..a695a22 100644
  function w(t, e, n = t.length) {
    const s = function r(...o) {
      if (o.length >= n)
-@@ -1585,10 +1599,12 @@ const od = l("round", function(t) {
+@@ -337,6 +351,8 @@ class B {
+     if (n.equals(s))
+       return [new B(n, s)];
+     for (; s.gt(n); ) {
++      if (e.length >= 250_000)
++        throw new RangeError("TimeSpan.spanCycles exceeds maximum cycle limit (250000).");
+       if (n.sam().equals(r)) {
+         e.push(new B(n, this.end));
+         break;
+@@ -560,6 +576,23 @@ let Ct, J = !0;
+ const dh = function(t) {
+   J = !!t;
+ }, mh = (t) => Ct = t;
++let _patternQueryBudgetHook = null, _defaultPatternQueryBudget = null;
++const MAX_DEFAULT_PATTERN_QUERY_OPS = 250_000, MAX_STRUDEL_STACK_HAPS = 65_536;
++function setPatternQueryBudgetHook(fn) {
++  if (_patternQueryBudgetHook !== null)
++    throw new Error("Pattern query budget hook is already installed.");
++  if (typeof fn === "function")
++    _patternQueryBudgetHook = fn;
++}
++function consumePatternQueryBudget(cost = 1) {
++  if (_patternQueryBudgetHook !== null && _patternQueryBudgetHook(cost) === true)
++    return;
++  if (_defaultPatternQueryBudget !== null) {
++    _defaultPatternQueryBudget -= cost;
++    if (_defaultPatternQueryBudget < 0)
++      throw new RangeError(`Pattern query operation budget exceeded (${MAX_DEFAULT_PATTERN_QUERY_OPS}).`);
++  }
++}
+ class f {
+   /**
+    * Create a pattern. As an end user, you will most likely not create a Pattern directly.
+@@ -568,7 +601,9 @@ class f {
+    * @noAutocomplete
+    */
+   constructor(e, n = void 0) {
+-    this.query = e, this._Pattern = !0, this._steps = n;
++    this.query = typeof e === "function" ? function guardedPatternQuery(s) {
++      return consumePatternQueryBudget(1), e.call(this, s);
++    } : e, this._Pattern = !0, this._steps = n;
+   }
+   get _steps() {
+     return this.__steps;
+@@ -815,10 +850,14 @@ class f {
+    * @noAutocomplete
+    */
+   queryArc(e, n, s = {}) {
++    const hadDefault = _defaultPatternQueryBudget !== null;
++    if (!hadDefault) _defaultPatternQueryBudget = MAX_DEFAULT_PATTERN_QUERY_OPS;
+     try {
+       return this.query(new ut(new B(e, n), s));
+     } catch (r) {
+       return zt(r, "query"), [];
++    } finally {
++      if (!hadDefault) _defaultPatternQueryBudget = null;
+     }
+   }
+   /**
+@@ -1381,7 +1420,19 @@ function En(t) {
+ }
+ function z(...t) {
+   t = t.map((s) => Array.isArray(s) ? Q(...s) : d(s));
+-  const e = (s) => G(t.map((r) => r.query(s))), n = new f(e);
++  const e = (s) => {
++    const out = [];
++    for (let i = 0; i < t.length; i++) {
++      const haps = t[i].query(s);
++      if (Array.isArray(haps) && haps.length > 0) {
++        if (out.length + haps.length > MAX_STRUDEL_STACK_HAPS)
++          throw new RangeError(`Pattern stack output exceeds maximum ${MAX_STRUDEL_STACK_HAPS} events.`);
++        consumePatternQueryBudget(haps.length);
++        for (let j = 0; j < haps.length; j++) out.push(haps[j]);
++      }
++    }
++    return out;
++  }, n = new f(e);
+   return J && (n._steps = Y(...t.map((s) => s._steps))), n;
+ }
+ function Et(t, e) {
+@@ -1585,10 +1636,12 @@ const od = l("round", function(t) {
  }), Bd = l("outside", function(t, e, n) {
    return e(n._fast(t))._slow(t);
  }), Od = l("lastOf", function(t, e, n) {
@@ -40,7 +123,7 @@ index 345c62f..a695a22 100644
    return s.unshift(e(n)), fe(...s);
  }), Pd = l("apply", function(t, e) {
    return t(e);
-@@ -1687,25 +1703,41 @@ const Zd = l(
+@@ -1687,25 +1740,41 @@ const Zd = l(
  }), { echoWith: sm, echowith: rm, stutWith: om, stutwith: cm } = l(
    ["echoWith", "echowith", "stutWith", "stutwith"],
    function(t, e, n, s) {
@@ -89,7 +172,7 @@ index 345c62f..a695a22 100644
      ..._t(0, t.sub(1)).map(
        (s) => n ? e.late(m(s).div(t)) : e.early(m(s).div(t))
      )
-@@ -1735,10 +1767,11 @@ const Zd = l(
+@@ -1735,10 +1804,11 @@ const Zd = l(
    !0,
    !0
  ), Jt = function(t, e, n, s = !1, r = !1) {
@@ -104,7 +187,7 @@ index 345c62f..a695a22 100644
  }, { chunk: mm, slowchunk: ym, slowChunk: wm } = l(
    ["chunk", "slowchunk", "slowChunk"],
    function(t, e, n) {
-@@ -1761,10 +1794,12 @@ const Zd = l(
+@@ -1761,10 +1831,12 @@ const Zd = l(
    !0,
    !0
  ), { chunkinto: km, chunkInto: qm } = l(["chunkinto", "chunkInto"], function(t, e, n) {
@@ -119,7 +202,69 @@ index 345c62f..a695a22 100644
      e
    );
  }), Tm = l(
-@@ -1994,7 +2029,9 @@ f.prototype.s_zip = f.prototype.zip;
+@@ -1877,7 +1949,18 @@ function $(...t) {
+ }
+ function Dn(...t) {
+   t = t.map((r) => Array.isArray(r) ? r.map(d) : [d(r)]);
+-  const e = Y(...t.map((r) => m(r.length)));
++  if (t.length === 0) return R;
++  if (t.length > MAX_STRUDEL_COMBINATOR_STEPS)
++    throw new RangeError(`stepalt group count (${t.length}) exceeds maximum ${MAX_STRUDEL_COMBINATOR_STEPS}.`);
++  let eFrac = m(t[0].length);
++  for (let i = 1; i < t.length; i++) {
++    eFrac = eFrac.lcm(m(t[i].length));
++    if (eFrac.gt(MAX_STRUDEL_COMBINATOR_STEPS))
++      throw new RangeError(`stepalt cycle count exceeds maximum ${MAX_STRUDEL_COMBINATOR_STEPS}.`);
++  }
++  const e = assertSafeStrudelCount(eFrac.valueOf(), MAX_STRUDEL_COMBINATOR_STEPS, "stepalt", 0);
++  if (e * t.length > MAX_STRUDEL_COMBINATOR_STEPS)
++    throw new RangeError(`stepalt output length (${e * t.length}) exceeds maximum ${MAX_STRUDEL_COMBINATOR_STEPS}.`);
+   let n = [];
+   for (let r = 0; r < e; ++r)
+     n.push(...t.map((o) => o.length == 0 ? q : o[r % o.length]));
+@@ -1905,15 +1988,18 @@ const Gn = et("take", function(t, e) {
+ });
+ f.prototype.shrinklist = function(t) {
+   const e = this;
+-  if (!e.hasSteps)
++  if (!e.hasSteps || e._steps.lte(0))
+     return [e];
+   let [n, s] = Array.isArray(t) ? t : [t, e._steps];
+-  if (n = m(n), s === 0 || n === 0)
++  if (n = m(n), n.eq(0))
++    return [e];
++  const c = assertSafeStrudelCount(s !== void 0 && s !== null && typeof s === "object" && typeof s.valueOf === "function" ? s.valueOf() : s, MAX_STRUDEL_COMBINATOR_STEPS, "shrinklist", 0);
++  if (c === 0)
+     return [e];
+-  const r = n > 0, o = [];
++  const r = n.gt(0), o = [];
+   if (r) {
+     const i = m(1).div(e._steps).mul(n);
+-    for (let a = 0; a < s; ++a) {
++    for (let a = 0; a < c; ++a) {
+       const u = i.mul(a);
+       if (u.gt(1))
+         break;
+@@ -1922,7 +2008,7 @@ f.prototype.shrinklist = function(t) {
+   } else {
+     n = m(0).sub(n);
+     const i = m(1).div(e._steps).mul(n);
+-    for (let a = 0; a < s; ++a) {
++    for (let a = 0; a < c; ++a) {
+       const u = m(1).sub(i.mul(a));
+       if (u.lt(0))
+         break;
+@@ -1959,6 +2045,9 @@ const Yn = (t, e) => e.shrinklist(t), Zn = l(
+   return t.tour(...e);
+ };
+ f.prototype.tour = function(...t) {
++  const total = (t.length + 1) * (t.length + 1);
++  if (total > MAX_STRUDEL_COMBINATOR_STEPS)
++    throw new RangeError(`tour output length (${total}) exceeds maximum ${MAX_STRUDEL_COMBINATOR_STEPS}.`);
+   return $(
+     ...[].concat(
+       ...t.map((e, n) => [...t.slice(0, t.length - n), this, ...t.slice(t.length - n)]),
+@@ -1994,7 +2083,9 @@ f.prototype.s_zip = f.prototype.zip;
  const Um = Vn;
  f.prototype.steps = f.prototype.pace;
  const Xm = l("chop", function(t, e) {
@@ -130,7 +275,7 @@ index 345c62f..a695a22 100644
      if ("begin" in i && "end" in i && i.begin !== void 0 && i.end !== void 0) {
        const u = i.end - i.begin;
        a = { begin: i.begin + a.begin * u, end: i.begin + a.end * u };
-@@ -2003,10 +2040,12 @@ const Xm = l("chop", function(t, e) {
+@@ -2003,10 +2094,12 @@ const Xm = l("chop", function(t, e) {
    }, o = function(i) {
      return Q(s.map((a) => r(i, a)));
    };
@@ -146,7 +291,7 @@ index 345c62f..a695a22 100644
  }), he = function(t, e, n = 0.5) {
    return e.speed(1 / t * n).unit("c").slow(t);
  }, ss = l(
-@@ -2927,7 +2966,10 @@ const sf = (t) => C({}).bmod(t), { transient: rf } = c(["transient", "transsusta
+@@ -2927,7 +3020,10 @@ const sf = (t) => C({}).bmod(t), { transient: rf } = c(["transient", "transsusta
    const [n, s] = t;
    return Math.min(n, s) <= 1 ? [t, e] : we(...n > s ? lf(t, e) : pf(t, e));
  }, ge = function(t, e) {
@@ -158,7 +303,7 @@ index 345c62f..a695a22 100644
    return n ? u.map((p) => 1 - p) : u;
  }, kt = function(t, e, n) {
    const s = ge(t, e);
-@@ -2950,8 +2992,10 @@ const sf = (t) => C({}).bmod(t), { transient: rf } = c(["transient", "transsusta
+@@ -2950,8 +3046,10 @@ const sf = (t) => C({}).bmod(t), { transient: rf } = c(["transient", "transsusta
  }), Sy = l(["euclidLegatoRot"], function(t, e, n, s) {
    return be(t, e, n, s);
  }), { euclidish: Ay, eish: Ty } = l(["euclidish", "eish"], function(t, e, n, s) {
@@ -171,7 +316,7 @@ index 345c62f..a695a22 100644
  });
  function ff(t, e, n = 0.05, s = 0.1, r = 0.1, o = globalThis.setInterval, i = globalThis.clearInterval, a = !0) {
    let u = 0, p = 0, h = 10 ** 4, y = 0.01;
-@@ -3360,20 +3404,22 @@ const nw = j(() => Wt), sw = j(() => Wt), rw = j(() => Ft), ow = j(() => Ft), Cf
+@@ -3360,20 +3458,22 @@ const nw = j(() => Wt), sw = j(() => Wt), rw = j(() => Ft), ow = j(() => Ft), Cf
    let o = s ^ Math.imul(r ^ 2246822507, 3266489909);
    return o ^= Math.imul(e ^ 2135587861, 2654435769), o ^= Math.imul(n ^ 374761393, 668265261), o >>> 0;
  }, ne = (t, e = 0, n = 0) => Cf(Bf(t, e, n)) / 4294967296, Of = (t, e, n = 0) => {
@@ -199,7 +344,7 @@ index 345c62f..a695a22 100644
      n.push(se(t)), t = Ce(t);
    return n;
  }, Ef = (t, e) => Pf(Mf(t), e);
-@@ -3389,16 +3435,26 @@ const K = (t, e = 1, n = 0) => xe === "legacy" ? Ef(t + n, e) : Of(t, e, n), cw
+@@ -3389,16 +3489,26 @@ const K = (t, e = 1, n = 0) => xe === "legacy" ? Ef(t + n, e) : Of(t, e, n), cw
    const e = d(t).log2(0).floor().add(1);
    return $f(t, e);
  }, $f = (t, e = 16) => d(t).withValue((n) => (s) => {
@@ -233,30 +378,16 @@ index 345c62f..a695a22 100644
  }, lw = l("shuffle", (t, e) => Be(Nf(t), t, e)), pw = l("scramble", (t, e) => Be(ze(t)._segment(t), t, e)), Lf = (t, e) => new f((n) => {
    let { randSeed: s, ...r } = n.controls;
    return s = t(s), e.query(n.setControls({ ...r, randSeed: s }));
-diff --git a/util.mjs b/util.mjs
-index 915a2cb..3647751 100644
---- a/util.mjs
-+++ b/util.mjs
-@@ -172,7 +172,16 @@ export const flatten = (arr) => [].concat(...arr);
- export const id = (a) => a;
- export const constant = (a, b) => a;
- 
--export const listRange = (min, max) => Array.from({ length: max - min + 1 }, (_, i) => i + min);
-+export const listRange = (min, max) => {
-+  const lo = Number(min);
-+  const hi = Number(max);
-+  const len = hi - lo + 1;
-+  if (!Number.isFinite(len) || len > 1024) {
-+    throw new RangeError(`listRange length (${len}) exceeds maximum 1024.`);
-+  }
-+  if (len <= 0) return [];
-+  return Array.from({ length: Math.floor(len) }, (_, i) => i + lo);
-+};
- 
- export function curry(func, overload, arity = func.length) {
-   const fn = function curried(...args) {
+@@ -4248,6 +4358,7 @@ export {
+   qf as setIsStarted,
+   vf as setPattern,
+   mh as setStringParser,
++  setPatternQueryBudgetHook,
+   ee as setTime,
+   kf as setTriggerFunc,
+   dl as shape,
 diff --git a/euclid.mjs b/euclid.mjs
-index 98c21a1..4f0bcd6 100644
+index 98c21a116561f053c6a118adf345d193e52150c4..4f0bcd6c5aeef7ae9428602f827f85c521a266a6 100644
 --- a/euclid.mjs
 +++ b/euclid.mjs
 @@ -41,9 +41,14 @@ const _bjorklund = function (n, x) {
@@ -292,10 +423,102 @@ index 98c21a1..4f0bcd6 100644
 +  return pat.struct(morphed).setSteps(Math.floor(s));
  });
 diff --git a/pattern.mjs b/pattern.mjs
-index 7466f59..83be237 100644
+index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee93564331 100644
 --- a/pattern.mjs
 +++ b/pattern.mjs
-@@ -1992,8 +1992,16 @@ export const outside = register('outside', function (factor, f, pat) {
+@@ -41,6 +41,32 @@ export const calculateSteps = function (x) {
+ // intended to use with mini to automatically interpret all strings as mini notation
+ export const setStringParser = (parser) => (stringParser = parser);
+ 
++let _patternQueryBudgetHook = null;
++let _defaultPatternQueryBudget = null;
++const MAX_DEFAULT_PATTERN_QUERY_OPS = 250_000;
++const MAX_STRUDEL_STACK_HAPS = 65_536;
++
++export function setPatternQueryBudgetHook(fn) {
++  if (_patternQueryBudgetHook !== null) {
++    throw new Error('Pattern query budget hook is already installed.');
++  }
++  if (typeof fn === 'function') {
++    _patternQueryBudgetHook = fn;
++  }
++}
++
++function consumePatternQueryBudget(cost = 1) {
++  if (_patternQueryBudgetHook !== null && _patternQueryBudgetHook(cost) === true) {
++    return;
++  }
++  if (_defaultPatternQueryBudget !== null) {
++    _defaultPatternQueryBudget -= cost;
++    if (_defaultPatternQueryBudget < 0) {
++      throw new RangeError(`Pattern query operation budget exceeded (${MAX_DEFAULT_PATTERN_QUERY_OPS}).`);
++    }
++  }
++}
++
+ /** @class Class representing a pattern. */
+ export class Pattern {
+   /**
+@@ -50,7 +76,13 @@ export class Pattern {
+    * @noAutocomplete
+    */
+   constructor(query, steps = undefined) {
+-    this.query = query;
++    this.query =
++      typeof query === 'function'
++        ? function guardedPatternQuery(state) {
++            consumePatternQueryBudget(1);
++            return query.call(this, state);
++          }
++        : query;
+     this._Pattern = true; // this property is used to detectinstance of another Pattern
+     this._steps = steps; // in terms of number of steps per cycle
+   }
+@@ -412,11 +444,19 @@ export class Pattern {
+    * @noAutocomplete
+    */
+   queryArc(begin, end, controls = {}) {
++    const hadDefault = _defaultPatternQueryBudget !== null;
++    if (!hadDefault) {
++      _defaultPatternQueryBudget = MAX_DEFAULT_PATTERN_QUERY_OPS;
++    }
+     try {
+       return this.query(new State(new TimeSpan(begin, end), controls));
+     } catch (err) {
+       errorLogger(err, 'query');
+       return [];
++    } finally {
++      if (!hadDefault) {
++        _defaultPatternQueryBudget = null;
++      }
+     }
+   }
+ 
+@@ -1321,7 +1361,22 @@ export function sequenceP(pats) {
+ export function stack(...pats) {
+   // Array test here is to avoid infinite recursions..
+   pats = pats.map((pat) => (Array.isArray(pat) ? sequence(...pat) : reify(pat)));
+-  const query = (state) => flatten(pats.map((pat) => pat.query(state)));
++  const query = (state) => {
++    const out = [];
++    for (let i = 0; i < pats.length; i++) {
++      const haps = pats[i].query(state);
++      if (Array.isArray(haps) && haps.length > 0) {
++        if (out.length + haps.length > MAX_STRUDEL_STACK_HAPS) {
++          throw new RangeError(`Pattern stack output exceeds maximum ${MAX_STRUDEL_STACK_HAPS} events.`);
++        }
++        consumePatternQueryBudget(haps.length);
++        for (let j = 0; j < haps.length; j++) {
++          out.push(haps[j]);
++        }
++      }
++    }
++    return out;
++  };
+   const result = new Pattern(query);
+   if (__steps) {
+     result._steps = lcm(...pats.map((pat) => pat._steps));
+@@ -1992,8 +2047,16 @@ export const outside = register('outside', function (factor, f, pat) {
   * @example
   * note("c3 d3 e3 g3").lastOf(4, x=>x.rev())
   */
@@ -313,7 +536,7 @@ index 7466f59..83be237 100644
    pats.push(func(pat));
    return slowcatPrime(...pats);
  });
-@@ -2020,7 +2028,8 @@ export const lastOf = register('lastOf', function (n, func, pat) {
+@@ -2020,7 +2083,8 @@ export const lastOf = register('lastOf', function (n, func, pat) {
   * note("c3 d3 e3 g3").every(4, x=>x.rev())
   */
  export const { firstOf, every } = register(['firstOf', 'every'], function (n, func, pat) {
@@ -323,7 +546,7 @@ index 7466f59..83be237 100644
    pats.unshift(func(pat));
    return slowcatPrime(...pats);
  });
-@@ -2395,7 +2404,8 @@ export const jux = register('jux', function (func, pat) {
+@@ -2395,7 +2459,8 @@ export const jux = register('jux', function (func, pat) {
  export const { echoWith, echowith, stutWith, stutwith } = register(
    ['echoWith', 'echowith', 'stutWith', 'stutwith'],
    function (times, time, func, pat) {
@@ -333,7 +556,7 @@ index 7466f59..83be237 100644
    },
  );
  
-@@ -2428,8 +2438,9 @@ export const stut = register('stut', function (times, feedback, time, pat) {
+@@ -2428,8 +2493,9 @@ export const stut = register('stut', function (times, feedback, time, pat) {
  });
  
  export const applyN = register('applyN', function (n, func, p) {
@@ -344,7 +567,7 @@ index 7466f59..83be237 100644
      result = func(result);
    }
    return result;
-@@ -2447,11 +2458,21 @@ export const applyN = register('applyN', function (n, func, p) {
+@@ -2447,11 +2513,21 @@ export const applyN = register('applyN', function (n, func, p) {
   * .scale("C:minor").note()
   */
  export const plyWith = register(['plyWith', 'plywith'], function (factor, func, pat) {
@@ -368,7 +591,7 @@ index 7466f59..83be237 100644
    }
    return result;
  });
-@@ -2469,11 +2490,13 @@ export const plyWith = register(['plyWith', 'plywith'], function (factor, func,
+@@ -2469,11 +2545,13 @@ export const plyWith = register(['plyWith', 'plywith'], function (factor, func,
   * .scale("C:minor").note()
   */
  export const plyForEach = register(['plyForEach', 'plyforeach'], function (factor, func, pat) {
@@ -384,7 +607,7 @@ index 7466f59..83be237 100644
    }
    return result;
  });
-@@ -2488,7 +2511,9 @@ export const plyForEach = register(['plyForEach', 'plyforeach'], function (facto
+@@ -2488,7 +2566,9 @@ export const plyForEach = register(['plyForEach', 'plyforeach'], function (facto
   */
  
  const _iter = function (times, pat, back = false) {
@@ -395,7 +618,7 @@ index 7466f59..83be237 100644
    return slowcat(
      ...listRange(0, times.sub(1)).map((i) =>
        back ? pat.late(Fraction(i).div(times)) : pat.early(Fraction(i).div(times)),
-@@ -2557,13 +2582,14 @@ export const { repeatCycles } = register(
+@@ -2557,13 +2637,14 @@ export const { repeatCycles } = register(
   * .scale("A:minor").note()
   */
  const _chunk = function (n, func, pat, back = false, fast = false) {
@@ -413,7 +636,7 @@ index 7466f59..83be237 100644
    }
    return pat.when(binary_pat, func);
  };
-@@ -2627,7 +2653,8 @@ export const { fastchunk, fastChunk } = register(
+@@ -2627,7 +2708,8 @@ export const { fastchunk, fastChunk } = register(
   *   .bank("tr909")
   */
  export const { chunkinto, chunkInto } = register(['chunkinto', 'chunkInto'], function (n, func, pat) {
@@ -423,7 +646,7 @@ index 7466f59..83be237 100644
  });
  
  /**
-@@ -2640,9 +2667,10 @@ export const { chunkinto, chunkInto } = register(['chunkinto', 'chunkInto'], fun
+@@ -2640,9 +2722,10 @@ export const { chunkinto, chunkInto } = register(['chunkinto', 'chunkInto'], fun
   *   .bank("tr909")
   */
  export const { chunkbackinto, chunkBackInto } = register(['chunkbackinto', 'chunkBackInto'], function (n, func, pat) {
@@ -436,7 +659,92 @@ index 7466f59..83be237 100644
        ._early(1),
      func,
    );
-@@ -3289,6 +3317,9 @@ Pattern.prototype.steps = Pattern.prototype.pace;
+@@ -2934,8 +3017,24 @@ export function stepcat(...timepats) {
+  */
+ export function stepalt(...groups) {
+   groups = groups.map((a) => (Array.isArray(a) ? a.map(reify) : [reify(a)]));
++  if (groups.length === 0) {
++    return nothing;
++  }
++  if (groups.length > MAX_STRUDEL_COMBINATOR_STEPS) {
++    throw new RangeError(`stepalt group count (${groups.length}) exceeds maximum ${MAX_STRUDEL_COMBINATOR_STEPS}.`);
++  }
+ 
+-  const cycles = lcm(...groups.map((x) => Fraction(x.length)));
++  let cyclesFrac = Fraction(groups[0].length);
++  for (let i = 1; i < groups.length; i++) {
++    cyclesFrac = cyclesFrac.lcm(Fraction(groups[i].length));
++    if (cyclesFrac.gt(MAX_STRUDEL_COMBINATOR_STEPS)) {
++      throw new RangeError(`stepalt cycle count exceeds maximum ${MAX_STRUDEL_COMBINATOR_STEPS}.`);
++    }
++  }
++  const cycles = assertSafeStrudelCount(cyclesFrac.valueOf(), MAX_STRUDEL_COMBINATOR_STEPS, 'stepalt', 0);
++  if (cycles * groups.length > MAX_STRUDEL_COMBINATOR_STEPS) {
++    throw new RangeError(`stepalt output length (${cycles * groups.length}) exceeds maximum ${MAX_STRUDEL_COMBINATOR_STEPS}.`);
++  }
+ 
+   let result = [];
+   for (let cycle = 0; cycle < cycles; ++cycle) {
+@@ -3078,22 +3177,34 @@ export const contract = stepRegister('contract', function (factor, pat) {
+ Pattern.prototype.shrinklist = function (amount) {
+   const pat = this;
+ 
+-  if (!pat.hasSteps) {
++  if (!pat.hasSteps || pat._steps.lte(0)) {
+     return [pat];
+   }
+ 
+   let [amountv, times] = Array.isArray(amount) ? amount : [amount, pat._steps];
+   amountv = Fraction(amountv);
+ 
+-  if (times === 0 || amountv === 0) {
++  if (amountv.eq(0)) {
++    return [pat];
++  }
++
++  const count = assertSafeStrudelCount(
++    times !== undefined && times !== null && typeof times === 'object' && typeof times.valueOf === 'function'
++      ? times.valueOf()
++      : times,
++    MAX_STRUDEL_COMBINATOR_STEPS,
++    'shrinklist',
++    0,
++  );
++  if (count === 0) {
+     return [pat];
+   }
+ 
+-  const fromstart = amountv > 0;
++  const fromstart = amountv.gt(0);
+   const ranges = [];
+   if (fromstart) {
+     const seg = Fraction(1).div(pat._steps).mul(amountv);
+-    for (let i = 0; i < times; ++i) {
++    for (let i = 0; i < count; ++i) {
+       const s = seg.mul(i);
+       if (s.gt(1)) {
+         break;
+@@ -3103,7 +3214,7 @@ Pattern.prototype.shrinklist = function (amount) {
+   } else {
+     amountv = Fraction(0).sub(amountv);
+     const seg = Fraction(1).div(pat._steps).mul(amountv);
+-    for (let i = 0; i < times; ++i) {
++    for (let i = 0; i < count; ++i) {
+       const e = Fraction(1).sub(seg.mul(i));
+       if (e.lt(0)) {
+         break;
+@@ -3212,6 +3323,10 @@ export const tour = function (pat, ...many) {
+ };
+ 
+ Pattern.prototype.tour = function (...many) {
++  const total = (many.length + 1) * (many.length + 1);
++  if (total > MAX_STRUDEL_COMBINATOR_STEPS) {
++    throw new RangeError(`tour output length (${total}) exceeds maximum ${MAX_STRUDEL_COMBINATOR_STEPS}.`);
++  }
+   return stepcat(
+     ...[].concat(
+       ...many.map((x, i) => [...many.slice(0, many.length - i), this, ...many.slice(many.length - i)]),
+@@ -3289,6 +3404,9 @@ Pattern.prototype.steps = Pattern.prototype.pace;
   *
   */
  export const chop = register('chop', function (n, pat) {
@@ -446,7 +754,7 @@ index 7466f59..83be237 100644
    const slices = Array.from({ length: n }, (x, i) => i);
    const slice_objects = slices.map((i) => ({ begin: i / n, end: (i + 1) / n }));
    const merge = function (a, b) {
-@@ -3314,6 +3345,9 @@ export const chop = register('chop', function (n, pat) {
+@@ -3314,6 +3432,9 @@ export const chop = register('chop', function (n, pat) {
   * s("numbers:0 numbers:1 numbers:2").striate(6).slow(3)
   */
  export const striate = register('striate', function (n, pat) {
@@ -457,7 +765,7 @@ index 7466f59..83be237 100644
    const slice_objects = slices.map((i) => ({ begin: i / n, end: (i + 1) / n }));
    const slicePat = slowcat(...slice_objects);
 diff --git a/signal.mjs b/signal.mjs
-index c9ed216..db94a1d 100644
+index c9ed21663485544f1e201f394fe3d50f8d71d419..db94a1dd2ee03e8e28a95a8903e709f10d6257b5 100644
 --- a/signal.mjs
 +++ b/signal.mjs
 @@ -221,13 +221,21 @@ const randAt = (T, i = 0, seed = 0) => {
@@ -550,3 +858,39 @@ index c9ed216..db94a1d 100644
  };
  
  /**
+diff --git a/timespan.mjs b/timespan.mjs
+index 446156bbfb45c76f54c549f05bc029f3fc395ed1..55f272b85e318e0cd309370f0ebe2527273c47fb 100644
+--- a/timespan.mjs
++++ b/timespan.mjs
+@@ -24,6 +24,9 @@ export class TimeSpan {
+     }
+ 
+     while (end.gt(begin)) {
++      if (spans.length >= 250_000) {
++        throw new RangeError('TimeSpan.spanCycles exceeds maximum cycle limit (250000).');
++      }
+       // If begin and end are in the same cycle, we're done.
+       if (begin.sam().equals(end_sam)) {
+         spans.push(new TimeSpan(begin, this.end));
+diff --git a/util.mjs b/util.mjs
+index 915a2cb774d65d850649d88b8335db13a5ad2f03..3647751f6637994ed817f1cc91b33674cc926822 100644
+--- a/util.mjs
++++ b/util.mjs
+@@ -172,7 +172,16 @@ export const flatten = (arr) => [].concat(...arr);
+ export const id = (a) => a;
+ export const constant = (a, b) => a;
+ 
+-export const listRange = (min, max) => Array.from({ length: max - min + 1 }, (_, i) => i + min);
++export const listRange = (min, max) => {
++  const lo = Number(min);
++  const hi = Number(max);
++  const len = hi - lo + 1;
++  if (!Number.isFinite(len) || len > 1024) {
++    throw new RangeError(`listRange length (${len}) exceeds maximum 1024.`);
++  }
++  if (len <= 0) return [];
++  return Array.from({ length: Math.floor(len) }, (_, i) => i + lo);
++};
+ 
+ export function curry(func, overload, arity = func.length) {
+   const fn = function curried(...args) {

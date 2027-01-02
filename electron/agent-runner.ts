@@ -727,8 +727,9 @@ function streamTurn(
     let errors = "";
     const emitText = (text: string, continuation: boolean) => {
       if (!text) return;
-      last = (continuation ? last + text : text).slice(0, MAX_REPLY_CHARS);
-      launch.onText(text);
+      const bounded = text.length > MAX_REPLY_CHARS ? text.slice(0, MAX_REPLY_CHARS) : text;
+      last = (continuation ? last + bounded : bounded).slice(0, MAX_REPLY_CHARS);
+      launch.onText(bounded);
     };
     const drainPending = (flushAll: boolean) => {
       if (!pendingChunks.length) return;

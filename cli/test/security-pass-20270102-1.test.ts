@@ -308,6 +308,9 @@ test("Pass 20270102-1 (6): @strudel/tonal, chord-voicings, and @tonaljs/pitch-no
       const fromPitch = fn({ step: 0, alt: 0, oct: 4 });
       assert.equal(fromPitch.empty, false, `${label}: note(pitchObj) must resolve`);
       assert.equal(fromPitch.name, "C4");
+      const fromPitchClassNullOct = fn({ step: 0, alt: 0, oct: null });
+      assert.equal(fromPitchClassNullOct.empty, false, `${label}: note(pitchClass with oct: null) must resolve`);
+      assert.equal(fromPitchClassNullOct.name, "C");
       const fromNamed = fn({ name: "Bb4" });
       assert.equal(fromNamed.empty, false, `${label}: note({ name }) must resolve`);
       assert.equal(fromNamed.name, "Bb4");
@@ -630,9 +633,11 @@ rl.on("line",()=>{
 const out=(v)=>process.stdout.write(JSON.stringify(v)+"\\n");
 rl.on("line",()=>{
   const s=process.env.BOUNDARY_KEY||"";
+  out({type:"assistant",message:{content:[{type:"text",text:"Q".repeat(199990)+s+"Z".repeat(50000)}]}});
   out({type:"result",is_error:false,result:"P".repeat(199990)+s+"END"});
 });`,
     );
+    const boundaryStreamed: string[] = [];
     const boundaryReply = await runAgent({
       instance: parseAgentInstance({
         id: "claudeAgent",
@@ -645,8 +650,13 @@ rl.on("line",()=>{
       token: runToken,
       request: { runId: "r1f", instanceId: "claudeAgent", system: "SYS", prompt: "HI", media: [] },
       signal: new AbortController().signal,
-      onText: () => {},
+      onText: (t) => boundaryStreamed.push(t),
     });
+    assert.ok(boundaryStreamed.length > 0, "oversized text event must emit streamed output");
+    for (const chunk of boundaryStreamed) {
+      assert.ok(chunk.length <= 200_000, `each streamed onText payload must be <= MAX_REPLY_CHARS, got ${chunk.length}`);
+      assert.ok(!chunk.includes("BOUNDARY_SECRET"), "secret leaked in oversized streamed onText payload");
+    }
     assert.ok(boundaryReply.length <= 200_000, "final reply must still respect MAX_REPLY_CHARS");
     assert.ok(!boundaryReply.includes("BOUNDARY_SECRET"), "secret prefix straddling MAX_REPLY_CHARS leaked in final reply");
     assert.ok(boundaryReply.endsWith("[redacted]") || boundaryReply.includes("[redacted]"), "boundary secret must be redacted");

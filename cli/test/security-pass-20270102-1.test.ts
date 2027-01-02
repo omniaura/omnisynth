@@ -96,7 +96,7 @@ function concatBytes(...parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-function buildFixedStszAacMp4(sampleCount: number, fixedSize: number): Uint8Array {
+function buildFixedStszAacMp4(sampleCount: number, fixedSize: number, payloadByte = 0xe0): Uint8Array {
   const ftyp = makeBox("ftyp", new Uint8Array([0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0]));
   const mdhdBody = new Uint8Array(24);
   const mdhdDv = new DataView(mdhdBody.buffer);
@@ -104,12 +104,18 @@ function buildFixedStszAacMp4(sampleCount: number, fixedSize: number): Uint8Arra
   mdhdDv.setUint32(16, 48_000, false); // duration = 1s
   const mdhd = makeBox("mdhd", mdhdBody);
 
-  const mp4aBody = new Uint8Array(28);
-  const mp4aDv = new DataView(mp4aBody.buffer);
+  // Valid AAC-LC esds (aot=2, srIdx=3 => 48kHz, chCfg=2 => stereo) so track is classified as AAC (`isAac = true`).
+  const decSpec = new Uint8Array([0x05, 0x02, 0x11, 0x90]);
+  const decCfg = concatBytes(new Uint8Array([0x04, 13 + decSpec.length, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), decSpec);
+  const esDescr = concatBytes(new Uint8Array([0x03, 3 + decCfg.length, 0, 1, 0]), decCfg);
+  const esds = makeBox("esds", concatBytes(new Uint8Array(4), esDescr));
+
+  const mp4aHeader = new Uint8Array(28);
+  const mp4aDv = new DataView(mp4aHeader.buffer);
   mp4aDv.setUint16(16, 2, false); // channels
   mp4aDv.setUint16(18, 16, false);
   mp4aDv.setUint32(24, 48_000 << 16, false); // sample rate 16.16
-  const mp4a = makeBox("mp4a", mp4aBody);
+  const mp4a = makeBox("mp4a", concatBytes(mp4aHeader, esds));
   const stsdHeader = new Uint8Array(8);
   new DataView(stsdHeader.buffer).setUint32(4, 1, false);
   const stsd = makeBox("stsd", concatBytes(stsdHeader, mp4a));
@@ -128,10 +134,14 @@ function buildFixedStszAacMp4(sampleCount: number, fixedSize: number): Uint8Arra
   stscDv.setUint32(16, 1, false); // sample_desc_index = 1
   const stsc = makeBox("stsc", stscBody);
 
+  const mdatPayload = new Uint8Array(sampleCount * fixedSize);
+  mdatPayload.fill(payloadByte);
+  const mdat = makeBox("mdat", mdatPayload);
+
   const stcoBody = new Uint8Array(12);
   const stcoDv = new DataView(stcoBody.buffer);
   stcoDv.setUint32(4, 1, false); // entry_count = 1
-  stcoDv.setUint32(8, 0, false); // chunk_offset = 0
+  stcoDv.setUint32(8, ftyp.length + 8, false); // chunk_offset points to mdat payload
   const stco = makeBox("stco", stcoBody);
 
   const stbl = makeBox("stbl", concatBytes(stsd, stsz, stsc, stco));
@@ -139,7 +149,7 @@ function buildFixedStszAacMp4(sampleCount: number, fixedSize: number): Uint8Arra
   const mdia = makeBox("mdia", concatBytes(mdhd, minf));
   const trak = makeBox("trak", mdia);
   const moov = makeBox("moov", trak);
-  return concatBytes(ftyp, moov);
+  return concatBytes(ftyp, mdat, moov);
 }
 
 test("Pass 20270102-1 (1): @strudel/transpiler rejects nested, excessive, and oversized K(...) expansions", async () => {
@@ -421,18 +431,31 @@ test("Pass 20270102-1 (8-9): Pattern prototype blocks keyDown/_whenKey/drawLine/
 });
 
 test("Pass 20270102-1 (10): MP4 fixed-size stsz AAC scan fails fast before iterating millions of samples", () => {
-  const mp4 = buildFixedStszAacMp4(8_000_000, 1);
+  // 500,000 fixed 1-byte AAC samples with valid esds + mdat (> 250k exhaustive scan cap).
+  const mp4 = buildFixedStszAacMp4(500_000, 1);
   const t0 = performance.now();
-  const est = estimateEncodedAudioSamples(mp4, 48_000, 60 * 48_000 * 2);
+  const est = estimateEncodedAudioSamples(mp4, 60 * 48_000 * 2, 48_000);
   const dt = performance.now() - t0;
   assert.equal(est.ok, false);
-  assert.ok(dt < 1000, `fixed-size stsz 8M sample MP4 must reject quickly (<1000ms), took ${dt.toFixed(1)}ms`);
+  assert.ok(dt < 1000, `fixed-size stsz 500k AAC MP4 must reject quickly (<1000ms), took ${dt.toFixed(1)}ms`);
 
-  // Even with a huge caller maxSamples budget, fixed-size stsz > 250k samples must not iterate 8M times.
+  // With a huge caller maxSamples budget (bypassing pre-scan budget), the >250k AAC sample cap
+  // must skip the exhaustive per-sample loop and apply the conservative unverified AAC bound.
   const t1 = performance.now();
-  estimateEncodedAudioSamples(mp4, 48_000, 1e15);
+  const estHuge = estimateEncodedAudioSamples(mp4, 1e15, 48_000);
   const dtHuge = performance.now() - t1;
+  assert.equal(estHuge.ok, true);
+  assert.ok(
+    estHuge.samples >= Math.floor(500_000 / 4) * 2048 * 51,
+    `>250k AAC track must apply conservative unverified AAC bound, got ${estHuge.samples}`,
+  );
   assert.ok(dtHuge < 1000, `fixed-size stsz > 250k must skip exhaustive loop even with huge budget (<1000ms), took ${dtHuge.toFixed(1)}ms`);
+
+  // Positive control: small valid AAC-LC MP4 (<= 250k samples) verifies cleanly without unverified penalty.
+  const smallMp4 = buildFixedStszAacMp4(10, 8, 0xe0);
+  const estSmall = estimateEncodedAudioSamples(smallMp4, 60 * 48_000 * 2, 48_000);
+  assert.equal(estSmall.ok, true);
+  assert.ok(estSmall.samples <= 200_000, `small verified AAC MP4 should stay well within budget, got ${estSmall.samples}`);
 });
 
 test("Pass 20270102-1 (11): runAgent redacts secrets across Claude streamTurn and ACP stdout/permission streams", async () => {
@@ -660,6 +683,37 @@ rl.on("line",()=>{
     assert.ok(boundaryReply.length <= 200_000, "final reply must still respect MAX_REPLY_CHARS");
     assert.ok(!boundaryReply.includes("BOUNDARY_SECRET"), "secret prefix straddling MAX_REPLY_CHARS leaked in final reply");
     assert.ok(boundaryReply.endsWith("[redacted]") || boundaryReply.includes("[redacted]"), "boundary secret must be redacted");
+
+    // Repeated long known-secret chunks must keep draining based on raw length (not collapsed redacted length).
+    const repeatBin = fakeProgram(
+      dir1c,
+      "claude-repeat-secret",
+      `const rl=require("readline").createInterface({input:process.stdin});
+const out=(v)=>process.stdout.write(JSON.stringify(v)+"\\n");
+rl.on("line",()=>{
+  const s=process.env.LONG_SENSITIVE_BLOB||"";
+  for(let i=0;i<8;i++) out({type:"assistant",message:{content:[{type:"text",text:s+" "}]}});
+  out({type:"result",is_error:false,result:"Done"});
+});`,
+    );
+    const repeatStreamed: string[] = [];
+    const repeatReply = await runAgent({
+      instance: parseAgentInstance({
+        id: "claudeAgent",
+        driver: "claudeAgent",
+        environment: [{ name: "LONG_SENSITIVE_BLOB", value: longSecret, sensitive: true }],
+      }),
+      binary: repeatBin,
+      env: { PATH: process.env.PATH },
+      mcpUrl: "http://127.0.0.1:9/mcp",
+      token: runToken,
+      request: { runId: "r1g", instanceId: "claudeAgent", system: "SYS", prompt: "HI", media: [] },
+      signal: new AbortController().signal,
+      onText: (t) => repeatStreamed.push(t),
+    });
+    assert.equal(repeatReply, "Done");
+    assert.ok(repeatStreamed.length >= 4, `repeated long secret stream should drain incrementally, got ${repeatStreamed.length} emissions`);
+    assert.ok(!repeatStreamed.join("").includes("LONGSEC_") && !repeatStreamed.join("").includes("TAIL999"));
   } finally {
     rmSync(dir1c, { recursive: true, force: true });
   }

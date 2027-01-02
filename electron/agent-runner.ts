@@ -752,12 +752,6 @@ function streamTurn(
         return;
       }
       if (pendingLen <= holdback) return;
-      let cutoff = redactedJoined.length - holdback;
-      const pemStart = redactedJoined.lastIndexOf("-----BEGIN ");
-      if (pemStart >= 0 && redactedJoined.indexOf("-----END ", pemStart) < 0 && pendingLen < MAX_REPLY_CHARS) {
-        cutoff = Math.min(cutoff, pemStart);
-      }
-      if (cutoff <= 0) return;
       if (!boundaryChanged && pendingChunks.length > 1) {
         let remaining = pendingLen;
         let emittedAny = false;

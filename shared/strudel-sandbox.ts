@@ -794,6 +794,7 @@ export const BLOCKED_STRUDEL_PATTERN_METHODS: readonly string[] = [
   "source",
   "src",
   "speak",
+  "_speak",
   "worklet",
   "bbexpr",
   "byteBeatExpression",
@@ -802,6 +803,8 @@ export const BLOCKED_STRUDEL_PATTERN_METHODS: readonly string[] = [
   "onTrigger",
   "onTriggerTime",
   "draw",
+  "drawLine",
+  "defragmentHaps",
   "onPaint",
   "getPainters",
   "animate",
@@ -821,7 +824,9 @@ export const BLOCKED_STRUDEL_PATTERN_METHODS: readonly string[] = [
   "pitchwheel",
   "_pitchwheel",
   "markcss",
+  "keyDown",
   "whenKey",
+  "_whenKey",
 ];
 
 /** Core Pattern.prototype methods locked non-writable/non-configurable so untrusted patterns cannot poison query/composition pipelines. */

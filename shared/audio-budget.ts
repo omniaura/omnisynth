@@ -3794,6 +3794,28 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
             _MathCeil(curTrack.elstNonEmptyEntries * _MathMax(1024, curTrack.maxStscSamplesPerChunk) * curTrack.channels * scale),
           )
         : 0;
+    const canStreamScanOverride =
+      (curTrack.isStreamParsedAc3 || curTrack.isStreamParsedMp3) &&
+      !curTrack.hasNonStreamParsedCodec &&
+      !curTrack.isBareMp4a &&
+      !(curTrack.isStreamParsedAc3 && curTrack.isStreamParsedMp3);
+    if (!canStreamScanOverride) {
+      const preScanTrackSamples = _MathMax(
+        fromDuration,
+        fromPackets,
+        fromFlac,
+        fromPcmBytes,
+        fromPcmChunks,
+        fromElstPcm,
+      );
+      if (
+        !_isFinite(preScanTrackSamples) ||
+        preScanTrackSamples > maxSamples ||
+        nonFlacTotal + flacMetaTotal + preScanTrackSamples > maxSamples
+      ) {
+        return { ok: false, reason: `decoded MP4 audio exceeds maximum audio sample budget (${maxSamples} samples)` };
+      }
+    }
     // Check `mp4a` AAC tracks for in-band ADTS headers (which cause FFmpeg's AAC decoder to
     // override `esds` sample_rate/channels mid-stream) and account for multi-frame concatenated
     // raw_data_block payloads packed inside a single `stsz` sample (minimum 4 bytes/block).
@@ -3815,6 +3837,7 @@ function estimateMp4(b: Uint8Array, maxSamples: number, targetSampleRate: number
         runs.length > 0 &&
         runs[0].firstChunk === 1 &&
         effectiveStszEntryCount > 0 &&
+        effectiveStszEntryCount <= 250_000 &&
         (fixed > 0 || (sizes !== null && sizes.length >= effectiveStszEntryCount))
       ) {
         let runIdx = 0;

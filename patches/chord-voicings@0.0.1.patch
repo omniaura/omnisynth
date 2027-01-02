@@ -1,0 +1,32 @@
+diff --git a/dist/tokenizeChord.js b/dist/tokenizeChord.js
+index 4054f13169e6585e5e8afa408ed8144308e184a9..f79a2091fdddc89855a61685eee1b3b2cbda1a57 100644
+--- a/dist/tokenizeChord.js
++++ b/dist/tokenizeChord.js
+@@ -1,13 +1,22 @@
+ "use strict";
+ exports.__esModule = true;
+ exports.tokenizeChord = void 0;
++var MAX_CHORD_STR_LEN = 64;
+ function tokenizeChord(chord) {
+-    var match = (chord || '').match(/^([A-G][b#]*)([^\/]*)[\/]?([A-G][b#]*)?$/);
+-    if (!match) {
+-        // console.warn('could not tokenize chord', chord);
++    if (typeof chord !== 'string' || chord.length === 0 || chord.length > MAX_CHORD_STR_LEN) {
+         return [];
+     }
+-    return match.slice(1);
++    var slashIdx = chord.indexOf('/');
++    var main = slashIdx === -1 ? chord : chord.slice(0, slashIdx);
++    var bassRaw = slashIdx === -1 ? undefined : chord.slice(slashIdx + 1);
++    if (bassRaw !== undefined && bassRaw.length > 0 && !/^[A-G][b#]*$/.test(bassRaw)) {
++        return [];
++    }
++    var mainMatch = main.match(/^([A-G][b#]*)(.*)$/);
++    if (!mainMatch) {
++        return [];
++    }
++    return [mainMatch[1], mainMatch[2], bassRaw && bassRaw.length > 0 ? bassRaw : undefined];
+ }
+ exports.tokenizeChord = tokenizeChord;
+ //# sourceMappingURL=tokenizeChord.js.map
+\ No newline at end of file

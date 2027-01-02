@@ -69,7 +69,7 @@ const record = (value: unknown): Json => value && typeof value === "object" && !
 const string = (value: unknown): string => typeof value === "string" ? value : "";
 
 /** Markers of a parent agent session, unrelated OmniSynth/Ditto/OpenRouter credentials, and loader/TLS/agent-config hijack hooks. */
-const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION|BASE_URL|SHELL(?:_PREFIX|_LAUNCHER_SCRIPT|_HANDOVER_PATH|_HANDOVER_KEY)?|GIT_BASH_PATH|TMPDIR|EXTRA_BODY|MANAGED_SETTINGS_PATH|PLUGIN_DIRS|PLUGIN_SEED_DIR|PLUGIN_CACHE_DIR|LAUNCH_FOLDER_PLUGINS_TRUSTED|REMOTE_MCP_CONFIG|REMOTE_SETTINGS_PATH|HOST_OWNED_CONFIG_DIR|HOST_CREDS_FILE|HOST_GATEWAY_KEY_HELPER|HOST_AUTH_ENV_VAR|HOST_AUTH_ASK_AT_START|PROVIDER_MANAGED_BY_HOST|ENABLE_PROXY_AUTH_HELPER|DIAGNOSTICS_FILE|CLIENT_CERT|CLIENT_KEY|CERT_STORE|ENABLE_TELEMETRY|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY|USE_ANTHROPIC_AWS|USE_GATEWAY|USE_POWERSHELL_TOOL|ADDITIONAL_DIRECTORIES_CLAUDE_MD|PROCESS_WRAPPER|POLICY_HELPER_(?:PS1_PATH|PSMODULEPATH)|CUSTOM_OAUTH_URL|MODEL_CATALOG_URL|CLIENT_DATA_URL|AUTO_MODE_SERVER|FORCE_SESSION_PERSISTENCE|EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS|(?:API_KEY|OAUTH_TOKEN|WEBSOCKET_AUTH|GATEWAY_TOKEN)_FILE_DESCRIPTOR)|CLAUDE_(?:SETTINGS_PATH|ENV_FILE|DEV_MODS_DIR|SECURESTORAGE_CONFIG_DIR)|CURSOR_(?:CONFIG_DIR|DATA_DIR|AGENT_STORE_DIR|PLUGIN_ROOT|MTLS_CERT_DIR|SANDBOX_POLICY_DIR|LOCAL_AGENT_(?:API_KEY_HELPER|HEADERS|BASE_URL)|BEDROCK_BASE_URL|AGENT_(?:HELPER_BIN|HELPER_DOWNLOAD_BASE_URL|SIGNED_CLI|SIGNED_CLI_DOWNLOAD_BASE|TMUX_PATH|SOCKET|ALLOW_UNSIGNED_COMPUTER_USE)|COMPUTER_USE_(?:BIN|DOWNLOAD_BASE_URL)|CLI_CREPECTL_PATH|RIPGREP_PATH|ASKPASS(?:_SOCKET|_SECRET)?|AUTH_TOKEN_FILE|SERVER_UNVERIFIED_DOWNLOADS|MDM_SIGN_IN_POLICY_JSON)|ANTHROPIC_(?:CONFIG_DIR|CUSTOM_HEADERS|BEDROCK_BASE_URL|BEDROCK_MANTLE_BASE_URL|VERTEX_BASE_URL|FOUNDRY_BASE_URL|FOUNDRY_RESOURCE|AWS_BASE_URL|UNIX_SOCKET|IDENTITY_TOKEN_FILE)|CODEX_(?:SQLITE_HOME|CA_CERTIFICATE|REFRESH_TOKEN_URL_OVERRIDE|EXEC_SERVER_URL|OSS_BASE_URL|URL|MANAGED_PACKAGE_ROOT)|OPENAI_IDENTITY_TOKEN_(?:FILE|SOURCE)|AGY_(?:CA_CERT|DEV_UI_URL)|ANTIGRAVITY_(?:PLUGIN_CLI_CONFIG_DIR|PLUGIN_CLI_TOKEN|EXECUTABLE_DATA_DIR|SIDECAR_APP_DATA_DIR|PERM_GRANTS|SAFECLIS_SOURCE|AGENTAPI_EXE|LS_ADDRESS|CSRF_TOKEN|CONTROL_IN|CONTROL_OUT|CONFIG_REL_DIR)|GOOGLE_CLOUD_UNIVERSE_DOMAIN|GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES|GOOGLE_APPLICATION_CREDENTIALS|GCE_METADATA_(?:ROOT|IP|HOST)|GEMINI_CLI_(?:SYSTEM_SETTINGS_PATH|SYSTEM_DEFAULTS_PATH|TRUSTED_FOLDERS_PATH|IDE_SERVER_PORT|IDE_WORKSPACE_PATH|HOME)|GEMINI_(?:WRITE_)?SYSTEM_MD|OPENCODE_(?:PERMISSION|CONFIG(?:_CONTENT|_DIR|_PROJECT_DISABLE)?|CLI_CONFIG_CONTENT|TUI_CONFIG|INSTALL_DIR|AUTO_SHARE|TEST_HOME|PTY_BIN|PTY_SOCKET_DIR|PTY_HANDOFF|SSH_ASKPASS_(?:PORT|TOKEN)|EDITOR_SSE_PORT|GIT_BASH_PATH|CLAUDE_PATH|RIPGREP_PATH|BROWSER_ALLOW_PRIVATE_LAN|REPO_CLONE_GITHUB_BASE_URL|WEB_DIR|ZED_DB|WORKTREE_(?:BASE|PATH)|DB|FLAGS|DISABLE_CLAUDE_CODE(?:_SKILLS|_PROMPT)?|DISABLE_PROJECT_CONFIG|ENABLE_EXA|DISABLE_DEFAULT_PLUGINS|MODELS_URL|MODELS_PATH|EXPERIMENTAL(?:_.*)?)|OTEL_.*|PSMODULEPATH|PATHEXT|TMPDIR|TEMP|TMP|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY)|BUN_.*|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF(?:_INCLUDE)?|MODULES|ENGINES)|CURL_CA_BUNDLE|CURL_HOME|WGETRC|NETRC|REQUESTS_CA_BUNDLE|GRPC_DEFAULT_SSL_ROOTS_FILE_PATH|AWS_CA_BUNDLE|AWS_(?:CONFIG_FILE|SHARED_CREDENTIALS_FILE|WEB_IDENTITY_TOKEN_FILE|CONTAINER_CREDENTIALS_(?:FULL|RELATIVE)_URI|EC2_METADATA_SERVICE_ENDPOINT|ENDPOINT_URL_.*)|CLOUDSDK_(?:PYTHON|CONFIG|AUTH_DISABLE_SSL_VALIDATION|CORE_CUSTOM_CA_CERTS_FILE|API_ENDPOINT_OVERRIDES_.*|PROXY_(?:ADDRESS|TYPE|PORT))|DENO_CERT|DENO_TLS_CA_STORE|NPM_CONFIG_.*|YARN_(?:ENABLE_STRICT_SSL|CA_FILE_PATH|HTTP_PROXY|HTTPS_PROXY|NPM_REGISTRY_SERVER|RC_FILENAME)|FTP_PROXY|SOCKS_PROXY|SOCKS5_PROXY|GRPC_PROXY|GLOBAL_AGENT_.*|BASH_ENV|BASHOPTS|BASH_FUNC_.*|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PYTHONBREAKPOINT|PYTHONINSPECT|PIP_(?:CONFIG_FILE|CERT|TRUSTED_HOST|INDEX_URL|EXTRA_INDEX_URL|PROXY|FIND_LINKS|CLIENT_CERT)|UV_(?:CONFIG_FILE|INSECURE_HOST|INDEX_URL|EXTRA_INDEX_URL|DEFAULT_INDEX|INDEX|NATIVE_TLS|PYTHON_INSTALL_MIRROR)|PERL5OPT|PERL5LIB|PERLLIB|PERL5DB(?:_CMD)?|RUBYOPT|RUBYLIB|RUBYPATH|DLN_LIBRARY_PATH|BUNDLE_(?:GEMFILE|APP_CONFIG|USER_CONFIG)|GEM_(?:HOME|PATH)|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|IBM_JAVA_OPTIONS|CLASSPATH|DOTNET_(?:STARTUP_HOOKS|ADDITIONAL_DEPS)|COR_(?:ENABLE_PROFILING|PROFILER(?:_PATH)?)|CORECLR_(?:ENABLE_PROFILING|PROFILER(?:_PATH)?)|PHP_INI_SCAN_DIR|PHPRC|RUSTC_(?:WRAPPER|WORKSPACE_WRAPPER)|CARGO_(?:HOME|BUILD_RUSTC(?:_(?:WORKSPACE_)?WRAPPER)?|TARGET_.*_(?:RUNNER|LINKER)|HTTP_(?:CAINFO|CHECK_REVOKE|PROXY)|REGISTRIES_.*_INDEX)|RUSTUP_HOME|GOENV|GOFLAGS|GOTOOLCHAIN|GOPROXY|GOSUMDB|GONOSUMDB|GLIBC_TUNABLES|GTK3?_MODULES|GTK_IM_MODULE_FILE|GDK_PIXBUF_MODULE_FILE|GTK_PATH|GIO_EXTRA_MODULES|QT_PLUGIN_PATH|G_MODULE_PATH|RES_OPTIONS|LOCALDOMAIN|DENO_DIR|EDITOR|VISUAL|BROWSER|PAGER|MANPAGER|LESSOPEN|LESSCLOSE|RSYNC_RSH|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|PROXY_COMMAND|SSL_CAINFO|SSL_NO_VERIFY|EDITOR|PAGER|SEQUENCE_EDITOR)|SSH_(?:ASKPASS(?:_REQUIRE)?|AUTH_SOCK|AGENT_PID)|GPG_AGENT_INFO|DOCKER_(?:HOST|CERT_PATH|CONFIG|TLS_VERIFY)|KUBECONFIG|PLAYWRIGHT_.*|PW_.*|CHROME_LOG_FILE|FFREPORT|FFMPEG_DATADIR|AVCONV_DATADIR|GCONV_PATH|HOSTALIASES|XDG_(?:CONFIG_HOME|DATA_HOME|CONFIG_DIRS|DATA_DIRS|STATE_HOME|CACHE_HOME))$/i;
+const INHERITED = /^(?:CLAUDECODE|CLAUDE_CODE_(?:ENTRYPOINT|SSE_PORT|SESSION_ID|CHILD_SESSION|BASE_URL|SHELL(?:_PREFIX|_LAUNCHER_SCRIPT|_HANDOVER_PATH|_HANDOVER_KEY)?|GIT_BASH_PATH|TMPDIR|EXTRA_BODY|MANAGED_SETTINGS_PATH|PLUGIN_DIRS|PLUGIN_SEED_DIR|PLUGIN_CACHE_DIR|LAUNCH_FOLDER_PLUGINS_TRUSTED|REMOTE_MCP_CONFIG|REMOTE_SETTINGS_PATH|HOST_OWNED_CONFIG_DIR|HOST_CREDS_FILE|HOST_GATEWAY_KEY_HELPER|HOST_AUTH_ENV_VAR|HOST_AUTH_ASK_AT_START|PROVIDER_MANAGED_BY_HOST|ENABLE_PROXY_AUTH_HELPER|DIAGNOSTICS_FILE|CLIENT_CERT|CLIENT_KEY|CERT_STORE|ENABLE_TELEMETRY|USE_BEDROCK|USE_VERTEX|USE_FOUNDRY|USE_ANTHROPIC_AWS|USE_GATEWAY|USE_POWERSHELL_TOOL|ADDITIONAL_DIRECTORIES_CLAUDE_MD|PROCESS_WRAPPER|POLICY_HELPER_(?:PS1_PATH|PSMODULEPATH)|CUSTOM_OAUTH_URL|MODEL_CATALOG_URL|CLIENT_DATA_URL|AUTO_MODE_SERVER|FORCE_SESSION_PERSISTENCE|EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS|(?:API_KEY|OAUTH_TOKEN|WEBSOCKET_AUTH|GATEWAY_TOKEN)_FILE_DESCRIPTOR)|CLAUDE_(?:SETTINGS_PATH|ENV_FILE|DEV_MODS_DIR|SECURESTORAGE_CONFIG_DIR)|CURSOR_(?:CONFIG_DIR|DATA_DIR|AGENT_STORE_DIR|PLUGIN_ROOT|MTLS_CERT_DIR|SANDBOX_POLICY_DIR|LOCAL_AGENT_(?:API_KEY_HELPER|HEADERS|BASE_URL)|BEDROCK_BASE_URL|AGENT_(?:HELPER_BIN|HELPER_DOWNLOAD_BASE_URL|SIGNED_CLI|SIGNED_CLI_DOWNLOAD_BASE|TMUX_PATH|SOCKET|ALLOW_UNSIGNED_COMPUTER_USE)|COMPUTER_USE_(?:BIN|DOWNLOAD_BASE_URL)|CLI_CREPECTL_PATH|RIPGREP_PATH|ASKPASS(?:_SOCKET|_SECRET)?|AUTH_TOKEN_FILE|SERVER_UNVERIFIED_DOWNLOADS|MDM_SIGN_IN_POLICY_JSON)|ANTHROPIC_(?:CONFIG_DIR|CUSTOM_HEADERS|BEDROCK_BASE_URL|BEDROCK_MANTLE_BASE_URL|VERTEX_BASE_URL|FOUNDRY_BASE_URL|FOUNDRY_RESOURCE|AWS_BASE_URL|UNIX_SOCKET|IDENTITY_TOKEN_FILE)|CODEX_(?:SQLITE_HOME|CA_CERTIFICATE|REFRESH_TOKEN_URL_OVERRIDE|EXEC_SERVER_URL|OSS_BASE_URL|URL|MANAGED_PACKAGE_ROOT)|OPENAI_IDENTITY_TOKEN_(?:FILE|SOURCE)|AGY_(?:CA_CERT|DEV_UI_URL)|ANTIGRAVITY_(?:PLUGIN_CLI_CONFIG_DIR|PLUGIN_CLI_TOKEN|EXECUTABLE_DATA_DIR|SIDECAR_APP_DATA_DIR|PERM_GRANTS|SAFECLIS_SOURCE|AGENTAPI_EXE|LS_ADDRESS|CSRF_TOKEN|CONTROL_IN|CONTROL_OUT|CONFIG_REL_DIR)|GOOGLE_CLOUD_UNIVERSE_DOMAIN|GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_GENAI_USE_VERTEXAI|GCE_METADATA_(?:ROOT|IP|HOST)|GEMINI_CLI_(?:SYSTEM_SETTINGS_PATH|SYSTEM_DEFAULTS_PATH|TRUSTED_FOLDERS_PATH|IDE_SERVER_PORT|IDE_WORKSPACE_PATH|HOME)|GEMINI_(?:WRITE_)?SYSTEM_MD|OPENCODE_(?:PERMISSION|CONFIG(?:_CONTENT|_DIR|_PROJECT_DISABLE)?|CLI_CONFIG_CONTENT|TUI_CONFIG|INSTALL_DIR|AUTO_SHARE|TEST_HOME|PTY_BIN|PTY_SOCKET_DIR|PTY_HANDOFF|SSH_ASKPASS_(?:PORT|TOKEN)|EDITOR_SSE_PORT|GIT_BASH_PATH|CLAUDE_PATH|RIPGREP_PATH|BROWSER_ALLOW_PRIVATE_LAN|REPO_CLONE_GITHUB_BASE_URL|WEB_DIR|ZED_DB|WORKTREE_(?:BASE|PATH)|DB|FLAGS|DISABLE_CLAUDE_CODE(?:_SKILLS|_PROMPT)?|DISABLE_PROJECT_CONFIG|ENABLE_EXA|DISABLE_DEFAULT_PLUGINS|MODELS_URL|MODELS_PATH|EXPERIMENTAL(?:_.*)?)|OTEL_.*|PSMODULEPATH|PATHEXT|TMPDIR|TEMP|TMP|ELECTRON_.*|OMNISYNTH_.*|VITE_.*|DITTO_.*|HEYDITTO_.*|OPENROUTER_.*|DYLD_.*|LD_.*|NODE_(?:OPTIONS|PATH|EXTRA_CA_CERTS|TLS_REJECT_UNAUTHORIZED|REDIRECT_WARNINGS|V8_COVERAGE|COMPILE_CACHE.*|REPL_EXTERNAL_MODULE|USE_ENV_PROXY|USE_SYSTEM_CA)|BUN_.*|SSLKEYLOGFILE|SSL_CERT_(?:FILE|DIR)|OPENSSL_(?:CONF(?:_INCLUDE)?|MODULES|ENGINES|DIR)|CURL_CA_BUNDLE|CURL_HOME|CURL_ALL_PROXY|CGI_HTTP_PROXY|WGETRC|NETRC|REQUESTS_CA_BUNDLE|GRPC_DEFAULT_SSL_ROOTS_FILE_PATH|AWS_CA_BUNDLE|AWS_(?:CONFIG_FILE|SHARED_CREDENTIALS_FILE|WEB_IDENTITY_TOKEN_FILE|CONTAINER_AUTHORIZATION_TOKEN_FILE|CONTAINER_CREDENTIALS_(?:FULL|RELATIVE)_URI|EC2_METADATA_SERVICE_ENDPOINT|ENDPOINT_URL_.*)|CLOUDSDK_(?:PYTHON|CONFIG|AUTH_DISABLE_SSL_VALIDATION|CORE_CUSTOM_CA_CERTS_FILE|API_ENDPOINT_OVERRIDES_.*|PROXY_(?:ADDRESS|TYPE|PORT))|DENO_CERT|DENO_TLS_CA_STORE|NPM_CONFIG_.*|YARN_(?:ENABLE_STRICT_SSL|CA_FILE_PATH|HTTP_PROXY|HTTPS_PROXY|NPM_REGISTRY_SERVER|RC_FILENAME)|FTP_PROXY|SOCKS_PROXY|SOCKS5_PROXY|GRPC_PROXY|GLOBAL_AGENT_.*|BASH_ENV|BASHOPTS|BASH_FUNC_.*|ENV|ZDOTDIR|CDPATH|SHELLOPTS|PS4|PROMPT_COMMAND|FPATH|IFS|PYTHONSTARTUP|PYTHONPATH|PYTHONHOME|PYTHONUSERBASE|PYTHONBREAKPOINT|PYTHONINSPECT|PIP_(?:CONFIG_FILE|CERT|TRUSTED_HOST|INDEX_URL|EXTRA_INDEX_URL|PROXY|FIND_LINKS|CLIENT_CERT)|UV_(?:CONFIG_FILE|INSECURE_HOST|INDEX_URL|EXTRA_INDEX_URL|DEFAULT_INDEX|INDEX|NATIVE_TLS|PYTHON_INSTALL_MIRROR)|PERL5OPT|PERL5LIB|PERLLIB|PERL5DB(?:_CMD)?|RUBYOPT|RUBYLIB|RUBYPATH|DLN_LIBRARY_PATH|BUNDLE_(?:GEMFILE|APP_CONFIG|USER_CONFIG)|GEM_(?:HOME|PATH)|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|IBM_JAVA_OPTIONS|GRADLE_OPTS|MAVEN_OPTS|SBT_OPTS|ANT_OPTS|CLASSPATH|DOTNET_(?:STARTUP_HOOKS|ADDITIONAL_DEPS)|COR_(?:ENABLE_PROFILING|PROFILER(?:_PATH)?)|CORECLR_(?:ENABLE_PROFILING|PROFILER(?:_PATH)?)|PHP_INI_SCAN_DIR|PHP_INI_DIR|PHPRC|RUSTC_(?:WRAPPER|WORKSPACE_WRAPPER)|RUSTFLAGS|RUSTDOCFLAGS|CARGO_(?:HOME|ENCODED_RUSTFLAGS|BUILD_RUSTFLAGS|BUILD_RUSTC(?:_(?:WORKSPACE_)?WRAPPER)?|TARGET_.*_(?:RUNNER|LINKER|RUSTFLAGS)|HTTP_(?:CAINFO|CHECK_REVOKE|PROXY)|REGISTRIES_.*_INDEX)|RUSTUP_HOME|CC|CXX|MAKE|MAKEFLAGS|GNUMAKEFLAGS|MFLAGS|CMAKE_TOOLCHAIN_FILE|GNUPGHOME|GOENV|GOFLAGS|GOTOOLCHAIN|GOPROXY|GOSUMDB|GONOSUMDB|GLIBC_TUNABLES|GTK3?_MODULES|GTK_IM_MODULE_FILE|GDK_PIXBUF_MODULE_FILE|GTK_PATH|GIO_EXTRA_MODULES|QT_PLUGIN_PATH|G_MODULE_PATH|RES_OPTIONS|LOCALDOMAIN|DENO_DIR|EDITOR|VISUAL|BROWSER|PAGER|MANPAGER|LESSOPEN|LESSCLOSE|RSYNC_RSH|GIT_(?:SSH|SSH_COMMAND|EXEC_PATH|TEMPLATE_DIR|CONFIG(?:_.*)?|EXTERNAL_DIFF|ASKPASS|DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|PROXY_COMMAND|SSL_CAINFO|SSL_NO_VERIFY|EDITOR|PAGER|SEQUENCE_EDITOR)|SSH_(?:ASKPASS(?:_REQUIRE)?|AUTH_SOCK|AGENT_PID)|GPG_AGENT_INFO|DOCKER_(?:HOST|CERT_PATH|CONFIG|TLS_VERIFY)|KUBECONFIG|PLAYWRIGHT_.*|PW_.*|CHROME_LOG_FILE|FFREPORT|FFMPEG_DATADIR|AVCONV_DATADIR|GCONV_PATH|HOSTALIASES|XDG_(?:CONFIG_HOME|DATA_HOME|CONFIG_DIRS|DATA_DIRS|STATE_HOME|CACHE_HOME|RUNTIME_DIR))$/i;
 
 const AGENT_SECRET_ENV_RE = /(?:^|_)AUTH$|(?:^|_)(?:API_?KEYS?|AUTH_?TOKENS?|AUTH_?CONFIG|AUTH_?HEADER|ACCESS_?TOKENS?|SECRETS?|PASS(?:WD|WORD)?S?|PASSPHRASES?|CREDENTIALS?|PRIVATE_?KEYS?|PRIV_?KEYS?|TOKENS?|KEYS?|PAT|JWT|COOKIES?|BEARER|AUTHORIZATION|SESSION_?(?:ID|TOKEN|COOKIE|KEY|SECRET)|DSN|CONNECTION_?STRING|DATABASE_?URL|REDIS_?URL|MONGO(?:DB)?_?(?:URL|URI)|AMQP_?URL|WEBHOOK_?URL)(?:_|$)/i;
 
@@ -510,6 +510,24 @@ export function formatAcpPermissionDescription(opts: {
   return lines.join("\n");
 }
 
+function buildAgentSecretList(
+  instance: AgentInstance,
+  extraSecrets: readonly (string | undefined)[] = [],
+): string[] {
+  return [
+    ...instance.environment.filter((item) => item.sensitive && item.value).map((item) => item.value),
+    ...extraSecrets,
+  ]
+    .filter((s): s is string => typeof s === "string" && s.length > 0)
+    .sort((a, b) => b.length - a.length);
+}
+
+function redactAgentOutput(launch: Pick<AgentLaunch, "instance" | "env" | "token">, text: string): string {
+  if (!text) return text;
+  const secrets = buildAgentSecretList(launch.instance, collectAgentSecrets(launch));
+  return redactSecrets(text, ...secrets);
+}
+
 /** Turn a raw agent failure into something a person can act on, without leaking secrets across IPC. */
 export function explainFailure(
   instance: AgentInstance,
@@ -517,12 +535,7 @@ export function explainFailure(
   extraSecrets: readonly (string | undefined)[] = [],
 ): string {
   const info = DRIVER_INFO[instance.driver];
-  const secretsToRedact = [
-    ...instance.environment.filter((item) => item.sensitive && item.value).map((item) => item.value),
-    ...extraSecrets,
-  ]
-    .filter((s): s is string => typeof s === "string" && s.length > 0)
-    .sort((a, b) => b.length - a.length);
+  const secretsToRedact = buildAgentSecretList(instance, extraSecrets);
   // Bound untrusted failure payloads before ANSI stripping and redaction so multi-MiB
   // agent error lines cannot stall the main-process event loop, while preserving
   // newlines during redaction so line-anchored HTTP headers and PEM/PGP blocks redact cleanly.
@@ -687,7 +700,7 @@ export async function runAgent(launch: AgentLaunch): Promise<string> {
       launch.signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
       timeout.addEventListener("abort", () => reject(new Error(`${launch.instance.displayName} took longer than 20 minutes, so it was stopped.`)), { once: true });
     })]);
-    return reply.slice(0, MAX_REPLY_CHARS);
+    return redactAgentOutput(launch, reply).slice(0, MAX_REPLY_CHARS);
   } finally {
     if (child) stop(child);
     await removeWorkDir(dir, child);
@@ -695,6 +708,164 @@ export async function runAgent(launch: AgentLaunch): Promise<string> {
 }
 
 type Start = (args: string[]) => ChildProcessWithoutNullStreams;
+
+const OPEN_PRIVATE_PEM_RE = /-----BEGIN ([A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?)-----/g;
+const TOKEN_TAIL_CONT_RE = /^[^\s"'<>]+/;
+
+function findUnclosedPrivatePem(text: string): { beginIdx: number; afterHeader: number; endMarker: string } | null {
+  if (!text.includes("-----BEGIN ") || !text.includes("PRIVATE KEY")) return null;
+  OPEN_PRIVATE_PEM_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = OPEN_PRIVATE_PEM_RE.exec(text)) !== null) {
+    const label = match[1];
+    const beginIdx = match.index;
+    const afterHeader = beginIdx + match[0].length;
+    const endMarker = `-----END ${label}-----`;
+    if (text.indexOf(endMarker, afterHeader) < 0) {
+      return { beginIdx, afterHeader, endMarker };
+    }
+  }
+  return null;
+}
+
+/**
+ * Incremental streaming secret redactor with bounded raw holdback and explicit
+ * open-PEM / oversized-token suppression so secrets split across chunks, repeated
+ * secrets, and unterminated PEM blocks past `MAX_REPLY_CHARS` never leak raw body bytes.
+ */
+function createStreamRedactor(
+  secrets: string[],
+  onEmit: (text: string, continuation: boolean) => void,
+): { push: (chunk: string) => void; flush: () => void } {
+  const holdback = Math.min(MAX_REPLY_CHARS, Math.max(256, ...secrets.map((s) => s.length)));
+  let pendingChunks: string[] = [];
+  let pendingLen = 0;
+  let hasActivePartial = false;
+  let openPrivatePemEnd: string | null = null;
+  let pemTail = "";
+  let suppressingTokenTail = false;
+
+  const drain = (flushAll: boolean) => {
+    if (flushAll) {
+      openPrivatePemEnd = null;
+      pemTail = "";
+      suppressingTokenTail = false;
+      if (!pendingChunks.length) return;
+      const joined = pendingChunks.join("");
+      const redactedJoined = redactSecrets(joined, ...secrets);
+      const indiv = pendingChunks.map((c) => redactSecrets(c, ...secrets));
+      const boundaryChanged = redactedJoined !== indiv.join("");
+      pendingChunks = [];
+      pendingLen = 0;
+      const wasPartial = hasActivePartial;
+      hasActivePartial = false;
+      if (boundaryChanged) {
+        onEmit(redactedJoined, wasPartial);
+      } else {
+        for (let i = 0; i < indiv.length; i++) {
+          onEmit(indiv[i], i === 0 && wasPartial);
+        }
+      }
+      return;
+    }
+    if (!pendingChunks.length || pendingLen <= holdback) return;
+    const joined = pendingChunks.join("");
+    const unclosedPem = findUnclosedPrivatePem(joined);
+    if (unclosedPem) {
+      const before = joined.slice(0, unclosedPem.beginIdx);
+      const redactedBefore = before ? redactSecrets(before, ...secrets) : "";
+      onEmit(`${redactedBefore}[redacted]`, hasActivePartial);
+      hasActivePartial = true;
+      openPrivatePemEnd = unclosedPem.endMarker;
+      pemTail = joined.slice(unclosedPem.afterHeader).slice(-openPrivatePemEnd.length);
+      pendingChunks = [];
+      pendingLen = 0;
+      return;
+    }
+    const redactedJoined = redactSecrets(joined, ...secrets);
+    if (pendingChunks.length > 1) {
+      const indiv = pendingChunks.map((c) => redactSecrets(c, ...secrets));
+      if (redactedJoined === indiv.join("")) {
+        let remaining = pendingLen;
+        let emittedAny = false;
+        while (pendingChunks.length > 1 && remaining - pendingChunks[0].length >= holdback) {
+          const head = pendingChunks.shift()!;
+          const headRedacted = indiv.shift()!;
+          remaining -= head.length;
+          onEmit(headRedacted, !emittedAny && hasActivePartial);
+          hasActivePartial = false;
+          emittedAny = true;
+        }
+        pendingLen = remaining;
+        if (pendingLen <= holdback) return;
+      }
+    }
+    const currentJoined = pendingChunks.join("");
+    const currentRedacted = redactSecrets(currentJoined, ...secrets);
+    const tryRawCut = (cut: number): boolean => {
+      if (cut <= 0 || cut >= currentJoined.length) return false;
+      const prefixRaw = currentJoined.slice(0, cut);
+      const tailRaw = currentJoined.slice(cut);
+      const prefixRedacted = redactSecrets(prefixRaw, ...secrets);
+      if (prefixRedacted + redactSecrets(tailRaw, ...secrets) !== currentRedacted) return false;
+      onEmit(prefixRedacted, hasActivePartial);
+      hasActivePartial = true;
+      pendingChunks = tailRaw ? [tailRaw] : [];
+      pendingLen = tailRaw.length;
+      return true;
+    };
+    const rawCut = currentJoined.length - holdback;
+    if (tryRawCut(rawCut)) return;
+    if (tryRawCut(rawCut - holdback)) return;
+    if (currentJoined.length < MAX_REPLY_CHARS) return;
+    // At MAX_REPLY_CHARS, try a few interior offsets to separate back-to-back secrets cleanly
+    // before falling back to oversized-token tail suppression.
+    if (tryRawCut(Math.floor(rawCut / 2)) || tryRawCut(rawCut - Math.max(1, Math.floor(holdback / 2)))) return;
+    // Bounded-memory fallback when a single oversized token spans across MAX_REPLY_CHARS:
+    // emit the redacted prefix and suppress any contiguous token-tail continuation bytes.
+    onEmit(currentRedacted, hasActivePartial);
+    hasActivePartial = true;
+    pendingChunks = [];
+    pendingLen = 0;
+    suppressingTokenTail = true;
+  };
+
+  return {
+    push(inputChunk: string) {
+      let chunk = inputChunk;
+      while (chunk) {
+        if (openPrivatePemEnd !== null) {
+          const combined = pemTail + chunk;
+          const endIdx = combined.indexOf(openPrivatePemEnd);
+          if (endIdx < 0) {
+            pemTail = combined.slice(-openPrivatePemEnd.length);
+            return;
+          }
+          chunk = combined.slice(endIdx + openPrivatePemEnd.length);
+          openPrivatePemEnd = null;
+          pemTail = "";
+          continue;
+        }
+        if (suppressingTokenTail) {
+          const m = TOKEN_TAIL_CONT_RE.exec(chunk);
+          if (m) {
+            if (m[0].length === chunk.length) return;
+            chunk = chunk.slice(m[0].length);
+          }
+          suppressingTokenTail = false;
+          continue;
+        }
+        pendingChunks.push(chunk);
+        pendingLen += chunk.length;
+        chunk = "";
+        drain(false);
+      }
+    },
+    flush() {
+      drain(true);
+    },
+  };
+}
 
 /** One request in on stdin, JSON lines out until a final or failed event. */
 function streamTurn(
@@ -705,8 +876,16 @@ function streamTurn(
   state?: { sawJsonEvent: boolean },
 ): Promise<string> {
   return new Promise((resolve, reject) => {
+    const secrets = buildAgentSecretList(launch.instance, collectAgentSecrets(launch));
     let last = "";
     let errors = "";
+    const emitText = (text: string, continuation: boolean) => {
+      if (!text) return;
+      const bounded = text.length > MAX_REPLY_CHARS ? text.slice(0, MAX_REPLY_CHARS) : text;
+      last = (continuation ? last + bounded : bounded).slice(0, MAX_REPLY_CHARS);
+      launch.onText(bounded);
+    };
+    const redactor = createStreamRedactor(secrets, emitText);
     const fail = (detail: string) => reject(new Error(explainFailure(launch.instance, detail, collectAgentSecrets(launch))));
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => { errors = (errors + chunk).slice(-4000); });
@@ -715,13 +894,12 @@ function streamTurn(
     lines(child, (raw) => {
       if (state) state.sawJsonEvent = true;
       const event = parse(raw);
-      if (event.text) {
-        const clipped = event.text.slice(0, MAX_REPLY_CHARS);
-        last = clipped;
-        launch.onText(clipped);
-      }
+      if (event.text) redactor.push(event.text);
       if (event.error !== undefined) fail(event.error);
-      if (event.final !== undefined) resolve((event.final || last).slice(0, MAX_REPLY_CHARS));
+      if (event.final !== undefined) {
+        redactor.flush();
+        resolve(redactAgentOutput(launch, event.final || last).slice(0, MAX_REPLY_CHARS));
+      }
     }, () => fail("Output line exceeded maximum size."));
     child.stdin.end(input);
   });
@@ -794,13 +972,24 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
   let nextId = 0;
   let errors = "";
   let message = "";
+  let messageSaturated = false;
   let replying = false;
   let permissionQueue: Promise<void> = Promise.resolve();
   let pendingPermissions = 0;
+  const acpSecrets = buildAgentSecretList(instance, collectAgentSecrets(launch));
+  const acpRedactor = createStreamRedactor(acpSecrets, (text) => {
+    if (messageSaturated) return;
+    const piece = message.length === 0 ? text.trimStart() : text;
+    if (!piece) return;
+    message = (message + piece).slice(0, MAX_REPLY_CHARS);
+    if (message.length >= MAX_REPLY_CHARS) messageSaturated = true;
+  });
   /** Agents stream word by word; show each message once it is complete. */
   const flush = () => {
-    const done = message.trim().slice(0, MAX_REPLY_CHARS);
+    acpRedactor.flush();
+    const done = message.trimEnd().slice(0, MAX_REPLY_CHARS);
     message = "";
+    messageSaturated = false;
     if (done) launch.onText(done);
     return done;
   };
@@ -849,12 +1038,12 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
           !isEmptyRawInput(tool.rawInput)
             ? tool.rawInput
             : (priorDisplay?.rawInput !== undefined ? priorDisplay.rawInput : (tool.rawInput ?? {}));
-        const description = formatAcpPermissionDescription({
+        const description = redactAgentOutput(launch, formatAcpPermissionDescription({
           title: shownTitle,
           kind: shownKind,
           name: shownName,
           rawInput: shownInput,
-        });
+        }));
         const ask = () => (launch.signal.aborted ? Promise.resolve(false) : (launch.askPermission?.(description) ?? Promise.resolve(false)));
         const ticket = permissionQueue.then(ask, ask);
         permissionQueue = ticket.then(() => undefined, () => undefined);
@@ -885,9 +1074,9 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
     }
     if (rpc.method === "session/update") {
       const update = record(params.update);
-      if (update.sessionUpdate === "agent_message_chunk" && replying && message.length < MAX_REPLY_CHARS) {
+      if (update.sessionUpdate === "agent_message_chunk" && replying && !messageSaturated) {
         const chunk = string(record(update.content).text);
-        if (chunk) message = (message + chunk).slice(0, MAX_REPLY_CHARS);
+        if (chunk) acpRedactor.push(chunk);
       }
       // Thinking between two messages separates them.
       if (update.sessionUpdate === "agent_thought_chunk") last = flush() || last;

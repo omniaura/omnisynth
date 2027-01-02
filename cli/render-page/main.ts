@@ -1196,9 +1196,14 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
   evalActive = true;
   evalExecutionActive = true;
   try {
+    installTimeSpanBudgetGuard();
     recording = true;
+    const prevEvalSingleCap = activeSingleSpanCap;
+    const prevEvalSpanBudget = activeSpanBudget;
     const prevEvalOpBudget = activeOpBudget;
     const prevEvalBudgetErr = activeBudgetError;
+    activeSingleSpanCap = MAX_DEFAULT_SPAN_CYCLES;
+    activeSpanBudget = 65_536;
     activeOpBudget = 250_000;
     activeBudgetError = null;
     let pattern: StrudelPattern;
@@ -1207,6 +1212,8 @@ async function evaluateCode(code: string, cpsOverride?: number): Promise<{ patte
       ({ pattern } = (await core.evaluate(code, transpilerModule.transpiler)) as { pattern: StrudelPattern });
       if (activeBudgetError) throw activeBudgetError;
     } finally {
+      activeSingleSpanCap = prevEvalSingleCap;
+      activeSpanBudget = prevEvalSpanBudget;
       activeOpBudget = prevEvalOpBudget;
       activeBudgetError = prevEvalBudgetErr;
       recording = false;

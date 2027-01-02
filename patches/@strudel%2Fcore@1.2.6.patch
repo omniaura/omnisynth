@@ -1,8 +1,11 @@
 diff --git a/node_modules/@strudel/core/.bun-tag-3699905333e09a3d b/.bun-tag-3699905333e09a3d
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/node_modules/@strudel/core/.bun-tag-a7280c67a264de55 b/.bun-tag-a7280c67a264de55
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
 diff --git a/dist/index.mjs b/dist/index.mjs
-index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac63b28476 100644
+index 345c62f69fe8f3089565d18ad96d33623dc458bb..5e20132520c89ad4b30c3104eb0721ff385e9a1e 100644
 --- a/dist/index.mjs
 +++ b/dist/index.mjs
 @@ -74,7 +74,21 @@ const nh = (t, e) => bt(Math.round(sn(t ?? 0, 0)), e), sh = (t) => {
@@ -37,7 +40,29 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
        if (n.sam().equals(r)) {
          e.push(new B(n, this.end));
          break;
-@@ -560,6 +576,23 @@ let Ct, J = !0;
+@@ -511,13 +527,18 @@ function Tn(t, e, n) {
+ }
+ w((t, e) => t * e);
+ w((t, e) => e.map(t));
++const MAX_DRAWLINE_CHARS = 4096, MAX_DRAWLINE_SLOTS = 4096, MAX_DRAWLINE_CYCLES = 64, MAX_DRAWLINE_LINES = 64;
+ function Cn(t, e = 60) {
++  const maxChars = Math.min(Math.max(0, Math.floor(Number(e) || 0)), MAX_DRAWLINE_CHARS);
+   let n = 0, s = m(0), r = [""], o = "";
+-  for (; r[0].length < e; ) {
+-    const i = t.queryArc(n, n + 1), a = i.filter((h) => h.hasOnset()).map((h) => h.duration), u = Sn(...a), p = u.inverse();
++  for (; r[0].length < maxChars && n < MAX_DRAWLINE_CYCLES; ) {
++    const i = t.queryArc(n, n + 1), a = i.filter((h) => h.hasOnset()).map((h) => h.duration), u = a.length > 0 ? Sn(...a) : m(1), p = Number(u.inverse().valueOf());
++    if (!Number.isFinite(p) || p <= 0 || p > MAX_DRAWLINE_SLOTS)
++      throw new RangeError(`drawLine slot count (${p}) exceeds maximum ${MAX_DRAWLINE_SLOTS}.`);
+     r = r.map((h) => h + "|"), o += "|";
+     for (let h = 0; h < p; h++) {
+-      const [y, g] = [s, s.add(u)], v = i.filter((O) => O.whole.begin.lte(y) && O.whole.end.gte(g)), _ = v.length - r.length;
++      if (r[0].length >= maxChars) break;
++      const [y, g] = [s, s.add(u)], vAll = i.filter((O) => O.whole && O.whole.begin.lte(y) && O.whole.end.gte(g)), v = vAll.length > MAX_DRAWLINE_LINES ? vAll.slice(0, MAX_DRAWLINE_LINES) : vAll, _ = v.length - r.length;
+       _ > 0 && (r = r.concat(Array(_).fill(o))), r = r.map((O, A) => {
+         const I = v[A];
+         if (I) {
+@@ -560,6 +581,23 @@ let Ct, J = !0;
  const dh = function(t) {
    J = !!t;
  }, mh = (t) => Ct = t;
@@ -61,18 +86,193 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
  class f {
    /**
     * Create a pattern. As an end user, you will most likely not create a Pattern directly.
-@@ -568,7 +601,9 @@ class f {
+@@ -568,7 +606,16 @@ class f {
     * @noAutocomplete
     */
    constructor(e, n = void 0) {
 -    this.query = e, this._Pattern = !0, this._steps = n;
 +    this.query = typeof e === "function" ? function guardedPatternQuery(s) {
-+      return consumePatternQueryBudget(1), e.call(this, s);
++      consumePatternQueryBudget(1);
++      const haps = e.call(this, s);
++      if (Array.isArray(haps) && haps.length > 0) {
++        if (haps.length > MAX_STRUDEL_STACK_HAPS)
++          throw new RangeError(`Pattern query output exceeds maximum ${MAX_STRUDEL_STACK_HAPS} events.`);
++        consumePatternQueryBudget(haps.length);
++      }
++      return haps;
 +    } : e, this._Pattern = !0, this._steps = n;
    }
    get _steps() {
      return this.__steps;
-@@ -815,10 +850,14 @@ class f {
+@@ -622,19 +669,18 @@ class f {
+    */
+   appWhole(e, n) {
+     const s = this, r = function(o) {
+-      const i = s.query(o), a = n.query(o), u = function(p, h) {
+-        const y = p.part.intersection(h.part);
+-        if (y != null)
+-          return new S(
+-            e(p.whole, h.whole),
+-            y,
+-            p.value(h.value),
+-            h.combineContext(p)
+-          );
+-      };
+-      return G(
+-        i.map((p) => lt(a.map((h) => u(p, h))))
+-      );
++      const i = s.query(o), a = n.query(o), out = [];
++      for (const p of i) {
++        for (const h of a) {
++          consumePatternQueryBudget(1);
++          const y = p.part.intersection(h.part);
++          if (y == null) continue;
++          if (out.length >= MAX_STRUDEL_STACK_HAPS)
++            throw new RangeError(`Pattern query output exceeds maximum ${MAX_STRUDEL_STACK_HAPS} events.`);
++          out.push(new S(e(p.whole, h.whole), y, p.value(h.value), h.combineContext(p)));
++        }
++      }
++      return out;
+     };
+     return new f(r);
+   }
+@@ -673,8 +719,11 @@ class f {
+       for (const a of n.query(o)) {
+         const u = e.query(o.setSpan(a.wholeOrPart()));
+         for (const p of u) {
++          consumePatternQueryBudget(1);
+           const h = a.whole, y = a.part.intersection(p.part);
+           if (y) {
++            if (i.length >= MAX_STRUDEL_STACK_HAPS)
++              throw new RangeError(`Pattern query output exceeds maximum ${MAX_STRUDEL_STACK_HAPS} events.`);
+             const g = a.value(p.value), v = p.combineContext(a), _ = new S(h, y, g, v);
+             i.push(_);
+           }
+@@ -698,8 +747,11 @@ class f {
+       for (const a of e.query(o)) {
+         const u = n.query(o.setSpan(a.wholeOrPart()));
+         for (const p of u) {
++          consumePatternQueryBudget(1);
+           const h = a.whole, y = p.part.intersection(a.part);
+           if (y) {
++            if (i.length >= MAX_STRUDEL_STACK_HAPS)
++              throw new RangeError(`Pattern query output exceeds maximum ${MAX_STRUDEL_STACK_HAPS} events.`);
+             const g = p.value(a.value), v = a.combineContext(p), _ = new S(h, y, g, v);
+             i.push(_);
+           }
+@@ -711,19 +763,28 @@ class f {
+   }
+   bindWhole(e, n) {
+     const s = this, r = function(o) {
+-      const i = function(u, p) {
+-        return new S(
+-          e(u.whole, p.whole),
+-          p.part,
+-          p.value,
+-          Object.assign({}, u.context, p.context, {
+-            locations: (u.context.locations || []).concat(p.context.locations || [])
+-          })
+-        );
+-      }, a = function(u) {
+-        return n(u.value).query(o.setSpan(u.part)).map((p) => i(u, p));
+-      };
+-      return G(s.query(o).map((u) => a(u)));
++      const out = [], outerHaps = s.query(o);
++      for (const u of outerHaps) {
++        const innerHaps = n(u.value).query(o.setSpan(u.part));
++        if (Array.isArray(innerHaps) && innerHaps.length > 0) {
++          if (out.length + innerHaps.length > MAX_STRUDEL_STACK_HAPS)
++            throw new RangeError(`Pattern query output exceeds maximum ${MAX_STRUDEL_STACK_HAPS} events.`);
++          consumePatternQueryBudget(innerHaps.length);
++          for (const p of innerHaps) {
++            out.push(new S(
++              e(u.whole, p.whole),
++              p.part,
++              p.value,
++              Object.assign({}, u.context, p.context, {
++                locations: (u.context.locations || []).concat(p.context.locations || [])
++              })
++            ));
++          }
++        } else {
++          consumePatternQueryBudget(1);
++        }
++      }
++      return out;
+     };
+     return new f(r);
+   }
+@@ -752,14 +813,25 @@ class f {
+   // Flatterns patterns of patterns, by retriggering/resetting inner patterns at onsets of outer pattern haps
+   resetJoin(e = !1) {
+     const n = this;
+-    return new f((s) => n.discreteOnly().query(s).map((r) => r.value.late(e ? r.whole.begin : r.whole.begin.cyclePos()).query(s).map(
+-      (o) => new S(
+-        // Supports continuous haps in the inner pattern
+-        o.whole ? o.whole.intersection(r.whole) : void 0,
+-        o.part.intersection(r.part),
+-        o.value
+-      ).setContext(r.combineContext(o))
+-    ).filter((o) => o.part)).flat());
++    return new f((s) => {
++      const out = [], outerHaps = n.discreteOnly().query(s);
++      for (const r of outerHaps) {
++        const innerHaps = r.value.late(e ? r.whole.begin : r.whole.begin.cyclePos()).query(s);
++        for (const o of innerHaps) {
++          consumePatternQueryBudget(1);
++          const part = o.part.intersection(r.part);
++          if (!part) continue;
++          if (out.length >= MAX_STRUDEL_STACK_HAPS)
++            throw new RangeError(`Pattern query output exceeds maximum ${MAX_STRUDEL_STACK_HAPS} events.`);
++          out.push(new S(
++            o.whole ? o.whole.intersection(r.whole) : void 0,
++            part,
++            o.value
++          ).setContext(r.combineContext(o)));
++        }
++      }
++      return out;
++    });
+   }
+   restartJoin() {
+     return this.resetJoin(!0);
+@@ -770,22 +842,24 @@ class f {
+   squeezeJoin() {
+     const e = this;
+     function n(s) {
+-      const r = e.discreteOnly().query(s);
+-      function o(a) {
++      const r = e.discreteOnly().query(s), out = [];
++      for (const a of r) {
+         const p = a.value._focusSpan(a.wholeOrPart()).query(s.setSpan(a.part));
+-        function h(y, g) {
++        for (const y of p) {
++          consumePatternQueryBudget(1);
+           let v;
+-          if (g.whole && y.whole && (v = g.whole.intersection(y.whole), !v))
+-            return;
+-          const _ = g.part.intersection(y.part);
++          if (y.whole && a.whole && (v = y.whole.intersection(a.whole), !v))
++            continue;
++          const _ = y.part.intersection(a.part);
+           if (!_)
+-            return;
+-          const O = g.combineContext(y);
+-          return new S(v, _, g.value, O);
++            continue;
++          if (out.length >= MAX_STRUDEL_STACK_HAPS)
++            throw new RangeError(`Pattern query output exceeds maximum ${MAX_STRUDEL_STACK_HAPS} events.`);
++          const O = y.combineContext(a);
++          out.push(new S(v, _, y.value, O));
+         }
+-        return p.map((y) => h(a, y));
+       }
+-      return G(r.map(o)).filter((a) => a);
++      return out;
+     }
+     return new f(n);
+   }
+@@ -815,10 +889,14 @@ class f {
     * @noAutocomplete
     */
    queryArc(e, n, s = {}) {
@@ -87,7 +287,67 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
      }
    }
    /**
-@@ -1381,7 +1420,19 @@ function En(t) {
+@@ -1003,20 +1081,24 @@ class f {
+    */
+   defragmentHaps() {
+     return this.discreteOnly().withHaps((n) => {
++      if (n.length > MAX_STRUDEL_COMBINATOR_STEPS)
++        throw new RangeError(`defragmentHaps input (${n.length}) exceeds maximum ${MAX_STRUDEL_COMBINATOR_STEPS}.`);
++      const serialized = n.map((h) => JSON.stringify(h.value));
+       const s = [];
+       for (var r = 0; r < n.length; ++r) {
++        const p = serialized[r];
+         for (var o = !0, i = n[r]; o; ) {
+-          const p = JSON.stringify(n[r].value);
+           for (var a = !1, u = r + 1; u < n.length; u++) {
++            consumePatternQueryBudget(1);
+             const h = n[u];
+             if (i.whole.equals(h.whole)) {
+               if (i.part.begin.eq(h.part.end)) {
+-                if (p === JSON.stringify(h.value)) {
+-                  i = new S(i.whole, new B(h.part.begin, i.part.end), i.value), n.splice(u, 1), a = !0;
++                if (p === serialized[u]) {
++                  i = new S(i.whole, new B(h.part.begin, i.part.end), i.value), n.splice(u, 1), serialized.splice(u, 1), a = !0;
+                   break;
+                 }
+-              } else if (h.part.begin.eq(i.part.end) && p == JSON.stringify(h.value)) {
+-                i = new S(i.whole, new B(i.part.begin, h.part.end), i.value), n.splice(u, 1), a = !0;
++              } else if (h.part.begin.eq(i.part.end) && p == serialized[u]) {
++                i = new S(i.whole, new B(i.part.begin, h.part.end), i.value), n.splice(u, 1), serialized.splice(u, 1), a = !0;
+                 break;
+               }
+             }
+@@ -1225,14 +1307,27 @@ class f {
+ function zn(t, e) {
+   let n = [];
+   return e.forEach((s) => {
+-    const r = n.findIndex(([o]) => t(s, o));
++    const r = n.findIndex(([o]) => (consumePatternQueryBudget(1), t(s, o)));
+     r === -1 ? n.push([s]) : n[r].push(s);
+   }), n;
+ }
++function fractionSpanKey(f) {
++  return f && typeof f == "object" && "s" in f && "n" in f && "d" in f ? `${f.s}:${f.n}/${f.d}` : String(f);
++}
++function groupCongruentHaps(t) {
++  const buckets = new Map(), groups = [];
++  for (let i = 0; i < t.length; i++) {
++    consumePatternQueryBudget(1);
++    const hap = t[i], key = hap.whole == null ? "null" : `${fractionSpanKey(hap.whole.begin)}-${fractionSpanKey(hap.whole.end)}`;
++    let bucket = buckets.get(key);
++    bucket ? bucket.push(hap) : (bucket = [hap], buckets.set(key, bucket), groups.push(bucket));
++  }
++  return groups;
++}
+ const Mn = (t, e) => t.spanEquals(e);
+ f.prototype.collect = function() {
+   return this.withHaps(
+-    (t) => zn(Mn, t).map((e) => new S(e[0].whole, e[0].part, e, {}))
++    (t) => groupCongruentHaps(t).map((e) => new S(e[0].whole, e[0].part, e, {}))
+   );
+ };
+ const yh = l("arpWith", (t, e) => e.collect().fmap((n) => d(t(n))).innerJoin().withHap((n) => new S(n.whole, n.part, n.value.value, n.combineContext(n.value)))), wh = l(
+@@ -1381,7 +1476,19 @@ function En(t) {
  }
  function z(...t) {
    t = t.map((s) => Array.isArray(s) ? Q(...s) : d(s));
@@ -108,7 +368,7 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
    return J && (n._steps = Y(...t.map((s) => s._steps))), n;
  }
  function Et(t, e) {
-@@ -1585,10 +1636,12 @@ const od = l("round", function(t) {
+@@ -1585,10 +1692,12 @@ const od = l("round", function(t) {
  }), Bd = l("outside", function(t, e, n) {
    return e(n._fast(t))._slow(t);
  }), Od = l("lastOf", function(t, e, n) {
@@ -123,7 +383,7 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
    return s.unshift(e(n)), fe(...s);
  }), Pd = l("apply", function(t, e) {
    return t(e);
-@@ -1687,25 +1740,41 @@ const Zd = l(
+@@ -1687,25 +1796,41 @@ const Zd = l(
  }), { echoWith: sm, echowith: rm, stutWith: om, stutwith: cm } = l(
    ["echoWith", "echowith", "stutWith", "stutwith"],
    function(t, e, n, s) {
@@ -172,7 +432,7 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
      ..._t(0, t.sub(1)).map(
        (s) => n ? e.late(m(s).div(t)) : e.early(m(s).div(t))
      )
-@@ -1735,10 +1804,11 @@ const Zd = l(
+@@ -1735,10 +1860,11 @@ const Zd = l(
    !0,
    !0
  ), Jt = function(t, e, n, s = !1, r = !1) {
@@ -187,7 +447,7 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
  }, { chunk: mm, slowchunk: ym, slowChunk: wm } = l(
    ["chunk", "slowchunk", "slowChunk"],
    function(t, e, n) {
-@@ -1761,10 +1831,12 @@ const Zd = l(
+@@ -1761,10 +1887,12 @@ const Zd = l(
    !0,
    !0
  ), { chunkinto: km, chunkInto: qm } = l(["chunkinto", "chunkInto"], function(t, e, n) {
@@ -202,7 +462,7 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
      e
    );
  }), Tm = l(
-@@ -1877,7 +1949,18 @@ function $(...t) {
+@@ -1877,7 +2005,18 @@ function $(...t) {
  }
  function Dn(...t) {
    t = t.map((r) => Array.isArray(r) ? r.map(d) : [d(r)]);
@@ -222,7 +482,7 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
    let n = [];
    for (let r = 0; r < e; ++r)
      n.push(...t.map((o) => o.length == 0 ? q : o[r % o.length]));
-@@ -1905,15 +1988,18 @@ const Gn = et("take", function(t, e) {
+@@ -1905,15 +2044,18 @@ const Gn = et("take", function(t, e) {
  });
  f.prototype.shrinklist = function(t) {
    const e = this;
@@ -245,7 +505,7 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
        const u = i.mul(a);
        if (u.gt(1))
          break;
-@@ -1922,7 +2008,7 @@ f.prototype.shrinklist = function(t) {
+@@ -1922,7 +2064,7 @@ f.prototype.shrinklist = function(t) {
    } else {
      n = m(0).sub(n);
      const i = m(1).div(e._steps).mul(n);
@@ -254,7 +514,7 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
        const u = m(1).sub(i.mul(a));
        if (u.lt(0))
          break;
-@@ -1959,6 +2045,9 @@ const Yn = (t, e) => e.shrinklist(t), Zn = l(
+@@ -1959,6 +2101,9 @@ const Yn = (t, e) => e.shrinklist(t), Zn = l(
    return t.tour(...e);
  };
  f.prototype.tour = function(...t) {
@@ -264,7 +524,7 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
    return $(
      ...[].concat(
        ...t.map((e, n) => [...t.slice(0, t.length - n), this, ...t.slice(t.length - n)]),
-@@ -1994,7 +2083,9 @@ f.prototype.s_zip = f.prototype.zip;
+@@ -1994,7 +2139,9 @@ f.prototype.s_zip = f.prototype.zip;
  const Um = Vn;
  f.prototype.steps = f.prototype.pace;
  const Xm = l("chop", function(t, e) {
@@ -275,7 +535,7 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
      if ("begin" in i && "end" in i && i.begin !== void 0 && i.end !== void 0) {
        const u = i.end - i.begin;
        a = { begin: i.begin + a.begin * u, end: i.begin + a.end * u };
-@@ -2003,10 +2094,12 @@ const Xm = l("chop", function(t, e) {
+@@ -2003,10 +2150,12 @@ const Xm = l("chop", function(t, e) {
    }, o = function(i) {
      return Q(s.map((a) => r(i, a)));
    };
@@ -291,7 +551,7 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
  }), he = function(t, e, n = 0.5) {
    return e.speed(1 / t * n).unit("c").slow(t);
  }, ss = l(
-@@ -2927,7 +3020,10 @@ const sf = (t) => C({}).bmod(t), { transient: rf } = c(["transient", "transsusta
+@@ -2927,7 +3076,10 @@ const sf = (t) => C({}).bmod(t), { transient: rf } = c(["transient", "transsusta
    const [n, s] = t;
    return Math.min(n, s) <= 1 ? [t, e] : we(...n > s ? lf(t, e) : pf(t, e));
  }, ge = function(t, e) {
@@ -303,7 +563,7 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
    return n ? u.map((p) => 1 - p) : u;
  }, kt = function(t, e, n) {
    const s = ge(t, e);
-@@ -2950,8 +3046,10 @@ const sf = (t) => C({}).bmod(t), { transient: rf } = c(["transient", "transsusta
+@@ -2950,8 +3102,10 @@ const sf = (t) => C({}).bmod(t), { transient: rf } = c(["transient", "transsusta
  }), Sy = l(["euclidLegatoRot"], function(t, e, n, s) {
    return be(t, e, n, s);
  }), { euclidish: Ay, eish: Ty } = l(["euclidish", "eish"], function(t, e, n, s) {
@@ -316,7 +576,7 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
  });
  function ff(t, e, n = 0.05, s = 0.1, r = 0.1, o = globalThis.setInterval, i = globalThis.clearInterval, a = !0) {
    let u = 0, p = 0, h = 10 ** 4, y = 0.01;
-@@ -3360,20 +3458,22 @@ const nw = j(() => Wt), sw = j(() => Wt), rw = j(() => Ft), ow = j(() => Ft), Cf
+@@ -3360,20 +3514,22 @@ const nw = j(() => Wt), sw = j(() => Wt), rw = j(() => Ft), ow = j(() => Ft), Cf
    let o = s ^ Math.imul(r ^ 2246822507, 3266489909);
    return o ^= Math.imul(e ^ 2135587861, 2654435769), o ^= Math.imul(n ^ 374761393, 668265261), o >>> 0;
  }, ne = (t, e = 0, n = 0) => Cf(Bf(t, e, n)) / 4294967296, Of = (t, e, n = 0) => {
@@ -344,7 +604,7 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
      n.push(se(t)), t = Ce(t);
    return n;
  }, Ef = (t, e) => Pf(Mf(t), e);
-@@ -3389,16 +3489,26 @@ const K = (t, e = 1, n = 0) => xe === "legacy" ? Ef(t + n, e) : Of(t, e, n), cw
+@@ -3389,16 +3545,26 @@ const K = (t, e = 1, n = 0) => xe === "legacy" ? Ef(t + n, e) : Of(t, e, n), cw
    const e = d(t).log2(0).floor().add(1);
    return $f(t, e);
  }, $f = (t, e = 16) => d(t).withValue((n) => (s) => {
@@ -378,7 +638,7 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
  }, lw = l("shuffle", (t, e) => Be(Nf(t), t, e)), pw = l("scramble", (t, e) => Be(ze(t)._segment(t), t, e)), Lf = (t, e) => new f((n) => {
    let { randSeed: s, ...r } = n.controls;
    return s = t(s), e.query(n.setControls({ ...r, randSeed: s }));
-@@ -4248,6 +4358,7 @@ export {
+@@ -4248,6 +4414,7 @@ export {
    qf as setIsStarted,
    vf as setPattern,
    mh as setStringParser,
@@ -386,6 +646,56 @@ index 345c62f69fe8f3089565d18ad96d33623dc458bb..c9a455f380a4a17cb3591c0827790eac
    ee as setTime,
    kf as setTriggerFunc,
    dl as shape,
+diff --git a/drawLine.mjs b/drawLine.mjs
+index 7509c0f6f6e239c276666721190a4b30d69a1d26..eefb65f9b751b3d0027d0e96d5f9270b700e58a1 100644
+--- a/drawLine.mjs
++++ b/drawLine.mjs
+@@ -23,27 +23,39 @@ import Fraction, { gcd } from './fraction.mjs';
+  * console.log(line);
+  * silence;
+  */
++const MAX_DRAWLINE_CHARS = 4096;
++const MAX_DRAWLINE_SLOTS = 4096;
++const MAX_DRAWLINE_CYCLES = 64;
++const MAX_DRAWLINE_LINES = 64;
++
+ function drawLine(pat, chars = 60) {
++  const maxChars = Math.min(Math.max(0, Math.floor(Number(chars) || 0)), MAX_DRAWLINE_CHARS);
+   let cycle = 0;
+   let pos = Fraction(0);
+   let lines = [''];
+   let emptyLine = ''; // this will be the "reference" empty line, which will be copied into extra lines
+-  while (lines[0].length < chars) {
++  while (lines[0].length < maxChars && cycle < MAX_DRAWLINE_CYCLES) {
+     const haps = pat.queryArc(cycle, cycle + 1);
+     const durations = haps.filter((hap) => hap.hasOnset()).map((hap) => hap.duration);
+-    const charFraction = gcd(...durations);
+-    const totalSlots = charFraction.inverse(); // number of character slots for the current cycle
++    const charFraction = durations.length > 0 ? gcd(...durations) : Fraction(1);
++    const totalSlotsFrac = charFraction.inverse(); // number of character slots for the current cycle
++    const totalSlots = Number(totalSlotsFrac.valueOf());
++    if (!Number.isFinite(totalSlots) || totalSlots <= 0 || totalSlots > MAX_DRAWLINE_SLOTS) {
++      throw new RangeError(`drawLine slot count (${totalSlots}) exceeds maximum ${MAX_DRAWLINE_SLOTS}.`);
++    }
+     lines = lines.map((line) => line + '|'); // add pipe character before each cycle
+     emptyLine += '|';
+     for (let i = 0; i < totalSlots; i++) {
++      if (lines[0].length >= maxChars) break;
+       const [begin, end] = [pos, pos.add(charFraction)];
+-      const matches = haps.filter((hap) => hap.whole.begin.lte(begin) && hap.whole.end.gte(end));
+-      const missingLines = matches.length - lines.length;
++      const matches = haps.filter((hap) => hap.whole && hap.whole.begin.lte(begin) && hap.whole.end.gte(end));
++      const cappedMatches = matches.length > MAX_DRAWLINE_LINES ? matches.slice(0, MAX_DRAWLINE_LINES) : matches;
++      const missingLines = cappedMatches.length - lines.length;
+       if (missingLines > 0) {
+         lines = lines.concat(Array(missingLines).fill(emptyLine));
+       }
+       lines = lines.map((line, i) => {
+-        const hap = matches[i];
++        const hap = cappedMatches[i];
+         if (hap) {
+           const isOnset = hap.whole.begin.eq(begin);
+           const char = isOnset ? '' + hap.value : '-';
 diff --git a/euclid.mjs b/euclid.mjs
 index 98c21a116561f053c6a118adf345d193e52150c4..4f0bcd6c5aeef7ae9428602f827f85c521a266a6 100644
 --- a/euclid.mjs
@@ -423,7 +733,7 @@ index 98c21a116561f053c6a118adf345d193e52150c4..4f0bcd6c5aeef7ae9428602f827f85c5
 +  return pat.struct(morphed).setSteps(Math.floor(s));
  });
 diff --git a/pattern.mjs b/pattern.mjs
-index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee93564331 100644
+index 7466f594b50594d67bb63d2a9105677325788238..57730a8bd30f19e11121470a8ed1840bc7642ca2 100644
 --- a/pattern.mjs
 +++ b/pattern.mjs
 @@ -41,6 +41,32 @@ export const calculateSteps = function (x) {
@@ -459,7 +769,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
  /** @class Class representing a pattern. */
  export class Pattern {
    /**
-@@ -50,7 +76,13 @@ export class Pattern {
+@@ -50,7 +76,20 @@ export class Pattern {
     * @noAutocomplete
     */
    constructor(query, steps = undefined) {
@@ -468,13 +778,247 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
 +      typeof query === 'function'
 +        ? function guardedPatternQuery(state) {
 +            consumePatternQueryBudget(1);
-+            return query.call(this, state);
++            const haps = query.call(this, state);
++            if (Array.isArray(haps) && haps.length > 0) {
++              if (haps.length > MAX_STRUDEL_STACK_HAPS) {
++                throw new RangeError(`Pattern query output exceeds maximum ${MAX_STRUDEL_STACK_HAPS} events.`);
++              }
++              consumePatternQueryBudget(haps.length);
++            }
++            return haps;
 +          }
 +        : query;
      this._Pattern = true; // this property is used to detectinstance of another Pattern
      this._steps = steps; // in terms of number of steps per cycle
    }
-@@ -412,11 +444,19 @@ export class Pattern {
+@@ -124,21 +163,26 @@ export class Pattern {
+     const query = function (state) {
+       const hap_funcs = pat_func.query(state);
+       const hap_vals = pat_val.query(state);
+-      const apply = function (hap_func, hap_val) {
+-        const s = hap_func.part.intersection(hap_val.part);
+-        if (s == undefined) {
+-          return undefined;
++      const out = [];
++      for (const hap_func of hap_funcs) {
++        for (const hap_val of hap_vals) {
++          consumePatternQueryBudget(1);
++          const s = hap_func.part.intersection(hap_val.part);
++          if (s == undefined) continue;
++          if (out.length >= MAX_STRUDEL_STACK_HAPS) {
++            throw new RangeError(`Pattern query output exceeds maximum ${MAX_STRUDEL_STACK_HAPS} events.`);
++          }
++          out.push(
++            new Hap(
++              whole_func(hap_func.whole, hap_val.whole),
++              s,
++              hap_func.value(hap_val.value),
++              hap_val.combineContext(hap_func),
++            ),
++          );
+         }
+-        return new Hap(
+-          whole_func(hap_func.whole, hap_val.whole),
+-          s,
+-          hap_func.value(hap_val.value),
+-          hap_val.combineContext(hap_func),
+-        );
+-      };
+-      return flatten(
+-        hap_funcs.map((hap_func) => removeUndefineds(hap_vals.map((hap_val) => apply(hap_func, hap_val)))),
+-      );
++      }
++      return out;
+     };
+     return new Pattern(query);
+   }
+@@ -190,9 +234,13 @@ export class Pattern {
+       for (const hap_func of pat_func.query(state)) {
+         const hap_vals = pat_val.query(state.setSpan(hap_func.wholeOrPart()));
+         for (const hap_val of hap_vals) {
++          consumePatternQueryBudget(1);
+           const new_whole = hap_func.whole;
+           const new_part = hap_func.part.intersection(hap_val.part);
+           if (new_part) {
++            if (haps.length >= MAX_STRUDEL_STACK_HAPS) {
++              throw new RangeError(`Pattern query output exceeds maximum ${MAX_STRUDEL_STACK_HAPS} events.`);
++            }
+             const new_value = hap_func.value(hap_val.value);
+             const new_context = hap_val.combineContext(hap_func);
+             const hap = new Hap(new_whole, new_part, new_value, new_context);
+@@ -223,9 +271,13 @@ export class Pattern {
+       for (const hap_val of pat_val.query(state)) {
+         const hap_funcs = pat_func.query(state.setSpan(hap_val.wholeOrPart()));
+         for (const hap_func of hap_funcs) {
++          consumePatternQueryBudget(1);
+           const new_whole = hap_val.whole;
+           const new_part = hap_func.part.intersection(hap_val.part);
+           if (new_part) {
++            if (haps.length >= MAX_STRUDEL_STACK_HAPS) {
++              throw new RangeError(`Pattern query output exceeds maximum ${MAX_STRUDEL_STACK_HAPS} events.`);
++            }
+             const new_value = hap_func.value(hap_val.value);
+             const new_context = hap_val.combineContext(hap_func);
+             const hap = new Hap(new_whole, new_part, new_value, new_context);
+@@ -243,22 +295,32 @@ export class Pattern {
+   bindWhole(choose_whole, func) {
+     const pat_val = this;
+     const query = function (state) {
+-      const withWhole = function (a, b) {
+-        return new Hap(
+-          choose_whole(a.whole, b.whole),
+-          b.part,
+-          b.value,
+-          Object.assign({}, a.context, b.context, {
+-            locations: (a.context.locations || []).concat(b.context.locations || []),
+-          }),
+-        );
+-      };
+-      const match = function (a) {
+-        return func(a.value)
+-          .query(state.setSpan(a.part))
+-          .map((b) => withWhole(a, b));
+-      };
+-      return flatten(pat_val.query(state).map((a) => match(a)));
++      const out = [];
++      const outerHaps = pat_val.query(state);
++      for (const a of outerHaps) {
++        const innerHaps = func(a.value).query(state.setSpan(a.part));
++        if (Array.isArray(innerHaps) && innerHaps.length > 0) {
++          if (out.length + innerHaps.length > MAX_STRUDEL_STACK_HAPS) {
++            throw new RangeError(`Pattern query output exceeds maximum ${MAX_STRUDEL_STACK_HAPS} events.`);
++          }
++          consumePatternQueryBudget(innerHaps.length);
++          for (const b of innerHaps) {
++            out.push(
++              new Hap(
++                choose_whole(a.whole, b.whole),
++                b.part,
++                b.value,
++                Object.assign({}, a.context, b.context, {
++                  locations: (a.context.locations || []).concat(b.context.locations || []),
++                }),
++              ),
++            );
++          }
++        } else {
++          consumePatternQueryBudget(1);
++        }
++      }
++      return out;
+     };
+     return new Pattern(query);
+   }
+@@ -303,32 +365,29 @@ export class Pattern {
+   resetJoin(restart = false) {
+     const pat_of_pats = this;
+     return new Pattern((state) => {
+-      return (
+-        pat_of_pats
+-          // drop continuous haps from the outer pattern.
+-          .discreteOnly()
+-          .query(state)
+-          .map((outer_hap) => {
+-            return (
+-              outer_hap.value
+-                // reset = align the inner pattern cycle start to outer pattern haps
+-                // restart = align the inner pattern cycle zero to outer pattern haps
+-                .late(restart ? outer_hap.whole.begin : outer_hap.whole.begin.cyclePos())
+-                .query(state)
+-                .map((inner_hap) =>
+-                  new Hap(
+-                    // Supports continuous haps in the inner pattern
+-                    inner_hap.whole ? inner_hap.whole.intersection(outer_hap.whole) : undefined,
+-                    inner_hap.part.intersection(outer_hap.part),
+-                    inner_hap.value,
+-                  ).setContext(outer_hap.combineContext(inner_hap)),
+-                )
+-                // Drop haps that didn't intersect
+-                .filter((hap) => hap.part)
+-            );
+-          })
+-          .flat()
+-      );
++      const out = [];
++      const outerHaps = pat_of_pats.discreteOnly().query(state);
++      for (const outer_hap of outerHaps) {
++        const innerHaps = outer_hap.value
++          .late(restart ? outer_hap.whole.begin : outer_hap.whole.begin.cyclePos())
++          .query(state);
++        for (const inner_hap of innerHaps) {
++          consumePatternQueryBudget(1);
++          const part = inner_hap.part.intersection(outer_hap.part);
++          if (!part) continue;
++          if (out.length >= MAX_STRUDEL_STACK_HAPS) {
++            throw new RangeError(`Pattern query output exceeds maximum ${MAX_STRUDEL_STACK_HAPS} events.`);
++          }
++          out.push(
++            new Hap(
++              inner_hap.whole ? inner_hap.whole.intersection(outer_hap.whole) : undefined,
++              part,
++              inner_hap.value,
++            ).setContext(outer_hap.combineContext(inner_hap)),
++          );
++        }
++      }
++      return out;
+     });
+   }
+ 
+@@ -346,38 +405,27 @@ export class Pattern {
+     function query(state) {
+       // Get the events with the inner patterns. Ignore continuous events (without 'wholes')
+       const haps = pat_of_pats.discreteOnly().query(state);
+-      // A function to map over the events from the outer pattern.
+-      function flatHap(outerHap) {
+-        // Get the inner pattern, slowed and shifted so that the 'whole'
+-        // timespan of the outer event corresponds to the first cycle of the
+-        // inner event
++      const out = [];
++      for (const outerHap of haps) {
+         const inner_pat = outerHap.value._focusSpan(outerHap.wholeOrPart());
+-        // Get the inner events, from the timespan of the outer event's part
+         const innerHaps = inner_pat.query(state.setSpan(outerHap.part));
+-        // A function to map over the inner events, to combine them with the
+-        // outer event
+-        function munge(outer, inner) {
++        for (const innerHap of innerHaps) {
++          consumePatternQueryBudget(1);
+           let whole = undefined;
+-          if (inner.whole && outer.whole) {
+-            whole = inner.whole.intersection(outer.whole);
+-            if (!whole) {
+-              // The wholes are present, but don't intersect
+-              return undefined;
+-            }
++          if (innerHap.whole && outerHap.whole) {
++            whole = innerHap.whole.intersection(outerHap.whole);
++            if (!whole) continue;
+           }
+-          const part = inner.part.intersection(outer.part);
+-          if (!part) {
+-            // The parts don't intersect
+-            return undefined;
++          const part = innerHap.part.intersection(outerHap.part);
++          if (!part) continue;
++          if (out.length >= MAX_STRUDEL_STACK_HAPS) {
++            throw new RangeError(`Pattern query output exceeds maximum ${MAX_STRUDEL_STACK_HAPS} events.`);
+           }
+-          const context = inner.combineContext(outer);
+-          return new Hap(whole, part, inner.value, context);
++          const context = innerHap.combineContext(outerHap);
++          out.push(new Hap(whole, part, innerHap.value, context));
+         }
+-        return innerHaps.map((innerHap) => munge(outerHap, innerHap));
+       }
+-      const result = flatten(haps.map(flatHap));
+-      // remove undefineds
+-      return result.filter((x) => x);
++      return out;
+     }
+     return new Pattern(query);
+   }
+@@ -412,11 +460,19 @@ export class Pattern {
     * @noAutocomplete
     */
    queryArc(begin, end, controls = {}) {
@@ -494,7 +1038,105 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
      }
    }
  
-@@ -1321,7 +1361,22 @@ export function sequenceP(pats) {
+@@ -642,32 +698,39 @@ export class Pattern {
+     const pat = this.discreteOnly();
+ 
+     return pat.withHaps((haps) => {
++      if (haps.length > MAX_STRUDEL_COMBINATOR_STEPS) {
++        throw new RangeError(`defragmentHaps input (${haps.length}) exceeds maximum ${MAX_STRUDEL_COMBINATOR_STEPS}.`);
++      }
++      const serialized = haps.map((h) => JSON.stringify(h.value));
+       const result = [];
+       for (var i = 0; i < haps.length; ++i) {
+         var searching = true;
+         var a = haps[i];
++        const a_value = serialized[i];
+         while (searching) {
+-          const a_value = JSON.stringify(haps[i].value);
+           var found = false;
+ 
+           for (var j = i + 1; j < haps.length; j++) {
++            consumePatternQueryBudget(1);
+             const b = haps[j];
+ 
+             if (a.whole.equals(b.whole)) {
+               if (a.part.begin.eq(b.part.end)) {
+-                if (a_value === JSON.stringify(b.value)) {
++                if (a_value === serialized[j]) {
+                   // eat the matching hap into 'a'
+                   a = new Hap(a.whole, new TimeSpan(b.part.begin, a.part.end), a.value);
+                   haps.splice(j, 1);
++                  serialized.splice(j, 1);
+                   // restart the search
+                   found = true;
+                   break;
+                 }
+               } else if (b.part.begin.eq(a.part.end)) {
+-                if (a_value == JSON.stringify(b.value)) {
++                if (a_value == serialized[j]) {
+                   // eat the matching hap into 'a'
+                   a = new Hap(a.whole, new TimeSpan(a.part.begin, b.part.end), a.value);
+                   haps.splice(j, 1);
++                  serialized.splice(j, 1);
+                   // restart the search
+                   found = true;
+                   break;
+@@ -923,7 +986,10 @@ export class Pattern {
+ function groupHapsBy(eq, haps) {
+   let groups = [];
+   haps.forEach((hap) => {
+-    const match = groups.findIndex(([other]) => eq(hap, other));
++    const match = groups.findIndex(([other]) => {
++      consumePatternQueryBudget(1);
++      return eq(hap, other);
++    });
+     if (match === -1) {
+       groups.push([hap]);
+     } else {
+@@ -933,13 +999,41 @@ function groupHapsBy(eq, haps) {
+   return groups;
+ }
+ 
++function fractionSpanKey(f) {
++  return f && typeof f === 'object' && 's' in f && 'n' in f && 'd' in f
++    ? `${f.s}:${f.n}/${f.d}`
++    : String(f);
++}
++
++function groupCongruentHaps(haps) {
++  const buckets = new Map();
++  const groups = [];
++  for (let i = 0; i < haps.length; i++) {
++    consumePatternQueryBudget(1);
++    const hap = haps[i];
++    const key =
++      hap.whole == null
++        ? 'null'
++        : `${fractionSpanKey(hap.whole.begin)}-${fractionSpanKey(hap.whole.end)}`;
++    let bucket = buckets.get(key);
++    if (!bucket) {
++      bucket = [hap];
++      buckets.set(key, bucket);
++      groups.push(bucket);
++    } else {
++      bucket.push(hap);
++    }
++  }
++  return groups;
++}
++
+ // congruent haps = haps with equal spans
+ const congruent = (a, b) => a.spanEquals(b);
+ // Pattern<Hap<T>> -> Pattern<Hap<T[]>>
+ // returned pattern contains arrays of congruent haps
+ Pattern.prototype.collect = function () {
+   return this.withHaps((haps) =>
+-    groupHapsBy(congruent, haps).map((_haps) => new Hap(_haps[0].whole, _haps[0].part, _haps, {})),
++    groupCongruentHaps(haps).map((_haps) => new Hap(_haps[0].whole, _haps[0].part, _haps, {})),
+   );
+ };
+ 
+@@ -1321,7 +1415,22 @@ export function sequenceP(pats) {
  export function stack(...pats) {
    // Array test here is to avoid infinite recursions..
    pats = pats.map((pat) => (Array.isArray(pat) ? sequence(...pat) : reify(pat)));
@@ -518,7 +1160,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
    const result = new Pattern(query);
    if (__steps) {
      result._steps = lcm(...pats.map((pat) => pat._steps));
-@@ -1992,8 +2047,16 @@ export const outside = register('outside', function (factor, f, pat) {
+@@ -1992,8 +2101,16 @@ export const outside = register('outside', function (factor, f, pat) {
   * @example
   * note("c3 d3 e3 g3").lastOf(4, x=>x.rev())
   */
@@ -536,7 +1178,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
    pats.push(func(pat));
    return slowcatPrime(...pats);
  });
-@@ -2020,7 +2083,8 @@ export const lastOf = register('lastOf', function (n, func, pat) {
+@@ -2020,7 +2137,8 @@ export const lastOf = register('lastOf', function (n, func, pat) {
   * note("c3 d3 e3 g3").every(4, x=>x.rev())
   */
  export const { firstOf, every } = register(['firstOf', 'every'], function (n, func, pat) {
@@ -546,7 +1188,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
    pats.unshift(func(pat));
    return slowcatPrime(...pats);
  });
-@@ -2395,7 +2459,8 @@ export const jux = register('jux', function (func, pat) {
+@@ -2395,7 +2513,8 @@ export const jux = register('jux', function (func, pat) {
  export const { echoWith, echowith, stutWith, stutwith } = register(
    ['echoWith', 'echowith', 'stutWith', 'stutwith'],
    function (times, time, func, pat) {
@@ -556,7 +1198,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
    },
  );
  
-@@ -2428,8 +2493,9 @@ export const stut = register('stut', function (times, feedback, time, pat) {
+@@ -2428,8 +2547,9 @@ export const stut = register('stut', function (times, feedback, time, pat) {
  });
  
  export const applyN = register('applyN', function (n, func, p) {
@@ -567,7 +1209,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
      result = func(result);
    }
    return result;
-@@ -2447,11 +2513,21 @@ export const applyN = register('applyN', function (n, func, p) {
+@@ -2447,11 +2567,21 @@ export const applyN = register('applyN', function (n, func, p) {
   * .scale("C:minor").note()
   */
  export const plyWith = register(['plyWith', 'plywith'], function (factor, func, pat) {
@@ -591,7 +1233,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
    }
    return result;
  });
-@@ -2469,11 +2545,13 @@ export const plyWith = register(['plyWith', 'plywith'], function (factor, func,
+@@ -2469,11 +2599,13 @@ export const plyWith = register(['plyWith', 'plywith'], function (factor, func,
   * .scale("C:minor").note()
   */
  export const plyForEach = register(['plyForEach', 'plyforeach'], function (factor, func, pat) {
@@ -607,7 +1249,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
    }
    return result;
  });
-@@ -2488,7 +2566,9 @@ export const plyForEach = register(['plyForEach', 'plyforeach'], function (facto
+@@ -2488,7 +2620,9 @@ export const plyForEach = register(['plyForEach', 'plyforeach'], function (facto
   */
  
  const _iter = function (times, pat, back = false) {
@@ -618,7 +1260,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
    return slowcat(
      ...listRange(0, times.sub(1)).map((i) =>
        back ? pat.late(Fraction(i).div(times)) : pat.early(Fraction(i).div(times)),
-@@ -2557,13 +2637,14 @@ export const { repeatCycles } = register(
+@@ -2557,13 +2691,14 @@ export const { repeatCycles } = register(
   * .scale("A:minor").note()
   */
  const _chunk = function (n, func, pat, back = false, fast = false) {
@@ -636,7 +1278,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
    }
    return pat.when(binary_pat, func);
  };
-@@ -2627,7 +2708,8 @@ export const { fastchunk, fastChunk } = register(
+@@ -2627,7 +2762,8 @@ export const { fastchunk, fastChunk } = register(
   *   .bank("tr909")
   */
  export const { chunkinto, chunkInto } = register(['chunkinto', 'chunkInto'], function (n, func, pat) {
@@ -646,7 +1288,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
  });
  
  /**
-@@ -2640,9 +2722,10 @@ export const { chunkinto, chunkInto } = register(['chunkinto', 'chunkInto'], fun
+@@ -2640,9 +2776,10 @@ export const { chunkinto, chunkInto } = register(['chunkinto', 'chunkInto'], fun
   *   .bank("tr909")
   */
  export const { chunkbackinto, chunkBackInto } = register(['chunkbackinto', 'chunkBackInto'], function (n, func, pat) {
@@ -659,7 +1301,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
        ._early(1),
      func,
    );
-@@ -2934,8 +3017,24 @@ export function stepcat(...timepats) {
+@@ -2934,8 +3071,24 @@ export function stepcat(...timepats) {
   */
  export function stepalt(...groups) {
    groups = groups.map((a) => (Array.isArray(a) ? a.map(reify) : [reify(a)]));
@@ -685,7 +1327,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
  
    let result = [];
    for (let cycle = 0; cycle < cycles; ++cycle) {
-@@ -3078,22 +3177,34 @@ export const contract = stepRegister('contract', function (factor, pat) {
+@@ -3078,22 +3231,34 @@ export const contract = stepRegister('contract', function (factor, pat) {
  Pattern.prototype.shrinklist = function (amount) {
    const pat = this;
  
@@ -724,7 +1366,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
        const s = seg.mul(i);
        if (s.gt(1)) {
          break;
-@@ -3103,7 +3214,7 @@ Pattern.prototype.shrinklist = function (amount) {
+@@ -3103,7 +3268,7 @@ Pattern.prototype.shrinklist = function (amount) {
    } else {
      amountv = Fraction(0).sub(amountv);
      const seg = Fraction(1).div(pat._steps).mul(amountv);
@@ -733,7 +1375,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
        const e = Fraction(1).sub(seg.mul(i));
        if (e.lt(0)) {
          break;
-@@ -3212,6 +3323,10 @@ export const tour = function (pat, ...many) {
+@@ -3212,6 +3377,10 @@ export const tour = function (pat, ...many) {
  };
  
  Pattern.prototype.tour = function (...many) {
@@ -744,7 +1386,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
    return stepcat(
      ...[].concat(
        ...many.map((x, i) => [...many.slice(0, many.length - i), this, ...many.slice(many.length - i)]),
-@@ -3289,6 +3404,9 @@ Pattern.prototype.steps = Pattern.prototype.pace;
+@@ -3289,6 +3458,9 @@ Pattern.prototype.steps = Pattern.prototype.pace;
   *
   */
  export const chop = register('chop', function (n, pat) {
@@ -754,7 +1396,7 @@ index 7466f594b50594d67bb63d2a9105677325788238..691b1763f0d2fd91b1c169c4edc7a2ee
    const slices = Array.from({ length: n }, (x, i) => i);
    const slice_objects = slices.map((i) => ({ begin: i / n, end: (i + 1) / n }));
    const merge = function (a, b) {
-@@ -3314,6 +3432,9 @@ export const chop = register('chop', function (n, pat) {
+@@ -3314,6 +3486,9 @@ export const chop = register('chop', function (n, pat) {
   * s("numbers:0 numbers:1 numbers:2").striate(6).slow(3)
   */
  export const striate = register('striate', function (n, pat) {

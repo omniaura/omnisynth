@@ -1759,7 +1759,7 @@ const initialization = initializationRaw.then(async (repl) => {
         if (activeOpBudget === null) return false;
         activeOpBudget -= cost;
         if (activeOpBudget < 0) {
-          const err = new PatternSafetyError(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
+          const err = new PatternSafetyError("Pattern exceeds safety limit (pattern query budget exceeded).");
           activeBudgetError = err;
           throw err;
         }

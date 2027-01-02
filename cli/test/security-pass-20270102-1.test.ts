@@ -714,6 +714,39 @@ rl.on("line",()=>{
     assert.equal(repeatReply, "Done");
     assert.ok(repeatStreamed.length >= 4, `repeated long secret stream should drain incrementally, got ${repeatStreamed.length} emissions`);
     assert.ok(!repeatStreamed.join("").includes("LONGSEC_") && !repeatStreamed.join("").includes("TAIL999"));
+
+    // Unterminated private-key PEM block streamed past MAX_REPLY_CHARS (320k+ raw bytes across chunks)
+    // must never leak body bytes, and once closed must resume normal streaming cleanly.
+    const hugePemBin = fakeProgram(
+      dir1c,
+      "claude-huge-pem",
+      `const rl=require("readline").createInterface({input:process.stdin});
+const out=(v)=>process.stdout.write(JSON.stringify(v)+"\\n");
+rl.on("line",()=>{
+  out({type:"assistant",message:{content:[{type:"text",text:"before -----BEGIN PRIVATE KEY-----\\n"+"MIIEKEYCHUNK1"+"A".repeat(90000)}]}});
+  out({type:"assistant",message:{content:[{type:"text",text:"B".repeat(90000)}]}});
+  out({type:"assistant",message:{content:[{type:"text",text:"C".repeat(90000)+"SECRETBODY999\\n-----END PRIVATE KEY----- after-key"}]}});
+  out({type:"result",is_error:false,result:"Done"});
+});`,
+    );
+    const hugePemStreamed: string[] = [];
+    const hugePemReply = await runAgent({
+      instance: parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent" }),
+      binary: hugePemBin,
+      env: { PATH: process.env.PATH },
+      mcpUrl: "http://127.0.0.1:9/mcp",
+      token: runToken,
+      request: { runId: "r1h", instanceId: "claudeAgent", system: "SYS", prompt: "HI", media: [] },
+      signal: new AbortController().signal,
+      onText: (t) => hugePemStreamed.push(t),
+    });
+    assert.equal(hugePemReply, "Done");
+    const hugePemJoined = hugePemStreamed.join("");
+    assert.ok(!hugePemJoined.includes("MIIEKEYCHUNK1"), "huge open PEM leaked header chunk");
+    assert.ok(!hugePemJoined.includes("AAAA") && !hugePemJoined.includes("BBBB") && !hugePemJoined.includes("CCCC"), "huge open PEM leaked body chunks past MAX_REPLY_CHARS");
+    assert.ok(!hugePemJoined.includes("SECRETBODY999"), "huge open PEM leaked trailing body");
+    assert.ok(hugePemJoined.includes("before [redacted]"), "huge open PEM must emit redacted placeholder");
+    assert.ok(hugePemJoined.includes("after-key"), "stream must resume cleanly after closing PEM marker");
   } finally {
     rmSync(dir1c, { recursive: true, force: true });
   }
@@ -770,6 +803,57 @@ rl.on("line",(l)=>{
       assert.ok(!streamed.join("\n").includes(leaked), "streamed ACP onText leaked secret");
       assert.ok(!perms.join("\n").includes(leaked), "ACP permission prompt leaked secret");
     }
+
+    // 2b. ACP repeated long known secrets shrinking below MAX_REPLY_CHARS followed by a trailing secret
+    // crossing the raw cap must redact incrementally without ever splitting/leaking the trailing secret.
+    const acpLongSecret = ["ACPLONG", "Y".repeat(5000), "END1"].join("_");
+    const acpTrailSecret = ["ACPTRAIL_PREFIX", "Z".repeat(400), "TAIL2"].join("_");
+    const bin2b = fakeProgram(
+      dir2,
+      "acp-repeat",
+      `const rl=require("readline").createInterface({input:process.stdin});
+const out=(v)=>process.stdout.write(JSON.stringify(v)+"\\n");
+rl.on("line",(l)=>{
+  const m=JSON.parse(l);
+  if(m.method==="initialize") out({jsonrpc:"2.0",id:m.id,result:{agentCapabilities:{mcpCapabilities:{http:true},promptCapabilities:{}}}});
+  else if(m.method==="session/new") out({jsonrpc:"2.0",id:m.id,result:{sessionId:"s2"}});
+  else if(m.method==="session/prompt"){
+    const s1=process.env.ACP_LONG_KEY||"";
+    const s2=process.env.ACP_TRAIL_KEY||"";
+    for(let i=0;i<50;i++){
+      out({jsonrpc:"2.0",method:"session/update",params:{update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:s1+" "}}}});
+    }
+    const mid=Math.floor(s2.length/2);
+    out({jsonrpc:"2.0",method:"session/update",params:{update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:s2.slice(0,mid)}}}});
+    out({jsonrpc:"2.0",method:"session/update",params:{update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:s2.slice(mid)+" ok"}}}});
+    out({jsonrpc:"2.0",id:m.id,result:{stopReason:"end_turn"}});
+  }
+});`,
+    );
+    const acpRepeatStreamed: string[] = [];
+    const acpRepeatReply = await runAgent({
+      instance: parseAgentInstance({
+        id: "customAcpRepeat",
+        driver: "acp",
+        config: { binaryPath: bin2b },
+        environment: [
+          { name: "ACP_LONG_KEY", value: acpLongSecret, sensitive: true },
+          { name: "ACP_TRAIL_KEY", value: acpTrailSecret, sensitive: true },
+        ],
+      }),
+      binary: bin2b,
+      env: { PATH: process.env.PATH },
+      mcpUrl: "http://127.0.0.1:9/mcp",
+      token: runToken,
+      request: { runId: "r2b", instanceId: "customAcpRepeat", system: "SYS", prompt: "HI", media: [] },
+      signal: new AbortController().signal,
+      onText: (t) => acpRepeatStreamed.push(t),
+    });
+    const acpJoined = acpRepeatStreamed.join("");
+    assert.ok(!acpJoined.includes("ACPLONG") && !acpJoined.includes("END1"), "ACP repeated long secret leaked");
+    assert.ok(!acpJoined.includes("ACPTRAIL_PREFIX") && !acpJoined.includes("TAIL2"), "ACP trailing secret across raw cap leaked");
+    assert.ok(!acpRepeatReply.includes("ACPTRAIL_PREFIX") && !acpRepeatReply.includes("TAIL2"), "ACP final reply leaked trailing secret");
+    assert.ok(acpJoined.includes("[redacted]") && acpJoined.endsWith("ok"), "ACP incremental redaction should preserve trailing non-secret text");
   } finally {
     rmSync(dir2, { recursive: true, force: true });
   }

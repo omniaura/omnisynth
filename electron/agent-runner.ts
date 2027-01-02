@@ -709,6 +709,164 @@ export async function runAgent(launch: AgentLaunch): Promise<string> {
 
 type Start = (args: string[]) => ChildProcessWithoutNullStreams;
 
+const OPEN_PRIVATE_PEM_RE = /-----BEGIN ([A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?)-----/g;
+const TOKEN_TAIL_CONT_RE = /^[^\s"'<>]+/;
+
+function findUnclosedPrivatePem(text: string): { beginIdx: number; afterHeader: number; endMarker: string } | null {
+  if (!text.includes("-----BEGIN ") || !text.includes("PRIVATE KEY")) return null;
+  OPEN_PRIVATE_PEM_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = OPEN_PRIVATE_PEM_RE.exec(text)) !== null) {
+    const label = match[1];
+    const beginIdx = match.index;
+    const afterHeader = beginIdx + match[0].length;
+    const endMarker = `-----END ${label}-----`;
+    if (text.indexOf(endMarker, afterHeader) < 0) {
+      return { beginIdx, afterHeader, endMarker };
+    }
+  }
+  return null;
+}
+
+/**
+ * Incremental streaming secret redactor with bounded raw holdback and explicit
+ * open-PEM / oversized-token suppression so secrets split across chunks, repeated
+ * secrets, and unterminated PEM blocks past `MAX_REPLY_CHARS` never leak raw body bytes.
+ */
+function createStreamRedactor(
+  secrets: string[],
+  onEmit: (text: string, continuation: boolean) => void,
+): { push: (chunk: string) => void; flush: () => void } {
+  const holdback = Math.min(MAX_REPLY_CHARS, Math.max(256, ...secrets.map((s) => s.length)));
+  let pendingChunks: string[] = [];
+  let pendingLen = 0;
+  let hasActivePartial = false;
+  let openPrivatePemEnd: string | null = null;
+  let pemTail = "";
+  let suppressingTokenTail = false;
+
+  const drain = (flushAll: boolean) => {
+    if (flushAll) {
+      openPrivatePemEnd = null;
+      pemTail = "";
+      suppressingTokenTail = false;
+      if (!pendingChunks.length) return;
+      const joined = pendingChunks.join("");
+      const redactedJoined = redactSecrets(joined, ...secrets);
+      const indiv = pendingChunks.map((c) => redactSecrets(c, ...secrets));
+      const boundaryChanged = redactedJoined !== indiv.join("");
+      pendingChunks = [];
+      pendingLen = 0;
+      const wasPartial = hasActivePartial;
+      hasActivePartial = false;
+      if (boundaryChanged) {
+        onEmit(redactedJoined, wasPartial);
+      } else {
+        for (let i = 0; i < indiv.length; i++) {
+          onEmit(indiv[i], i === 0 && wasPartial);
+        }
+      }
+      return;
+    }
+    if (!pendingChunks.length || pendingLen <= holdback) return;
+    const joined = pendingChunks.join("");
+    const unclosedPem = findUnclosedPrivatePem(joined);
+    if (unclosedPem) {
+      const before = joined.slice(0, unclosedPem.beginIdx);
+      const redactedBefore = before ? redactSecrets(before, ...secrets) : "";
+      onEmit(`${redactedBefore}[redacted]`, hasActivePartial);
+      hasActivePartial = true;
+      openPrivatePemEnd = unclosedPem.endMarker;
+      pemTail = joined.slice(unclosedPem.afterHeader).slice(-openPrivatePemEnd.length);
+      pendingChunks = [];
+      pendingLen = 0;
+      return;
+    }
+    const redactedJoined = redactSecrets(joined, ...secrets);
+    if (pendingChunks.length > 1) {
+      const indiv = pendingChunks.map((c) => redactSecrets(c, ...secrets));
+      if (redactedJoined === indiv.join("")) {
+        let remaining = pendingLen;
+        let emittedAny = false;
+        while (pendingChunks.length > 1 && remaining - pendingChunks[0].length >= holdback) {
+          const head = pendingChunks.shift()!;
+          const headRedacted = indiv.shift()!;
+          remaining -= head.length;
+          onEmit(headRedacted, !emittedAny && hasActivePartial);
+          hasActivePartial = false;
+          emittedAny = true;
+        }
+        pendingLen = remaining;
+        if (pendingLen <= holdback) return;
+      }
+    }
+    const currentJoined = pendingChunks.join("");
+    const currentRedacted = redactSecrets(currentJoined, ...secrets);
+    const tryRawCut = (cut: number): boolean => {
+      if (cut <= 0 || cut >= currentJoined.length) return false;
+      const prefixRaw = currentJoined.slice(0, cut);
+      const tailRaw = currentJoined.slice(cut);
+      const prefixRedacted = redactSecrets(prefixRaw, ...secrets);
+      if (prefixRedacted + redactSecrets(tailRaw, ...secrets) !== currentRedacted) return false;
+      onEmit(prefixRedacted, hasActivePartial);
+      hasActivePartial = true;
+      pendingChunks = tailRaw ? [tailRaw] : [];
+      pendingLen = tailRaw.length;
+      return true;
+    };
+    const rawCut = currentJoined.length - holdback;
+    if (tryRawCut(rawCut)) return;
+    if (tryRawCut(rawCut - holdback)) return;
+    if (currentJoined.length < MAX_REPLY_CHARS) return;
+    // At MAX_REPLY_CHARS, try a few interior offsets to separate back-to-back secrets cleanly
+    // before falling back to oversized-token tail suppression.
+    if (tryRawCut(Math.floor(rawCut / 2)) || tryRawCut(rawCut - Math.max(1, Math.floor(holdback / 2)))) return;
+    // Bounded-memory fallback when a single oversized token spans across MAX_REPLY_CHARS:
+    // emit the redacted prefix and suppress any contiguous token-tail continuation bytes.
+    onEmit(currentRedacted, hasActivePartial);
+    hasActivePartial = true;
+    pendingChunks = [];
+    pendingLen = 0;
+    suppressingTokenTail = true;
+  };
+
+  return {
+    push(inputChunk: string) {
+      let chunk = inputChunk;
+      while (chunk) {
+        if (openPrivatePemEnd !== null) {
+          const combined = pemTail + chunk;
+          const endIdx = combined.indexOf(openPrivatePemEnd);
+          if (endIdx < 0) {
+            pemTail = combined.slice(-openPrivatePemEnd.length);
+            return;
+          }
+          chunk = combined.slice(endIdx + openPrivatePemEnd.length);
+          openPrivatePemEnd = null;
+          pemTail = "";
+          continue;
+        }
+        if (suppressingTokenTail) {
+          const m = TOKEN_TAIL_CONT_RE.exec(chunk);
+          if (m) {
+            if (m[0].length === chunk.length) return;
+            chunk = chunk.slice(m[0].length);
+          }
+          suppressingTokenTail = false;
+          continue;
+        }
+        pendingChunks.push(chunk);
+        pendingLen += chunk.length;
+        chunk = "";
+        drain(false);
+      }
+    },
+    flush() {
+      drain(true);
+    },
+  };
+}
+
 /** One request in on stdin, JSON lines out until a final or failed event. */
 function streamTurn(
   launch: AgentLaunch,
@@ -719,10 +877,6 @@ function streamTurn(
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const secrets = buildAgentSecretList(launch.instance, collectAgentSecrets(launch));
-    const holdback = Math.min(MAX_REPLY_CHARS, Math.max(256, ...secrets.map((s) => s.length)));
-    let pendingChunks: string[] = [];
-    let pendingLen = 0;
-    let hasActivePartial = false;
     let last = "";
     let errors = "";
     const emitText = (text: string, continuation: boolean) => {
@@ -731,99 +885,7 @@ function streamTurn(
       last = (continuation ? last + bounded : bounded).slice(0, MAX_REPLY_CHARS);
       launch.onText(bounded);
     };
-    const drainPending = (flushAll: boolean) => {
-      if (!pendingChunks.length) return;
-      const joined = pendingChunks.join("");
-      const redactedJoined = redactSecrets(joined, ...secrets);
-      const indiv = pendingChunks.map((chunk) => redactSecrets(chunk, ...secrets));
-      const boundaryChanged = redactedJoined !== indiv.join("");
-      if (flushAll) {
-        pendingChunks = [];
-        pendingLen = 0;
-        const wasPartial = hasActivePartial;
-        hasActivePartial = false;
-        if (boundaryChanged) {
-          emitText(redactedJoined, wasPartial);
-        } else {
-          for (let i = 0; i < indiv.length; i++) {
-            emitText(indiv[i], i === 0 && wasPartial);
-          }
-        }
-        return;
-      }
-      if (pendingLen <= holdback) return;
-      if (!boundaryChanged && pendingChunks.length > 1) {
-        let remaining = pendingLen;
-        let emittedAny = false;
-        while (pendingChunks.length > 1 && remaining - pendingChunks[0].length >= holdback) {
-          const head = pendingChunks.shift()!;
-          const headRedacted = indiv.shift()!;
-          remaining -= head.length;
-          const isOpenPem = headRedacted.lastIndexOf("-----BEGIN ") >= 0 &&
-            headRedacted.indexOf("-----END ", headRedacted.lastIndexOf("-----BEGIN ")) < 0;
-          if (isOpenPem && pendingLen < MAX_REPLY_CHARS) {
-            pendingChunks.unshift(head);
-            indiv.unshift(headRedacted);
-            remaining += head.length;
-            break;
-          }
-          emitText(headRedacted, !emittedAny && hasActivePartial);
-          hasActivePartial = false;
-          emittedAny = true;
-        }
-        pendingLen = remaining;
-        if (emittedAny && pendingLen <= holdback) return;
-        if (pendingLen <= holdback) return;
-      }
-      const currentJoined = pendingChunks.join("");
-      const currentRedacted = redactSecrets(currentJoined, ...secrets);
-      let rawCut = currentJoined.length - holdback;
-      const openPem = currentJoined.lastIndexOf("-----BEGIN ");
-      if (openPem >= 0 && currentJoined.indexOf("-----END ", openPem) < 0 && currentJoined.length < MAX_REPLY_CHARS) {
-        rawCut = Math.min(rawCut, openPem);
-      }
-      if (rawCut <= 0) return;
-      const prefixRaw = currentJoined.slice(0, rawCut);
-      const tailRaw = currentJoined.slice(rawCut);
-      const prefixRedacted = redactSecrets(prefixRaw, ...secrets);
-      const tailRedacted = redactSecrets(tailRaw, ...secrets);
-      if (prefixRedacted + tailRedacted === currentRedacted) {
-        // Zero redactions cross rawCut: safe to emit prefixRedacted and retain raw tailRaw
-        // so partial secret prefixes in tailRaw remain intact for matching against future chunks.
-        emitText(prefixRedacted, hasActivePartial);
-        hasActivePartial = true;
-        pendingChunks = tailRaw ? [tailRaw] : [];
-        pendingLen = tailRaw.length;
-        return;
-      }
-      if (currentJoined.length < MAX_REPLY_CHARS) {
-        // A redaction overlaps rawCut; try cutting earlier before holdback to stay streaming,
-        // otherwise wait for the next chunk or flush so the overlapping secret completes cleanly.
-        const earlierCut = rawCut - holdback;
-        if (earlierCut > 0) {
-          const ePrefixRaw = currentJoined.slice(0, earlierCut);
-          const eTailRaw = currentJoined.slice(earlierCut);
-          const ePrefixRedacted = redactSecrets(ePrefixRaw, ...secrets);
-          const eTailRedacted = redactSecrets(eTailRaw, ...secrets);
-          if (ePrefixRedacted + eTailRedacted === currentRedacted) {
-            emitText(ePrefixRedacted, hasActivePartial);
-            hasActivePartial = true;
-            pendingChunks = eTailRaw ? [eTailRaw] : [];
-            pendingLen = eTailRaw.length;
-          }
-        }
-        return;
-      }
-      // Bounded-memory fallback if pending raw text exceeds MAX_REPLY_CHARS without a clean cut.
-      const fallbackSlice = Math.max(0, currentRedacted.length - holdback);
-      if (fallbackSlice > 0) {
-        emitText(currentRedacted.slice(0, fallbackSlice), hasActivePartial);
-        hasActivePartial = true;
-        const retained = currentJoined.slice(currentJoined.length - holdback);
-        pendingChunks = retained ? [retained] : [];
-        pendingLen = retained.length;
-      }
-    };
+    const redactor = createStreamRedactor(secrets, emitText);
     const fail = (detail: string) => reject(new Error(explainFailure(launch.instance, detail, collectAgentSecrets(launch))));
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => { errors = (errors + chunk).slice(-4000); });
@@ -832,14 +894,10 @@ function streamTurn(
     lines(child, (raw) => {
       if (state) state.sawJsonEvent = true;
       const event = parse(raw);
-      if (event.text) {
-        pendingChunks.push(event.text);
-        pendingLen += event.text.length;
-        drainPending(false);
-      }
+      if (event.text) redactor.push(event.text);
       if (event.error !== undefined) fail(event.error);
       if (event.final !== undefined) {
-        drainPending(true);
+        redactor.flush();
         resolve(redactAgentOutput(launch, event.final || last).slice(0, MAX_REPLY_CHARS));
       }
     }, () => fail("Output line exceeded maximum size."));
@@ -914,16 +972,24 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
   let nextId = 0;
   let errors = "";
   let message = "";
+  let messageSaturated = false;
   let replying = false;
   let permissionQueue: Promise<void> = Promise.resolve();
   let pendingPermissions = 0;
-  const acpRedactBufferLimit =
-    MAX_REPLY_CHARS +
-    Math.min(MAX_REPLY_CHARS, Math.max(256, ...buildAgentSecretList(instance, collectAgentSecrets(launch)).map((s) => s.length)));
+  const acpSecrets = buildAgentSecretList(instance, collectAgentSecrets(launch));
+  const acpRedactor = createStreamRedactor(acpSecrets, (text) => {
+    if (messageSaturated) return;
+    const piece = message.length === 0 ? text.trimStart() : text;
+    if (!piece) return;
+    message = (message + piece).slice(0, MAX_REPLY_CHARS);
+    if (message.length >= MAX_REPLY_CHARS) messageSaturated = true;
+  });
   /** Agents stream word by word; show each message once it is complete. */
   const flush = () => {
-    const done = redactAgentOutput(launch, message.trim()).slice(0, MAX_REPLY_CHARS);
+    acpRedactor.flush();
+    const done = message.trimEnd().slice(0, MAX_REPLY_CHARS);
     message = "";
+    messageSaturated = false;
     if (done) launch.onText(done);
     return done;
   };
@@ -1008,9 +1074,9 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
     }
     if (rpc.method === "session/update") {
       const update = record(params.update);
-      if (update.sessionUpdate === "agent_message_chunk" && replying && message.length < acpRedactBufferLimit) {
+      if (update.sessionUpdate === "agent_message_chunk" && replying && !messageSaturated) {
         const chunk = string(record(update.content).text);
-        if (chunk) message = (message + chunk).slice(0, acpRedactBufferLimit);
+        if (chunk) acpRedactor.push(chunk);
       }
       // Thinking between two messages separates them.
       if (update.sessionUpdate === "agent_thought_chunk") last = flush() || last;

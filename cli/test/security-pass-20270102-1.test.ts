@@ -448,6 +448,55 @@ rl.on("line",()=>{
     rmSync(dir1, { recursive: true, force: true });
   }
 
+  // 1b. Claude streamTurn redacts secrets split across consecutive event.text chunk boundaries (both short and >holdback)
+  const dir1b = mkdtempSync(join(tmpdir(), "omnisynth-redact-split-"));
+  try {
+    const bin = fakeProgram(
+      dir1b,
+      "claude",
+      `const rl=require("readline").createInterface({input:process.stdin});
+const out=(v)=>process.stdout.write(JSON.stringify(v)+"\\n");
+rl.on("line",()=>{
+  const s1=process.env.CUSTOM_API_KEY||"";
+  const s2=process.env.ANTHROPIC_API_KEY||"";
+  const s3=process.env.OMNISYNTH_AGENT_TOKEN||"";
+  const m1=Math.floor(s1.length/2), m2=Math.floor(s2.length/2), m3=Math.floor(s3.length/2);
+  out({type:"assistant",message:{content:[{type:"text",text:"A".repeat(320)+s1.slice(0,m1)}]}});
+  out({type:"assistant",message:{content:[{type:"text",text:s1.slice(m1)+" mid "+s2.slice(0,m2)}]}});
+  out({type:"assistant",message:{content:[{type:"text",text:s2.slice(m2)+" "+s3.slice(0,m3)}]}});
+  out({type:"assistant",message:{content:[{type:"text",text:s3.slice(m3)+" end"}]}});
+  out({type:"result",is_error:false,result:"Done"});
+});`,
+    );
+    const streamed: string[] = [];
+    const reply = await runAgent({
+      instance: parseAgentInstance({
+        id: "claudeAgent",
+        driver: "claudeAgent",
+        environment: [{ name: "CUSTOM_API_KEY", value: envSecret, sensitive: true }],
+      }),
+      binary: bin,
+      env: { PATH: process.env.PATH, ANTHROPIC_API_KEY: inheritedSecret },
+      mcpUrl: "http://127.0.0.1:9/mcp",
+      token: runToken,
+      request: { runId: "r1b", instanceId: "claudeAgent", system: "SYS", prompt: "HI", media: [] },
+      signal: new AbortController().signal,
+      onText: (t) => streamed.push(t),
+    });
+    assert.equal(reply, "Done");
+    const joined = streamed.join("");
+    for (const leaked of [envSecret, inheritedSecret, runToken]) {
+      const half1 = leaked.slice(0, Math.floor(leaked.length / 2));
+      const half2 = leaked.slice(Math.floor(leaked.length / 2));
+      assert.ok(!joined.includes(leaked), "split-chunk streamTurn leaked full secret");
+      assert.ok(!joined.includes(half1), "split-chunk streamTurn leaked first half of secret");
+      assert.ok(!joined.includes(half2), "split-chunk streamTurn leaked second half of secret");
+    }
+    assert.ok(joined.includes("[redacted]"), "split-chunk streamTurn must replace secrets with [redacted]");
+  } finally {
+    rmSync(dir1b, { recursive: true, force: true });
+  }
+
   // 2. ACP runAcp (streamed agent_message_chunk, askPermission prompt, and final reply)
   const dir2 = mkdtempSync(join(tmpdir(), "omnisynth-redact-acp-"));
   try {
@@ -566,10 +615,13 @@ test("Pass 20270102-1 (12): build/compiler, TLS, proxy, routing, and OS-dir env 
       /cannot be changed/,
       name,
     );
-    // OS directory vars remain inheritable from host process.env for child tools.
+    // OS directory vars remain inheritable from host process.env for child tools,
+    // except XDG_RUNTIME_DIR which agentEnvironment strips from inherited agent environments.
     const childEnv = sanitizedChildEnv({ PATH: "/usr/bin", [name]: "/safe" });
     assert.equal(childEnv[name], "/safe", `sanitizedChildEnv should preserve inherited OS dir ${name}`);
   }
+  const xdgAgentEnv = agentEnvironment({ PATH: "/usr/bin", XDG_RUNTIME_DIR: "/run/user/1000" }, baseInst, "");
+  assert.equal(xdgAgentEnv.XDG_RUNTIME_DIR, undefined, "agentEnvironment must strip inherited XDG_RUNTIME_DIR");
 
   // Packaged fatal checks & launcher scripts cover NODE_USE_SYSTEM_CA and OPENSSL_DIR.
   assert.deepEqual(findFatalPackagedEnvVars({ NODE_USE_SYSTEM_CA: "0" }), []);

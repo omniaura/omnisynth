@@ -309,7 +309,7 @@ export function redactSecrets(text: string, ...keys: Array<string | undefined>):
     )
     .replace(/(^|[\r\n])((?:Set-)?Cookie[ \t]*:[ \t]*)[^\r\n]{4,}/gi, "$1$2[redacted]")
     .replace(
-      /\b((?:Set-)?Cookie[ \t]*:[ \t]*)(?!\[redacted\])[^=\s"'\r\n;,{}]+=[^\r\n"'{}]+/gi,
+      /\b((?:Set-)?Cookie[ \t]*:[ \t]*)(?!\[redacted\])[^=\s"'\r\n;,{}:]+=[^\r\n"'{}]+/gi,
       "$1[redacted]",
     )
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/:=-]{8,}/gi, "$1 [redacted]")

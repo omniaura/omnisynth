@@ -196,7 +196,7 @@ export async function listModels(providerId: ProviderId, opts?: InferenceRequest
   try {
     data = JSON.parse(text);
   } catch {
-    throw new Error(`${providerId} /models returned invalid JSON (HTTP ${res.status}): ${redactSecrets(text, provider.apiKey).slice(0, 200)}`);
+    throw new Error(`${providerId} /models returned invalid JSON (HTTP ${res.status}): ${redactSecrets(text.slice(0, 4096), provider.apiKey).slice(0, 200)}`);
   }
   const rawList = data && typeof data === "object" && !Array.isArray(data) ? (data as { data?: unknown }).data : undefined;
   if (!Array.isArray(rawList)) return [];

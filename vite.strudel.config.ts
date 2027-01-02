@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { defineConfig } from "vite";
 
 // Defense-in-depth fallback CSP for the web Strudel frame (`bun run build:web`) when served
@@ -10,6 +11,15 @@ const WEB_STRUDEL_CSP =
 export default defineConfig(({ mode }) => ({
   root: "strudel",
   base: "./",
+  // Route `@strudel/web` through its modular ESM source (`web.mjs`) instead of the
+  // pre-bundled `dist/index.mjs` monolith so `patchedDependencies` fixes for
+  // `@strudel/core`, `@strudel/mini`, `@strudel/tonal`, `superdough`, and `@tonaljs/*`
+  // apply uniformly to desktop, web, and CLI Strudel runtimes.
+  resolve: {
+    alias: {
+      "@strudel/web": resolve(__dirname, "node_modules/@strudel/web/web.mjs"),
+    },
+  },
   plugins:
     mode === "web"
       ? [

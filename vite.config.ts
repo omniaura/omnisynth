@@ -1,9 +1,15 @@
+import { resolve } from "node:path";
 import { defineConfig } from "vite";
 import solid from "vite-plugin-solid";
 import electron from "vite-plugin-electron/simple";
 
 // https://vite.dev/config/
 export default defineConfig({
+  resolve: {
+    alias: {
+      "@strudel/web": resolve(__dirname, "node_modules/@strudel/web/web.mjs"),
+    },
+  },
   plugins: [
     solid(),
     electron({

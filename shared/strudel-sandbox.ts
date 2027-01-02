@@ -720,9 +720,11 @@ export const BLOCKED_STRUDEL_GLOBALS: readonly string[] = [
   "startPresetNote",
   "getFontBufferSource",
   "registerSoundfonts",
+  "resetSoundfontCaches",
   // Sample-map fetchers, buffer loaders, global sound/effect registries, and loggers
   "fetchSampleMap",
   "loadBuffer",
+  "resetSamplerCaches",
   "getLoadedBuffer",
   "getCachedBuffer",
   "getSampleBuffer",

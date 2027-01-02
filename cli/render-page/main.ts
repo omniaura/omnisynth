@@ -292,7 +292,7 @@ const graphicsGuards = installGraphicsAllocationGuards({
   allowWebglContext: () => false,
   asyncEpoch: cliAsyncEpoch,
 });
-installAudioAllocationGuards({
+const audioBudget = installAudioAllocationGuards({
   soundfontNullOnError: true,
   OfflineAudioContextCtor: _OfflineAudioContext,
   blockedWorkletProcessors: BLOCKED_STRUDEL_WORKLET_PROCESSORS,
@@ -468,6 +468,8 @@ function abortCliEvalLoaderFetches(): void {
 }
 
 let hostAudioRenderActive = false;
+let resetSamplerCachesFn: (() => void) | null = null;
+let resetSoundfontCachesFn: (() => void) | null = null;
 
 function resetCliEvalIsolation(): void {
   scopedListeners.resetEpoch();
@@ -480,6 +482,22 @@ function resetCliEvalIsolation(): void {
   resetStrudelCutGroups();
   drainCliEvalTimers();
   closeUntrustedCliContexts();
+  if (audioBudget.liveSamples() >= _MathFloor(audioBudget.maxSamples * 0.5)) {
+    if (resetSamplerCachesFn) {
+      try {
+        _ReflectApply(resetSamplerCachesFn, undefined, []);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (resetSoundfontCachesFn) {
+      try {
+        _ReflectApply(resetSoundfontCachesFn, undefined, []);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
   graphicsGuards.revokeTrackedBlobUrls();
   scrubUntrustedCliGlobals();
 }
@@ -896,6 +914,14 @@ function init(): Promise<void> {
     const _resetVoicings =
       typeof (tonal as unknown as { resetVoicings?: () => void }).resetVoicings === "function"
         ? (tonal as unknown as { resetVoicings: () => void }).resetVoicings
+        : null;
+    resetSamplerCachesFn =
+      typeof (webaudio as unknown as { resetSamplerCaches?: () => void }).resetSamplerCaches === "function"
+        ? (webaudio as unknown as { resetSamplerCaches: () => void }).resetSamplerCaches
+        : null;
+    resetSoundfontCachesFn =
+      typeof (soundfonts as unknown as { resetSoundfontCaches?: () => void }).resetSoundfontCaches === "function"
+        ? (soundfonts as unknown as { resetSoundfontCaches: () => void }).resetSoundfontCaches
         : null;
     resetCoreTimelines = () => {
       if (_resetTimelines) {

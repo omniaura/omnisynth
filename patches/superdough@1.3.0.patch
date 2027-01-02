@@ -1,0 +1,249 @@
+diff --git a/dist/index.mjs b/dist/index.mjs
+index da81977..4c9a698 100644
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -842,7 +842,13 @@ const Qn = (e, t) => {
+     0,
+     e.begin
+   ), Z.push(h, u, y), { modulator: W, toCleanup: Z };
+-}, yt = {}, tt = {}, Eo = (e) => yt[e];
++}, MAX_SAMPLER_CACHE = 256, MAX_WAVETABLE_CACHE = 128, yt = new Map(), tt = new Map(), setBoundedCache = (m, k, v, max) => {
++  if (!m.has(k) && m.size >= max) {
++    const first = m.keys().next();
++    if (!first.done) m.delete(first.value);
++  }
++  m.set(k, v);
++}, Eo = (e) => yt.get(e);
+ function qn(e, t) {
+   var n = 1024;
+   if (e < n) return e + " B";
+@@ -873,17 +879,28 @@ const $n = async (e, t, n) => {
+   return { bufferSource: s, offset: h, bufferDuration: r, playbackDuration: m, sliceDuration: G };
+ }, dt = (e, t, n, o = 0) => {
+   const a = n ? `sound "${n}:${o}"` : "sample";
+-  if (e = e.replace("#", "%23"), !tt[e]) {
++  e = e.replace("#", "%23");
++  let existing = tt.get(e);
++  if (!existing) {
+     j(`[sampler] load ${a}..`, "load-sample", { url: e });
+     const c = Date.now();
+-    tt[e] = fetch(e).then((s) => s.arrayBuffer()).then(async (s) => {
++    const p = fetch(e).then((s) => {
++      if (s && s.ok === !1) throw new Error(`Failed to fetch sample: HTTP ${s.status}`);
++      return s.arrayBuffer();
++    }).then(async (s) => {
+       const d = Date.now() - c, l = qn(s.byteLength);
+       j(`[sampler] load ${a}... done! loaded ${l} in ${d}ms`, "loaded-sample", { url: e });
+       const i = await t.decodeAudioData(s);
+-      return yt[e] = i, i;
++      return setBoundedCache(yt, e, i, MAX_SAMPLER_CACHE), i;
++    }).catch((err) => {
++      if (tt.get(e) === p) tt.delete(e);
++      yt.delete(e);
++      throw err;
+     });
++    setBoundedCache(tt, e, p, MAX_SAMPLER_CACHE);
++    existing = p;
+   }
+-  return tt[e];
++  return existing;
+ };
+ function to(e) {
+   const t = z(), n = t.createBuffer(e.numberOfChannels, e.length, t.sampleRate);
+@@ -891,7 +908,7 @@ function to(e) {
+     n.copyToChannel(e.getChannelData(o).slice().reverse(), o, o);
+   return n;
+ }
+-const Oo = (e) => yt[e];
++const Oo = (e) => yt.get(e);
+ function Ot(e) {
+   if (e.startsWith("bubo:")) {
+     const [t, n] = e.split(":");
+@@ -1164,7 +1181,7 @@ async function mo(e, t, n = 2048) {
+       const p = i * n;
+       l[i] = c.subarray(p, p + n);
+     }
+-    return it.add(o), { frames: l, frameLen: n, numFrames: d, key: o };
++    return it.size >= MAX_WAVETABLE_CACHE && it.clear(), it.add(o), { frames: l, frameLen: n, numFrames: d, key: o };
+   }
+   return { frameLen: n, key: o };
+ }
+@@ -1192,17 +1209,30 @@ async function yo(e) {
+   const t = Xo(e) || 44100;
+   return await new OfflineAudioContext(1, 1, t).decodeAudioData(e);
+ }
+-const nt = {}, bo = (e, t) => {
+-  if (e = e.replace("#", "%23"), !nt[e]) {
++const nt = new Map(), bo = (e, t) => {
++  e = e.replace("#", "%23");
++  let existing = nt.get(e);
++  if (!existing) {
+     j(`[wavetable] load table ${t}..`, "load-table", { url: e });
+     const n = Date.now();
+-    nt[e] = fetch(e).then((o) => o.arrayBuffer()).then(async (o) => {
++    const p = fetch(e).then((o) => {
++      if (o && o.ok === !1) throw new Error(`Failed to fetch wavetable: HTTP ${o.status}`);
++      return o.arrayBuffer();
++    }).then(async (o) => {
+       const a = Date.now() - n, c = Go(o.byteLength);
+       return j(`[wavetable] load table ${t}... done! loaded ${c} in ${a}ms`, "loaded-table", { url: e }), await yo(o);
++    }).catch((err) => {
++      if (nt.get(e) === p) nt.delete(e);
++      throw err;
+     });
++    setBoundedCache(nt, e, p, MAX_WAVETABLE_CACHE);
++    existing = p;
+   }
+-  return nt[e];
++  return existing;
+ };
++function resetSamplerCaches() {
++  yt.clear(), tt.clear(), nt.clear(), it.clear();
++}
+ function qt(e, t = "") {
+   if (!e.startsWith("github:"))
+     throw new Error('expected "github:" at the start of pseudoUrl');
+@@ -2512,6 +2542,7 @@ export {
+   tc as resetDefaults,
+   rc as resetGlobalEffects,
+   cc as resetLoadedSounds,
++  resetSamplerCaches,
+   ho as resetSeenKeys,
+   to as reverseBuffer,
+   ao as samples,
+diff --git a/sampler.mjs b/sampler.mjs
+index 25c34c6..fb12185 100644
+--- a/sampler.mjs
++++ b/sampler.mjs
+@@ -11,10 +11,24 @@ import {
+ } from './helpers.mjs';
+ import { logger } from './logger.mjs';
+ 
+-const bufferCache = {}; // string: Promise<ArrayBuffer>
+-const loadCache = {}; // string: Promise<ArrayBuffer>
++const MAX_SAMPLER_CACHE = 256;
++const bufferCache = new Map();
++const loadCache = new Map();
++
++function setBounded(map, key, val) {
++  if (!map.has(key) && map.size >= MAX_SAMPLER_CACHE) {
++    const first = map.keys().next();
++    if (!first.done) map.delete(first.value);
++  }
++  map.set(key, val);
++}
++
++export function resetSamplerCaches() {
++  bufferCache.clear();
++  loadCache.clear();
++}
+ 
+-export const getCachedBuffer = (url) => bufferCache[url];
++export const getCachedBuffer = (url) => bufferCache.get(url);
+ 
+ function humanFileSize(bytes, si) {
+   var thresh = si ? 1000 : 1024;
+@@ -86,22 +100,32 @@ export const getSampleBufferSource = async (hapValue, bank, resolveUrl) => {
+ export const loadBuffer = (url, ac, s, n = 0) => {
+   const label = s ? `sound "${s}:${n}"` : 'sample';
+   url = url.replace('#', '%23');
+-  if (!loadCache[url]) {
++  let existing = loadCache.get(url);
++  if (!existing) {
+     logger(`[sampler] load ${label}..`, 'load-sample', { url });
+     const timestamp = Date.now();
+-    loadCache[url] = fetch(url)
+-      .then((res) => res.arrayBuffer())
++    const p = fetch(url)
++      .then((res) => {
++        if (res && res.ok === false) throw new Error(`Failed to fetch sample: HTTP ${res.status}`);
++        return res.arrayBuffer();
++      })
+       .then(async (res) => {
+         const took = Date.now() - timestamp;
+         const size = humanFileSize(res.byteLength);
+-        // const downSpeed = humanFileSize(res.byteLength / took);
+         logger(`[sampler] load ${label}... done! loaded ${size} in ${took}ms`, 'loaded-sample', { url });
+         const decoded = await ac.decodeAudioData(res);
+-        bufferCache[url] = decoded;
++        setBounded(bufferCache, url, decoded);
+         return decoded;
++      })
++      .catch((err) => {
++        if (loadCache.get(url) === p) loadCache.delete(url);
++        bufferCache.delete(url);
++        throw err;
+       });
++    setBounded(loadCache, url, p);
++    existing = p;
+   }
+-  return loadCache[url];
++  return existing;
+ };
+ 
+ export function reverseBuffer(buffer) {
+@@ -114,7 +138,7 @@ export function reverseBuffer(buffer) {
+ }
+ 
+ export const getLoadedBuffer = (url) => {
+-  return bufferCache[url];
++  return bufferCache.get(url);
+ };
+ 
+ function resolveSpecialPaths(base) {
+diff --git a/wavetable.mjs b/wavetable.mjs
+index 6ef1f0e..7375f92 100644
+--- a/wavetable.mjs
++++ b/wavetable.mjs
+@@ -57,6 +57,7 @@ async function getPayload(url, label, frameLen = 2048) {
+       const start = i * frameLen;
+       frames[i] = ch0.subarray(start, start + frameLen);
+     }
++    if (seenKeys.size >= 128) seenKeys.clear();
+     seenKeys.add(key);
+     return { frames, frameLen, numFrames, key };
+   }
+@@ -107,23 +108,38 @@ async function decodeAtNativeRate(arr) {
+   return await tempAC.decodeAudioData(arr);
+ }
+ 
+-const loadCache = {};
++const MAX_WAVETABLE_CACHE = 128;
++const loadCache = new Map();
+ const loadBuffer = (url, label) => {
+   url = url.replace('#', '%23');
+-  if (!loadCache[url]) {
++  let existing = loadCache.get(url);
++  if (!existing) {
+     logger(`[wavetable] load table ${label}..`, 'load-table', { url });
+     const timestamp = Date.now();
+-    loadCache[url] = fetch(url)
+-      .then((res) => res.arrayBuffer())
++    const p = fetch(url)
++      .then((res) => {
++        if (res && res.ok === false) throw new Error(`Failed to fetch wavetable: HTTP ${res.status}`);
++        return res.arrayBuffer();
++      })
+       .then(async (res) => {
+         const took = Date.now() - timestamp;
+         const size = humanFileSize(res.byteLength);
+         logger(`[wavetable] load table ${label}... done! loaded ${size} in ${took}ms`, 'loaded-table', { url });
+         const decoded = await decodeAtNativeRate(res);
+         return decoded;
++      })
++      .catch((err) => {
++        if (loadCache.get(url) === p) loadCache.delete(url);
++        throw err;
+       });
++    if (!loadCache.has(url) && loadCache.size >= MAX_WAVETABLE_CACHE) {
++      const first = loadCache.keys().next();
++      if (!first.done) loadCache.delete(first.value);
++    }
++    loadCache.set(url, p);
++    existing = p;
+   }
+-  return loadCache[url];
++  return existing;
+ };
+ 
+ function githubPath(base, subpath = '') {

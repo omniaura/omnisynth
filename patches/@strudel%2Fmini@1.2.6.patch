@@ -1,0 +1,74 @@
+diff --git a/dist/index.mjs b/dist/index.mjs
+index e418954..6e1df57 100644
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -1285,7 +1285,9 @@ const ue = 3e-4, Vr = (t, i) => (e, f) => {
+           break;
+         }
+         case "replicate": {
+-          const { amount: c } = g.arguments_;
++          const { amount: c } = g.arguments_, n = Number(c);
++          if (!Number.isFinite(n) || n < 0 || n > 1024)
++            throw new RangeError(`mini replicate (!${c}) exceeds maximum 1024.`);
+           e = y.reify(e), e = e._repeatCycles(c)._fast(c);
+           break;
+         }
+@@ -1305,10 +1307,15 @@ const ue = 3e-4, Vr = (t, i) => (e, f) => {
+         case "range": {
+           const c = i(g.arguments_.element);
+           e = y.reify(e);
+-          const F = (w, P, R = 1) => Array.from(
+-            { length: Math.abs(P - w) / R + 1 },
+-            (su, iu) => w < P ? w + iu * R : w - iu * R
+-          );
++          const F = (w, P, R = 1) => {
++            const st = Number(w), en = Number(P), sp = Number(R);
++            if (!Number.isFinite(st) || !Number.isFinite(en) || !Number.isFinite(sp) || sp <= 0)
++              throw new RangeError(`mini range (${w}..${P}) requires finite bounds.`);
++            const len = Math.floor(Math.abs(en - st) / sp) + 1;
++            if (len > 1024)
++              throw new RangeError(`mini range (${w}..${P}) length (${len}) exceeds maximum 1024.`);
++            return Array.from({ length: len }, (su, iu) => st < en ? st + iu * sp : st - iu * sp);
++          };
+           e = ((w, P) => w.squeezeBind((R) => P.bind((su) => y.fastcat(...F(R, su)))))(e, c);
+           break;
+         }
+diff --git a/mini.mjs b/mini.mjs
+index d138d9f..2b1aeb8 100644
+--- a/mini.mjs
++++ b/mini.mjs
+@@ -29,6 +29,10 @@ const applyOptions = (parent, enter) => (pat, i) => {
+         }
+         case 'replicate': {
+           const { amount } = op.arguments_;
++          const n = Number(amount);
++          if (!Number.isFinite(n) || n < 0 || n > 1024) {
++            throw new RangeError(`mini replicate (!${amount}) exceeds maximum 1024.`);
++          }
+           pat = strudel.reify(pat);
+           pat = pat._repeatCycles(amount)._fast(amount);
+           break;
+@@ -55,10 +59,19 @@ const applyOptions = (parent, enter) => (pat, i) => {
+         case 'range': {
+           const friend = enter(op.arguments_.element);
+           pat = strudel.reify(pat);
+-          const arrayRange = (start, stop, step = 1) =>
+-            Array.from({ length: Math.abs(stop - start) / step + 1 }, (value, index) =>
+-              start < stop ? start + index * step : start - index * step,
+-            );
++          const arrayRange = (start, stop, step = 1) => {
++            const st = Number(start);
++            const en = Number(stop);
++            const sp = Number(step);
++            if (!Number.isFinite(st) || !Number.isFinite(en) || !Number.isFinite(sp) || sp <= 0) {
++              throw new RangeError(`mini range (${start}..${stop}) requires finite bounds.`);
++            }
++            const len = Math.floor(Math.abs(en - st) / sp) + 1;
++            if (len > 1024) {
++              throw new RangeError(`mini range (${start}..${stop}) length (${len}) exceeds maximum 1024.`);
++            }
++            return Array.from({ length: len }, (value, index) => (st < en ? st + index * sp : st - index * sp));
++          };
+           let range = (apat, bpat) => apat.squeezeBind((a) => bpat.bind((b) => strudel.fastcat(...arrayRange(a, b))));
+           pat = range(pat, friend);
+           break;

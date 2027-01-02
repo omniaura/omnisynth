@@ -1,0 +1,552 @@
+diff --git a/dist/index.mjs b/dist/index.mjs
+index 345c62f..a695a22 100644
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -74,7 +74,21 @@ const nh = (t, e) => bt(Math.round(sn(t ?? 0, 0)), e), sh = (t) => {
+ }, rn = (t, e) => t.slice(e).concat(t.slice(0, e)), on = (...t) => t.reduce(
+   (e, n) => (...s) => e(n(...s)),
+   (e) => e
+-), oh = (...t) => on(...t.reverse()), lt = (t) => t.filter((e) => e != null), G = (t) => [].concat(...t), ot = (t) => t, ch = (t, e) => t, _t = (t, e) => Array.from({ length: e - t + 1 }, (n, s) => s + t);
++), oh = (...t) => on(...t.reverse()), lt = (t) => t.filter((e) => e != null), G = (t) => [].concat(...t), ot = (t) => t, ch = (t, e) => t, _t = (t, e) => {
++  const min = Number(t), max = Number(e), len = max - min + 1;
++  if (!Number.isFinite(len) || len > 1024)
++    throw new RangeError(`listRange length (${len}) exceeds maximum 1024.`);
++  if (len <= 0)
++    return [];
++  return Array.from({ length: Math.floor(len) }, (n, s) => s + min);
++};
++const MAX_STRUDEL_COMBINATOR_REPEATS = 256, MAX_STRUDEL_COMBINATOR_STEPS = 1024;
++function assertSafeStrudelCount(raw, max, label, min = 0) {
++  const n = Number(raw);
++  if (!Number.isFinite(n) || n < min || n > max)
++    throw new RangeError(`${label} count (${raw}) must be between ${min} and ${max}.`);
++  return Math.floor(n);
++}
+ function w(t, e, n = t.length) {
+   const s = function r(...o) {
+     if (o.length >= n)
+@@ -1585,10 +1599,12 @@ const od = l("round", function(t) {
+ }), Bd = l("outside", function(t, e, n) {
+   return e(n._fast(t))._slow(t);
+ }), Od = l("lastOf", function(t, e, n) {
+-  const s = Array(t - 1).fill(n);
++  const c = assertSafeStrudelCount(t, MAX_STRUDEL_COMBINATOR_REPEATS, "lastOf", 1);
++  const s = Array(c - 1).fill(n);
+   return s.push(e(n)), fe(...s);
+ }), { firstOf: zd, every: Md } = l(["firstOf", "every"], function(t, e, n) {
+-  const s = Array(t - 1).fill(n);
++  const c = assertSafeStrudelCount(t, MAX_STRUDEL_COMBINATOR_REPEATS, "every", 1);
++  const s = Array(c - 1).fill(n);
+   return s.unshift(e(n)), fe(...s);
+ }), Pd = l("apply", function(t, e) {
+   return t(e);
+@@ -1687,25 +1703,41 @@ const Zd = l(
+ }), { echoWith: sm, echowith: rm, stutWith: om, stutwith: cm } = l(
+   ["echoWith", "echowith", "stutWith", "stutwith"],
+   function(t, e, n, s) {
+-    return z(..._t(0, t - 1).map((r) => n(s.late(m(e).mul(r)), r)));
++    const c = assertSafeStrudelCount(t, MAX_STRUDEL_COMBINATOR_REPEATS, "echoWith", 0);
++    return c === 0 ? q : z(..._t(0, c - 1).map((r) => n(s.late(m(e).mul(r)), r)));
+   }
+ ), im = l("echo", function(t, e, n, s) {
+   return s._echoWith(t, e, (r, o) => r.gain(Math.pow(n, o)));
+ }), um = l("stut", function(t, e, n, s) {
+   return s._echoWith(t, n, (r, o) => r.gain(Math.pow(e, o)));
+ }), Wn = l("applyN", function(t, e, n) {
++  const c = assertSafeStrudelCount(t, MAX_STRUDEL_COMBINATOR_REPEATS, "applyN", 0);
+   let s = n;
+-  for (let r = 0; r < t; r++)
++  for (let r = 0; r < c; r++)
+     s = e(s);
+   return s;
+ }), am = l(["plyWith", "plywith"], function(t, e, n) {
+-  const s = n.fmap((r) => mt(..._t(0, t - 1).map((o) => Wn(o, e, r)))._fast(t)).squeezeJoin();
+-  return J && (s._steps = m(t).mulmaybe(n._steps)), s;
++  const c = assertSafeStrudelCount(t, MAX_STRUDEL_COMBINATOR_REPEATS, "plyWith", 0);
++  if (c === 0) return q;
++  const s = n.fmap((r) => {
++    const items = new Array(c);
++    let cur = r;
++    for (let o = 0; o < c; o++) {
++      items[o] = cur;
++      if (o + 1 < c) cur = e(cur);
++    }
++    return mt(...items)._fast(c);
++  }).squeezeJoin();
++  return J && (s._steps = m(c).mulmaybe(n._steps)), s;
+ }), lm = l(["plyForEach", "plyforeach"], function(t, e, n) {
+-  const s = n.fmap((r) => mt(mt(C(r), ..._t(1, t - 1).map((o) => e(C(r), o))))._fast(t)).squeezeJoin();
+-  return J && (s._steps = m(t).mulmaybe(n._steps)), s;
++  const c = assertSafeStrudelCount(t, MAX_STRUDEL_COMBINATOR_REPEATS, "plyForEach", 0);
++  if (c === 0) return q;
++  const s = n.fmap((r) => mt(mt(C(r), ..._t(1, c - 1).map((o) => e(C(r), o))))._fast(c)).squeezeJoin();
++  return J && (s._steps = m(c).mulmaybe(n._steps)), s;
+ }), jt = function(t, e, n = !1) {
+-  return t = m(t), Z(
++  const c = assertSafeStrudelCount(t, MAX_STRUDEL_COMBINATOR_REPEATS, "iter", 0);
++  if (c === 0) return q;
++  return t = m(c), Z(
+     ..._t(0, t.sub(1)).map(
+       (s) => n ? e.late(m(s).div(t)) : e.early(m(s).div(t))
+     )
+@@ -1735,10 +1767,11 @@ const Zd = l(
+   !0,
+   !0
+ ), Jt = function(t, e, n, s = !1, r = !1) {
+-  const o = Array(t - 1).fill(!1);
++  const c = assertSafeStrudelCount(t, MAX_STRUDEL_COMBINATOR_REPEATS, "chunk", 1);
++  const o = Array(c - 1).fill(!1);
+   o.unshift(!0);
+-  const i = jt(t, Q(...o), !s);
+-  return r || (n = n.repeatCycles(t)), n.when(i, e);
++  const i = jt(c, Q(...o), !s);
++  return r || (n = n.repeatCycles(c)), n.when(i, e);
+ }, { chunk: mm, slowchunk: ym, slowChunk: wm } = l(
+   ["chunk", "slowchunk", "slowChunk"],
+   function(t, e, n) {
+@@ -1761,10 +1794,12 @@ const Zd = l(
+   !0,
+   !0
+ ), { chunkinto: km, chunkInto: qm } = l(["chunkinto", "chunkInto"], function(t, e, n) {
+-  return n.into(N(!0, ...Array(t - 1).fill(!1))._iterback(t), e);
++  const c = assertSafeStrudelCount(t, MAX_STRUDEL_COMBINATOR_REPEATS, "chunkInto", 1);
++  return n.into(N(!0, ...Array(c - 1).fill(!1))._iterback(c), e);
+ }), { chunkbackinto: Sm, chunkBackInto: Am } = l(["chunkbackinto", "chunkBackInto"], function(t, e, n) {
++  const c = assertSafeStrudelCount(t, MAX_STRUDEL_COMBINATOR_REPEATS, "chunkBackInto", 1);
+   return n.into(
+-    N(!0, ...Array(t - 1).fill(!1))._iter(t)._early(1),
++    N(!0, ...Array(c - 1).fill(!1))._iter(c)._early(1),
+     e
+   );
+ }), Tm = l(
+@@ -1994,7 +2029,9 @@ f.prototype.s_zip = f.prototype.zip;
+ const Um = Vn;
+ f.prototype.steps = f.prototype.pace;
+ const Xm = l("chop", function(t, e) {
+-  const s = Array.from({ length: t }, (i, a) => a).map((i) => ({ begin: i / t, end: (i + 1) / t })), r = function(i, a) {
++  const c = assertSafeStrudelCount(t, MAX_STRUDEL_COMBINATOR_STEPS, "chop", 0);
++  if (c === 0) return q;
++  const s = Array.from({ length: c }, (i, a) => a).map((i) => ({ begin: i / c, end: (i + 1) / c })), r = function(i, a) {
+     if ("begin" in i && "end" in i && i.begin !== void 0 && i.end !== void 0) {
+       const u = i.end - i.begin;
+       a = { begin: i.begin + a.begin * u, end: i.begin + a.end * u };
+@@ -2003,10 +2040,12 @@ const Xm = l("chop", function(t, e) {
+   }, o = function(i) {
+     return Q(s.map((a) => r(i, a)));
+   };
+-  return e.squeezeBind(o).setSteps(J ? m(t).mulmaybe(e._steps) : void 0);
++  return e.squeezeBind(o).setSteps(J ? m(c).mulmaybe(e._steps) : void 0);
+ }), Km = l("striate", function(t, e) {
+-  const s = Array.from({ length: t }, (o, i) => i).map((o) => ({ begin: o / t, end: (o + 1) / t })), r = Z(...s);
+-  return e.set(r)._fast(t).setSteps(J ? m(t).mulmaybe(e._steps) : void 0);
++  const c = assertSafeStrudelCount(t, MAX_STRUDEL_COMBINATOR_STEPS, "striate", 0);
++  if (c === 0) return q;
++  const s = Array.from({ length: c }, (o, i) => i).map((o) => ({ begin: o / c, end: (o + 1) / c })), r = Z(...s);
++  return e.set(r)._fast(c).setSteps(J ? m(c).mulmaybe(e._steps) : void 0);
+ }), he = function(t, e, n = 0.5) {
+   return e.speed(1 / t * n).unit("c").slow(t);
+ }, ss = l(
+@@ -2927,7 +2966,10 @@ const sf = (t) => C({}).bmod(t), { transient: rf } = c(["transient", "transsusta
+   const [n, s] = t;
+   return Math.min(n, s) <= 1 ? [t, e] : we(...n > s ? lf(t, e) : pf(t, e));
+ }, ge = function(t, e) {
+-  const n = t < 0, s = Math.abs(t), r = e - s, o = Array(s).fill([1]), i = Array(r).fill([0]), a = we([s, r], [o, i]), u = G(a[1][0]).concat(G(a[1][1]));
++  const oNum = Number(t), sNum = assertSafeStrudelCount(e, MAX_STRUDEL_COMBINATOR_STEPS, "bjorklund", 0);
++  if (!Number.isFinite(oNum) || Math.abs(oNum) > sNum)
++    throw new RangeError(`bjorklund(${t}, ${e}) pulses must satisfy |pulses| <= steps <= ${MAX_STRUDEL_COMBINATOR_STEPS}.`);
++  const n = oNum < 0, s = Math.floor(Math.abs(oNum)), r = sNum - s, o = Array(s).fill([1]), i = Array(r).fill([0]), a = we([s, r], [o, i]), u = G(a[1][0]).concat(G(a[1][1]));
+   return n ? u.map((p) => 1 - p) : u;
+ }, kt = function(t, e, n) {
+   const s = ge(t, e);
+@@ -2950,8 +2992,10 @@ const sf = (t) => C({}).bmod(t), { transient: rf } = c(["transient", "transsusta
+ }), Sy = l(["euclidLegatoRot"], function(t, e, n, s) {
+   return be(t, e, n, s);
+ }), { euclidish: Ay, eish: Ty } = l(["euclidish", "eish"], function(t, e, n, s) {
+-  const r = de(ge(t, e), new Array(t).fill(1), n);
+-  return s.struct(r).setSteps(e);
++  const pCount = assertSafeStrudelCount(t, MAX_STRUDEL_COMBINATOR_STEPS, "euclidish", 0);
++  const sCount = assertSafeStrudelCount(e, MAX_STRUDEL_COMBINATOR_STEPS, "euclidish", 0);
++  const r = de(ge(pCount, sCount), new Array(pCount).fill(1), n);
++  return s.struct(r).setSteps(sCount);
+ });
+ function ff(t, e, n = 0.05, s = 0.1, r = 0.1, o = globalThis.setInterval, i = globalThis.clearInterval, a = !0) {
+   let u = 0, p = 0, h = 10 ** 4, y = 0.01;
+@@ -3360,20 +3404,22 @@ const nw = j(() => Wt), sw = j(() => Wt), rw = j(() => Ft), ow = j(() => Ft), Cf
+   let o = s ^ Math.imul(r ^ 2246822507, 3266489909);
+   return o ^= Math.imul(e ^ 2135587861, 2654435769), o ^= Math.imul(n ^ 374761393, 668265261), o >>> 0;
+ }, ne = (t, e = 0, n = 0) => Cf(Bf(t, e, n)) / 4294967296, Of = (t, e, n = 0) => {
++  const c = assertSafeStrudelCount(e, MAX_STRUDEL_COMBINATOR_STEPS, "getRandsAtTime", 0);
+   const s = xf(t);
+-  if (e === 1)
++  if (c === 1)
+     return ne(s, 0, n);
+-  const r = new Array(e);
+-  for (let o = 0; o < e; o++) r[o] = ne(s, o, n);
++  const r = new Array(c);
++  for (let o = 0; o < c; o++) r[o] = ne(s, o, n);
+   return r;
+ }, Ce = (t) => {
+   const e = t << 13 ^ t, n = e >> 17 ^ e;
+   return n << 5 ^ n;
+ }, zf = (t) => t - Math.trunc(t), Mf = (t) => Ce(Math.trunc(zf(t / 300) * 536870912)), se = (t) => t % 536870912 / 536870912, Pf = (t, e) => {
+-  if (e === 1)
++  const c = assertSafeStrudelCount(e, MAX_STRUDEL_COMBINATOR_STEPS, "getRandsAtTime", 0);
++  if (c === 1)
+     return Math.abs(se(t));
+   const n = [];
+-  for (let s = 0; s < e; s++)
++  for (let s = 0; s < c; s++)
+     n.push(se(t)), t = Ce(t);
+   return n;
+ }, Ef = (t, e) => Pf(Mf(t), e);
+@@ -3389,16 +3435,26 @@ const K = (t, e = 1, n = 0) => xe === "legacy" ? Ef(t + n, e) : Of(t, e, n), cw
+   const e = d(t).log2(0).floor().add(1);
+   return $f(t, e);
+ }, $f = (t, e = 16) => d(t).withValue((n) => (s) => {
++  const c = assertSafeStrudelCount(s, MAX_STRUDEL_COMBINATOR_STEPS, "binaryNL", 0);
+   const r = [];
+-  for (let o = s - 1; o >= 0; o--)
++  for (let o = c - 1; o >= 0; o--)
+     r.push(n >> o & 1);
+   return r;
+-}).appLeft(d(e)), aw = (t) => j((e) => (n) => K(e, n).map(Math.abs)).appLeft(d(t)), Nf = (t) => j((e, n) => {
+-  const r = K(e.floor().add(0.5), t, n.randSeed).map((i, a) => [i, a]).sort((i, a) => (i[0] > a[0]) - (i[0] < a[0])).map((i) => i[1]), o = e.cyclePos().mul(t).floor() % t;
+-  return r[o];
+-})._segment(t), Be = (t, e, n) => {
+-  const s = [...Array(e).keys()].map((r) => n.zoom(m(r).div(e), m(r + 1).div(e)));
+-  return t.fmap((r) => s[r].repeatCycles(e)._fast(e)).innerJoin();
++}).appLeft(d(e)), aw = (t) => j((e) => (n) => {
++  const c = assertSafeStrudelCount(n, MAX_STRUDEL_COMBINATOR_STEPS, "randL", 0);
++  const v = K(e, c);
++  return (Array.isArray(v) ? v : [v]).map(Math.abs);
++}).appLeft(d(t)), Nf = (t) => {
++  const c = assertSafeStrudelCount(t, MAX_STRUDEL_COMBINATOR_STEPS, "randrun", 1);
++  return j((e, n) => {
++    const raw = K(e.floor().add(0.5), c, n.randSeed), arr = Array.isArray(raw) ? raw : [raw];
++    const r = arr.map((i, a) => [i, a]).sort((i, a) => (i[0] > a[0]) - (i[0] < a[0])).map((i) => i[1]), o = e.cyclePos().mul(c).floor() % c;
++    return r[o];
++  })._segment(c);
++}, Be = (t, e, n) => {
++  const c = assertSafeStrudelCount(e, MAX_STRUDEL_COMBINATOR_STEPS, "rearrange", 1);
++  const s = [...Array(c).keys()].map((r) => n.zoom(m(r).div(c), m(r + 1).div(c)));
++  return t.fmap((r) => s[r].repeatCycles(c)._fast(c)).innerJoin();
+ }, lw = l("shuffle", (t, e) => Be(Nf(t), t, e)), pw = l("scramble", (t, e) => Be(ze(t)._segment(t), t, e)), Lf = (t, e) => new f((n) => {
+   let { randSeed: s, ...r } = n.controls;
+   return s = t(s), e.query(n.setControls({ ...r, randSeed: s }));
+diff --git a/util.mjs b/util.mjs
+index 915a2cb..3647751 100644
+--- a/util.mjs
++++ b/util.mjs
+@@ -172,7 +172,16 @@ export const flatten = (arr) => [].concat(...arr);
+ export const id = (a) => a;
+ export const constant = (a, b) => a;
+ 
+-export const listRange = (min, max) => Array.from({ length: max - min + 1 }, (_, i) => i + min);
++export const listRange = (min, max) => {
++  const lo = Number(min);
++  const hi = Number(max);
++  const len = hi - lo + 1;
++  if (!Number.isFinite(len) || len > 1024) {
++    throw new RangeError(`listRange length (${len}) exceeds maximum 1024.`);
++  }
++  if (len <= 0) return [];
++  return Array.from({ length: Math.floor(len) }, (_, i) => i + lo);
++};
+ 
+ export function curry(func, overload, arity = func.length) {
+   const fn = function curried(...args) {
+diff --git a/euclid.mjs b/euclid.mjs
+index 98c21a1..4f0bcd6 100644
+--- a/euclid.mjs
++++ b/euclid.mjs
+@@ -41,9 +41,14 @@ const _bjorklund = function (n, x) {
+ };
+ 
+ export const bjorklund = function (ons, steps) {
+-  const inverted = ons < 0;
+-  const absOns = Math.abs(ons);
+-  const offs = steps - absOns;
++  const oNum = Number(ons);
++  const sNum = Number(steps);
++  if (!Number.isFinite(oNum) || !Number.isFinite(sNum) || sNum < 0 || sNum > 1024 || Math.abs(oNum) > sNum) {
++    throw new RangeError(`bjorklund(${ons}, ${steps}) pulses must satisfy |pulses| <= steps <= 1024.`);
++  }
++  const inverted = oNum < 0;
++  const absOns = Math.floor(Math.abs(oNum));
++  const offs = Math.floor(sNum) - absOns;
+   const ones = Array(absOns).fill([1]);
+   const zeros = Array(offs).fill([0]);
+   const result = _bjorklund([absOns, offs], [ones, zeros]);
+@@ -216,6 +221,11 @@ export const euclidLegatoRot = register(['euclidLegatoRot'], function (pulses, s
+  * .pan(sine.slow(8))
+  */
+ export const { euclidish, eish } = register(['euclidish', 'eish'], function (pulses, steps, perc, pat) {
+-  const morphed = _morph(bjorklund(pulses, steps), new Array(pulses).fill(1), perc);
+-  return pat.struct(morphed).setSteps(steps);
++  const p = Number(pulses);
++  const s = Number(steps);
++  if (!Number.isFinite(p) || !Number.isFinite(s) || p < 0 || s < 0 || s > 1024 || p > s) {
++    throw new RangeError(`euclidish(${pulses}, ${steps}) exceeds safety bounds.`);
++  }
++  const morphed = _morph(bjorklund(Math.floor(p), Math.floor(s)), new Array(Math.floor(p)).fill(1), perc);
++  return pat.struct(morphed).setSteps(Math.floor(s));
+ });
+diff --git a/pattern.mjs b/pattern.mjs
+index 7466f59..83be237 100644
+--- a/pattern.mjs
++++ b/pattern.mjs
+@@ -1992,8 +1992,16 @@ export const outside = register('outside', function (factor, f, pat) {
+  * @example
+  * note("c3 d3 e3 g3").lastOf(4, x=>x.rev())
+  */
++const MAX_STRUDEL_COMBINATOR_REPEATS = 256, MAX_STRUDEL_COMBINATOR_STEPS = 1024;
++function assertSafeStrudelCount(raw, max, label, min = 0) {
++  const n = Number(raw);
++  if (!Number.isFinite(n) || n < min || n > max)
++    throw new RangeError(`${label} count (${raw}) must be between ${min} and ${max}.`);
++  return Math.floor(n);
++}
+ export const lastOf = register('lastOf', function (n, func, pat) {
+-  const pats = Array(n - 1).fill(pat);
++  const c = assertSafeStrudelCount(n, MAX_STRUDEL_COMBINATOR_REPEATS, 'lastOf', 1);
++  const pats = Array(c - 1).fill(pat);
+   pats.push(func(pat));
+   return slowcatPrime(...pats);
+ });
+@@ -2020,7 +2028,8 @@ export const lastOf = register('lastOf', function (n, func, pat) {
+  * note("c3 d3 e3 g3").every(4, x=>x.rev())
+  */
+ export const { firstOf, every } = register(['firstOf', 'every'], function (n, func, pat) {
+-  const pats = Array(n - 1).fill(pat);
++  const c = assertSafeStrudelCount(n, MAX_STRUDEL_COMBINATOR_REPEATS, 'every', 1);
++  const pats = Array(c - 1).fill(pat);
+   pats.unshift(func(pat));
+   return slowcatPrime(...pats);
+ });
+@@ -2395,7 +2404,8 @@ export const jux = register('jux', function (func, pat) {
+ export const { echoWith, echowith, stutWith, stutwith } = register(
+   ['echoWith', 'echowith', 'stutWith', 'stutwith'],
+   function (times, time, func, pat) {
+-    return stack(...listRange(0, times - 1).map((i) => func(pat.late(Fraction(time).mul(i)), i)));
++    const c = assertSafeStrudelCount(times, MAX_STRUDEL_COMBINATOR_REPEATS, 'echoWith', 0);
++    return c === 0 ? silence : stack(...listRange(0, c - 1).map((i) => func(pat.late(Fraction(time).mul(i)), i)));
+   },
+ );
+ 
+@@ -2428,8 +2438,9 @@ export const stut = register('stut', function (times, feedback, time, pat) {
+ });
+ 
+ export const applyN = register('applyN', function (n, func, p) {
++  const c = assertSafeStrudelCount(n, MAX_STRUDEL_COMBINATOR_REPEATS, 'applyN', 0);
+   let result = p;
+-  for (let i = 0; i < n; i++) {
++  for (let i = 0; i < c; i++) {
+     result = func(result);
+   }
+   return result;
+@@ -2447,11 +2458,21 @@ export const applyN = register('applyN', function (n, func, p) {
+  * .scale("C:minor").note()
+  */
+ export const plyWith = register(['plyWith', 'plywith'], function (factor, func, pat) {
++  const c = assertSafeStrudelCount(factor, MAX_STRUDEL_COMBINATOR_REPEATS, 'plyWith', 0);
++  if (c === 0) return silence;
+   const result = pat
+-    .fmap((x) => cat(...listRange(0, factor - 1).map((i) => applyN(i, func, x)))._fast(factor))
++    .fmap((x) => {
++      const items = new Array(c);
++      let cur = x;
++      for (let i = 0; i < c; i++) {
++        items[i] = cur;
++        if (i + 1 < c) cur = func(cur);
++      }
++      return cat(...items)._fast(c);
++    })
+     .squeezeJoin();
+   if (__steps) {
+-    result._steps = Fraction(factor).mulmaybe(pat._steps);
++    result._steps = Fraction(c).mulmaybe(pat._steps);
+   }
+   return result;
+ });
+@@ -2469,11 +2490,13 @@ export const plyWith = register(['plyWith', 'plywith'], function (factor, func,
+  * .scale("C:minor").note()
+  */
+ export const plyForEach = register(['plyForEach', 'plyforeach'], function (factor, func, pat) {
++  const c = assertSafeStrudelCount(factor, MAX_STRUDEL_COMBINATOR_REPEATS, 'plyForEach', 0);
++  if (c === 0) return silence;
+   const result = pat
+-    .fmap((x) => cat(cat(pure(x), ...listRange(1, factor - 1).map((i) => func(pure(x), i))))._fast(factor))
++    .fmap((x) => cat(cat(pure(x), ...listRange(1, c - 1).map((i) => func(pure(x), i))))._fast(c))
+     .squeezeJoin();
+   if (__steps) {
+-    result._steps = Fraction(factor).mulmaybe(pat._steps);
++    result._steps = Fraction(c).mulmaybe(pat._steps);
+   }
+   return result;
+ });
+@@ -2488,7 +2511,9 @@ export const plyForEach = register(['plyForEach', 'plyforeach'], function (facto
+  */
+ 
+ const _iter = function (times, pat, back = false) {
+-  times = Fraction(times);
++  const c = assertSafeStrudelCount(times, MAX_STRUDEL_COMBINATOR_REPEATS, 'iter', 0);
++  if (c === 0) return silence;
++  times = Fraction(c);
+   return slowcat(
+     ...listRange(0, times.sub(1)).map((i) =>
+       back ? pat.late(Fraction(i).div(times)) : pat.early(Fraction(i).div(times)),
+@@ -2557,13 +2582,14 @@ export const { repeatCycles } = register(
+  * .scale("A:minor").note()
+  */
+ const _chunk = function (n, func, pat, back = false, fast = false) {
+-  const binary = Array(n - 1).fill(false);
++  const c = assertSafeStrudelCount(n, MAX_STRUDEL_COMBINATOR_REPEATS, 'chunk', 1);
++  const binary = Array(c - 1).fill(false);
+   binary.unshift(true);
+   // Invert the 'back' because we want to shift the pattern forwards,
+   // and so time backwards
+-  const binary_pat = _iter(n, sequence(...binary), !back);
++  const binary_pat = _iter(c, sequence(...binary), !back);
+   if (!fast) {
+-    pat = pat.repeatCycles(n);
++    pat = pat.repeatCycles(c);
+   }
+   return pat.when(binary_pat, func);
+ };
+@@ -2627,7 +2653,8 @@ export const { fastchunk, fastChunk } = register(
+  *   .bank("tr909")
+  */
+ export const { chunkinto, chunkInto } = register(['chunkinto', 'chunkInto'], function (n, func, pat) {
+-  return pat.into(fastcat(true, ...Array(n - 1).fill(false))._iterback(n), func);
++  const c = assertSafeStrudelCount(n, MAX_STRUDEL_COMBINATOR_REPEATS, 'chunkInto', 1);
++  return pat.into(fastcat(true, ...Array(c - 1).fill(false))._iterback(c), func);
+ });
+ 
+ /**
+@@ -2640,9 +2667,10 @@ export const { chunkinto, chunkInto } = register(['chunkinto', 'chunkInto'], fun
+  *   .bank("tr909")
+  */
+ export const { chunkbackinto, chunkBackInto } = register(['chunkbackinto', 'chunkBackInto'], function (n, func, pat) {
++  const c = assertSafeStrudelCount(n, MAX_STRUDEL_COMBINATOR_REPEATS, 'chunkBackInto', 1);
+   return pat.into(
+-    fastcat(true, ...Array(n - 1).fill(false))
+-      ._iter(n)
++    fastcat(true, ...Array(c - 1).fill(false))
++      ._iter(c)
+       ._early(1),
+     func,
+   );
+@@ -3289,6 +3317,9 @@ Pattern.prototype.steps = Pattern.prototype.pace;
+  *
+  */
+ export const chop = register('chop', function (n, pat) {
++  const c = assertSafeStrudelCount(n, MAX_STRUDEL_COMBINATOR_STEPS, 'chop', 0);
++  if (c === 0) return silence;
++  n = c;
+   const slices = Array.from({ length: n }, (x, i) => i);
+   const slice_objects = slices.map((i) => ({ begin: i / n, end: (i + 1) / n }));
+   const merge = function (a, b) {
+@@ -3314,6 +3345,9 @@ export const chop = register('chop', function (n, pat) {
+  * s("numbers:0 numbers:1 numbers:2").striate(6).slow(3)
+  */
+ export const striate = register('striate', function (n, pat) {
++  const c = assertSafeStrudelCount(n, MAX_STRUDEL_COMBINATOR_STEPS, 'striate', 0);
++  if (c === 0) return silence;
++  n = c;
+   const slices = Array.from({ length: n }, (x, i) => i);
+   const slice_objects = slices.map((i) => ({ begin: i / n, end: (i + 1) / n }));
+   const slicePat = slowcat(...slice_objects);
+diff --git a/signal.mjs b/signal.mjs
+index c9ed216..db94a1d 100644
+--- a/signal.mjs
++++ b/signal.mjs
+@@ -221,13 +221,21 @@ const randAt = (T, i = 0, seed = 0) => {
+ };
+ 
+ // n samples at time t
++const MAX_STRUDEL_COMBINATOR_REPEATS = 256, MAX_STRUDEL_COMBINATOR_STEPS = 1024;
++function assertSafeStrudelCount(raw, max, label, min = 0) {
++  const n = Number(raw);
++  if (!Number.isFinite(n) || n < min || n > max)
++    throw new RangeError(`${label} count (${raw}) must be between ${min} and ${max}.`);
++  return Math.floor(n);
++}
+ const timeToRands = (t, n, seed = 0) => {
++  const c = assertSafeStrudelCount(n, MAX_STRUDEL_COMBINATOR_STEPS, 'getRandsAtTime', 0);
+   const T = _tToT(t);
+-  if (n === 1) {
++  if (c === 1) {
+     return randAt(T, 0, seed);
+   }
+-  const out = new Array(n);
+-  for (let i = 0; i < n; i++) out[i] = randAt(T, i, seed);
++  const out = new Array(c);
++  for (let i = 0; i < c; i++) out[i] = randAt(T, i, seed);
+   return out;
+ };
+ 
+@@ -244,11 +252,12 @@ const __frac = (x) => x - Math.trunc(x);
+ const __timeToIntSeed = (x) => __xorwise(Math.trunc(__frac(x / 300) * 536870912));
+ const __intSeedToRand = (x) => (x % 536870912) / 536870912;
+ const __timeToRandsPrime = (seed, n) => {
+-  if (n === 1) {
++  const c = assertSafeStrudelCount(n, MAX_STRUDEL_COMBINATOR_STEPS, 'getRandsAtTime', 0);
++  if (c === 1) {
+     return Math.abs(__intSeedToRand(seed));
+   }
+   const result = [];
+-  for (let i = 0; i < n; i++) {
++  for (let i = 0; i < c; i++) {
+     result.push(__intSeedToRand(seed));
+     seed = __xorwise(seed);
+   }
+@@ -340,8 +349,9 @@ export const binaryL = (n) => {
+ export const binaryNL = (n, nBits = 16) => {
+   return reify(n)
+     .withValue((v) => (bits) => {
++      const c = assertSafeStrudelCount(bits, MAX_STRUDEL_COMBINATOR_STEPS, 'binaryNL', 0);
+       const bList = [];
+-      for (let i = bits - 1; i >= 0; i--) {
++      for (let i = c - 1; i >= 0; i--) {
+         bList.push((v >> i) & 1);
+       }
+       return bList;
+@@ -359,25 +369,32 @@ export const binaryNL = (n, nBits = 16) => {
+  *   .partials(randL(8))
+  */
+ export const randL = (n) => {
+-  return signal((t) => (nVal) => getRandsAtTime(t, nVal).map(Math.abs)).appLeft(reify(n));
++  return signal((t) => (nVal) => {
++    const c = assertSafeStrudelCount(nVal, MAX_STRUDEL_COMBINATOR_STEPS, 'randL', 0);
++    const v = getRandsAtTime(t, c);
++    return (Array.isArray(v) ? v : [v]).map(Math.abs);
++  }).appLeft(reify(n));
+ };
+ 
+ export const randrun = (n) => {
++  const c = assertSafeStrudelCount(n, MAX_STRUDEL_COMBINATOR_STEPS, 'randrun', 1);
+   return signal((t, controls) => {
+     // Without adding 0.5, the first cycle is always 0,1,2,3,...
+-    const rands = getRandsAtTime(t.floor().add(0.5), n, controls.randSeed);
++    const raw = getRandsAtTime(t.floor().add(0.5), c, controls.randSeed);
++    const rands = Array.isArray(raw) ? raw : [raw];
+     const nums = rands
+       .map((n, i) => [n, i])
+       .sort((a, b) => (a[0] > b[0]) - (a[0] < b[0]))
+       .map((x) => x[1]);
+-    const i = t.cyclePos().mul(n).floor() % n;
++    const i = t.cyclePos().mul(c).floor() % c;
+     return nums[i];
+-  })._segment(n);
++  })._segment(c);
+ };
+ 
+ const _rearrangeWith = (ipat, n, pat) => {
+-  const pats = [...Array(n).keys()].map((i) => pat.zoom(Fraction(i).div(n), Fraction(i + 1).div(n)));
+-  return ipat.fmap((i) => pats[i].repeatCycles(n)._fast(n)).innerJoin();
++  const c = assertSafeStrudelCount(n, MAX_STRUDEL_COMBINATOR_STEPS, 'rearrange', 1);
++  const pats = [...Array(c).keys()].map((i) => pat.zoom(Fraction(i).div(c), Fraction(i + 1).div(c)));
++  return ipat.fmap((i) => pats[i].repeatCycles(c)._fast(c)).innerJoin();
+ };
+ 
+ /**

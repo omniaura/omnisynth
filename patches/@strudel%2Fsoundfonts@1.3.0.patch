@@ -1,0 +1,312 @@
+diff --git a/dist/index.mjs b/dist/index.mjs
+index f973c75..193c5ea 100644
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -1814,16 +1814,31 @@ let defaultSoundfontUrl = "https://felixroos.github.io/webaudiofontdata/sound",
+ function setSoundfontUrl(e) {
+   soundfontUrl = e;
+ }
+-let loadCache = {};
++const MAX_SF_FONT_CACHE = 64, MAX_SF_BUFFER_CACHE = 256;
++const setBoundedSf = (m, k, v, max) => {
++  if (!m.has(k) && m.size >= max) {
++    const first = m.keys().next();
++    if (!first.done) m.delete(first.value);
++  }
++  m.set(k, v);
++};
++let loadCache = new Map();
+ async function loadFont(name) {
+-  if (loadCache[name])
+-    return loadCache[name];
++  let existing = loadCache.get(name);
++  if (existing)
++    return existing;
+   const load = async () => {
+-    const url = `${soundfontUrl}/${name}.js`, preset = await fetch(url).then((e) => e.text());
++    const url = `${soundfontUrl}/${name}.js`, res = await fetch(url);
++    if (res && res.ok === !1) throw new Error(`Failed to fetch soundfont ${name}: HTTP ${res.status}`);
++    const preset = await res.text();
+     let [_, data] = preset.split("={");
+     return eval("{" + data);
+   };
+-  return loadCache[name] = load(), loadCache[name];
++  const p = load().catch((err) => {
++    if (loadCache.get(name) === p) loadCache.delete(name);
++    throw err;
++  });
++  return setBoundedSf(loadCache, name, p, MAX_SF_FONT_CACHE), p;
+ }
+ async function getFontBufferSource(e, l, s) {
+   let { note: f = "c3", freq: a } = l, r;
+@@ -1840,27 +1855,31 @@ async function getFontBufferSource(e, l, s) {
+   const u = i.originalPitch - 100 * i.coarseTune - i.fineTune, o = 1 * Math.pow(2, (100 * r - u) / 1200);
+   return G.playbackRate.value = o, i.loopStart > 1 && i.loopStart < i.loopEnd && (G.loop = !0, G.loopStart = i.loopStart / i.sampleRate, G.loopEnd = i.loopEnd / i.sampleRate), G;
+ }
+-let bufferCache = {};
++let bufferCache = new Map();
+ async function getFontPitch(e, l, s) {
+-  const f = `${e}:::${l}`;
+-  if (bufferCache[f])
+-    return bufferCache[f];
+-  const a = async () => {
+-    const r = await loadFont(e);
+-    if (!r)
+-      throw new Error(`Could not load soundfont ${e}`);
+-    const n = findZone(r, l);
+-    if (!n)
+-      throw new Error("no soundfont zone found for preset ", e, "pitch", l);
++  const r = await loadFont(e);
++  if (!r)
++    throw new Error(`Could not load soundfont ${e}`);
++  const zi = findZoneIndex(r, l);
++  if (zi < 0)
++    throw new Error(`no soundfont zone found for preset ${e}, pitch: ${l}`);
++  const n = r[zi], f = `${e}:::${zi}`;
++  let existing = bufferCache.get(f);
++  if (existing)
++    return existing;
++  const p = (async () => {
+     const i = await getBuffer(n, s);
+     if (!i)
+       throw new Error(`no soundfont buffer found for preset ${e}, pitch: ${l}`);
+     return { buffer: i, zone: n };
+-  };
+-  return bufferCache[f] = a(), bufferCache[f];
++  })().catch((err) => {
++    if (bufferCache.get(f) === p) bufferCache.delete(f);
++    throw err;
++  });
++  return setBoundedSf(bufferCache, f, p, MAX_SF_BUFFER_CACHE), p;
+ }
+-function findZone(e, l) {
+-  return e.find((s) => s.keyRangeLow <= l && s.keyRangeHigh + 1 >= l);
++function findZoneIndex(e, l) {
++  return e.findIndex((s) => s.keyRangeLow <= l && s.keyRangeHigh + 1 >= l);
+ }
+ async function getBuffer(e, l) {
+   if (e.sample) {
+@@ -1876,7 +1895,17 @@ async function getBuffer(e, l) {
+     let i;
+     for (let G = 0; G < n.length; G++)
+       i = n.charCodeAt(G), r[G] = i;
+-    return new Promise((G) => l.decodeAudioData(a, G));
++    return new Promise((G, rej) => {
++      let settled = !1;
++      const ok = (buf) => { if (!settled) { settled = !0; G(buf); } };
++      const fail = (err) => { if (!settled) { settled = !0; rej(err ?? new Error("Soundfont decodeAudioData failed")); } };
++      try {
++        const res = l.decodeAudioData(a, ok, fail);
++        if (res && typeof res.then === "function") res.then(ok, fail);
++      } catch (err) {
++        fail(err);
++      }
++    });
+   }
+ }
+ function registerSoundfonts() {
+@@ -3942,15 +3971,23 @@ Pattern.prototype.soundfont = function(e, l = 0) {
+ };
+ const soundfontCache = /* @__PURE__ */ new Map();
+ function loadSoundfont(e) {
+-  if (soundfontCache.get(e))
+-    return soundfontCache.get(e);
+-  const l = loadSoundfont$1(e);
+-  return soundfontCache.set(e, l), l;
++  let existing = soundfontCache.get(e);
++  if (existing)
++    return existing;
++  const l = Promise.resolve(loadSoundfont$1(e)).catch((err) => {
++    if (soundfontCache.get(e) === l) soundfontCache.delete(e);
++    throw err;
++  });
++  return setBoundedSf(soundfontCache, e, l, MAX_SF_FONT_CACHE), l;
++}
++function resetSoundfontCaches() {
++  loadCache.clear(), bufferCache.clear(), soundfontCache.clear();
+ }
+ export {
+   getFontBufferSource,
+   loadSoundfont,
+   registerSoundfonts,
++  resetSoundfontCaches,
+   setSoundfontUrl,
+   list as soundfontList,
+   c as startPresetNote
+diff --git a/fontloader.mjs b/fontloader.mjs
+index b4ae598..ade1fc4 100644
+--- a/fontloader.mjs
++++ b/fontloader.mjs
+@@ -18,20 +18,36 @@ export function setSoundfontUrl(value) {
+   soundfontUrl = value;
+ }
+ 
+-let loadCache = {};
++const MAX_SF_FONT_CACHE = 64;
++const MAX_SF_BUFFER_CACHE = 256;
++function setBoundedSf(map, key, val, max) {
++  if (!map.has(key) && map.size >= max) {
++    const first = map.keys().next();
++    if (!first.done) map.delete(first.value);
++  }
++  map.set(key, val);
++}
++
++let loadCache = new Map();
+ async function loadFont(name) {
+-  if (loadCache[name]) {
+-    return loadCache[name];
++  const existing = loadCache.get(name);
++  if (existing) {
++    return existing;
+   }
+   const load = async () => {
+-    // TODO: make soundfont source configurable
+     const url = `${soundfontUrl}/${name}.js`;
+-    const preset = await fetch(url).then((res) => res.text());
++    const res = await fetch(url);
++    if (res && res.ok === false) throw new Error(`Failed to fetch soundfont ${name}: HTTP ${res.status}`);
++    const preset = await res.text();
+     let [_, data] = preset.split('={');
+     return eval('{' + data);
+   };
+-  loadCache[name] = load();
+-  return loadCache[name];
++  const p = load().catch((err) => {
++    if (loadCache.get(name) === p) loadCache.delete(name);
++    throw err;
++  });
++  setBoundedSf(loadCache, name, p, MAX_SF_FONT_CACHE);
++  return p;
+ }
+ 
+ export async function getFontBufferSource(name, value, ac) {
+@@ -70,34 +86,42 @@ export async function getFontBufferSource(name, value, ac) {
+   return src;
+ }
+ 
+-let bufferCache = {};
++let bufferCache = new Map();
++export function resetFontLoaderCaches() {
++  loadCache.clear();
++  bufferCache.clear();
++}
+ export async function getFontPitch(name, pitch, ac) {
+-  const key = `${name}:::${pitch}`;
+-  if (bufferCache[key]) {
+-    return bufferCache[key];
++  const preset = await loadFont(name);
++  if (!preset) {
++    throw new Error(`Could not load soundfont ${name}`);
+   }
+-  // console.log('load buffer', key);
+-  const load = async () => {
+-    const preset = await loadFont(name);
+-    if (!preset) {
+-      throw new Error(`Could not load soundfont ${name}`);
+-    }
+-    const zone = findZone(preset, pitch);
+-    if (!zone) {
+-      throw new Error('no soundfont zone found for preset ', name, 'pitch', pitch);
+-    }
++  const zoneIndex = findZoneIndex(preset, pitch);
++  if (zoneIndex < 0) {
++    throw new Error(`no soundfont zone found for preset ${name}, pitch: ${pitch}`);
++  }
++  const zone = preset[zoneIndex];
++  const key = `${name}:::${zoneIndex}`;
++  const existing = bufferCache.get(key);
++  if (existing) {
++    return existing;
++  }
++  const p = (async () => {
+     const buffer = await getBuffer(zone, ac);
+     if (!buffer) {
+       throw new Error(`no soundfont buffer found for preset ${name}, pitch: ${pitch}`);
+     }
+     return { buffer, zone };
+-  };
+-  bufferCache[key] = load(); // dont await here to cache promise immediately!
+-  return bufferCache[key];
++  })().catch((err) => {
++    if (bufferCache.get(key) === p) bufferCache.delete(key);
++    throw err;
++  });
++  setBoundedSf(bufferCache, key, p, MAX_SF_BUFFER_CACHE);
++  return p;
+ }
+ 
+-function findZone(preset, pitch) {
+-  return preset.find((zone) => {
++function findZoneIndex(preset, pitch) {
++  return preset.findIndex((zone) => {
+     return zone.keyRangeLow <= pitch && zone.keyRangeHigh + 1 >= pitch;
+   });
+ }
+@@ -136,7 +160,17 @@ async function getBuffer(zone, audioContext) {
+         b = decoded.charCodeAt(i);
+         view[i] = b;
+       }
+-      return new Promise((resolve) => audioContext.decodeAudioData(arraybuffer, resolve));
++      return new Promise((resolve, reject) => {
++        let settled = false;
++        const ok = (buf) => { if (!settled) { settled = true; resolve(buf); } };
++        const fail = (err) => { if (!settled) { settled = true; reject(err ?? new Error('Soundfont decodeAudioData failed')); } };
++        try {
++          const maybePromise = audioContext.decodeAudioData(arraybuffer, ok, fail);
++          if (maybePromise && typeof maybePromise.then === 'function') maybePromise.then(ok, fail);
++        } catch (err) {
++          fail(err);
++        }
++      });
+     }
+   }
+ }
+diff --git a/sfumato.mjs b/sfumato.mjs
+index 4d5e7ef..cfa4831 100644
+--- a/sfumato.mjs
++++ b/sfumato.mjs
+@@ -15,11 +15,22 @@ Pattern.prototype.soundfont = function (sf, n = 0) {
+ };
+ 
+ const soundfontCache = new Map();
++export function resetSfumatoCache() {
++  soundfontCache.clear();
++}
+ export function loadSoundfont(url) {
+-  if (soundfontCache.get(url)) {
+-    return soundfontCache.get(url);
++  const existing = soundfontCache.get(url);
++  if (existing) {
++    return existing;
++  }
++  const sf = Promise.resolve(_loadSoundfont(url)).catch((err) => {
++    if (soundfontCache.get(url) === sf) soundfontCache.delete(url);
++    throw err;
++  });
++  if (!soundfontCache.has(url) && soundfontCache.size >= 64) {
++    const first = soundfontCache.keys().next();
++    if (!first.done) soundfontCache.delete(first.value);
+   }
+-  const sf = _loadSoundfont(url);
+   soundfontCache.set(url, sf);
+   /*sf.then((font) => {
+     font.presets.forEach((preset) => {
+diff --git a/index.mjs b/index.mjs
+index 3179260..f024ee5 100644
+--- a/index.mjs
++++ b/index.mjs
+@@ -1,6 +1,11 @@
+-import { getFontBufferSource, registerSoundfonts, setSoundfontUrl } from './fontloader.mjs';
++import { getFontBufferSource, registerSoundfonts, resetFontLoaderCaches, setSoundfontUrl } from './fontloader.mjs';
+ import * as soundfontList from './list.mjs';
+ import { startPresetNote } from 'sfumato';
+-import { loadSoundfont } from './sfumato.mjs';
++import { loadSoundfont, resetSfumatoCache } from './sfumato.mjs';
++
++export function resetSoundfontCaches() {
++  resetFontLoaderCaches();
++  resetSfumatoCache();
++}
+ 
+ export { loadSoundfont, startPresetNote, getFontBufferSource, soundfontList, registerSoundfonts, setSoundfontUrl };

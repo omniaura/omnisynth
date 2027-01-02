@@ -321,7 +321,7 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
     } catch {
       /* raw */
     }
-    const safeDetail = detail ? redactSecrets(detail, activeKey).slice(0, 300) : "";
+    const safeDetail = detail ? redactSecrets(detail.slice(0, 4096), activeKey).slice(0, 300) : "";
     throw new Error(`${init.method ?? "GET"} ${path} failed: HTTP ${res.status}${safeDetail ? ` - ${safeDetail}` : ""}`);
   }
   if (res.status === 204) return undefined as T;
@@ -329,7 +329,7 @@ async function api<T>(path: string, init: { method?: string; body?: unknown; aut
   try {
     return JSON.parse(text) as T;
   } catch {
-    throw new Error(`${init.method ?? "GET"} ${path} returned invalid JSON (HTTP ${res.status}): ${redactSecrets(text, activeKey).slice(0, 200)}`);
+    throw new Error(`${init.method ?? "GET"} ${path} returned invalid JSON (HTTP ${res.status}): ${redactSecrets(text.slice(0, 4096), activeKey).slice(0, 200)}`);
   }
 }
 

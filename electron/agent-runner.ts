@@ -523,12 +523,16 @@ export function explainFailure(
   ]
     .filter((s): s is string => typeof s === "string" && s.length > 0)
     .sort((a, b) => b.length - a.length);
-  // Redact secrets BEFORE collapsing newlines so line-anchored HTTP headers (Cookie/Set-Cookie)
-  // and multi-line PEM/PGP private key blocks retain their line structure during redaction.
-  const ansiStripped = detail.replace(
-    /\u001b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g,
-    "",
-  );
+  // Bound untrusted failure payloads before ANSI stripping and redaction so multi-MiB
+  // agent error lines cannot stall the main-process event loop, while preserving
+  // newlines during redaction so line-anchored HTTP headers and PEM/PGP blocks redact cleanly.
+  const ansiStripped = detail
+    .slice(0, 32_768)
+    .replace(
+      /\u001b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g,
+      "",
+    )
+    .slice(0, 8_192);
   const clean = redactSecrets(ansiStripped, ...secretsToRedact)
     .replace(/\s+/g, " ")
     .trim();

@@ -1,0 +1,61 @@
+diff --git a/dist/index.mjs b/dist/index.mjs
+index 29c7cd1..e6fd01a 100644
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -1,6 +1,8 @@
+ import { coordinates, isNamedPitch, isPitch, pitch } from "@tonaljs/pitch";
+ //#region index.ts
+-const fillStr = (s, n) => Array(Math.abs(n) + 1).join(s);
++const MAX_INTERVAL_STR_LEN = 32;
++const MAX_INTERVAL_CACHE_ENTRIES = 256;
++const fillStr = (s, n) => Array(Math.min(Math.abs(n) || 0, 32) + 1).join(s);
+ const NoInterval = Object.freeze({
+ 	empty: true,
+ 	name: "",
+@@ -50,10 +52,14 @@ function interval(src) {
+ 	return typeof src === "string" ? cached(src) : isPitch(src) ? interval(pitchName(src)) : isNamedPitch(src) ? interval(src.name) : NoInterval;
+ }
+ function cached(src) {
++	if (src.length > MAX_INTERVAL_STR_LEN) return NoInterval;
+ 	let value = cache.get(src);
+ 	if (!value) {
+ 		value = parse(src);
+-		if (!value.empty) cache.set(src, value);
++		if (!value.empty) {
++			if (cache.size >= MAX_INTERVAL_CACHE_ENTRIES) cache.clear();
++			cache.set(src, value);
++		}
+ 	}
+ 	return value;
+ }
+diff --git a/dist/index.js b/dist/index.js
+index 0116b60..ee9f092 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -1,7 +1,9 @@
+ Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+ let _tonaljs_pitch = require("@tonaljs/pitch");
+ //#region index.ts
+-const fillStr = (s, n) => Array(Math.abs(n) + 1).join(s);
++const MAX_INTERVAL_STR_LEN = 32;
++const MAX_INTERVAL_CACHE_ENTRIES = 256;
++const fillStr = (s, n) => Array(Math.min(Math.abs(n) || 0, 32) + 1).join(s);
+ const NoInterval = Object.freeze({
+ 	empty: true,
+ 	name: "",
+@@ -51,10 +53,14 @@ function interval(src) {
+ 	return typeof src === "string" ? cached(src) : (0, _tonaljs_pitch.isPitch)(src) ? interval(pitchName(src)) : (0, _tonaljs_pitch.isNamedPitch)(src) ? interval(src.name) : NoInterval;
+ }
+ function cached(src) {
++	if (src.length > MAX_INTERVAL_STR_LEN) return NoInterval;
+ 	let value = cache.get(src);
+ 	if (!value) {
+ 		value = parse(src);
+-		if (!value.empty) cache.set(src, value);
++		if (!value.empty) {
++			if (cache.size >= MAX_INTERVAL_CACHE_ENTRIES) cache.clear();
++			cache.set(src, value);
++		}
+ 	}
+ 	return value;
+ }

@@ -59,6 +59,8 @@ const MAX_CONVOLVER_REVERB_GENERATIONS = 6;
 let evalReverbGenerations = 0;
 const _resetTimelines = typeof reset_timelines === "function" ? reset_timelines : null;
 let _resetVoicings: (() => void) | null = null;
+let _resetSamplerCaches: (() => void) | null = null;
+let _resetSoundfontCaches: (() => void) | null = null;
 const resetStrudelTimelines = (): void => {
   if (_resetTimelines) {
     try {
@@ -72,6 +74,22 @@ const resetStrudelTimelines = (): void => {
       _ReflectApply(_resetVoicings, undefined, []);
     } catch {
       /* ignore */
+    }
+  }
+  if (poisonedLoadCache || audioBudget.liveSamples() >= _MathFloor(audioBudget.maxSamples * 0.5)) {
+    if (_resetSamplerCaches) {
+      try {
+        _ReflectApply(_resetSamplerCaches, undefined, []);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (_resetSoundfontCaches) {
+      try {
+        _ReflectApply(_resetSoundfontCaches, undefined, []);
+      } catch {
+        /* ignore */
+      }
     }
   }
 };
@@ -1717,12 +1735,20 @@ const initialization = initializationRaw.then(async (repl) => {
     (globalThis as Record<string, unknown>)[fnName] = wrappedFn;
     scopeOverrides[fnName] = wrappedFn;
   }
-  // Capture `@strudel/tonal`'s `resetVoicings` and Superdough's `setLogger` before
-  // `lockdownStrudelScope()` blocks them so voicings reset cleanly and `loadBuffer()`
+  // Capture `@strudel/tonal`'s `resetVoicings`, Superdough's `resetSamplerCaches`, and `setLogger` before
+  // `lockdownStrudelScope()` blocks them so voicings/caches reset cleanly and `loadBuffer()`
   // synchronously arms one-shot reverb IR fetch permits without leaving lingering tokens.
   const rawResetVoicings = (globalThis as Record<string, unknown>).resetVoicings;
   if (typeof rawResetVoicings === "function") {
     _resetVoicings = rawResetVoicings as () => void;
+  }
+  const rawResetSamplerCaches = (globalThis as Record<string, unknown>).resetSamplerCaches;
+  if (typeof rawResetSamplerCaches === "function") {
+    _resetSamplerCaches = rawResetSamplerCaches as () => void;
+  }
+  const rawResetSoundfontCaches = (globalThis as Record<string, unknown>).resetSoundfontCaches;
+  if (typeof rawResetSoundfontCaches === "function") {
+    _resetSoundfontCaches = rawResetSoundfontCaches as () => void;
   }
   const baseHref = typeof location !== "undefined" ? location.href : undefined;
   if (!IS_WEB_MODE) {

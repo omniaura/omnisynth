@@ -719,7 +719,7 @@ function streamTurn(
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const secrets = buildAgentSecretList(launch.instance, collectAgentSecrets(launch));
-    const holdback = Math.min(4096, Math.max(256, ...secrets.map((s) => s.length)));
+    const holdback = Math.min(MAX_REPLY_CHARS, Math.max(256, ...secrets.map((s) => s.length)));
     let pendingChunks: string[] = [];
     let pendingLen = 0;
     let hasActivePartial = false;
@@ -769,6 +769,7 @@ function streamTurn(
           if (isOpenPem && pendingLen < MAX_REPLY_CHARS) {
             pendingChunks.unshift(head);
             indiv.unshift(headRedacted);
+            remaining += head.length;
             break;
           }
           emitText(headRedacted, !emittedAny && hasActivePartial);

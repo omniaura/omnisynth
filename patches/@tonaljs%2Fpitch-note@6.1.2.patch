@@ -1,39 +1,43 @@
-diff --git a/node_modules/@tonaljs/pitch-note/.bun-tag-478343af3c00e4e1 b/.bun-tag-478343af3c00e4e1
-new file mode 100644
-index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
 diff --git a/dist/index.js b/dist/index.js
-index 7378fac0a2b230ae37b8ed4dc05118632b114fc1..13bb7e56acabfc39184cb20f9f36c9f125c65849 100644
+index 7378fac0a2b230ae37b8ed4dc05118632b114fc1..9367b3623be8ca9809ed00e54a66323901e9cc84 100644
 --- a/dist/index.js
 +++ b/dist/index.js
-@@ -1,7 +1,11 @@
+@@ -1,7 +1,10 @@
  Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
  let _tonaljs_pitch = require("@tonaljs/pitch");
  //#region index.ts
 -const fillStr = (s, n) => Array(Math.abs(n) + 1).join(s);
 +const MAX_NOTE_STR_LEN = 32;
-+const MAX_NOTE_KEY_LEN = 64;
 +const MAX_NOTE_CACHE_ENTRIES = 256;
 +const MAX_NOTE_ACC_LEN = 16;
 +const fillStr = (s, n) => Array(Math.min(Math.abs(n) || 0, MAX_NOTE_ACC_LEN) + 1).join(s);
  const NoNote = Object.freeze({
  	empty: true,
  	name: "",
-@@ -26,18 +30,32 @@ const accToAlt = (acc) => acc[0] === "b" ? -acc.length : acc.length;
+@@ -26,18 +29,35 @@ const accToAlt = (acc) => acc[0] === "b" ? -acc.length : acc.length;
  * note('Bb4') // => { name: "Bb4", midi: 70, chroma: 10, ... }
  */
  function note(src) {
-+	if (typeof src === "string" && src.length > MAX_NOTE_STR_LEN) return NoNote;
- 	const stringSrc = JSON.stringify(src);
-+	if (!stringSrc || stringSrc.length > MAX_NOTE_KEY_LEN) return NoNote;
- 	const cached = cache.get(stringSrc);
- 	if (cached) return cached;
- 	const value = typeof src === "string" ? parse(src) : (0, _tonaljs_pitch.isPitch)(src) ? note(pitchName(src)) : (0, _tonaljs_pitch.isNamedPitch)(src) ? note(src.name) : NoNote;
+-	const stringSrc = JSON.stringify(src);
+-	const cached = cache.get(stringSrc);
+-	if (cached) return cached;
+-	const value = typeof src === "string" ? parse(src) : (0, _tonaljs_pitch.isPitch)(src) ? note(pitchName(src)) : (0, _tonaljs_pitch.isNamedPitch)(src) ? note(src.name) : NoNote;
 -	if (!value.empty) cache.set(stringSrc, value);
-+	if (!value.empty) {
-+		if (cache.size >= MAX_NOTE_CACHE_ENTRIES) cache.clear();
-+		cache.set(stringSrc, value);
+-	return value;
++	if (typeof src === "string") {
++		if (src.length > MAX_NOTE_STR_LEN) return NoNote;
++		const cached = cache.get(src);
++		if (cached) return cached;
++		const value = parse(src);
++		if (!value.empty) {
++			if (cache.size >= MAX_NOTE_CACHE_ENTRIES) cache.clear();
++			cache.set(src, value);
++		}
++		return value;
 +	}
- 	return value;
++	if ((0, _tonaljs_pitch.isPitch)(src)) return note(pitchName(src));
++	if ((0, _tonaljs_pitch.isNamedPitch)(src)) return note(src.name);
++	return NoNote;
  }
  const REGEX = /^([a-gA-G]?)(#{1,}|b{1,}|x{1,}|)(-?\d*)\s*(.*)$/;
  /**
@@ -52,7 +56,7 @@ index 7378fac0a2b230ae37b8ed4dc05118632b114fc1..13bb7e56acabfc39184cb20f9f36c9f1
  	const m = REGEX.exec(str);
  	return m ? [
  		m[1].toUpperCase(),
-@@ -68,8 +86,9 @@ const SEMI = [
+@@ -68,8 +88,9 @@ const SEMI = [
  	11
  ];
  function parse(noteName) {
@@ -63,38 +67,55 @@ index 7378fac0a2b230ae37b8ed4dc05118632b114fc1..13bb7e56acabfc39184cb20f9f36c9f1
  	const letter = tokens[0];
  	const acc = tokens[1];
  	const octStr = tokens[2];
+@@ -104,6 +125,9 @@ function parse(noteName) {
+ }
+ function pitchName(props) {
+ 	const { step, alt, oct } = props;
++	if (!Number.isInteger(step) || step < 0 || step > 6) return "";
++	if (!Number.isInteger(alt) || Math.abs(alt) > MAX_NOTE_ACC_LEN) return "";
++	if (oct !== void 0 && (typeof oct !== "number" || !Number.isInteger(oct))) return "";
+ 	const letter = stepToLetter(step);
+ 	if (!letter) return "";
+ 	const pc = letter + altToAcc(alt);
 diff --git a/dist/index.mjs b/dist/index.mjs
-index 0eabace6b0b4bc1ed62353117b7e5a9e53bf5b55..482db9c253f82a6707785ec7e7fbf6be7d17ed1a 100644
+index 0eabace6b0b4bc1ed62353117b7e5a9e53bf5b55..448dadeeefc6cac0b99b0d0d10e824fbfba29ea9 100644
 --- a/dist/index.mjs
 +++ b/dist/index.mjs
-@@ -1,6 +1,10 @@
+@@ -1,6 +1,9 @@
  import { coordinates, isNamedPitch, isPitch, pitch } from "@tonaljs/pitch";
  //#region index.ts
 -const fillStr = (s, n) => Array(Math.abs(n) + 1).join(s);
 +const MAX_NOTE_STR_LEN = 32;
-+const MAX_NOTE_KEY_LEN = 64;
 +const MAX_NOTE_CACHE_ENTRIES = 256;
 +const MAX_NOTE_ACC_LEN = 16;
 +const fillStr = (s, n) => Array(Math.min(Math.abs(n) || 0, MAX_NOTE_ACC_LEN) + 1).join(s);
  const NoNote = Object.freeze({
  	empty: true,
  	name: "",
-@@ -25,18 +29,32 @@ const accToAlt = (acc) => acc[0] === "b" ? -acc.length : acc.length;
+@@ -25,18 +28,35 @@ const accToAlt = (acc) => acc[0] === "b" ? -acc.length : acc.length;
  * note('Bb4') // => { name: "Bb4", midi: 70, chroma: 10, ... }
  */
  function note(src) {
-+	if (typeof src === "string" && src.length > MAX_NOTE_STR_LEN) return NoNote;
- 	const stringSrc = JSON.stringify(src);
-+	if (!stringSrc || stringSrc.length > MAX_NOTE_KEY_LEN) return NoNote;
- 	const cached = cache.get(stringSrc);
- 	if (cached) return cached;
- 	const value = typeof src === "string" ? parse(src) : isPitch(src) ? note(pitchName(src)) : isNamedPitch(src) ? note(src.name) : NoNote;
+-	const stringSrc = JSON.stringify(src);
+-	const cached = cache.get(stringSrc);
+-	if (cached) return cached;
+-	const value = typeof src === "string" ? parse(src) : isPitch(src) ? note(pitchName(src)) : isNamedPitch(src) ? note(src.name) : NoNote;
 -	if (!value.empty) cache.set(stringSrc, value);
-+	if (!value.empty) {
-+		if (cache.size >= MAX_NOTE_CACHE_ENTRIES) cache.clear();
-+		cache.set(stringSrc, value);
+-	return value;
++	if (typeof src === "string") {
++		if (src.length > MAX_NOTE_STR_LEN) return NoNote;
++		const cached = cache.get(src);
++		if (cached) return cached;
++		const value = parse(src);
++		if (!value.empty) {
++			if (cache.size >= MAX_NOTE_CACHE_ENTRIES) cache.clear();
++			cache.set(src, value);
++		}
++		return value;
 +	}
- 	return value;
++	if (isPitch(src)) return note(pitchName(src));
++	if (isNamedPitch(src)) return note(src.name);
++	return NoNote;
  }
  const REGEX = /^([a-gA-G]?)(#{1,}|b{1,}|x{1,}|)(-?\d*)\s*(.*)$/;
  /**
@@ -113,7 +134,7 @@ index 0eabace6b0b4bc1ed62353117b7e5a9e53bf5b55..482db9c253f82a6707785ec7e7fbf6be
  	const m = REGEX.exec(str);
  	return m ? [
  		m[1].toUpperCase(),
-@@ -67,8 +85,9 @@ const SEMI = [
+@@ -67,8 +87,9 @@ const SEMI = [
  	11
  ];
  function parse(noteName) {
@@ -124,3 +145,13 @@ index 0eabace6b0b4bc1ed62353117b7e5a9e53bf5b55..482db9c253f82a6707785ec7e7fbf6be
  	const letter = tokens[0];
  	const acc = tokens[1];
  	const octStr = tokens[2];
+@@ -103,6 +124,9 @@ function parse(noteName) {
+ }
+ function pitchName(props) {
+ 	const { step, alt, oct } = props;
++	if (!Number.isInteger(step) || step < 0 || step > 6) return "";
++	if (!Number.isInteger(alt) || Math.abs(alt) > MAX_NOTE_ACC_LEN) return "";
++	if (oct !== void 0 && (typeof oct !== "number" || !Number.isInteger(oct))) return "";
+ 	const letter = stepToLetter(step);
+ 	if (!letter) return "";
+ 	const pc = letter + altToAcc(alt);

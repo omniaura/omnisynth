@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -36,7 +37,7 @@ async function buildBundledStrudelPackages() {
           export * as transpiler from "@strudel/transpiler";
           export * as tonal from "@strudel/tonal";
           export { default as chordVoicings } from "chord-voicings";
-          export { tokenizeNote } from "@tonaljs/pitch-note";
+          export { note as pitchNote, tokenizeNote } from "@tonaljs/pitch-note";
         `,
         resolveDir: process.cwd(),
       },
@@ -257,8 +258,13 @@ test("Pass 20270102-1 (2-5): @strudel/core bounds drawLine, multiplicative joins
 });
 
 test("Pass 20270102-1 (6): @strudel/tonal, chord-voicings, and @tonaljs/pitch-note avoid quadratic ReDoS", async () => {
-  const { core, chordVoicings, tokenizeNote } = await loadBundledStrudelPackages();
+  const { core, chordVoicings, pitchNote, tokenizeNote } = await loadBundledStrudelPackages();
   const voicingTokenizeChord = chordVoicings.tokenizeChord;
+  const req = createRequire(import.meta.url);
+  const cjsPitchNote = req("@tonaljs/pitch-note") as {
+    note: (src: unknown) => { empty: boolean; name: string; midi: number | null };
+    tokenizeNote: (s: string) => string[];
+  };
 
   const origWarn = console.warn;
   const origLog = console.log;
@@ -282,13 +288,35 @@ test("Pass 20270102-1 (6): @strudel/tonal, chord-voicings, and @tonaljs/pitch-no
     assert.ok(performance.now() - t3 < 1000, "@tonaljs/pitch-note tokenizeNote must not backtrack");
     assert.deepEqual(r3, ["", "", "", ""]);
 
-    // Positive controls for valid chords and notes.
+    // Positive controls for valid chords and notes (including pitch/named-pitch objects in both ESM & CJS).
     const validVoicing = core.pure("Cm7").chord().voicing().queryArc(0, 1);
     assert.ok(validVoicing.length > 0, "valid chord voicing Cm7 must still produce notes");
     assert.deepEqual(voicingTokenizeChord("Cmaj7/G"), ["C", "maj7", "G"]);
     assert.deepEqual(voicingTokenizeChord("F#m7b5"), ["F#", "m7b5", undefined]);
     assert.deepEqual(tokenizeNote("Bb4"), ["B", "b", "4", ""]);
     assert.deepEqual(tokenizeNote("F#5"), ["F", "#", "5", ""]);
+    for (const [label, fn] of [
+      ["esm", pitchNote],
+      ["cjs", cjsPitchNote.note],
+    ] as const) {
+      const c4 = fn("C4");
+      assert.equal(c4.empty, false, `${label}: note("C4") must resolve`);
+      const fromNoteObj = fn(c4);
+      assert.equal(fromNoteObj.empty, false, `${label}: note(note("C4")) must resolve`);
+      assert.equal(fromNoteObj.name, "C4", `${label}: note(note("C4")).name`);
+      assert.equal(fromNoteObj.midi, 60, `${label}: note(note("C4")).midi`);
+      const fromPitch = fn({ step: 0, alt: 0, oct: 4 });
+      assert.equal(fromPitch.empty, false, `${label}: note(pitchObj) must resolve`);
+      assert.equal(fromPitch.name, "C4");
+      const fromNamed = fn({ name: "Bb4" });
+      assert.equal(fromNamed.empty, false, `${label}: note({ name }) must resolve`);
+      assert.equal(fromNamed.name, "Bb4");
+      assert.equal(fn(fn("invalid")).empty, true, `${label}: note(NoNote) must return NoNote`);
+      assert.equal(fn("C" + "#".repeat(1000)).empty, true, `${label}: oversized note string must return NoNote`);
+      assert.equal(fn({ name: "C" + "#".repeat(1000) }).empty, true, `${label}: oversized named pitch must return NoNote`);
+      assert.equal(fn({ step: 0, alt: 1_000_000, oct: 4 }).empty, true, `${label}: huge alt pitch must return NoNote`);
+      assert.equal(fn({ step: 0, alt: 0, oct: "x".repeat(1000) }).empty, true, `${label}: non-integer oct must return NoNote`);
+    }
   } finally {
     console.warn = origWarn;
     console.log = origLog;
@@ -495,6 +523,105 @@ rl.on("line",()=>{
     assert.ok(joined.includes("[redacted]"), "split-chunk streamTurn must replace secrets with [redacted]");
   } finally {
     rmSync(dir1b, { recursive: true, force: true });
+  }
+
+  // 1c. Long sensitive env value (>4096 chars, up to 16,384) split across chunks must never leak,
+  // and open-PEM chunk retention must keep pendingLen accurate so buffering stops at MAX_REPLY_CHARS.
+  const dir1c = mkdtempSync(join(tmpdir(), "omnisynth-redact-long-"));
+  try {
+    const longSecret = ["LONGSEC", "X".repeat(5000), "TAIL999"].join("_");
+    const bin = fakeProgram(
+      dir1c,
+      "claude",
+      `const rl=require("readline").createInterface({input:process.stdin});
+const out=(v)=>process.stdout.write(JSON.stringify(v)+"\\n");
+rl.on("line",()=>{
+  const s=process.env.LONG_SENSITIVE_BLOB||"";
+  out({type:"assistant",message:{content:[{type:"text",text:"PREFIX:"+s.slice(0,4600)}]}});
+  out({type:"assistant",message:{content:[{type:"text",text:s.slice(4600)+":SUFFIX"}]}});
+  out({type:"result",is_error:false,result:"Final "+s});
+});`,
+    );
+    const streamed: string[] = [];
+    const reply = await runAgent({
+      instance: parseAgentInstance({
+        id: "claudeAgent",
+        driver: "claudeAgent",
+        environment: [{ name: "LONG_SENSITIVE_BLOB", value: longSecret, sensitive: true }],
+      }),
+      binary: bin,
+      env: { PATH: process.env.PATH },
+      mcpUrl: "http://127.0.0.1:9/mcp",
+      token: runToken,
+      request: { runId: "r1c", instanceId: "claudeAgent", system: "SYS", prompt: "HI", media: [] },
+      signal: new AbortController().signal,
+      onText: (t) => streamed.push(t),
+    });
+    const joined = streamed.join("");
+    assert.ok(!joined.includes("LONGSEC_"), "long split secret prefix leaked in streamed onText");
+    assert.ok(!joined.includes("TAIL999"), "long split secret suffix leaked in streamed onText");
+    assert.ok(!joined.includes("X".repeat(100)), "long split secret body leaked in streamed onText");
+    assert.ok(joined.includes("[redacted]"), "long split secret must be replaced with [redacted]");
+    assert.ok(!reply.includes("LONGSEC_") && !reply.includes("TAIL999"), "long secret leaked in final reply");
+
+    // Open non-secret PEM header chunk followed by > MAX_REPLY_CHARS (200k) text must drain
+    // once MAX_REPLY_CHARS is reached (proving pendingLen stays accurate when unshifting head),
+    // while a split PRIVATE KEY block across chunks must still be fully redacted.
+    const pemBin = fakeProgram(
+      dir1c,
+      "claude-pem",
+      `const rl=require("readline").createInterface({input:process.stdin});
+const out=(v)=>process.stdout.write(JSON.stringify(v)+"\\n");
+rl.on("line",()=>{
+  out({type:"assistant",message:{content:[{type:"text",text:"-----BEGIN CERTIFICATE-----\\n"+"A".repeat(80000)}]}});
+  out({type:"assistant",message:{content:[{type:"text",text:"B".repeat(80000)}]}});
+  out({type:"assistant",message:{content:[{type:"text",text:"C".repeat(50000)}]}});
+  out({type:"result",is_error:false,result:"Done"});
+});`,
+    );
+    const pemStreamed: string[] = [];
+    const pemReply = await runAgent({
+      instance: parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent" }),
+      binary: pemBin,
+      env: { PATH: process.env.PATH },
+      mcpUrl: "http://127.0.0.1:9/mcp",
+      token: runToken,
+      request: { runId: "r1d", instanceId: "claudeAgent", system: "SYS", prompt: "HI", media: [] },
+      signal: new AbortController().signal,
+      onText: (t) => pemStreamed.push(t),
+    });
+    assert.equal(pemReply, "Done");
+    assert.ok(pemStreamed.length >= 2, `open PEM stream should drain once MAX_REPLY_CHARS is reached, got ${pemStreamed.length} chunks`);
+
+    const privPemBin = fakeProgram(
+      dir1c,
+      "claude-priv-pem",
+      `const rl=require("readline").createInterface({input:process.stdin});
+const out=(v)=>process.stdout.write(JSON.stringify(v)+"\\n");
+rl.on("line",()=>{
+  out({type:"assistant",message:{content:[{type:"text",text:"-----BEGIN PRIVATE KEY-----\\n"+"MIIEvQIBADANBgkqhkiG9w0BAQEF"}]}});
+  out({type:"assistant",message:{content:[{type:"text",text:"AAOCAQ8AMIIBCgKCAQEASECRETKEYBODY\\n-----END PRIVATE KEY-----"}]}});
+  out({type:"result",is_error:false,result:"Done"});
+});`,
+    );
+    const privPemStreamed: string[] = [];
+    const privPemReply = await runAgent({
+      instance: parseAgentInstance({ id: "claudeAgent", driver: "claudeAgent" }),
+      binary: privPemBin,
+      env: { PATH: process.env.PATH },
+      mcpUrl: "http://127.0.0.1:9/mcp",
+      token: runToken,
+      request: { runId: "r1e", instanceId: "claudeAgent", system: "SYS", prompt: "HI", media: [] },
+      signal: new AbortController().signal,
+      onText: (t) => privPemStreamed.push(t),
+    });
+    assert.equal(privPemReply, "Done");
+    const privJoined = privPemStreamed.join("");
+    assert.ok(!privJoined.includes("MIIEvQIBADAN"), "split private key chunk 1 leaked");
+    assert.ok(!privJoined.includes("SECRETKEYBODY"), "split private key chunk 2 leaked");
+    assert.ok(privJoined.includes("[redacted]"), "split private key must be replaced with [redacted]");
+  } finally {
+    rmSync(dir1c, { recursive: true, force: true });
   }
 
   // 2. ACP runAcp (streamed agent_message_chunk, askPermission prompt, and final reply)

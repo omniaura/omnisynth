@@ -1,11 +1,60 @@
 diff --git a/node_modules/@strudel/mini/.bun-tag-7fd7a338f49de16f b/.bun-tag-7fd7a338f49de16f
 new file mode 100644
 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/node_modules/@strudel/mini/.bun-tag-8bead82382c3ec8d b/.bun-tag-8bead82382c3ec8d
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
 diff --git a/dist/index.mjs b/dist/index.mjs
-index e41895447e2b1beb735322354da60b075e911a1a..4ba2f0e1404c2ff9a069a1130af4321cd1b1b5f7 100644
+index e41895447e2b1beb735322354da60b075e911a1a..adedbecf9431c07cdbc90472c44fb8af58e98918 100644
 --- a/dist/index.mjs
 +++ b/dist/index.mjs
-@@ -1285,7 +1285,9 @@ const ue = 3e-4, Vr = (t, i) => (e, f) => {
+@@ -121,8 +121,15 @@ function Mr(t, i) {
+     return (r) => r.options_.weight = (r.options_.weight ?? 1) + (u ?? 2) - 1;
+   }, ht = function(u) {
+     return (r) => {
+-      const s = (r.options_.reps ?? 1) + (u ?? 2) - 1;
+-      r.options_.reps = s, r.options_.ops = r.options_.ops.filter((o) => o.type_ !== "replicate"), r.options_.ops.push({ type_: "replicate", arguments_: { amount: s } }), r.options_.weight = s;
++      const s = (r.options_.reps ?? 1) + (u ?? 2) - 1, ops = r.options_.ops;
++      r.options_.reps = s;
++      let repIdx = -1;
++      for (let i = 0; i < ops.length; i++) {
++        if (ops[i].type_ === "replicate") { repIdx = i; break; }
++      }
++      if (repIdx >= 0) ops[repIdx] = { type_: "replicate", arguments_: { amount: s } };
++      else ops.push({ type_: "replicate", arguments_: { amount: s } });
++      r.options_.weight = s;
+     };
+   }, Bt = function(u, r, s) {
+     return (o) => o.options_.ops.push({ type_: "bjorklund", arguments_: { pulse: u, step: r, rotation: s } });
+@@ -137,6 +144,8 @@ function Mr(t, i) {
+   }, vt = function(u) {
+     return (r) => r.options_.ops.push({ type_: "range", arguments_: { element: u } });
+   }, $t = function(u, r) {
++    if (r.length > 64)
++      throw new RangeError(`[mini] operator count on element (${r.length}) exceeds maximum 64.`);
+     const s = new Lr(u, { ops: [], weight: 1, reps: 1 });
+     for (const o of r)
+       o(s);
+@@ -1272,10 +1281,15 @@ const W = (t) => b(t), cu = (...t) => {
+   );
+ };
+ W._original = b;
+-const ue = 3e-4, Vr = (t, i) => (e, f) => {
++const MAX_MINI_OPS_PER_NODE = 64;
++const ue = 3e-4, Vr = (t, i, st) => (e, f) => {
+   const D = t.source_[f].options_?.ops, v = e.__steps_source;
+-  if (D)
+-    for (const g of D)
++  if (D) {
++    if (D.length > MAX_MINI_OPS_PER_NODE)
++      throw new RangeError(`[mini] operator count on element (${D.length}) exceeds maximum ${MAX_MINI_OPS_PER_NODE}.`);
++    for (const g of D) {
++      if (st && ++st.nodes > MAX_MINI_AST_NODES)
++        throw new RangeError(`[mini] AST node count exceeds maximum ${MAX_MINI_AST_NODES}.`);
+       switch (g.type_) {
+         case "stretch": {
+           const c = ["fast", "slow"], { type: F, amount: p } = g.arguments_;
+@@ -1285,7 +1299,9 @@ const ue = 3e-4, Vr = (t, i) => (e, f) => {
            break;
          }
          case "replicate": {
@@ -16,7 +65,7 @@ index e41895447e2b1beb735322354da60b075e911a1a..4ba2f0e1404c2ff9a069a1130af4321c
            e = y.reify(e), e = e._repeatCycles(c)._fast(c);
            break;
          }
-@@ -1305,10 +1307,15 @@ const ue = 3e-4, Vr = (t, i) => (e, f) => {
+@@ -1305,24 +1321,43 @@ const ue = 3e-4, Vr = (t, i) => (e, f) => {
          case "range": {
            const c = i(g.arguments_.element);
            e = y.reify(e);
@@ -36,8 +85,11 @@ index e41895447e2b1beb735322354da60b075e911a1a..4ba2f0e1404c2ff9a069a1130af4321c
            e = ((w, P) => w.squeezeBind((R) => P.bind((su) => y.fastcat(...F(R, su)))))(e, c);
            break;
          }
-@@ -1317,9 +1324,21 @@ const ue = 3e-4, Vr = (t, i) => (e, f) => {
+         default:
+           console.warn(`operator "${g.type_}" not implemented`);
        }
++    }
++  }
    return e.__steps_source = e.__steps_source || v, e;
  };
 -function nu(t, i, e, f = 0) {
@@ -59,8 +111,12 @@ index e41895447e2b1beb735322354da60b075e911a1a..4ba2f0e1404c2ff9a069a1130af4321c
 +  };
    switch (t.type_) {
      case "pattern": {
-       const a = t.source_.map((c) => l(c)).map(Vr(t, l)), D = t.arguments_.alignment, v = a.filter((c) => c.__steps_source);
-@@ -1382,9 +1401,33 @@ function nu(t, i, e, f = 0) {
+-      const a = t.source_.map((c) => l(c)).map(Vr(t, l)), D = t.arguments_.alignment, v = a.filter((c) => c.__steps_source);
++      const a = t.source_.map((c) => l(c)).map(Vr(t, l, st)), D = t.arguments_.alignment, v = a.filter((c) => c.__steps_source);
+       let g;
+       switch (D) {
+         case "stack": {
+@@ -1382,15 +1417,44 @@ function nu(t, i, e, f = 0) {
    }
  }
  const ee = (t, i, e = 0) => {
@@ -84,10 +140,10 @@ index e41895447e2b1beb735322354da60b075e911a1a..4ba2f0e1404c2ff9a069a1130af4321c
 +    let depth = 0;
 +    for (let k = 0; k < t.length; k++) {
 +      const ch = t.charCodeAt(k);
-+      if (ch === 91 || ch === 60 || ch === 123) {
++      if (ch === 91 || ch === 60 || ch === 123 || ch === 40) {
 +        if (++depth > MAX_MINI_AST_DEPTH)
 +          throw new RangeError(`[mini] nesting depth exceeds maximum ${MAX_MINI_AST_DEPTH}.`);
-+      } else if ((ch === 93 || ch === 62 || ch === 125) && depth > 0) {
++      } else if ((ch === 93 || ch === 62 || ch === 125 || ch === 41) && depth > 0) {
 +        depth--;
 +      }
 +    }
@@ -95,7 +151,20 @@ index e41895447e2b1beb735322354da60b075e911a1a..4ba2f0e1404c2ff9a069a1130af4321c
    try {
      return Mr(t);
    } catch (f) {
-@@ -1404,6 +1447,8 @@ const ee = (t, i, e = 0) => {
+-    const l = [f.location.start.offset + i, f.location.end.offset + i], a = e.slice(0, l[0]).split(`
++    if (f instanceof RangeError)
++      throw f;
++    if (f && f.location && f.location.start && f.location.end) {
++      const l = [f.location.start.offset + i, f.location.end.offset + i], a = e.slice(0, l[0]).split(`
+ `).length;
+-    throw new Error(`[mini] parse error at line ${a}: ${f.message}`);
++      throw new Error(`[mini] parse error at line ${a}: ${f.message}`);
++    }
++    throw f instanceof Error ? f : new Error(`[mini] parse error: ${String(f)}`);
+   }
+ }, Xr = (t, i, e) => {
+   const f = Au(t, i, e);
+@@ -1404,6 +1468,8 @@ const ee = (t, i, e = 0) => {
      -1
    ), l;
  }, Yr = (t, i = 0, e) => Xr(t, i, e).map((f) => ee(t, f, i)), te = (...t) => {
@@ -104,11 +173,105 @@ index e41895447e2b1beb735322354da60b075e911a1a..4ba2f0e1404c2ff9a069a1130af4321c
    const i = t.map((e) => {
      const f = `"${e}"`, l = Au(f);
      return nu(l, f);
+diff --git a/krill-parser.js b/krill-parser.js
+index 0d855e49bc788511f3c8ff617d7dc5d2c704fa97..0697be747424f95af83cc433aa0265c1161bccf2 100644
+--- a/krill-parser.js
++++ b/krill-parser.js
+@@ -297,8 +297,16 @@ function peg$parse(input, options) {
+   var peg$f9 = function(a) { return x => {// A bit fiddly, to support both x!4 and x!!! as equivalent..
+                  const reps = (x.options_['reps'] ?? 1) + (a ?? 2) - 1;
+                  x.options_['reps'] = reps;
+-                 x.options_['ops'] = x.options_['ops'].filter(x => x.type_ !== "replicate");
+-                 x.options_['ops'].push({ type_: "replicate", arguments_ :{ amount:reps }});
++                 const ops = x.options_['ops'];
++                 let repIdx = -1;
++                 for (let i = 0; i < ops.length; i++) {
++                   if (ops[i].type_ === "replicate") { repIdx = i; break; }
++                 }
++                 if (repIdx >= 0) {
++                   ops[repIdx] = { type_: "replicate", arguments_ :{ amount:reps }};
++                 } else {
++                   ops.push({ type_: "replicate", arguments_ :{ amount:reps }});
++                 }
+                  x.options_['weight'] = reps;
+                 }
+   };
+@@ -308,7 +316,11 @@ function peg$parse(input, options) {
+   var peg$f13 = function(a) { return x => x.options_['ops'].push({ type_: "degradeBy", arguments_ :{ amount:a, seed: seed++ } }) };
+   var peg$f14 = function(s) { return x => x.options_['ops'].push({ type_: "tail", arguments_ :{ element:s } }) };
+   var peg$f15 = function(s) { return x => x.options_['ops'].push({ type_: "range", arguments_ :{ element:s } }) };
+-  var peg$f16 = function(s, ops) { const result = new ElementStub(s, {ops: [], weight: 1, reps: 1});
++  var peg$f16 = function(s, ops) {
++    if (ops.length > 64) {
++      throw new RangeError(`[mini] operator count on element (${ops.length}) exceeds maximum 64.`);
++    }
++    const result = new ElementStub(s, {ops: [], weight: 1, reps: 1});
+     for (const op of ops) {
+       op(result);
+     }
+diff --git a/krill.pegjs b/krill.pegjs
+index 8af82caee1e7169362e2b1238369ecd6e7b13bfa..fea5484426907650cdbbb0a399983eeeb79e16c7 100644
+--- a/krill.pegjs
++++ b/krill.pegjs
+@@ -138,8 +138,16 @@ op_replicate = ws "!" a:number?
+   { return x => {// A bit fiddly, to support both x!4 and x!!! as equivalent..
+                  const reps = (x.options_['reps'] ?? 1) + (a ?? 2) - 1;
+                  x.options_['reps'] = reps;
+-                 x.options_['ops'] = x.options_['ops'].filter(x => x.type_ !== "replicate");
+-                 x.options_['ops'].push({ type_: "replicate", arguments_ :{ amount:reps }});
++                 const ops = x.options_['ops'];
++                 let repIdx = -1;
++                 for (let i = 0; i < ops.length; i++) {
++                   if (ops[i].type_ === "replicate") { repIdx = i; break; }
++                 }
++                 if (repIdx >= 0) {
++                   ops[repIdx] = { type_: "replicate", arguments_ :{ amount:reps }};
++                 } else {
++                   ops.push({ type_: "replicate", arguments_ :{ amount:reps }});
++                 }
+                  x.options_['weight'] = reps;
+                 }
+   }
+@@ -164,7 +172,10 @@ op_range = ".." s:slice
+ 
+ // a slice with an modifier applied i.e [bd@4 sd@3]@2 hh]
+ slice_with_ops = s:slice ops:slice_op*
+-  { const result = new ElementStub(s, {ops: [], weight: 1, reps: 1});
++  { if (ops.length > 64) {
++      throw new RangeError(`[mini] operator count on element (${ops.length}) exceeds maximum 64.`);
++    }
++    const result = new ElementStub(s, {ops: [], weight: 1, reps: 1});
+     for (const op of ops) {
+       op(result);
+     }
 diff --git a/mini.mjs b/mini.mjs
-index d138d9fa0d972d2c50094cd778c6f20c2222852f..2780a6e504e981a2a294cfc3f76dd0f198e73ef7 100644
+index d138d9fa0d972d2c50094cd778c6f20c2222852f..8542327d0144f0479af999b28de960a7fd9a99b7 100644
 --- a/mini.mjs
 +++ b/mini.mjs
-@@ -29,6 +29,10 @@ const applyOptions = (parent, enter) => (pat, i) => {
+@@ -10,13 +10,21 @@ import Fraction, { lcm } from '@strudel/core/fraction.mjs';
+ 
+ const randOffset = 0.0003;
+ 
+-const applyOptions = (parent, enter) => (pat, i) => {
++const MAX_MINI_OPS_PER_NODE = 64;
++
++const applyOptions = (parent, enter, _state) => (pat, i) => {
+   const ast = parent.source_[i];
+   const options = ast.options_;
+   const ops = options?.ops;
+   const steps_source = pat.__steps_source;
+   if (ops) {
++    if (ops.length > MAX_MINI_OPS_PER_NODE) {
++      throw new RangeError(`[mini] operator count on element (${ops.length}) exceeds maximum ${MAX_MINI_OPS_PER_NODE}.`);
++    }
+     for (const op of ops) {
++      if (_state && ++_state.nodes > MAX_MINI_AST_NODES) {
++        throw new RangeError(`[mini] AST node count exceeds maximum ${MAX_MINI_AST_NODES}.`);
++      }
+       switch (op.type_) {
+         case 'stretch': {
+           const legalTypes = ['fast', 'slow'];
+@@ -29,6 +37,10 @@ const applyOptions = (parent, enter) => (pat, i) => {
          }
          case 'replicate': {
            const { amount } = op.arguments_;
@@ -119,7 +282,7 @@ index d138d9fa0d972d2c50094cd778c6f20c2222852f..2780a6e504e981a2a294cfc3f76dd0f1
            pat = strudel.reify(pat);
            pat = pat._repeatCycles(amount)._fast(amount);
            break;
-@@ -55,10 +59,19 @@ const applyOptions = (parent, enter) => (pat, i) => {
+@@ -55,10 +67,19 @@ const applyOptions = (parent, enter) => (pat, i) => {
          case 'range': {
            const friend = enter(op.arguments_.element);
            pat = strudel.reify(pat);
@@ -143,7 +306,7 @@ index d138d9fa0d972d2c50094cd778c6f20c2222852f..2780a6e504e981a2a294cfc3f76dd0f1
            let range = (apat, bpat) => apat.squeezeBind((a) => bpat.bind((b) => strudel.fastcat(...arrayRange(a, b))));
            pat = range(pat, friend);
            break;
-@@ -73,10 +86,28 @@ const applyOptions = (parent, enter) => (pat, i) => {
+@@ -73,14 +94,32 @@ const applyOptions = (parent, enter) => (pat, i) => {
    return pat;
  };
  
@@ -174,7 +337,12 @@ index d138d9fa0d972d2c50094cd778c6f20c2222852f..2780a6e504e981a2a294cfc3f76dd0f1
    switch (ast.type_) {
      case 'pattern': {
        // resolveReplications(ast);
-@@ -181,16 +212,48 @@ export function patternifyAST(ast, code, onEnter, offset = 0) {
+-      const children = ast.source_.map((child) => enter(child)).map(applyOptions(ast, enter));
++      const children = ast.source_.map((child) => enter(child)).map(applyOptions(ast, enter, _state));
+       const alignment = ast.arguments_.alignment;
+       const with_steps = children.filter((child) => child.__steps_source);
+       let pat;
+@@ -181,22 +220,60 @@ export function patternifyAST(ast, code, onEnter, offset = 0) {
  export const getLeafLocation = (code, leaf, globalOffset = 0) => {
    // value is expected without quotes!
    const { start, end } = leaf.location_;
@@ -215,12 +383,12 @@ index d138d9fa0d972d2c50094cd778c6f20c2222852f..2780a6e504e981a2a294cfc3f76dd0f1
 +    let depth = 0;
 +    for (let i = 0; i < code.length; i++) {
 +      const ch = code.charCodeAt(i);
-+      if (ch === 91 /* [ */ || ch === 60 /* < */ || ch === 123 /* { */) {
++      if (ch === 91 /* [ */ || ch === 60 /* < */ || ch === 123 /* { */ || ch === 40 /* ( */) {
 +        depth++;
 +        if (depth > MAX_MINI_AST_DEPTH) {
 +          throw new RangeError(`[mini] nesting depth exceeds maximum ${MAX_MINI_AST_DEPTH}.`);
 +        }
-+      } else if (ch === 93 /* ] */ || ch === 62 /* > */ || ch === 125 /* } */) {
++      } else if (ch === 93 /* ] */ || ch === 62 /* > */ || ch === 125 /* } */ || ch === 41 /* ) */) {
 +        if (depth > 0) depth--;
 +      }
 +    }
@@ -228,7 +396,22 @@ index d138d9fa0d972d2c50094cd778c6f20c2222852f..2780a6e504e981a2a294cfc3f76dd0f1
    try {
      return krill.parse(code);
    } catch (error) {
-@@ -224,6 +287,9 @@ export const getLeafLocations = (code, start = 0, userCode) => {
+-    const region = [error.location.start.offset + start, error.location.end.offset + start];
+-    const line = userCode.slice(0, region[0]).split('\n').length;
+-    throw new Error(`[mini] parse error at line ${line}: ${error.message}`);
++    if (error instanceof RangeError) {
++      throw error;
++    }
++    if (error && error.location && error.location.start && error.location.end) {
++      const region = [error.location.start.offset + start, error.location.end.offset + start];
++      const line = userCode.slice(0, region[0]).split('\n').length;
++      throw new Error(`[mini] parse error at line ${line}: ${error.message}`);
++    }
++    throw error instanceof Error ? error : new Error(`[mini] parse error: ${String(error)}`);
+   }
+ };
+ 
+@@ -224,6 +301,9 @@ export const getLeafLocations = (code, start = 0, userCode) => {
  
  // mini notation only (wraps in "")
  export const mini = (...strings) => {

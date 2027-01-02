@@ -700,7 +700,7 @@ export async function runAgent(launch: AgentLaunch): Promise<string> {
       launch.signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
       timeout.addEventListener("abort", () => reject(new Error(`${launch.instance.displayName} took longer than 20 minutes, so it was stopped.`)), { once: true });
     })]);
-    return redactAgentOutput(launch, reply.slice(0, MAX_REPLY_CHARS));
+    return redactAgentOutput(launch, reply).slice(0, MAX_REPLY_CHARS);
   } finally {
     if (child) stop(child);
     await removeWorkDir(dir, child);
@@ -838,15 +838,14 @@ function streamTurn(
       if (state) state.sawJsonEvent = true;
       const event = parse(raw);
       if (event.text) {
-        const chunk = event.text.slice(0, MAX_REPLY_CHARS);
-        pendingChunks.push(chunk);
-        pendingLen += chunk.length;
+        pendingChunks.push(event.text);
+        pendingLen += event.text.length;
         drainPending(false);
       }
       if (event.error !== undefined) fail(event.error);
       if (event.final !== undefined) {
         drainPending(true);
-        resolve(redactAgentOutput(launch, (event.final || last).slice(0, MAX_REPLY_CHARS)));
+        resolve(redactAgentOutput(launch, event.final || last).slice(0, MAX_REPLY_CHARS));
       }
     }, () => fail("Output line exceeded maximum size."));
     child.stdin.end(input);
@@ -923,9 +922,12 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
   let replying = false;
   let permissionQueue: Promise<void> = Promise.resolve();
   let pendingPermissions = 0;
+  const acpRedactBufferLimit =
+    MAX_REPLY_CHARS +
+    Math.min(MAX_REPLY_CHARS, Math.max(256, ...buildAgentSecretList(instance, collectAgentSecrets(launch)).map((s) => s.length)));
   /** Agents stream word by word; show each message once it is complete. */
   const flush = () => {
-    const done = redactAgentOutput(launch, message.trim().slice(0, MAX_REPLY_CHARS));
+    const done = redactAgentOutput(launch, message.trim()).slice(0, MAX_REPLY_CHARS);
     message = "";
     if (done) launch.onText(done);
     return done;
@@ -1011,9 +1013,9 @@ async function runAcp(launch: AgentLaunch, dir: string, start: Start): Promise<s
     }
     if (rpc.method === "session/update") {
       const update = record(params.update);
-      if (update.sessionUpdate === "agent_message_chunk" && replying && message.length < MAX_REPLY_CHARS) {
+      if (update.sessionUpdate === "agent_message_chunk" && replying && message.length < acpRedactBufferLimit) {
         const chunk = string(record(update.content).text);
-        if (chunk) message = (message + chunk).slice(0, MAX_REPLY_CHARS);
+        if (chunk) message = (message + chunk).slice(0, acpRedactBufferLimit);
       }
       // Thinking between two messages separates them.
       if (update.sessionUpdate === "agent_thought_chunk") last = flush() || last;

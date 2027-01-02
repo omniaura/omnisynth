@@ -620,6 +620,36 @@ rl.on("line",()=>{
     assert.ok(!privJoined.includes("MIIEvQIBADAN"), "split private key chunk 1 leaked");
     assert.ok(!privJoined.includes("SECRETKEYBODY"), "split private key chunk 2 leaked");
     assert.ok(privJoined.includes("[redacted]"), "split private key must be replaced with [redacted]");
+
+    // Secret straddling the 200,000-char MAX_REPLY_CHARS boundary in event.final must be redacted before slicing.
+    const boundarySecret = ["BOUNDARY_SECRET", "PREFIX777", "SUFFIX888"].join("_");
+    const boundaryBin = fakeProgram(
+      dir1c,
+      "claude-boundary",
+      `const rl=require("readline").createInterface({input:process.stdin});
+const out=(v)=>process.stdout.write(JSON.stringify(v)+"\\n");
+rl.on("line",()=>{
+  const s=process.env.BOUNDARY_KEY||"";
+  out({type:"result",is_error:false,result:"P".repeat(199990)+s+"END"});
+});`,
+    );
+    const boundaryReply = await runAgent({
+      instance: parseAgentInstance({
+        id: "claudeAgent",
+        driver: "claudeAgent",
+        environment: [{ name: "BOUNDARY_KEY", value: boundarySecret, sensitive: true }],
+      }),
+      binary: boundaryBin,
+      env: { PATH: process.env.PATH },
+      mcpUrl: "http://127.0.0.1:9/mcp",
+      token: runToken,
+      request: { runId: "r1f", instanceId: "claudeAgent", system: "SYS", prompt: "HI", media: [] },
+      signal: new AbortController().signal,
+      onText: () => {},
+    });
+    assert.ok(boundaryReply.length <= 200_000, "final reply must still respect MAX_REPLY_CHARS");
+    assert.ok(!boundaryReply.includes("BOUNDARY_SECRET"), "secret prefix straddling MAX_REPLY_CHARS leaked in final reply");
+    assert.ok(boundaryReply.endsWith("[redacted]") || boundaryReply.includes("[redacted]"), "boundary secret must be redacted");
   } finally {
     rmSync(dir1c, { recursive: true, force: true });
   }

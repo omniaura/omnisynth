@@ -1,5 +1,8 @@
+diff --git a/node_modules/@strudel/mini/.bun-tag-7fd7a338f49de16f b/.bun-tag-7fd7a338f49de16f
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
 diff --git a/dist/index.mjs b/dist/index.mjs
-index e418954..6e1df57 100644
+index e41895447e2b1beb735322354da60b075e911a1a..4ba2f0e1404c2ff9a069a1130af4321cd1b1b5f7 100644
 --- a/dist/index.mjs
 +++ b/dist/index.mjs
 @@ -1285,7 +1285,9 @@ const ue = 3e-4, Vr = (t, i) => (e, f) => {
@@ -33,8 +36,76 @@ index e418954..6e1df57 100644
            e = ((w, P) => w.squeezeBind((R) => P.bind((su) => y.fastcat(...F(R, su)))))(e, c);
            break;
          }
+@@ -1317,9 +1324,21 @@ const ue = 3e-4, Vr = (t, i) => (e, f) => {
+       }
+   return e.__steps_source = e.__steps_source || v, e;
+ };
+-function nu(t, i, e, f = 0) {
++const MAX_MINI_CODE_CHARS = 32_768, MAX_MINI_AST_NODES = 4096, MAX_MINI_AST_DEPTH = 64;
++function nu(t, i, e, f = 0, st = { nodes: 0, depth: 0 }) {
++  if (++st.nodes > MAX_MINI_AST_NODES)
++    throw new RangeError(`[mini] AST node count exceeds maximum ${MAX_MINI_AST_NODES}.`);
++  if (st.depth > MAX_MINI_AST_DEPTH)
++    throw new RangeError(`[mini] AST nesting depth exceeds maximum ${MAX_MINI_AST_DEPTH}.`);
+   e?.(t);
+-  const l = (a) => nu(a, i, e, f);
++  const l = (a) => {
++    st.depth++;
++    try {
++      return nu(a, i, e, f, st);
++    } finally {
++      st.depth--;
++    }
++  };
+   switch (t.type_) {
+     case "pattern": {
+       const a = t.source_.map((c) => l(c)).map(Vr(t, l)), D = t.arguments_.alignment, v = a.filter((c) => c.__steps_source);
+@@ -1382,9 +1401,33 @@ function nu(t, i, e, f = 0) {
+   }
+ }
+ const ee = (t, i, e = 0) => {
+-  const { start: f, end: l } = i.location_, a = t?.split("").slice(f.offset, l.offset).join(""), [D = 0, v = 0] = a ? a.split(i.source_).map((g) => g.split("").filter((c) => c === " ").length) : [];
++  const { start: f, end: l } = i.location_, a = typeof t === "string" ? t.slice(f.offset, l.offset) : "";
++  let D = 0, v = 0;
++  if (a) {
++    const src = typeof i.source_ === "string" ? i.source_ : "", idx = src.length > 0 ? a.indexOf(src) : -1;
++    if (idx >= 0) {
++      for (let k = 0; k < idx; k++) a.charCodeAt(k) === 32 && D++;
++      for (let k = idx + src.length; k < a.length; k++) a.charCodeAt(k) === 32 && v++;
++    } else {
++      for (let k = 0; k < a.length; k++) a.charCodeAt(k) === 32 && D++;
++    }
++  }
+   return [f.offset + D + e, l.offset - v + e];
+ }, Au = (t, i = 0, e = t) => {
++  if (typeof t === "string") {
++    if (t.length > MAX_MINI_CODE_CHARS)
++      throw new RangeError(`[mini] input length (${t.length}) exceeds maximum ${MAX_MINI_CODE_CHARS}.`);
++    let depth = 0;
++    for (let k = 0; k < t.length; k++) {
++      const ch = t.charCodeAt(k);
++      if (ch === 91 || ch === 60 || ch === 123) {
++        if (++depth > MAX_MINI_AST_DEPTH)
++          throw new RangeError(`[mini] nesting depth exceeds maximum ${MAX_MINI_AST_DEPTH}.`);
++      } else if ((ch === 93 || ch === 62 || ch === 125) && depth > 0) {
++        depth--;
++      }
++    }
++  }
+   try {
+     return Mr(t);
+   } catch (f) {
+@@ -1404,6 +1447,8 @@ const ee = (t, i, e = 0) => {
+     -1
+   ), l;
+ }, Yr = (t, i = 0, e) => Xr(t, i, e).map((f) => ee(t, f, i)), te = (...t) => {
++  if (t.length > 1024)
++    throw new RangeError(`[mini] argument count (${t.length}) exceeds maximum 1024.`);
+   const i = t.map((e) => {
+     const f = `"${e}"`, l = Au(f);
+     return nu(l, f);
 diff --git a/mini.mjs b/mini.mjs
-index d138d9f..2b1aeb8 100644
+index d138d9fa0d972d2c50094cd778c6f20c2222852f..2780a6e504e981a2a294cfc3f76dd0f198e73ef7 100644
 --- a/mini.mjs
 +++ b/mini.mjs
 @@ -29,6 +29,10 @@ const applyOptions = (parent, enter) => (pat, i) => {
@@ -72,3 +143,98 @@ index d138d9f..2b1aeb8 100644
            let range = (apat, bpat) => apat.squeezeBind((a) => bpat.bind((b) => strudel.fastcat(...arrayRange(a, b))));
            pat = range(pat, friend);
            break;
+@@ -73,10 +86,28 @@ const applyOptions = (parent, enter) => (pat, i) => {
+   return pat;
+ };
+ 
++const MAX_MINI_CODE_CHARS = 32_768;
++const MAX_MINI_AST_NODES = 4096;
++const MAX_MINI_AST_DEPTH = 64;
++
+ // expects ast from mini2ast + quoted mini string + optional callback when a node is entered
+-export function patternifyAST(ast, code, onEnter, offset = 0) {
++export function patternifyAST(ast, code, onEnter, offset = 0, _state = { nodes: 0, depth: 0 }) {
++  _state.nodes++;
++  if (_state.nodes > MAX_MINI_AST_NODES) {
++    throw new RangeError(`[mini] AST node count exceeds maximum ${MAX_MINI_AST_NODES}.`);
++  }
++  if (_state.depth > MAX_MINI_AST_DEPTH) {
++    throw new RangeError(`[mini] AST nesting depth exceeds maximum ${MAX_MINI_AST_DEPTH}.`);
++  }
+   onEnter?.(ast);
+-  const enter = (node) => patternifyAST(node, code, onEnter, offset);
++  const enter = (node) => {
++    _state.depth++;
++    try {
++      return patternifyAST(node, code, onEnter, offset, _state);
++    } finally {
++      _state.depth--;
++    }
++  };
+   switch (ast.type_) {
+     case 'pattern': {
+       // resolveReplications(ast);
+@@ -181,16 +212,48 @@ export function patternifyAST(ast, code, onEnter, offset = 0) {
+ export const getLeafLocation = (code, leaf, globalOffset = 0) => {
+   // value is expected without quotes!
+   const { start, end } = leaf.location_;
+-  const actual = code?.split('').slice(start.offset, end.offset).join('');
+-  // make sure whitespaces are not part of the highlight
+-  const [offsetStart = 0, offsetEnd = 0] = actual
+-    ? actual.split(leaf.source_).map((p) => p.split('').filter((c) => c === ' ').length)
+-    : [];
++  const actual = typeof code === 'string' ? code.slice(start.offset, end.offset) : '';
++  // make sure whitespaces are not part of the highlight (O(leaf.length), avoiding O(N^2) code.split(''))
++  let offsetStart = 0;
++  let offsetEnd = 0;
++  if (actual) {
++    const src = typeof leaf.source_ === 'string' ? leaf.source_ : '';
++    const idx = src.length > 0 ? actual.indexOf(src) : -1;
++    if (idx >= 0) {
++      for (let k = 0; k < idx; k++) {
++        if (actual.charCodeAt(k) === 32) offsetStart++;
++      }
++      for (let k = idx + src.length; k < actual.length; k++) {
++        if (actual.charCodeAt(k) === 32) offsetEnd++;
++      }
++    } else {
++      for (let k = 0; k < actual.length; k++) {
++        if (actual.charCodeAt(k) === 32) offsetStart++;
++      }
++    }
++  }
+   return [start.offset + offsetStart + globalOffset, end.offset - offsetEnd + globalOffset];
+ };
+ 
+ // takes quoted mini string, returns ast
+ export const mini2ast = (code, start = 0, userCode = code) => {
++  if (typeof code === 'string') {
++    if (code.length > MAX_MINI_CODE_CHARS) {
++      throw new RangeError(`[mini] input length (${code.length}) exceeds maximum ${MAX_MINI_CODE_CHARS}.`);
++    }
++    let depth = 0;
++    for (let i = 0; i < code.length; i++) {
++      const ch = code.charCodeAt(i);
++      if (ch === 91 /* [ */ || ch === 60 /* < */ || ch === 123 /* { */) {
++        depth++;
++        if (depth > MAX_MINI_AST_DEPTH) {
++          throw new RangeError(`[mini] nesting depth exceeds maximum ${MAX_MINI_AST_DEPTH}.`);
++        }
++      } else if (ch === 93 /* ] */ || ch === 62 /* > */ || ch === 125 /* } */) {
++        if (depth > 0) depth--;
++      }
++    }
++  }
+   try {
+     return krill.parse(code);
+   } catch (error) {
+@@ -224,6 +287,9 @@ export const getLeafLocations = (code, start = 0, userCode) => {
+ 
+ // mini notation only (wraps in "")
+ export const mini = (...strings) => {
++  if (strings.length > 1024) {
++    throw new RangeError(`[mini] argument count (${strings.length}) exceeds maximum 1024.`);
++  }
+   const pats = strings.map((str) => {
+     const code = `"${str}"`;
+     const ast = mini2ast(code);

@@ -29,6 +29,7 @@ import {
   clearStrudelIrFetchPermits,
   consumeArmedSuperdoughIrFetch,
   countStrudelPeriodicWaveHarmonics,
+  createExactTimeSpanEstimator,
   createGlobalBaselineScrubber,
   hardenSuperdoughSoundMap,
   installSuperdoughAudioNodeLifecycleGuards,
@@ -408,17 +409,18 @@ let inBoundedQuery = false;
 (() => {
   const tsProto = TimeSpan?.prototype;
   if (!tsProto) return;
+  const estimateSpanCycles = createExactTimeSpanEstimator(
+    TimeSpan as unknown as new (begin: number, end: number) => unknown,
+  );
   const desc = _ObjectGetOwnPropertyDescriptor(tsProto, "spanCycles");
   if (desc?.get) {
     const origGet = desc.get;
     _ObjectDefineProperty(tsProto, "spanCycles", {
       configurable: false,
       enumerable: desc.enumerable ?? false,
-      get(this: { begin?: { valueOf(): number }; end?: { valueOf(): number } }) {
-        const beginVal = this.begin ? _Number(this.begin.valueOf()) : 0;
-        const endVal = this.end ? _Number(this.end.valueOf()) : 0;
-        const diff = endVal - beginVal;
-        const est = !_isFinite(diff) ? Infinity : diff <= 0 ? 1 : _MathCeil(diff) + 1;
+      get(this: unknown) {
+        const cap = activeSpanBudget !== null ? _MathMin(MAX_STRUDEL_SPAN_CYCLES, activeSpanBudget) : MAX_STRUDEL_SPAN_CYCLES;
+        const est = estimateSpanCycles(this, cap);
         if (!_isFinite(est) || est > MAX_STRUDEL_SPAN_CYCLES || (activeSpanBudget !== null && est > activeSpanBudget)) {
           const err = new PatternSafetyError(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
           if (activeSpanBudget !== null) activeBudgetError = err;
@@ -1750,6 +1752,21 @@ const initialization = initializationRaw.then(async (repl) => {
   if (typeof rawResetSoundfontCaches === "function") {
     _resetSoundfontCaches = rawResetSoundfontCaches as () => void;
   }
+  const rawSetQueryBudgetHook = (globalThis as Record<string, unknown>).setPatternQueryBudgetHook;
+  if (typeof rawSetQueryBudgetHook === "function") {
+    _ReflectApply(rawSetQueryBudgetHook as (fn: (cost: number) => boolean) => void, undefined, [
+      (cost: number) => {
+        if (activeOpBudget === null) return false;
+        activeOpBudget -= cost;
+        if (activeOpBudget < 0) {
+          const err = new PatternSafetyError(`Pattern exceeds safety limit (maximum ${MAX_STRUDEL_CYCLE_EVENTS} events per cycle).`);
+          activeBudgetError = err;
+          throw err;
+        }
+        return true;
+      },
+    ]);
+  }
   const baseHref = typeof location !== "undefined" ? location.href : undefined;
   if (!IS_WEB_MODE) {
     installSuperdoughLoadLoggerHook((globalThis as Record<string, unknown>).setLogger, { baseHref });
@@ -2211,6 +2228,10 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       assertNoDynamicImport(code, "Strudel");
       activeEvalTicket = ticket;
       evalInFlight++;
+      const prevEvalOpBudget = activeOpBudget;
+      const prevEvalBudgetErr = activeBudgetError;
+      activeOpBudget = MAX_STRUDEL_CYCLE_EVENTS * 32;
+      activeBudgetError = null;
       const evalPromise = evaluate(code, false);
       const onEvalSettled = () => {
         evalInFlight = _MathMax(0, evalInFlight - 1);
@@ -2232,6 +2253,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
             evalTimer = _setTimeout(() => reject(new PatternSafetyError("Pattern evaluation exceeded the time budget.")), EVAL_TIMEOUT_MS);
           }),
         ])) as Pattern | undefined;
+        if (activeBudgetError) throw activeBudgetError;
       } catch (err) {
         // Extract error message and safety flag BEFORE tearing down epoch state so a hostile
         // thrown Error/Proxy cannot run getters or traps after `clearEvalEffects("all")`.
@@ -2248,6 +2270,8 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
         }
         throw isSafety ? new PatternSafetyError(errMsg) : new _Error(errMsg);
       } finally {
+        activeOpBudget = prevEvalOpBudget;
+        activeBudgetError = prevEvalBudgetErr;
         if (evalTimer !== undefined) _clearTimeout(evalTimer);
         if (activeEvalTicket === ticket) activeEvalTicket = null;
         if (ticket !== generation) clearEvalEffects("all");

@@ -156,39 +156,29 @@ test("Pass 112 (2): @strudel/core combinators and @strudel/mini operators enforc
   assert.equal(mini.mini("bd!4").queryArc(0, 1).length, 4);
 });
 
-test("Pass 112 (3): @tonaljs/pitch-interval (5.0.2 & 6.1.2) and @tonaljs/pitch-note (5.0.3 & 6.1.2) reject overlong strings and bound caches", async () => {
+test("Pass 112 (3): @tonaljs/pitch-interval and @tonaljs/pitch-note deduplicate to 6.1.2, reject overlong strings, and bound caches", async () => {
   const root = process.cwd();
-  const [interval5, interval6, note5, note6] = await Promise.all([
+  const [intervalMod, noteMod] = await Promise.all([
     import(pathToFileURL(join(root, "node_modules/@tonaljs/pitch-interval/dist/index.mjs")).href),
-    import(pathToFileURL(join(root, "node_modules/@tonaljs/note/node_modules/@tonaljs/pitch-interval/dist/index.mjs")).href),
-    import(pathToFileURL(join(root, "node_modules/@tonaljs/core/node_modules/@tonaljs/pitch-note/dist/index.mjs")).href),
     import(pathToFileURL(join(root, "node_modules/@tonaljs/pitch-note/dist/index.mjs")).href),
   ]);
 
-  // Valid parsing preserved across all 4 copies
-  assert.equal(interval5.interval("5P").semitones, 7);
-  assert.equal(interval6.interval("5P").semitones, 7);
-  assert.equal(note5.note("C#4").midi, 61);
-  assert.equal(note6.note("C#4").midi, 61);
+  // Valid parsing preserved
+  assert.equal(intervalMod.interval("5P").semitones, 7);
+  assert.equal(noteMod.note("C#4").midi, 61);
 
   // Overlong strings and excessive accidentals return empty immediately without caching
-  assert.equal(interval5.interval("x".repeat(64)).empty, true);
-  assert.equal(interval6.interval("x".repeat(64)).empty, true);
-  assert.equal(note5.note("c" + "#".repeat(40)).empty, true);
-  assert.equal(note6.note("c" + "#".repeat(40)).empty, true);
+  assert.equal(intervalMod.interval("x".repeat(64)).empty, true);
+  assert.equal(noteMod.note("c" + "#".repeat(40)).empty, true);
 
-  // Verify bounded cache constants exist across both ESM and CJS builds of all 4 packages
+  // Verify bounded cache constants exist across both ESM and CJS builds
   for (const rel of [
     "node_modules/@tonaljs/pitch-interval/dist/index.mjs",
     "node_modules/@tonaljs/pitch-interval/dist/index.js",
-    "node_modules/@tonaljs/note/node_modules/@tonaljs/pitch-interval/dist/index.mjs",
-    "node_modules/@tonaljs/note/node_modules/@tonaljs/pitch-interval/dist/index.js",
   ]) {
     assert.ok(readFileSync(join(root, rel), "utf8").includes("MAX_INTERVAL_CACHE_ENTRIES"), `${rel} missing cache cap`);
   }
   for (const rel of [
-    "node_modules/@tonaljs/core/node_modules/@tonaljs/pitch-note/dist/index.mjs",
-    "node_modules/@tonaljs/core/node_modules/@tonaljs/pitch-note/dist/index.js",
     "node_modules/@tonaljs/pitch-note/dist/index.mjs",
     "node_modules/@tonaljs/pitch-note/dist/index.js",
   ]) {

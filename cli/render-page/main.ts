@@ -2004,7 +2004,13 @@ async function playVoice(value: Record<string, unknown>, onset: number, duration
     const message = error instanceof Error ? error.message : String(error);
     const name = soundName(safeValue) ?? String(safeValue.s ?? "").toLowerCase();
     const fonts = lookupKnown(webaudio.soundMap.get() as Record<string, { data?: { fonts?: string[] } }>, name)?.data?.fonts;
-    if (!/no soundfont buffer/.test(message) || !fonts?.length) throw error;
+    if (
+      (!/no soundfont buffer|unable to decode audio data/i.test(message) ||
+        /exceeds maximum audio sample budget/i.test(message)) ||
+      !fonts?.length
+    ) {
+      throw error;
+    }
     const first = _Number(safeValue.n ?? 0) || 0;
     for (let k = 1; k < _MathMin(fonts.length, 6); k++) {
       const n = positiveIndex(first + k, fonts.length);

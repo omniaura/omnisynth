@@ -191,7 +191,9 @@ test("Pass 112 (4): superdough & @strudel/soundfonts evict failed promises, prop
   assert.ok(BLOCKED_STRUDEL_GLOBALS.includes("resetSoundfontCaches"));
 
   const root = process.cwd();
-  assert.ok(readFileSync(join(root, "strudel/main.ts"), "utf8").includes("resetSamplerCaches"));
+  const strudelMain = readFileSync(join(root, "strudel/main.ts"), "utf8");
+  assert.ok(strudelMain.includes("resetSamplerCaches"));
+  assert.ok(strudelMain.includes("resetSoundfontCaches"));
   const cliRenderPage = readFileSync(join(root, "cli/render-page/main.ts"), "utf8");
   assert.ok(cliRenderPage.includes("resetSamplerCaches"));
   assert.ok(cliRenderPage.includes("resetSoundfontCaches"));

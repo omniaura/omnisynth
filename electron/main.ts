@@ -135,6 +135,7 @@ if (app.isPackaged || cliMode) {
       /^AWS_ENDPOINT_URL_/i.test(key) ||
       /^CLOUDSDK_API_ENDPOINT_OVERRIDES_/i.test(key) ||
       /^CARGO_TARGET_.*_(?:RUNNER|LINKER)$/i.test(key) ||
+      /^CARGO_TARGET_.*_RUSTFLAGS$/i.test(key) ||
       /^CARGO_REGISTRIES_.*_INDEX$/i.test(key)
     ) {
       delete process.env[key];

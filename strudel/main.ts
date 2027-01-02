@@ -2228,8 +2228,10 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
       assertNoDynamicImport(code, "Strudel");
       activeEvalTicket = ticket;
       evalInFlight++;
+      const prevEvalSpanBudget = activeSpanBudget;
       const prevEvalOpBudget = activeOpBudget;
       const prevEvalBudgetErr = activeBudgetError;
+      activeSpanBudget = MAX_STRUDEL_CYCLE_EVENTS * 16;
       activeOpBudget = MAX_STRUDEL_CYCLE_EVENTS * 32;
       activeBudgetError = null;
       const evalPromise = evaluate(code, false);
@@ -2270,6 +2272,7 @@ scopedListeners.addHostListener(window, "message", (event: Event) => {
         }
         throw isSafety ? new PatternSafetyError(errMsg) : new _Error(errMsg);
       } finally {
+        activeSpanBudget = prevEvalSpanBudget;
         activeOpBudget = prevEvalOpBudget;
         activeBudgetError = prevEvalBudgetErr;
         if (evalTimer !== undefined) _clearTimeout(evalTimer);

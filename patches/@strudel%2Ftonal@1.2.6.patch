@@ -1,3 +1,113 @@
+diff --git a/node_modules/@strudel/tonal/.bun-tag-c3c84ae82b9a02f b/.bun-tag-c3c84ae82b9a02f
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391
+diff --git a/dist/index.mjs b/dist/index.mjs
+index 013cc0164d88e4d6fd94318aa1d4e7d344f50f1a..405d1fe219291a0bc1ddc30c19928b8b6e77bc6e 100644
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -5,9 +5,15 @@ const P1 = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"], t1
+   const [M, ...P] = m.split("");
+   return t1.indexOf(M.toLowerCase()) + P.reduce((t, e) => t + n1[e], 0);
+ };
++const MAX_CHORD_STR_LEN = 64;
+ function d1(m) {
+-  const M = (m || "").match(/^([A-G][b#]*)([^/]*)[/]?([A-G][b#]*)?$/);
+-  return M ? M.slice(1) : [];
++  if (typeof m != "string" || m.length === 0 || m.length > MAX_CHORD_STR_LEN)
++    return [];
++  const slashIdx = m.indexOf("/"), main = slashIdx === -1 ? m : m.slice(0, slashIdx), bassRaw = slashIdx === -1 ? void 0 : m.slice(slashIdx + 1);
++  if (bassRaw !== void 0 && bassRaw.length > 0 && !/^[A-G][b#]*$/.test(bassRaw))
++    return [];
++  const mainMatch = main.match(/^([A-G][b#]*)(.*)$/);
++  return mainMatch ? [mainMatch[1], mainMatch[2], bassRaw && bassRaw.length > 0 ? bassRaw : void 0] : [];
+ }
+ const S = (m) => m % 12, R = (m) => {
+   let M = Number(m);
+@@ -33,15 +39,23 @@ function U(m, M, P) {
+     (!P && o < e || P && o <= e) && (t = s, e = o);
+   }), t;
+ }
+-let j = {};
++const MAX_SCALE_NAME_CHARS = 128, MAX_SCALE_OFFSET_STEPS = 1024, MAX_SCALE_CACHE_ENTRIES = 256;
++const j = new Map();
+ function c1(m, M, P, t) {
++  if (typeof M != "string" || M.length > MAX_SCALE_NAME_CHARS)
++    return null;
+   const [e, n] = T.tokenize(M), s = G(e), o = S(s);
+-  if (!j[n]) {
++  let d = j.get(n);
++  if (!d) {
+     const { intervals: a } = T.get(`C ${n}`);
+-    j[n] = a.map(R);
++    if (!a || a.length === 0)
++      return null;
++    d = a.map(R);
++    if (j.size >= MAX_SCALE_CACHE_ENTRIES)
++      j.clear();
++    j.set(n, d);
+   }
+-  const d = j[n];
+-  if (!d)
++  if (!d || d.length === 0)
+     return null;
+   let i = s;
+   if (P) {
+@@ -75,6 +89,8 @@ function i1({ chord: m, dictionary: M, offset: P = 0, n: t, mode: e = "below", a
+ }
+ const a1 = (m) => (m <= 0 ? -1 : 1) + m * 7 + "P";
+ function _(m) {
++  if (typeof m != "string" || m.length > MAX_SCALE_NAME_CHARS)
++    throw new Error("Invalid scale name");
+   m = m.replaceAll(":", " ");
+   const M = T.get(m), { tonic: P, empty: t } = M;
+   if (t && F(m) || t && !P)
+@@ -94,8 +110,10 @@ function l1(m, M) {
+ }
+ function J(m, M, P) {
+   let { notes: t } = _(m);
+-  if (t = t.map((r) => f.get(r).pc), M = Number(M), isNaN(M))
+-    throw new Error(`scale offset "${M}" not a number`);
++  if (t = t.map((r) => f.get(r).pc), M = Number(M), !Number.isFinite(M))
++    throw new Error(`scale offset "${M}" not a finite number`);
++  if (Math.abs(M) > MAX_SCALE_OFFSET_STEPS)
++    throw new Error(`scale offset "${M}" exceeds maximum range (${MAX_SCALE_OFFSET_STEPS})`);
+   const { pc: e, oct: n = 3 } = f.get(P), s = t.indexOf(e);
+   if (s === -1)
+     throw new Error(`note "${P}" is not in scale "${m}"`);
+@@ -152,14 +170,19 @@ function u1(m) {
+   }
+   return [M, P];
+ }
+-let k = {};
++const k = new Map();
+ function f1(m, M, P = !0) {
+-  let t = typeof M == "string" ? I(M) : M;
+-  if (k[m] === void 0) {
++  if (typeof m != "string" || m.length > MAX_SCALE_NAME_CHARS)
++    throw new Error("Invalid scale name");
++  let t = typeof M == "string" ? I(M) : M, cached = k.get(m);
++  if (cached === void 0) {
+     const { intervals: r, tonic: a } = _(m), { pc: l } = f.get(a), A = r.concat("8P").map((x) => f.transpose(l + "0", x)), N = A.map(I);
+-    k[m] = [N, A];
++    cached = [N, A];
++    if (k.size >= MAX_SCALE_CACHE_ENTRIES)
++      k.clear();
++    k.set(m, cached);
+   }
+-  const [e, n] = k[m], s = e[0], o = Math.floor((t - s) / 12), d = e.map((r) => r + 12 * o), i = U(t, d, P), c = n[i];
++  const [e, n] = cached, s = e[0], o = Math.floor((t - s) / 12), d = e.map((r) => r + 12 * o), i = U(t, d, P), c = n[i];
+   return f.transpose(c, p.fromSemitones(12 * o));
+ }
+ const k1 = h(
+@@ -829,7 +852,7 @@ Object.keys(g).forEach((m) => {
+ q("ireal", g);
+ q("ireal-ext", w);
+ function O1() {
+-  C = void 0, y1("ireal");
++  C = void 0, y1("ireal"), j.clear(), k.clear();
+ }
+ const _1 = "@strudel/tonal";
+ export {
 diff --git a/tonal.mjs b/tonal.mjs
 index 951f0f7e6d9281e6f61add70017591132089e371..be526c30ba7ecd201b8487f4bd73f73ff6ad3f7d 100644
 --- a/tonal.mjs
@@ -68,10 +178,38 @@ index 951f0f7e6d9281e6f61add70017591132089e371..be526c30ba7ecd201b8487f4bd73f73f
    const octaveDiff = Math.floor((noteMidi - rootMidi) / 12);
    const alignedMidis = scaleMidis.map((m) => m + 12 * octaveDiff);
 diff --git a/tonleiter.mjs b/tonleiter.mjs
-index 233129641762358467a96db11ed9ed218cda2914..3ae9cd58ae3ebdb2c1a34dda4664677b40053bbe 100644
+index 233129641762358467a96db11ed9ed218cda2914..a2bce10d5a5671f22ac3cc83458be6725b439ac4 100644
 --- a/tonleiter.mjs
 +++ b/tonleiter.mjs
-@@ -98,19 +98,34 @@ export function nearestNumberIndex(target, numbers, preferHigher) {
+@@ -19,13 +19,23 @@ export const chroma2pc = (chroma, sharp = false) => {
+   return (sharp ? sharps : flats)[chroma];
+ };
+ 
++const MAX_CHORD_STR_LEN = 64;
++
+ export function tokenizeChord(chord) {
+-  const match = (chord || '').match(/^([A-G][b#]*)([^/]*)[/]?([A-G][b#]*)?$/);
+-  if (!match) {
+-    // console.warn('could not tokenize chord', chord);
++  if (typeof chord !== 'string' || chord.length === 0 || chord.length > MAX_CHORD_STR_LEN) {
++    return [];
++  }
++  const slashIdx = chord.indexOf('/');
++  const main = slashIdx === -1 ? chord : chord.slice(0, slashIdx);
++  const bassRaw = slashIdx === -1 ? undefined : chord.slice(slashIdx + 1);
++  if (bassRaw !== undefined && bassRaw.length > 0 && !/^[A-G][b#]*$/.test(bassRaw)) {
+     return [];
+   }
+-  return match.slice(1);
++  const mainMatch = main.match(/^([A-G][b#]*)(.*)$/);
++  if (!mainMatch) {
++    return [];
++  }
++  return [mainMatch[1], mainMatch[2], bassRaw && bassRaw.length > 0 ? bassRaw : undefined];
+ }
+ export const note2pc = (note) => note.match(/^[A-G][#b]?/i)[0];
+ export const note2oct = (note) => tokenizeNote(note)[2];
+@@ -98,19 +108,34 @@ export function nearestNumberIndex(target, numbers, preferHigher) {
    return bestIndex;
  }
  
@@ -133,92 +271,3 @@ index d81911e01f8d97c1ce596a66958cd989626cde85..e2a97c61c2861f775176a93399dd84dc
 +  resetScaleStepsCache();
 +  resetTonalScaleCache();
  }
-diff --git a/dist/index.mjs b/dist/index.mjs
-index 013cc01..86bf835 100644
---- a/dist/index.mjs
-+++ b/dist/index.mjs
-@@ -33,15 +33,23 @@ function U(m, M, P) {
-     (!P && o < e || P && o <= e) && (t = s, e = o);
-   }), t;
- }
--let j = {};
-+const MAX_SCALE_NAME_CHARS = 128, MAX_SCALE_OFFSET_STEPS = 1024, MAX_SCALE_CACHE_ENTRIES = 256;
-+const j = new Map();
- function c1(m, M, P, t) {
-+  if (typeof M != "string" || M.length > MAX_SCALE_NAME_CHARS)
-+    return null;
-   const [e, n] = T.tokenize(M), s = G(e), o = S(s);
--  if (!j[n]) {
-+  let d = j.get(n);
-+  if (!d) {
-     const { intervals: a } = T.get(`C ${n}`);
--    j[n] = a.map(R);
-+    if (!a || a.length === 0)
-+      return null;
-+    d = a.map(R);
-+    if (j.size >= MAX_SCALE_CACHE_ENTRIES)
-+      j.clear();
-+    j.set(n, d);
-   }
--  const d = j[n];
--  if (!d)
-+  if (!d || d.length === 0)
-     return null;
-   let i = s;
-   if (P) {
-@@ -75,6 +83,8 @@ function i1({ chord: m, dictionary: M, offset: P = 0, n: t, mode: e = "below", a
- }
- const a1 = (m) => (m <= 0 ? -1 : 1) + m * 7 + "P";
- function _(m) {
-+  if (typeof m != "string" || m.length > MAX_SCALE_NAME_CHARS)
-+    throw new Error("Invalid scale name");
-   m = m.replaceAll(":", " ");
-   const M = T.get(m), { tonic: P, empty: t } = M;
-   if (t && F(m) || t && !P)
-@@ -94,8 +104,10 @@ function l1(m, M) {
- }
- function J(m, M, P) {
-   let { notes: t } = _(m);
--  if (t = t.map((r) => f.get(r).pc), M = Number(M), isNaN(M))
--    throw new Error(`scale offset "${M}" not a number`);
-+  if (t = t.map((r) => f.get(r).pc), M = Number(M), !Number.isFinite(M))
-+    throw new Error(`scale offset "${M}" not a finite number`);
-+  if (Math.abs(M) > MAX_SCALE_OFFSET_STEPS)
-+    throw new Error(`scale offset "${M}" exceeds maximum range (${MAX_SCALE_OFFSET_STEPS})`);
-   const { pc: e, oct: n = 3 } = f.get(P), s = t.indexOf(e);
-   if (s === -1)
-     throw new Error(`note "${P}" is not in scale "${m}"`);
-@@ -152,14 +164,19 @@ function u1(m) {
-   }
-   return [M, P];
- }
--let k = {};
-+const k = new Map();
- function f1(m, M, P = !0) {
--  let t = typeof M == "string" ? I(M) : M;
--  if (k[m] === void 0) {
-+  if (typeof m != "string" || m.length > MAX_SCALE_NAME_CHARS)
-+    throw new Error("Invalid scale name");
-+  let t = typeof M == "string" ? I(M) : M, cached = k.get(m);
-+  if (cached === void 0) {
-     const { intervals: r, tonic: a } = _(m), { pc: l } = f.get(a), A = r.concat("8P").map((x) => f.transpose(l + "0", x)), N = A.map(I);
--    k[m] = [N, A];
-+    cached = [N, A];
-+    if (k.size >= MAX_SCALE_CACHE_ENTRIES)
-+      k.clear();
-+    k.set(m, cached);
-   }
--  const [e, n] = k[m], s = e[0], o = Math.floor((t - s) / 12), d = e.map((r) => r + 12 * o), i = U(t, d, P), c = n[i];
-+  const [e, n] = cached, s = e[0], o = Math.floor((t - s) / 12), d = e.map((r) => r + 12 * o), i = U(t, d, P), c = n[i];
-   return f.transpose(c, p.fromSemitones(12 * o));
- }
- const k1 = h(
-@@ -829,7 +846,7 @@ Object.keys(g).forEach((m) => {
- q("ireal", g);
- q("ireal-ext", w);
- function O1() {
--  C = void 0, y1("ireal");
-+  C = void 0, y1("ireal"), j.clear(), k.clear();
- }
- const _1 = "@strudel/tonal";
- export {

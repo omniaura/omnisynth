@@ -34,7 +34,9 @@
     },
   },
   "patchedDependencies": {
+    "chord-voicings@0.0.1": "patches/chord-voicings@0.0.1.patch",
     "@tonaljs/pitch-interval@6.1.2": "patches/@tonaljs%2Fpitch-interval@6.1.2.patch",
+    "@strudel/transpiler@1.2.6": "patches/@strudel%2Ftranspiler@1.2.6.patch",
     "tone@15.1.22": "patches/tone@15.1.22.patch",
     "@strudel/core@1.2.6": "patches/@strudel%2Fcore@1.2.6.patch",
     "standardized-audio-context@25.3.77": "patches/standardized-audio-context@25.3.77.patch",
